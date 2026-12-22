@@ -147,6 +147,9 @@ class EmitState:
     #: The folds' roots (``mpp_matmul._plan_fold``): their update loops read
     #: the product's tensor, of the same group, at the same index.
     coop_fold: set[str] = dataclasses.field(default_factory=set)
+    #: Fragment fold roots whose carry holds float32 over an int32 product
+    #: (``bits='float'``); kept natively as ``float[]`` on fragment runs.
+    coop_fold_float: set[str] = dataclasses.field(default_factory=set)
     #: The roots whose elements hold another type's bits, to that type and
     #: the tensor's own: a float32 fold of an int8 product, in an int32
     #: tensor of the product's op (``mpp_matmul.MppGroup.bits_of``).  Their

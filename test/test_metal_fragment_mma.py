@@ -2170,6 +2170,216 @@ class TestFragmentNax(unittest.TestCase):
         self._assert_nax(msl)
         self.assertIn("const long _mbw0_x =", msl)
 
+    def test_int8_nax_fragment_matmul_and_consecutive_splits(self) -> None:
+        """Plain int8 x int8 -> int32 matmul (num_warps=1 and 4) and two
+        consecutive split-K int8 loops verify exact int32 NAX results,
+        packed_char4 loads, and the leading barrier in split combine."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+                for tile_k in hl.tile(k):
+                    acc = hl.dot(
+                        a[tile_m, tile_k],
+                        b[tile_n, tile_k].T,
+                        acc=acc,
+                        out_dtype=torch.int32,
+                    )
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def two_i8_splits(
+            a1: torch.Tensor, b1: torch.Tensor, a2: torch.Tensor, b2: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m, k1 = a1.size()
+            k2 = a2.size(1)
+            n = b1.size(0)
+            out1 = torch.empty([m, n], dtype=torch.int32, device=a1.device)
+            out2 = torch.empty([m, n], dtype=torch.int32, device=a1.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc1 = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+                for tile_k in hl.tile(k1, block_size=64):
+                    acc1 = hl.dot(
+                        a1[tile_m, tile_k],
+                        b1[tile_n, tile_k].T,
+                        acc=acc1,
+                        out_dtype=torch.int32,
+                    )
+                acc2 = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+                for tile_k in hl.tile(k2, block_size=64):
+                    acc2 = hl.dot(
+                        a2[tile_m, tile_k],
+                        b2[tile_n, tile_k].T,
+                        acc=acc2,
+                        out_dtype=torch.int32,
+                    )
+                out1[tile_m, tile_n] = acc1
+                out2[tile_m, tile_n] = acc2
+            return out1, out2
+
+        torch.manual_seed(0)
+        a = torch.randint(-127, 128, (8, 512), dtype=torch.int8, device=DEVICE)
+        b = torch.randint(-127, 128, (64, 512), dtype=torch.int8, device=DEVICE)
+        ref = a.to(torch.int32) @ b.to(torch.int32).T
+        for nw in (1, 4):
+            with self.subTest(num_warps=nw):
+                out, msl = _run(
+                    i8_mm, (a, b), fragment_config([16, 32, 64], num_warps=nw)
+                )
+                self.assertIn("int8_t, int8_t, int", msl)
+                self.assertIn("packed_char4", msl)
+                self.assertTrue(torch.equal(out, ref))
+
+        a2 = torch.randint(-127, 128, (8, 256), dtype=torch.int8, device=DEVICE)
+        b2 = torch.randint(-127, 128, (64, 256), dtype=torch.int8, device=DEVICE)
+        (o1, o2), _, msl2 = run_with_msl(
+            two_i8_splits, (a, b, a2, b2), fragment_config([16, 32], num_warps=4)
+        )
+        self.assertTrue(torch.equal(cast("torch.Tensor", o1), ref))
+        self.assertTrue(
+            torch.equal(
+                cast("torch.Tensor", o2), a2.to(torch.int32) @ b2.to(torch.int32).T
+            )
+        )
+        self.assertIn("reinterpret_cast<threadgroup int*>(_frag_split)", msl2)
+
+    def test_int8_nax_int32_fold_and_row_reduce(self) -> None:
+        """Int32 folds over int32 products and row-reduction epilogues keep
+        exact int32 precision above 2**24 (seed 16_777_217)."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_int32_fold(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.full([tile_m, tile_n], 16_777_217, dtype=torch.int32)
+                for tile_k in hl.tile(k, block_size=64):
+                    d = hl.dot(
+                        a[tile_m, tile_k], b[tile_n, tile_k].T, out_dtype=torch.int32
+                    )
+                    acc = acc + d * 2
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_row_reduce(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m], dtype=torch.float32, device=a.device)
+            for tile_m in hl.tile(m):
+                acc = hl.full([tile_m, n], 16_777_217, dtype=torch.int32)
+                for tile_k in hl.tile(k, block_size=64):
+                    acc = hl.dot(
+                        a[tile_m, tile_k],
+                        b[:, tile_k].T,
+                        acc=acc,
+                        out_dtype=torch.int32,
+                    )
+                out[tile_m] = (acc - 16_777_216).to(torch.float32).sum(1)
+            return out
+
+        a = torch.zeros((16, 128), dtype=torch.int8, device=DEVICE)
+        b = torch.zeros((32, 128), dtype=torch.int8, device=DEVICE)
+        out_fold, _ = _run(i8_int32_fold, (a, b), fragment_config([16, 32]))
+        self.assertTrue(
+            torch.equal(
+                out_fold,
+                torch.full((16, 32), 16_777_217, dtype=torch.int32, device=DEVICE),
+            )
+        )
+        out_red, _ = _run(
+            i8_row_reduce, (a, b[:16].contiguous()), fragment_config([16])
+        )
+        self.assertTrue(
+            torch.equal(
+                out_red, torch.full((16,), 16.0, dtype=torch.float32, device=DEVICE)
+            )
+        )
+
+    def test_int8_nax_fragment_8da4w_fold(self) -> None:
+        """Grouped 8da4w linear (float32 fold over int32 centered nibble dot)
+        lowers on 16x16 NAX fragments with narrow-word array windows,
+        packed_char4 loads, and K-split across SIMD groups."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def w4a8_i8_fold(
+            xq: torch.Tensor,
+            s: torch.Tensor,
+            xsum: torch.Tensor,
+            w_u8: torch.Tensor,
+            sc: torch.Tensor,
+            off: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = xq.size()
+            n = w_u8.size(0)
+            gs = k // sc.size(0)
+            tile_xs = k // xsum.size(1)
+            out = torch.empty([m, n], dtype=torch.bfloat16, device=xq.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k, block_size=tile_xs):
+                    byte = w_u8[tile_n, tile_k.index // 2].to(torch.int32)
+                    nib = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
+                    d = hl.dot(
+                        xq[tile_m, tile_k],
+                        (nib - 8).to(torch.int8).T,
+                        out_dtype=torch.int32,
+                    ).to(torch.float32)
+                    g = tile_k.begin // gs
+                    scg = sc[g, tile_n].to(torch.float32)
+                    offg = off[g, tile_n].to(torch.float32)
+                    xs = xsum[tile_m, tile_k.begin // tile_xs]
+                    acc = acc + (d + (8.0 + offg[None, :]) * xs[:, None]) * scg[None, :]
+                out[tile_m, tile_n] = (acc * s[tile_m].to(torch.float32)[:, None]).to(
+                    torch.bfloat16
+                )
+            return out
+
+        torch.manual_seed(1)
+        for m, k, tile_xs, nw in (
+            (8, 512, 128, 4),
+            (16, 512, 128, 4),
+            (8, 512, 256, 2),
+        ):
+            with self.subTest(m=m, k=k, tile_xs=tile_xs, nw=nw):
+                n, g = 64, k // 256
+                xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+                s = torch.rand((m,), dtype=torch.float32, device=DEVICE) * 0.05 + 0.001
+                xsum = xq.reshape(m, k // tile_xs, tile_xs).float().sum(-1)
+                w_u8 = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                sc = (
+                    torch.rand((g, n), dtype=torch.float16, device=DEVICE) * 0.05
+                    + 0.001
+                )
+                off = torch.full((g, n), -7.5, dtype=torch.float16, device=DEVICE)
+                out, msl = _run(
+                    w4a8_i8_fold,
+                    (xq, s, xsum, w_u8, sc, off),
+                    fragment_config([16, 32], num_warps=nw),
+                )
+                self.assertIn("int8_t, int8_t, int", msl)
+                self.assertIn("const long _mbw0_x =", msl)
+                self.assertIn("packed_char4", msl)
+                self.assertNotIn("w_u8[", msl[msl.index("for (int offset_2") :])
+                w_lo = w_u8.cpu().int() & 0xF
+                w_hi = (w_u8.cpu().int() >> 4) & 0xF
+                w_full = torch.stack([w_lo, w_hi], dim=-1).reshape(n, k).float()
+                w_deq = (
+                    w_full.reshape(n, g, 256) + off.cpu().T.float()[:, :, None]
+                ) * sc.cpu().T.float()[:, :, None]
+                ref = (
+                    (xq.cpu().float() @ w_deq.reshape(n, k).T) * s.cpu()[:, None]
+                ).to(torch.bfloat16)
+                torch.testing.assert_close(out.cpu(), ref, rtol=1e-2, atol=1e-2)
+
 
 class _TimedSearch(FiniteSearch):
     """A finite search that keeps its own measurements."""

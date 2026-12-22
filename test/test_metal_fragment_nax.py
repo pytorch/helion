@@ -1,8 +1,8 @@
 """The M5's 16x16 fragment atom (``fragment_mma.FragmentAtom``): fragment
 runs as ``matmul2d`` of 16x16x32 at SIMD-group scope on cooperative tensors
 copied from a lane's registers, which a plan takes on a GPU whose neural
-accelerators run half inputs fast when every group's operands are half or
-bfloat, its tiles whole 16x16 blocks (a SIMD group's share of the rows
+accelerators run half inputs fast when every group's operands are half,
+bfloat, or int8, its tiles whole 16x16 blocks (a SIMD group's share of the rows
 included) and its K tiles whole 32-deep steps (``fragment_mma.nax_refusal``);
 any other plan keeps the 8x8 atom.  Renders on CPU tensors with the atom
 forced (``helion._testing.metal_fragment.fragment_atom``), with no Apple GPU;
@@ -749,3 +749,84 @@ class TestFragmentNax(TestCase):
                 msl = _render(kernel, args, config)
                 self.assertIn("simdgroup_multiply_accumulate(", msl)
                 self.assertNotIn("matmul2d", msl)
+
+    def test_int8_nax_codegen_and_refusal(self) -> None:
+        """CPU-only codegen checks for int8 x int8 -> int32 on 16x16 NAX
+        fragments: plain matmul (with K-split via threadgroup int* scratch),
+        exact int32 fold carry, row-reduction epilogue reading ``int _fv``,
+        and clean refusal on a non-NAX K tile."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+                for tile_k in hl.tile(k):
+                    acc = hl.dot(
+                        a[tile_m, tile_k],
+                        b[tile_n, tile_k].T,
+                        acc=acc,
+                        out_dtype=torch.int32,
+                    )
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_int32_fold(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.full([tile_m, tile_n], 16_777_217, dtype=torch.int32)
+                for tile_k in hl.tile(k, block_size=64):
+                    d = hl.dot(
+                        a[tile_m, tile_k], b[tile_n, tile_k].T, out_dtype=torch.int32
+                    )
+                    acc = acc + d * 2
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_row_reduce(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m], dtype=torch.float32, device=a.device)
+            for tile_m in hl.tile(m):
+                acc = hl.full([tile_m, n], 16_777_217, dtype=torch.int32)
+                for tile_k in hl.tile(k, block_size=64):
+                    acc = hl.dot(
+                        a[tile_m, tile_k],
+                        b[:, tile_k].T,
+                        acc=acc,
+                        out_dtype=torch.int32,
+                    )
+                out[tile_m] = (acc - 16_777_216).to(torch.float32).sum(1)
+            return out
+
+        a = torch.zeros((8, 256), dtype=torch.int8)
+        b = torch.zeros((64, 256), dtype=torch.int8)
+        msl = _render(i8_mm, (a, b), fragment_config([16, 32, 64], num_warps=4))
+        self.assertIn("int8_t, int8_t, int", msl)
+        self.assertIn("packed_char4", msl)
+        self.assertIn("reinterpret_cast<threadgroup int*>(_frag_split)", msl)
+        self.assertEqual(
+            msl.count("threadgroup_barrier(mem_flags::mem_threadgroup);"), 2
+        )
+
+        msl_fold = _render(i8_int32_fold, (a, b), fragment_config([16, 32]))
+        self.assertIn("int acc[16];", msl_fold)
+        self.assertNotIn("float acc[", msl_fold)
+
+        a16 = torch.zeros((16, 256), dtype=torch.int8)
+        msl_red = _render(
+            i8_row_reduce, (a16, b[:16].contiguous()), fragment_config([16])
+        )
+        self.assertIn("int _fv = acc[", msl_red)
+
+        with (
+            fragment_atom(True),
+            self.assertRaisesRegex(helion.exc.BackendUnsupported, "16x16 NAX atom"),
+        ):
+            render_msl(i8_mm, (a, b), fragment_config([16, 16, 16]))
