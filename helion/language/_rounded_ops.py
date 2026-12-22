@@ -39,3 +39,27 @@ def _(state: CodegenState) -> ast.Name:
         handler._lift(state.ast_arg(0)), handler._lift(state.ast_arg(1))
     )
     return ast.Name(id=name, ctx=ast.Load())
+
+
+@_decorators.api()
+def _div_rn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """An explicit fp32 division that keeps its rounding under fast_math.
+
+    In torch.addcdiv(z, x, y), z + x / y for z = -1 and x = y = 33
+    can give -5.96e-8 on CuTe, where z + hl._div_rn(x, y) gives 0.
+    """
+    raise exc.NotInsideKernel
+
+
+_decorators.register_fake(_div_rn)(torch.div)
+_decorators.ref(_div_rn)(torch.div)
+
+
+@_decorators.codegen(_div_rn, "common")
+def _(state: CodegenState) -> ast.Name:
+    from .._compiler.inductor_lowering import GenerateASTFromInductor
+
+    handler = GenerateASTFromInductor(state.codegen, {})
+    name = handler.handler_overrides.div_rn(handler, state.ast_arg(0), state.ast_arg(1))
+    assert name is not None
+    return ast.Name(id=name, ctx=ast.Load())

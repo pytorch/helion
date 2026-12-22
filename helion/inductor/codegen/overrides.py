@@ -220,6 +220,14 @@ class HelionOverrides(OpOverrides):
 
     @staticmethod
     # pyrefly: ignore [bad-override]
+    def div_rn(x: CSEVariable, y: CSEVariable) -> str:
+        # TritonOverrides.div_rn uses ordinary division outside fp32.
+        if x.dtype != torch.float32 or y.dtype != torch.float32:
+            return f"{x} / {y}"
+        return f"hl._div_rn({x}, {y})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def mul_rn(x: str, y: str) -> str:
         return f"hl._mul_rn({x}, {y})"
 

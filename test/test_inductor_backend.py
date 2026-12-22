@@ -845,6 +845,81 @@ class InductorBackendTestCase(TestCase):
             x = x[:, None].repeat(1, 17).t()
             self.compile(fn, x, y, expected=fn(x, y), tol=0, backend=backend)
 
+    def check_rounded_division(self, backend):
+        # An approximate 33 / 33 falls just below 1.
+        def fn(x, y):
+            return torch.addcdiv(torch.full_like(x, -1), x, y)
+
+        y = torch.tensor([33.0, 41.0, -33.0], device=DEVICE)
+        x = (y[:, None] * torch.arange(-18, 19, device=DEVICE)).t()
+        self.compile(fn, x, y, expected=fn(x, y), tol=0, backend=backend)
+        a, b = x.half(), y.half()
+        self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
+
+        # Even with narrow loads, addcdiv needs the fp32 quotient,
+        # while trunc must round it to the result dtype before truncating.
+        def narrow(x, y):
+            return (
+                fn(x, y),
+                torch.div(x, y, rounding_mode="trunc"),
+                torch.div(x, 41.0, rounding_mode="trunc"),
+            )
+
+        with config.patch({"triton.codegen_upcast_to_fp32": False}):
+            for dtype in (torch.float16, torch.bfloat16):
+                a = torch.tensor([33, 2144, 2048, 41], device=DEVICE, dtype=dtype)
+                b = torch.tensor([33, 65, 3, 41], device=DEVICE, dtype=dtype)
+                self.compile(
+                    narrow, a, b, expected=narrow(a, b), tol=0, backend=backend
+                )
+
+    def check_float_trunc_division(self, backend):
+        def fn(x, y):
+            return (
+                torch.div(x, y, rounding_mode="trunc"),
+                torch.div(x, 41.0, rounding_mode="trunc"),
+                torch.div(x, 3.0000001, rounding_mode="trunc"),
+                torch.div(2209, y, rounding_mode="trunc"),
+                torch.div(2209.0, y, rounding_mode="trunc"),
+            )
+
+        x = torch.tensor([33.0, 41.0, 2144.0], device=DEVICE)
+        x = x[:, None].repeat(1, 17).t()
+        y = torch.tensor([33.0, 41.0, 65.0], device=DEVICE)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            a, b = x.to(dtype), y.to(dtype)
+            self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
+
+        def mixed(x, y):
+            return x // y, torch.div(x, y, rounding_mode="trunc")
+
+        # Promotion to fp16 rounds both int tensors and wider 0-d floats.
+        for x, y in (
+            (
+                torch.tensor([2049], device=DEVICE),
+                torch.tensor([3.0], device=DEVICE).half(),
+            ),
+            (
+                torch.tensor([65.0, 2144.0], device=DEVICE).half(),
+                torch.tensor(65.01, device=DEVICE),
+            ),
+        ):
+            self.compile(mixed, x, y, expected=mixed(x, y), tol=0, backend=backend)
+
+    def check_float_floor_division(self, backend):
+        # 1 / 0.1 rounds up to 10 in fp32, but 1 // 0.1 is 9.
+        def fn(x, y):
+            return torch.div(x, y, rounding_mode="floor"), x // 0.1, 0.1 // y
+
+        x = torch.arange(-25, 26, device=DEVICE, dtype=torch.float32).view(3, 17).t()
+        # Large quotients need the floor rounded to the output dtype
+        # before the correction to the nearest whole number.
+        x[0, 0], x[1, 0], x[1, 2] = -2592, -2740, -1618
+        y = torch.tensor([0.1, -0.1, 0.057281494140625], device=DEVICE)
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            a, b = x.to(dtype), y.to(dtype)
+            self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
+
     def check_softmax_reciprocal(self, backend):
         """A softmax divides its exps by their sum, which lies in [1, rdim]
         or is NaN, so helion.inductor.lowering.softmax_division multiplies
@@ -3160,6 +3235,15 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_rounded_product(self):
         self.check_rounded_product("cute")
 
+    def test_rounded_division(self):
+        self.check_rounded_division("cute")
+
+    def test_float_trunc_division(self):
+        self.check_float_trunc_division("cute")
+
+    def test_float_floor_division(self):
+        self.check_float_floor_division("cute")
+
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the CuTe backend.
@@ -5089,6 +5173,15 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
     def test_rounded_product(self):
         self.check_rounded_product("triton")
+
+    def test_rounded_division(self):
+        self.check_rounded_division("triton")
+
+    def test_float_trunc_division(self):
+        self.check_float_trunc_division("triton")
+
+    def test_float_floor_division(self):
+        self.check_float_floor_division("triton")
 
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by

@@ -16,6 +16,8 @@ from torch._inductor import lowering as inductor_lowering
 
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
+from .division_modes import DIV_MODES
+from .division_modes import lowering_of_division_modes
 from .max_pool_gradient import SCATTER_ADD
 from .max_pool_gradient import lowering_of_max_pool_gradient
 from .mm import register_bmm
@@ -37,14 +39,15 @@ def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
     reduction of REDUCTIONS, of aten.constant_pad_nd, of
     prims.convert_element_type, of prepare_softmax_online and of
-    aten.div.Tensor with the lowering that wraps it, once: registering again
+    aten.div (Tensor, Tensor_mode, Scalar_mode) once. Registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
     where wrapping it would apply it twice (reduce_in_memory_order() would
     permute its input twice, which undoes a swap of two dims, the
     [0, 1, 3, 2] of an H/W-swapped tensor). A pad tries the padded softmax
     first, then the transposed pads; online softmax records its scores for
     it; a division by an online softmax's sum multiplies by its
-    reciprocal."""
+    reciprocal. Float floor division takes out the remainder first and
+    truncating tensor division rounds the quotient before truncation."""
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
@@ -52,6 +55,7 @@ def register_lowerings() -> None:
         (CONVERT, lowering_of_complex_conversion),
         (ONLINE, record_softmax_scores),
         (DIV, lowering_of_softmax_division),
+        *((op, lowering_of_division_modes) for op in DIV_MODES),
     ]:
         current = inductor_lowering.user_lowerings.get(op)
         if not getattr(current, _WRAPPER, False):

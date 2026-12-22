@@ -29,6 +29,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Where
 
 from ..._compiler._inductor.template_buffer import HelionTemplateBuffer
+from ..._compiler.backend import HandlerOpOverrides
 from ..._compiler.backend_registry import get_backend
 from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
@@ -146,6 +147,10 @@ def backend_ops(backend: str) -> OrderedSet[str]:
     # Metal inherits a plain multiply, which can fuse with the next add.
     if cls.mul_rn is OpOverrides.mul_rn:
         missing.add("mul_rn")
+    # hl._div_rn calls the backend's handler even under fast_math.
+    handler = type(get_backend(backend).handler_op_overrides())
+    if handler.div_rn is HandlerOpOverrides.div_rn:
+        missing.add("div_rn")
     return HELION_OPS - missing
 
 
