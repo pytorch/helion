@@ -6884,8 +6884,9 @@ class TestPointwiseGatheredSlab(TestCase):
         # right where the block is the row), a subscript pairs the block's
         # lanes with other lanes (the block at two entries, an index tensor
         # beside another), which reaches more of the statement at a larger
-        # block, or a store has the block at a dim where its region or its
-        # value has a whole dim. Or tracing holds the block size to something: a number or a
+        # block, or a store's value or a mask has the block at a dim where
+        # the subscript's region has a whole dim, or the other way round. Or
+        # tracing holds the block size to something: a number or a
         # test taken at the block size's hint (KNOWN_GAPS.md:
         # python-number-taken-at-a-hint,
         # symbolic-bool-number-taken-at-a-hint), which the floor's block can
@@ -6954,6 +6955,54 @@ class TestPointwiseGatheredSlab(TestCase):
         def one_row_to_every_row(bias: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
             for tile_t in hl.tile(out.size(0)):
                 out[tile_t, :] = bias[None, :]
+            return out
+
+        # A mask is compared with the region as the stored value is: whole
+        # rows of ``mask`` beside blocks of four rows, and a block of ``m``
+        # over a whole row.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_under_a_whole_mask(
+            x: torch.Tensor, mask: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            block = hl.register_block_size(1, 4)
+            for tile_t in hl.tile(x.size(0), block_size=block):
+                hl.store(
+                    out, [tile_t, slice(None)], x[tile_t, :], extra_mask=mask[:, :]
+                )
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_loaded_under_a_whole_mask(
+            x: torch.Tensor, mask: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            block = hl.register_block_size(1, 4)
+            for tile_t in hl.tile(x.size(0), block_size=block):
+                out[tile_t, :] = hl.load(
+                    x, [tile_t, slice(None)], extra_mask=mask[:, :]
+                )
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def a_number_under_a_tiles_mask_over_a_row(
+            m: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(m.size(0)):
+                hl.store(out, [1, slice(None)], 1.0, extra_mask=m[tile_t] > 0)
+            return out
+
+        # One mask element a row broadcasts over the row.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_under_a_mask_of_rows(
+            x: torch.Tensor, keep: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(x.size(0)):
+                hl.store(
+                    out,
+                    [tile_t, slice(None)],
+                    x[tile_t, :],
+                    extra_mask=keep[tile_t][:, None],
+                )
             return out
 
         # A new axis of the store's subscript is a dim of one element of its
@@ -7078,6 +7127,16 @@ class TestPointwiseGatheredSlab(TestCase):
                 out[tile_t, :] = x[tile_t, :] + ((tile_t.block_size > 1) + 1)
             return out
 
+        # True at the floor's ``[1, 4]`` and not at ``[1, 1]``; ``tile_b``'s
+        # block is 1 at both.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_a_test_of_two_block_sizes(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_b, tile_t in hl.tile([x.size(0), x.size(1)]):
+                big = tile_b.block_size + tile_t.block_size > 2
+                out[tile_b, tile_t, :] = x[tile_b, tile_t, :] + (big + 1)
+            return out
+
         # The number is of ``tile_b``'s block size, which is 1 with the
         # floor and without it.
         @helion.kernel(backend="triton", static_shapes=True)
@@ -7093,6 +7152,9 @@ class TestPointwiseGatheredSlab(TestCase):
             for tile_t in hl.tile(x.size(0)):
                 out[tile_t, :] = x[tile_t, :] + tile_t.block_size
             return out
+
+        def mask(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=DEVICE, dtype=torch.bool)
 
         cube = fp32(2, 2, 768)
         six = torch.zeros([6], device=DEVICE, dtype=torch.int32)
@@ -7142,6 +7204,30 @@ class TestPointwiseGatheredSlab(TestCase):
                 [1],
             ),
             ("rows behind new axes", rows_behind_new_axes, (fp32(16, 768),), [1]),
+            (
+                "rows stored under a whole mask",
+                rows_under_a_whole_mask,
+                (fp32(8, 256), mask(4, 256), fp32(8, 256)),
+                [4],
+            ),
+            (
+                "rows loaded under a whole mask",
+                rows_loaded_under_a_whole_mask,
+                (fp32(8, 256), mask(4, 256)),
+                [4],
+            ),
+            (
+                "a number under a tile's mask over a row",
+                a_number_under_a_tiles_mask_over_a_row,
+                (fp32(512), fp32(3, 512)),
+                [256],
+            ),
+            (
+                "rows under a mask of rows",
+                rows_under_a_mask_of_rows,
+                (fp32(16, 768), mask(16), fp32(16, 768)),
+                [1],
+            ),
             # Six columns in main's blocks of 2: the pairs within a block.
             (
                 "one tile at two dims, split",
@@ -7212,6 +7298,12 @@ class TestPointwiseGatheredSlab(TestCase):
                 rows_plus_a_test_of_one_row,
                 (fp32(16, 768),),
                 [4],
+            ),
+            (
+                "two block sizes in a test",
+                rows_plus_a_test_of_two_block_sizes,
+                (fp32(2, 16, 768),),
+                [1, 4],
             ),
             ("a block size as a size", rows_plus_the_block_size, (fp32(16, 768),), [1]),
             (

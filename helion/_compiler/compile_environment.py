@@ -5186,13 +5186,16 @@ class CompileEnvironment:
         What torch records about a size of at least 2 is no such guard
         (``Ne(u0, 1)`` where it broadcasts a dim): Helion takes a symbolic
         size to be that, and its code is the same at a block of one. A
-        guard from any other frame has to hold at a block of one as well:
-        ``tile.block_size > 1``, which Helion evaluates for the kernel, does
-        not."""
+        guard from any other frame has to hold with every tile's block at
+        one as well: ``tile.block_size > 1``, which Helion evaluates for the
+        kernel, does not, and neither does ``b.block_size + t.block_size >
+        2`` beside a block ``b`` of one."""
         symbols = _to_sympy(self.block_sizes[block_id].var).free_symbols
         at_least_one: dict[sympy.Expr, ValueRanges] = {
             typing.cast("sympy.Expr", symbol): ValueRanges(1, int_oo)
-            for symbol in symbols
+            for info in self.block_sizes
+            if info.is_tile
+            for symbol in _to_sympy(info.var).free_symbols
         }
         return not symbols or any(
             not symbols.isdisjoint(guard.expr.free_symbols)

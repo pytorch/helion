@@ -4956,10 +4956,11 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         program's block (``out[tile.id, :] = y[tile]`` is right where the
         block is the row). A subscript pairs the block's lanes with other
         lanes (``dst[tile, tile, :]`` reaches the block against itself,
-        more of the statement at a larger block). A store has the block
-        where its region or its value has a whole dim (``out[1, :] =
-        y[tile]``, ``out[tile, :] = x[:, :]``), a shape only where the
-        block is that dim.
+        more of the statement at a larger block). A store's value, or the
+        mask of a load or store, has the block where the subscript's region
+        has a whole dim, or the other way round (``out[1, :] = y[tile]``,
+        ``out[tile, :] = x[:, :]``), a shape only where the block is that
+        dim.
 
         Tracing holds the block size to something
         (``CompileEnvironment.block_size_constrained_by_tracing``):

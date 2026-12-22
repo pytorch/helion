@@ -758,11 +758,13 @@ class MemoryOpFact(NamedTuple):
     #   blocks of an index tensor beside another index tensor, 0-d ones
     #   included (KNOWN_GAPS.md, tile-index-and-range-pair-by-block and
     #   index-tensor-of-several-dims-apart-from-another-index-tensor).
-    # - A block that a stored value and its region do not have at the same
-    #   dim: ``out[1, :] = y[tile]`` stores a block over a whole row, and
-    #   ``out[tile, :] = x[:, :]`` whole rows through a block (KNOWN_GAPS.md,
-    #   store-value-of-a-tiles-block-over-a-whole-dim). A value dim of one
-    #   element broadcasts, and is no such dim.
+    # - A block that the subscript's region and an operand that nothing
+    #   compares with it, the value of a store or the mask of a load or
+    #   store, do not have at the same dim: ``out[1, :] = y[tile]`` stores a
+    #   block over a whole row, and ``out[tile, :] = x[:, :]`` whole rows
+    #   through a block (KNOWN_GAPS.md,
+    #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
+    #   one element broadcasts, and is no such dim.
     relied_block_ids: tuple[int, ...] = ()
 
 

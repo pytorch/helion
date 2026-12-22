@@ -854,28 +854,66 @@ def _lane_block_ids(env: CompileEnvironment, subscript: object) -> list[int]:
 def _misplaced_block_ids(
     env: CompileEnvironment,
     region: Sequence[int | torch.SymInt],
-    value: Sequence[int | torch.SymInt],
+    operand: Sequence[int | torch.SymInt],
 ) -> set[int]:
-    """The blocks that a stored ``value`` and the ``region`` it is stored to,
-    each by its sizes, do not have at the same dim, counted from the last: a
-    block of the value where the region has another size or no dim, and a
-    block of the region where the value has another size than one."""
+    """The blocks that an ``operand`` of a load or store (a stored value, a
+    mask) and the ``region`` of the subscript, each by its sizes, do not have
+    at the same dim, counted from the last: a block of the operand where the
+    region has another size or no dim, and a block of the region where the
+    operand has another size than one."""
     misplaced: set[int] = set()
-    for offset in range(1, len(value) + 1):
-        value_size = value[-offset]
-        value_block = env.resolve_block_id(value_size)
+    for offset in range(1, len(operand) + 1):
+        operand_size = operand[-offset]
+        operand_block = env.resolve_block_id(operand_size)
         region_block = (
             env.resolve_block_id(region[-offset]) if offset <= len(region) else None
         )
-        if value_block != region_block and not (
-            isinstance(value_size, int) and value_size == 1
+        if operand_block != region_block and not (
+            isinstance(operand_size, int) and operand_size == 1
         ):
             misplaced.update(
                 block_id
-                for block_id in (value_block, region_block)
+                for block_id in (operand_block, region_block)
                 if block_id is not None
             )
     return misplaced
+
+
+def _relied_block_ids(
+    env: CompileEnvironment,
+    node: torch.fx.Node,
+    tensor: torch.Tensor,
+    index_list: torch.fx.node.Argument,
+    subscripts: Sequence[object],
+) -> tuple[int, ...]:
+    """``MemoryOpFact.relied_block_ids`` of the load or store ``node`` of
+    ``tensor[index_list]``, whose subscript entries on dims of the tensor are
+    ``subscripts`` (a placeholder of a rolled or nested graph resolved)."""
+    lanes = [block_id for k in subscripts for block_id in _lane_block_ids(env, k)]
+    index_tensors = [
+        k
+        for k in subscripts
+        if isinstance(k, torch.fx.Node) and isinstance(k.meta.get("val"), torch.Tensor)
+    ]
+    relied = {block_id for block_id in lanes if lanes.count(block_id) > 1}
+    if len(index_tensors) > 1:
+        relied.update(
+            block_id for k in index_tensors for block_id in _lane_block_ids(env, k)
+        )
+    # Nothing compares the value of a store or the mask of a load or store
+    # with the subscript's region.
+    is_load = node.target is hl.load
+    shapes = [
+        operand.meta["val"].shape
+        for operand in (node.args[2:3] if is_load else node.args[2:4])
+        if isinstance(operand, torch.fx.Node)
+        and isinstance(operand.meta.get("val"), torch.Tensor)
+    ]
+    if shapes:
+        region = _indexed_region_sizes(env, tensor, index_list, new_axes=True)
+        for shape in shapes:
+            relied |= _misplaced_block_ids(env, region, shape)
+    return tuple(sorted(relied))
 
 
 def _slice_run(
@@ -2208,38 +2246,9 @@ class DeviceIRAnalysis:
                         for dim, k in dim_subscripts(fake.ndim, index_list)
                     ]
                     subscripts = [k for _, k in addressed]
-                    lanes = [
-                        block_id
-                        for k in subscripts
-                        for block_id in _lane_block_ids(env, k)
-                    ]
-                    index_tensors = [
-                        k
-                        for k in subscripts
-                        if isinstance(k, torch.fx.Node)
-                        and isinstance(k.meta.get("val"), torch.Tensor)
-                    ]
-                    relied = {b for b in lanes if lanes.count(b) > 1}
-                    if len(index_tensors) > 1:
-                        relied.update(
-                            block_id
-                            for k in index_tensors
-                            for block_id in _lane_block_ids(env, k)
-                        )
-                    stored = (
-                        node.args[2].meta.get("val")
-                        if not is_load
-                        and len(node.args) > 2
-                        and isinstance(node.args[2], torch.fx.Node)
-                        else None
+                    relied_block_ids = _relied_block_ids(
+                        env, node, fake, index_list, subscripts
                     )
-                    if isinstance(stored, torch.Tensor):
-                        relied |= _misplaced_block_ids(
-                            env,
-                            _indexed_region_sizes(env, fake, index_list, new_axes=True),
-                            stored.shape,
-                        )
-                    relied_block_ids = tuple(sorted(relied))
                     if any(_is_gather_subscript(env, k) for k in subscripts):
                         gather_numel = _numel_at_unit_tiles(
                             env, _indexed_region_sizes(env, fake, index_list)
