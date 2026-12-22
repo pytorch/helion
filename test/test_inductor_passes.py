@@ -2724,7 +2724,9 @@ class TestEmulatePrecisionCasts(TestCase):
 
 
 class TestMixOrderPartialsSum(TestCase):
-    """HelionKernel.mix_order_partial_finishes(): a mix-order reduction's sum
+    """Mix-order fusion and the partials it emits.
+
+    HelionKernel.mix_order_partial_finishes(): a mix-order reduction's sum
     over x reduces its workspace partials in a Helion kernel of its own, not
     with the wrapper's torch.sum, when its kernels are searched."""
 
@@ -2769,6 +2771,24 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertIn("for tile_r in hl.tile(128):", searched)
         self.assertIn("for tile_x in hl.tile(512):", searched)
         self.assertIn("dtype=torch.float64", searched)
+
+    def test_mix_order_extension_with_prologue(self):
+        # The first two sums form a pair. Adding the sum of y to the
+        # workspace would emit y = g * w as an epilogue after its use.
+        # A strided w exercises a broadcast over both reduced dims.
+        def fn(x, g, w):
+            y = g * w
+            return x.sum(-1), (x * g).sum((0, 1)), y, y.sum((0, 1))
+
+        x, g = (cuda_tensor(8, 1024, 641, dtype=torch.bfloat16) for _ in range(2))
+        w = cuda_tensor(1282, dtype=torch.bfloat16)[::2]
+        sources = helion_sources(fn, x, g, w, **{"triton.mix_order_reduction": True})
+        (pair,) = [source for source in sources if "ws[" in source]
+        self.assertIn("ws[0, tile_y, :]", pair)
+        self.assertNotIn("ws[1,", pair)
+        self.assertTrue(
+            any(" * " in s and "torch.sum" in s for s in sources if s != pair)
+        )
 
     def test_unsearched_kernels_keep_torch_sum(self):
         # Unsearched (autotune effort none), or on a PyTorch whose mix-order
