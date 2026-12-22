@@ -315,6 +315,16 @@ def test_sm103_flash_target_policy() -> None:
     assert policy.causal_policy(256) is None
 
 
+def test_sm107_flash_target_has_row_reduction_without_sm103_tuning() -> None:
+    policy = get_flash_target_policy((10, 7))
+    assert policy.hardware.supports_tmem_row_reduce
+    assert not policy.hardware.supports_packed_f16x2_exp2
+    for tuning in policy.tunings:
+        assert tuning.tmem_row_reduce_min_kv is None
+        assert not tuning.dense_policies
+        assert not tuning.causal_policies
+
+
 @pytest.mark.parametrize("capability", [None, (10, 0), (999, 999)])
 def test_unknown_and_b200_flash_target_policy_is_generic(
     capability: tuple[int, int] | None,

@@ -61,6 +61,7 @@ def _spec(
     capability: tuple[int, int] | None = (10, 3),
     standard_output: bool = True,
     score_compatible: bool | None = None,
+    causal_resident_compatible: bool = False,
 ) -> ConfigSpec:
     spec = ConfigSpec(
         backend=CuteBackend(),
@@ -81,6 +82,7 @@ def _spec(
         standard_dense_output=not causal and standard_output,
         standard_causal_output=causal and standard_output,
         tmem_rowmax_compatible=score_compatible,
+        causal_resident_compatible=causal_resident_compatible,
     )
     return spec
 
@@ -90,6 +92,7 @@ def _source(
     head_dim: int = 128,
     num_kv: int = 64,
     dtype: torch.dtype = torch.float16,
+    capability: tuple[int, int] = (10, 3),
     causal: bool = False,
     rowmax: str = "tmem",
     has_lse: bool = False,
@@ -112,7 +115,7 @@ def _source(
         standard_dense_output=not causal and not has_lse,
         standard_causal_output=causal and not has_lse,
         tmem_rowmax_compatible=True,
-        target_device_capability=(10, 3),
+        target_device_capability=capability,
         fast_math=fast_math,
     )
     body = cute_flash.emit_flash_fa4_device_body(
@@ -126,7 +129,7 @@ def _source(
         has_lse=has_lse,
         io_dtype="cutlass.Float16" if dtype is torch.float16 else "cutlass.BFloat16",
         score_plan=(causal_score_plan if causal else dense_score_plan)(head_dim),
-        target_device_capability=(10, 3),
+        target_device_capability=capability,
     )
     return config, ast.unparse(ast.Module(body=body, type_ignores=[]))
 
@@ -155,7 +158,61 @@ def test_rowmax_choices_are_length_invariant_and_round_trip(
             assert generation.unflatten(flat) == config
 
 
-@pytest.mark.parametrize("capability", (None, (9, 0), (10, 0), (12, 0)))
+@pytest.mark.parametrize("causal", (False, True))
+def test_sm107_rowmax_search_and_codegen(causal: bool) -> None:
+    spec = _spec(128, 32, dtype=torch.bfloat16, causal=causal, capability=(10, 7))
+    key = cute_flash.FLASH_ROWMAX_KEY
+    assert spec.default_config().config[key] == "software"
+    assert _cute_flash_autotune_fragments(spec)[key].search_values() == [
+        "software",
+        "tmem",
+    ]
+    software_only = _spec(
+        128,
+        32,
+        dtype=torch.bfloat16,
+        causal=causal,
+        capability=(10, 7),
+        score_compatible=False,
+    )
+    assert _cute_flash_autotune_fragments(software_only)[key].search_values() == [
+        "software"
+    ]
+    assert spec.cache_fingerprint_hash() != software_only.cache_fingerprint_hash()
+    cfg, source = _source(
+        dtype=torch.bfloat16, num_kv=32, causal=causal, capability=(10, 7)
+    )
+    assert cfg.rowmax == "tmem"
+    assert "LdRed32x32bOp" in source
+    assert "disc_rowmax_ldred" in source
+    if causal:
+        assert re.search(r"fa4_disc_rowmax_causal(_store)?_balanced", source)
+
+
+@pytest.mark.parametrize(
+    ("causal", "family", "lowering"),
+    ((False, "fa4_2cta", "resident_value_graph"), (True, "fa4", "resident_stateful")),
+)
+def test_sm107_seeds_joint_resident_rowmax(
+    causal: bool, family: str, lowering: str
+) -> None:
+    spec = _spec(
+        128,
+        32,
+        dtype=torch.bfloat16,
+        causal=causal,
+        capability=(10, 7),
+        causal_resident_compatible=causal,
+    )
+    assert any(
+        seed.config.get(cute_flash.FLASH_PIPELINE_FAMILY_KEY) == family
+        and seed.config.get(cute_flash.FLASH_SOFTMAX_LOWERING_KEY) == lowering
+        and seed.config.get(cute_flash.FLASH_ROWMAX_KEY) == "tmem"
+        for seed in spec.autotune_seed_configs()
+    )
+
+
+@pytest.mark.parametrize("capability", (None, (9, 0), (10, 0), (10, 6), (12, 0)))
 def test_rowmax_unsupported_target_is_canonical_and_not_pinnable(
     capability: tuple[int, int] | None,
 ) -> None:
