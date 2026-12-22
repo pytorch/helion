@@ -2448,6 +2448,10 @@ MISTRAL5_FLASH_MKS = (
     "m5f_attn_front_tp4",
     "m5f_attn_out_tp4",
     "m5f_moe_tail_tp4",
+    "m5f_sgdp_routed_tp4",
+    "m5f_sattn_dense_tp4",
+    "m5f_attn_front_routed_tp4",
+    "m5f_attn_out_experts_tp4",
 )
 
 
@@ -2458,7 +2462,8 @@ MISTRAL5_FLASH_MKS = (
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("name", MISTRAL5_FLASH_MKS)
 def test_mistral5_flash_megakernels_check_on_one_gpu(name: str) -> None:
-    # Each check compares the MK with its torch reference at 1/2/4/8 requests.
+    # Each check compares the MK with its torch reference at 1/2/4/8 requests
+    # (the routed MKs also with FlashInfer's experts when it is importable).
     # SIM_WORLD=4: one rank runs rank 0's shard of the TP4 layer.
     if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("needs an SM100-family GPU (B200 or GB300)")
