@@ -1,12 +1,12 @@
 """Code shape of the ``cute_pdl`` knob (programmatic dependent launch).
 
-Knob on: the module tags the kernel with ``_helion_cute_use_pdl = True`` for
-the launcher and the kernel executes ``cute.arch.griddepcontrol_wait()``
-ahead of its first memory access; nothing else changes.  Passes that run
-after the wait is spliced in may hoist register allocations above it, so the
-invariant is "no load, store, atomic or bulk copy ahead of the wait, and no
-release of the dependents", not "the wait is the first statement".  Knob off
-(the default): neither line appears.  The knob-on kernel also releases its
+When the knob applies, the module tags the kernel with
+``_helion_cute_use_pdl = True`` for the launcher and the kernel executes
+``cute.arch.griddepcontrol_wait()`` ahead of dependent loads. Later passes
+may hoist register allocations above the wait. Loads, stores, atomics
+and bulk copies that depend on the preceding grid must follow it. With
+the knob off, the generic launcher adds neither the flag nor the wait.
+The kernel with the knob on also releases its
 own dependents (``cute_pdl_release``): right after the wait (``entry``, so
 the next kernel of a sequence launches early too) or after the body's last
 statement (``exit``); ``none`` leaves the implicit trigger at grid
@@ -23,8 +23,11 @@ against the SM count times the CTAs an SM holds (from the launch block, or
 ``cute_min_blocks_per_mp`` when set).  The kernels that already
 take part in dependent launch (the fission producer that releases its
 dependents at entry, the tcgen05 consumer with its role-local wait) are
-covered in ``test_cute_materialized_pdl.py`` and ``test_cute_tcgen05_pdl.py``;
-the GPU semantics are checked at the end of this module.
+covered in ``test_cute_materialized_pdl.py`` and ``test_cute_tcgen05_pdl.py``.
+Single-token rank-1 recurrence schedules, including the split schedule,
+keep stream order for their noncoherent loads. Explicit PDL markers
+select ordinary lowering instead. The GPU tests are at the end
+of this module.
 """
 
 from __future__ import annotations
@@ -69,6 +72,10 @@ from helion._testing.cute_pdl import attribute_only_control as _attribute_only_c
 from helion._testing.cute_pdl import kernel_definition as _kernel_def
 from helion._testing.cute_pdl import produce as _produce
 from helion._testing.cute_pdl import triton_kernels as _tk
+from helion._testing.cute_single_token_rank1 import fast_single_rank1
+from helion._testing.cute_single_token_rank1 import single_rank1_config
+from helion._testing.cute_single_token_rank1 import single_rank1_inputs
+from helion._testing.cute_source import transform_kernel
 from helion._testing.cute_vloop_sink_kernels import (
     COLUMN_SUM_SINK_CONFIG as _COLUMN_SUM,
 )
@@ -385,6 +392,33 @@ def _without_dependent_launch(code: str) -> str:
             factory.func.attr = _ZEROS_OF_EMPTY[factory.func.attr]
         host.body = body
     return ast.unparse(module)
+
+
+def test_rank1_noncoherent_loads_need_an_ordered_grid() -> None:
+    class WaitAtEntry(ast.NodeTransformer):
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+            node.body[:0] = ast.parse("hl.pdl_launch_dependents()\nhl.pdl_wait()").body
+            return node
+
+    explicit = transform_kernel(
+        fast_single_rank1,
+        WaitAtEntry(),
+        name="rank1_with_pdl",
+        filename="<rank1 with explicit PDL>",
+        namespace=fast_single_rank1.fn.__globals__,
+        static_shapes=False,
+        fast_math=True,
+    )
+    with cpu_render_target(capability=(10, 3), fake_device_sm_count=152):
+        args = (*single_rank1_inputs(), 1.0e-6, True, 1, False)
+        config = single_rank1_config()
+        config.config["cute_pdl"] = True
+        automatic = cpu_bind(fast_single_rank1, args).to_code(config)
+        required = cpu_bind(explicit, args).to_code(single_rank1_config())
+    assert "_cute_rank1_load_i32_nc(" in automatic
+    assert _ATTRIBUTE not in automatic
+    assert _WAIT in required and _ATTRIBUTE in required
+    assert "_cute_rank1_load_i32_nc(" not in required
 
 
 def test_the_column_sum_waits_before_its_first_global_access(cpu_only: None) -> None:

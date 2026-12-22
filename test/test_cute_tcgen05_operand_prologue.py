@@ -2936,7 +2936,12 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             self.assertEqual([s.config["block_sizes"][1] for s in sg_seeds], [4, 8, 2])
             code1 = bk1.to_code(sg_seeds[0])
             ast.parse(code1)
-            self.assertIn("load_nc_l2_evict_first_32b as _cute_simt_gemv_ld_w", code1)
+            self.assertIn("griddepcontrol_wait()", code1)
+            self.assertIn("load_v32b_l1_l2_evict_first as _cute_simt_gemv_ld_w", code1)
+            ordered = bk1.to_code(
+                helion.Config.from_dict({**sg_seeds[0].config, "cute_pdl": False})
+            )
+            self.assertIn("load_nc_l2_evict_first_32b as _cute_simt_gemv_ld_w", ordered)
             self.assertIn("load_v16b_l1_l2_evict_last as _cute_simt_gemv_ld_x", code1)
             self.assertIn("round_f32x2_to_bf16_f32x2 as _cute_simt_gemv_round2", code1)
             self.assertIn("bf16x4_to_f32x4 as _cute_simt_gemv_unpack4", code1)
@@ -2986,7 +2991,7 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             code1_a16 = bk1_a16.to_code(s1_a16)
             ast.parse(code1_a16)
             self.assertIn(
-                "load_nc_l2_evict_first_16b as _cute_simt_gemv_ld_w", code1_a16
+                "load_v16b_l1_l2_evict_first as _cute_simt_gemv_ld_w", code1_a16
             )
             self.assertIn(
                 "load_v8b_l1_l2_evict_last as _cute_simt_gemv_ld_x", code1_a16
@@ -3074,6 +3079,10 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             self.assertEqual(s3.config["block_sizes"][0], 4)
             code3 = bk3.to_code(s3)
             ast.parse(code3)
+            self.assertIn("griddepcontrol_wait()", code3)
+            self.assertIn(
+                "load_v16b_l1_l2_evict_first as _cute_simt_gemv_ld16_evict_first", code3
+            )
             self.assertIn("_gv_wv1 = _cute_simt_gemv_ld16_evict_first", code3)
             self.assertIn("block=(32, 4, 1)", code3)
 
@@ -3099,7 +3108,7 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
             ast.parse(code_col)
             self.assertIn("w.layout.stride[1]", code_col)
             self.assertIn(
-                "load_nc_l2_evict_first_16b as _cute_simt_gemv_ld_w", code_col
+                "load_v16b_l1_l2_evict_first as _cute_simt_gemv_ld_w", code_col
             )
             self.assertIn("load_v8b_l1_l2_evict_last as _cute_simt_gemv_ld_x", code_col)
             self.assertIn("block=(32, 8, 1)", code_col)

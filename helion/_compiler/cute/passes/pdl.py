@@ -873,7 +873,10 @@ def pdl_applies(fn: DeviceFunction) -> bool:
     after this function runs, so ``_stage_config`` keeps the knob away from
     it.  ``griddepcontrol`` needs sm_90, so older targets are left
     alone as well, and so are kernels a whole-root plan replaces
-    (``whole_root_host_call``).
+    (``whole_root_host_call``). The single-token rank-1 recurrence schedules,
+    including the split schedule, stay stream-ordered because their
+    noncoherent input loads can issue before the wait. Explicit PDL
+    markers exclude those schedules during planning.
     """
     env = CompileEnvironment.current()
     if fn.config.config.get("cute_pdl") is not True:
@@ -884,6 +887,16 @@ def pdl_applies(fn: DeviceFunction) -> bool:
     if whole_root_host_call(fn):
         # A whole-root plan's host entry replaces the kernel's launch: the generic kernel never runs, and the
         # plan places its own wait and release (its wrapper's ``pdl``).
+        return False
+    roots = fn.cute_state.root_plans
+    if (
+        roots.single_token_rank1_plan is not None
+        or roots.split_single_token_rank1_plan is not None
+    ):
+        # These schedules require noncoherent loads, including the index
+        # _cute_rank1_load_i32_nc(slots.iterator). The load can issue before
+        # griddepcontrol_wait() and select a stale slot. Keep the ordinary
+        # launch. Explicit waits already excluded these plans in pre_codegen.
         return False
     if fn.cute_state.tcgen05.pdl_entry_wait:
         # A tcgen05 kernel launched with ``use_pdl`` through its wrapper
