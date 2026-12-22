@@ -9291,45 +9291,35 @@ these labelled lines.
   represents the two operators, on every backend.
 - Pinned by: none.
 
-## aot-heuristic-discovery-reads-the-first-gpu
+## triton-launch-on-a-noncurrent-device
 
-- Area: heuristic discovery for AOT kernels (`helion.aot_kernel`, every
-  backend) on a machine whose GPUs differ in kind. The entries that
-  `pretuned_kernels/_example_kernel.py` builds look their file up for the
-  device of the kernel's tensors and are not affected.
-- What is wrong: Put `k`, an `aot_kernel` of one `hl.tile` loop, in `k.py`
-  beside `_helion_aot_k_cuda_sm90.py`, whose `autotune_k` returns
-  `block_sizes=[16]`, and `_helion_aot_k_cuda_sm100.py`, whose returns
-  `[32]` (`key_k` returns 0 in both), on a machine with an SM90 H100 at
-  ordinal 0 and an SM100 B200 at ordinal 1:
+- Area: the Triton default launcher in eager execution on a multi-GPU
+  host. The launch device can differ from the binding's target.
+- What is wrong: on two B200s with device 0 current, the following
+  raises `ValueError: Pointer argument cannot be accessed from Triton
+  (cpu tensor?)` on a cold call and after a successful warmup on
+  device 1. The same input works inside `with torch.cuda.device(x.device)`.
+  The device used for AOT heuristic selection does not change which
+  device the Triton driver launches on.
 
   ```python
+  @helion.kernel(autotune_effort="none", backend="triton")
+  def plus(x):
+      out = torch.empty_like(x)
+      for t in hl.tile(x.size(0)):
+          out[t] = x[t] + 1
+      return out
+
   x = torch.ones(64, device="cuda:1")
-  bound = k.bind((x,))
-  config = bound.settings.autotuner_fn(bound, (x,)).autotune()
-  print(config.config["block_sizes"])
+  plus(x)
   ```
 
-  This prints `[16]`, the H100's config, for a kernel on the B200. With
-  the two devices exchanged it prints `[32]`, the B200's config, for a
-  kernel on the H100. `find_heuristic_file`, the lookup behind the
-  kernel's binding key and its config, takes no device and reads
-  `get_hardware_info()`, the first GPU; the tuned-config cache names its
-  hardware in the same way. One device's kind was simulated through its
-  device properties (name and capability) on a machine of B200s: these
-  are reproduced selections, not measured kernel failures on mixed
-  hardware.
-- Since: reproduced on main at `a3a16f6c4`.
-- Why deferred: An AOT kernel loads one key function per process, before
-  a kernel is bound and without a device (`HeuristicKeyFunction`), and
-  the config lookup (`AOTAutotuneCache`) has to read the file that the
-  key came from: changing only the config lookup would pair one file's
-  key with another file's configs. A fix selects the model from the
-  device of a call's arguments in the key function, which runs before
-  binding for every AOT kernel, and gives the discovery cache a hardware
-  identity: without a structural policy its key names the kernel and the
-  data directory, not the hardware. End-to-end validation needs GPUs of two
-  kinds in one machine.
+- Since: reproduced with and without the AOT discovery change, including
+  on upstream main at `4cad43b53` with an ordinary kernel.
+- Why deferred: selecting a launch context changes the hot path for every
+  Triton kernel. The ordinary and cached launches, argument device
+  resolution, caller streams and explicit cross-device access must agree.
+  That needs its own correctness tests and timings on multiple GPUs.
 - Pinned by: none.
 
 ## indirect-memory-effects-in-inline-assembly

@@ -61,6 +61,7 @@ from ..runtime.structural_policy import StructuralPolicyError
 from ..runtime.structural_policy import bound_structural_policy
 from ..runtime.structural_policy import require_same_structural_policy
 from .aot_kernel import HeuristicKeyFunction
+from .aot_kernel import _aot_device
 from .aot_kernel import _flatten_key_value
 from .aot_kernel import extract_key_features
 from .aot_kernel import extract_shape_features
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing import Callable
 
+    from .._hardware import HardwareInfo
     from ..runtime.kernel import BoundKernel
     from ..runtime.structural_policy import StructuralPolicy
     from .aot_structural_export import GuardedCallKey
@@ -144,12 +146,28 @@ def get_aot_data_dir() -> Path:
 _heuristic_file_cache: dict[tuple[str, ...], Path | None] = {}
 
 
+def _hardware_for(device: torch.device | None) -> HardwareInfo:
+    return get_hardware_info() if device is None else get_hardware_info(device)
+
+
+def _check_training_target(device: torch.device | None) -> None:
+    # Collection, measurement, model generation and the runner use one
+    # hardware ID. Never write a partial run for another type of GPU.
+    if device is not None and _hardware_for(device) != get_hardware_info():
+        raise exc.InvalidAPIUsage(
+            "AOT collection and measurement require the same hardware as "
+            "the first visible GPU. Run the AOT runner separately for each "
+            "hardware type with the intended device visible first."
+        )
+
+
 def find_heuristic_file(
     kernel_source_file: str | Path,
     kernel_name: str | None = None,
     data_dir: Path | None = None,
     *,
     policy: StructuralPolicy | None = None,
+    device: torch.device | None = None,
 ) -> Path | None:
     """
     Find the heuristic file for a kernel.
@@ -165,8 +183,8 @@ def find_heuristic_file(
 
     The answer is kept until ``clear_heuristic_cache()``. Without a
     structural policy it is kept by the kernel, which is its source file
-    and its name, and by the data directory: the kernels of a source file,
-    and kernels with tuning data in two directories, each find their own.
+    and its name, the target hardware and the data directory. Kernels
+    sharing one source file can have distinct models on each target.
     Both callers name the data directory, the key function of an
     ``aot_kernel`` as its cache does, so a kernel's key and its config are
     one file's. They stay so once the data directory changes: the caches of
@@ -185,8 +203,8 @@ def find_heuristic_file(
     is searched in resolved as well, the source file's and
     ``HELION_HEURISTIC_DIR``: one that is relative, or a link, is looked up
     again once it names another directory. Without a policy the key holds
-    the source file as the kernel's code names it, and neither that
-    variable nor the hardware. Like the files on disk, these are as the
+    the source file as the kernel's code names it and omits that
+    variable. Like the files on disk, these are as the
     first lookup of a key found them: the answer stays the file in the
     directory they named then.
 
@@ -194,6 +212,7 @@ def find_heuristic_file(
         kernel_source_file: Path to the kernel's source file
         kernel_name: Optional kernel name for fallback lookup
         data_dir: Optional AOT data directory for fallback lookup
+        device: Accelerator of the call, if known
 
     Returns:
         Path to heuristic file, in its resolved directory, if found, None
@@ -202,6 +221,7 @@ def find_heuristic_file(
     if data_dir is not None:
         data_dir = data_dir.resolve()
     heuristic_dir = os.environ.get(HEURISTIC_DIR_ENV)
+    hw = _hardware_for(device)
     cache_key: tuple[str, ...] = (
         str(kernel_source_file),
         kernel_name or "",
@@ -216,15 +236,14 @@ def find_heuristic_file(
             str(Path(kernel_source_file).parent.resolve()),
             str(data_dir),
             "" if heuristic_dir is None else str(Path(heuristic_dir).resolve()),
-            get_hardware_info().hardware_id,
             policy.identity(),
         )
+    cache_key = (*cache_key, hw.hardware_id, hw.compute_capability)
     if cache_key in _heuristic_file_cache:
         return _heuristic_file_cache[cache_key]
 
     source_path = Path(kernel_source_file)
     base_name = source_path.stem
-    hw = get_hardware_info()
     compatible_computes = hw.get_compatible_compute_ids()
 
     candidates: list[Path] = []
@@ -500,7 +519,20 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self.args = self.kernel.kernel.normalize_args(*self.args)
         self.mode = get_aot_mode()
         self._hold_to_exported_code(self.kernel)
-        self.hardware_id = get_hardware_info().hardware_id
+        # Pin indexless arguments to the device current at construction,
+        # keeping file selection consistent with the tuning data's name.
+        anchor = (
+            self.args.cases[0][1]
+            if isinstance(self.args, _MultiShapeAutotuneArgs)
+            else self.args
+        )
+        self._model_device = _aot_device(anchor)
+        if self.mode in ("collect", "measure"):
+            _check_training_target(self._model_device)
+            if isinstance(self.args, _MultiShapeAutotuneArgs):
+                for _, case in self.args.cases[1:]:
+                    _check_training_target(_aot_device(case))
+        self.hardware_id = _hardware_for(self._model_device).hardware_id
         self.data_dir = get_aot_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._tuned_configs: dict[str, list[TunedConfig]] = self._load_tuned_configs()
@@ -700,8 +732,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
         config: Config,
         timing_ms: float,
         shape_features: dict[str, Any],
+        *,
+        pending: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Save a measurement to CSV."""
+        """Serialize a measurement without retaining the input tensors."""
         policy = bound_structural_policy(self.kernel)
         config_hash = measurement_config_hash(config, policy)
         row = {
@@ -713,12 +747,20 @@ class AOTAutotuneCache(AutotuneCacheBase):
             "timing_ms": timing_ms,
             **measurement_metadata(policy),
         }
+        if pending is not None:
+            pending.append(row)
+        else:
+            self._append_measurements([row])
+
+    def _append_measurements(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
         file_exists = self._measurements_file.exists()
         with open(self._measurements_file, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=row.keys())
+            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
             if not file_exists:
                 writer.writeheader()
-            writer.writerow(row)
+            writer.writerows(rows)
 
     def _create_shape_key(self) -> ShapeKey:
         """Create a shape key for the current kernel invocation."""
@@ -1127,17 +1169,16 @@ class AOTAutotuneCache(AutotuneCacheBase):
         kernel = self.kernel.kernel
         policy = bound_structural_policy(self.kernel)
         key_fn = kernel._key_fn
-        if (
-            policy is None
-            and isinstance(key_fn, HeuristicKeyFunction)
-            and key_fn.heuristic_file is not None
-        ):
-            return key_fn.heuristic_file
+        device = self._model_device
+        if policy is None and isinstance(key_fn, HeuristicKeyFunction):
+            if (path := key_fn._file_for(device)) is not None:
+                return path
         return find_heuristic_file(
             kernel.__code__.co_filename,
             kernel_name=kernel.name,
             data_dir=self.data_dir,
             policy=policy,
+            device=device,
         )
 
     def _get_heuristic_config(
@@ -2115,6 +2156,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
         count = 0
         for i, input_args in enumerate(self._collect_fn()):
+            _check_training_target(_aot_device(input_args))
             print(
                 f"[AOT collect_fn] Tuning shape {i + 1}...",
                 file=sys.stderr,
@@ -2148,8 +2190,13 @@ class AOTAutotuneCache(AutotuneCacheBase):
             file=sys.stderr,
         )
 
+        # A CSV's existence suppresses later measurement passes. Publish
+        # only after all inputs have passed the target check, including
+        # when a streaming callback fails after yielding valid inputs.
+        pending: list[dict[str, Any]] = []
         count = 0
         for i, input_args in enumerate(self._measure_fn()):
+            _check_training_target(_aot_device(input_args))
             print(
                 f"[AOT measure_fn] Measuring shape {i + 1}...",
                 file=sys.stderr,
@@ -2188,10 +2235,12 @@ class AOTAutotuneCache(AutotuneCacheBase):
                         config=config,
                         timing_ms=timing,
                         shape_features=shape_features,
+                        pending=pending,
                     )
                 except Exception as e:
                     log.debug(f"Failed to measure config {config}: {e}")
 
+        self._append_measurements(pending)
         print(
             f"[AOT measure_fn] Completed {count} shapes! "
             f"Results saved to {self._measurements_file}",
@@ -2206,17 +2255,21 @@ class AOTAutotuneCache(AutotuneCacheBase):
         # Mark done FIRST to prevent recursive calls when we invoke the kernel
         self.kernel.kernel._aot_workflow_done = True  # type: ignore[attr-defined]
 
-        if self.mode == "collect" and self._collect_fn is not None:
-            self._run_collect_fn_workflow()
-            if self._measure_fn is not None:
-                # One-shot: run measure immediately after collect
-                self._run_measure_fn_workflow()
+        try:
+            if self.mode == "collect" and self._collect_fn is not None:
+                self._run_collect_fn_workflow()
+                if self._measure_fn is not None:
+                    # One-shot: run measure immediately after collect
+                    self._run_measure_fn_workflow()
 
-        elif self.mode == "measure" and self._measure_fn is not None:
-            # Only run if measurements don't already exist (avoids duplicate work
-            # when runner calls measure phase after one-shot collect already ran it)
-            if not self._measurements_file.exists():
-                self._run_measure_fn_workflow()
+            elif self.mode == "measure" and self._measure_fn is not None:
+                # Only run if measurements don't already exist (avoids duplicate work
+                # when runner calls measure phase after one-shot collect already ran it)
+                if not self._measurements_file.exists():
+                    self._run_measure_fn_workflow()
+        except BaseException:
+            self.kernel.kernel._aot_workflow_done = False  # type: ignore[attr-defined]
+            raise
 
     def autotune(self, *, skip_cache: bool = False) -> Config:
         """Perform autotuning based on current mode."""

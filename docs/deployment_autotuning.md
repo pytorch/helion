@@ -1419,12 +1419,22 @@ a kernel's cache key and its config come from one file:
    device or compute capability, so keep it to the hardware it was
    tuned on.
 
-An `aot_kernel` reads its key function once, at its first call, and
-keeps the file it read it from: the bindings it makes later select their
-configs from that file, also when `HELION_AOT_DATA_DIR` or the working
-directory has changed since.  A kernel with a CuTe structural policy
-keeps its key function in the same way, but looks its model file up for
-each binding.
+An `aot_kernel` uses the device of the call's arguments to choose a
+heuristic. It remembers the AOT mode of its first call and reads the key
+function once per hardware ID and compute capability. Two GPUs of the
+same model share the file even if `HELION_AOT_DATA_DIR` or the working
+directory changes between calls. Distinct hardware targets keep separate
+bindings even when their selectors return the same config index.
+A kernel with a CuTe structural policy keeps its key function in the
+same way but looks up its model file for each binding.
+
+Collection and measurement produce a run for the hardware of the first
+visible GPU. Use the same type of GPU for every benchmark and every
+input yielded by `collect_fn` or `measure_fn` in that run. Helion rejects
+inputs targeting other GPU types in these modes. For a mixed CUDA host,
+launch the runner separately for each target, setting
+`CUDA_VISIBLE_DEVICES` before starting the runner. For example, setting
+`CUDA_VISIBLE_DEVICES=1` makes physical GPU 1 the run's visible GPU 0.
 
 If no file is found, the cache falls back to the kernel's default
 config and prints a one-time warning naming the AOT runner.

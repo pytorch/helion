@@ -5318,6 +5318,14 @@ class Kernel(Generic[_R]):
                     # its error again as it is.
                     setattr(error, _KEY_FUNCTION_ERROR, True)
                     raise
+            # Equal selector indices in different AOT models need not
+            # select the same config, even at equal compute capabilities.
+            from ..autotuner.aot_kernel import HeuristicKeyFunction
+
+            if isinstance(self._key_fn, HeuristicKeyFunction):
+                target = self._key_fn._binding_target(args)
+                if target is not None:
+                    result.append(("aot_target", target))
             return (
                 *result,
                 device_type,

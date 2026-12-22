@@ -37,6 +37,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
 from helion import exc
@@ -51,6 +52,7 @@ from helion._testing import cpu_render_target
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
+from helion._testing import patch_target_facts
 from helion._testing import skipIfRefEager
 from helion._testing.aot_export_scenarios import HELD_A
 from helion._testing.aot_export_scenarios import HELD_B
@@ -176,6 +178,217 @@ def test_aot_config_that_the_binding_refuses_falls_back() -> None:
                     with pytest.raises(exc.InvalidConfig, match="tcgen05"):
                         bound.config_spec.normalized_config(stored)
                     assert selected == bound.config_spec.default_config()
+
+
+def _target_kernel(tmp_path: Path) -> helion.Kernel:
+    source = tmp_path / "source.py"
+    source.write_text(
+        "import torch\n"
+        "import helion.language as hl\n"
+        "def demo(x: torch.Tensor) -> torch.Tensor:\n"
+        "    out = torch.empty_like(x)\n"
+        "    for tile in hl.tile(x.size(0)):\n"
+        "        out[tile] = x[tile] + 1\n"
+        "    return out\n"
+    )
+    with patch.dict(sys.modules):
+        return helion.aot_kernel(load_generated_module(source).demo, backend="triton")
+
+
+@onlyBackends(["triton", "cute"])
+def test_aot_key_falls_back_without_device_properties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    with cpu_render_target():
+        kernel = _target_kernel(tmp_path)
+        with FakeTensorMode():
+            x = torch.empty(64, device=torch.device("cuda:0"))
+        # A previous CPU render may have cached simulated CUDA properties.
+        get_hardware_info.cache_clear()
+        try:
+            assert kernel._key_fn(x) == aot_key(x)
+        finally:
+            get_hardware_info.cache_clear()
+
+        # A render without a GPU cannot pin a model for a later launch.
+        (tmp_path / "heuristic_demo.py").write_text(
+            "def key_demo(*args): return 7\n"
+            "def autotune_demo(*args): return {'block_sizes': [16]}\n"
+        )
+        hardware = HardwareInfo("cuda", "B200", "13.0", "sm100")
+        with patch.object(aot_cache_module, "get_hardware_info", return_value=hardware):
+            assert kernel._key_fn(x) == 7
+
+
+@pytest.mark.parametrize("mode", ["collect", "measure"])
+@onlyBackends(["triton", "cute"])
+def test_aot_training_rejects_mixed_hardware_including_callbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", mode)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    primary = HardwareInfo("cuda", "B200", "13.0", "sm100")
+    other = HardwareInfo("cuda", "B100", "13.0", "sm100")
+    monkeypatch.setattr(
+        aot_cache_module,
+        "get_hardware_info",
+        lambda device=None: other if device == torch.device("cuda:1") else primary,
+    )
+    with (
+        cpu_render_target(),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+    ):
+        kernel = _target_kernel(tmp_path)
+        with FakeTensorMode():
+            x = torch.empty(64, device=torch.device("cuda:0"))
+            y = torch.empty(64, device=torch.device("cuda:1"))
+        bound = kernel.bind((x,))
+        with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+            AOTAutotuneCache(BaseSearch(bound, (y,)))
+        cache = AOTAutotuneCache(BaseSearch(bound, (x,)))
+        if mode == "collect":
+            cache._collect_fn = lambda: iter([(y,)])
+            with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+                cache._maybe_run_input_fn_workflows()
+            assert not kernel._aot_workflow_done
+            cache._collect_fn = lambda: iter([])
+
+        # A failure after the first timing must not leave a partial CSV
+        # that a retry will skip (measure) or append to (one-shot).
+        cache._measure_fn = lambda: iter([(x,), (y,)])
+        with (
+            patch.object(
+                cache,
+                "_get_all_configs_for_kernel",
+                return_value=[Config(block_sizes=[16])],
+            ),
+            patch.object(
+                type(bound), "compile_config", return_value=lambda *args: None
+            ),
+            patch("triton.testing.do_bench", return_value=1.25) as timer,
+        ):
+            with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+                cache._maybe_run_input_fn_workflows()
+            assert timer.call_count == 1
+            assert not kernel._aot_workflow_done
+            assert not cache._measurements_file.exists()
+            assert not cache._configs_file.exists()
+            cache._measure_fn = lambda: iter([(x,)])
+            cache._maybe_run_input_fn_workflows()
+            with cache._measurements_file.open() as rows:
+                assert len(list(csv.DictReader(rows))) == 1
+
+        # A warm binding alone cannot validate the next call. The
+        # two targets have the same compute capability.
+        with patch.object(type(bound), "__call__", return_value=x):
+            kernel(x)
+            with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+                kernel(y)
+
+
+@pytest.mark.parametrize("order", [(0, 1, 0), (1, 0, 1)])
+@onlyBackends(["triton", "cute"])
+def test_aot_key_and_config_follow_the_argument_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[int, ...]
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    devices = (torch.device("cuda:0"), torch.device("cuda:1"))
+    targets = {
+        devices[0]: HardwareInfo("cuda", "H100", "13.0", "sm90"),
+        devices[1]: HardwareInfo("cuda", "B200", "13.0", "sm100"),
+    }
+    monkeypatch.setattr(
+        aot_cache_module,
+        "get_hardware_info",
+        lambda device=None: targets[device or devices[0]],
+    )
+    kernel = _target_kernel(tmp_path)
+    for index, device in enumerate(devices):
+        path = (
+            tmp_path
+            / f"_helion_aot_source_cuda_{targets[device].compute_capability}.py"
+        )
+        path.write_text(
+            f"def key_demo(*args): return {index}\n"
+            f"def autotune_demo(*args): return {{'block_sizes': [{16 << index}]}}\n"
+        )
+
+    with (
+        patch.dict(aot_cache_module._heuristic_file_cache, clear=True),
+        patch.dict(HeuristicKeyFunction._key_fn_cache, clear=True),
+        patch.dict(AOTAutotuneCache._heuristic_modules, clear=True),
+        cpu_render_target(),
+    ):
+        with FakeTensorMode():
+            inputs = [torch.empty(64, device=device) for device in devices]
+        caches = []
+        for index in order:
+            x = inputs[index]
+            cap = (9 + index, 0)
+            with (
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch_target_facts(capability=cap),
+            ):
+                bound = kernel.bind((x,))
+                cache = AOTAutotuneCache(BaseSearch(bound, (x,)))
+            assert kernel._key_fn(x) == index
+            assert kernel._key_fn({"device": devices[index]}) == index
+            assert cache.hardware_id == targets[devices[index]].hardware_id
+            caches.append(cache)
+        # Select after all bindings exist, so a single last-loaded path
+        # cannot accidentally pair a key with the other model.
+        for cache, index in zip(caches, order, strict=True):
+            selected = cache._get_heuristic_config()
+            assert selected is not None and selected.block_sizes == [16 << index]
+
+
+@pytest.mark.parametrize("same_hardware", [True, False])
+@onlyBackends(["triton", "cute"])
+def test_aot_same_capability_preserves_model_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_hardware: bool
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    devices = (torch.device("cuda:0"), torch.device("cuda:1"))
+    first = HardwareInfo("cuda", "B200", "13.0", "sm100")
+    other = HardwareInfo("cuda", "B100", "13.0", "sm100")
+    targets = {devices[0]: first, devices[1]: first if same_hardware else other}
+    monkeypatch.setattr(
+        aot_cache_module,
+        "get_hardware_info",
+        lambda device=None: targets[device or devices[0]],
+    )
+    with (
+        patch.dict(aot_cache_module._heuristic_file_cache, clear=True),
+        patch.dict(HeuristicKeyFunction._key_fn_cache, clear=True),
+        patch.dict(AOTAutotuneCache._heuristic_modules, clear=True),
+        cpu_render_target(),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+    ):
+        kernel = _target_kernel(tmp_path)
+        with FakeTensorMode():
+            inputs = [torch.empty(64, device=device) for device in devices]
+        bound = []
+        for i, x in enumerate(inputs):
+            data = tmp_path / str(i)
+            data.mkdir()
+            monkeypatch.setenv("HELION_AOT_DATA_DIR", str(data))
+            (data / "heuristic_demo.py").write_text(
+                "def key_demo(*args): return 0\n"
+                f"def autotune_demo(*args): return {{'block_sizes': [{16 << i}]}}\n"
+            )
+            binding = kernel.bind((x,))
+            bound.append(binding)
+            cache = AOTAutotuneCache(BaseSearch(binding, (x,)))
+            selected = cache._get_heuristic_config()
+            assert selected is not None
+            assert selected.block_sizes == ([16] if same_hardware or i == 0 else [32])
+        assert (bound[0] is bound[1]) == same_hardware
 
 
 def test_future_cuda_arch_does_not_load_sm103_aot_fallback(tmp_path: Path) -> None:
@@ -1322,6 +1535,7 @@ def test_standalone_preserves_cute_launcher_import(tmp_path: Path) -> None:
 
 def _standalone_cache() -> AOTAutotuneCache:
     cache = object.__new__(AOTAutotuneCache)
+    cache._model_device = None
     # These legacy fixtures use a mocked code generator with no backend restrictions.
     cache._validate_bundle = Mock()
     cache._left_to_the_tuner = lambda config: config
