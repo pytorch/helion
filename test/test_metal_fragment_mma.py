@@ -2156,6 +2156,20 @@ class TestFragmentNax(unittest.TestCase):
                 self._close(cast("torch.Tensor", out), ref, tol=2e-2)
                 self._assert_nax(msl)
 
+    def test_4bit_misaligned_view_window(self) -> None:
+        """A 4-bit weight shifted by a non-16-byte storage offset
+        (``backing[1:].view_as(w)``) uses lane-order narrow-word array windows
+        and matches the float64 reference on M5 without misaligned vector UB."""
+        x, w, scales, biases = affine_args(4, 128, 8, 64, 512, DEVICE)
+        backing = torch.empty(w.numel() + 1, dtype=w.dtype, device=DEVICE)
+        backing[1:].view_as(w).copy_(w)
+        args = (x, backing[1:].view_as(w), scales, biases)
+        config = fragment_config([16, 16, 128], num_warps=4)
+        out, msl = _run(affine_mm_f16, args, config)
+        self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+        self._assert_nax(msl)
+        self.assertIn("const long _mbw0_x =", msl)
+
 
 class _TimedSearch(FiniteSearch):
     """A finite search that keeps its own measurements."""

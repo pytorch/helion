@@ -153,6 +153,15 @@ class _Stream:
 
 
 @dataclasses.dataclass(frozen=True)
+class _Single:
+    """A single word shifted right by its bit's offset (or constant ``shift``
+    when folded), for non-straddling packed codes such as 4-bit nibbles."""
+
+    load: _Load
+    shift: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class _Clamped:
     """A folded next word's index ``base + min(value, clamp)``: the word
     after the one at ``base + value - 1``."""
@@ -178,6 +187,7 @@ class Code:
     bit: Affine
     bits: int
     clamp: Affine | None
+    single_word: bool = False
 
 
 def _uncast(node: ast.expr) -> ast.expr:
@@ -402,7 +412,21 @@ class _Finder:
                     continue
                 if isinstance(value, _Word):
                     width = _WORDS[self.types[value.load.tensor]][0]
-                    return _Word(value.load, True) if bits == width else None
+                    if bits == width:
+                        return _Word(value.load, True)
+                    if (
+                        self.folded
+                        and bits < width
+                        and isinstance(value.load.index, _Floor)
+                        and _residues(
+                            value.load.index.bit, value.load.index.width, self.facts
+                        )
+                        == [0]
+                    ):
+                        return self._single_code(_Single(value.load, 0), bits)
+                    return None
+                if isinstance(value, _Single):
+                    return self._single_code(value, bits)
                 if isinstance(value, _Stream):
                     return self._code(value, bits)
             return None
@@ -441,6 +465,25 @@ class _Finder:
                 and _residues(left.lo.index.bit, left.lo.index.width, self.facts) == [0]
             ):
                 return _Stream(left, right.constant)
+            if (
+                isinstance(left, _Word)
+                and isinstance(right, _Rem)
+                and isinstance(left.load.index, _Floor)
+                and right.bit == left.load.index.bit
+                and right.width == left.load.index.width
+            ):
+                return _Single(left.load)
+            if (
+                self.folded
+                and isinstance(left, _Word)
+                and isinstance(right, Affine)
+                and right.constant is not None
+                and isinstance(left.load.index, _Floor)
+                and 0 <= right.constant < left.load.index.width
+                and _residues(left.load.index.bit, left.load.index.width, self.facts)
+                == [0]
+            ):
+                return _Single(left.load, right.constant)
             return None
         return None
 
@@ -463,6 +506,33 @@ class _Finder:
             _normal(bit),
             bits,
             None if hi.index.clamp is None else _normal(hi.index.clamp),
+        )
+
+    def _single_code(self, single: _Single, bits: int) -> Code | None:
+        lo = single.load
+        assert isinstance(lo.index, _Floor)
+        width, _, word = _WORDS[self.types[lo.tensor]]
+        if bits >= width:
+            return None
+        if single.shift is None:
+            residues = _residues(lo.index.bit, width, self.facts)
+            if not residues or max(residues) + bits > width:
+                return None
+            bit = lo.index.bit
+        else:
+            if single.shift + bits > width:
+                return None
+            bit = lo.index.bit + Affine.of(single.shift)
+        return Code(
+            "",
+            lo.tensor,
+            word,
+            width,
+            _normal(lo.index.base),
+            _normal(bit),
+            bits,
+            None,
+            single_word=True,
         )
 
 
@@ -522,8 +592,9 @@ def find_codes(
     fold over (``operand_elements.element_body``), which gains the facts of
     the floor terms in the codes; ``types`` holds the tensors' MSL element
     types.  A code whose bit position the fold reduced to a constant shift
-    isn't one, its loads already shared, unless ``folded``: a lane's run in
-    lane order (``fragment_mma._lane_order``), which an array window reads
+    (including single-word non-straddling codes such as 4-bit nibbles) is
+    matched when ``folded`` is set: a lane's run in lane order
+    (``fragment_mma._lane_order``), which an array window reads
     (:func:`_array_window`); its words' indices are then affine, its next
     word's clamped (``base + min(word + 1, clamp)``), and its shift a
     constant."""
@@ -604,6 +675,7 @@ def plan_windows(
                 code.bits,
                 code.row,
                 code.clamp,
+                code.single_word,
                 code.bit.terms,
             )
             runs.setdefault(key, []).append((e, code))
@@ -652,6 +724,11 @@ def _window(
     count = math.ceil((max(residues) + last + first.bits) / width)
     if count * width > _WINDOW_BITS:
         return _array_window(run, facts, name, first, offsets, hi)
+    if first.single_word:
+        # Single-word non-straddling codes (e.g. 4-bit) read one word each;
+        # packing <= 64 bits into a ulong adds shifts without reducing loads
+        # beyond hoisting, whereas > 64-bit runs benefit from _array_window.
+        return None
     # Fewer loads than the codes' own two each, in a ulong at most.
     if count >= 2 * len(run):
         return None
@@ -699,23 +776,35 @@ def _array_window(
     holding the last code's last bit, all inside the row: the facts prove
     that last bit inside it, and the row holds whole 32-bit words (the
     codes' clamp, the row's last word, ends one).  None where the offset
-    isn't fixed, the codes read their next word unclamped or may pass the
-    row's end, or the window wouldn't load fewer words than the codes do
-    (two each)."""
+    isn't fixed, straddling codes read their next word unclamped or may pass
+    the row's end, single-word codes do not cover exact whole 32-bit words from
+    offset 0, or the window wouldn't load fewer words than the codes do."""
     per = 32 // first.width
     residues = _residues(first.bit, 32, facts)
-    if residues is None or len(residues) != 1 or first.clamp is None:
-        return None
-    clamp = first.clamp.constant
-    if clamp is None or (clamp + 1) % per:
-        return None
-    last = max(offsets)
-    if hi is None or (hi + last + first.bits - 1) // first.width > clamp:
+    if residues is None or len(residues) != 1:
         return None
     (residue,) = residues
-    words = math.ceil((residue + last + first.bits) / 32)
-    if words >= 2 * len(run):
-        return None
+    last = max(offsets)
+    if first.single_word:
+        if residue != 0 or (last + first.bits) % 32 != 0:
+            return None
+        covered = {off // first.width for off in offsets}
+        if len(covered) < (last + first.bits) // first.width:
+            return None
+        words = (last + first.bits) // 32
+        if words >= len(run):
+            return None
+    else:
+        if first.clamp is None:
+            return None
+        clamp = first.clamp.constant
+        if clamp is None or (clamp + 1) % per:
+            return None
+        if hi is None or (hi + last + first.bits - 1) // first.width > clamp:
+            return None
+        words = math.ceil((residue + last + first.bits) / 32)
+        if words >= 2 * len(run):
+            return None
     return Window(
         name(),
         first,
@@ -740,10 +829,33 @@ def window_lines(window: Window, to_msl: Callable[[ast.expr], str]) -> list[str]
         per = 32 // first.width
         row = to_msl(render(first.row))
         pointer = f"const device {first.word}*"
+
+        # 64-bit bit/word arithmetic prevents int32 overflow on >= 256 MiB
+        # packed weights (where bit_index = word_index * width exceeds 2**31).
+        # Every variable name goes through to_msl(render(...)) so walker subs
+        # apply, and fractional coefficients keep exact division as render does.
+        def _render_long(aff: Affine) -> str:
+            parts_l: list[str] = []
+            for nm, c in aff.terms:
+                var = f"static_cast<long>({to_msl(render(Affine.term(nm)))})"
+                p, q = c.numerator, c.denominator
+                if q != 1:
+                    var = f"({var} / {q}L)"
+                if p == 1:
+                    parts_l.append(var)
+                elif p == -1:
+                    parts_l.append(f"(-{var})")
+                else:
+                    parts_l.append(f"({var} * {p}L)")
+            if aff.const:
+                assert aff.const.denominator == 1
+                parts_l.append(f"{int(aff.const)}L")
+            return " + ".join(parts_l) if parts_l else "0L"
+
         lines = [
-            f"const int {x} = {to_msl(render(first.bit))};",
+            f"const long {x} = {_render_long(first.bit)};",
             f"{pointer} {r} = ({pointer})({first.tensor}) + ({row});",
-            f"const int {w} = ({x} >> 5) * {per};",
+            f"const long {w} = ({x} >> 5) * {per};",
         ]
         for i in range(window.words):
             parts = [

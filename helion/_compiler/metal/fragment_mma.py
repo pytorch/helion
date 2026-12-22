@@ -2208,11 +2208,10 @@ def _lane_order(
     """Whether a 16x16-atom run whose sides are both laid out as A
     fragments takes lane order (:meth:`FragmentAtom.side_decls`, the sides
     ``lane_sides`` builds) rather than natural order (``sides``): where a
-    side's elements read packed codes that straddle words, whose bit
-    positions the fold leaves to each element in natural order
-    (``bit_windows.find_codes``), and in lane order a lane's codes of a row
-    over the steps take an array window of 32-bit words with constant
-    shifts (``bit_windows._array_window``); and no side is chained,
+    side's elements read packed sub-byte codes (straddling or single-word,
+    ``bit_windows.find_codes(..., folded=True)``) that in lane order form an
+    array window of 32-bit words with constant shifts
+    (``bit_windows._array_window``); and no side is chained,
     hoisted or a tile, which read their fragments in natural order (nor,
     :func:`_run_setup`, in a K loop that loads a tile ahead).  On an
     M5 Max the 5-bit 202048 x 6656 projection at 8 rows ([16, 16, 128] over
@@ -2226,15 +2225,15 @@ def _lane_order(
             or _side_tile(loop) is not None
         ):
             return False
-    straddling = []
+    packed = []
     for side, (loop, _, _, decls) in enumerate(sides):
         if not loop.body:
             continue
         body, env, element_facts = element_body(loop, decls, 0, 0, facts, tables, state)
-        if find_codes(body, env, element_facts, state.tensor_types):
-            straddling.append(side)
+        if find_codes(body, env, element_facts, state.tensor_types, True):
+            packed.append(side)
     atom = state_atom(state)
-    for side in straddling:
+    for side in packed:
         loop, _, count, decls = lane_sides()[side]
         codes: list[list[Code]] = []
         merged: dict[str, Fact] = {}
