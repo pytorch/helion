@@ -25,6 +25,7 @@ from torch.utils._sympy.value_ranges import ValueRanges
 import helion
 from helion._compat import requires_torch_version
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import skipIfFn
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
@@ -34,6 +35,7 @@ if not requires_torch_version("2.16"):
 
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import run_cpu_reference
 from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_sources
@@ -58,6 +60,29 @@ def features(numel: int) -> SIMDKernelFeatures:
 
 
 class TestIndexWidening(TestCase):
+    @skipUnlessBackends(["triton"])
+    def test_randn_and_randint_share_the_offset(self):
+        # The two helpers in one kernel take the same offset and separate seeds.
+        def fn(x):
+            return torch.randn_like(x) + torch.randint(3, x.shape, device=x.device)
+
+        (source,) = helion_sources(fn, cuda_tensor(17), backend="triton")
+        self.assertIn("randn(tmp0, tmp1)", source)
+        self.assertIn("randint64(tmp3, tmp1, 0, 3)", source)
+        # Run the imported helper on the wrapped int32 offsets directly
+        # instead of allocating more than 2**31 elements.
+        seed = torch.tensor(1234567890123)
+        offsets = torch.tensor([2**31 - 1, 2**31, 2**32 - 1])
+        with cpu_render_target():
+            module = PyCodeCache.load(source)
+            bound = cpu_bind(module.kernel, (seed, torch.tensor(1), torch.empty(17)))
+            torch.testing.assert_close(
+                run_cpu_reference(bound, module.randn, (seed, offsets.int())),
+                run_cpu_reference(bound, module.randn, (seed, offsets)),
+                atol=0,
+                rtol=0,
+            )
+
     def test_sum_without_values(self):
         # 2**30*x + 2**30*y + (2**30 + 1)*tmp0 prints its terms without the
         # value first: each fits int32, but their sum, taken in int32 before the

@@ -5,7 +5,22 @@ from __future__ import annotations
 
 import torch
 
+from ...language.random_ops import _philox_randn_from_seed_and_offset
 from ...language.random_ops import _philox_words
+
+
+def randn(seed: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+    """Inductor's tl.randn(seed, offset.to(tl.uint32)) draws a normal float32
+    from the first two words of Philox at the element's flat index. Use
+    Helion's Box-Muller transform with Inductor's explicit seed and counter:
+        tmp0 = in0[()]                          # seeds[i] (ops.load_seed)
+        tmp1 = (tile_x.index).to(torch.int32)
+        tmp2 = randn(tmp0, tmp1)
+    torch.randn inside the kernel would draw a new seed. Zero-extend the
+    counter as for HelionKernel.rand(). With seed 1234567890123, offset -1
+    sign-extended to int64 draws 0.4739 instead of 1.7454 at 2**32 - 1.
+    """
+    return _philox_randn_from_seed_and_offset(seed, offset.to(torch.int64) & 0xFFFFFFFF)
 
 
 def randint64(

@@ -923,6 +923,18 @@ class InductorBackendTestCase(TestCase):
         ):
             self.torch_compile(fn, fullgraph=True)(*args)
 
+    def check_randn(self, backend):
+        # Two seeds and two offset expressions: one for the transposed
+        # tensor and one for the noise broadcast over its first dimension.
+        def fn(x):
+            a = torch.randn_like(x, dtype=torch.float32)
+            b = torch.randn(x.size(-1), device=x.device)
+            return x + a + b
+
+        x = torch.randn(127, 29, device=DEVICE, dtype=torch.bfloat16).t()
+        expected = self.stock_inductor(fn, x)
+        self.compile(fn, x, expected=expected, tol=1e-6, backend=backend)
+
     def check_randint(self, backend):
         # Stock Inductor's integers, bit for bit (rng.randint64()): ranges of
         # 2 (a random sign or channel swap) and 44100 (a random shift), the
@@ -3967,6 +3979,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         self.assertIn('cute_rng_stream="word0"', source)
 
+    def test_randn(self):
+        self.check_randn("cute")
+
     def test_randint(self):
         self.check_randint("cute")
 
@@ -4008,6 +4023,9 @@ def repeat_kv_case():
 @onlyBackends(["triton"])
 @instantiate_parametrized_tests
 class TestInductorBackend(InductorBackendTestCase):
+    def test_randn(self):
+        self.check_randn("triton")
+
     def test_randint(self):
         self.check_randint("triton")
 
@@ -6811,13 +6829,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         x = torch.zeros(1, device=DEVICE)
         self.compile(fn, x, expected=self.stock_inductor(fn, x))
 
-    # One case per name that unsupported() and HelionScheduling report (9 > 8:
-    # each is a separate check); test_gather_unsupported has the index ones.
+    # One case per name that unsupported() and HelionScheduling report.
+    # test_gather_unsupported has the index ones.
     @parametrize(
         "case",
         [
             "xor_sum",
-            "randn",
             "dynamic",
             "strict_reduction",
             "batch_invariant",
@@ -6836,8 +6853,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             # The one reduction type of Inductor's that Helion kernels lack.
             fn = lambda x: torch.ops.prims.xor_sum(x, [1])  # noqa: E731
             args = [torch.randint(0, 100, (64, 100), device=DEVICE, dtype=torch.int32)]
-        elif case == "randn":
-            fn = lambda x: x + torch.randn_like(x)  # noqa: E731
         elif case == "dynamic":
             torch._dynamo.mark_dynamic(x, 0)
         elif case == "combo_kernels":
@@ -6845,7 +6860,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             args = [x, torch.randn(32, 50, device=DEVICE)]
         names, patches = {
             "xor_sum": ("xor_sum", {}),
-            "randn": ("randn", {}),
             "dynamic": ("dynamic_shape", {}),
             "strict_reduction": ("strict_reduction", {"numerics": "strict_reduction"}),
             "batch_invariant": ("batch_invariant", {"batch_invariant": True}),
