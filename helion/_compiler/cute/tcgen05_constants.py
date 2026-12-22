@@ -1004,8 +1004,11 @@ def tcgen05_default_epilogue_tile_size(
     *,
     elem_width_d: int,
     elem_width_c: int | None,
+    is_two_cta: bool = False,
 ) -> tuple[int, int]:
     """Return the DEFAULT (auto) epilogue subtile ``(tile_m, tile_n)`` in elems.
+
+    Pass the per-CTA shape for a paired 64-row CTA.
 
     The role-local ``Tcgen05LayoutStrategy.DEFAULT`` path sizes its epilogue
     subtile via ``cutlass.utils.blackwell_helpers.compute_epilogue_tile_shape``
@@ -1029,7 +1032,7 @@ def tcgen05_default_epilogue_tile_size(
     tile_m, tile_n = compute_epilogue_tile_size(
         bm,
         bn,
-        False,
+        is_two_cta,
         elem_width_d,
         elem_width_c,
         d_is_m_major=False,

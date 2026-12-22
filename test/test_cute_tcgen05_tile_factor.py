@@ -16,6 +16,37 @@ import helion.language as hl
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.mark.parametrize("mode", ["per_strip_128", "head_pair"])
+def test_warp_pair_must_not_combine_different_strips(mode: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        if mode == "per_strip_128":
+            wt = torch.empty((256, 256), dtype=x.dtype)
+            p = torch.empty((512, 2))
+            bound = _lse_per_strip128_overalloc_cpu._bind_isolated(
+                (x, wt, p, torch.empty_like(p))
+            )
+        else:
+            w = torch.empty((8, 128, 256), dtype=x.dtype)
+            nw = torch.empty(128, dtype=x.dtype)
+            out = torch.empty((512, 8, 128), dtype=x.dtype)
+            bound = _q_proj_qknorm_mhd_cpu._bind_isolated((x, w, nw, out, 1e-6))
+        cfg = helion.Config(
+            block_sizes=[128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_monolithic",
+            tcgen05_cta_group="two",
+            tcgen05_cluster_m=2,
+            tcgen05_c_stages=2,
+        )
+        assert "tcgen05_st_wp_bar" in bound.to_code(cfg)
+        with pytest.raises(exc.BackendUnsupported, match="strip reductions"):
+            bound.to_code(
+                helion.Config.from_dict({**cfg.config, "tcgen05_tile_factor": 2})
+            )
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _mxfp8_narrow_cpu(
     x: torch.Tensor, wt: torch.Tensor, b: torch.Tensor
