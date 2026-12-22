@@ -5799,12 +5799,16 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         *,
         default_chunk_axes: frozenset[int] = frozenset(),
         block_floors: Mapping[int, int] | None = None,
+        past_default: bool = False,
     ) -> _LivenessTileAllocation:
         """Size every reduction-kernel axis from complete candidate liveness.
 
         ``default_chunk_axes`` are copied axes that keep their default chunk
         and ``block_floors`` the least sizes of blocks, for a kernel that
-        pairs a tile (``get_seed_config``)."""
+        pairs a tile (``get_seed_config``). ``past_default`` lets a copied
+        axis of symbolic extent pass its default chunk, as one of static
+        extent does: no seed emits that chunk, and the allocation shows the
+        blocks of a copy beside it (the end of the function)."""
         from ..._utils import next_power_of_2 as _np2
         from ...runtime import get_num_sm
 
@@ -5891,6 +5895,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         copied_extents: dict[int, int] = {}
         copied_widths: dict[int, int] = {}
         default_widths: dict[int, int] = {}
+        held_to_default: set[int] = set()
         for loop in spec.reduction_loops:
             block_id = loop.block_id
             if block_id not in rolled_ids or block_id in descriptors_by_block:
@@ -5917,8 +5922,13 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 if block_id in tile.dim_block_ids
                 for other in (block_id, *tile.dim_block_ids)
             )
+            held = (
+                symbolic and not past_default and default_widths[block_id] < full_width
+            )
+            if held:
+                held_to_default.add(block_id)
             reduction_maximums[block_id] = (
-                default_widths[block_id] if symbolic else full_width
+                default_widths[block_id] if held else full_width
             )
         raw_rolled_extents = raw_reduction_extents | copied_extents
 
@@ -6324,7 +6334,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             reduction_widths,
             {block_id: default_widths[block_id] for block_id in copied_extents},
         )
-        return _LivenessTileAllocation(
+        allocation = _LivenessTileAllocation(
             block_sizes=list(candidate.block_sizes),
             primary_r_block=candidate.rolled_width(primary_block_id),
             rolled_loop_sizes=rolled_loop_sizes,
@@ -6337,6 +6347,66 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 <= max_numel
             ),
         )
+        if (
+            default_chunk_axes
+            or block_floors is not None
+            or past_default
+            or not held_to_default
+        ):
+            return allocation
+        # Held to its default chunk, a copied axis leaves budget that the
+        # blocks of its tiles then take: 4 rows a program for a copy of 64 rows
+        # of 65536, which is 16 programs, and 3 times the time on a B200. With
+        # the axis as wide as the budget allows, as static shapes have it,
+        # they do not. That holds for a copy in a loop of its own. The grid
+        # blocks of a root loop that holds a reduction stay, and so does a
+        # block that a reduction reads: the warps were chosen for the segments
+        # of a program, and a program of fewer rows computes what the loop
+        # reduces more often. A block that pairs a tile stays too
+        # (``get_seed_config``). No block grows and the chunks stay, so no
+        # tile is larger at a later call than the one sized beside the
+        # default chunk.
+        grid_fact = spec.kernel_grid_fact
+        assert grid_fact is not None
+        kept = (
+            cls._paired_blocks(env)
+            | {
+                block_id
+                for descriptor in kf.reductions
+                for block_id in grid_fact.group_for_graph(descriptor.graph_id)
+            }
+            | {
+                block_id
+                for operand in kf.reduction_operands
+                for block_id in operand.input_tile.dim_block_ids
+                if block_id is not None
+            }
+        )
+        copied_blocks = {
+            block_id
+            for step in kf.live_tile_steps
+            for tile in step
+            if tile.kind != "global"
+            and not held_to_default.isdisjoint(tile.dim_block_ids)
+            for block_id in tile.dim_block_ids
+            if block_id in slot_of and block_id not in kept
+        } & {block_id for root in grid_fact.roots for block_id in root.block_ids}
+        if not copied_blocks:
+            return allocation
+        wide = cls.size_reduction_tiles_liveness(env, spec, pd, past_default=True)
+        block_sizes = list(allocation.block_sizes)
+        for block_id in sorted(copied_blocks):
+            slot = slot_of[block_id]
+            block_sizes[slot] = min(block_sizes[slot], wide.block_sizes[slot])
+        # A block that the kernel derives from a capped one moves with it: the
+        # cap is dropped where that changes a kept block or grows any block.
+        before = TritonH100MatmulHeuristic._full_block_map(env, allocation.block_sizes)
+        after = TritonH100MatmulHeuristic._full_block_map(env, block_sizes)
+        if any(after[block_id] != before[block_id] for block_id in kept) or any(
+            after[block_id] > before[block_id] for block_id in after
+        ):
+            return allocation
+        return allocation._replace(block_sizes=block_sizes)
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
