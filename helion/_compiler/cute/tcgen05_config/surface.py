@@ -2301,18 +2301,31 @@ def optional_fragments(
         if for_search and direct_store_inert
         else None,
     )
-    # Validation admits every aligned width; search admits the proved ones.
+    # Validation admits every aligned width. On SM107 the wave model may
+    # seed different widths or no swap at all as M changes. Keep both
+    # coordinates in the same autotune_multi layout across shapes, even
+    # where the dense proof declines. Only seeds propose the aligned pair;
+    # _normalize_dense_aligned_n checks it against each binding's facts.
     if not for_search:
         fragments[TILE_N_KEY] = EnumFragment((0, *ALL_ALIGNED_N_CHOICES))
         fragments[SWAP_AB_KEY] = EnumFragment((False, True))
-    elif all_aligned_widths or (
-        all_aligned_widths := facts.region_all_aligned_n_widths(state)
-    ):
-        # (a merged launch of independent roots reads its ring depth from
-        # ``tcgen05_region_ab_stages``, which its widths leave alone)
-        fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
-    if for_search and (swapped_aligned_widths or dense_swap_ab_search_enabled(state)):
-        fragments[SWAP_AB_KEY] = EnumFragment((False, True))
+    elif state.config_spec.target_device_capability == (10, 7):
+        fragments[TILE_N_KEY] = EnumFragment(
+            (0, *ALL_ALIGNED_N_CHOICES), search_choices=(0,)
+        )
+        fragments[SWAP_AB_KEY] = EnumFragment(
+            (False, True),
+            search_choices=None if dense_swap_ab_search_enabled(state) else (False,),
+        )
+    else:
+        if all_aligned_widths or (
+            all_aligned_widths := facts.region_all_aligned_n_widths(state)
+        ):
+            # A merged launch of independent roots reads its ring depth from
+            # ``tcgen05_region_ab_stages``, which its widths leave alone.
+            fragments[TILE_N_KEY] = EnumFragment((0, *all_aligned_widths))
+        if swapped_aligned_widths or dense_swap_ab_search_enabled(state):
+            fragments[SWAP_AB_KEY] = EnumFragment((False, True))
     # The register-MMA GEMM family and its warp count are searched only
     # where the plan admitted the family (``warp_mma_admitted``); every
     # tcgen05-enabled kernel validates the keys so an explicit request on
