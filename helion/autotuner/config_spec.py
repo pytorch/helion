@@ -742,6 +742,30 @@ class MemoryOpFact(NamedTuple):
     # two rules of config normalization (``packet_store_policy.store_policy_reaches_a_packet``,
     # ``search_surface.loads_take_packets`` through ``_reads_along``).
     subscript_is_scalar: tuple[bool, ...] = ()
+    # Per subscript position: the length a step-1 slice (``:``, ``a:b``) reads
+    # along its dim, else 0 (a tile, an index tensor, a scalar, a stepped
+    # slice). Aligned with ``subscript_block_ids``.
+    subscript_slice_runs: tuple[int, ...] = ()
+    # The blocks that the op relies on beyond their lanes: what it reaches or
+    # stores depends on the block size, and nothing checks that it is the
+    # statement on whole tensors at any one.
+    # - A block whose lanes the subscript pairs with other lanes block by
+    #   block. One that two entries carry, as a tile or as a dim of an index
+    #   tensor (``dst[tile, tile, :]``, ``dst[c, c, :]`` with ``c =
+    #   cols[tile]``, ``out[tile, i + i, :]`` with ``i = tile.index``), is
+    #   reached against itself (KNOWN_GAPS.md,
+    #   one-tiles-index-tensor-at-two-dims-indexes-by-block). So are the
+    #   blocks of an index tensor beside another index tensor, 0-d ones
+    #   included (KNOWN_GAPS.md, tile-index-and-range-pair-by-block and
+    #   index-tensor-of-several-dims-apart-from-another-index-tensor).
+    # - A block that the subscript's region and an operand that nothing
+    #   compares with it, the value of a store or the mask of a load or
+    #   store, do not have at the same dim: ``out[1, :] = y[tile]`` stores a
+    #   block over a whole row, and ``out[tile, :] = x[:, :]`` whole rows
+    #   through a block (KNOWN_GAPS.md,
+    #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
+    #   one element broadcasts, and is no such dim.
+    relied_block_ids: tuple[int, ...] = ()
 
 
 class AccumulatorFact(NamedTuple):
@@ -952,6 +976,17 @@ class PointwiseElementwiseFact(NamedTuple):
       but LANES do not (separate vector instructions over the same threads), so the max is what
       bounds a num_warps starvation cap: the product of the op's extents at untiled positions,
       or for a gathered op its ``gather_numel``.
+    - ``untiled_contig_run``: the shortest run, in elements, that the full-extent ops moving a
+      slab read along their stride-1 dim through a step-1 slice (``out[tile, :] =
+      table[ids[tile], :]``; ``MemoryOpFact.subscript_slice_runs``); 0 when one of them
+      addresses that dim any other way (a tile, an index tensor, a scalar, a stepped slice).
+      Ops of a rolled alternative graph are left out: they copy the ones outside it.
+    - ``relied_block_ids``: the blocks that the kernel's code may rely on beyond their lanes,
+      so that it can be what its source says at one block size and not at another. One
+      whose tile gives the kernel a scalar that places or counts a program's block
+      (``tile.begin``, ``tile.end``, ``tile.id``, ``tile.count``): ``out[tile.id, :] =
+      y[tile]`` stores each block to a row, which is right where the block is the row. And
+      the ones that a load or store relies on (``MemoryOpFact.relied_block_ids``).
     - ``row_gather``: the kernel has a LOAD behind a loaded index that takes rows
       (``MemoryOpFact.row_gather``), as an embedding lookup does, and every element gather
       beside it fetches along blocks the rows are picked along
@@ -972,6 +1007,8 @@ class PointwiseElementwiseFact(NamedTuple):
     gather_stride: int = 1
     max_op_slab_numel: int = 1
     row_gather: bool = False
+    untiled_contig_run: int = 0
+    relied_block_ids: tuple[int, ...] = ()
 
 
 def shrink_block_sizes_for_numel_constraints(
