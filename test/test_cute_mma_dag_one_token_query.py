@@ -1,5 +1,5 @@
 """A query tile of one token in a variant of ``examples/paged_attention.py``:
-its folded query, ``[1, num_queries_per_kv, head_dim]``, has a dim of one
+its folded query, ``[1, heads_per_tile, head_dim]``, has a dim of one
 element, and a pointwise pass after the flatten scales each of its rows (a
 head of the group) by a factor of its own.
 """
@@ -28,8 +28,8 @@ _ONE_TOKEN_ROW_SCALED = (
         "            q_idx = query_start + q_block_offset + hl.arange(1)\n",
     ),
     (
-        "            block_m = num_queries_per_kv * q_block_size\n",
-        "            block_m = num_queries_per_kv\n",
+        "            block_m = heads_per_tile * q_block_size\n",
+        "            block_m = heads_per_tile\n",
     ),
     (
         (
@@ -39,8 +39,8 @@ _ONE_TOKEN_ROW_SCALED = (
         "                q_row = (q_block_offset + hl.arange(1)).repeat_interleave(\n",
     ),
     (
-        "                acc.view([q_block_size, num_queries_per_kv, head_dim]),\n",
-        "                acc.view([1, num_queries_per_kv, head_dim]),\n",
+        "                acc.view([q_block_size, heads_per_tile, head_dim]),\n",
+        "                acc.view([1, heads_per_tile, head_dim]),\n",
     ),
     (
         "            qt = qt.flatten(start_dim=0, end_dim=1)\n",

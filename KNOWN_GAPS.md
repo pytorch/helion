@@ -17664,11 +17664,11 @@ these labelled lines.
 
 ## triton-fixed-tile-block-not-a-power-of-two
 
-- Area: the Triton backend, a tile loop whose fixed block size is not a
-  power of two (`hl.tile(n, block_size=3)`), among them
-  `examples/paged_attention.py` at a head group that is not a power of two
-  (`hl.tile([num_q_blocks, num_heads], block_size=[1, num_queries_per_kv])`
-  at 24 query heads over 8 KV heads, 40 over 8, 12 over 2 or 28 over 4).
+- Area: Triton and backends that share its range lowering, including
+  TileIR and Gluon, for a tile loop whose fixed block size is not a
+  power of two (`hl.tile(n, block_size=3)`). The paged attention example
+  splits each KV group into equal power-of-two tiles of query heads
+  on those backends.
 - What is wrong: such a kernel does not compile. The tile's index renders
   as `tl.arange(0, _BLOCK_SIZE_k)` (`TritonBackend.arange_expr`) with
   `_BLOCK_SIZE_k = tl.constexpr(3)`, and Triton refuses the range:
@@ -17695,13 +17695,12 @@ these labelled lines.
 - Why deferred: the index of such a tile would have to run over the next
   power of two with a mask of the lanes past the block size, which every
   access, reduction, view and dot over the tile then carries as it
-  carries the mask of a partial last tile. The paged example flattens
-  such a tile through a view into the `G * q_block` rows of its dots, and
-  the padded rows inside that view would have to be kept out of its
-  masks, row reductions and dots: a lowering of padded rows through views
-  and dots that the Triton backend does not have, judged on its own.
-- Pinned by: none (the head-group tests in `test/test_examples.py` run on
-  CuTe only).
+  carries the mask of a partial last tile. Flattening a padded tile
+  through a view would also require carrying the mask of the padded
+  rows through reductions and dots.
+- Pinned by: none for arbitrary fixed tiles. The example workaround is
+  covered by `test_paged_attention_split_head_groups` in
+  `test/test_examples.py`.
 
 ## xpu-bound-kernel-reuses-another-models-dot-minimum
 
