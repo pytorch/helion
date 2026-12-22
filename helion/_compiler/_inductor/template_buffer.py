@@ -78,6 +78,7 @@ from ..compile_environment import HELION_STATIC_STRIDES_ATTR
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
+from ..host_tensor_placeholders import namespace_inductor_record
 from ..indexing_strategy import SubscriptIndexing
 from ..output_header import _active_library_imports
 from ..type_info import CallableType
@@ -1098,6 +1099,11 @@ class HelionTemplateBuffer(TemplateBuffer):
         host_fn = self._helion_kernel.name
         inner_fn = f"_helion_{host_fn}"
         inner_fn_placeholder = f"{inner_fn}_{Placeholder.KERNEL_NAME}"
+        namespace_inductor_record(
+            root,
+            str(Placeholder.KERNEL_NAME),
+            device_code_in_strings=self._bound_kernel.env.backend.device_code_in_strings,
+        )
 
         module_level_vars: dict[str, str] = {
             target.id: f"{target.id}_{Placeholder.KERNEL_NAME}"
