@@ -110,11 +110,13 @@ def test_scoped_metadata_remaps_alias_checks_to_renamed_device_function() -> Non
 
     from helion._compiler.metal.backend import MetalBackend
     from helion._compiler.metal.lane_reduction import ALIAS_CHECKS_PREFIX
+    from helion._compiler.metal.mpp_matmul import MATERIALIZED_DOTS_PREFIX
 
     checks = (("out", "x", True),)
     root = ast.parse(
         "from helion._compiler.metal.metal_jit import metal_jit\n"
         f"{ALIAS_CHECKS_PREFIX}_helion_k = {checks!r}\n"
+        f"{MATERIALIZED_DOTS_PREFIX}_helion_k = True\n"
         "@metal_jit\n"
         "def _helion_k(x, out):\n"
         "    pass\n"
@@ -130,3 +132,7 @@ def test_scoped_metadata_remaps_alias_checks_to_renamed_device_function() -> Non
     source = ast.unparse(root).replace(str(Placeholder.KERNEL_NAME), "gen_0")
     module = PyCodeCache.load(source)
     assert module._helion_k_gen_0._lane_alias_checks == checks
+    assert (
+        module._helion_k_gen_0._metadata[f"{MATERIALIZED_DOTS_PREFIX}_helion_k_gen_0"]
+        is True
+    )

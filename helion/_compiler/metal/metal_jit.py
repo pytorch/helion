@@ -1148,6 +1148,7 @@ def _generate_msl_kernel(
     from .lane_fold import BF16_CAST
     from .lane_fold import round_bf16_scalar_casts
     from .mpp_matmul import BF16_CAST_PREAMBLE
+    from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
     from .mpp_matmul import ROUND
     from .mpp_matmul import ROUND_PREAMBLE
     from .mpp_matmul import elementize
@@ -1180,10 +1181,22 @@ def _generate_msl_kernel(
                     )
                 atomic_targets[target] += 1
     if atomic_targets:
-        if any(_matmul_kinds(body_stmts)):
+        mpp, fragments, registers = _matmul_kinds(body_stmts)
+        if (
+            fragments
+            or registers
+            or (
+                mpp
+                and fn_globals.get(f"{MATERIALIZED_DOTS_PREFIX}{kernel_name}")
+                is not True
+            )
+        ):
             raise exc.BackendUnsupported(
                 "metal", "hl.atomic_add beside a cooperative matmul"
             )
+        # A materialized-dot plan's atomic still runs in Scalar, with the
+        # usual writer election. Its target must not alias any ordinary
+        # access, including a device view named by an MPP run.
         # This lowering does not order ordinary accesses against atomic RMWs.
         # Resolve through real launch storage, not just formal parameter names.
         nodes = ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
@@ -2993,6 +3006,52 @@ def least_threadgroup_buffers(
         (name, dtype, slots if isinstance(slots, int) else 1)
         for name, dtype, slots in declared
     ]
+
+
+def check_materialized_dot_body(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    launch: tuple[int, int, int],
+    tensor_dtypes: Mapping[str, torch.dtype],
+) -> None:
+    """Check the alternate plan before it reaches runtime MSL assembly.
+
+    Scalar staging and atomics can require lane jams which the launch's
+    layout cannot take. Size scratch after that same expansion and sharing,
+    rather than counting the unshared logical tiles (or waiting for launch).
+    """
+    from .fragment_mma import FRAGMENT_LOWERING
+    from .mask_elision import MppHandoffUnavailable
+    from .mpp_matmul import elementize
+    from .mpp_registers import REGISTER_LOWERING
+
+    body = ast.parse(ast.unparse(ast.Module(body=body_stmts, type_ignores=[]))).body
+    buffers = frozenset(
+        target.id[len(TG_BUFFER_GLOBAL_PREFIX) :]
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX)
+    )
+    hints = _DropTritonHints()
+    try:
+        body = elementize(
+            [hints.visit(s) for s in body],
+            tensor_dtypes,
+            buffers,
+            launch,
+            FRAGMENT_LOWERING,
+            REGISTER_LOWERING,
+        )
+    except exc.BackendUnsupported as error:
+        raise MppHandoffUnavailable(str(error)) from error
+    if not assembled_buffers_fit(
+        [ast.fix_missing_locations(stmt) for stmt in body], module_statements, launch, 0
+    ):
+        raise MppHandoffUnavailable(
+            "materialized dot handoff exceeds the Metal threadgroup scratch budget"
+        )
 
 
 def assembled_buffers_fit(

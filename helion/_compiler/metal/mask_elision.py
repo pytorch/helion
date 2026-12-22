@@ -71,6 +71,16 @@ class MppLinesUnavailable(exc.Base):
         return str(self)
 
 
+class MppHandoffUnavailable(exc.Base):
+    """This config cannot schedule or fit the alternate materialized dot plan:
+    generated again, the kernel disables ``materialized_dots`` and falls back
+    to the legacy lowering.  An ``exc.Base``, so codegen's visitors pass it to
+    ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
 class RootsOverLaunch(exc.Base):
     """The roots of a kernel, whose automatic thread counts were each fitted
     alone (``MetalBackend.tile_loop_thread_count``), launch more threads
@@ -87,9 +97,12 @@ class MetalRetry(RetryPolicy):
     """Metal's regeneration: a pass whose launch refutes its masks is
     generated again under the uniform rule, one whose loads staged before
     their loops need too much threadgroup memory with those loads read as
-    device views (``MetalBackend.finalize_kernel_def``), and one whose MPP
+    device views (``MetalBackend.finalize_kernel_def``), one whose MPP
     ops' layouts keep no row values in registers without lines
-    (``mpp_lines.publish_lines``), and one whose roots, fitted alone, launch
+    (``mpp_lines.publish_lines``), one whose materialized multi-dot handoff
+    cannot be scheduled or fit threadgroup scratch without materialized dots
+    (``MppHandoffUnavailable``, ``materialized_dots_off``), and one whose
+    roots, fitted alone, launch
     more threads together than the budget, or whose roots, planned apart,
     are refused, with every root's tiles counted together
     (``RootsOverLaunch``, ``joint_roots``).  A refused fragment pass that
@@ -106,6 +119,7 @@ class MetalRetry(RetryPolicy):
         MaskElisionRefuted,
         InvariantStagingOverBudget,
         MppLinesUnavailable,
+        MppHandoffUnavailable,
         RootsOverLaunch,
         BackendUnsupported,
     )
@@ -126,6 +140,7 @@ class MetalRetry(RetryPolicy):
         backend.uniform_masks = False
         backend.invariant_views = False
         backend.mpp_lines_off = False
+        backend.materialized_dots_off = False
         backend.fragment_views_off = False
         backend.mpp_plan_narrow = backend.mpp_plan_views = False
         backend.joint_roots = False
@@ -138,6 +153,7 @@ class MetalRetry(RetryPolicy):
             backend.uniform_masks = False
             backend.invariant_views = False
             backend.mpp_lines_off = False
+            backend.materialized_dots_off = False
             backend.fragment_views_off = False
             backend.joint_roots = False
             backend.several_roots = False
@@ -181,6 +197,15 @@ class MetalRetry(RetryPolicy):
                 return config
             if isinstance(signal, RootsOverLaunch):
                 return None
+        if isinstance(signal, MppHandoffUnavailable) or (
+            isinstance(signal, BackendUnsupported)
+            and backend.mpp_plan is not None
+            and backend.mpp_plan.materialized_dots
+        ):
+            if caller_graphs or backend.materialized_dots_off:
+                return None
+            backend.materialized_dots_off = True
+            return config
         if isinstance(signal, MppLinesUnavailable):
             if caller_graphs or backend.mpp_lines_off:
                 return None
