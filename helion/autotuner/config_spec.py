@@ -44,6 +44,7 @@ from .._compiler.tile_dependency import inband_rules
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import prev_power_of_2
 from .._utils import widest_halvable
+from ..exc import BackendUnsupported
 from ..exc import InvalidConfig
 from ..runtime.config import _copy_config_structure
 from ..runtime.structural_policy import SelectedConfig
@@ -2694,16 +2695,26 @@ class ConfigSpec:
         ``reason`` explains why the pid_type is unavailable for this kernel; it is
         recorded (first reason wins) and surfaced by the search-space logger. When
         verbose search-space logging is enabled it is also logged live.
+
+        If no choice would remain, raise BackendUnsupported without changing
+        the spec. The failed-bind handler still needs a default config.
         """
 
+        remaining = tuple(t for t in self.allowed_pid_types if t != pid_type)
+        if not remaining:
+            reasons = {**self.disallowed_pid_type_reasons, pid_type: reason}
+            details = ", ".join(
+                f"{pt} ({reasons[pt]})" if reasons.get(pt) else pt
+                for pt in VALID_PID_TYPES
+            )
+            raise BackendUnsupported(
+                self.backend_name, f"any pid_type for this kernel. Ruled out {details}"
+            )
         newly_disabled = pid_type in self.allowed_pid_types
         self.disallowed_pid_type_causes.setdefault(pid_type, set()).add(reason)
         if newly_disabled and reason is not None:
             self.disallowed_pid_type_reasons.setdefault(pid_type, reason)
-        self.allowed_pid_types = tuple(
-            [x for x in self.allowed_pid_types if x != pid_type]
-        )
-        assert self.allowed_pid_types
+        self.allowed_pid_types = remaining
         if newly_disabled and reason is not None and self.log_restrictions_verbose:
             _live_log_restriction(
                 f"pid_type={pid_type!r} disabled", reason, self.log_restrictions_verbose

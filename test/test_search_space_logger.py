@@ -423,6 +423,22 @@ class TestDisallowPidTypeReasons(unittest.TestCase):
         spec.disallow_pid_type("xyz", reason="second")
         self.assertEqual(spec.disallowed_pid_type_reasons["xyz"], "first")
 
+    def test_conflicting_restrictions_keep_a_default_for_the_repro(self) -> None:
+        spec = self._spec()
+        for pid_type in spec.allowed_pid_types:
+            if pid_type != "flat":
+                spec.disallow_pid_type(pid_type, reason="flat launch only")
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "flat .*persistent kernel.*flat launch only"
+        ):
+            spec.disallow_pid_type(
+                "flat", reason="grid barrier requires a persistent kernel"
+            )
+        self.assertNotIn("flat", spec.disallowed_pid_type_causes)
+        self.assertNotIn("flat", spec.disallowed_pid_type_reasons)
+        self.assertEqual(spec.allowed_pid_types, ("flat",))
+        self.assertEqual(spec.default_config().pid_type, "flat")
+
     def test_no_reason_leaves_map_empty(self) -> None:
         spec = self._spec()
         spec.disallow_pid_type("xyz")

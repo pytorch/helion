@@ -73,6 +73,8 @@ from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from helion._testing import cpu_render_target
+from helion._testing import default_cute_mma_support
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import stage_sources
@@ -699,6 +701,39 @@ def test_gemm_beside_a_pointwise_root_keeps_one_launch() -> None:
     assert not state.materialized_matmul_block_ids
     assert not state.region_merge_search_enabled
     assert not stage_sources(_render(bound, bound.config_spec.default_config()))
+
+
+def test_dependent_copy_after_bmm_reports_the_scheduling_conflict() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def bmm_then_mask(
+        a: torch.Tensor, b: torch.Tensor, ids: torch.Tensor
+    ) -> torch.Tensor:
+        batch, n, k = a.shape
+        rhs = b.transpose(1, 2)
+        tmp = a.new_empty((batch, n, n))
+        out = torch.empty_like(tmp)
+        for z, i, j in hl.tile([batch, n, n]):
+            acc = hl.zeros([z, i, j], dtype=torch.float32)
+            for t in hl.tile(k):
+                acc = torch.baddbmm(acc, a[z, i, t], rhs[z, t, j])
+            tmp[z, i, j] = acc
+        for z, i, j in hl.tile([batch, n, n]):
+            out[z, i, j] = torch.where(
+                ids[z, i, None] == ids[z, None, j], tmp[z, i, j], 0.0
+            )
+        return out
+
+    x = torch.empty(2, 128, 128, dtype=torch.bfloat16)
+    ids = torch.empty(2, 128, dtype=torch.int32)
+    with (
+        cpu_render_target(
+            fake_device_sm_count=148, mma_support=default_cute_mma_support()
+        ),
+        pytest.raises(exc.BackendUnsupported) as error,
+    ):
+        bmm_then_mask._bind_isolated((x, torch.empty_like(x), ids))
+    assert "local grid barriers require a persistent kernel" in str(error.value)
+    assert "multi-root kernels do not support persistent" in str(error.value)
 
 
 def _region_config(
