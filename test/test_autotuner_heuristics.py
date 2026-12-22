@@ -6737,7 +6737,8 @@ class TestPointwiseGatheredSlab(TestCase):
         # with a symbolic extent (``static_shapes=False``, an int argument) is
         # as small as that at the first call alone: 16 rows seeded ``[1]`` for
         # a later call with 65536. A root ``hl.grid`` with a step has ``end -
-        # begin`` for its extent, which is no program count. Both keep the
+        # begin`` for its extent, which is no program count, and a block size
+        # that the kernel fixes at a symbolic value is none. Each keeps the
         # floor.
         def bf16(*shape: int) -> torch.Tensor:
             return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16)
@@ -6800,6 +6801,29 @@ class TestPointwiseGatheredSlab(TestCase):
                 out_y[tile_t, :] = y[tile_t, :]
             return out_x, out_y
 
+        # The tile's block is half of a registered block size: no number,
+        # and nothing that ``_launch_grid`` resolves where seeds are ranked
+        # (KNOWN_GAPS.md, compiler-seeds-ranked-outside-the-host-function).
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_in_half_a_registered_block(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            rows = hl.register_block_size(2, 16)
+            for tile_t in hl.tile(x.size(0), block_size=rows // 2):
+                out[tile_t, :] = x[tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_beside_blocks_of_an_int_argument(
+            x: torch.Tensor, y: torch.Tensor, block: int
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_x = torch.empty_like(x)
+            out_y = torch.empty_like(y)
+            for tile_b in hl.tile(x.size(0), block_size=block):
+                out_x[tile_b, :] = x[tile_b, :]
+            for tile_t in hl.tile(y.size(0)):
+                out_y[tile_t, :] = y[tile_t, :]
+            return out_x, out_y
+
         ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
         # (case, kernel, args, tile on H100 and on B200)
         cases = [
@@ -6825,6 +6849,18 @@ class TestPointwiseGatheredSlab(TestCase):
                 rows_beside_a_grid,
                 (bf16(4, 256), bf16(16, 768)),
                 [1],
+            ),
+            (
+                "half a registered block",
+                rows_in_half_a_registered_block,
+                (bf16(16, 768),),
+                [16],
+            ),
+            (
+                "blocks of an int argument",
+                rows_beside_blocks_of_an_int_argument,
+                (bf16(16, 768), bf16(16, 768), 4),
+                [4],
             ),
         ]
         for name, kernel, args, block_sizes in cases:

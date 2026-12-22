@@ -4907,8 +4907,9 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
     @staticmethod
     def _launch_grid_is_exact(env: CompileEnvironment) -> bool:
         """Whether ``_launch_grid`` counts the programs of every call of the
-        bound kernel: each axis of the launch grid has a static extent, and
-        each root ``hl.grid`` steps by one.
+        bound kernel: each axis of the launch grid has a static extent, each
+        root ``hl.grid`` steps by one, and each block size that the kernel
+        fixes is a number.
 
         A symbolic extent (``static_shapes=False``, an int argument) has the
         size of the call that binds the kernel for its hint, and the seed of
@@ -4916,14 +4917,21 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         ``[1]`` for 65536 rows of 256 bf16 measured 4.2x the time of the
         floor's ``[16]`` on a B200. A root ``hl.grid`` has ``end - begin`` for
         its extent whatever its step, so ``hl.grid(63, -1, -1)`` counts as one
-        program where it launches 64.
+        program where it launches 64. A fixed block size that is symbolic
+        (``block_size=rows // 2``, an int argument) is no count either, and
+        ``_launch_grid`` cannot resolve it where the seeds are ranked
+        (KNOWN_GAPS.md, compiler-seeds-ranked-outside-the-host-function).
         """
         spec = env.config_spec
-        return all(
-            isinstance(env.block_sizes[block_id].size, int)
-            for group in TritonH100MatmulHeuristic._root_grid_groups(env)
-            for block_id in group
-        ) and all(step == 1 for step in spec.literal_root_grid_steps.values())
+        return (
+            all(
+                isinstance(env.block_sizes[block_id].size, int)
+                for group in TritonH100MatmulHeuristic._root_grid_groups(env)
+                for block_id in group
+            )
+            and all(step == 1 for step in spec.literal_root_grid_steps.values())
+            and env.fixed_block_sizes_are_numbers()
+        )
 
     @staticmethod
     def _kernel_relies_on_a_block(

@@ -5159,6 +5159,19 @@ class CompileEnvironment:
         self.config_value_expressions[expr] = expression
         return symint
 
+    def fixed_block_sizes_are_numbers(self) -> bool:
+        """Whether every block size that the kernel fixes is a number, so
+        that a config gives each block its size without the host function. A
+        symbolic one (a block size derived from another, ``block_size=rows //
+        2``; an int argument; an input size that is not specialized) is
+        resolved inside the host function alone (KNOWN_GAPS.md,
+        compiler-seeds-ranked-outside-the-host-function)."""
+        return all(
+            not isinstance(info.block_size_source, FixedBlockSizeSource)
+            or isinstance(info.block_size_source.value, int)
+            for info in self.block_sizes
+        )
+
     def block_size_constrained_by_tracing(self, block_id: int) -> bool:
         """Whether tracing holds the block size of ``block_id`` to something
         that not every block size is, so that the kernel is what its source
