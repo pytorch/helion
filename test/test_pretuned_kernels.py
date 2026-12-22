@@ -432,6 +432,49 @@ def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
     assert select(x, weight, 1e-6) is None
 
 
+_ROW_REDUCTIONS = {
+    "row_amax_cute": ((16384, 3072), torch.float32),
+    "vector_norm_cute": ((8192, 4096), torch.float32),
+    "l2_normalize_cute": ((262144, 128), torch.bfloat16),
+    "logsumexp_cute": ((8192, 4096), torch.float32),
+}
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", _ROW_REDUCTIONS)
+def test_row_reduction_table(name: str) -> None:
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"gb300"}
+    module = _import_pretuned_kernel_module(name)
+    table = _import_pretuned_heuristic(name, "sm103")
+    select = getattr(table, f"autotune_{name}")
+    shape, dtype = _ROW_REDUCTIONS[name]
+    eps = (1e-6,) if name == "l2_normalize_cute" else ()
+    x = SimpleNamespace(
+        shape=shape,
+        dtype=dtype,
+        device=torch.device("cuda:0"),
+        is_cuda=True,
+        data_ptr=lambda: 64,
+        is_contiguous=lambda: True,
+    )
+    assert getattr(module, name).settings.backend == "cute"
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        assert select(x, *eps)
+        for change in (
+            {"shape": (1, shape[1])},
+            {"dtype": torch.float16},
+            {"is_contiguous": lambda: False},
+            {"data_ptr": lambda: 66},
+        ):
+            other = SimpleNamespace(**(vars(x) | change))
+            assert select(other, *eps) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
+        assert select(x, *eps) is None
+
+
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 def test_sum_cute_selects_only_measured_inputs() -> None:
@@ -3335,6 +3378,33 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_row_reduction_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        for name in _ROW_REDUCTIONS:
+            with self.subTest(kernel=name):
+                entry = _import_pretuned_kernel_module(name)
+                kernel = getattr(entry, name)
+                args = entry.inputs()
+                x = args[0]
+                if name == "l2_normalize_cute":
+                    x[0].zero_()
+                if name == "logsumexp_cute":
+                    x[0, 0] = float("inf")
+                    x[1].fill_(float("-inf"))
+                actual = kernel(*args)
+                torch.testing.assert_close(actual, entry.reference(*args))
+                table = _import_pretuned_heuristic(name, "sm103")
+                select = getattr(table, f"autotune_{name}")
+                saved = select(*args)
+                self.assertTrue(saved)
+                self.assertIsNone(select(args[0][:1], *args[1:]))
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(helion.Config.from_dict(saved)),
+                )
 
     @onlyBackends(["cute"])
     def test_sum_cute(self) -> None:

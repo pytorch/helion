@@ -1,0 +1,14 @@
+{
+  "kernel": "vector_norm_cute",
+  "hardware": "gb300",
+  "files": {"pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_row_bench.py": "c08e0e94ed7f889931c4020d39f9d461e29b15e236b6ca42bae05d7867627f0d", "pretuned_kernels/vector_norm_cute/_helion_aot_vector_norm_cute_cuda_sm103.py": "80c4a274e0720a1ef857f279285aff355053aba99a46803c2b872d72d9c24d1c", "pretuned_kernels/vector_norm_cute/vector_norm_cute.py": "966f7b71ddd0692dba474a58006183e5d7de23b8d2386ea45c22bbafee212bf3"},
+  "configs": [
+    {"atomic_indexing": [], "block_sizes": [1], "host_tensor_descriptors": true, "indexing": ["tensor_descriptor", "tensor_descriptor", "pointer"], "load_eviction_policies": ["first", "last"], "num_stages": 3, "num_warps": 8, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [2048]},
+    {"block_sizes": [4], "cute_cluster_n": 2, "cute_cluster_warp_online": false, "cute_compiler_pipeline": "opt2", "cute_grid_lane_jam": false, "cute_independent_reduction": true, "cute_lane_layouts": ["blocked", "strided"], "cute_lane_unroll": 1, "cute_min_blocks_per_mp": 0, "cute_pair_lane_math": true, "cute_pdl": false, "cute_pdl_spread": true, "cute_reduction_reloads": ["register"], "cute_register_row": false, "cute_register_row_tensor_copy": false, "cute_register_tile_cooperative_fold": false, "cute_register_tile_store_first": false, "cute_register_tile_warp_fold": false, "cute_replicated_reduction": true, "cute_scalar_epilogue": false, "cute_scalar_epilogue_keep_inputs": false, "cute_scalar_epilogue_owner_fold": false, "cute_scratch_forwarding": false, "cute_store_policy": "default", "cute_uniform_lane_compares": false, "cute_unpadded_rows": false, "cute_vector_packet_unroll": false, "cute_vector_widths": [8, 2], "cute_vloop_sink": false, "cute_warp_fp32_redux": false, "cute_wide_packet_hints": true, "load_eviction_policies": ["l1_l2_first", ""], "num_threads": [4, 512], "reduction_loops": [2048]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "float32", "shape": [8192, 4096]}], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "fdcc9836ba18300f", "function": ["pretuned_kernels/vector_norm_cute/vector_norm_cute.py", "_triton_kernel"], "module": "_helion_pretuned_run_vector_norm_cute"},
+    {"args": [{"dtype": "float32", "shape": [8192, 4096]}], "backend": "cute", "config": 1, "cpu_matches_device": true, "device_source": "f4a71952a2b04619", "function": ["pretuned_kernels/vector_norm_cute/vector_norm_cute.py", "vector_norm_cute"], "module": "_helion_pretuned_run_vector_norm_cute"}
+  ],
+  "skipped": []
+}

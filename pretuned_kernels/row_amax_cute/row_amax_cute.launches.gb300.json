@@ -1,0 +1,14 @@
+{
+  "kernel": "row_amax_cute",
+  "hardware": "gb300",
+  "files": {"pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_row_bench.py": "c08e0e94ed7f889931c4020d39f9d461e29b15e236b6ca42bae05d7867627f0d", "pretuned_kernels/row_amax_cute/_helion_aot_row_amax_cute_cuda_sm103.py": "f1f21576862e2952c0d9b313f8445654e2468da15c302bd0c2f6289d3e456102", "pretuned_kernels/row_amax_cute/row_amax_cute.py": "6d57ab2feaa1429f93dafaffa2a9114f326ff5c044de8d72b53cafe7e22e8fb0"},
+  "configs": [
+    {"atomic_indexing": [], "block_sizes": [4], "host_tensor_descriptors": false, "indexing": ["pointer", "pointer", "pointer"], "load_eviction_policies": ["first", "first"], "num_stages": 7, "num_warps": 16, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [256]},
+    {"block_sizes": [2], "cute_cluster_n": 1, "cute_cluster_warp_online": false, "cute_compiler_pipeline": "default", "cute_grid_lane_jam": false, "cute_independent_reduction": false, "cute_lane_layouts": ["strided", "blocked"], "cute_lane_unroll": 1, "cute_min_blocks_per_mp": 0, "cute_pdl": false, "cute_reduction_reloads": ["gmem"], "cute_register_row": false, "cute_register_row_tensor_copy": false, "cute_register_tile_cooperative_fold": false, "cute_register_tile_store_first": false, "cute_register_tile_warp_fold": false, "cute_replicated_reduction": false, "cute_scalar_epilogue": false, "cute_scalar_epilogue_keep_inputs": false, "cute_scalar_epilogue_owner_fold": false, "cute_scratch_forwarding": false, "cute_store_policy": "default", "cute_uniform_lane_compares": false, "cute_unpadded_rows": false, "cute_vector_packet_unroll": false, "cute_vector_widths": [2, 1], "cute_vloop_sink": false, "cute_warp_fp32_redux": false, "load_eviction_policies": ["first", ""], "num_threads": [2, 256], "reduction_loops": [1024]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "float32", "shape": [16384, 3072]}], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "9915ffc1847e803e", "function": ["pretuned_kernels/row_amax_cute/row_amax_cute.py", "_triton_kernel"], "module": "_helion_pretuned_run_row_amax_cute"},
+    {"args": [{"dtype": "float32", "shape": [16384, 3072]}], "backend": "cute", "config": 1, "cpu_matches_device": true, "device_source": "9b3a098f9f2a5b08", "function": ["pretuned_kernels/row_amax_cute/row_amax_cute.py", "row_amax_cute"], "module": "_helion_pretuned_run_row_amax_cute"}
+  ],
+  "skipped": []
+}

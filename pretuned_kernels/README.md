@@ -64,6 +64,10 @@ pretuned_kernels/
 ├── rms_norm_fwd_cute/                # GB300 BF16 RMSNorm forward from examples/rms_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
+├── row_amax_cute/                    # GB300 CuTe maximum of each FP32 row
+├── vector_norm_cute/                 # GB300 CuTe Euclidean norm of each FP32 row
+├── l2_normalize_cute/                # GB300 CuTe BF16 row normalization with the inverse L2 norm saved in FP32
+├── logsumexp_cute/                   # GB300 CuTe log of the sum of exponentials of each FP32 row
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── matmul_cute/                      # GB300 BF16 matrix multiplication from examples/matmul.py
@@ -114,6 +118,10 @@ discovery files.
 |---|---|---|
 | `vector_add` | `2**i for i in range(19, 29)` | `x + y` |
 | `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
+| `row_amax_cute` | Maximum of each FP32 row at 16384 × 3072 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `vector_norm_cute` | Euclidean norm of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `l2_normalize_cute` | BF16 row normalization with the inverse L2 norm saved in FP32 at 262144 × 128 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `logsumexp_cute` | Log of the sum of exponentials of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `rms_norm_fwd_cute` | GB300 BF16 RMSNorm with saved inverse RMS, using the same four input shapes as `sum_cute` | PyTorch, Inductor, Helion Triton and Quack when installed (`quack-kernels==0.6.5` for the measured configs) |
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
