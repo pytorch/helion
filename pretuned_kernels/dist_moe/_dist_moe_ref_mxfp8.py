@@ -1,4 +1,4 @@
-"""Eager references for the canonical and G8-interleaved MXFP8 projections."""
+"""Eager references for MXFP8 input publication and both projection layouts."""
 
 from __future__ import annotations
 
@@ -52,6 +52,56 @@ def _encode(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     inverse = torch.where(code == 255, float("nan"), inverse)
     payload = (blocks * inverse[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
     return payload.flatten(-2), code.to(torch.uint8)
+
+
+def _fill_publication(
+    arguments: Arguments, x: torch.Tensor, ids: torch.Tensor, seed: int
+) -> None:
+    # Distinct sentinels catch missing stores, including stores of expert zero.
+    for i, storage in enumerate(arguments.storages):
+        storage.fill_(0xA0 + i)
+    generator = torch.Generator().manual_seed(seed)
+    data = x.view(torch.bfloat16)
+    data.copy_(torch.randint(-8, 9, data.shape, generator=generator, dtype=torch.int8))
+    # Alternate row peaks to exercise the NVFP4 per-token inverse scale.
+    data[::2].clamp_(-7, 7)
+    data.flatten(1)[::2, 0] = 7
+    data.flatten(1)[1::2, 0] = 8
+    ids.copy_(torch.randint(8, ids.shape, generator=generator))
+    ids[0, 0] = 0
+    ids[::4, -1] = -1
+
+
+def _publish_routes(
+    arguments: Arguments, ids: torch.Tensor, routes: torch.Tensor, count: torch.Tensor
+) -> None:
+    routes.copy_(ids)
+    count.fill_(ids.size(0))
+    if arguments["peer_routing"] is not None:
+        arguments["peer_routing"].copy_(ids)
+    if arguments["peer_header"] is not None:
+        arguments["peer_header"].fill_(ids.size(0))
+
+
+@_bindings.register
+class PublishRows(_bindings.Reference):
+    kernel = "helion_mxfp8_batched._quant_mx_route_words"
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        _fill_publication(arguments, arguments["x"], arguments["ids"], seed)
+
+    def eager(self, arguments: Arguments) -> Callable[[], None]:
+        data = arguments["x"].view(torch.bfloat16).flatten(1)
+
+        def program() -> None:
+            payload, scales = _encode(data.float())
+            arguments["q"].copy_(payload.view(torch.int32).view_as(arguments["q"]))
+            arguments["s"].copy_(scales)
+            _publish_routes(
+                arguments, arguments["ids"], arguments["routing"], arguments["header"]
+            )
+
+        return program
 
 
 def _fill_factors(arguments: Arguments, seed: int, names: tuple[str, ...]) -> None:

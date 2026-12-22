@@ -60,6 +60,11 @@ clamped SwiGLU and SiTU.
 At 16 and 128 tokens per rank, subsequent GB300 measurements selected
 dependent launches for NVFP4 requantization and peer W2, removing the
 original search override that disabled them.
+The MXFP8 and NVFP4 publishers can also write the expert IDs and token
+count to a second destination. At 8, 16 and 128 tokens per rank, these
+calls use separate schedules selected by full searches on GB300. The
+original single-destination layouts retain their existing schedules.
+
 ``helion.dist_moe._bindings`` describes the tables.
 
 A call that the tables do not hold (another shape, dtype, layout or alignment

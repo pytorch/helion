@@ -127,7 +127,9 @@ def _payload_word(values, word, inv):
 
 
 @helion.kernel(backend="cute", static_shapes=True, config=helion.Config(block_sizes=[]))
-def _quant_mx_route_words(x, q, s, ids, routing, header):
+def _quant_mx_route_words(
+    x, q, s, ids, routing, header, peer_header=None, peer_routing=None
+):
     """Publish every token row: its E4M3 wire payload and natural E8M0
     scales, its expert IDs, and with the first row the token count.
 
@@ -136,6 +138,11 @@ def _quant_mx_route_words(x, q, s, ids, routing, header):
     ``[T, groups, 4, 2]``. Four threads share a group of 32 values, as in
     the gate: each reads four words and writes two, and the group's peak is
     the largest of the four. Group ``k`` of a row also publishes its ID ``k``.
+
+    Each call has at least one token. Token zero publishes the count.
+    When supplied, peer_header and peer_routing receive a second copy of
+    the token count and IDs in the same layout. The caller synchronizes
+    both ranks before reading the copies.
     """
     groups = s.size(1)
     for token, part in hl.tile([s.size(0), groups], block_size=[1, 32]):
@@ -157,8 +164,16 @@ def _quant_mx_route_words(x, q, s, ids, routing, header):
             k = group + page * groups
             live_id = k < ids.size(1)
             route = hl.load(ids, [t, k], extra_mask=live_id)
+            if peer_routing is not None:
+                hl.store(
+                    peer_routing, [t, k], route.to(torch.int16), extra_mask=live_id
+                )
             hl.store(routing, [t, k], route.to(torch.int16), extra_mask=live_id)
         if t == 0:
+            if peer_header is not None:
+                hl.store(
+                    peer_header, [group], group * 0 + ids.size(0), extra_mask=group == 0
+                )
             hl.store(header, [group], group * 0 + ids.size(0), extra_mask=group == 0)
 
 
