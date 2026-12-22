@@ -19,10 +19,13 @@ def add_signed_bitfield_seeds(
 
     if not env.config_spec.cute_signed_bitfield_bf16_available:
         return seeds
+    # On SM107 only eight lanes saved time over scalar conversion. Shorter
+    # packets remain valid for explicit configs and ordinary search moves.
+    packets = (8,) if env.config_spec.target_device_capability == (10, 7) else (2, 4, 8)
     for index, seed in enumerate(seeds):
         widths = seed.config.get("cute_vector_widths", [])
         if not isinstance(widths, list) or not any(
-            width in (2, 4, 8) for width in widths
+            width in packets for width in widths
         ):
             continue
         values = deepcopy(seed.config)

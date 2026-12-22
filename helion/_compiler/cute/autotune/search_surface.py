@@ -2132,7 +2132,7 @@ def _normalize_cute_signed_bitfield_bf16(
         config.pop(key, None)
         return
     raise InvalidConfig(
-        f"{key}={value!r} requires a Boolean and a signed-byte BF16 candidate on sm_100a"
+        f"{key}={value!r} requires a Boolean and a signed-byte BF16 candidate on sm_100a or sm_107a"
     )
 
 
