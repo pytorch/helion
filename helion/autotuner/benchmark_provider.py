@@ -3509,23 +3509,32 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         _visit_stmts(hf.body)
         return tuple(sorted(matched))
 
-    def _output_shape_key(self, config: Config) -> tuple[int, ...] | None:
-        """Normalized tuple of output-shape-determining block sizes, or
-        ``None`` if any entry is missing or not an integer."""
+    def _output_shape_config(
+        self, config: Config
+    ) -> tuple[Config, tuple[int, ...], dict[str, object]] | None:
+        """The normalized config, physical widths that size its outputs and
+        the settings projecting search blocks onto those widths."""
         try:
             norm = self.config_spec.normalized_config(config)
         except Exception:
             norm = config
+        indices = self._output_shape_block_indices
         bs = norm.block_sizes
-        key: list[int] = []
-        for i in self._output_shape_block_indices:
-            if i >= len(bs):
+        for i in indices:
+            if i >= len(bs) or not isinstance(bs[i], int) or isinstance(bs[i], bool):
                 return None
-            val = bs[i]
-            if not isinstance(val, int) or isinstance(val, bool):
-                return None
-            key.append(val)
-        return tuple(key)
+        try:
+            physical, settings = self.config_spec.backend.output_block_sizes(
+                self.config_spec, norm, indices
+            )
+        except exc.InvalidConfig:
+            return None
+        return norm, tuple(physical[i] for i in indices), settings
+
+    def _output_shape_key(self, config: Config) -> tuple[int, ...] | None:
+        """Physical widths sizing returned tensors, or None for unresolved blocks."""
+        shape = self._output_shape_config(config)
+        return shape[1] if shape is not None else None
 
     def _config_with_output_block_sizes(
         self, base: Config, target: Config
@@ -3533,21 +3542,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """Clone ``base`` with ``target``'s output-shape-determining block sizes
         substituted and normalized, returning ``None`` if normalization cannot
         preserve those block sizes."""
-        target_key = self._output_shape_key(target)
-        if target_key is None:
+        target_shape = self._output_shape_config(target)
+        base_shape = self._output_shape_config(base)
+        if target_shape is None or base_shape is None:
             return None
-        try:
-            base_norm = self.config_spec.normalized_config(base)
-        except Exception:
-            base_norm = base
+        target_norm, target_key, settings = target_shape
+        base_norm, _, old_settings = base_shape
         cfg_dict: dict[str, Any] = {
-            k: _copy_config_structure(v) for k, v in base_norm.config.items()
+            k: _copy_config_structure(v)
+            for k, v in base_norm.config.items()
+            if k not in old_settings
         }
+        # Normalization takes search blocks, not the projected widths in
+        # target_key. Substitute both the carriers and their projection.
+        cfg_dict.update(settings)
         bs = list(base_norm.block_sizes)
-        if any(i >= len(bs) for i in self._output_shape_block_indices):
-            return None
-        for i, val in zip(self._output_shape_block_indices, target_key, strict=True):
-            bs[i] = val
+        for i in self._output_shape_block_indices:
+            bs[i] = target_norm.block_sizes[i]
         cfg_dict["block_sizes"] = bs
         try:
             self.config_spec.normalize(cfg_dict, _fix_invalid=True)
