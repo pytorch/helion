@@ -35,6 +35,7 @@ pytestmark = pytest.mark.cpu_only
 
 def _sm107_offset_gemm(
     *,
+    check_launchers: bool = False,
     n: int = 1536,
     k: int = 2048,
     dtype: torch.dtype = torch.bfloat16,
@@ -68,46 +69,88 @@ def _sm107_offset_gemm(
         spec = bound.config_spec
         assert direct == spec.compiler_seed_configs
         default = spec.default_config()
-        if default.get("tcgen05_grouped_mode") != "worklist_nm":
+        if not check_launchers:
             return spec, []
-        code = bound.to_code(default)
-        assert code == bound.to_code(grouped_ab_k_config(1))
+        assert default.get("tcgen05_grouped_mode") == "worklist_nm"
         generation = spec.create_config_generation()
-        pair = generation.transfer_seed(default)
-        assert pair is not None and pair in generation.seed_flat_config_pairs()
-        assert bound.to_code(pair[1]) == code
-        plans = [wrapper_plans(code)]
-        if n == 1536 and k == 2048:
-            # A search can change either coordinate without losing the
-            # device worklist. Check the launcher for those schedules too.
-            fields = generation._key_to_flat_indices
-            (tile_k,), _ = fields["tcgen05_grouped_ab_tile_k"]
-            (cluster_m,), _ = fields["tcgen05_cluster_m"]
-            for tile, cluster in ((None, 1), (None, 2), (128, 2)):
-                flat = list(pair[0])
-                flat[tile_k], flat[cluster_m] = tile, cluster
-                config = generation.unflatten(flat)
-                assert config.get("tcgen05_grouped_mode") == "worklist_nm"
-                assert config.get("tcgen05_grouped_ab_tile_k") == tile
-                assert config.get("tcgen05_cluster_m") == cluster
-                plans.append(wrapper_plans(bound.to_code(config)))
-        return spec, plans
+        seeds = [
+            pair
+            for pair in generation.seed_flat_config_pairs()
+            if pair[1].get("tcgen05_grouped_mode") == "worklist_nm"
+        ]
+        assert generation.transfer_seed(default) == seeds[0]
+        fields = generation._key_to_flat_indices
+        (tile_k,), _ = fields["tcgen05_grouped_ab_tile_k"]
+        (cluster_m,), _ = fields["tcgen05_cluster_m"]
+        plans = {}
+        for flat, config in seeds:
+            depth = config["tcgen05_ab_stages"]
+            explicit = grouped_ab_k_config(1, stages=depth)
+            if depth in (4, 6):
+                explicit.config.pop("tcgen05_grouped_ab_tile_k")
+            assert generation.transfer_seed(explicit) == (flat, config)
+            source = bound.to_code(config)
+            if not plans:
+                assert bound.to_code(default) == source == bound.to_code(explicit)
+            plans[config] = wrapper_plans(source)
+            # Fusing a deep ring must shrink it to fit shared memory.
+            # A CTA pair can hold one more K128 stage than a single CTA.
+            tile = explicit.get("tcgen05_grouped_ab_tile_k")
+            flipped = 128 if tile is None else None
+            for physical, cluster in ((tile, 2), (flipped, 1), (flipped, 2)):
+                neighbor = list(flat)
+                neighbor[tile_k], neighbor[cluster_m] = physical, cluster
+                other = generation.unflatten(neighbor)
+                assert other.get("tcgen05_grouped_mode") == "worklist_nm"
+                assert other.get("tcgen05_grouped_ab_tile_k") == physical
+                assert other.get("tcgen05_cluster_m") == cluster
+                limit = 3 if cluster == 1 else 4
+                assert other.get("tcgen05_ab_stages") == (
+                    min(depth, limit) if physical == 128 else depth
+                )
+                # Both unfused seeds reach the same repaired K128 rings.
+                if other not in plans:
+                    plans[other] = wrapper_plans(bound.to_code(other))
+        return spec, list(plans.values())
 
 
 @pytest.fixture(scope="module")
 def sm107_offset_example():
-    return _sm107_offset_gemm()
+    return _sm107_offset_gemm(check_launchers=True)
 
 
-@pytest.mark.parametrize("n,k", [(1536, 2048), (1024, 512)])
-def test_sm107_offset_worklist_default(sm107_offset_example, n: int, k: int) -> None:
+@pytest.mark.parametrize(
+    "n,k,smem,depths",
+    [
+        (1536, 2048, 232448, (6, 4, 2)),
+        (1024, 512, 232448, (2,)),
+        (1536, 896, 232448, (2,)),
+        (1536, 1024, 215040, (6, 4, 2)),
+        (1536, 1024, 215039, (4, 2)),
+        (1536, 8192, 232448, (6, 4, 2)),
+    ],
+)
+def test_sm107_offset_worklist_default(
+    sm107_offset_example, n: int, k: int, smem: int, depths: tuple[int, ...]
+) -> None:
     spec, _ = (
-        sm107_offset_example if (n, k) == (1536, 2048) else _sm107_offset_gemm(n=n, k=k)
+        sm107_offset_example
+        if (n, k, smem) == (1536, 2048, 232448)
+        else _sm107_offset_gemm(n=n, k=k, smem=smem)
     )
     default = spec.default_config()
     assert default.get("tcgen05_grouped_mode") == "worklist_nm"
     assert default.get("tcgen05_cluster_m") == 1
-    assert default.get("tcgen05_grouped_ab_tile_k") == 128
+    assert default.get("tcgen05_grouped_ab_tile_k") == (128 if depths[0] == 2 else None)
+    assert default.get("tcgen05_ab_stages") == depths[0]
+    assert (
+        tuple(
+            config["tcgen05_ab_stages"]
+            for _, config in spec.create_config_generation().seed_flat_config_pairs()
+            if config.get("tcgen05_grouped_mode") == "worklist_nm"
+        )
+        == depths
+    )
     assert default.block_sizes == [256, 128, 64]
     assert spec.autotune_reference_config().get("tcgen05_grouped_mode") is None
     assert spec.compiler_default_config in spec.compiler_seed_configs
@@ -118,7 +161,7 @@ def test_sm107_offset_worklist_holds_layout_dtype(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, schedules = sm107_offset_example
-    assert len(schedules) == 4
+    assert len(schedules) == 10
     launch = marshalled_launch(monkeypatch)
     offsets = torch.arange(17, dtype=torch.int32) * 128
     for plans in schedules:

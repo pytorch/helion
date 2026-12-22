@@ -14777,10 +14777,10 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         return cls._seed_configs(env, device_ir)
 
 
-def sm107_grouped_offsets_default(
+def sm107_grouped_offsets_seeds(
     env: CompileEnvironment, device_ir: DeviceIR
-) -> Config | None:
-    """A one-CTA N,M worklist for plain BF16 GEMMs over device offsets.
+) -> list[Config]:
+    """Rank one-CTA N,M worklists for plain BF16 GEMMs over device offsets.
 
     A rectangular grid visits every packed row for every group, including
     the masked-out rows. Use the device scheduler to walk just the active
@@ -14788,9 +14788,9 @@ def sm107_grouped_offsets_default(
     distribution, including empty groups, on every graph replay.
 
     The physical K128 proof requires a fresh output and a closed, zero-seeded
-    addmm loop over direct loads. Pair two logical K64 steps without changing
-    the tile size that the kernel observes. This route is independent of the
-    much wider Blackwell grouped search and its host worklists.
+    addmm loop over direct loads. Keep that eligibility proof for all
+    schedules, including those that issue each K64 step separately.
+    The first seed is the default when autotuning is off.
     """
     spec = env.config_spec
     state = spec.tcgen05
@@ -14810,7 +14810,7 @@ def sm107_grouped_offsets_default(
         or len(spec.matmul_facts) != 1
         or len(device_ir.root_ids) != 1
     ):
-        return None
+        return []
     fact = _tcgen05_grouped_worklist_fact(env)
     if (
         fact is None
@@ -14828,7 +14828,7 @@ def sm107_grouped_offsets_default(
             for i, n in enumerate((256, 128, 64))
         )
     ):
-        return None
+        return []
     from ...cute_mma import _row_view_tensors_on_one_device
     from ...cute_mma import _worklist_counts_fit_int32
     from ...cute_mma import analyze_tcgen05_grouped_worklist
@@ -14859,7 +14859,7 @@ def sm107_grouped_offsets_default(
         or analysis.row_placement
         or analysis.scatter_add
     ):
-        return None
+        return []
     hints = analysis.seed_facts
     if (
         hints.b_major != "k"
@@ -14873,35 +14873,43 @@ def sm107_grouped_offsets_default(
             column_tile=128,
         )
     ):
-        return None
-    footprint = tcgen05_grouped_nm_seed_smem_bytes(
-        groups=hints.groups_hint,
-        source_m_tile=128,
-        block_k=128,
-        cluster_m=1,
-        dtype_bytes=2,
-        output_dtype_bytes=2,
-        ab_stages=2,
-        output_staging=analysis.output_staging,
-    )
-    if (
-        footprint + TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM
-        > target_facts.per_cta_smem_capacity_bytes(env.device)
-    ):
-        return None
-    return Config(
-        block_sizes=[256, 128, 64],
-        pid_type="persistent_interleaved",
-        tcgen05_cluster_m=1,
-        tcgen05_cluster_n=1,
-        tcgen05_ab_stages=2,
-        tcgen05_acc_stages=2,
-        tcgen05_c_stages=2,
-        tcgen05_num_epi_warps=4,
-        tcgen05_grouped_mode="worklist_nm",
-        tcgen05_grouped_worklist_source_m_tile=128,
-        tcgen05_grouped_ab_tile_k=128,
-    )
+        return []
+    # At 16 or more K64 steps, prefer a deeper operand pipeline. Six
+    # stages won across K=1024 to 8192 with both balanced and skewed
+    # groups. Keep four stages when the deeper ring does not fit. At
+    # K=512 there was no consistent gain over the fused pair.
+    schedules = ((64, 6), (64, 4), (128, 2)) if fact.static_k >= 1024 else ((128, 2),)
+    capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
+    seeds = []
+    for block_k, stages in schedules:
+        footprint = tcgen05_grouped_nm_seed_smem_bytes(
+            groups=hints.groups_hint,
+            source_m_tile=128,
+            block_k=block_k,
+            cluster_m=1,
+            dtype_bytes=2,
+            output_dtype_bytes=2,
+            ab_stages=stages,
+            output_staging=analysis.output_staging,
+        )
+        if footprint + TCGEN05_GROUPED_NM_SEED_SMEM_HEADROOM > capacity:
+            continue
+        seed = Config(
+            block_sizes=[256, 128, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=stages,
+            tcgen05_acc_stages=2,
+            tcgen05_c_stages=2,
+            tcgen05_num_epi_warps=4,
+            tcgen05_grouped_mode="worklist_nm",
+            tcgen05_grouped_worklist_source_m_tile=128,
+        )
+        if block_k == 128:
+            seed.config[TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY] = block_k
+        seeds.append(seed)
+    return seeds
 
 
 def grouped_row_union_carrier(
