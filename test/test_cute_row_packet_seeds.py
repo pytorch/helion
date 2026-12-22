@@ -1267,6 +1267,86 @@ def test_wide_row_reload_needs_aligned_rows_and_a_shared_vector() -> None:
         )
 
 
+def _streamed_row(
+    op: str,
+    rows: int,
+    *,
+    capability: tuple[int, int] = (10, 7),
+    offset: int = 0,
+    weight_offset: int = 0,
+) -> BoundKernel:
+    rms = op == "rms"
+    example = (
+        import_example("rms_norm").rms_norm_fwd
+        if rms
+        else import_example("softmax").softmax
+    )
+    kernel = helion.kernel(
+        example.fn,
+        backend="cute",
+        static_shapes=True,
+        fast_math=not rms,
+        ignore_warnings=[helion.exc.FastMathUnused],
+    )
+    dtype = torch.bfloat16 if rms else torch.float32
+    x = torch.empty(rows * 4096 + offset, dtype=dtype)[offset:].view(rows, 4096)
+    args = (
+        (x, torch.empty(4096 + weight_offset, dtype=dtype)[weight_offset:])
+        if rms
+        else (x,)
+    )
+    return cpu_bind(kernel, args, capability=capability)
+
+
+@pytest.mark.parametrize("op", ["rms", "softmax"])
+def test_sm107_streamed_row_default_keeps_the_reference_scalar(op: str) -> None:
+    # Different heights from the measured rows, still larger than L2.
+    rms = op == "rms"
+    bound = _streamed_row(op, 49152 if rms else 24576)
+    spec = bound.config_spec
+    default = spec.default_config()
+    promoted = spec.compiler_default_config
+    assert promoted is not None and promoted in spec.compiler_seed_configs
+    for sibling in spec.compiler_seed_configs:
+        if sibling is not promoted:
+            assert (
+                sibling.get("cute_vector_widths") is not promoted["cute_vector_widths"]
+            )
+    assert default.block_sizes == [1]
+    assert default.config["num_threads"] == [1, 64 if rms else 128]
+    assert default.config["cute_vector_widths"] == [16 if rms else 4, 1]
+    assert default.config["cute_lane_layouts"] == ["strided", "blocked"]
+    assert default.config["reduction_loops"] == [2048 if rms else 4096]
+    assert default.config["cute_reduction_reloads"] == [
+        "register" if rms else "register_prefetch"
+    ]
+    assert default.config["cute_independent_reduction"]
+    assert default.config["cute_replicated_reduction"]
+    reference = spec.autotune_reference_config()
+    assert reference.config["cute_vector_widths"] == [1, 1]
+    assert reference.config["reduction_loops"] == [1024]
+    assert "_cute_load_l2_evict_last" in bound.to_code(default)
+
+
+@pytest.mark.parametrize("op", ["rms", "softmax"])
+@pytest.mark.parametrize("case", ["unaligned", "sm103", "small"])
+def test_sm107_streamed_row_default_requires_aligned_large_rows(
+    op: str, case: str
+) -> None:
+    bound = _streamed_row(
+        op,
+        32 if case == "small" else 32768,
+        capability=(10, 3) if case == "sm103" else (10, 7),
+        offset=int(case == "unaligned"),
+    )
+    assert bound.config_spec.compiler_default_config is None
+
+
+def test_sm107_streamed_row_declines_misaligned_weight() -> None:
+    bound = _streamed_row("rms", 49152, weight_offset=1)
+    assert bound.config_spec.compiler_default_config is None
+
+
 def test_one_row_plan_serves_the_five_families(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

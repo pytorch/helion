@@ -45,6 +45,7 @@ from .....autotuner.config_spec import get_valid_eviction_policies
 from .....exc import InvalidConfig
 from .....language._gelu_tanh_approx import _gelu_erf
 from .....language._gelu_tanh_approx import _gelu_tanh_approx
+from .....language._tracing_ops import _get_symnode
 from .....language._tracing_ops import _host_tensor
 from .....language.inline_asm_ops import inline_asm_elementwise
 from .....language.memory_ops import load as language_load
@@ -16866,8 +16867,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # Streamed-once pointwise inputs benefit from L2::evict_last on the
         # hoisted vec loads (triton's pointwise winners routinely carry
         # evict_last; measured +1.7% on fp32 mul under do_bench's flush).
-        # Seed-only: this heuristic never promotes to the autotune-off
-        # default, and a plain-policy alternate is planted alongside.
+        # Seed-only: a plain-policy alternate is planted alongside.
         # Sized from the live spec, not memory_op_facts: loads carrying an
         # explicit ``hl.load(..., eviction_policy=...)`` get no config slot,
         # so the fact count can exceed the list the search space expects.
@@ -17927,26 +17927,114 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     WIDE_PACKET_THREADS = 256
 
     @classmethod
+    def streamed_binary_default(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        """Four 16-byte packets per thread for two streamed bf16 operands.
+
+        The scalar tile walks the rows on thread x, so each lane reads a
+        separate sector. Put eight lanes across each row: 128 contiguous
+        bytes per row per load, with half the load payload per thread of the
+        32-byte packets seeded for gathers. Keep the ordinary default for
+        partial tiles, broadcasts, gathers and inputs that fit in L2.
+        """
+        spec = env.config_spec
+        if (
+            spec.target_device_capability != (10, 7)
+            or not env.settings.static_shapes
+            or env.settings.autotune_config_overrides
+            or len(spec.pointwise_facts) != 1
+            or len(spec.block_sizes) != 2
+            or len(device_ir.graphs) != 1
+            or device_ir.host_function is None
+            or len(spec.memory_op_facts) != 3
+            or spec.load_eviction_policies.length != 2
+        ):
+            return None
+        axes = tuple(item.block_id for item in spec.block_sizes)
+        row, col = axes
+        m = _cute_static_block_extent(env, row)
+        n = _cute_static_block_extent(env, col)
+        if (
+            m is None
+            or n is None
+            or m * n * torch.bfloat16.itemsize <= _device_l2_bytes(env)
+            or spec.cute_tile_loop_paths != ((axes,),)
+            or any(
+                op.dtype != torch.bfloat16
+                or op.subscript_block_ids != axes
+                or op.subscript_extents != (m, n)
+                or op.subscript_strides != (n, 1)
+                for op in spec.memory_op_facts
+            )
+        ):
+            return None
+        # Only two direct, unmasked loads, a binary operation, and its store.
+        body = [
+            node
+            for node in device_ir.graphs[0].graph.nodes
+            if node.op != "output" and node.target not in (_host_tensor, _get_symnode)
+        ]
+        if len(body) != 4:
+            return None
+        x, y, op, store = body
+        if (
+            x.target is not language_load
+            or y.target is not language_load
+            or store.target is not language_store
+            or op.target
+            not in (
+                torch.ops.aten.add.Tensor,
+                torch.ops.aten.sub.Tensor,
+                torch.ops.aten.mul.Tensor,
+            )
+            or op.args != (x, y)
+            or store.args[2] is not op
+            or any(v is not None for v in (*x.args[2:], *y.args[2:], *store.args[3:]))
+        ):
+            return None
+        # Import here because the column seeds use the tile helpers above.
+        from .cute_column_per_sm import _reads_own_base
+
+        with device_ir.host_function:
+            for access in (x, y, store):
+                operand = node_tensor(access.args[0])
+                if (
+                    operand is None
+                    or not _reads_own_base(env, operand)
+                    or not flat_gather_lane.base_aligned_for_seed(env, operand, 16)
+                ):
+                    return None
+        packets = cls._wide_row_packet_seeds(
+            env, spec.pointwise_facts[0], list(axes), col, packet_bytes=16
+        )
+        if not packets or packets[0].block_sizes != [32, 256] or m % 32 or n % 256:
+            return None
+        return Config.from_dict(
+            packets[0].config | {"load_eviction_policies": ["l1_l2_last"] * 2}
+        )
+
+    @classmethod
     def _wide_row_packet_seeds(
         cls,
         env: CompileEnvironment,
         fact: PointwiseElementwiseFact,
         candidates: list[int],
         vec_block: int,
+        *,
+        packet_bytes: int = WIDE_PACKET_BYTES,
     ) -> list[Config]:
-        """Rows of 32-byte packets with the register budget to keep them in flight.
+        """Rows of packets with the register budget to keep them in flight.
 
         A two-axis pointwise kernel whose rows are gathered or streamed
         (embedding: ``weight[idx, tile_e]``) is bandwidth-bound on the row
-        reads. Eight lanes of 32-byte packets cover a 256-byte row segment
-        per load, four such loads are hoisted per thread, and the rest of the
-        CTA's 256 threads take rows, one each (32 rows per CTA at eight
-        lanes). The seed carries ``cute_min_blocks_per_mp=1`` so ptxas keeps
+        reads. Eight lanes cover 256 bytes of a gathered row with 32-byte
+        packets or 128 bytes of an SM107 binary row with 16-byte packets.
+        Each thread hoists four loads, with 32 rows per CTA at eight lanes.
+        The seed carries ``cute_min_blocks_per_mp=1`` so ptxas keeps
         the four packets in registers instead of capping them for occupancy
         (embedding s1 on B200: 4.44 us with the hint, 5.51 without), and a
-        ``cute_pdl`` twin (another 0.2 us back to back). Every cold search of
-        embedding s1 that reached parity with Triton found this class; the
-        16-byte packet seeds start 30-80% away from it.
+        ``cute_pdl`` twin (another 0.2 us back to back).
         """
         spec = env.config_spec
         if len(candidates) != 2:
@@ -17956,7 +18044,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             fact,
             candidates,
             vec_block,
-            cls.WIDE_PACKET_BYTES,
+            packet_bytes,
             cls.WIDE_PACKET_LANES,
         )
         if layout is None or not spec.supports_config_key("cute_min_blocks_per_mp"):
