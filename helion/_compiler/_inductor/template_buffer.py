@@ -1113,6 +1113,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             if isinstance(target, ast.Name)
         }
 
+        device_def: ast.FunctionDef | None = None
         # Rename functions, module-level vars, and all references to them.
         for node in ast.walk(root):
             if isinstance(node, ast.FunctionDef):
@@ -1120,11 +1121,29 @@ class HelionTemplateBuffer(TemplateBuffer):
                     node.name = str(Placeholder.KERNEL_NAME)
                 elif node.name == inner_fn:
                     node.name = inner_fn_placeholder
+                    device_def = node
             elif isinstance(node, ast.Name):
                 if node.id == inner_fn:
                     node.id = inner_fn_placeholder
                 elif node.id in module_level_vars:
                     node.id = module_level_vars[node.id]
+        if device_def is not None:
+            # The decorator runs at definition time: only capture assignments
+            # that the wrapper has initialized before its device function.
+            preceding = {
+                target.id
+                for stmt in itertools.takewhile(
+                    lambda stmt: stmt is not device_def, root.body
+                )
+                if isinstance(stmt, ast.Assign)
+                for target in stmt.targets
+                if isinstance(target, ast.Name)
+            }
+            self._bound_kernel.env.backend.scope_inductor_kernel_globals(
+                device_def,
+                inner_fn,
+                {k: v for k, v in module_level_vars.items() if v in preceding},
+            )
 
     def _build_and_unparse(
         self,
