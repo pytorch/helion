@@ -1557,12 +1557,20 @@ def test_a_record_renders_in_this_process_on_the_cpu_model(tmp_path: Path) -> No
     ):
         index = pretuned_codegen.render_kernel(head, record, out)
     assert probes.pop("arch", "sm_100a") == "sm_100a"
+    atoms: tuple[str, ...] = ("universal", "warp", "tcgen05")
+    if importlib.util.find_spec("cutlass") is not None:
+        import cutlass
+
+        # The fbtriton job pins 4.4.2, whose nvgpu module does not
+        # export the OperandMajorMode used by the tcgen05 probe.
+        if cutlass.__version__ == "4.4.2":
+            atoms = ("universal", "warp")
     assert probes == {
         "maxnreg": True,
         "registers": 65536,
         "units": 148,
         "workers": (148, 60, 128),
-        "atoms": ("universal", "warp", "tcgen05"),
+        "atoms": atoms,
         "device": ("cuda:0", False),
     }
     # Each launch is bound in the mode its benchmark bound it in. The
@@ -2021,6 +2029,39 @@ def test_compare_names_a_kernel_that_the_base_does_not_register(
     assert not (tmp_path / "out" / "base" / "tiny").exists()
 
 
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [("last words\n  \n", "last words"), (" \n\n", "exit status 3")],
+)
+def test_renderer_uses_log_for_an_interrupted_worker(
+    tmp_path: Path, message: str, expected: str
+) -> None:
+    out = tmp_path / "out"
+    target = out / "tiny"
+    target.mkdir(parents=True)
+    error = target / "error.txt"
+    error.write_text("an earlier failure")
+
+    def interrupted(
+        *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert not error.exists()
+        error.touch()
+        (target / "render.log").write_text(message)
+        return subprocess.CompletedProcess(["worker"], 3)
+
+    with patch.object(subprocess, "run", interrupted):
+        results = pretuned_codegen.render_tree(
+            tmp_path,
+            {"tiny": tmp_path / "record.json"},
+            out,
+            jobs=1,
+            python=sys.executable,
+            announce=lambda _: None,
+        )
+    assert results["tiny"]["error"] == expected
+
+
 @pytest.mark.slow
 def test_a_new_record_notes_which_launches_the_cpu_model_reproduces(
     tmp_path: Path,
@@ -2081,12 +2122,15 @@ def test_a_new_record_notes_which_launches_the_cpu_model_reproduces(
     ]
     # A record that does not render stays as it was, and the command fails.
     (head / "pretuned_kernels" / "tiny" / "tiny.py").write_text(
-        "raise ImportError('no kernel here')\n"
+        # Native modules can print diagnostics after the traceback at exit.
+        "import atexit\n"
+        "atexit.register(print, 'unrelated shutdown message')\n"
+        "raise ImportError('no kernel here: ' + chr(0xdcff))\n"
     )
     before = path.read_bytes()
     capsys.readouterr()
     assert copy.main(["confirm", "--kernels", "tiny", "--jobs", "1"]) == 2
     assert capsys.readouterr().out == (
-        "tiny: not checked, its record is as it was: ImportError: no kernel here\n"
+        "tiny: not checked, its record is as it was: ImportError: no kernel here: \\udcff\n"
     )
     assert path.read_bytes() == before
