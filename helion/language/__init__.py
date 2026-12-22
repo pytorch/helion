@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ._rounded_ops import _mul_rn as _mul_rn
 from .atomic_ops import atomic_add as atomic_add
 from .atomic_ops import atomic_and as atomic_and
 from .atomic_ops import atomic_cas as atomic_cas
