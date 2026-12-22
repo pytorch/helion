@@ -2224,6 +2224,21 @@ class TestInductorCute(InductorBackendTestCase):
         with config.patch({"triton.mix_order_reduction": True}):
             self.compile(fn, x, backend="cute", tol=0)
 
+    def test_mix_order_pointwise_reuse(self):
+        # Reusing the cumsum would clobber an input of the last pass.
+        def fn(x, a):
+            y = x + a.cumsum(-1)
+            return x.sum(0), y + y.sum(1, keepdim=True)
+
+        x, a = (
+            torch.randint(-2, 3, (8192, 640), device=DEVICE, dtype=torch.float32)
+            for _ in range(2)
+        )
+        with config.patch(
+            {"triton.mix_order_reduction": True, "inplace_buffers": True}
+        ):
+            self.compile(fn, x, a, backend="cute", tol=0)
+
     @needs_native_matmul
     def test_dot_keeps_k_loop(self):
         # A K of 64 is one block, but on an SM100-family GPU a 16-bit dot keeps its K

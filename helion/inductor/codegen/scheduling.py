@@ -634,6 +634,36 @@ class HelionScheduling(SIMDScheduling):
         cache the first one started with, as an rdim's segments do, so that a
         load of a buffer the kernel stores reads its own segment's part."""
         helion_kernel = cast("HelionKernel", kernel)
+        if kernel.mix_order_reduction and helion_config.backend == "cute":
+            # CuTe may interchange the lane loop and the loop over tile_x,
+            # then replay the body to finish the reduction over r. For
+            # y = x + a.cumsum(-1) and y + y.sum(1, keepdim=True) beside
+            # x.sum(0), decide_inplace_update() would reuse the cumsum:
+            #     tmp1 = in_out0[tile_y, tile_x, :]
+            #     tmp2 = tmp0 + tmp1
+            #     tmp3 = torch.sum(tmp2, -1)
+            #     ...
+            #     in_out0[tile_y, tile_x, :] = tmp5
+            # The replay could read tmp5 in place of tmp1 (BackendUnsupported).
+            # Keep inputs of full-tile pointwise stores apart from their
+            # outputs. Reduced epilogues outside the loop may still reuse.
+            protected = V.graph.never_reuse_buffers
+            added = (
+                OrderedSet(
+                    read.name
+                    for node in EnableReduction.filter(node_schedule)
+                    if not node.is_reduction()
+                    for read in node.read_writes.reads
+                    if node.can_inplace(read)
+                )
+                - protected
+            )
+            protected.update(added)
+            try:
+                super()._codegen_node_schedule_body(node_schedule, kernel)
+            finally:
+                protected.difference_update(added)
+            return
         if helion_kernel.axis_segments is None:
             super()._codegen_node_schedule_body(node_schedule, kernel)
             return
