@@ -31,6 +31,20 @@ def has_explicit_pdl() -> bool:
     return CompileEnvironment.current().config_spec.has_explicit_pdl
 
 
+def pdl_allows_noncoherent_loads(config: Config) -> bool:
+    """Noncoherent loads require inputs to be ready at grid launch.
+
+    Even with the wait ahead of the load in the generated kernel::
+
+        cute.arch.griddepcontrol_wait()
+        packet = _cute_load_v16b_if(ptr, mask, ty, "nc_l2_first")
+
+    ptxas can issue LDG.E.128.CONSTANT before ACQBULK and read stale data.
+    Both the automatic and explicit waits need coherent loads.
+    """
+    return config.get("cute_pdl") is not True and not has_explicit_pdl()
+
+
 def config_conflicts_with_required_owner(spec: ConfigSpec, config: Config) -> bool:
     """Reject native schedules that cannot issue a required PDL or assertion effect.
 

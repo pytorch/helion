@@ -5,9 +5,9 @@ A load site's hint is one of: nothing; an L1 eviction priority
 (``cute.arch.load(ptr, T, level1_eviction_priority='evict_last')``); the
 streaming cache operator (``cop='cs'``, evict-first at L1 and L2); or an L2
 policy ``cute.arch.load`` cannot express (``l2_last``, ``l1_l2_first``,
-``l1_l2_last`` and, for read-only sources, ``nc_l2_first``), which is emitted
-as a call to the inline-PTX helpers of ``l2_policy.py`` /
-``readonly_packet_load_helpers.py`` (``createpolicy.fractional``) with the
+``l1_l2_last`` and, for read-only sources without dependent launch,
+``nc_l2_first``), which is emitted as a call to the inline-PTX helpers of
+``l2_policy.py`` / ``readonly_packet_load_helpers.py`` (``createpolicy.fractional``) with the
 packet load's call shape, ``NAME(PTR, ir.VectorType.get([V], ELEM.mlir_type))``,
 one helper per packet width (``CachePolicy.vector_helper``; the 32-byte row
 of the L2 policies -- the 256-bit ``.v8.b32`` load, SM100+ PTX -- only behind

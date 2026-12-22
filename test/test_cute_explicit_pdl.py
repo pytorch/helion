@@ -97,6 +97,18 @@ def test_entry_order_and_programmatic_launch(capability: tuple[int, int]) -> Non
                 assert node.func.attr not in {"load", "store", "copy", "atomic_add"}
 
 
+def test_explicit_wait_keeps_readonly_packets_coherent() -> None:
+    code = _render(
+        _entry,
+        num_threads=[64],
+        cute_vector_widths=[4],
+        load_eviction_policies="nc_l2_first",
+    )
+    assert "griddepcontrol_wait()" in code
+    assert "load_nc_l2_evict_first" not in code
+    assert "cute.arch.load(x.iterator" in code
+
+
 @pytest.mark.parametrize("cute_pdl", [False, True])
 def test_explicit_exit_overrides_automatic_release(cute_pdl: bool) -> None:
     code = _render(_exit, cute_pdl=cute_pdl, cute_pdl_release="entry")

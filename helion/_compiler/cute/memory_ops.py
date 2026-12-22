@@ -10358,15 +10358,18 @@ def _cute_load_source_is_never_written(state: CodegenState) -> bool:
 
 
 def _cute_load_source_is_readonly(state: CodegenState) -> bool:
-    """Whether ``nc_l2_first`` may read this load's source: the noncoherent
-    cache path needs a source no write in the kernel can alias
-    (``_cute_load_source_is_never_written``) on a target that has it."""
+    """Whether the source is read-only throughout this grid's execution."""
     from .cutedsl_compat import readonly_packet_load_supported
+    from .pdl_ops import pdl_allows_noncoherent_loads
 
     env = CompileEnvironment.current()
-    return readonly_packet_load_supported(
-        env.config_spec.target_device_capability, torch.version.cuda
-    ) and _cute_load_source_is_never_written(state)
+    return (
+        readonly_packet_load_supported(
+            env.config_spec.target_device_capability, torch.version.cuda
+        )
+        and pdl_allows_noncoherent_loads(state.config)
+        and _cute_load_source_is_never_written(state)
+    )
 
 
 def _cute_load_has_placeholder_value(state: CodegenState) -> bool:
@@ -10829,8 +10832,6 @@ def _(state: CodegenState) -> object:
                     policies[eviction_slot] if eviction_slot < len(policies) else ""
                 )
             if policy == "nc_l2_first" and not _cute_load_source_is_readonly(state):
-                # The noncoherent packet load needs a source no write in the
-                # kernel can alias.
                 policy = ""
             # Inline-PTX L2 hints apply to aligned packets of 16, 8 and
             # 4 bytes (32 under ``cute_wide_packet_hints``).
