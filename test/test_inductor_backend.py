@@ -2175,6 +2175,16 @@ class TestInductorCute(InductorBackendTestCase):
     def test_mix_order_reduction(self):
         self.check_mix_order_reduction("cute")
 
+    def test_mix_order_extension_with_prologue(self):
+        # The wrapper used to pass y to the pair before allocating it.
+        def fn(x):
+            y = x * x
+            return x.sum(1), x.sum(0), y, y.sum(0)
+
+        x = torch.randint(-2, 3, (8192, 640), device=DEVICE, dtype=torch.float32)
+        with config.patch({"triton.mix_order_reduction": True}):
+            self.compile(fn, x, backend="cute", tol=0)
+
     @needs_native_matmul
     def test_dot_keeps_k_loop(self):
         # A K of 64 is one block, but on an SM100-family GPU a 16-bit dot keeps its K

@@ -741,20 +741,16 @@ def restore_unfused_reindex(node: BaseSchedulerNode) -> None:
         refresh_group_node_dependencies(node)
 
 
-def holds_reduction_prologue(node: BaseSchedulerNode) -> bool:
-    """Whether `node` holds a pointwise node one of its reductions reads, a
+def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
+    """Whether `groups` hold a pointwise node one of their reductions reads, a
     producer fused before it (reindex_onto_reduction()): Inductor's
     mix-order codegen emits every pointwise node of a pair's non-contiguous
     node after the pair's reductions, as their epilogue
     (SIMDScheduling._split_mix_order_reduction_epilogue()); the contiguous
     node's run before them."""
-    nodes = node.get_nodes()
-    reductions = [sn for sn in nodes if sn.is_reduction()]
-    return any(
-        not sn.is_reduction() and sn.get_operation_names() & reduction.ancestors
-        for sn in nodes
-        for reduction in reductions
-    )
+    nodes = [sn for group in groups for sn in group.get_nodes()]
+    pointwise = OrderedSet(sn.get_name() for sn in nodes if not sn.is_reduction())
+    return any(sn.is_reduction() and pointwise & sn.ancestors for sn in nodes)
 
 
 def static_layout(node: IRNode) -> bool:
@@ -2002,7 +1998,8 @@ class HelionChoices(InductorChoices):
         (mix_order_split()). Neither node may already be in a mix-order
         kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
-        (holds_reduction_prologue()). helion.inductor takes such a pair in
+        (holds_reduction_prologue()). can_fuse() checks the latter condition
+        again when extending a pair. helion.inductor takes such a pair in
         can_fuse(), can_fuse_horizontal(), score_fusion() and HelionScheduling's
         can_fuse_horizontal() and fuse(). From PyTorch 2.17 on, Inductor's
         own fusion hooks take it, as they take Triton's (SIMDScheduling's
@@ -2083,9 +2080,31 @@ class HelionChoices(InductorChoices):
         computing a cat of equal parts stays out of a reduction kernel that
         loops over long chunks or runs (masked_into_looped_split()), and a
         reduction stays out of a BatchNorm over a cat kept as one kernel
-        (reduction_beside_parts_kept_whole())."""
+        (reduction_beside_parts_kept_whole()). A mix-order pair's
+        non-contiguous side takes no extension that would schedule a
+        pointwise producer after its reduction (holds_reduction_prologue())."""
         if masked_into_looped_split(node1, node2) or (
             reduction_beside_parts_kept_whole(node1, node2)
+        ):
+            return False
+        # FusedMixOrderReductions also asks can_fuse() about extending
+        # either side of an existing pair. Apply takes_mix_order_pair()'s
+        # prologue check to the combined non-contiguous side then too.
+        # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
+        # makes the wrapper read y before its allocation (UnboundLocalError):
+        #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
+        #     buf3 = empty_strided_cuda(...)
+        #     helion_fused_mul_1(..., reinterpret_tensor(buf3, ...))
+        if (
+            inductor_config.cuda_backend == "helion"
+            and node1.is_reduction()
+            and (device := node1.get_device()) is not None
+            and device.type == "cuda"
+            and isinstance(
+                pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
+            )
+            and node1 is pair.node2
+            and holds_reduction_prologue(node1, node2)
         ):
             return False
         if HelionChoices.mix_order_reductions(node1, node2):
