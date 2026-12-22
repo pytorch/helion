@@ -3284,10 +3284,8 @@ def test_cancellation_gives_descendants_term_grace(
     # after the CLI is killed, so it must still get time to release its claim.
     #
     # The processes, the signals and the adoption are real; the supervisor's
-    # clock is this test's. Its grace periods are seconds, and its reap loop
-    # walks /proc in every pass, so on a busy host the walks alone used up the
-    # cleanup budget and the cancellation ended "cleanup exceeded its
-    # deadline" (KNOWN_GAPS.md, supervisor-cleanup-walks-all-of-proc). Here no
+    # clock is this test's. A child discovery pass can take a variable
+    # fraction of the grace period on a busy host. Here no
     # time passes by itself: a pass of the reap loop takes half a grace
     # period, and none while a KILL the supervisor sent is not yet reaped or
     # while the worker that handles TERM, having been sent it, is still
@@ -3886,29 +3884,248 @@ def test_reviewer_launch_error_is_reported_as_launch_failure(tmp_path, exists):
     assert str(command) in log_path.read_text()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux process-name bytes")
-@pytest.mark.parametrize("unreadable", [False, True])
-def test_cleanup_accepts_non_utf8_process_names(tmp_path, monkeypatch, unreadable):
-    # An unrelated process name must not prevent our descendant cleanup.
-    # Use saved /proc-format bytes to keep invalid names out of other agents'
-    # concurrent process monitors on this shared machine.
-    process = tmp_path / "123"
-    process.mkdir()
-    (process / "stat").write_bytes(b"123 (child\xff) S 0 1 1\n")
-    iterdir = Path.iterdir
-    read_bytes = Path.read_bytes
+@pytest.mark.parametrize("listed", [False, True])
+def test_cleanup_checks_parent_and_process_name_bytes(monkeypatch, listed):
+    # With and without the kernel's per-task list, unreadable and unrelated
+    # entries do not prevent discovering an adopted child. A name can
+    # contain both closing parentheses and arbitrary bytes.
+    root = Path("/proc")
 
-    def process_entries(path):
-        return iter([process]) if path == Path("/proc") else iterdir(path)
+    def entries(path):
+        assert path == root and not listed
+        return iter([root / "12", root / "13", root / "14", root / "self"])
 
-    def process_stat(path):
-        if unreadable and path == process / "stat":
+    def read(path):
+        if path == root / "thread-self/children":
+            if not listed:
+                raise FileNotFoundError
+            return b"12 13 14 "
+        if path == root / "12/stat":
             raise PermissionError("hidepid=1")
-        return read_bytes(path)
+        if path == root / "13/stat":
+            return b"13 (unrelated\xff) S 200 1 1\n"
+        assert path == root / "14/stat"
+        return b"14 (child) \xff) S 100 231 1\n"
 
-    monkeypatch.setattr(Path, "iterdir", process_entries)
-    monkeypatch.setattr(Path, "read_bytes", process_stat)
+    monkeypatch.setattr(Path, "iterdir", entries)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(supervision, "os", SimpleNamespace(getpid=lambda: 100))
+    assert list(supervision._child_groups()) == [(14, 231)]
+
+
+@pytest.mark.parametrize("cancel_after_exit", [False, True])
+def test_cleanup_slow_discovery_keeps_the_signal_and_reap_deadlines(
+    monkeypatch, cancel_after_exit
+):
+    # The command and two detached workers ignore TERM. Each walk
+    # takes 1.5s. The workers exit two ticks apart after KILL, too late
+    # for another walk in between without overrunning the parent's wait.
+    now = 0.0
+    scans = []
+    pending = [123]
+    killed = {}
+    terms = []
+
+    def groups():
+        nonlocal now
+        scans.append(now)
+        if cancel_after_exit and now == 0.0:
+            # Cancel 0.5 s into the first walk after the command exits.
+            now += 0.5
+            writer.close()
+            now += 1.0
+        else:
+            now += 1.5
+        return [(pid, 100 if pid == 123 else pid) for pid in pending]
+
+    def kill(pid, sig):
+        assert pid in pending
+        if sig == signal.SIGTERM:
+            terms.append((pid, now))
+        elif sig == signal.SIGKILL:
+            killed.setdefault(pid, now)
+
+    def waitpid(pid, options):
+        assert (pid, options) == (-1, os.WNOHANG)
+        if not pending:
+            raise ChildProcessError
+        child = pending[0]
+        delay = 0.04 if child == 125 else 0.02
+        if child in killed and now >= killed[child] + delay:
+            pending.pop(0)
+            if child == 123:
+                pending.extend((124, 125))
+            return child, 0
+        return 0, 0
+
+    def sleep(seconds):
+        nonlocal now
+        now = round(now + seconds, 6)
+
+    monkeypatch.setattr(supervision, "_child_groups", groups)
+    monkeypatch.setattr(
+        supervision,
+        "os",
+        SimpleNamespace(
+            getpgrp=lambda: 100, kill=kill, waitpid=waitpid, WNOHANG=os.WNOHANG
+        ),
+    )
+    monkeypatch.setattr(
+        supervision, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
+    if cancel_after_exit:
+        if sys.platform != "linux":
+            pytest.skip("Linux child adoption")
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+            assert supervision._reap_children(completion_fd=reader.fileno())
+    else:
+        assert supervision._reap_children()
+    assert not pending
+    assert len(scans) == 2
+    assert terms == [(124, pytest.approx(3.53)), (125, pytest.approx(3.53))]
+    assert killed == {123: 2.0, 124: 5.0, 125: 5.0}
+    assert now < supervision._SUPERVISOR_CLEANUP_TIMEOUT_SECONDS
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux child adoption")
+@pytest.mark.parametrize(
+    "release,stop", [(9.0, None), (None, None), (9.0, 6.5), (9.0, 0.5)]
+)
+def test_finished_command_drains_a_slow_worker_pool(monkeypatch, capsys, release, stop):
+    # A worker group has taken longer than the entire cancellation
+    # deadline to exit after a completed CuTe test suite. KILL is still
+    # sent on time, and neither waiting nor cancellation proves cleanup.
+    now = 0.0
+    children = set(range(120, 138))
+    kills = {}
+    reader, writer = os.pipe()
+
+    def kill(pid, sig):
+        assert sig == signal.SIGKILL and pid not in kills
+        kills[pid] = now
+
+    def waitpid(pid, options):
+        if not children:
+            raise ChildProcessError
+        if release is not None and now >= release:
+            return children.pop(), 0
+        return 0, 0
+
+    def sleep(seconds):
+        nonlocal now, writer
+        now = round(now + seconds, 6)
+        if writer is not None and stop is not None and now >= stop:
+            os.close(writer)
+            writer = None
+
+    monkeypatch.setattr(
+        supervision, "_child_groups", lambda: ((pid, 100) for pid in children)
+    )
+    monkeypatch.setattr(
+        supervision,
+        "os",
+        SimpleNamespace(
+            getpgrp=lambda: 100, kill=kill, waitpid=waitpid, WNOHANG=os.WNOHANG
+        ),
+    )
+    monkeypatch.setattr(
+        supervision, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
+    try:
+        complete = supervision._reap_children(completion_fd=reader)
+    finally:
+        os.close(reader)
+        if writer is not None:
+            os.close(writer)
+    assert kills == dict.fromkeys(range(120, 138), 2.0)
+    if stop is None and release is not None:
+        assert complete and now == release and not children
+        assert not capsys.readouterr().err
+    else:
+        assert not complete and children
+        assert "could not reap children" in capsys.readouterr().err
+        if stop is None:
+            assert now == supervision._COMPLETED_COMMAND_CLEANUP_SECONDS
+        else:
+            assert now == max(5.5, stop)
+
+
+def test_cleanup_notices_adoption_without_a_direct_child_exiting(monkeypatch):
+    # A grandchild exits while the command is still alive. Its worker
+    # comes to the supervisor without the supervisor reaping anything.
+    now = 0.0
+    terms = []
+    killed = {}
+    reaped = set()
+
+    def groups():
+        return [
+            (pid, pid if pid == 124 else 100)
+            for pid in (123, 124)
+            if pid not in reaped and (pid == 123 or now >= 0.2)
+        ]
+
+    def kill(pid, sig):
+        assert pid not in reaped
+        if sig == signal.SIGTERM:
+            terms.append((pid, now))
+        if sig == signal.SIGKILL:
+            killed.setdefault(pid, now)
+
+    def waitpid(pid, options):
+        if len(reaped) == 2:
+            raise ChildProcessError
+        for child in killed:
+            if child not in reaped:
+                reaped.add(child)
+                return child, 0
+        return 0, 0
+
+    def sleep(seconds):
+        nonlocal now
+        now = round(now + seconds, 6)
+
+    monkeypatch.setattr(supervision, "_child_groups", groups)
+    monkeypatch.setattr(
+        supervision,
+        "os",
+        SimpleNamespace(
+            getpgrp=lambda: 100, kill=kill, waitpid=waitpid, WNOHANG=os.WNOHANG
+        ),
+    )
+    monkeypatch.setattr(
+        supervision, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    )
     assert supervision._reap_children()
+    ((worker, sent),) = terms
+    assert worker == 124 and 0.2 <= sent < 0.4
+    assert killed[123] == 2.0
+    assert killed[worker] == pytest.approx(sent + 2.0, abs=0.011)
+
+
+def test_cleanup_needs_waitpid_confirmation_even_after_an_empty_walk(monkeypatch):
+    scans = 0
+
+    def groups():
+        nonlocal scans
+        scans += 1
+        return []
+
+    def waitpid(pid, options):
+        if scans >= 2:
+            raise ChildProcessError
+        return 0, 0
+
+    monkeypatch.setattr(supervision, "_child_groups", groups)
+    monkeypatch.setattr(
+        supervision, "os", SimpleNamespace(waitpid=waitpid, WNOHANG=os.WNOHANG)
+    )
+    assert supervision._reap_children()
+    assert scans == 2
+    # A completed command without descendants never needs a walk.
+    assert supervision._reap_children()
+    assert scans == 2
 
 
 @pytest.mark.parametrize("reap_time", [5.0, 5.5])
@@ -3920,9 +4137,8 @@ def test_cleanup_final_reap_at_deadline_succeeds(tmp_path, monkeypatch, reap_tim
     reaped = False
     signals = []
 
-    def process_entries(path):
+    def process_entries():
         nonlocal now
-        assert path == Path("/proc")
         now = reap_time
         return iter([process])
 
@@ -3931,13 +4147,15 @@ def test_cleanup_final_reap_at_deadline_succeeds(tmp_path, monkeypatch, reap_tim
         assert (pid, options) == (-1, os.WNOHANG)
         if reaped:
             raise ChildProcessError
+        if not signals:
+            return 0, 0
         reaped = True
         return 123, 0
 
     def unexpected_sleep(seconds):
         pytest.fail("ECHILD already proves cleanup is complete")
 
-    monkeypatch.setattr(Path, "iterdir", process_entries)
+    monkeypatch.setattr(supervision, "_child_candidates", process_entries)
     monkeypatch.setattr(
         supervision,
         "os",
@@ -3958,9 +4176,12 @@ def test_cleanup_final_reap_at_deadline_succeeds(tmp_path, monkeypatch, reap_tim
     assert reaped and (123, signal.SIGKILL) in signals
 
 
-@pytest.mark.parametrize("final_reap_delay", [0.0, 0.1, None])
+@pytest.mark.parametrize(
+    ("final_reap_delay", "sibling"),
+    [(0.0, False), (0.1, False), (None, False), (0.1, True)],
+)
 def test_cleanup_drains_late_adopted_generations(
-    tmp_path, monkeypatch, capsys, final_reap_delay
+    tmp_path, monkeypatch, capsys, final_reap_delay, sibling
 ):
     # Four detached generations reach the 2 s, 4 s and 5 s kill boundaries;
     # the last is adopted during the final reap grace and must also be killed.
@@ -3977,12 +4198,21 @@ def test_cleanup_drains_late_adopted_generations(
     reaped = []
     signals = []
 
-    def process_entries(path):
-        assert path == Path("/proc")
-        return iter(processes[generation : generation + 1])
+    # A sibling killed at 5 s can wait until 5.45 s to become reapable.
+    # Discovery of the adopted last generation must continue in between.
+    slow = tmp_path / "127"
+    slow.mkdir()
+    (slow / "stat").write_bytes(b"127 (sibling) S 100 127 1\n")
+
+    def process_entries():
+        visible = processes[generation : generation + 1]
+        if sibling and generation >= 2 and 127 not in reaped:
+            visible.append(slow)
+        return iter(visible)
 
     def kill(pid, sig):
-        assert pid == 123 + generation  # Never signal a reaped identity.
+        assert pid not in reaped
+        assert pid == 123 + generation or (pid == 127 and sibling)
         signals.append((pid, sig, now))
         if sig == signal.SIGKILL:
             killed.setdefault(pid, now)
@@ -3990,7 +4220,12 @@ def test_cleanup_drains_late_adopted_generations(
     def waitpid(pid, options):
         nonlocal generation
         assert (pid, options) == (-1, os.WNOHANG)
+        if sibling and 127 in killed and now >= 5.45 and 127 not in reaped:
+            reaped.append(127)
+            return 127, 0
         if generation == len(processes):
+            if sibling and 127 not in reaped:
+                return 0, 0
             raise ChildProcessError
         child = 123 + generation
         delay = final_reap_delay if generation == 3 else 0.0
@@ -4004,7 +4239,7 @@ def test_cleanup_drains_late_adopted_generations(
         nonlocal now
         now = round(now + seconds, 6)
 
-    monkeypatch.setattr(Path, "iterdir", process_entries)
+    monkeypatch.setattr(supervision, "_child_candidates", process_entries)
     monkeypatch.setattr(
         supervision,
         "os",
@@ -4022,16 +4257,22 @@ def test_cleanup_drains_late_adopted_generations(
         SimpleNamespace(monotonic=lambda: now, sleep=sleep),
     )
     assert supervision._reap_children() is (final_reap_delay is not None)
-    assert killed == {123: 2.0, 124: 4.01, 125: 5.0, 126: 5.01}
-    assert reaped == (
-        [123, 124, 125] if final_reap_delay is None else [123, 124, 125, 126]
+    assert killed == {
+        123: 2.0,
+        124: 4.01,
+        125: 5.0,
+        126: 5.01,
+        **({127: 5.0} if sibling else {}),
+    }
+    expected = [123, 124, 125]
+    if final_reap_delay is not None:
+        expected.append(126)
+    if sibling:
+        expected.append(127)
+    assert reaped == expected
+    assert [pid for pid, sig, _ in signals if sig == signal.SIGTERM] == (
+        [123, 124, 125, 127, 126] if sibling else [123, 124, 125, 126]
     )
-    assert [pid for pid, sig, _ in signals if sig == signal.SIGTERM] == [
-        123,
-        124,
-        125,
-        126,
-    ]
     assert 5.0 <= now <= 5.5 < supervision._SUPERVISOR_CLEANUP_TIMEOUT_SECONDS
     if final_reap_delay is None:
         assert now == 5.5
@@ -4261,8 +4502,8 @@ def test_supervisor_cleanup_failure_preserves_pending_reason(
     log_path = tmp_path / "cleanup-status.log"
     replace_supervisor(f"""
 real_reap = namespace['process_supervisor']._reap_children
-def failed_reap():
-    assert real_reap(), 'real cleanup failed before fault injection'
+def failed_reap(**kwargs):
+    assert real_reap(**kwargs), 'real cleanup failed before fault injection'
     print('real descendants reaped; injected cleanup {disposition}', file=sys.stderr, flush=True)
     if {disposition!r} == 'false':
         return False
