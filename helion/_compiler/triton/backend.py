@@ -2461,15 +2461,12 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
     def mul_rn(
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:
-        # A floor division's product with a host scalar's reciprocal, which
-        # eager rounds.  A plain ``*`` is contracted with the step after it
-        # into one fma by the Triton of PyTorch 2.17's nightlies, and
-        # Inductor's ``libdevice.mul_rn`` flushes subnormals (Triton links
-        # libdevice flush-to-zero): the quotient of a subnormal multiple by
-        # the reciprocal of 1e-40, an infinity, was NaN.  ``mul.rn`` is
-        # neither.  The product is in fp32, or in fp64 for a node that
-        # computes in it.  PTX on NVIDIA GPUs only.  The product of a scaled
-        # ``addcmul`` is Inductor's.
+        # Triton links libdevice with flush-to-zero. For a scaled addcmul
+        # with x = 0, y = z = 1e-20 and value = 2, libdevice.mul_rn(y, z)
+        # gives 0, where mul.rn.f32 keeps 1e-40 and the result is 2e-40.
+        # A plain * can contract into an fma with the next step, as it did
+        # in a floor division by a host scalar's reciprocal. Use mul.rn
+        # for every explicitly rounded product on NVIDIA GPUs.
         from torch._inductor.virtualized import V
 
         from ..compile_environment import CompileEnvironment
@@ -2477,11 +2474,14 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
         from ..inductor_lowering import rounds_its_quotient
 
         node = V.current_node
-        if not isinstance(node, torch.fx.Node) or not rounds_its_quotient(node):
+        if not isinstance(node, torch.fx.Node):
             return None
         if CompileEnvironment.current().device.type != "cuda" or _compat.is_hip():
-            # No PTX: the plain product, as it was.
-            return handler._default("mul", (a, b), {})
+            # No PTX: keep the floor division's plain product and Inductor's
+            # handling of every other product.
+            if rounds_its_quotient(node):
+                return handler._default("mul", (a, b), {})
+            return None
         wide = division_dtype(node) == torch.float64
         dtype, name, ptx, register = (
             (torch.float64, "float64", "f64", "d")
