@@ -15593,6 +15593,67 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             )
 
 
+def _paired_copy(
+    x: torch.Tensor, y: torch.Tensor, cols: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row sum, and a copy whose subscript holds the index tensor of one
+    tile at two dims: each block of ``t`` is paired with itself."""
+    sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+    dst = torch.zeros_like(y)
+    for tile_m in hl.tile(x.size(0), block_size=4):
+        sums[tile_m] = x[tile_m, :].sum(-1)
+    for t in hl.tile(cols.size(0)):
+        c = cols[t]
+        dst[c, c, :] = y[c, c, :] * 2
+    return sums, dst
+
+
+def _paired_copy_of_planes(
+    x: torch.Tensor, y: torch.Tensor, cols: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_paired_copy`` with a kept axis in the row sum and two copied axes."""
+    sums = torch.empty([x.size(0), x.size(1)], device=x.device, dtype=x.dtype)
+    dst = torch.zeros_like(y)
+    for tile_m in hl.tile(x.size(0), block_size=4):
+        sums[tile_m, :] = x[tile_m, :, :].sum(-1)
+    for t in hl.tile(cols.size(0)):
+        c = cols[t]
+        dst[c, c, :, :] = y[c, c, :, :] * 2
+    return sums, dst
+
+
+def _paired_copy_of_derived_block(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, cols: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``_paired_copy`` with the block of ``t`` derived from a block size of
+    the config, and a copy of the rows of ``z`` in a loop of that size."""
+    sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+    dst = torch.zeros_like(y)
+    other = torch.empty_like(z)
+    rows = hl.register_block_size(2, 4)
+    for tile_m in hl.tile(x.size(0), block_size=4):
+        sums[tile_m] = x[tile_m, :].sum(-1)
+    for t in hl.tile(cols.size(0), block_size=rows // 2):
+        c = cols[t]
+        dst[c, c, :] = y[c, c, :] * 2
+    for tile_k in hl.tile(z.size(0), block_size=rows):
+        other[tile_k, :] = z[tile_k, :] * 2
+    return sums, dst, other
+
+
+def _sum_and_copy(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row sum, and a copy of the rows of ``y`` in a loop of its own."""
+    sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+    dst = torch.empty_like(y)
+    for tile_m in hl.tile(x.size(0)):
+        sums[tile_m] = x[tile_m, :].sum(-1)
+    for tile_k in hl.tile(y.size(0)):
+        dst[tile_k, :] = y[tile_k, :] * 2
+    return sums, dst
+
+
 class TestTritonReductionHeuristic(TestCase):
     """Lock representative liveness-based reduction seed decisions on both tracks:
 
@@ -15728,14 +15789,18 @@ class TestTritonReductionHeuristic(TestCase):
         *shapes: tuple[int, ...],
         static_shapes: bool = True,
         int64_args: tuple[int, ...] = (),
+        int8_args: tuple[int, ...] = (),
     ) -> dict[str, object]:
         """The Hopper reduction seed of ``body`` bound to meta tensors: fp32,
-        or int64 at the positions ``int64_args``."""
+        or int64 and int8 at the positions ``int64_args`` and ``int8_args``."""
+        dtypes = dict.fromkeys(int64_args, torch.int64) | dict.fromkeys(
+            int8_args, torch.int8
+        )
         args = tuple(
             torch.empty(
                 shape,
                 device="meta",  # @ignore-device-lint
-                dtype=torch.int64 if position in int64_args else torch.float32,
+                dtype=dtypes.get(position, torch.float32),
             )
             for position, shape in enumerate(shapes)
         )
@@ -15748,7 +15813,9 @@ class TestTritonReductionHeuristic(TestCase):
                 body, backend="triton", static_shapes=static_shapes
             ).bind(args)
             assert bound.host_function is not None
-            with bound.env:
+            # The host function resolves a block that the kernel derives from
+            # a block size of the config.
+            with bound.env, bound.host_function:
                 seed = TritonReductionHeuristic.get_seed_config(
                     bound.env, bound.host_function.device_ir
                 )
@@ -16060,6 +16127,266 @@ class TestTritonReductionHeuristic(TestCase):
     @pytest.mark.cpu_only
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_tile_index_at_two_dims_keeps_its_block(self) -> None:
+        # What ``_paired_copy`` reaches depends on the block of ``t``
+        # (KNOWN_GAPS.md, one-tiles-index-tensor-at-two-dims-indexes-by-block).
+        # Beside the default chunk the block holds both columns. Beside the
+        # row of 9000 whole it was 1, a tile split that the seed held before:
+        # the block stays, and the row is sized in what it leaves.
+        def seed_of(
+            body: object,
+            *shapes: tuple[int, ...],
+            cols: int = 2,
+            static: bool = True,
+            int8_args: tuple[int, ...] = (),
+        ) -> tuple[object, object]:
+            seed = self._meta_seed(
+                body,
+                *shapes,
+                (cols,),
+                static_shapes=static,
+                int64_args=(len(shapes),),
+                int8_args=int8_args,
+            )
+            return seed["block_sizes"], seed["reduction_loops"]
+
+        self.assertEqual(
+            seed_of(_paired_copy, (4, 128), (2, 2, 9000)), ([2], [None, 4096])
+        )
+        # So where the kernel derives the block of ``t`` from a block size of
+        # the config: 4 beside the default chunk is a block of 2 for ``t``.
+        # The rows of ``z`` are in no tile of the pair, and whole they would
+        # leave the block size at 2 as well.
+        self.assertEqual(
+            seed_of(_paired_copy_of_derived_block, (4, 128), (2, 2, 9000), (4, 512)),
+            ([4], [None, 4096, None]),
+        )
+        self.assertEqual(
+            seed_of(_paired_copy_of_derived_block, (4, 128), (2, 2, 512), (4, 65536)),
+            ([4], [None, None, 4096]),
+        )
+        # Here the planes of ``y`` in chunks of 16 leave room for both columns
+        # under the peak that the rows of ``x`` set, and whole they do not:
+        # the seed is as it was.
+        self.assertEqual(
+            seed_of(_paired_copy_of_planes, (4, 8, 8192), (2, 2, 64, 1024)),
+            ([2], [None, 16]),
+        )
+        # Here it is the kept axis of ``x`` whose chunks of 8 lower the peak
+        # under which both columns fit. The block of ``t`` stays at 2 and the
+        # kept axis in its chunks, and the planes of ``y`` take chunks of 8.
+        self.assertEqual(
+            seed_of(_paired_copy_of_planes, (4, 32, 2048), (2, 2, 16, 1024)),
+            ([2], [8, 8]),
+        )
+        # With dynamic shapes the seed serves later calls. Here a block of 256
+        # for the columns raises the peak under which the planes of ``z`` take
+        # a block of 4, which wider planes of a later call would take past
+        # Triton's limit: the seed is as it was, and splits the columns.
+
+        def planes_in_another_loop(
+            x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, cols: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0), x.size(1)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            other = torch.empty_like(z)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m, :] = x[tile_m, :, :].sum(-1)
+            for t in hl.tile(cols.size(0)):
+                c = cols[t]
+                dst[c, c] = y[c, c] * 2
+            for s in hl.tile(z.size(0)):
+                other[s, :, :] = z[s, :, :] * 2
+            return sums, dst, other
+
+        shapes = ((4, 128, 512), (256, 256), (4, 8, 2048))
+        self.assertEqual(
+            seed_of(planes_in_another_loop, *shapes, cols=256), ([256, 4], [16, None])
+        )
+        self.assertEqual(
+            seed_of(planes_in_another_loop, *shapes, cols=256, static=False),
+            ([128, 1], [16, None]),
+        )
+
+        # Whole, the kept axis of ``x`` is past Triton's limit (4 x 512 x
+        # 1024 elements): it has no default chunk to go back to, and stays in
+        # chunks of 8 beside the pair's block of 2.
+        def kept_axis_beside(
+            x: torch.Tensor, y: torch.Tensor, cols: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0), x.size(1)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m, :] = x[tile_m, :, :].sum(-1)
+            for t in hl.tile(cols.size(0)):
+                c = cols[t]
+                dst[c, c, :] = y[c, c, :] * 2
+            return sums, dst
+
+        self.assertEqual(
+            seed_of(kept_axis_beside, (4, 512, 1024), (2, 2, 9000)),
+            ([2], [8, 4096]),
+        )
+        # Only the peak of that axis whole would let both columns of these
+        # planes fit, and it is no seed that compiles: the block of 1 beside
+        # the chunks of 8 stays as it was.
+        self.assertEqual(
+            seed_of(_paired_copy_of_planes, (4, 512, 1024), (2, 2, 16, 1024)),
+            ([1], [8, None]),
+        )
+
+        # Two pairs: the rows of ``y`` whole split the first, and the planes
+        # of ``z`` whole the second. Both blocks stay at 2.
+        def two_pairs(
+            x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, cols: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0), x.size(1)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            other = torch.zeros_like(z)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m, :] = x[tile_m, :, :].sum(-1)
+            for t in hl.tile(cols.size(0)):
+                c = cols[t]
+                dst[c, c, :] = y[c, c, :] * 2
+            for s in hl.tile(cols.size(0)):
+                d = cols[s]
+                other[d, d, :, :] = z[d, d, :, :] * 2
+            return sums, dst, other
+
+        self.assertEqual(
+            seed_of(two_pairs, (4, 8, 8192), (2, 2, 9000), (2, 2, 64, 1024)),
+            ([2, 2], [None, 4096, 8]),
+        )
+
+        # Two pairs in one grid: beside the default chunk of ``y`` the first
+        # has a block of 2 and the second 1, and beside the row whole it is
+        # the other way round. Each keeps the larger.
+        def pairs_of_one_grid(
+            x: torch.Tensor, y: torch.Tensor, z: torch.Tensor, cols: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            other = torch.zeros_like(z)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for t, s in hl.tile([cols.size(0), cols.size(0)]):
+                c = cols[t]
+                d = cols[s]
+                dst[c, c, s, :] = y[c, c, s, :]
+                other[t, d, d, :] = z[t, d, d, :] * 2
+            return sums, dst, other
+
+        self.assertEqual(
+            seed_of(pairs_of_one_grid, (4, 128), (2, 2, 2, 9000), (2, 2, 2, 4096)),
+            ([2, 2], [None, 4096]),
+        )
+
+        # With rows of 262144 the element limit cuts one of the two floors,
+        # and beside the default chunks the second pair has 1: no seed holds
+        # both at 2, and the first one stays.
+        def one_grid_and_a_copy(
+            x: torch.Tensor,
+            y: torch.Tensor,
+            z: torch.Tensor,
+            w: torch.Tensor,
+            cols: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            other = torch.zeros_like(z)
+            plain = torch.empty_like(w)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for t, s in hl.tile([cols.size(0), cols.size(0)]):
+                c = cols[t]
+                d = cols[s]
+                dst[c, c, s, :] = y[c, c, s, :]
+                other[t, d, d, :] = z[t, d, d, :] * 2
+            for tile_k in hl.tile(w.size(0), block_size=2):
+                plain[tile_k, :] = w[tile_k, :]
+            return sums, dst, other, plain
+
+        self.assertEqual(
+            seed_of(
+                one_grid_and_a_copy,
+                (4, 128),
+                (2, 2, 2, 262144),
+                (2, 2, 2, 4096),
+                (2, 262144),
+            ),
+            ([1, 2], [None, 16384]),
+        )
+
+        # The blocks compared are the seeds': beside the default chunk the
+        # allocation has a block of 32 for these int8 rows, which the element
+        # limit takes to 16, the block that the seed has beside the whole row.
+        def plain_pair(
+            x: torch.Tensor, y: torch.Tensor, cols: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0), x.size(1)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m, :] = x[tile_m, :, :].sum(-1)
+            for t in hl.tile(cols.size(0)):
+                c = cols[t]
+                dst[c, c, :] = y[c, c, :]
+            return sums, dst
+
+        shapes = ((4, 8, 32768), (32, 32, 2048))
+        self.assertEqual(
+            seed_of(plain_pair, *shapes, cols=32, int8_args=(1,)),
+            ([16], [None, None]),
+        )
+
+        # A block that the kernel derives has no such limit on its seed: the
+        # one of the default chunks has 64, 32 for ``t``, and a tile of 2**21
+        # elements. The first seed stays.
+        def derived_plain_pair(
+            x: torch.Tensor, y: torch.Tensor, cols: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0), x.size(1)], device=x.device, dtype=x.dtype)
+            dst = torch.zeros_like(y)
+            rows = hl.register_block_size(2, 64)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m, :] = x[tile_m, :, :].sum(-1)
+            for t in hl.tile(cols.size(0), block_size=rows // 2):
+                c = cols[t]
+                dst[c, c, :] = y[c, c, :]
+            return sums, dst
+
+        self.assertEqual(
+            seed_of(derived_plain_pair, *shapes, cols=32, int8_args=(1,)),
+            ([32], [None, None]),
+        )
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_tile_index_at_two_dims_reaches_every_pair_at_the_default(self) -> None:
+        # ``_paired_copy`` at the autotune-off default: the block holds both
+        # columns, so the copy reaches the four pairs of them. With the row of
+        # ``y`` whole and a block of 1, a B200 wrote the two pairs
+        # ``(c[i], c[i])`` and left the other half of ``dst`` zero.
+        kernel = helion.kernel(_paired_copy, autotune_effort="none", static_shapes=True)
+        x = torch.randn([4, 128], device=DEVICE)
+        y = torch.randn([2, 2, 9000], device=DEVICE)
+        cols = torch.tensor([0, 1], device=DEVICE)
+        sums, dst = kernel(x, y, cols)
+        torch.testing.assert_close(sums, x.sum(-1), rtol=1e-4, atol=1e-4)
+        env = kernel.bind((x, y, cols)).env
+        if env.backend_name != "triton" or not TritonReductionHeuristic.should_promote(
+            env
+        ):
+            # The default config of another target or backend has a block of 1
+            # for the two columns, and reaches the two pairs.
+            self.skipTest("the reduction seed is not this target's default")
+        self.assertIn(
+            TritonReductionHeuristic.name, env.config_spec.seeds.autotuner_heuristics
+        )
+        torch.testing.assert_close(dst, y * 2)
+
+    @pytest.mark.cpu_only
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
     def test_symbolic_extent_holds_the_copied_chunk_to_its_default(self) -> None:
         # With dynamic shapes the seed of this call serves every later size, so
         # a chunk sized for this call's extents does not pass the default one.
@@ -16081,23 +16408,214 @@ class TestTritonReductionHeuristic(TestCase):
                 out[tile, :] = x[tile, :, :].sum(-1)
             return out
 
+        def scale_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(y)
+            for tile in hl.tile(x.size(0)):
+                out[tile, :] = y[tile, :] * x[tile, :].sum(-1)[:, None]
+            return out
+
+        def weigh_rows(y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(y)
+            for tile in hl.tile(y.size(0)):
+                out[tile, :] = y[tile, :] * w[:].sum()
+            return out
+
+        def shared_block(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty_like(y)
+            rows = hl.register_block_size(1, 2)
+            for tile_m in hl.tile(x.size(0), block_size=rows):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=rows):
+                dst[tile_k, :] = y[tile_k, :] * 2
+            return sums, dst
+
+        def seed_of(
+            body: object, *shapes: tuple[int, ...], static: bool
+        ) -> tuple[object, object, object]:
+            seed = self._meta_seed(body, *shapes, static_shapes=static)
+            return seed["block_sizes"], seed["reduction_loops"], seed["num_warps"]
+
+        x = (1024, 128)
         # Two rows of 8192 fit the budget whole, and whole a row is as wide as
         # the call's: 2**21 elements of a later call would not compile.
-        seed = self._meta_seed(into_allocation, (1024, 128), (2, 8192))
-        self.assertEqual(seed["reduction_loops"], [None, None])
-        seed = self._meta_seed(
-            into_allocation, (1024, 128), (2, 8192), static_shapes=False
+        self.assertEqual(
+            seed_of(into_allocation, x, (2, 8192), static=True),
+            ([256], [None, None], 8),
         )
-        self.assertEqual(seed["reduction_loops"], [None, 4096])
+        self.assertEqual(
+            seed_of(into_allocation, x, (2, 8192), static=False),
+            ([256], [None, 4096], 8),
+        )
         # 16384 rows of 2 elements fit the budget. A later call with rows of
         # 128 elements would load 2**21 at that chunk.
-        seed = self._meta_seed(row_sums, (8, 32768, 2))
-        self.assertEqual(seed["reduction_loops"], [16384])
-        seed = self._meta_seed(row_sums, (8, 32768, 2), static_shapes=False)
-        self.assertEqual(seed["reduction_loops"], [4096])
+        self.assertEqual(
+            seed_of(row_sums, (8, 32768, 2), static=True), ([1], [16384], 32)
+        )
+        self.assertEqual(
+            seed_of(row_sums, (8, 32768, 2), static=False), ([1], [4096], 16)
+        )
         # A chunk below the default is as safe at a later size.
-        seed = self._meta_seed(row_sums, (8, 512, 4096), static_shapes=False)
-        self.assertEqual(seed["reduction_loops"], [8])
+        self.assertEqual(
+            seed_of(row_sums, (8, 512, 4096), static=False), ([1], [8], 32)
+        )
+        # Held to its default chunk, the row of ``y`` leaves budget that the
+        # block of its tiles takes, [64, 4] here: 16 programs for the 64 rows
+        # of ``y``, and 3 times the time on a B200. That block is no larger
+        # than the kernel takes beside the chunk of static shapes, whether
+        # that is 16384 of the row or the row whole. The block of ``x``, which
+        # a reduction reads, stays.
+        for width, static_chunk in ((65536, 16384), (9000, None)):
+            self.assertEqual(
+                seed_of(_sum_and_copy, x, (64, width), static=True),
+                ([16, 1], [None, static_chunk], 8),
+            )
+            self.assertEqual(
+                seed_of(_sum_and_copy, x, (64, width), static=False),
+                ([64, 1], [None, 4096], 8),
+            )
+        # Here the loop of the copy holds a reduction as well. The warps are
+        # chosen for the segments of its programs, and a program of fewer rows
+        # sums ``w`` more often: the block stays at 2, where static shapes take
+        # 1, whether the reduction reads the rows of the block or not.
+        self.assertEqual(
+            seed_of(scale_rows, (4096, 64), (4096, 9000), static=True),
+            ([1], [None], 8),
+        )
+        self.assertEqual(
+            seed_of(scale_rows, (4096, 64), (4096, 9000), static=False),
+            ([2], [4096], 4),
+        )
+        self.assertEqual(
+            seed_of(weigh_rows, (4096, 9000), (16384,), static=True),
+            ([1], [None], 16),
+        )
+        self.assertEqual(
+            seed_of(weigh_rows, (4096, 9000), (16384,), static=False),
+            ([2], [4096], 16),
+        )
+        # So does a block that pairs the columns of a tile
+        # (``test_tile_index_at_two_dims_keeps_its_block``): beside the row of
+        # ``y`` whole it would be 1, and split the tile.
+        seed = self._meta_seed(
+            _paired_copy,
+            (4, 128),
+            (2, 2, 9000),
+            (2,),
+            static_shapes=False,
+            int64_args=(2,),
+        )
+        self.assertEqual(
+            (seed["block_sizes"], seed["reduction_loops"], seed["num_warps"]),
+            ([2], [None, 4096], 8),
+        )
+
+        # And the block of a copy from which the kernel derives a pair's
+        # block: at 2 for the rows of ``z`` it would leave the pair 1.
+        seed = self._meta_seed(
+            _paired_copy_of_derived_block,
+            (4, 128),
+            (2, 2, 9000),
+            (4, 65536),
+            (2,),
+            static_shapes=False,
+            int64_args=(3,),
+        )
+        self.assertEqual(
+            (seed["block_sizes"], seed["reduction_loops"], seed["num_warps"]),
+            ([4], [None, 4096, 4096], 8),
+        )
+
+        # And a block that a reduction reads in another loop, here as the
+        # inner tile of the loop that sums ``x``.
+        def inner_tile(
+            x: torch.Tensor, z: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty_like(y)
+            rows = hl.register_block_size(1, 2)
+            for tile_m in hl.tile(x.size(0)):
+                acc = hl.zeros([tile_m], dtype=x.dtype)
+                for tile_n in hl.tile(x.size(1), block_size=rows):
+                    acc = acc + x[tile_m, tile_n].sum(-1)
+                sums[tile_m] = acc + z[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=rows):
+                dst[tile_k, :] = y[tile_k, :] * 2
+            return sums, dst
+
+        self.assertEqual(
+            seed_of(inner_tile, (64, 4096), (64, 128), (4096, 9000), static=False),
+            ([2, 4], [None, 4096], 4),
+        )
+
+        # And the block of a reducing loop that the kernel derives from the
+        # block of the copy. A block that would grow with the cap stays too,
+        # here that of a second copy.
+        def half_block(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty_like(y)
+            rows = hl.register_block_size(2, 8)
+            for tile_m in hl.tile(x.size(0), block_size=rows // 2):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=rows):
+                dst[tile_k, :] = y[tile_k, :] * 2
+            return sums, dst
+
+        def inverse_block(
+            x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sums = torch.empty([x.size(0)], device=x.device, dtype=x.dtype)
+            dst = torch.empty_like(y)
+            other = torch.empty_like(z)
+            rows = hl.register_block_size(2, 4)
+            for tile_m in hl.tile(x.size(0), block_size=4):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0), block_size=rows):
+                dst[tile_k, :] = y[tile_k, :] * 2
+            for tile_t in hl.tile(z.size(0), block_size=8 // rows):
+                other[tile_t, :] = z[tile_t, :] * 2
+            return sums, dst, other
+
+        self.assertEqual(
+            seed_of(half_block, (8192, 64), (8192, 9000), static=False),
+            ([4], [None, 4096], 8),
+        )
+        self.assertEqual(
+            seed_of(inverse_block, (4, 128), (4, 65536), (4, 512), static=False),
+            ([4], [None, 4096, None], 8),
+        )
+        # And a block that the loop of the copy shares with a loop that holds
+        # a reduction.
+        self.assertEqual(
+            seed_of(shared_block, (4096, 64), (4096, 9000), static=True),
+            ([1], [None, None], 8),
+        )
+        self.assertEqual(
+            seed_of(shared_block, (4096, 64), (4096, 9000), static=False),
+            ([2], [None, 4096], 4),
+        )
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_dynamic_binding_serves_wider_and_narrower_calls(self) -> None:
+        # The first call's seed serves the later ones: on the targets of the
+        # reduction seed, one row of ``y`` a program in chunks of 4096. Static
+        # shapes keep a row of 9000 whole, and whole a row of 2**21 would be
+        # past Triton's element limit.
+        kernel = helion.kernel(
+            _sum_and_copy, autotune_effort="none", static_shapes=False
+        )
+        x = torch.randn([64, 32], device=DEVICE)
+        for rows, width in ((64, 9000), (2, 2**21), (64, 100), (300, 3000)):
+            y = torch.randn([rows, width], device=DEVICE)
+            sums, dst = kernel(x, y)
+            torch.testing.assert_close(sums, x.sum(-1), rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(dst, y * 2)
+        self.assertEqual(len(kernel._bound_kernels), 1)
 
     @pytest.mark.cpu_only
     @onlyBackends(["triton"])

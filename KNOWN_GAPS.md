@@ -4556,9 +4556,29 @@ these labelled lines.
   the 36; fixed below it (`block_size=2`) it reaches the 12. Reference
   mode does the same: the 36 elements with `hl.tile(n)` and with
   `block_size=8`, the 12 with `block_size=2`. The default config's block
-  holds a small tile (8 for six elements), so the kernel is the statement
-  on whole tensors until a search or a longer tensor gives it a smaller
-  block. With an index tensor that no tile gives beside the two
+  holds that small tile (8 for its six elements), so the kernel is the
+  statement on whole tensors until a search, a longer tensor, more
+  elements in the rest of the tile or a compiler seed gives it a smaller
+  block. On sm90 and sm100 the Triton reduction seed
+  (`TritonReductionHeuristic`) is the autotune-off default of a kernel
+  that also has a sized reduction, and it sizes the tile's block for the
+  live budget and the launch. With a row sum of `x` in a first loop and
+  the copy `dst[c, c, :] = y[c, c, :] * 2` in a second, the seed gives six
+  columns beside rows of 9000 a block of 2, and two columns a block of 1
+  where the first loop's block is tunable and `x` has 1024 rows. Where
+  that seed is not the default (the other targets, and the TileIR
+  backend, which ranks no seed for the kernel), the default config has a
+  block of 1 for two columns beside rows of 9000: on a B200 the TileIR
+  backend writes the two pairs `(c[i], c[i])` of the four. With static
+  shapes the seed gives the tile no smaller block for other chunks of the
+  kernel's copied axes than beside their default chunks, or keeps the
+  seed with the chunks that the allocator sized: where no seed with the
+  default chunks compiles, and where no seed holds every such tile of the
+  kernel at the larger of its two blocks. With `static_shapes=False`, or
+  a symbolic extent in a live tile that the config does not tile, it
+  keeps the seed with the chunks that the allocator sized, which can
+  split a tile that the default chunks hold. With an index tensor that no
+  tile gives beside the two
   (`out[c, a, c]` with a range `a`) the subscript is refused by name when
   the kernel is bound, unless no config can split the tile. CuTe (its
   code on a thread model): the assignment and `hl.store` store the six
@@ -4575,7 +4595,16 @@ these labelled lines.
   that split the tile and keeps the ones that hold it: a redesign of how
   a tile at two dims is refused, on four backends, judged by the
   generated code of the suite and of the ports.
-- Pinned by: none.
+- Pinned by: the seed's block where it holds the tile, in
+  `test/test_autotuner_heuristics.py::TestTritonReductionHeuristic::test_tile_index_at_two_dims_keeps_its_block`,
+  and the result of that kernel at the autotune-off default where the
+  reduction seed is that default, in
+  `::test_tile_index_at_two_dims_reaches_every_pair_at_the_default`. The
+  first test also holds five seeds that split a tile: 128 for 256 columns
+  with dynamic shapes, 1 for two columns beside a kept axis that cannot
+  be whole, 1 for the first of two tiles in one grid, and 16 for 32 int8
+  columns, once as the tile's own block and once as a block that the
+  kernel derives. No test holds the elements that a split tile reaches.
 
 ## hl-reduce-other-outside-an-integer-inputs-dtype
 
@@ -11744,6 +11773,51 @@ these labelled lines.
   transcendental; judging it takes timings of its own.
 - Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph`
   (`slab_numel == 576`).
+
+## compiler-seeds-ranked-outside-the-host-function
+
+- Area: Triton, the compiler seeds that a binding ranks
+  (`BoundKernel._rank_compiler_seeds`, at once or deferred): a kernel with
+  a tile whose block size stays symbolic outside the tunables, for a
+  heuristic that resolves every block of a candidate
+  (`TritonH100MatmulHeuristic._full_block_map`). Such a block size is one
+  that the kernel derives from a registered block size
+  (`rows = hl.register_block_size(2, 4)`, `hl.tile(n, block_size=rows //
+  2)`), an int argument (`hl.tile(n, block_size=bs)`), or an input size
+  that is not specialized. The reduction seed (`TritonReductionHeuristic`)
+  sizes every candidate with that function; the Triton matmul seeds call
+  it through `_launch_grid` and `_kernel_smem_demands`.
+- What is wrong: the ranking does not enter the host function, and
+  resolving such a block needs it (`CompileEnvironment.config_value`,
+  `_block_size_block_id`, `HostFunction.current()`). The heuristic raises
+  `NoCurrentFunction`, `rank_compiler_seed_configs` logs it at debug level
+  and goes on, and the binding has no seed from that heuristic. With a
+  row sum of `x` in a first loop and
+
+  ```python
+  rows = hl.register_block_size(2, 4)
+  for t in hl.tile(cols.size(0), block_size=rows // 2):
+      c = cols[t]
+      dst[c, c, :] = y[c, c, :] * 2
+  ```
+
+  in a second, bound under sm90 hardware, `ConfigSpec.seeds` holds no
+  compiler default and no heuristic that fired, so the autotune-off
+  default is the base default config. With the host function entered,
+  `TritonReductionHeuristic.get_seed_config` returns a seed for the same
+  binding (`block_sizes [4]`, `reduction_loops [None, 4096]` for `x` of
+  4 x 128 and `y` of 2 x 2 x 9000). A row sum alone whose loop takes an
+  int argument as its block size (`x` of 4096 x 256, `bs = 4`) has no
+  compiler default either. The matmul seeds were not measured.
+- Since: on `main` when the entry was added.
+- Why deferred: entering the host function around the ranking turns the
+  seeds on for these kernels on every target that such a heuristic
+  covers. Their autotune-off default on sm90 and sm100 and their search
+  seeds change, which takes timings of kernels with such blocks, for the
+  reduction seed and the matmul seeds, and a check of each heuristic's
+  sizing against blocks that move with another block's size or with an
+  argument.
+- Pinned by: none.
 
 ## whole-kept-axis-passes-the-triton-tensor-limit
 
