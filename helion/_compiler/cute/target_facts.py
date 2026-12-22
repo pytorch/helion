@@ -238,10 +238,12 @@ def static_smem_budget() -> int:
 # SM count. A cluster lives inside one GPC, and floorsweeping leaves the GPCs
 # uneven TPC counts, so a device holds fewer than a quarter of its SMs; the
 # launcher asks the driver (``helion.runtime.cute.occupancy``), the planners
-# read this model: B200 33 clusters of its 148 SMs, GB300 36 of 152.
+# read this model. cuOccupancyMaxActiveClusters reported 46 such clusters
+# on the 212-SM SM107.
 FOUR_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
     ((10, 0), 148): 33,
     ((10, 3), 152): 36,
+    ((10, 7), 212): 46,
 }
 
 # Co-resident cluster counts for larger clusters (8 and 16 one-CTA-per-SM CTAs)
@@ -249,15 +251,19 @@ FOUR_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
 # the 148-SM B200 and 152-SM GB200/GB300 (``helion.runtime.cute.occupancy``):
 # seven full GPCs hold 2 eight-CTA clusters or 1 sixteen-CTA cluster each, and
 # the eighth floorswept GPC holds 1 eight-CTA cluster and 0 sixteen-CTA ones.
+# The same driver query on the 212-SM SM107 reported 22 eight-CTA clusters
+# and 8 sixteen-CTA clusters.
 EIGHT_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
     ((10, 0), 148): 15,
     ((10, 0), 152): 15,
     ((10, 3), 152): 15,
+    ((10, 7), 212): 22,
 }
 SIXTEEN_CTA_CLUSTERS: dict[tuple[tuple[int, int], int], int] = {
     ((10, 0), 148): 7,
     ((10, 0), 152): 7,
     ((10, 3), 152): 7,
+    ((10, 7), 212): 8,
 }
 
 
@@ -266,10 +272,9 @@ def resident_four_cta_clusters(
 ) -> int:
     """The 4-CTA clusters a persistent grid holds at once on the device of
     ``capability`` whose ``num_sm`` SMs are left after ``reserved_sms``
-    (``FOUR_CTA_CLUSTERS``; where the device is not modelled, B200's ratio
-    of 33 clusters to 148 SMs, which no known device undercuts), at most a
-    quarter of the SMs left: the cap ``get_max_active_clusters(device, 4,
-    reserved_sms=...)`` gives the launch, without a driver query. A device
+    (``FOUR_CTA_CLUSTERS``). Unmodelled devices use B200's ratio of 33
+    clusters to 148 SMs. Cap the estimate at a quarter of the SMs left,
+    as ``get_max_active_clusters(device, 4, reserved_sms=...)`` does. A device
     whose floorsweeping holds fewer runs the surplus clusters as a later
     wave: slower, never wrong."""
     total = num_sm + reserved_sms
