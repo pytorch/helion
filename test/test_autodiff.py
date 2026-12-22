@@ -45,6 +45,10 @@ for _utf8_locale in ("C.UTF-8", "en_US.UTF-8", "C.utf8", "en_US.utf8"):
         continue
 
 
+def _right_projection(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return b + 0.0
+
+
 @skipIfMTIA("autodiff not tested on MTIA")
 @onlyBackends(["triton", "cute"])
 class TestAutodiff(RefEagerTestDisabled, TestCase):
@@ -153,6 +157,530 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         self.assertIn("backward_kernel", helion_code)
 
         return helion_code, triton_code
+
+    def test_reverse_cumsum_preserves_suffixes(self):
+        @helion.kernel(autotune_effort="none")
+        def rows(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :], dim=-1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def columns(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for c in hl.tile(x.size(1)):
+                out[:, c] = torch.cumsum(x[:, c], dim=0)
+            return out
+
+        for kernel, dim, dtype, reference in (
+            (rows, -1, torch.float32, lambda t: (t.cumsum(-1),)),
+            (columns, 0, torch.bfloat16, lambda t: (t.cumsum(0),)),
+        ):
+            with self.subTest(dim=dim, dtype=dtype):
+                g = torch.ones(11, 37, device=DEVICE, dtype=dtype)
+                g[0, 0] = float("nan")
+                g[1, 0] = float("inf")
+                g[2, 0] = 1e20
+                if dim == 0:
+                    g = g.T.contiguous()
+                x = torch.ones_like(g)
+                expected = g.flip([dim]).cumsum(dim).flip([dim])
+                forward = make_fx(reference)(x)
+                graph = differentiate_graph(forward.graph, (x,))
+                (fx_grad,) = torch.fx.GraphModule({}, graph)(g)
+                torch.testing.assert_close(fx_grad, expected, equal_nan=True)
+                kernel(x)
+                grad = helion.experimental.backward(
+                    kernel, g, x, autotune=False, autotune_effort="none"
+                )
+                torch.testing.assert_close(grad, expected, equal_nan=True)
+
+    def test_cumsum_and_reduction_use_two_full_axes(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0), x.size(1)])
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :, :], dim=1).sum(2)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def after(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0), x.size(2)])
+            for r in hl.tile(x.size(0)):
+                values = x[r, :, :].sum(1).unsqueeze(-1)
+                out[r, :] = torch.cumsum(values, dim=1).squeeze(-1)
+            return out
+
+        self._check_backward(
+            after,
+            lambda t: t.sum(1).cumsum(1),
+            1,
+            shape=(8, 4, 513),
+            grad_shape=(8, 513),
+        )
+        self._check_backward(
+            kernel,
+            lambda t: t.cumsum(1).sum(2),
+            1,
+            shape=(8, 513, 4),
+            grad_shape=(8, 513),
+        )
+
+    @skipIfCute("CuTe refuses a forward scan over the matmul accumulator's block id")
+    def test_cumsum_after_inner_loop(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.shape
+            n = hl.specialize(b.size(1))
+            out = torch.empty([m, n], device=a.device, dtype=a.dtype)
+            for r in hl.tile(m):
+                acc = hl.zeros([r, n], dtype=torch.float32)
+                for c in hl.tile(k):
+                    acc = torch.addmm(acc, a[r, c], b[c, :])
+                out[r, :] = torch.cumsum(acc, dim=1)
+            return out
+
+        # The reverse scan runs on the host before the backward tile loop.
+        a = torch.ones(32, 64, device=DEVICE)
+        b = torch.ones(64, 32, device=DEVICE)
+        g = torch.ones_like(kernel(a, b))
+        da, db = helion.experimental.backward(kernel, g, a, b)
+        suffix = g.flip([1]).cumsum(1).flip([1])
+        torch.testing.assert_close(da, suffix @ b.T)
+        torch.testing.assert_close(db, a.T @ suffix)
+
+    def test_cumsum_between_two_inner_loops(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(a: torch.Tensor, b: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            m, k, n = a.shape
+            out = torch.empty_like(x)
+            for r in hl.tile(m):
+                left = hl.zeros([r, n], dtype=a.dtype)
+                for j in hl.tile(k, block_size=4):
+                    left = left + a[r, j, :].sum(1)
+                right = torch.cumsum(x[r, :], dim=1)
+                for col in hl.tile(k, block_size=4):
+                    right = right + b[r, col, :].sum(1)
+                out[r, :] = left + right
+            return out
+
+        # Both loops survive, so the backward scans inside the device wrapper.
+        a = torch.ones(4, 8, 16, device=DEVICE)
+        b = torch.ones_like(a)
+        x = torch.ones(4, 16, device=DEVICE)
+        g = torch.ones_like(kernel(a, b, x))
+        da, db, dx = helion.experimental.backward(kernel, g, a, b, x)
+        torch.testing.assert_close(da, a)
+        torch.testing.assert_close(db, b)
+        torch.testing.assert_close(dx, g.flip([1]).cumsum(1).flip([1]))
+
+    def test_cumsum_requires_an_add_over_a_whole_axis(self):
+        @helion.kernel(autotune_effort="none")
+        def reduced(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0)])
+            for r in hl.tile(x.size(0)):
+                out[r] = torch.cumsum(x[r, :], dim=1).sum(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def tiled(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r, c in hl.tile(x.size(), block_size=[2, 4]):
+                out[r, c] = torch.cumsum(x[r, c], dim=1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def projection(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = hl.associative_scan(_right_projection, x[r, :], dim=1)
+            return out
+
+        x = torch.ones(8, 8, device=DEVICE)
+        for kernel, reason in (
+            (reduced, "aliased expand"),
+            (tiled, "multiple forward tiles"),
+            (projection, "both operands"),
+        ):
+            with self.subTest(reason=reason):
+                g = torch.ones_like(kernel(x))
+                with self.assertRaisesRegex(helion.exc.AutodiffNotSupported, reason):
+                    helion.experimental.backward(kernel, g, x)
+
+    @onlyBackends(["triton"])
+    def test_untuned_wide_cumsum_gradient_sizes_the_row_tile(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :], dim=1)
+            return out
+
+        x = torch.ones(2048, 1024, device=DEVICE)
+        grad = torch.ones_like(kernel(x))
+        dx = helion.experimental.backward(kernel, grad, x)
+        torch.testing.assert_close(dx, grad.flip([1]).cumsum(1).flip([1]))
+        # One row per program. With the generic default the program
+        # would have to scan a tile of 32,768 elements.
+        (entry,) = kernel.bind((x,))._backward_compiled_cache.values()
+        self.assertEqual(entry[2]._config.block_sizes, [1])
+
+    @onlyBackends(["triton"])
+    def test_untuned_batched_cumsum_bounds_the_row_count(self):
+        # Only the backward is under test. Compiling a 32 x 32 x 512
+        # forward tile can time out in ptxas before the backward runs.
+        @helion.kernel(config=helion.Config(block_sizes=[2, 1]))
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i, j in hl.tile([x.size(0), x.size(1)]):
+                out[i, j, :] = torch.cumsum(x[i, j, :], dim=2)
+            return out
+
+        x = torch.ones(32, 128, 512, device=DEVICE)
+        g = torch.ones_like(kernel(x))
+        dx = helion.experimental.backward(kernel, g, x)
+        torch.testing.assert_close(dx, g.flip([2]).cumsum(2).flip([2]))
+        (entry,) = kernel.bind((x,))._backward_compiled_cache.values()
+        rows, batches = entry[2]._config.block_sizes
+        self.assertLessEqual(rows * batches, 2)
+
+    def test_transposed_cumsum_keeps_the_original_axis_whole(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                value = x[r, :].transpose(0, 1)
+                out[r, :] = torch.cumsum(value, dim=0).transpose(0, 1)
+            return out
+
+        # Axis extents cannot distinguish a square tile from its transpose.
+        x = torch.ones(512, 512, device=DEVICE)
+        g = torch.ones_like(kernel(x))
+        dx = helion.experimental.backward(kernel, g, x)
+        torch.testing.assert_close(dx, g.flip([1]).cumsum(1).flip([1]))
+
+    @skipIfCute("CuTe refuses a reverse scan of a computed tile")
+    def test_transposed_cumsum_through_views_and_broadcast(self):
+        @helion.kernel(autotune_effort="none")
+        def singleton(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                value = x[r, :].transpose(0, 1)
+                scan = torch.cumsum(value.unsqueeze(-1), dim=0)
+                out[r, :] = scan.squeeze(-1).transpose(0, 1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def masked(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                value = x[r, :].transpose(0, 1)
+                scan = torch.where(keep[:, :], torch.cumsum(value, dim=0), 0)
+                out[r, :] = scan.transpose(0, 1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def reduced(x: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0)])
+            for r in hl.tile(x.size(0)):
+                value = x[r, :].transpose(0, 1)
+                out[r] = torch.cumsum(value, dim=0).transpose(0, 1).sum(1)
+            return out
+
+        x = torch.ones(512, 512, device=DEVICE)
+        with self.assertRaisesRegex(helion.exc.AutodiffNotSupported, "aliased expand"):
+            helion.experimental.backward(reduced, torch.ones_like(reduced(x)), x)
+
+        g = torch.ones_like(singleton(x))
+        dx = helion.experimental.backward(singleton, g, x)
+        torch.testing.assert_close(dx, g.flip([1]).cumsum(1).flip([1]))
+
+        keep = torch.arange(x.size(1), device=DEVICE)[:, None] % 2 == 0
+        g = torch.ones_like(masked(x, keep))
+        dx, dkeep = helion.experimental.backward(masked, g, x, keep)
+        torch.testing.assert_close(dkeep, torch.zeros_like(keep))
+        expected = torch.where(keep.T, g, 0).flip([1]).cumsum(1).flip([1])
+        torch.testing.assert_close(dx, expected)
+
+    def test_split_gradient_sum_accumulates_in_fp32(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :] + w[:, :], dim=1)
+            return out
+
+        for dtype in (torch.float16, torch.bfloat16):
+            x = torch.ones(4096, 32, device=DEVICE, dtype=dtype)
+            w = torch.ones(1, 32, device=DEVICE, dtype=dtype)
+            g = torch.zeros_like(kernel(x, w))
+            if dtype == torch.float16:
+                g[:2, -1], g[-2:, -1] = 40000, -40000
+            else:
+                g[0, -1], g[1, -1], g[-1, -1] = 256, 1, -256
+            _, dw = helion.experimental.backward(kernel, g, x, w)
+            expected = g.float().flip([1]).cumsum(1).flip([1]).sum(0, keepdim=True)
+            torch.testing.assert_close(dw, expected.to(dtype), rtol=0, atol=0)
+
+    @skipIfCute("CuTe refuses a computed fragment through a bounded slice")
+    def test_expand_broadcast_mask_in_a_reduction(self):
+        def forward(value: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor]:
+            counts = mask.expand(1, 2).sum(1, keepdim=True)
+            return (torch.where(counts > 1, value, 0),)
+
+        x = torch.randn(8, 16, device=DEVICE)
+        mask = torch.ones(1, 1, dtype=torch.bool, device=DEVICE)
+        inputs = (x, mask)
+        _, _, module, _ = alias_shape_backward(forward, inputs, forward(*inputs))
+        module.backward_kernel.settings.autotune_effort = "none"
+        g = torch.randn_like(x)
+        for flag in (True, False):
+            mask.fill_(flag)
+            result = module.backward_kernel(g, x, mask)
+            torch.testing.assert_close(result[0], g if flag else torch.zeros_like(g))
+
+    def test_cumsum_keeps_the_only_axis_whole(self):
+        @helion.kernel(autotune_effort="none")
+        def vector(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0), block_size=4096):
+                out[r] = torch.cumsum(x[r], dim=0)
+            return out
+
+        x = torch.ones(4096, device=DEVICE)
+        g = torch.ones_like(vector(x))
+        dx = helion.experimental.backward(vector, g, x)
+        torch.testing.assert_close(dx, g.flip([0]).cumsum(0).flip([0]))
+
+        @helion.kernel(autotune_effort="none")
+        def matrix(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0)])
+            for r in hl.tile(x.size(0), block_size=8):
+                out[r] = torch.cumsum(x[r, :].sum(1) + w[r], dim=0)
+            return out
+
+        self._check_backward(
+            matrix,
+            lambda t, w: (t.sum(1) + w).cumsum(0),
+            2,
+            inputs_fn=lambda: [
+                torch.randn(8, 4, device=DEVICE),
+                torch.randn(8, device=DEVICE),
+            ],
+            grad_shape=(8,),
+        )
+
+        @helion.kernel(autotune_effort="none")
+        def scalar(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0)])
+            for r in hl.tile(x.size(0), block_size=8):
+                out[r] = torch.cumsum(x[r, :].sum(1) + w[()], dim=0)
+            return out
+
+        self._check_backward(
+            scalar,
+            lambda t, w: (t.sum(1) + w).cumsum(0),
+            2,
+            inputs_fn=lambda: [
+                torch.randn(8, 4, device=DEVICE),
+                torch.randn((), device=DEVICE),
+            ],
+            grad_shape=(8,),
+        )
+
+    def test_cumsum_tiles_a_weight_gradient(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :] + w[:], dim=1)
+            return out
+
+        # The whole matrix would exceed Triton's single-block element limit.
+        x = torch.ones(4096, 512, device=DEVICE)
+        w = torch.ones(512, device=DEVICE)
+        g = torch.ones_like(kernel(x, w))
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        expected = g.flip([1]).cumsum(1).flip([1])
+        torch.testing.assert_close(dx, expected)
+        torch.testing.assert_close(dw, expected.sum(0))
+
+        @helion.kernel(autotune_effort="none")
+        def broadcast(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(w[:, :] + x[r, :], dim=1)
+            return out
+
+        w_row = w[None, :]
+        g = torch.ones_like(broadcast(x, w_row))
+        dx, dw = helion.experimental.backward(broadcast, g, x, w_row)
+        torch.testing.assert_close(dx, expected)
+        torch.testing.assert_close(dw, expected.sum(0, keepdim=True))
+
+    def test_cumsum_combines_partials_before_rounding(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :] + w[:], dim=1)
+            return out
+
+        x = torch.ones(4096, 512, device=DEVICE)
+        w = torch.ones(512, dtype=torch.bfloat16, device=DEVICE)
+        # Rounding the first partial in BF16 would lose the residual.
+        g = torch.zeros_like(kernel(x, w))
+        g[0, -1] = 257
+        g[-1, -1] = -256
+        _, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, w, rtol=0, atol=0)
+
+    @skipIfCute("CuTe refuses the multi-axis sum over the scanned tile")
+    def test_cumsum_with_a_scalar_weight(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :] + 2.0 * w[()], dim=1)
+            return out
+
+        x = torch.ones(4096, 512, device=DEVICE)
+        w = torch.ones((), device=DEVICE)
+        g = torch.ones_like(kernel(x, w))
+        _, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, 2 * g.flip([1]).cumsum(1).sum())
+
+    def test_broadcast_weight_gradient_without_scan(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = x[r, :] + w[:, :]
+            return out
+
+        self._check_backward(
+            kernel,
+            operator.add,
+            2,
+            inputs_fn=lambda: [
+                torch.randn(128, 32, device=DEVICE),
+                torch.randn(1, 32, device=DEVICE),
+            ],
+            grad_shape=(128, 32),
+        )
+
+    def test_split_gradient_combines_before_a_scale_and_squeeze(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :] + 2.0 * w[:].unsqueeze(0), dim=1)
+            return out
+
+        x = torch.ones(4096, 512, device=DEVICE)
+        w = torch.ones(512, device=DEVICE)
+        g = torch.ones_like(kernel(x, w))
+        _, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, 2 * g.flip([1]).cumsum(1).flip([1]).sum(0))
+
+        # The scale would overflow both partials before cancellation.
+        g.zero_()
+        g[0, -1], g[-1, -1] = 2e38, -2e38
+        _, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, torch.zeros_like(w), rtol=0, atol=0)
+
+    def test_split_gradient_keeps_the_full_operand_and_rounds_once(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                weight = w[:, :].float()
+                values = x[r, :]
+                out[r, :] = weight + values + values.sum(1, keepdim=True)
+            return out
+
+        x = torch.ones(128, 32, device=DEVICE)
+        w = torch.ones(1, 32, dtype=torch.bfloat16, device=DEVICE)
+        g = torch.zeros_like(kernel(x, w))
+        g[0, -1], g[-1, -1] = 257, -256
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dx, g + g.sum(1, keepdim=True))
+        torch.testing.assert_close(
+            dw, g.sum(0, keepdim=True).to(w.dtype), rtol=0, atol=0
+        )
+
+    def test_cumsum_preserves_an_intermediate_sum(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for c in hl.tile(512, block_size=512):
+                v = x[:, c]
+                out[:, c] = torch.cumsum(v + v.sum(1, keepdim=True), dim=0)
+            return out
+
+        x = torch.ones(4, 512, device=DEVICE)
+        g = torch.ones_like(kernel(x))
+        dx = helion.experimental.backward(kernel, g, x)
+        h = g.flip([0]).cumsum(0).flip([0])
+        torch.testing.assert_close(dx, h + h.sum(1, keepdim=True))
+
+    @skipIfCute("CuTe refuses the forward scan of a computed matmul tile")
+    def test_cumsum_over_matmul_columns(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0), w.size(1)])
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :] @ w[:, :], dim=1)
+            return out
+
+        x = torch.ones(64, 48, device=DEVICE)
+        w = torch.ones(48, 32, device=DEVICE)
+        g = torch.ones_like(kernel(x, w))
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        h = g.flip([1]).cumsum(1).flip([1])
+        torch.testing.assert_close(dx, h @ w.T)
+        torch.testing.assert_close(dw, x.T @ h)
+
+    def test_cumsum_over_a_singleton_view(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :].unsqueeze(-1), dim=1).squeeze(-1)
+            return out
+
+        self._check_backward(kernel, lambda x: x.cumsum(1), 1, shape=(8, 32))
+
+    def test_dynamic_cumsum_checks_the_current_width(self):
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def tiled(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r, c in hl.tile(x.size(), block_size=[2, 8]):
+                out[r, c] = torch.cumsum(x[r, c], dim=1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def by_arg(x: torch.Tensor, half_width: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for r, c in hl.tile([x.size(0), 2 * half_width], block_size=[2, 8]):
+                out[r, c] = torch.cumsum(x[r, c], dim=1)
+            return out
+
+        # A scalar argument is symbolic even with static tensor shapes.
+        for width in (8, 16, 8):
+            x = torch.ones(8, width, device=DEVICE)
+            for kernel, args in ((tiled, (x,)), (by_arg, (x, width // 2))):
+                with self.subTest(width=width, kernel=kernel.fn.__name__):
+                    g = torch.ones_like(kernel(*args))
+                    if width == 8:
+                        dx = helion.experimental.backward(kernel, g, *args)
+                        torch.testing.assert_close(dx, g.flip([1]).cumsum(1).flip([1]))
+                    else:
+                        with self.assertRaisesRegex(
+                            helion.exc.AutodiffNotSupported, "multiple forward tiles"
+                        ):
+                            helion.experimental.backward(kernel, g, *args)
 
     def test_add(self):
         @helion.kernel(autotune_effort="none")
@@ -483,6 +1011,79 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             rtol=1e-2,
             atol=1e-2,
         )
+
+    @skipIfCute("CuTe refuses a reverse scan of the computed matmul tile")
+    def test_cumsum_before_square_matmul(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0), w.size(1)])
+            for r in hl.tile(x.size(0)):
+                out[r, :] = torch.cumsum(x[r, :], dim=1) @ w[:, :]
+            return out
+
+        # The reverse scan consumes a square grad_out @ w.T. Its
+        # contraction axis remains known even with equal extents.
+        # Use exactly representable values even on the TF32 dot path.
+        x = torch.randint(-2, 3, (64, 64), device=DEVICE).float()
+        w = torch.randint(-2, 3, (64, 32), device=DEVICE).float()
+        g = torch.randint_like(kernel(x, w), -2, 3)
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        upstream = g @ w.T
+        torch.testing.assert_close(dx, upstream.flip([1]).cumsum(1).flip([1]))
+        torch.testing.assert_close(dw, x.cumsum(1).T @ g)
+
+    @onlyBackends(["tileir"])
+    def test_tileir_scans_of_both_matmul_inputs(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = x.new_empty([x.size(0), w.size(1)])
+            for r in hl.tile(x.size(0)):
+                left = torch.relu(torch.cumsum(x[r, :], dim=1))
+                out[r, :] = left @ torch.cumsum(w[:, :], dim=1)
+            return out
+
+        # A pointwise op separates the row product from its scan. The
+        # shared weight has the same shape, but its gradient reduces rows.
+        x = torch.randint(-2, 3, (64, 64), device=DEVICE).float()
+        w = torch.randint_like(x, -2, 3)
+        g = torch.randint_like(kernel(x, w), -2, 3)
+        actual = helion.experimental.backward(kernel, g, x, w)
+        a = x.detach().requires_grad_(True)
+        b = w.detach().requires_grad_(True)
+        expected = torch.autograd.grad(a.cumsum(1).relu() @ b.cumsum(1), (a, b), g)
+        torch.testing.assert_close(actual, expected)
+        # The cached host product must keep its traced FP32 dtype.
+        x.fill_(1.0)
+        w.fill_(256.0)
+        g.fill_(256.0)
+        with torch.autocast("cuda", dtype=torch.float16):
+            dx, dw = helion.experimental.backward(kernel, g, x, w)
+        a, b = x.detach().requires_grad_(True), w.detach().requires_grad_(True)
+        expected = torch.autograd.grad(a.cumsum(1).relu() @ b.cumsum(1), (a, b), g)
+        torch.testing.assert_close((dx, dw), expected)
+
+    @onlyBackends(["tileir"])
+    def test_tileir_materialized_weight_only_gradient(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = w.new_empty([x.size(0), w.size(1)])
+            for r in hl.tile(x.size(0)):
+                out[r, :] = x[r, :].float() @ torch.cumsum(w[:, :], dim=1)
+            return out
+
+        x = torch.ones(64, 64, device=DEVICE, dtype=torch.int32)
+        w = torch.ones(64, 32, device=DEVICE)
+        g = torch.full_like(kernel(x, w), 2048.0)
+        product = x.float().T @ g
+        expected = product.flip(1).cumsum(1).flip(1)
+        for enabled in (True, False):
+            with torch.autocast("cuda", dtype=torch.float16, enabled=enabled):
+                (dx, dw), _, triton_code = helion.experimental.backward(
+                    kernel, g, x, w, return_code=True
+                )
+            self.assertEqual(triton_code, "")
+            torch.testing.assert_close(dx, torch.zeros_like(x))
+            torch.testing.assert_close(dw, expected)
 
     def test_single_loop_matmul_fused_pointwise(self):
         # Matmul fused with a (smooth) pointwise op in one tile loop — the grad

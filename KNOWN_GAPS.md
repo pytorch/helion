@@ -17729,34 +17729,6 @@ these labelled lines.
   the worker started.
 - Pinned by: none.
 
-## autodiff-reverse-cumsum-loses-suffix-values
-
-- Area: experimental autodiff, the backward of a floating-point
-  `torch.cumsum` across a full dimension.
-- What is wrong: `_rewrite_reverse_cumsum` in
-  `helion/experimental/autodiff.py` replaces a reverse scan with
-  `g.sum(d, keepdim=True) - g.cumsum(d) + g`. A value before a suffix
-  can contaminate that suffix. On PyTorch 2.17.0.dev20261218, the FX
-  backward returned by `differentiate_graph` for `x.cumsum(1)` on a
-  1 by 4 float32 input has the following error.
-
-  ```python
-  g = torch.tensor([[float("nan"), 1.0, 2.0, 3.0]])
-  eager = g.flip([1]).cumsum(1).flip([1])  # [[nan, 6, 5, 3]]
-  actual = g.sum(1, keepdim=True) - g.cumsum(1) + g  # all NaNs
-  ```
-
-  A leading positive infinity also gives all NaNs. With a leading
-  `1e20`, cancellation leaves the last three values at 1, 2 and 3.
-- Since: eb1867f09, Add multi tile loop support to autodiff (#2338).
-- Why deferred: the rewrite avoids a tiled flip with incorrect indexing.
-  A fix needs a reverse scan in generated backward kernels as well as
-  the executable FX graph. It changes generated gradients and their
-  reduction order independently of the nightly type annotations. It
-  needs separate numerical and device checks for the scan axis, tile
-  boundaries and accumulation dtypes on each supported backend.
-- Pinned by: none.
-
 ## nested-tensor-ends-the-process-in-a-prepared-guard
 
 - Area: the prepared argument guard (`_make_prepared_arg_guard`,
@@ -17893,3 +17865,37 @@ these labelled lines.
   dispatch key, and the per-model extractor schemas, as in "[compiler]
   Key the in-memory bound-kernel cache on the XPU hardware name".
 - Pinned by: none.
+
+## tileir-scan-of-a-matrix-product
+
+- Area: TileIR on B200, a scan of a matrix product in one device
+  program. The generated backward of a single-loop matrix product
+  now materializes products feeding its reverse scans in PyTorch.
+- What is wrong: the scan returns incorrect partial sums. For example,
+  with TileIR, run the kernel below on two 64 by 32 FP32 tensors of
+  integers from -2 through 2, with seed 20. On B200, 4004 of the 4096
+  values differed from `(a @ b.T).flip(1).cumsum(1).flip(1)`, with
+  maximum absolute error 217. The values are exactly representable.
+  The product alone and the scan of a stored product both matched.
+
+  ```python
+  @helion.kernel(config=helion.Config(block_sizes=[32]))
+  def product_then_scan(a, b):
+      out = a.new_empty([a.size(0), b.size(0)])
+      for row in hl.tile(a.size(0)):
+          out[row, :] = hl.cumsum(a[row, :] @ b[:, :].T, 1, reverse=True)
+      return out
+  ```
+
+- Since: reproduced on main at `148b6d980` with the CI compiler
+  (Triton-to-tile-IR `817190b130`) and PyTorch 2.13.0. The underlying
+  `tl.dot` followed by `tl.associative_scan` also failed in the forward
+  direction, and on FP16 and BF16 operands in reverse.
+- Why deferred: arbitrary device code needs a way to split dependent
+  operations across launches or a fix in the TileIR compiler. Reversing
+  the product orientation just changes which tile sizes fail. Forcing
+  IEEE FP32 products instead of tensor cores slowed a 128 by 128 by 128
+  tile from 24 to 1580 microseconds over 65536 rows.
+- Pinned by: none for hand-written kernels. The generated backward
+  workaround is covered by `test_cumsum_before_square_matmul` and
+  `test_tileir_scans_of_both_matmul_inputs` in `test/test_autodiff.py`.

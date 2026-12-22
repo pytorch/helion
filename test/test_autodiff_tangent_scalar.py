@@ -61,8 +61,6 @@ def test_alias_branches_preserve_compatible_physical_ranks(case: str) -> None:
     local_expand = case in (
         "reduced_expanded_mask",
         "counted_expanded_mask",
-        "broadcast_product",
-        "nonlinear_broadcast_product",
         "sum_then_expand",
         "sum_then_count",
         "unsqueeze_expand_mask",
@@ -71,6 +69,10 @@ def test_alias_branches_preserve_compatible_physical_ranks(case: str) -> None:
         "sliced_unsqueeze_count",
         "singleton_row_expand",
     )
+    if case in ("broadcast_product", "nonlinear_broadcast_product"):
+        # The full 8x2 operand supplies the iteration shape, so expanding
+        # the 8x1 operand to that width is an ordinary broadcast.
+        assert converter._iter_tensor_name() == "input_1"
     normalized = view_rewrites or local_expand
     assert (converter.backward_graph is not graph) == normalized
     if normalized:
@@ -122,19 +124,16 @@ def test_local_expand_rejects_unmappable_input() -> None:
         alias_shape_backward(forward, inputs, forward(*inputs))
 
 
-def test_local_expand_rejects_tiled_singleton_reduction_input() -> None:
+def test_local_expand_preserves_tiled_singleton_reduction_input() -> None:
     def forward(value: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor]:
         counts = mask.expand(1, 2).sum(1, keepdim=True)
         return (torch.where(counts > 1, value, 0),)
 
     inputs = (torch.randn(8, 16), torch.ones(1, 1, dtype=torch.bool))
-    # The full-rank reduction load still tiles the leading singleton using
-    # the eight-row iteration coordinate. It cannot prove a literal row.
-    with pytest.raises(
-        helion.exc.AutodiffNotSupported,
-        match="local expand requires a logically shaped input",
-    ):
-        alias_shape_backward(forward, inputs, forward(*inputs))
+    # The literal leading singleton stays intact on every row tile.
+    _, _, _, source = alias_shape_backward(forward, inputs, forward(*inputs))
+    assert "input_1[0:1, :]" in source
+    assert ".expand(" in source
 
 
 @pytest.mark.parametrize("dim", [1, 2])
