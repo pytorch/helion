@@ -75,6 +75,7 @@ from helion._compiler.cute.tcgen05_constants import (
 )
 from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import default_cute_mma_support
+from helion._testing import import_example
 from helion._testing import patch_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
@@ -101,6 +102,7 @@ from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
 from helion._testing.cute_dense_tcgen05 import unsupported_epilogue_mm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.llm.configs import validate_sparse_config_shape
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -2686,6 +2688,7 @@ def test_batched_multicast_pairs_physical_n_tiles() -> None:
     assert paired.block_sizes == [1, 256, 256, 64]
     code = bound.to_code(paired)
     assert "_helion_cute_cluster_shape = (2, 2, 1)" in code
+    assert "cache_policy=" not in code
     implicit = paired.config.copy()
     implicit.pop("l2_groupings")
     assert bound.to_code(helion.Config.from_dict(implicit)) == code
@@ -2699,6 +2702,55 @@ def test_batched_multicast_pairs_physical_n_tiles() -> None:
         target = other.config_spec._cute_tcgen05_config
         assert facts._dense_aligned_n_plan(target, options[1].config) is not None
         assert facts._dense_aligned_n_plan(target, paired.config) is None
+
+
+def test_batch_broadcast_preserves_the_joint_search_space() -> None:
+    bmm = import_example("bmm").bmm
+    a = torch.empty(4, 256, 256, dtype=torch.bfloat16)
+    b = torch.empty(4, 256, 128, dtype=torch.bfloat16)
+    baseline = bmm._bind_isolated((a, b)).config_spec.structural_fingerprint()
+    assert "load_eviction_policies" in {field[0] for field in baseline}
+    for args in ((a, b[:1].expand_as(b)), (a[:1].expand_as(a), b)):
+        assert bmm._bind_isolated(args).config_spec.structural_fingerprint() == baseline
+
+
+def test_batched_tma_cache_hints_follow_the_load_slots() -> None:
+    bound = bind_bmm((16, 512, 768, 1024), torch.bfloat16)
+    spec = bound.config_spec
+    key = "load_eviction_policies"
+    with bound.env:
+        search = ConfigGeneration(spec)
+        pair = next(
+            cfg
+            for _, cfg in search.seed_flat_config_pairs()
+            if cfg.get("tcgen05_tile_n") == 192 and cfg.get("tcgen05_cluster_n") == 2
+        )
+        menu = next(d.values for d in spec.iter_search_dimensions() if d.name == key)
+    choices = [[], ["streaming", ""], ["", "streaming"], ["streaming", "streaming"]]
+    assert menu == choices
+    # The LLM may repeat the normalized form of the empty choice.
+    for policies in [*choices, ["", ""]]:
+        requested = helion.Config.from_dict(pair.config | {key: policies})
+        with bound.env:
+            validate_sparse_config_shape({key: policies}, config_spec=spec)
+            config = search.unflatten(search.flatten(requested))
+            assert spec.search_proposal(requested, {})[0] == config
+        if not any(policies):
+            assert key not in config.config
+            continue
+        assert config.get(key) == policies
+        code = bound.to_code(config)
+        for operand, policy in zip("ab", policies, strict=True):
+            loads = [
+                line
+                for line in code.splitlines()
+                if f"cute.copy(tma_atom_{operand}," in line
+            ]
+            assert loads
+            for line in loads:
+                assert ("cache_policy=_cute_tma_l2_evict_first()" in line) == bool(
+                    policy
+                )
 
 
 def test_a_compute_bound_batch_keeps_its_default() -> None:
