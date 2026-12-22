@@ -515,6 +515,23 @@ def test_every_searched_policy_renders_its_own_masked_packets(
     assert len(set(loads.values())) == len(values), loads
 
 
+def test_dependent_launch_keeps_masked_packets_coherent(cpu_only: None) -> None:
+    x = torch.empty(1500, 96, dtype=torch.bfloat16)
+    code = _cpu_code(
+        col_reduce_sum_dynamic,
+        (x,),
+        cute_pdl=True,
+        cute_pdl_release="launch",
+        load_eviction_policies=["nc_l2_first"],
+        **_sink_config(
+            block_sizes=[2048, 16], num_threads=[128, 2], vec=[1, 8], unroll=2
+        ),
+    )
+    assert "griddepcontrol_wait()" in code
+    assert "_cute_load_v16b_if(_vsink_ptr + " in code
+    assert "nc_l2_first" not in code
+
+
 def test_explicit_eviction_policies_reach_the_masked_packets(cpu_only: None) -> None:
     """Every ``hl.load(..., eviction_policy=...)`` spelling reaches the
     sink's predicated packets as their priority (each has a PTX form there,

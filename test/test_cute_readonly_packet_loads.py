@@ -2,8 +2,9 @@
 
 ``load_eviction_policies="nc_l2_first"`` emits the noncoherent L2 evict-first
 helper only for a full 16/32-byte packet of a source that no store or atomic
-in the kernel can alias, on SM100+ with CUDA 13+; every other site keeps its
-ordinary load.  The GPU numerics are at the end of the module.
+in the kernel can alias, on SM100+ with CUDA 13+ and without programmatic
+dependent launch. Every other site keeps its ordinary load. The GPU numerics
+are at the end of the module.
 """
 
 from __future__ import annotations
@@ -357,11 +358,16 @@ def test_readonly_packets_load_every_bit(
         cute_pdl=pdl,
     )
     helper = _CUTE_NC_L2_FIRST_HELPERS[width * dtype.itemsize]
-    assert f"{helper}(x.iterator" in bound.to_code(config)
+    code = bound.to_code(config)
+    if pdl:
+        assert "griddepcontrol_wait()" in code
+        assert "cute.arch.load(x.iterator" in code
+        assert helper not in code
+    else:
+        assert f"{helper}(x.iterator" in code
     fn = bound.compile_config(config)
     for _ in range(2):
-        # A producer rewrites every source element ahead of each launch: the
-        # read-only packets must observe it after the ``cute_pdl`` wait.
+        # Both packet forms must observe each completed update.
         x.add_(1)
         fn(x, out)
     torch.testing.assert_close(out, x * 2, atol=0, rtol=0)

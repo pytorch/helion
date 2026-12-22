@@ -95,8 +95,9 @@ class CuteGemvFragmentMmaHeuristic(AutotunerHeuristic):
         # The widest K packet of the vector that a tile lane of the target
         # loads and the rewrite takes: 32 bytes from sm_100 on, 16 below.
         packet = max(_cute_fragment_k_widths(spec, fact))
-        # The read-only evict-first packets for the row operand (the memory
-        # proofs keep ordinary loads where they do not apply).
+        # Read-only evict-first packets for the row operand. A search
+        # turning off PDL can use them. A dependent launch keeps ordinary
+        # loads even for operands this kernel never writes.
         eviction: list[object] | None = None
         if spec.load_eviction_policies.length > 0:
             eviction = [""] * spec.load_eviction_policies.length
