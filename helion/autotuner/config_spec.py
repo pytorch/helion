@@ -2425,12 +2425,12 @@ class ConfigSpec:
         # surface was enabled (bind time); every flash builder this spec calls
         # reads it instead of the process environment.
         self._cute_flash_env: FlashEnv | None = None
-        # Memo for ``flash_fragments_from_facts``: the facts and the two
-        # overrides are its complete input. The builder resolves dozens of
+        # Memo for ``flash_fragments_from_facts``: the facts, the two overrides
+        # and the target capability. The builder resolves dozens of
         # configs per call and normalization calls it for every candidate,
         # so this cache dominates coverage-design cost.
         self._cute_flash_fragments_cache: dict[
-            tuple[FlashSurfaceFacts, str | None, str | None],
+            tuple[FlashSurfaceFacts, str | None, str | None, tuple[int, int] | None],
             dict[str, ConfigSpecFragment],
         ] = {}
         # Memoized ``flash_surface._resolve_cute_flash_pins`` results; reset by
