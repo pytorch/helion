@@ -5126,6 +5126,9 @@ class _LivenessTileAllocation(NamedTuple):
     primary_r_block: int
     rolled_loop_sizes: dict[int, int]
     num_warps: int
+    # The copied axes that this allocation resized and that could keep their
+    # default chunk instead.
+    default_chunk_axes: frozenset[int] = frozenset()
 
 
 class TritonReductionHeuristic(AutotunerHeuristic):
@@ -5793,8 +5796,15 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         env: CompileEnvironment,
         spec: ConfigSpec,
         pd: ReductionDescriptor,
+        *,
+        default_chunk_axes: frozenset[int] = frozenset(),
+        block_floors: Mapping[int, int] | None = None,
     ) -> _LivenessTileAllocation:
-        """Size every reduction-kernel axis from complete candidate liveness."""
+        """Size every reduction-kernel axis from complete candidate liveness.
+
+        ``default_chunk_axes`` are copied axes that keep their default chunk
+        and ``block_floors`` the least sizes of blocks, for a kernel that
+        pairs a tile (``get_seed_config``)."""
         from ..._utils import next_power_of_2 as _np2
         from ...runtime import get_num_sm
 
@@ -5808,7 +5818,12 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             for index in range(len(spec.block_sizes))
         ]
         slot_of = {block.block_id: index for index, block in enumerate(specs)}
-        floors = {block.block_id: cls._block_floor(block) for block in specs}
+        floors = {
+            block.block_id: max(
+                cls._block_floor(block), (block_floors or {}).get(block.block_id, 0)
+            )
+            for block in specs
+        }
         full_widths = {block.block_id: _np2(max(1, block.size_hint)) for block in specs}
         maximums = {
             block.block_id: min(block.max_size, full_widths[block.block_id])
@@ -5885,7 +5900,7 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             default_widths[block_id] = (
                 full_width if default_chunk is None else default_chunk
             )
-            if not kf.resizes_copied_axes:
+            if not kf.resizes_copied_axes or block_id in default_chunk_axes:
                 continue
             copied_extents[block_id] = loop.size_hint
             copied_widths[block_id] = min(8, full_width)
@@ -5968,8 +5983,9 @@ class TritonReductionHeuristic(AutotunerHeuristic):
 
         def grows_past_limit(trial: _ReductionCandidate) -> bool:
             """Whether a trial widens a tile over a copied axis that is then
-            past the backend's element limit. The limit's constraints on the
-            block sizes do not cover a tile over a rollable axis."""
+            past the backend's element limit. The limit's constraints are on
+            the block sizes, with a rollable axis at its full extent: they
+            bound no chunk."""
             if max_numel is None:
                 return False
             for block_id in copied_extents:
@@ -6301,11 +6317,25 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             for block_id in rolled_ids
             if block_id != primary_block_id
         }
+        # A copied axis whose tile is past the element limit at its default
+        # chunk, whatever the blocks, cannot keep that chunk.
+        at_default = make_candidate(
+            blocks,
+            reduction_widths,
+            {block_id: default_widths[block_id] for block_id in copied_extents},
+        )
         return _LivenessTileAllocation(
             block_sizes=list(candidate.block_sizes),
             primary_r_block=candidate.rolled_width(primary_block_id),
             rolled_loop_sizes=rolled_loop_sizes,
             num_warps=final_warps,
+            default_chunk_axes=frozenset(
+                block_id
+                for block_id in copied_extents
+                if max_numel is None
+                or max(cls._reduction_tile_numels(env, at_default, block_id), default=0)
+                <= max_numel
+            ),
         )
 
     @classmethod
@@ -6331,8 +6361,143 @@ class TritonReductionHeuristic(AutotunerHeuristic):
             return None
         kf = spec.reduction_kernel_fact
         assert kf is not None
-        alloc = cls.size_reduction_tiles_liveness(env, spec, pd)
 
+        def seed_of(
+            default_chunk_axes: frozenset[int] = frozenset(),
+            block_floors: Mapping[int, int] | None = None,
+        ) -> tuple[_LivenessTileAllocation, Config]:
+            alloc = cls.size_reduction_tiles_liveness(
+                env,
+                spec,
+                pd,
+                default_chunk_axes=default_chunk_axes,
+                block_floors=block_floors,
+            )
+            return alloc, cls._seed_config(env, device_ir, pd, alloc)
+
+        alloc, config = seed_of()
+        # A value with one tile block at two dimensions, which a subscript
+        # with one tile's index tensor at two dims gives, pairs the elements
+        # of a block: what it reaches depends on the block size, and it is the
+        # statement on whole tensors while a block holds the tile
+        # (KNOWN_GAPS.md,
+        # ``one-tiles-index-tensor-at-two-dims-indexes-by-block``). Another
+        # chunk of a copied axis may not leave such a block smaller than the
+        # default chunks do: beside a row taken whole, a block of 2 that held
+        # the tile became 1.
+        paired = cls._paired_blocks(env)
+        if not paired or not alloc.default_chunk_axes:
+            return config
+        slot_of = {
+            cast("BlockSizeSpec", spec.block_sizes[index]).block_id: index
+            for index in range(len(spec.block_sizes))
+        }
+        tiles = [
+            tile
+            for step in kf.live_tile_steps
+            for tile in step
+            if tile.kind != "global"
+        ]
+        if not env.settings.static_shapes or any(
+            block_id is not None
+            and block_id not in slot_of
+            and not isinstance(env.block_sizes[block_id].size, int)
+            for tile in tiles
+            for block_id in tile.dim_block_ids
+        ):
+            # The seed serves later calls with other extents. A larger block
+            # of a pair, or of another loop under the peak that it raises,
+            # could take a wider tile of a later call past the element
+            # limit: the seed stays as it is.
+            return config
+        default_alloc, default = seed_of(default_chunk_axes=alloc.default_chunk_axes)
+
+        def block_map(
+            sized: _LivenessTileAllocation, current: Config
+        ) -> dict[int, int]:
+            """Every block of a seed as the kernel resolves it: one that it
+            derives from a block size of the config follows that size."""
+            rolled = {pd.block_id: sized.primary_r_block} | sized.rolled_loop_sizes
+            return TritonH100MatmulHeuristic._full_block_map(
+                env,
+                list(current.block_sizes),
+                # The seed holds the block of a primary that the kernel tiles.
+                {
+                    block_id: width
+                    for block_id, width in rolled.items()
+                    if block_id not in slot_of
+                },
+            )
+
+        first_blocks = block_map(alloc, config)
+        default_blocks = block_map(default_alloc, default)
+        # The least that each pair takes: its block beside the default
+        # chunks, and no less than the first seed has.
+        least = {
+            block_id: max(first_blocks[block_id], default_blocks[block_id])
+            for block_id in paired
+        }
+        if all(first_blocks[block_id] == least[block_id] for block_id in paired):
+            return config
+        # With those as floors of the pairs' blocks, the copied axes are
+        # sized again in what they leave, under the element limit as before.
+        # A pair's block that the kernel derives has no floor of its own.
+        floors = {block_id: least[block_id] for block_id in paired & slot_of.keys()}
+        if floors:
+            floored_alloc, floored = seed_of(block_floors=floors)
+            floored_blocks = block_map(floored_alloc, floored)
+            if all(floored_blocks[block_id] >= least[block_id] for block_id in paired):
+                return floored
+        # The seed of the default chunks, unless it has a pair's block
+        # smaller than the first seed, or a tile past the element limit that
+        # the first seed keeps within it.
+        max_numel = env.backend.max_tensor_numel
+
+        def numel(tile: LiveTile, blocks: dict[int, int]) -> int:
+            return TritonH100MatmulHeuristic._resolve_tile_bytes(tile, blocks) // max(
+                1, tile.itemsize
+            )
+
+        if all(
+            default_blocks[block_id] >= first_blocks[block_id] for block_id in paired
+        ) and not (
+            max_numel is not None
+            and any(
+                numel(tile, first_blocks) <= max_numel < numel(tile, default_blocks)
+                for tile in tiles
+            )
+        ):
+            return default
+        return config
+
+    @staticmethod
+    def _paired_blocks(env: CompileEnvironment) -> set[int]:
+        """The tile blocks that a value has at two dimensions."""
+        kf = env.config_spec.reduction_kernel_fact
+        assert kf is not None
+        return {
+            block_id
+            for step in kf.live_tile_steps
+            for tile in step
+            if tile.kind != "global"
+            for block_id in tile.dim_block_ids
+            if block_id is not None
+            and tile.dim_block_ids.count(block_id) > 1
+            and not env.block_sizes[block_id].reduction
+        }
+
+    @classmethod
+    def _seed_config(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        pd: ReductionDescriptor,
+        alloc: _LivenessTileAllocation,
+    ) -> Config:
+        """The seed of one allocation."""
+        spec = env.config_spec
+        kf = spec.reduction_kernel_fact
+        assert kf is not None
         seed: dict[str, Any] = {
             "block_sizes": alloc.block_sizes,
             "num_warps": alloc.num_warps,
