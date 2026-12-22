@@ -833,11 +833,49 @@ def _index_dims(subscript: object) -> tuple[int | torch.SymInt, ...]:
     )
 
 
-_VIEW_OPS = (
-    torch.ops.aten.view.default,
-    torch.ops.aten.reshape.default,
-    torch.ops.aten._unsafe_view.default,
-)
+def _lane_block_ids(env: CompileEnvironment, subscript: object) -> list[int]:
+    """The blocks whose lanes a subscript entry carries: the block of a tile,
+    and of each dim of an index tensor (``ids[tile]``, ``tile.index + 1``).
+    None for a scalar of a block (``tile.begin``), a slice or a number."""
+    val = subscript.meta.get("val") if isinstance(subscript, torch.fx.Node) else None
+    if isinstance(val, torch.Tensor):
+        sizes: tuple[object, ...] = tuple(val.shape)
+    elif isinstance(val, torch.SymInt) and is_block_size_index(val):
+        sizes = (val,)
+    else:
+        return []
+    return [
+        block_id
+        for size in sizes
+        if (block_id := env.resolve_block_id(size)) is not None
+    ]
+
+
+def _misplaced_block_ids(
+    env: CompileEnvironment,
+    region: Sequence[int | torch.SymInt],
+    value: Sequence[int | torch.SymInt],
+) -> set[int]:
+    """The blocks that a stored ``value`` and the ``region`` it is stored to,
+    each by its sizes, do not have at the same dim, counted from the last: a
+    block of the value where the region has another size or no dim, and a
+    block of the region where the value has another size than one."""
+    misplaced: set[int] = set()
+    for offset in range(1, len(value) + 1):
+        value_size = value[-offset]
+        value_block = env.resolve_block_id(value_size)
+        region_block = (
+            env.resolve_block_id(region[-offset]) if offset <= len(region) else None
+        )
+        if value_block != region_block and not (
+            isinstance(value_size, int) and value_size == 1
+        ):
+            misplaced.update(
+                block_id
+                for block_id in (value_block, region_block)
+                if block_id is not None
+            )
+    return misplaced
 
 
 def _slice_run(
@@ -858,13 +896,19 @@ def _slice_run(
 
 
 def _indexed_region_sizes(
-    env: CompileEnvironment, tensor: torch.Tensor, index_list: torch.fx.node.Argument
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+    index_list: torch.fx.node.Argument,
+    *,
+    new_axes: bool = False,
 ) -> list[int | torch.SymInt]:
     """The sizes of the region ``tensor[index_list]`` addresses.
 
     The dims ``SubscriptIndexing.compute_shape`` gives the subscript, but a
     slice contributes its own length: the reduction dim that stands for it is
-    allocated when the subscript is typed, not here.
+    allocated when the subscript is typed, not here. With ``new_axes`` a
+    ``None`` of the subscript has its dim of one element, as the value of the
+    subscript has it.
     """
     index = cast(
         "list[object]", torch.fx.map_arg(index_list, lambda node: node.meta["val"])
@@ -877,6 +921,8 @@ def _indexed_region_sizes(
         zip(indexed_dims(tensor.ndim, index), index, strict=True)
     ):
         if dim is None:
+            if new_axes:
+                sizes.append(1)
             continue
         size = tensor.shape[dim]
         if isinstance(k, slice):
@@ -2106,6 +2152,7 @@ class DeviceIRAnalysis:
             loaded_index_block_ids: tuple[int | None, ...] = ()
             subscript_is_scalar: tuple[bool, ...] = ()
             subscript_slice_runs: tuple[int, ...] = ()
+            relied_block_ids: tuple[int, ...] = ()
             inner_extent: int | None = None
             accessed_numel = 0
             new_axes = 0
@@ -2161,6 +2208,38 @@ class DeviceIRAnalysis:
                         for dim, k in dim_subscripts(fake.ndim, index_list)
                     ]
                     subscripts = [k for _, k in addressed]
+                    lanes = [
+                        block_id
+                        for k in subscripts
+                        for block_id in _lane_block_ids(env, k)
+                    ]
+                    index_tensors = [
+                        k
+                        for k in subscripts
+                        if isinstance(k, torch.fx.Node)
+                        and isinstance(k.meta.get("val"), torch.Tensor)
+                    ]
+                    relied = {b for b in lanes if lanes.count(b) > 1}
+                    if len(index_tensors) > 1:
+                        relied.update(
+                            block_id
+                            for k in index_tensors
+                            for block_id in _lane_block_ids(env, k)
+                        )
+                    stored = (
+                        node.args[2].meta.get("val")
+                        if not is_load
+                        and len(node.args) > 2
+                        and isinstance(node.args[2], torch.fx.Node)
+                        else None
+                    )
+                    if isinstance(stored, torch.Tensor):
+                        relied |= _misplaced_block_ids(
+                            env,
+                            _indexed_region_sizes(env, fake, index_list, new_axes=True),
+                            stored.shape,
+                        )
+                    relied_block_ids = tuple(sorted(relied))
                     if any(_is_gather_subscript(env, k) for k in subscripts):
                         gather_numel = _numel_at_unit_tiles(
                             env, _indexed_region_sizes(env, fake, index_list)
@@ -2229,6 +2308,7 @@ class DeviceIRAnalysis:
                         new_axes=new_axes,
                         subscript_is_scalar=subscript_is_scalar,
                         subscript_slice_runs=subscript_slice_runs,
+                        relied_block_ids=relied_block_ids,
                     ),
                 )
             )
@@ -2604,6 +2684,10 @@ class DeviceIRAnalysis:
         from ..language.inline_triton_ops import triton_kernel
         from ..language.reduce_ops import _reduce
         from ..language.scan_ops import _associative_scan
+        from ..language.tile_ops import tile_begin
+        from ..language.tile_ops import tile_count
+        from ..language.tile_ops import tile_end
+        from ..language.tile_ops import tile_id
 
         reduction_fact = spec.reduction_kernel_fact
         if (
@@ -2718,18 +2802,28 @@ class DeviceIRAnalysis:
         # Per full-extent op moving a slab outside a rolled graph, the run its
         # stride-1 dim reads through a step-1 slice (0 when it addresses that
         # dim any other way). An op of one element per tiled element (the ids
-        # of a lookup) moves nothing beside the slabs and adds no run.
+        # of a lookup) moves nothing beside the slabs and adds no run. A tile
+        # whose block the kernel fixes is no tile here: under
+        # ``hl.tile([b, t], block_size=[1, None])`` the ids ``ids[tile_b,
+        # tile_t]`` count the batch as a slab, and that lookup keeps the floor.
         untiled_runs: list[int] = []
-        # A view of a tile's values (``ids[tile].reshape(-1, 2)``) may need the
-        # tile to divide by a size no fact records: such a kernel keeps the
-        # floor (no run). Coarse: a view of a whole row's values asks nothing
-        # of the tile, and could be told apart by the dims it views.
-        if any(
-            node.op == "call_function" and node.target in _VIEW_OPS
+        env = CompileEnvironment.current()
+        relied_block_ids = {
+            block_id
+            for memory_fact in spec.memory_op_facts
+            for block_id in memory_fact.relied_block_ids
+        }
+        # The scalars of a tile that place or count the block of a program.
+        tile_scalars = (tile_begin, tile_end, tile_id, tile_count)
+        relied_block_ids.update(
+            block_id
             for graph in self.graphs
             for node in graph.nodes
-        ):
-            untiled_runs.append(0)
+            if node.op == "call_function" and node.target in tile_scalars
+            for arg in node.args
+            if isinstance(arg, torch.fx.Node)
+            and (block_id := env.resolve_block_id(arg.meta.get("val"))) is not None
+        )
         slab_numel = 0
         max_op_slab_numel = 1
         storage_itemsize = 1
@@ -2823,6 +2917,7 @@ class DeviceIRAnalysis:
             gather_stride=gather_stride,
             max_op_slab_numel=max_op_slab_numel,
             untiled_contig_run=min(untiled_runs, default=0),
+            relied_block_ids=tuple(sorted(relied_block_ids)),
             # An element gather beside the rows fetches once per element of
             # its index. Along the blocks the rows are picked along
             # (``scales[ids[tile]]``, one per row) that is nothing next to the

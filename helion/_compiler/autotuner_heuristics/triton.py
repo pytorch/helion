@@ -1618,6 +1618,14 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
                 return max(1, env.size_hint(size))
         return None
 
+    @staticmethod
+    def _root_grid_groups(env: CompileEnvironment) -> tuple[tuple[int, ...], ...]:
+        """The block axes of each root's launch grid: what ``_launch_grid``
+        counts where no graph selects a root."""
+        grid_fact = env.config_spec.kernel_grid_fact
+        groups = grid_fact.grid_groups if grid_fact is not None else ()
+        return groups or (tuple(env.config_spec.grid_block_ids),)
+
     @classmethod
     def _launch_grid(
         cls,
@@ -1639,9 +1647,7 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
                 groups = grid_fact.groups_for_graphs(
                     tuple(resolved.site.graph_id for resolved in mm.matmuls)
                 )
-            groups = groups or grid_fact.grid_groups
-        if not groups:
-            groups = (tuple(env.config_spec.grid_block_ids),)
+        groups = groups or cls._root_grid_groups(env)
         collapsed = set(collapsed_block_ids)
         grid = 0
         for group in groups:
@@ -4746,12 +4752,12 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
     MIN_WAVES = 8  # grid >= num_sm * MIN_WAVES (size_hint-aware grid floor)
     BLOCK_FLOOR = 256  # never regress toward the bs=32 default
     # Whole rows give up the floor only when the floor's tile launches fewer
-    # programs than the SMs over this. Timed on B200 and H200 over whole-row
-    # lookups and copies, the grid-capped tile against the floor's: at 32
-    # programs or fewer (256 ids over 768-wide rows at ``[8]``) 7-13% faster
-    # on average; at 128 programs (1024 ids over 768-wide rows, ``[8]`` to
-    # ``[1]``) level; at 256 programs (a lookup of 4096 ids over 256-wide rows,
-    # ``[16]`` to ``[2]`` on H200) 9% slower.
+    # programs than the SMs over this. Timed on sm100 (B200) and sm90 over
+    # whole-row lookups and copies, the grid-capped tile against the floor's:
+    # at 32 programs or fewer (256 ids over 768-wide rows at ``[8]``) 7-13%
+    # faster on average; at 128 programs (1024 ids over 768-wide rows, ``[8]``
+    # to ``[1]``) level; at 256 programs (a lookup of 4096 ids over 256-wide
+    # rows, ``[16]`` to ``[2]`` on sm90) 9% slower.
     WHOLE_ROW_SM_DIVISOR = 4
     # Per-program register/working-set ceiling (fp32-compute bytes) before spill / block-numel
     # overflow: wide enough not to bind the flat family, tight enough to bind a heavy rope slab.
@@ -4859,25 +4865,28 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         # (the launched grid: ``hl.grid`` axes and a masked last tile counted),
         # it yields to the grid cap, not to the byte budget (16 ids over
         # 768-wide rows got ``[8]``, two programs). On a larger grid the floor's
-        # tile measured as fast or faster.
-        floor_grid = (
-            TritonH100MatmulHeuristic._launch_grid(env, block_sizes)
-            if fact.untiled_contig_run >= cls.BLOCK_FLOOR
-            else None
-        )
-        if floor_grid is not None and floor_grid < num_sm // cls.WHOLE_ROW_SM_DIVISOR:
-            relaxed = cls._seed_block_sizes(
-                spec,
-                target,
-                min(inner_floor, cls._pow2_floor(occ_cap)),
-                fact.contig_block_ids,
-                balance_cap,
-            )
-            # A tile of a loop inside the program (under ``hl.grid`` or an outer
-            # tile) only adds iterations: keep the relaxed tile only where it
-            # launches more programs.
-            if TritonH100MatmulHeuristic._launch_grid(env, relaxed) > floor_grid:
-                block_sizes = relaxed
+        # tile measured as fast or faster, so the count has to hold for every
+        # call the seed serves (``_launch_grid_is_exact``).
+        whole_rows = fact.untiled_contig_run >= cls.BLOCK_FLOOR
+        if whole_rows and cls._launch_grid_is_exact(env):
+            floor_grid = TritonH100MatmulHeuristic._launch_grid(env, block_sizes)
+            if floor_grid < num_sm // cls.WHOLE_ROW_SM_DIVISOR:
+                relaxed = cls._seed_block_sizes(
+                    spec,
+                    target,
+                    min(inner_floor, cls._pow2_floor(occ_cap)),
+                    fact.contig_block_ids,
+                    balance_cap,
+                )
+                # A tile of a loop inside the program (under ``hl.grid`` or an
+                # outer tile) only adds iterations: keep the relaxed tile only
+                # where it launches more programs, and where the kernel may be
+                # what its source says at another block size.
+                relaxed_grid = TritonH100MatmulHeuristic._launch_grid(env, relaxed)
+                if relaxed_grid > floor_grid and not cls._kernel_relies_on_a_block(
+                    env, fact, block_sizes, relaxed
+                ):
+                    block_sizes = relaxed
         tile_numel = 1
         for b in block_sizes:
             tile_numel *= b
@@ -4893,6 +4902,73 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         return Config(
             block_sizes=block_sizes,
             num_warps=num_warps if num_warps != cls.DEFAULT_WARPS else None,
+        )
+
+    @staticmethod
+    def _launch_grid_is_exact(env: CompileEnvironment) -> bool:
+        """Whether ``_launch_grid`` counts the programs of every call of the
+        bound kernel: each axis of the launch grid has a static extent, and
+        each root ``hl.grid`` steps by one.
+
+        A symbolic extent (``static_shapes=False``, an int argument) has the
+        size of the call that binds the kernel for its hint, and the seed of
+        that call serves the later ones: after a first call with 16 rows,
+        ``[1]`` for 65536 rows of 256 bf16 measured 4.2x the time of the
+        floor's ``[16]`` on a B200. A root ``hl.grid`` has ``end - begin`` for
+        its extent whatever its step, so ``hl.grid(63, -1, -1)`` counts as one
+        program where it launches 64.
+        """
+        spec = env.config_spec
+        return all(
+            isinstance(env.block_sizes[block_id].size, int)
+            for group in TritonH100MatmulHeuristic._root_grid_groups(env)
+            for block_id in group
+        ) and all(step == 1 for step in spec.literal_root_grid_steps.values())
+
+    @staticmethod
+    def _kernel_relies_on_a_block(
+        env: CompileEnvironment,
+        fact: PointwiseElementwiseFact,
+        block_sizes: list[int],
+        relaxed: list[int],
+    ) -> bool:
+        """Whether a kernel that is what its source says at ``block_sizes``
+        may be something else at ``relaxed``, for a reason no config check
+        names. Three are known, each of a block that ``relaxed`` changes.
+
+        One block of ``block_sizes`` holds the tile whole. A kernel can be
+        the statement on whole tensors only while one block holds a tile,
+        in ways that the checks below do not all see (KNOWN_GAPS.md has the
+        forms that are known). Where the floor's block holds the tile, such
+        a kernel is that statement at the default, and it keeps the block.
+
+        The kernel's code relies on the block
+        (``PointwiseElementwiseFact.relied_block_ids``), which can be right
+        at a block that splits the tile. A scalar of the tile places each
+        program's block (``out[tile.id, :] = y[tile]`` is right where the
+        block is the row). A subscript pairs the block's lanes with other
+        lanes (``dst[tile, tile, :]`` reaches the block against itself,
+        more of the statement at a larger block). A store has the block
+        where its region or its value has a whole dim (``out[1, :] =
+        y[tile]``, ``out[tile, :] = x[:, :]``), a shape only where the
+        block is that dim.
+
+        Tracing holds the block size to something
+        (``CompileEnvironment.block_size_constrained_by_tracing``):
+        ``ids[tile].reshape(-1, 2)`` needs an even block, and ``tile.id *
+        int(tile.block_size) - tile.begin`` is zero in every program only at
+        the hint's block size, which a seed can have.
+        """
+        return any(
+            old != new
+            and (
+                old >= block_spec.size_hint
+                or block_spec.block_id in fact.relied_block_ids
+                or env.block_size_constrained_by_tracing(block_spec.block_id)
+            )
+            for block_spec, old, new in zip(
+                env.config_spec.block_sizes, block_sizes, relaxed, strict=True
+            )
         )
 
     @classmethod

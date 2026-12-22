@@ -6604,11 +6604,15 @@ class TestPointwiseGatheredSlab(TestCase):
         # ids over 768-wide rows got ``[8]``, two programs. Where the floor's
         # tile launches fewer programs than a quarter of the SMs it yields to
         # the grid cap; a larger grid keeps it. A slice shorter than the floor,
-        # a stepped slice, an element gather beside the rows, a view of a
-        # tile's values (which may need the tile to divide), tiled columns or a
-        # flat copy keep it.
+        # a stepped slice, rows read along a strided dim, a view of a tile's
+        # values (which needs the tile to divide: tracing records it), tiled
+        # columns or a flat copy keep it. An element gather beside the rows
+        # moves one element a row and keeps nothing.
         def bf16(*shape: int) -> torch.Tensor:
             return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16)
+
+        def int8(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, device=DEVICE, dtype=torch.int8)
 
         @helion.kernel(backend="triton", static_shapes=True)
         def row_copy(x: torch.Tensor) -> torch.Tensor:
@@ -6655,6 +6659,27 @@ class TestPointwiseGatheredSlab(TestCase):
             ("lookup", _lookup_whole_rows, (ids(16), bf16(4096, 768)), [1], [1]),
             ("copy", row_copy, (bf16(16, 768),), [1], [1]),
             ("prefix", _lookup_row_prefixes, (ids(16), bf16(4096, 1024)), [1], [1]),
+            # A row of the floor's 256 elements is that run; one of 255 is not.
+            ("256-wide rows", _lookup_whole_rows, (ids(64), bf16(4096, 256)), [1], [1]),
+            (
+                "255-wide rows",
+                _lookup_whole_rows,
+                (ids(64), bf16(4096, 255)),
+                [32],
+                [32],
+            ),
+            # ``scales[rows]`` fetches one element a row.
+            (
+                "element gather beside the rows",
+                _lookup_whole_rows_scaled,
+                (ids(16), bf16(4096), bf16(4096, 768)),
+                [1],
+                [1],
+            ),
+            # The floor yields to the grid cap, not to one row: 2048 rows over
+            # B200's 148 SMs in 4 waves leave 2 a program, where the floor's
+            # [64] launched 32 programs; H100's 8 waves leave 1.
+            ("grid cap of two rows", row_copy, (int8(2048, 256),), [1], [2]),
             (
                 "256 ids, 32 programs",
                 _lookup_whole_rows,
@@ -6680,20 +6705,16 @@ class TestPointwiseGatheredSlab(TestCase):
             (
                 "short prefix",
                 _lookup_row_prefixes,
-                (ids(16), bf16(4096, 256)),
-                [16],
-                [16],
+                (ids(64), bf16(4096, 256)),
+                [32],
+                [32],
             ),
-            ("short slice of a wide row", prefix_copy, (bf16(16, 256),), [16], [16]),
+            ("short slice of a wide row", prefix_copy, (bf16(64, 256),), [32], [32]),
             ("stepped", _lookup_stepped_rows, (ids(16), bf16(4096, 1024)), [8], [8]),
+            # Dim 1 of a transposed tensor has stride 16: its slice reads no
+            # run, and the tile's dim is the stride-1 one.
+            ("strided rows", row_copy, (bf16(768, 16).T,), [8], [8]),
             ("paired ids", _lookup_paired_ids, (ids(512), bf16(1024, 256)), [16], [16]),
-            (
-                "element gather beside the rows",
-                _lookup_rows_and_paired_elements,
-                (ids(512), bf16(4096, 512), bf16(1 << 20)),
-                [4],
-                [4],
-            ),
             ("tiled columns", _lookup, (ids(16), bf16(4096, 768)), [1, 256], [1, 256]),
             ("flat copy", flat_copy, (bf16(16 * 768),), [256], [256]),
         ]
@@ -6703,6 +6724,470 @@ class TestPointwiseGatheredSlab(TestCase):
                 (HOPPER_HARDWARE, 132, h100),
                 (BLACKWELL_HARDWARE, 148, b200),
             ):
+                with self.subTest(case=name, hardware=hardware.compute_capability):
+                    self.assertEqual(
+                        _pointwise_seed(bound, hardware, num_sm)[0], block_sizes
+                    )
+
+    def test_whole_rows_keep_the_block_floor_where_the_launch_grid_is_not_counted(
+        self,
+    ) -> None:
+        # The floor yields only to a small grid, and the seed of the call that
+        # binds the kernel serves the later calls. An axis of the launch grid
+        # with a symbolic extent (``static_shapes=False``, an int argument) is
+        # as small as that at the first call alone: 16 rows seeded ``[1]`` for
+        # a later call with 65536. A root ``hl.grid`` with a step has ``end -
+        # begin`` for its extent, which is no program count. Both keep the
+        # floor.
+        def bf16(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, device=DEVICE, dtype=torch.bfloat16)
+
+        # A kernel of this test alone: a binding with dynamic shapes keeps
+        # the size hints of its first call.
+        @helion.kernel(backend="triton", static_shapes=False)
+        def dynamic_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            out = table.new_empty([ids.size(0), table.size(1)])
+            for tile_t in hl.tile(ids.size(0)):
+                out[tile_t, :] = table[ids[tile_t], :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def first_rows(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(n):
+                out[tile_t, :] = x[tile_t, :]
+            return out
+
+        # The batch axis has a fixed block of one batch: it is no block size
+        # of the config, and an axis of the launch grid all the same.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def first_batches(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_b, tile_t in hl.tile([n, x.size(1)], block_size=[1, None]):
+                out[tile_b, tile_t, :] = x[tile_b, tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def batches(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_b, tile_t in hl.tile([x.size(0), x.size(1)], block_size=[1, None]):
+                out[tile_b, tile_t, :] = x[tile_b, tile_t, :]
+            return out
+
+        # The first root launches 64 programs, which ``hl.grid(63, -1, -1)``
+        # has counted as one; the floor gives the second root four.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_beside_a_grid_counted_down(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_x = torch.empty_like(x)
+            out_y = torch.empty_like(y)
+            for i in hl.grid(x.size(0) - 1, -1, -1):
+                out_x[i, :] = x[i, :]
+            for tile_t in hl.tile(y.size(0)):
+                out_y[tile_t, :] = y[tile_t, :]
+            return out_x, out_y
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_beside_a_grid(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_x = torch.empty_like(x)
+            out_y = torch.empty_like(y)
+            for i in hl.grid(x.size(0)):
+                out_x[i, :] = x[i, :]
+            for tile_t in hl.tile(y.size(0)):
+                out_y[tile_t, :] = y[tile_t, :]
+            return out_x, out_y
+
+        ids = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        # (case, kernel, args, tile on H100 and on B200)
+        cases = [
+            ("dynamic shapes", dynamic_rows, (ids, bf16(4096, 768)), [8]),
+            ("static shapes", _lookup_whole_rows, (ids, bf16(4096, 768)), [1]),
+            ("rows of an int argument", first_rows, (bf16(16, 768), 16), [8]),
+            ("batches of an int argument", first_batches, (bf16(2, 8, 768), 2), [4]),
+            ("batches of a static extent", batches, (bf16(2, 8, 768),), [1]),
+            (
+                "a root grid counted down",
+                rows_beside_a_grid_counted_down,
+                (bf16(64, 256), bf16(16, 768)),
+                [4],
+            ),
+            (
+                "a root grid of 64",
+                rows_beside_a_grid,
+                (bf16(64, 256), bf16(16, 768)),
+                [4],
+            ),
+            (
+                "a root grid of 4",
+                rows_beside_a_grid,
+                (bf16(4, 256), bf16(16, 768)),
+                [1],
+            ),
+        ]
+        for name, kernel, args, block_sizes in cases:
+            bound = kernel.bind(args)
+            for hardware, num_sm in ((HOPPER_HARDWARE, 132), (BLACKWELL_HARDWARE, 148)):
+                with self.subTest(case=name, hardware=hardware.compute_capability):
+                    self.assertEqual(
+                        _pointwise_seed(bound, hardware, num_sm)[0], block_sizes
+                    )
+
+    def test_whole_rows_keep_a_block_that_the_kernel_may_rely_on(self) -> None:
+        # A kernel can be the statement on whole tensors only while one block
+        # holds its tile, and nothing checks that it is one at a smaller block
+        # (KNOWN_GAPS.md: one-tiles-index-tensor-at-two-dims-indexes-by-block,
+        # store-value-of-a-tiles-block-over-a-whole-dim, among others). The
+        # floor's block holds a small tile, so the floor does not yield where
+        # that splits such a tile, whatever the kernel does with it. A tile
+        # that the floor's block splits already is split further, with two
+        # exceptions. The kernel's code relies on the block: a scalar of the
+        # tile places each program's block (``out[tile.id, :] = y[tile]`` is
+        # right where the block is the row), a subscript pairs the block's
+        # lanes with other lanes (the block at two entries, an index tensor
+        # beside another), which reaches more of the statement at a larger
+        # block, or a store has the block at a dim where its region or its
+        # value has a whole dim. Or tracing holds the block size to something: a number or a
+        # test taken at the block size's hint (KNOWN_GAPS.md:
+        # python-number-taken-at-a-hint,
+        # symbolic-bool-number-taken-at-a-hint), which the floor's block can
+        # agree with, or the even block of a view of the tile's values in
+        # pairs.
+        def fp32(*shape: int) -> torch.Tensor:
+            return torch.empty(shape, device=DEVICE, dtype=torch.float32)
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def row_copy(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_by_one_tile_twice(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, tile_t, :] = x[tile_t, tile_t, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def a_tiles_block_over_a_row(
+            y: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(y.size(0)):
+                out[1, :] = y[tile_t]
+            return out
+
+        # The store is addressed by ``tile_r``; the block of ``tile_c`` is
+        # stored over the whole row all the same.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def a_tiles_block_over_another_tiles_rows(
+            y: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_r, tile_c in hl.tile([y.size(0), y.size(1)]):
+                out[tile_r, :] = y[tile_r, tile_c]
+            return out
+
+        # The second root's eight rows are one block: neither root's tile
+        # changes.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_in_two_roots(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_x = torch.empty_like(x)
+            out_y = torch.empty_like(y)
+            for tile_t in hl.tile(x.size(0)):
+                out_x[tile_t, :] = x[tile_t, :]
+            for tile_u in hl.tile(y.size(0)):
+                out_y[tile_u, :] = y[tile_u, :]
+            return out_x, out_y
+
+        # Whole rows through a block: right in blocks of the eight rows of
+        # ``x``, which main's default has.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def whole_rows_through_a_block(
+            x: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(out.size(0)):
+                out[tile_t, :] = x[:, :]
+            return out
+
+        # A value dim of one element broadcasts over the block.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def one_row_to_every_row(bias: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for tile_t in hl.tile(out.size(0)):
+                out[tile_t, :] = bias[None, :]
+            return out
+
+        # A new axis of the store's subscript is a dim of one element of its
+        # region, as it is of the value.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_behind_new_axes(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[None, tile_t, None, :] = x[None, tile_t, None, :]
+            return out
+
+        # Each program stores its block to the row of its ``tile.id``: two
+        # programs of 256 for the two rows.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def a_block_to_the_row_of_its_id(
+            y: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(y.size(0)):
+                out[tile_t.id, :] = y[tile_t]
+            return out
+
+        # Blocks of four rows are the planes of ``y``.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_to_the_plane_of_their_begin(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> torch.Tensor:
+            block = hl.register_block_size(1, 4)
+            for tile_t in hl.tile(x.size(0), block_size=block):
+                y[tile_t.begin // 4, :, :] = x[tile_t, :]
+            return y
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_from_the_plane_of_their_begin(
+            x: torch.Tensor, y: torch.Tensor
+        ) -> torch.Tensor:
+            block = hl.register_block_size(1, 4)
+            for tile_t in hl.tile(x.size(0), block_size=block):
+                x[tile_t, :] = y[tile_t.begin // 4, :, :]
+            return x
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_by_an_index_beside_a_range(
+            r: torch.Tensor, x: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(r.size(0)):
+                a = hl.arange(r.size(0))
+                out[r[tile_t], a, :] = x[r[tile_t], a, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_by_one_index(
+            r: torch.Tensor, x: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile_t in hl.tile(r.size(0)):
+                out[r[tile_t], 0, :] = x[r[tile_t], 0, :]
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def ones_by_a_tile_and_its_computed_index(out: torch.Tensor) -> torch.Tensor:
+            for tile_t in hl.tile(out.size(0)):
+                i = tile_t.index
+                out[tile_t, i + i, :] = 1.0
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_their_tiles_begin(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + tile_t.begin
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_their_tiles_id(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + tile_t.id
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_their_tiles_end(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + tile_t.end
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_the_tile_count(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + tile_t.count
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_a_block_size_number(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + int(tile_t.block_size)
+            return out
+
+        # Zero in every program only at a block size of 64, the hint.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_offsets_that_cancel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                offset = tile_t.id * int(tile_t.block_size) - tile_t.begin
+                out[tile_t, :] = x[tile_t, :] + offset
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_a_block_size_test(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + ((tile_t.block_size > 64) + 1)
+            return out
+
+        # The test holds at every block size but one row, and torch's own
+        # guards take a size to be at least 2.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_a_test_of_one_row(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + ((tile_t.block_size > 1) + 1)
+            return out
+
+        # The number is of ``tile_b``'s block size, which is 1 with the
+        # floor and without it.
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_another_tiles_block_size(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_b, tile_t in hl.tile([x.size(0), x.size(1)]):
+                out[tile_b, tile_t, :] = x[tile_b, tile_t, :] + int(tile_b.block_size)
+            return out
+
+        @helion.kernel(backend="triton", static_shapes=True)
+        def rows_plus_the_block_size(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_t in hl.tile(x.size(0)):
+                out[tile_t, :] = x[tile_t, :] + tile_t.block_size
+            return out
+
+        cube = fp32(2, 2, 768)
+        six = torch.zeros([6], device=DEVICE, dtype=torch.int32)
+        # (case, kernel, args, tile on H100 and on B200)
+        cases = [
+            ("four rows in a block of 4", row_copy, (fp32(4, 768),), [4]),
+            ("five rows in blocks of 4", row_copy, (fp32(5, 768),), [1]),
+            ("one tile at two dims", rows_by_one_tile_twice, (cube, cube), [2]),
+            (
+                "a tile's block over a row",
+                a_tiles_block_over_a_row,
+                (fp32(256), fp32(3, 256)),
+                [256],
+            ),
+            (
+                "a tile's block over another tile's rows",
+                a_tiles_block_over_another_tiles_rows,
+                (fp32(2, 256), fp32(2, 256)),
+                [1, 256],
+            ),
+            (
+                "two roots, one in one block",
+                rows_in_two_roots,
+                (fp32(16, 768), fp32(8, 1024)),
+                [1, 8],
+            ),
+            # A block and a whole dim at one dim of a store. Triton refuses
+            # 512 elements in main's blocks of 256 and takes blocks of one;
+            # 32 rows in main's blocks of 8 are the eight rows of ``x`` four
+            # times.
+            (
+                "a tile's block over a row, split",
+                a_tiles_block_over_a_row,
+                (fp32(512), fp32(3, 512)),
+                [256],
+            ),
+            (
+                "whole rows through a block, split",
+                whole_rows_through_a_block,
+                (fp32(8, 768), fp32(32, 768)),
+                [8],
+            ),
+            (
+                "one row to every row",
+                one_row_to_every_row,
+                (fp32(768), fp32(16, 768)),
+                [1],
+            ),
+            ("rows behind new axes", rows_behind_new_axes, (fp32(16, 768),), [1]),
+            # Six columns in main's blocks of 2: the pairs within a block.
+            (
+                "one tile at two dims, split",
+                rows_by_one_tile_twice,
+                (fp32(6, 6, 256), fp32(6, 6, 256)),
+                [2],
+            ),
+            (
+                "an index beside a range, split",
+                rows_by_an_index_beside_a_range,
+                (six, fp32(6, 6, 256), fp32(6, 6, 256)),
+                [2],
+            ),
+            (
+                "one index, split",
+                rows_by_one_index,
+                (six.repeat(8), fp32(48, 2, 256), fp32(48, 2, 256)),
+                [1],
+            ),
+            (
+                "a tile and its computed index, split",
+                ones_by_a_tile_and_its_computed_index,
+                (fp32(6, 12, 256),),
+                [2],
+            ),
+            (
+                "a block to the row of its id",
+                a_block_to_the_row_of_its_id,
+                (fp32(512), fp32(2, 256)),
+                [256],
+            ),
+            (
+                "rows to the plane of their begin",
+                rows_to_the_plane_of_their_begin,
+                (fp32(8, 256), fp32(2, 4, 256)),
+                [4],
+            ),
+            (
+                "rows from the plane of their begin",
+                rows_from_the_plane_of_their_begin,
+                (fp32(8, 256), fp32(2, 4, 256)),
+                [4],
+            ),
+            ("a tile's begin", rows_plus_their_tiles_begin, (fp32(16, 768),), [4]),
+            ("a tile's id", rows_plus_their_tiles_id, (fp32(16, 768),), [4]),
+            ("a tile's end", rows_plus_their_tiles_end, (fp32(16, 768),), [4]),
+            ("a tile's count", rows_plus_the_tile_count, (fp32(16, 768),), [4]),
+            (
+                "a block size as a number",
+                rows_plus_a_block_size_number,
+                (fp32(16, 768),),
+                [4],
+            ),
+            (
+                "offsets by a block size that cancel",
+                rows_plus_offsets_that_cancel,
+                (fp32(16, 768),),
+                [4],
+            ),
+            (
+                "a block size in a test",
+                rows_plus_a_block_size_test,
+                (fp32(16, 768),),
+                [4],
+            ),
+            (
+                "a block size in a test of one row",
+                rows_plus_a_test_of_one_row,
+                (fp32(16, 768),),
+                [4],
+            ),
+            ("a block size as a size", rows_plus_the_block_size, (fp32(16, 768),), [1]),
+            (
+                "another tile's block size as a number",
+                rows_plus_another_tiles_block_size,
+                (fp32(2, 16, 768),),
+                [1, 1],
+            ),
+        ]
+        for name, kernel, args, block_sizes in cases:
+            bound = kernel.bind(args)
+            for hardware, num_sm in ((HOPPER_HARDWARE, 132), (BLACKWELL_HARDWARE, 148)):
                 with self.subTest(case=name, hardware=hardware.compute_capability):
                     self.assertEqual(
                         _pointwise_seed(bound, hardware, num_sm)[0], block_sizes

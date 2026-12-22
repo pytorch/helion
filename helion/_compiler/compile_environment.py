@@ -711,12 +711,10 @@ def _holds_for_sizes(
 
 # Where torch and Helion live: the guards their code records take a symbolic
 # size to be at least 2, as Helion does throughout.
-_COMPILER_DIRS = tuple(
-    os.path.join(path, "")
-    for path in (
-        *torch.__path__,
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    )
+_TORCH_DIRS = tuple(os.path.join(path, "") for path in torch.__path__)
+_COMPILER_DIRS = (
+    *_TORCH_DIRS,
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ""),
 )
 
 
@@ -745,6 +743,15 @@ def _recorded_by_compiler(guard: ShapeGuard) -> bool:
         and location.filename.startswith(_COMPILER_DIRS)
         and not _in_builtin_call(location)
     )
+
+
+def _recorded_by_torch(guard: ShapeGuard) -> bool:
+    """Whether torch's shape machinery recorded ``guard``, in a frame of its
+    own (``infer_size``, ``is_contiguous``)."""
+    location = guard.sloc.framework_loc
+    return isinstance(
+        location, traceback.FrameSummary
+    ) and location.filename.startswith(_TORCH_DIRS)
 
 
 # Legacy ShapeEnv unifier retained for Helion.
@@ -5151,6 +5158,36 @@ class CompileEnvironment:
         assert expr is not None
         self.config_value_expressions[expr] = expression
         return symint
+
+    def block_size_constrained_by_tracing(self, block_id: int) -> bool:
+        """Whether tracing holds the block size of ``block_id`` to something
+        that not every block size is, so that the kernel is what its source
+        says only at the configs that agree. It replaced the block size's
+        symbol by an integer (``int(tile.block_size)``), or guarded on it:
+        with a test the kernel's code makes (``tile.block_size > 64``), each
+        evaluated at the hint (KNOWN_GAPS.md, python-number-taken-at-a-hint
+        and symbolic-bool-number-taken-at-a-hint), or with what a view of the
+        tile's values needs (``ids[tile].reshape(-1, 2)`` records
+        ``Eq(Mod(u0, 2), 0)``).
+
+        What torch records about a size of at least 2 is no such guard
+        (``Ne(u0, 1)`` where it broadcasts a dim): Helion takes a symbolic
+        size to be that, and its code is the same at a block of one. A
+        guard from any other frame has to hold at a block of one as well:
+        ``tile.block_size > 1``, which Helion evaluates for the kernel, does
+        not."""
+        symbols = _to_sympy(self.block_sizes[block_id].var).free_symbols
+        at_least_one: dict[sympy.Expr, ValueRanges] = {
+            typing.cast("sympy.Expr", symbol): ValueRanges(1, int_oo)
+            for symbol in symbols
+        }
+        return not symbols or any(
+            not symbols.isdisjoint(guard.expr.free_symbols)
+            and not _holds_for_sizes(
+                guard.expr, None if _recorded_by_torch(guard) else at_least_one
+            )
+            for guard in self.shape_env.guards
+        )
 
     def check_config_values_unspecialized(self) -> None:
         """Raise TunableSpecialized when tracing has evaluated a value the
