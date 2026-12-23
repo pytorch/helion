@@ -36,8 +36,12 @@ from .gluon_ring import _arg
 from .gluon_ring import _arg_index
 from .gluon_ring import _blocks
 from .gluon_ring import _call
+from .gluon_ring import _given
+from .gluon_ring import _iteration
+from .gluon_ring import _load_args
 from .gluon_ring import _name
 from .gluon_ring import _names
+from .gluon_ring import _pure
 from .gluon_ring import _slice
 
 if TYPE_CHECKING:
@@ -101,13 +105,13 @@ def software_pipeline(
         name
         for s in body
         for st in ast.walk(s)
-        if isinstance(st, ast.Assign)
-        and _is_tl_call(st.value, DESCRIPTOR_LOADS)
-        and any(k.arg == "TRANSPOSED" for k in st.value.keywords)
+        if isinstance(st, ast.stmt)
+        and (read := gluon_ops.read_in_place(st)) is not None
+        and _is_tl_call(read, DESCRIPTOR_LOADS)
         for name in _stored_names([st])
     }
     _synchronous(body, copies)
-    _deferred_waits(body, allocations)
+    sink_waits(body, allocations, device_function.sync_names("stamp"))
     _implied_waits(body)
     return body
 
@@ -127,79 +131,136 @@ def _global_writes(
     return frozenset(written)
 
 
-def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
-    """A TMA copy (``DESCRIPTOR_LOADS``) issues where it stands and waits before
-    the first statement of its block that reads its value or may write what it
-    copies (``gluon_ops.copy_wait``): copies issued together land together, and
-    the statements between hide their latency.  So does an asynchronous MMA:
-    its result is read (``acc_get`` with its barrier) before the first statement
-    of the block that issued it that reads the result or names the read's
-    tensor memory, barrier or count.  (Lowerings share statements between
-    blocks, barrier mode's phase loops: each block defers a copy of its own.)"""
-    blocks = {id(b): b for b in _blocks(ast.Module(body=body, type_ignores=[]))}
-    for block in blocks.values():
-        for st in [*block]:
+def sink_waits(
+    body: list[ast.stmt], allocations: dict[str, int], stamps: Collection[str] = ()
+) -> None:
+    """Each wait (``gluon_ops.WaitRecord``: an accumulator ring's take, an
+    asynchronous MMA's read) moves down its block to the first statement that
+    reads the wait's result or arguments, might write the memory it copies, or
+    (a blocking wait) might wait: the statements between hide its latency.
+    A TMA copy (``DESCRIPTOR_LOADS``) issues where it stands, its wait
+    (``gluon_ops.copy_wait``) split off where it would move: copies issued
+    together land together.  The last wait moves first, so the waits before
+    it pass where it was; waits stopping at one statement keep their order.
+    No timeline stamp (``stamps``: the names their statements assign) stops a
+    wait, and a wait moves with the stamps after it and lands ahead of the
+    statement it stops at's (``gluon_ops.Stamp``): a profiled kernel runs the
+    served order.  (Lowerings share statements between blocks, barrier mode's
+    phase loops: each block splits a copy of its own.)"""
+
+    def stamp(st: ast.stmt, before: bool | None = None) -> bool:
+        anchor = getattr(st, "_plan", None)
+        if before is not None:
+            return isinstance(anchor, gluon_ops.Stamp) and anchor.before == before
+        stored = _stored_names([st]) if isinstance(st, ast.Assign) else set()
+        return bool(stored) and stored <= set(stamps)
+
+    for block in _blocks(ast.Module(body=body, type_ignores=[])):
+        sunk: set[int] = set()
+        for st in reversed([*block]):
             if not (
                 isinstance(st, ast.Assign)
                 and len(st.targets) == 1
                 and isinstance(target := st.targets[0], ast.Name)
             ):
                 continue
-            at = block.index(st)
-            read = next(
+            call = cast("ast.Call", st.value)
+            wait = next(
                 (
                     c
-                    for c in ast.walk(st.value)
-                    if _is_tl_call(c, frozenset(["acc_get"]), _MODULES)
-                    and len(c.args) > 1
+                    for c in ast.walk(call)
+                    if isinstance(c, ast.Call) and gluon_ops.wait_record(c)
                 ),
                 None,
             )
-            if read is not None:
-                names = {target.id}.union(*map(_names, read.args))
-                if any(_is_mma(s) and names & _names(s) for s in block[:at]):
-                    use = next(
-                        (
-                            i
-                            for i in range(at + 1, len(block))
-                            if names & _names(block[i])
-                        ),
-                        len(block),
-                    )
-                    block.insert(use - 1, block.pop(at))
+            copy = (
+                wait is None
+                and _is_tl_call(call, DESCRIPTOR_LOADS)
+                and all(k.arg != "DEFER" for k in call.keywords)
+            )
+            if wait is None and not copy:
                 continue
-            if not _is_tl_call(st.value, DESCRIPTOR_LOADS) or any(
-                k.arg == "DEFER" for k in st.value.keywords
-            ):
-                continue
-            source = _named_allocations(st.value.args[0], allocations)
-            use = next(
+            record = (
+                gluon_ops.WaitRecord(
+                    copied=frozenset(_named_allocations(call.args[0], allocations))
+                )
+                if copy
+                else cast(
+                    "gluon_ops.WaitRecord",
+                    gluon_ops.wait_record(cast("ast.Call", wait)),
+                )
+            )
+            at = block.index(st)
+            moved = 1
+            while at + moved < len(block) and stamp(block[at + moved], False):
+                moved += 1
+            moved += record.counter is not None and _stored_names(
+                block[at + moved : at + moved + 1]
+            ) == _names(cast("ast.Call", wait).args[record.counter])
+            guards = {target.id}.union(*map(_names, wait.args if wait else []))
+            stop = next(
                 (
                     i
-                    for i in range(at + 1, len(block))
-                    if target.id in _names(block[i])
-                    or (written := _global_writes(block[i], allocations)) is None
-                    or written & source
+                    for i in range(at + moved, len(block))
+                    if not stamp(block[i])
+                    and (
+                        guards & _names(block[i])
+                        or (record.blocking and not _waits_for_nothing(block[i]))
+                        or (
+                            record.copied is not None
+                            and (
+                                (written := _global_writes(block[i], allocations))
+                                is None
+                                or written & record.copied
+                            )
+                        )
+                    )
                 ),
                 len(block),
             )
-            if use == at + 1:
+            while stop > at + moved and (
+                id(block[stop - 1]) in sunk or stamp(block[stop - 1], True)
+            ):
+                stop -= 1
+            if stop == at + moved:
                 continue
-            deferred = cast("ast.Assign", clone_ast(st))
-            call = cast("ast.Call", deferred.value)
-            transposed = next(
-                (k.value for k in call.keywords if k.arg == "TRANSPOSED"),
-                ast.Constant(None),
-            )
-            call.keywords.append(ast.keyword("DEFER", ast.Constant(True)))
-            block[at] = deferred
-            block.insert(
-                use,
-                statement_from_string(
-                    f"{target.id} = {gluon_ops.ALIAS}.copy_wait({target.id}, {{t}})",
-                    t=transposed,
-                ),
-            )
+            moving = block[at : at + moved]
+            if copy:
+                block[at] = cast("ast.Assign", clone_ast(st))
+                block[at].value.keywords.append(  # pyrefly: ignore [missing-attribute]
+                    ast.keyword("DEFER", ast.Constant(True))
+                )
+                transposed = next(
+                    (k.value for k in call.keywords if k.arg == "TRANSPOSED"),
+                    ast.Constant(None),
+                )
+                moving = [
+                    statement_from_string(
+                        f"{target.id} = {gluon_ops.ALIAS}.copy_wait({target.id}, {{t}})",
+                        t=transposed,
+                    )
+                ]
+                moving[0].value._plan = record  # pyrefly: ignore [missing-attribute]
+                block.insert(stop, moving[0])
+            else:
+                block[at:stop] = [*block[at + moved : stop], *moving]
+            sunk.update(map(id, moving))
+
+
+# The body's on-chip writes, which wait for nothing but their own stores.
+_STORES = frozenset(["acc_put", "carry_ready", "carry_store"])
+
+
+def _waits_for_nothing(statement: ast.stmt) -> bool:
+    """Whether ``statement`` assigns pure values and plain loads, or writes
+    on-chip memory (``_STORES``)."""
+    return isinstance(statement, ast.Assign | ast.Expr) and all(
+        _effect_kind(c) == "pure"
+        or (_is_tl_call(c, frozenset(["load"])) and not _is_volatile(c))
+        or _is_tl_call(c, _STORES, _MODULES)
+        for c in ast.walk(statement.value)
+        if isinstance(c, ast.Call)
+    )
 
 
 def _synchronous(
@@ -238,22 +299,22 @@ def _implied_waits(body: list[ast.stmt]) -> None:
                     wait, frozenset(["acc_get"]), _MODULES
                 ):
                     continue
-                count = _arg_index(wait, "count")
-                if len(wait.args) <= count:
+                if _given(wait, "count") is None:
                     continue
-                latest = issued.get(ast.unparse(wait.args[count - 1]), -1)
+                latest = issued.get(ast.unparse(_arg(wait, "done")), -1)
                 if latest < complete and stage:
-                    wait.args[count] = ast.Constant(0)  # (no MMA before number 0)
-                elif latest < complete and len(wait.args) == 3:
-                    del wait.args[1:]
+                    # (No MMA before number 0.)
+                    wait.args[_arg_index(wait, "count")] = ast.Constant(0)
+                elif latest < complete and _given(wait, "operands") is None:
+                    del wait.args[_arg_index(wait, "done") :]
                 elif latest >= 0:
                     complete = max(complete, latest + 1)
             for mma in (
                 c for c in calls if _is_tl_call(c, frozenset(["tmem_dot"]), _MODULES)
             ):
                 for name in ("done", "own"):
-                    if len(mma.args) > _arg_index(mma, name):
-                        issued[ast.unparse(_arg(mma, name))] = at
+                    if (barrier := _given(mma, name)) is not None:
+                        issued[ast.unparse(barrier)] = at
                 if (
                     isinstance(st, ast.Expr | ast.Assign)
                     and ast.unparse(_arg(mma, "SYNC")) == "True"
@@ -267,18 +328,25 @@ def _carried_in_tmem(
     """Triton's HoistTMEMAlloc: an accumulator ``loop`` carries in registers only
     to rescale it into its next MMA (``acc_get`` after the dot, read before its
     ``acc_put``) stays in tensor memory: the rescale reads it there; the loop's
-    ends store it once and read it once (statements ahead of and behind it)."""
+    ends store it once and read it once (statements ahead of and behind it).
+    So does a carried accumulator the MMA partition accumulates onto
+    (``carry_take`` after its ``acc_put``, the MMA elsewhere): the read, now
+    at the first use, waits for the previous step's MMAs there.  Legality is a
+    fact of the partitioned body, not of FX: which partition kept the MMAs,
+    whether anything else (a nested loop) touches the tensor memory, and the
+    copies of the carried value the loop's lowering emits."""
     ahead: list[ast.stmt] = []
     behind: list[ast.stmt] = []
     for get in [st for st in loop.body if isinstance(st, ast.Assign)]:
         value, target = get.value, get.targets[0]
+        carried = _is_tl_call(value, frozenset(["carry_take"]), _MODULES)
         if not (
-            _is_tl_call(value, frozenset(["acc_get"]), _MODULES)
+            (carried or _is_tl_call(value, frozenset(["acc_get"]), _MODULES))
             and isinstance(target, ast.Name)
             and stores[target.id] > 1  # carried: also assigned ahead of the loop
             and isinstance(tm := cast("ast.Call", value).args[0], ast.Name)
             # (A read keeping its MMA's operands live stays in their step.)
-            and len(cast("ast.Call", value).args) < 4
+            and _given(cast("ast.Call", value), "operands") is None
         ):
             continue
         body = loop.body
@@ -303,8 +371,9 @@ def _carried_in_tmem(
         mmas = [st for st in touches if _is_mma(st)]
         if (
             len(puts) != 1
-            # Its put, MMAs (a chain's, ``gluon_ops.chained``), read only.
-            or not mmas
+            # Its put, MMAs (a chain's, ``gluon_ops.chained``; a carried
+            # accumulator's, the MMA partition's), read only.
+            or (not mmas) != carried
             or touches != [puts[0], *mmas, get]
             or not uses
             or uses[-1] is not get
@@ -326,6 +395,8 @@ def _carried_in_tmem(
         ahead.append(
             statement_from_string(f"{gluon_ops.ALIAS}.acc_put({tm.id}, {target.id})")
         )
+        # (Behind the loop the read no longer follows its MMA: it stays there.)
+        value._plan = None  # pyrefly: ignore [missing-attribute]
         behind.append(get)
     return ahead, behind
 
@@ -450,14 +521,7 @@ def _pipelined(
     operand = {
         ring: ast.Constant(_plan(load)[0])  # pyrefly: ignore [unsupported-operation]
         for ring, (st, load, _) in zip(rings, pipes, strict=True)
-        if (_plan(load) or [None])[0] is not None
-        and (
-            st.value is load
-            or (
-                _is_tl_call(st.value, frozenset(["broadcast_to"]))
-                and st.value.args[0] is load  # pyrefly: ignore [missing-attribute]
-            )
-        )
+        if gluon_ops.read_in_place(st) is load
     }
     names = {
         cast("ast.Name", st.targets[0]).id: ring
@@ -489,8 +553,7 @@ def _pipelined(
     def issue(at: str, step: int | None, suffix: str, alloc: bool) -> list[ast.stmt]:
         """The copies of step number ``step`` (the loop's: None; ``iv`` = ``at``)."""
         renames = {v: v + suffix for v in {iv.id, *_stored_names(needed)}}
-        out = [statement_from_string(f"{iv.id}{suffix} = {at}")]
-        out += [ast_rename(cast("ast.stmt", clone_ast(s)), renames) for s in needed]
+        out = _iteration(needed, iv.id, expr_from_string(at), renames)
         for ring, (_, load, _) in zip(rings, pipes, strict=True):
             ptr, mask = (
                 ast_rename(cast("ast.expr", clone_ast(a)), renames)
@@ -520,7 +583,7 @@ def _pipelined(
     for d in dots:
         # Asynchronous, the slots freed on ``freed`` per step, beside the dot's
         # own completion (its result's read waits for that).
-        if len(d.args) <= _arg_index(d, "own"):
+        if _given(d, "own") is None:
             d.args.append(d.args[_arg_index(d, "done")])
         for name, value in (
             ("done", _name(freed)),
@@ -562,15 +625,6 @@ def _replaced(tree: _Node, old: ast.AST, new: ast.expr) -> _Node:
             return new if node is old else self.generic_visit(node)
 
     return cast("_Node", Replace().visit(tree))
-
-
-def _load_args(load: ast.Call) -> list[ast.expr]:
-    """A ``tl.load``'s pointer, mask and other (None if not given), positional
-    or keyword."""
-    names = ["pointer", "mask", "other"]
-    given = dict(zip(names, load.args, strict=False))
-    given.update({k.arg: k.value for k in load.keywords if k.arg in names})  # pyrefly: ignore [no-matching-overload]
-    return [given.get(name, ast.Constant(None)) for name in names]
 
 
 def _plan(load: ast.AST) -> tuple[bool | None] | None:
@@ -619,15 +673,6 @@ def _is_mma(statement: ast.stmt) -> bool:
     read that frees them, ``gluon_ops.acc_get``, or not)."""
     return isinstance(statement, ast.Expr | ast.Assign) and _is_tl_call(
         statement.value, frozenset(["tmem_dot", "tmem_dot_scaled"]), _MODULES
-    )
-
-
-def _pure(statement: ast.stmt) -> bool:
-    """Whether ``statement`` assigns pure calls."""
-    return isinstance(statement, ast.Assign) and all(
-        _effect_kind(c) == "pure"
-        for c in ast.walk(statement.value)
-        if isinstance(c, ast.Call)
     )
 
 

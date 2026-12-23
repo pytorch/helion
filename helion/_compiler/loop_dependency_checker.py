@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import ast
 import copy
+import dataclasses
 import functools
-from itertools import starmap
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import NamedTuple
@@ -14,6 +14,7 @@ import torch
 from torch.fx import Node
 from torch.fx import map_arg
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.utils._sympy.functions import FloorDiv
 
 from .fx_side_effects import is_impure_node
 from .tile_dependency import Unsupported
@@ -21,6 +22,7 @@ from .tile_dependency import _holds
 from .tile_dependency import coordinate_axis_symbol
 from .tile_dependency import index_ranges
 from .tile_dependency import kernel_evaluator
+from .tile_dependency import loop_carried
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -557,15 +559,42 @@ def _non_overlapping(target: object) -> bool:
     )
 
 
-def _same_index(first: object, second: object) -> bool:
-    """Whether two subscripts of FX nodes and constants are the same one."""
+def _same_index(first: object, second: object, depth: int = 0) -> bool:
+    """Whether two expressions of FX nodes and constants (subscripts, an
+    op's arguments) give the same values lane for lane: the same node, or (up
+    to ``depth`` ops deep) the same pure op of the same arguments (a memory op
+    only as the same node: another may read another value)."""
+    if first is second:
+        return True
     if isinstance(first, (list, tuple)) and isinstance(second, (list, tuple)):
-        return len(first) == len(second) and all(
-            starmap(_same_index, zip(first, second, strict=True))
+        return (
+            type(first) is type(second)
+            and len(first) == len(second)
+            and all(
+                _same_index(a, b, depth) for a, b in zip(first, second, strict=True)
+            )
         )
-    if isinstance(first, Node) or isinstance(second, Node):
-        return first is second
-    return type(first) is type(second) and first == second
+    if not isinstance(first, Node) or not isinstance(second, Node):
+        if isinstance(first, Node) or isinstance(second, Node):
+            return False
+        try:
+            return type(first) is type(second) and bool(first == second)
+        except Exception:
+            return False
+    return (
+        depth > 0
+        and first.op == second.op == "call_function"
+        and first.target is second.target
+        and first.graph is second.graph
+        and not memory_effects(first)
+        and not is_impure_node(first)
+        and first.kwargs.keys() == second.kwargs.keys()
+        and _same_index(list(first.args), list(second.args), depth - 1)
+        and all(
+            _same_index(first.kwargs[k], second.kwargs[k], depth - 1)
+            for k in first.kwargs
+        )
+    )
 
 
 def _keeps_positions(node: Node, shape: torch.Size) -> bool:
@@ -834,6 +863,17 @@ class _Pending:
         )
 
 
+class _MaskedAnchor(NamedTuple):
+    """A masked anchor (``_Proofs._masked_anchor``): its loop's block, the
+    bound on the count of one of its runs, the mask's bound ``B`` and the
+    graphs of the loop (its body and those within it)."""
+
+    block_id: int
+    bound: sympy.Expr
+    limit: Range
+    region: frozenset[torch.fx.Graph]
+
+
 class _Proofs:
     """What a walk over ``graphs`` proves about their accesses, memoized: the
     walk compares each access with every pending one, again in each pass of
@@ -849,10 +889,21 @@ class _Proofs:
         for info in graphs:
             if isinstance(info, ForLoopGraphInfo):
                 self._within.setdefault(tuple(info.block_ids), set()).update(
-                    _loops_within(graphs, info.graph_id)
+                    block_id
+                    for i in _graphs_within(graphs, info.graph_id)
+                    if isinstance(sub := graphs[i], ForLoopGraphInfo)
+                    for block_id in sub.block_ids
                 )
         self.graphs = graphs
         self._evaluator: _Evaluator | None = None
+        # The unmasked anchors' bounds per loop axis (``counted``), each
+        # domain by the extra bounds it takes (a pair's masked anchors), a
+        # masked access's anchor (``_masked_anchor``) and the outer values
+        # the loops carry (``loop_carried``).
+        self._bounds: dict[int, sympy.Expr] | None = None
+        self._counted: dict[frozenset[tuple[int, sympy.Expr]], CoordinateDomain] = {}
+        self._masked: dict[Node, _MaskedAnchor | None] = {}
+        self._carried: dict[int, set[Node]] | None = None
         self._dims: dict[Node, tuple[Range, ...] | None] = {}
         self._apart: dict[tuple[_Access, _Access], bool] = {}
 
@@ -871,12 +922,243 @@ class _Proofs:
     def evaluator(self) -> _Evaluator:
         """The kernel's index evaluator (``kernel_evaluator``), each
         loop's coordinate also copied for an earlier iteration (``_primed``)
-        and the distance to it (``_distance``)."""
+        and the distance to it (``_distance``), a 0-d integer value of no
+        other range an opaque symbol (``_Evaluator.opaque_symbol``)."""
         if self._evaluator is None:
             self._evaluator = kernel_evaluator(
-                self.graphs, lambda axis: (axis, _primed(axis), _distance(axis))
+                self.graphs,
+                lambda axis: (axis, _primed(axis), _distance(axis)),
+                opaque=True,
             )
         return self._evaluator
+
+    def counted(
+        self, extra: frozenset[tuple[int, sympy.Expr]] = frozenset()
+    ) -> CoordinateDomain:
+        """The evaluator's domain, each device loop's count bounded by its
+        anchors (``_anchor_count``) and the axes' bounds in ``extra`` (a
+        pair's masked anchors, ``masked_anchors``)."""
+        from .device_ir import ForLoopGraphInfo
+        from .tile_dependency import CoordinateDomain
+
+        if self._bounds is None:
+            # Per axis (a loop's coordinate and its copies), the bound.
+            self._bounds = {}
+            for info in self.graphs or self.evaluator().graphs:
+                if not isinstance(info, ForLoopGraphInfo) or len(info.block_ids) != 1:
+                    continue
+                (block_id,) = info.block_ids
+                for node in info.graph.nodes:
+                    if (bound := self._anchor_count(node, block_id)) is not None:
+                        for axis in (block_id, _primed(block_id), _distance(block_id)):
+                            _tighten(self._bounds, axis, bound)
+        if extra not in self._counted:
+            bounds = dict(self._bounds)
+            for axis, bound in extra:
+                _tighten(bounds, axis, bound)
+            domain = self.evaluator().domain
+            self._counted[extra] = CoordinateDomain(
+                domain.axis_order,
+                tuple(
+                    (axis, _bounded_count(count, bounds.get(axis)))
+                    for axis, count in domain.axis_counts_items
+                ),
+                kind=domain.kind,
+            )
+        return self._counted[extra]
+
+    def masked_anchors(
+        self, earlier: _Access, later: _Access
+    ) -> frozenset[tuple[int, sympy.Expr]]:
+        """The bounds the masked anchors of the pair's accesses give
+        (``_masked_anchor_count``), per axis.  The anchor's bound holds in
+        every run of its loop where its mask's bound ``B`` is positive, as in
+        the run where it touches an element, which the pair's conflict
+        needs: so on the anchor's own coordinate (the earlier access's,
+        ``_primed`` where it was issued elsewhere).  The other access's
+        coordinate takes it only where that access lies in the anchor's loop
+        (its body or a graph within it: another loop over the same block,
+        a ``static_range`` copy or a sibling, counts its own runs), in the
+        anchor's run (the same iteration of that loop, an earlier one of
+        it, or of a loop within it), or in another run with the same ``B``
+        (no iteration of the loops around both that the earlier access was
+        issued in changes it).  With both coordinates bounded, so is their
+        distance (``_distance``)."""
+        result: set[tuple[int, sympy.Expr]] = set()
+        loop = earlier.loop
+        varying = self.varying(loop)
+        for node in dict.fromkeys((earlier.node, later.node)):
+            if (found := self._masked_anchor(node)) is None:
+                continue
+            block_id, bound, limit, region = found
+            primed = earlier.stale and (varying is None or block_id in varying)
+            inside = earlier.node.graph in region and later.node.graph in region
+            if not primed and not inside:
+                continue  # (one coordinate symbol of two loops: none bounded)
+            same_run = inside and (
+                not primed or (loop == (block_id,) and not earlier.finished)
+            )
+            shared = same_run or (
+                inside and not _earlier([limit], varying, (), self.evaluator())
+            )
+            mine = _primed(block_id) if primed else block_id
+            axes = {mine} if node is earlier.node else set()
+            if node is later.node:
+                axes.add(block_id)
+            if shared:
+                axes.update((block_id, mine))
+            if block_id in axes and mine in axes:
+                axes.add(_distance(block_id))
+            result.update((axis, bound) for axis in axes)
+        return frozenset(result)
+
+    def _masked_anchor(self, node: Node) -> _MaskedAnchor | None:
+        """The loop over whose block ``node`` is a masked anchor, the bound on
+        its count, the mask's bound ``B`` (``_masked_anchor_count``) and the
+        graphs of the loop (its body and those within it), memoized (None:
+        none)."""
+        from .device_ir import ForLoopGraphInfo
+
+        if node not in self._masked:
+            self._masked[node] = None
+            graphs = self.graphs or self.evaluator().graphs
+            for info in graphs:
+                if (
+                    isinstance(info, ForLoopGraphInfo)
+                    and len(info.block_ids) == 1
+                    and info.graph is node.graph
+                ):
+                    (block_id,) = info.block_ids
+                    found = self._masked_anchor_count(node, block_id)
+                    if found is not None:
+                        region = frozenset(
+                            graphs[i].graph
+                            for i in _graphs_within(graphs, info.graph_id)
+                        )
+                        self._masked[node] = _MaskedAnchor(block_id, *found, region)
+                    break
+        return self._masked[node]
+
+    def _masked_anchor_count(
+        self, node: Node, block_id: int
+    ) -> tuple[sympy.Expr, Range] | None:
+        """A bound on the count of a run of the device loop over ``block_id``
+        whose mask bound is positive (as in a run where the masked access
+        ``node``, which its body issues in every iteration, touches an
+        element), and the mask's bound: its mask is one comparison of the
+        access's own index along a dimension, lane for lane
+        (``_mask_comparison``), below a value ``B`` no iteration of the run
+        changes, in signed integers; the index wraps in its own dtype
+        (``bits``: not a narrower one an operand wraps in, whose residues a
+        wider sum does not keep signed), which the device computes it in
+        throughout (``_closed_width``: no wider value reaches it).  The index
+        advances a step ``s`` (a positive integer below ``2**(bits - 1)``) an
+        iteration past a start no iteration moves: its device values are its
+        values modulo ``2**bits``, signed.  With ``B`` positive every
+        negative index is below it: a lane whose index went negative (a
+        start, or a value past the dtype's top: a step below ``2**(bits -
+        1)`` cannot skip the negative values) would be in the mask and out of
+        bounds (the language's contract keeps every lane in the mask in
+        bounds); so in every iteration of the run the index stays in ``[0,
+        2**(bits - 1))``, and the run has at most ``(2**(bits - 1) - 1) // s
+        + 1`` tiles (None: no such mask).  Which runs the bound holds in is
+        ``masked_anchors``'."""
+        if not isinstance(mask := _mask_arg(node), Node):
+            return None
+        found = _mask_comparison(mask, node)
+        dims = self.dims(node)
+        if found is None or dims is None:
+            return None
+        dimension, limit, bits, index = found
+        item = dims[dimension]
+        if item.kind != "exact" or item.wraps is None:
+            return None  # (an index that cannot wrap needs no count)
+        if self._carried is None:
+            self._carried = loop_carried(self.evaluator().graphs)
+        if not _closed_width(index, self.evaluator(), self._carried):
+            return None
+        evaluator = self.evaluator()
+        coordinate = coordinate_axis_symbol(block_id)
+        low = sympy.expand(item.lo)
+        step = low.coeff(coordinate)
+        start = sympy.expand(low - step * coordinate)
+        varying = self.varying((block_id,))
+        try:
+            value = evaluator.value(limit)
+        except Unsupported:
+            return None
+        wrap_bits = torch.iinfo(item.wraps).bits
+        if not (
+            wrap_bits == bits
+            and step.is_Integer
+            and 0 < step < 2 ** (wrap_bits - 1)
+            and coordinate not in start.free_symbols
+            and not _earlier(
+                [dataclasses.replace(item, lo=start, hi=start + 1, cap=None)],
+                varying,
+                (),
+                evaluator,
+            )
+            and value.point
+            and not _earlier([value], varying, (), evaluator)
+        ):
+            return None
+        # pyrefly: ignore [unsupported-operation]
+        bound = cast("sympy.Expr", FloorDiv(2 ** (wrap_bits - 1) - 1, step) + 1)
+        return bound, value
+
+    def _anchor_count(self, node: Node, block_id: int) -> sympy.Expr | None:
+        """A bound on the count of the device loop over ``block_id`` from an
+        access ``node`` its body issues in every iteration, unmasked, along
+        a dimension of ``size`` at a step ``s`` (a positive integer) past a
+        start no iteration moves: in bounds (the language's contract) its
+        device index stays in ``[0, size)``, and a step of at most
+        ``2**32 - size`` cannot skip the indices past the dimension modulo
+        2**32, so the loop runs at most ``(size - 1) // s + 1`` tiles (None:
+        no such dimension)."""
+        from .compile_environment import _to_sympy
+
+        if _mask_arg(node) is not None:
+            return None
+        dims = self.dims(node)
+        evaluator = self.evaluator()
+        if dims is None or not all(
+            # (every dimension takes an index: the access touches an element)
+            # pyrefly: ignore [unsupported-operation]
+            item.kind == "exact" and _holds(item.end - item.lo - 1, evaluator.domain)
+            for item in dims
+        ):
+            return None
+        coordinate = coordinate_axis_symbol(block_id)
+        sizes = cast("Node", node.args[0]).meta["val"].size()
+        result: sympy.Expr | None = None
+        for item, size in zip(dims, sizes, strict=True):
+            size = _to_sympy(size).xreplace(evaluator.renames)
+            low = sympy.expand(item.lo)
+            step = low.coeff(coordinate)
+            start = sympy.expand(low - step * coordinate)
+            if not (
+                step.is_Integer
+                and step > 0
+                and coordinate not in start.free_symbols
+                and not _earlier(
+                    [dataclasses.replace(item, lo=start, hi=start + 1, cap=None)],
+                    self.varying((block_id,)),
+                    (),
+                    evaluator,
+                )
+                # pyrefly: ignore [unsupported-operation]
+                and evaluator.holds(2**32 - step - size)
+            ):
+                continue
+            # pyrefly: ignore [unsupported-operation]
+            bound = cast("sympy.Expr", FloorDiv(size - 1, step) + 1)
+            result = (
+                bound
+                if result is None
+                else cast("sympy.Expr", sympy.Min(result, bound))
+            )
+        return result
 
     def dims(self, node: Node) -> tuple[Range, ...] | None:
         """Per dimension of the tensor the memory op ``node`` indexes, the
@@ -894,6 +1176,155 @@ class _Proofs:
             except Unsupported:
                 self._dims[node] = None
         return self._dims[node]
+
+
+def _mask_arg(node: Node) -> object:
+    """A load's or store's mask argument (None: none); False for another op."""
+    from ..language import memory_ops
+
+    if node.target not in (memory_ops.load, memory_ops.store):
+        return False
+    position = 2 if node.target is memory_ops.load else 3
+    return node.args[position] if len(node.args) > position else None
+
+
+def _tighten(bounds: dict[int, sympy.Expr], axis: int, bound: sympy.Expr) -> None:
+    """``bound`` on the count along ``axis`` (a loop's coordinate or one of
+    the walk's copies of it, ``_primed``, ``_distance``)."""
+    bounds[axis] = sympy.Min(bounds.get(axis, bound), bound)
+
+
+def _mask_comparison(mask: Node, access: Node) -> tuple[int, object, int, Node] | None:
+    """Where ``mask`` is one comparison ``index < B`` (``<=``, or ``B >``,
+    ``B >=``) of the memory op ``access``'s own index along a dimension, lane
+    for lane (``_same_index`` once the zeros added to it are dropped,
+    ``without_zeros``), in a signed integer dtype: the dimension, ``B``, the
+    index's bits and the index (None: no such mask)."""
+    from .tile_dependency import _index_entries
+    from .tile_dependency import without_zeros
+
+    aten = torch.ops.aten
+    if mask.op != "call_function" or len(mask.args) != 2 or mask.kwargs:
+        return None
+    if mask.target in (aten.lt.Tensor, aten.lt.Scalar, aten.le.Tensor, aten.le.Scalar):
+        index, limit = mask.args
+    elif mask.target in (
+        aten.gt.Tensor,
+        aten.gt.Scalar,
+        aten.ge.Tensor,
+        aten.ge.Scalar,
+    ):
+        limit, index = mask.args
+    else:
+        return None
+    index = without_zeros(index)
+    value = index.meta.get("val") if isinstance(index, Node) else None
+    target = access.args[0]
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dtype.is_floating_point
+        or value.dtype.is_complex
+        or value.dtype is torch.bool
+        or not value.dtype.is_signed
+        or not isinstance(target, Node)
+        or not isinstance(fake := target.meta.get("val"), torch.Tensor)
+    ):
+        return None
+    try:
+        entries, _ = _index_entries(access, fake.ndim)
+    except Unsupported:
+        return None
+    for dimension, entry in enumerate(entries):
+        if isinstance(entry, Node) and _same_index(index, entry, 8):
+            return dimension, limit, torch.iinfo(value.dtype).bits, cast("Node", index)
+    return None
+
+
+def _closed_width(
+    index: Node,
+    evaluator: _Evaluator,
+    carried: dict[int, set[Node]],
+    depth: int = 32,
+) -> bool:
+    """Whether the device computes the integer expression ``index`` in its
+    traced dtypes, as far as the walk sees (``depth`` ops, through a loop or
+    branch's placeholders to the values they take; none from a
+    control-flow op's outputs or a value a loop carries): no op computes a
+    0-d integer narrower than 64 bits from a scalar node (a loop index, a
+    size).  The lowering takes the scalar as a 0-d int64, which promotes
+    a sum of 0-d values (not one with a tensor of dimensions, whose dtype it
+    keeps), so a value past the narrow dtype's top stays positive there
+    instead of wrapping."""
+    from .device_ir import HelperFunctionGraphInfo
+    from .device_ir import NodeArgsGraphInfo
+
+    def operands(values: Iterable[object]) -> Iterator[object]:
+        for value in values:
+            if isinstance(value, (list, tuple)):
+                yield from operands(value)
+            else:
+                yield value
+
+    seen: set[Node] = set()
+    stack = [(index, 0)]
+    while stack:
+        node, level = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if level >= depth:
+            return False
+        if node.op == "placeholder":
+            info = evaluator.graph_info.get(node.graph)
+            if isinstance(info, NodeArgsGraphInfo) and not isinstance(
+                info, HelperFunctionGraphInfo
+            ):
+                try:
+                    outer = info.placeholder_to_outer_arg(node)
+                except (KeyError, ValueError):
+                    return False
+                if outer in carried.get(info.graph_id, ()):
+                    return False
+                stack.append((outer, level + 1))
+            continue  # (a combine function's parameter, a host scalar)
+        if node.op != "call_function":
+            continue
+        if _child_graph_ids(evaluator.graphs, node) is not None:
+            return False  # a control-flow op's outputs
+        if memory_effects(node):
+            continue  # (a value memory holds, in its dtype)
+        fake = node.meta.get("val")
+        args = list(operands([*node.args, *node.kwargs.values()]))
+        if (
+            isinstance(fake, torch.Tensor)
+            and fake.ndim == 0
+            and not fake.dtype.is_floating_point
+            and not fake.dtype.is_complex
+            and fake.dtype is not torch.bool
+            and fake.dtype.itemsize < 8
+            and any(
+                isinstance(a, torch.SymInt)
+                or (
+                    # (the lowering takes an int-valued node as a 0-d int64 too)
+                    isinstance(a, Node)
+                    and isinstance(v := a.meta.get("val"), (int, torch.SymInt))
+                    and not isinstance(v, bool)
+                )
+                for a in args
+            )
+        ):
+            return False
+        stack.extend((a, level + 1) for a in args if isinstance(a, Node))
+    return True
+
+
+def _bounded_count(count: sympy.Expr, bound: sympy.Expr | None) -> sympy.Expr:
+    """A loop's ``count`` (the domain's) under a ``bound`` on it (None: none):
+    the bound for a count no config fixes, the smaller of two numbers."""
+    count = sympy.sympify(count)
+    if bound is None or (count.is_Integer and not bound.is_Integer):
+        return count
+    return bound if not count.is_Integer else sympy.Min(count, bound)
 
 
 def _reaches(storage: int, storages: set[int]) -> bool:
@@ -1019,16 +1450,12 @@ def _moving_block_ids(graphs: Sequence[GraphInfo]) -> frozenset[int]:
     return frozenset(moving)
 
 
-def _loops_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
-    """The block ids of the loops that run in a graph (its own, for a loop
-    body) and its subgraphs."""
-    from .device_ir import ForLoopGraphInfo
-
-    info = graphs[graph_id]
-    result = set(info.block_ids) if isinstance(info, ForLoopGraphInfo) else set()
-    for node in info.graph.nodes:
+def _graphs_within(graphs: Sequence[GraphInfo], graph_id: int) -> set[int]:
+    """A graph's id and those of its subgraphs, nested."""
+    result = {graph_id}
+    for node in graphs[graph_id].graph.nodes:
         for child in _child_graph_ids(graphs, node) or ():
-            result |= _loops_within(graphs, child)
+            result |= _graphs_within(graphs, child)
     return result
 
 
@@ -1146,7 +1573,8 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
     evaluator = proofs.evaluator()
     domain = evaluator.domain
     held = _earlier(one, varying, (), evaluator) if earlier.stale else {}
-    if any(_disjoint(a.xreplace(held), b, domain) for a, b in pairs):
+    masked = proofs.masked_anchors(earlier, later)
+    if any(_disjoint(a.xreplace(held), b, domain, proofs, masked) for a, b in pairs):
         return True
     if earlier.finished or not earlier.loop:
         return False
@@ -1158,11 +1586,14 @@ def _apart(earlier: _Access, later: _Access, proofs: _Proofs) -> bool:
         # pyrefly: ignore [unsupported-operation]
         on = {coordinate: coordinate + 1 + coordinate_axis_symbol(_distance(block_id))}
         if not (
-            # pyrefly: ignore [bad-argument-type]
-            any(_disjoint(a.xreplace(held).xreplace(on), b, domain) for a, b in pairs)
+            any(
+                # pyrefly: ignore [bad-argument-type]
+                _disjoint(a.xreplace(held).xreplace(on), b, domain, proofs, masked)
+                for a, b in pairs
+            )
             and any(
                 # pyrefly: ignore [bad-argument-type]
-                _disjoint(a.xreplace(held), b.xreplace(on), domain)
+                _disjoint(a.xreplace(held), b.xreplace(on), domain, proofs, masked)
                 for a, b in pairs
             )
         ):
@@ -1197,16 +1628,19 @@ def _earlier(
     it was issued, for those that may hold other values here: the coordinate
     of a loop in ``varying`` (any loop, for None) but ``keep``, as its
     earlier copy (``_primed``), and any value but a host value, a block size
-    or a config value, as any value."""
+    or a config value, as any value; an opaque symbol whose op is outside
+    every loop of ``varying`` keeps its value."""
     from .compile_environment import CompileEnvironment
     from .host_function import HostFunction
     from .variable_origin import BlockSizeOrigin
 
+    env = CompileEnvironment.current()
     origins = HostFunction.current().expr_to_origin
     fixed = {
         *evaluator.blocks.values(),
-        *CompileEnvironment.current().config_value_expressions,
+        *env.config_value_expressions,
     }
+    opaque = evaluator.opaque or {}
     axes = {coordinate_axis_symbol(axis): axis for axis in evaluator.domain.axis_order}
     result: dict[sympy.Basic, sympy.Expr] = {}
     for item in dims:
@@ -1218,6 +1652,16 @@ def _earlier(
                 if axis is not None:
                     if axis not in keep and (varying is None or axis in varying):
                         result[symbol] = coordinate_axis_symbol(_primed(axis))
+                elif symbol in opaque:
+                    # One op's value: the same in every iteration of a loop
+                    # it is outside (``_Evaluator.opaque_loops``).
+                    loops = evaluator.opaque_loops(symbol)
+                    if (
+                        varying is None
+                        or loops is None
+                        or loops & {env.canonical_block_id(b) for b in varying}
+                    ):
+                        result[symbol] = sympy.Dummy(integer=True)
                 elif not (
                     symbol in fixed
                     or (origin is not None and origin.is_host())
@@ -1227,12 +1671,29 @@ def _earlier(
     return result
 
 
-def _disjoint(first: Range, second: Range, domain: CoordinateDomain) -> bool:
+def _disjoint(
+    first: Range,
+    second: Range,
+    domain: CoordinateDomain,
+    proofs: _Proofs,
+    masked: frozenset[tuple[int, sympy.Expr]] = frozenset(),
+) -> bool:
     """Whether two footprint ranges never meet at any point of ``domain``:
-    one ends before the other begins."""
+    one ends before the other begins.  Where one ``wraps`` (an index of
+    opaque values), the device's indices are its values modulo 2**32 (the
+    device computes an index in two's complement integers of 32 bits or
+    more, a descriptor's coordinates in int32; a narrower dtype holds its
+    values), so it also ends less than 2**32 past the other's begin, with
+    each loop's count bounded by its anchors (``_Proofs.counted``): the
+    opaque values cancel within one iteration; across two, the distance is
+    the loop's steps (and the pair's ``masked`` anchors' bounds,
+    ``_Proofs.masked_anchors``)."""
+    wraps = first.wraps is not None or second.wraps is not None
     return any(
         # pyrefly: ignore [unsupported-operation]
         _holds(high.lo - low.end, domain)
+        # pyrefly: ignore [unsupported-operation]
+        and (not wraps or _holds(2**32 - (high.end - low.lo), proofs.counted(masked)))
         for low, high in ((first, second), (second, first))
     )
 

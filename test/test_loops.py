@@ -227,6 +227,311 @@ def reread_after_inner_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True)
+def pages_from_loaded_start(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # Each row's pages run from a loaded start: two stores an iteration, at
+    # positions apart by a constant whatever the start (an opaque value).
+    for t in hl.tile(starts.size(0), block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        for i in hl.tile(8, block_size=1):
+            for j in hl.static_range(2):
+                pos = (p0 + 2 * i.begin + j) * 64 + hl.arange(64)
+                hl.store(out, [t.begin, pos], pos.to(torch.float32))
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def pages_from_loaded_count(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # A loaded start and a loaded count: the unmasked stores bound the count
+    # (in bounds, 128 apart an iteration, within the row's 4096).
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            for j in hl.static_range(2):
+                pos = (p0 + 2 * i.begin + j) * 64 + hl.arange(64)
+                hl.store(out, [t.begin, pos], pos.to(torch.float32))
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_from_loaded_count(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # Masked stores whose mask bounds their own positions (pos < 4000), the
+    # positions computed in int32 (an int64 start's page times 64, cut to the
+    # arange's int32): a touched element is in bounds and below the bound,
+    # so a position past int32's top (negative) would be in the mask and out
+    # of bounds; the positions never wrap, and the iterations stay apart.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            for j in hl.static_range(2):
+                pos = (p0 + 2 * i.begin + j) * 64 + hl.arange(64)
+                hl.store(
+                    out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4000
+                )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_from_int32_start(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # The same with an int32 start: the lowering adds the int32 start and the
+    # loop index's product in 64 bits, so a position past int32's top stays
+    # positive (out of the mask), and positions 2**25 iterations apart meet:
+    # no count bound.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            pos = (p0 + i.begin) * 64 + hl.arange(64)
+            hl.store(out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4000)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_huge_step(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # A step of 2**32 - 64 (an int32 step of -64): a masked position can step
+    # over the negative values, so the mask bounds no count.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            pos = (p0 + i.begin) * 4294967232 + hl.arange(32)
+            hl.store(out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4096)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_bound_per_run(
+    starts: torch.Tensor, out: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    # The masked store's bound b changes from one run of the inner loop to the
+    # next: a run whose store touches nothing (b <= 0) has no count bound, so
+    # the loads of that run (positions masked by two conditions) may meet an
+    # earlier run's stores modulo 2**32.
+    for t in hl.tile(starts.size(0) - 4, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        for j in hl.tile(2, block_size=1):
+            n = hl.load(starts, [t.begin + 1 + j.begin])
+            b = hl.load(starts, [t.begin + 3 + j.begin])
+            acc = hl.zeros([1024], dtype=torch.float32)
+            for i in hl.tile(n, block_size=1):
+                pos = p0 * 64 + i.begin * 16777216 + hl.arange(64)
+                hl.store(out, [j.begin, pos], pos.to(torch.float32), extra_mask=pos < b)
+                q = p0 * 64 - 1024 - i.begin * 1024 + hl.arange(1024)
+                acc = acc + hl.load(out, [0, q], extra_mask=(q >= 0) & (q < 4096))
+            hl.store(dst, [t.begin, j.begin], acc.sum())
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_bound_every_run(
+    starts: torch.Tensor, out: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    # The same with one bound over every run: a store that touches an element
+    # in one run bounds every run (each of its negative positions would be in
+    # the mask and out of bounds).
+    for t in hl.tile(starts.size(0) - 4, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        b = hl.load(starts, [t.begin + 3])
+        for j in hl.tile(2, block_size=1):
+            n = hl.load(starts, [t.begin + 1 + j.begin])
+            acc = hl.zeros([1024], dtype=torch.float32)
+            for i in hl.tile(n, block_size=1):
+                pos = p0 * 64 + i.begin * 16777216 + hl.arange(64)
+                hl.store(out, [j.begin, pos], pos.to(torch.float32), extra_mask=pos < b)
+                q = p0 * 64 - 1024 - i.begin * 1024 + hl.arange(1024)
+                acc = acc + hl.load(out, [0, q], extra_mask=(q >= 0) & (q < 4096))
+            hl.store(dst, [t.begin, j.begin], acc.sum())
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_rows_from_loaded_count(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # The paged logits' odd-width store: two rows a store, the mask the
+    # positions broadcast over the rows (``+ rows * 0``) below a loaded bound
+    # no iteration changes.
+    for t in hl.tile(starts.size(0) - 2, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        limit = hl.load(starts, [t.begin + 2]) * 64
+        rows = 2 * (t.begin % 2) + hl.arange(2)
+        for i in hl.tile(n, block_size=1):
+            pos = (p0 + 2 * i.begin) * 64 + hl.arange(128)
+            hl.store(
+                out,
+                [rows[:, None], pos[None, :]],
+                (pos[None, :] + rows[:, None] * 0).to(torch.float32),
+                extra_mask=(pos[None, :] + rows[:, None] * 0) < limit,
+            )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_overlapping_pages(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # A masked store 128 wide at a step of 64: consecutive iterations meet
+    # whatever the count.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            pos = (p0 + i.begin) * 64 + hl.arange(128)
+            hl.store(out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4000)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_with_second_condition(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # A second condition in the mask: a lane it masks may hold a wrapped
+    # position, so the mask bounds no count.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            lanes = hl.arange(64)
+            pos = (p0 + i.begin) * 64 + lanes
+            hl.store(
+                out,
+                [t.begin, pos],
+                pos.to(torch.float32),
+                extra_mask=(pos < 4000) & (lanes < 32),
+            )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_below_other_values(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # A mask on other values than the positions bounds no count.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            lanes = hl.arange(64)
+            pos = (p0 + i.begin) * 64 + lanes
+            hl.store(out, [t.begin, pos], pos.to(torch.float32), extra_mask=lanes < n)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_below_moving_bound(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # A bound that changes from iteration to iteration (a lane of an
+    # iteration with a negative bound may hold a wrapped position) bounds no
+    # count.
+    for t in hl.tile(starts.size(0) - 1, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 1])
+        for i in hl.tile(n, block_size=1):
+            pos = (p0 + i.begin) * 64 + hl.arange(64)
+            hl.store(
+                out,
+                [t.begin, pos],
+                pos.to(torch.float32),
+                extra_mask=pos < n * 64 - i.begin,
+            )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_from_widened_start(
+    starts: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    # The start an int32 value plus the grid's index, outside the loop: the
+    # lowering adds them in int64, so a position past int32's top stays
+    # positive on the device (masked off, in no fault) and the mask bounds no
+    # count.
+    for t in hl.tile(starts.size(0) - 2, block_size=1):
+        base = hl.load(starts, [t.begin]) + t.begin
+        n = hl.load(starts, [t.begin + 1])
+        z = hl.load(starts, [t.begin + 2]).to(torch.int64)
+        for i in hl.tile(n, block_size=1):
+            pos = base + ((z + i.begin) * 97 + hl.arange(64))
+            hl.store(out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4096)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_wrapped_part(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # int64 positions whose int32 part wraps: their device values are that
+    # part's residues plus an int64 offset, no residues of 2**64 (past int32's
+    # top they may stay positive), so the mask bounds no count.
+    for t in hl.tile(starts.size(0) - 2, block_size=1):
+        p0 = hl.load(starts, [t.begin])
+        z = hl.load(starts, [t.begin + 1]).to(torch.int64)
+        n = hl.load(starts, [t.begin + 2])
+        for i in hl.tile(n, block_size=1):
+            part = p0 + (hl.arange(64) + i.begin * 97)
+            pos = part + (z + hl.zeros([64], dtype=torch.int64))
+            hl.store(out, [t.begin, pos], pos.to(torch.float32), extra_mask=pos < 4096)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_unrolled_runs(
+    starts: torch.Tensor, out: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    # masked_pages_bound_per_run's runs as static_range copies of the loop
+    # (two loops over one block): each copy's mask bounds its own runs only.
+    for t in hl.tile(starts.size(0) - 4, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        for j in hl.static_range(2):
+            n = hl.load(starts, [t.begin + 1 + j])
+            b = hl.load(starts, [t.begin + 3 + j])
+            acc = hl.zeros([1024], dtype=torch.float32)
+            for i in hl.tile(n, block_size=1):
+                pos = p0 * 64 + i.begin * 16777216 + hl.arange(64)
+                hl.store(out, [j, pos], pos.to(torch.float32), extra_mask=pos < b)
+                q = p0 * 64 - 1024 - i.begin * 1024 + hl.arange(1024)
+                acc = acc + hl.load(out, [0, q], extra_mask=(q >= 0) & (q < 4096))
+            hl.store(dst, [t.begin, j], acc.sum())
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def masked_pages_sibling_loop(
+    starts: torch.Tensor, out: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    # A second loop over the first's block (its block size), another extent:
+    # the first loop's mask bounds the first loop's runs, not the second's.
+    for t in hl.tile(starts.size(0) - 4, block_size=1):
+        p0 = hl.load(starts, [t.begin]).to(torch.int64)
+        n1 = hl.load(starts, [t.begin + 1])
+        n2 = hl.load(starts, [t.begin + 2])
+        b = hl.load(starts, [t.begin + 3])
+        for a in hl.tile(n1, block_size=1):
+            pos = p0 * 64 + a.begin * 16777216 + hl.arange(64)
+            hl.store(out, [0, pos], pos.to(torch.float32), extra_mask=pos < b)
+        acc = hl.zeros([1024], dtype=torch.float32)
+        for a2 in hl.tile(n2, block_size=a.block_size):
+            q = p0 * 64 - 1024 - a2.begin * 1024 + hl.arange(1024)
+            acc = acc + hl.load(out, [0, q], extra_mask=(q >= 0) & (q < 4096))
+        hl.store(dst, [t.begin, 0], acc.sum())
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def start_carried_by_loop(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    # The start is loaded again each iteration: another value each time.
+    for t in hl.tile(starts.size(0) - 8, block_size=1):
+        p = hl.load(starts, [t.begin])
+        for i in hl.tile(8, block_size=1):
+            pos = p * 64 + hl.arange(64)
+            hl.store(out, [t.begin, pos], pos.to(torch.float32))
+            p = hl.load(starts, [t.begin + 1 + i.begin])
+    return out
+
+
 @helion.kernel(autotune_effort="none")
 def long_elif_chain(x: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -1713,6 +2018,90 @@ class TestLoops(RefEagerTestBase, TestCase):
         self.assertEqual(
             [item.pinned for item in spec.range_warp_specialize], [True, False]
         )
+
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan(
+        (10, 0), reason="range_warp_specialize is offered from Blackwell on"
+    )
+    @skipIfRefEager("not supported in ref eager mode")
+    def test_range_warp_specialize_with_loaded_starts(self):
+        # A loaded scalar index is one opaque value in every iteration of a
+        # loop it is outside: stores at constant offsets from it never meet
+        # (modulo 2**32, the count bounded by an unmasked store or by a mask
+        # below its own int32 positions), so their loops keep the knob; a
+        # value the loop carries, stores that meet, or a distance no count
+        # bounds, pins them where the walk carries hazards across iterations
+        # (the backend's intra_loop_barriers_carry_iterations; CuTe's own
+        # barrier pass orders consecutive iterations instead).
+        starts = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        out = torch.zeros([16, 4096], device=DEVICE)
+        dst = torch.zeros([16, 2], device=DEVICE)
+        for kernel, args, across_iterations in (
+            (pages_from_loaded_start, (starts, out), [False] * 2),
+            (pages_from_loaded_count, (starts, out), [False] * 2),
+            (masked_pages_from_loaded_count, (starts, out), [False] * 2),
+            (masked_rows_from_loaded_count, (starts, out), [False] * 2),
+            (masked_pages_from_int32_start, (starts, out), [True] * 2),
+            (masked_pages_huge_step, (starts, out), [True] * 2),
+            (masked_overlapping_pages, (starts, out), [True] * 2),
+            (masked_pages_with_second_condition, (starts, out), [True] * 2),
+            (masked_pages_below_other_values, (starts, out), [True] * 2),
+            (masked_pages_below_moving_bound, (starts, out), [True] * 2),
+            # (the grid and j loops carry the runs of i; i's own run is bounded)
+            (masked_pages_bound_per_run, (starts, out, dst), [True, True, False]),
+            (masked_pages_bound_every_run, (starts, out, dst), [False] * 3),
+            (masked_pages_from_widened_start, (starts, out), [True] * 2),
+            (masked_pages_wrapped_part, (starts, out), [True] * 2),
+            (start_carried_by_loop, (starts, out), [True] * 2),
+        ):
+            with self.subTest(kernel=kernel.name):
+                bound = kernel.bind(args)
+                carries = bound.env.backend.intra_loop_barriers_carry_iterations
+                self.assertEqual(
+                    [item.pinned for item in bound.config_spec.range_warp_specialize],
+                    [pinned and carries for pinned in across_iterations],
+                )
+
+    @skipIfNotCUDA()
+    @skipIfCudaCapabilityLessThan(
+        (10, 0), reason="range_warp_specialize is offered from Blackwell on"
+    )
+    @skipIfRefEager("not supported in ref eager mode")
+    @skipIfFn(
+        lambda: _get_backend() not in ("triton", "cute", "tileir"),
+        "Pallas/JAX emits no thread barrier",
+    )
+    def test_masked_store_bounds_its_own_loop(self):
+        # A masked store's mask bounds the runs of its own loop: a second loop
+        # over its block (a static_range copy, a sibling taking its block
+        # size), whose loads may meet its stores modulo 2**32, follows a
+        # barrier, which the grid loop's body takes (pinned); the loop over
+        # the block takes none (each copy's run bounded by its own mask).
+        starts = torch.zeros([16], device=DEVICE, dtype=torch.int32)
+        out = torch.zeros([16, 4096], device=DEVICE)
+        dst = torch.zeros([16, 2], device=DEVICE)
+        for kernel in (masked_pages_unrolled_runs, masked_pages_sibling_loop):
+            with self.subTest(kernel=kernel.name):
+                bound = kernel.bind((starts, out, dst))
+                self.assertEqual(
+                    [item.pinned for item in bound.config_spec.range_warp_specialize],
+                    [True, False],
+                )
+                if _get_backend() != "triton":
+                    continue  # (CuTe orders inter-loop accesses with its own pass)
+                code = bound.to_triton_code(bound.config_spec.default_config())
+                body = next(
+                    node
+                    for node in ast.parse(code).body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name.startswith("_helion_")
+                ).body
+                loops = [i for i, node in enumerate(body) if isinstance(node, ast.For)]
+                self.assertEqual(len(loops), 2)
+                self.assertIn(
+                    "tl.debug_barrier()",
+                    [ast.unparse(node) for node in body[loops[0] + 1 : loops[1]]],
+                )
 
     @skipIfRefEager("not supported in ref eager mode")
     def test_range_num_stages_pinned_for_host_aliases(self):

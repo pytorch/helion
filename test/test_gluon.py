@@ -23,7 +23,11 @@ from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import paired_attention
+from helion._testing.gluon_kernels import panel_mm
+from helion._testing.gluon_kernels import row_keys_attention
 from helion._testing.gluon_kernels import split_k_mm
+from helion._testing.gluon_kernels import stacked_page_scores
+from helion._testing.triton_codegen import GLUON_RING_CONFIG
 import helion.language as hl
 
 
@@ -208,18 +212,6 @@ def bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
                 acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
             )
         out[tile_b, tile_m, tile_n] = acc
-    return out
-
-
-@helion.kernel(static_shapes=True, backend="gluon")
-def panel_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    m, _ = x.size()
-    _, n = y.size()
-    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(m):
-        a = x[tile_m, :]
-        for tile_n in hl.tile(n):
-            out[tile_m, tile_n] = hl.dot((a * 2).to(x.dtype), y[:, tile_n])
     return out
 
 
@@ -447,6 +439,32 @@ def column_softmax_stats(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def key_major_scores(
+    k: torch.Tensor, q: torch.Tensor, perm: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """k @ q.T stored key-major, keys contiguous (a sparse-attention indexer's
+    logits, keys as the MMA's rows), in f32 and bf16, added by atomics where
+    positive (masked), and added into the keys' columns ``perm`` (a scatter of
+    atomics): a tensor-memory tile, a row per thread, stored along its rows;
+    and the same tile stored as it is, row-major, its 16 columns a thread."""
+    m = k.size(0)
+    n = q.size(0)
+    out = torch.empty([n, m], dtype=torch.float32, device=k.device)
+    half = torch.empty([n, m], dtype=torch.bfloat16, device=k.device)
+    rows = torch.empty([m, n], dtype=torch.float32, device=k.device)
+    added = torch.zeros([n, m], dtype=torch.float32, device=k.device)
+    scattered = torch.zeros([n, m], dtype=torch.float32, device=k.device)
+    for tile_m in hl.tile(m, block_size=128):
+        scores = hl.dot(k[tile_m, :], q[:, :].T, out_dtype=torch.float32)
+        out[:, tile_m] = scores.T
+        half[:, tile_m] = scores.T.to(torch.bfloat16)
+        rows[tile_m, :] = scores * 2.0
+        hl.atomic_add(added, [slice(None), tile_m], scores.T, extra_mask=scores.T > 0)
+        hl.atomic_add(scattered, [slice(None), perm[tile_m]], scores.T)
+    return out, half, rows, added, scattered
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def scaled_by_group_sums(x: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
     """x times per-16-column coefficients summed over 4 row blocks: gathers with no
     contiguity (each address repeats over 16 columns) beside the tile's own load."""
@@ -486,6 +504,22 @@ def _asm(
     jit = next(v for v in fn.__globals__.values() if isinstance(v, JITFunction))
     (compiled,) = jit.device_caches[args[0].device.index][0].values()
     return compiled.asm, out
+
+
+def _row_attention(
+    keys: torch.Tensor, valid: torch.Tensor, q: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """Each row's attention over its keys ([rows, keys, d]; ``valid``: which
+    count, the others' scores -inf), the keys' transpose times the
+    probabilities, divided by their sum ([rows, d, heads])."""
+    keys = keys.to(dtype).float()
+    scores = torch.einsum("rpd,rhd->rph", keys, q.float())
+    scores = torch.where(valid[..., None], scores, float("-inf"))
+    top = scores.amax(1, keepdim=True)
+    prob = torch.exp2(scores - torch.where(top == float("-inf"), 0.0, top))
+    total = prob.sum(1)
+    acc = torch.einsum("rpd,rph->rdh", keys, prob.to(dtype).float())
+    return acc / torch.where(total > 0, total, 1.0)[:, None, :]
 
 
 @skipUnlessGluon()
@@ -679,7 +713,7 @@ class TestGluon(TestCase):
                 "num_stages": 3,
             },
             # The MMA side as a 4-warp partition (the scales through its
-            # registers), its budget grown past the rule's (_surplus_registers).
+            # registers), its budget grown into the body's surplus (_allocate).
             {
                 "block_sizes": [128, 64],
                 "indexing": "tensor_descriptor",
@@ -849,6 +883,65 @@ class TestGluon(TestCase):
         if torch.cuda.get_device_capability() == (10, 3):
             self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
 
+    def test_stores_keep_layouts_that_write_whole_sectors(self) -> None:
+        # A tensor-memory tile (a row per thread, the rows across the lanes)
+        # stored along its rows writes whole 32-byte sectors a warp access, in
+        # f32 (128 bytes a warp) and bf16 (64): those stores, the atomics with
+        # their mask, and the scatter of atomics (no layout runs further) keep
+        # the tile's layout, not converted (through shared memory) to the
+        # coalesced one.  The row-major store of the same tile (16 bytes of
+        # each row a warp access) converts.
+        k = torch.randn(512, 64, device=DEVICE, dtype=torch.bfloat16)
+        q = torch.randn(16, 64, device=DEVICE, dtype=torch.bfloat16)
+        perm = torch.randperm(512, device=DEVICE, dtype=torch.int32)
+        asm, (out, half, rows, added, scattered) = _asm(
+            key_major_scores, (k, q, perm), num_stages=1
+        )
+        converts = re.findall(r"ttg\.convert_layout .*", asm["ttgir"])
+        self.assertFalse([c for c in converts if "tensor<16x128x" in c], converts)
+        self.assertTrue([c for c in converts if "tensor<128x16xf32" in c], converts)
+        expected = q.float() @ k.float().T
+        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
+        torch.testing.assert_close(half, out.to(torch.bfloat16))
+        torch.testing.assert_close(rows, out.T * 2.0)
+        torch.testing.assert_close(added, torch.where(out > 0, out, 0.0))
+        torch.testing.assert_close(scattered[:, perm.long()], out)
+
+    def test_stacked_pages_read_one_ring_slot(self) -> None:
+        # Two pages (rows of 128 bytes) concatenated along their rows
+        # (torch.cat) as one 128-row operand: the ring loads both boxes into
+        # one slot and each row group's dot reads the stacked view (three
+        # dots: one shared slot).
+        cache = torch.randn(64, 64, 64, device=DEVICE, dtype=torch.bfloat16)
+        pages = torch.randint(0, 64, (300, 2), device=DEVICE, dtype=torch.int32)
+        keys = torch.cat(
+            [cache[pages[:, 0].long()], cache[pages[:, 1].long()]], dim=1
+        ).float()
+        for groups, stages in ((1, 2), (3, 3)):
+            with self.subTest(groups=groups):
+                q = torch.randn(
+                    300, groups, 32, 64, device=DEVICE, dtype=torch.bfloat16
+                )
+                bound = stacked_page_scores.bind((cache, pages, q))
+                lanes = {"cache": "tensor_descriptor", "q": "tensor_descriptor"}
+                config = helion.Config(
+                    **{
+                        **GLUON_RING_CONFIG,
+                        "block_sizes": [],
+                        "num_warps": 4,
+                        "num_stages": stages,
+                        "range_warp_specializes": [True],
+                        "indexing": [
+                            lanes.get(f.tensor_name, "pointer")
+                            for f in bound.config_spec.memory_op_facts
+                        ],
+                    }
+                )
+                self.assertIn("ring_stack(", bound.to_triton_code(config))
+                out = bound.compile_config(config)(cache, pages, q)
+                expected = torch.relu(keys[:, None] @ q.float().transpose(2, 3))
+                torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
+
     def test_gathered_rows_load_sixteen_bytes(self) -> None:
         # The head index spread over the columns (1 + cols * 0) is constant along
         # them, as in Triton's axis info, so the gather loads each row's 256
@@ -995,6 +1088,31 @@ class TestGluon(TestCase):
         )
         self.assertRegex(code, r"tmem_dot\([^\n]*, True\)")
         torch.testing.assert_close(out, x.float() @ y.float(), rtol=1e-2, atol=1e-1)
+
+    def test_pipelined_load_read_in_both_orders(self) -> None:
+        # A pipelined pointer load MMAs read as it is and transposed (the keys
+        # of the scores and of P V) is one NVMMA slot both read in place:
+        # tcgen05 reads bf16 and fp8 either way; no register restage.
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            cache = (torch.randn(64 * 128, 128, device=DEVICE) / 4).to(dtype)
+            q = (torch.randn(64, 16, 128, device=DEVICE) / 4).to(dtype)
+            with self.subTest(dtype=dtype):
+                asm, out = _asm(
+                    row_keys_attention,
+                    (cache, q),
+                    block_sizes=[8],
+                    num_stages=3,
+                    indexing="pointer",
+                )
+                self.assertIn("memdesc<2x128x128x", asm["ttgir"])
+                self.assertNotRegex(
+                    asm["ttgir"], r"local_alloc %\S+ : \(tensor<128x128x"
+                )
+                keys = cache.float().view(64, 128, 128)
+                expected = _row_attention(
+                    keys, torch.ones(64, 128, dtype=torch.bool, device=DEVICE), q, dtype
+                )
+                torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
 
     def test_split_k(self) -> None:
         # Triton's axis info of a comparison: the split's bound (a multiple of the

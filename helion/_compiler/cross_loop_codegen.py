@@ -1945,7 +1945,7 @@ def tagged_codegen_graph(device_function: DeviceFunction) -> TileDependencyGraph
         # A ring producer polls a mirror's words into its slots (``gluon_ring``
         # sizes the pollers' warps and registers).
         if graph.tagged_allocation_ids and device_function.ring is None:
-            fallback = CompileEnvironment.current().ring_disabled
+            fallback = CompileEnvironment.current().ring_off.get("ring")
             raise TaggedRefusal(f"no Gluon ring polls them (it fell back: {fallback})")
         if cluster := frozenset(dsmem_transports(device_function)):
             graph = dataclasses.replace(graph, dsmem_load_ids=cluster)
@@ -2099,15 +2099,23 @@ class PeerState:
         return f"{mirror.offset} + tl.cast({self.epoch} & 1, tl.int64) * {mirror.words}"
 
     def every_rank_store(
-        self, device_function: DeviceFunction, offset: str, value: str, threads: int
+        self,
+        device_function: DeviceFunction,
+        offset: str,
+        value: str,
+        threads: int,
+        live: str | None = None,
     ) -> ast.stmt:
         """Store the tagged word ``value`` at word ``offset`` of every rank's
         state (relaxed, system scope) from one thread of ``threads``: through
         the hoisted bases (reloading the base table put an L2 round trip ahead
         of each store) and over a lane per thread (a shorter lane vector
-        replicates over the threads, each copy storing again).  A publication
+        replicates over the threads, each copy storing again).  With ``live``
+        (a lane vector's predicate, ``offset`` a vector over the same
+        ``threads`` lanes) each live lane stores its own word.  A publication
         (``SyncRole`` release)."""
         world = len(self.bases)
+        predicate = f"tl.arange(0, {threads}) == 0" if live is None else live
         stores = " ".join(
             f"@p st.relaxed.sys.global.u64 [${i + 1}], ${world + 1};"
             for i in range(world)
@@ -2120,7 +2128,7 @@ class PeerState:
             f"'{{ .reg .pred p; setp.ne.b32 p, ${world + 2}, 0; {stores} "
             f"mov.u32 $0, 0; }}', '=r{',l' * (world + 1)},r', "
             f"[{addresses}, tl.cast({value}, tl.uint64), "
-            f"(tl.arange(0, {threads}) == 0).to(tl.int32)], "
+            f"({predicate}).to(tl.int32)], "
             "dtype=tl.int32, is_pure=False, pack=1)"
         )
 
@@ -3975,6 +3983,17 @@ def emit_cross_loop_schedule(
     def peer_key_word(plan: ReadinessCounterPlan, key: str) -> str:
         return f"{peer_key_offsets[plan]} + ({key}) * {_PEER_SLOT_WORDS}"
 
+    # A Gluon ring kernel's body posts each keyed peer release of a root it
+    # inlines to a publisher partition, which issues it (the ring's
+    # ``release_post``); an outlined task's stay inline (it holds none of the
+    # ring's buffers), and so do all of a kernel whose ring has no free warp
+    # for the publisher (``RingFallback`` "releases").
+    publisher = (
+        None
+        if "releases" in CompileEnvironment.current().ring_off
+        else device_function.ring
+    )
+
     def peer_counter_publications(
         root: int,
         coordinates: dict[int, str],
@@ -3997,11 +4016,20 @@ def emit_cross_loop_schedule(
                 trusted_single_valued=True,
                 trusted_total_point_map=publication.is_total_function(),
             )
-            # Scalar ptrs table only: outlined noinline tasks take no vectors.
-            add = statement_from_string(
-                f"helion_dist_utils._add_on_every_rank({peer_key_ptrs}, "
-                f"{peer_key_word(plan, key)}, {world_size}, {lanes}, '{sem}')"
-            )
+            if (
+                publisher is not None
+                and sem == "release"
+                and root in kernel_scope_roots
+            ):
+                add = publisher.release_post(
+                    peer_key_word(plan, key), peer_key_ptrs, world_size, lanes
+                )
+            else:
+                # Scalar ptrs table only: outlined noinline tasks take no vectors.
+                add = statement_from_string(
+                    f"helion_dist_utils._add_on_every_rank({peer_key_ptrs}, "
+                    f"{peer_key_word(plan, key)}, {world_size}, {lanes}, '{sem}')"
+                )
             result.append(
                 add
                 if membership == "True"
@@ -4273,7 +4301,12 @@ def emit_cross_loop_schedule(
             if edge.producer_root == producer
             or not dependency_graph.obligations(dependency) <= counter_ordered
         )
-        publication = root in root_barrier_indices
+        # (So does a ring body's wait that orders its root's peer stores after
+        # every rank's launch: a barrier-gated producer's.)
+        publication = root in root_barrier_indices or (
+            device_function.ring is not None
+            and root in static_pipeline_plan.barrier_gated_producers
+        )
         if (
             not covered
             or any(edge.allocation_id < 0 for edge in edges)
@@ -4496,8 +4529,13 @@ def emit_cross_loop_schedule(
     # Each worker's last keyed peer release of a root moves into the next
     # resident root's first task (StaticPipelinePlan.deferred_peer_releases):
     # the source root keeps the worker's last task id at kernel scope (-1 for
-    # none) and the next root issues that release.
-    deferred_releases = static_pipeline_plan.deferred_peer_releases(ws_roots)
+    # none) and the next root issues that release.  The publisher partition
+    # overlaps every release it issues: those of the roots it takes never move.
+    deferred_releases = {
+        nxt: prev
+        for nxt, prev in static_pipeline_plan.deferred_peer_releases(ws_roots).items()
+        if publisher is None or prev not in kernel_scope_roots
+    }
 
     def invariant_wait(
         root: int, plan: ReadinessCounterPlan, consumer: ReadinessConsumer
@@ -4604,7 +4642,7 @@ def emit_cross_loop_schedule(
     if clusters and (uses_packet_dispatch or static_pipeline_plan.continuation_roots):
         # Of the whole config: every enabled entry is refused at once (with
         # the reason a ring that fell back to packets gave).
-        ring = CompileEnvironment.current().ring_disabled
+        ring = CompileEnvironment.current().ring_off.get("ring")
         raise config_refusal(
             clusters,
             ("C2: packet dispatch" + (f" (the ring fell back: {ring})" if ring else ""))
@@ -6278,29 +6316,72 @@ def emit_cross_loop_schedule(
                 "release" if root in carrying_producers else "relaxed",
             )
         )
+        # The records (scatter done words, presence marks) of the worker's
+        # skipped tasks (launch_worker_count apart): one task a lane, in chunks
+        # of ``threads`` tasks.  A lane past the root's end computes another
+        # task's words; its predicate keeps it from storing.
+        lane_tasks = device_function.new_var("tile_dependency_skipped_lanes", dce=True)
+        lane_coordinates = execution_coordinates(
+            root, f"({lane_tasks}) - {segment_begin}"
+        )
+        live_lanes = f"({lane_tasks}) < {segment_end}"
+        records: list[ast.stmt] = []
         if scatter_root is not None:
             assert peer is not None
-            body.append(
+            records.append(
                 peer.every_rank_store(
                     device_function,
                     f"{scatter_root.done} + tl.cast({peer.epoch} & 1, tl.int64) * "
                     f"{world_size * scatter_root.tasks} + {peer.rank} * "
-                    f"{scatter_root.tasks} + {scatter_root.task(coordinates)}",
+                    f"{scatter_root.tasks} + {scatter_root.task(lane_coordinates)}",
                     f"({peer.epoch} << 32) | 0xFFFFFFFF",
                     threads,
+                    live_lanes,
                 )
             )
         marks = [
             peer.every_rank_store(
                 device_function,
                 f"{peer.mirror(allocation_id)} + "
-                f"{skipped_presence_word(store, mirror, coordinates)}",
+                f"{skipped_presence_word(store, mirror, lane_coordinates)}",
                 f"{peer.epoch} << 32",
                 threads,
+                live_lanes,
             )
             for allocation_id, store, mirror in marked
             if peer is not None
         ]
+        chunks = -(
+            -static_pipeline_plan.execution_orders[root].task_count
+            // (launch_worker_count * threads)
+        )
+
+        def across_lanes(statements: list[ast.stmt]) -> list[ast.stmt]:
+            if not statements:
+                return []
+            lane = f"{launch_worker_count} * tl.arange(0, {threads})"
+            if chunks == 1:
+                return [
+                    statement_from_string(f"{lane_tasks} = {first} + {lane}"),
+                    *statements,
+                ]
+            chunk = device_function.new_var("tile_dependency_skipped_chunk")
+            return [
+                create(
+                    ast.For,
+                    target=create(ast.Name, id=chunk, ctx=ast.Store()),
+                    iter=expr_from_string(
+                        f"range({first}, {segment_end}, "
+                        f"{launch_worker_count * threads})"
+                    ),
+                    body=[
+                        statement_from_string(f"{lane_tasks} = {chunk} + {lane}"),
+                        *statements,
+                    ],
+                    orelse=[],
+                    type_comment=None,
+                )
+            ]
 
         def over_skipped(statements: list[ast.stmt]) -> list[ast.stmt]:
             if not statements:
@@ -6318,7 +6399,11 @@ def emit_cross_loop_schedule(
                 )
             ]
 
-        return over_skipped(marks), [*over_skipped(body), *trailer]
+        return across_lanes(marks), [
+            *over_skipped(body),
+            *across_lanes(records),
+            *trailer,
+        ]
 
     def skipped_keys_by_tile(
         root: int, readiness_producer: ReadinessProducer

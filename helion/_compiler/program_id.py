@@ -1189,7 +1189,7 @@ class ForEachProgramID(ProgramIDs):
             PersistentPhase.mark(loop, start_expr, boundary, setup, dispatch_init)
             loops.append(backend.persistent_program_loop(loop, device_function))
             if phase_index + 1 < len(boundaries) and barrier_stmt is not None:
-                loops.extend(device_function.cta_barrier(barrier_stmt))
+                loops.extend(device_function.cta_barrier(barrier_stmt, local=False))
             start_expr = boundary
             launch_start = self.before_pre_wait(boundary)
             first = stop

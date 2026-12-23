@@ -251,6 +251,11 @@ class TritonBackend(Backend):
         return True
 
     @property
+    def supports_masked_atomics(self) -> bool:
+        # Triton's atomics take the ``mask`` the pointer strategy builds.
+        return True
+
+    @property
     def native_nested_tile_bounds(self) -> bool:
         # All three front ends use the same native nested range induction.
         return True
@@ -563,6 +568,10 @@ class TritonBackend(Backend):
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         if (refused := _power_that_is_not_eagers(node)) is not None:
             raise self.unsupported(refused)
+        if node.target is torch.ops.aten.cat.default:
+            from .aten_lowering import cat_lowering
+
+            return cat_lowering
         if node.target is torch.ops.aten.sort.stable:
             from ..aten_lowering import sort_lowering
             from ..indexing_strategy import may_hold_padding_lanes
@@ -1292,6 +1301,7 @@ class TritonBackend(Backend):
             "_helion_tensor_descriptor": "from triton.tools.tensor_descriptor import TensorDescriptor as _helion_tensor_descriptor",
             "helion_dist_utils": "from helion.runtime.triton import dist_utils as helion_dist_utils",
             "helion_prefetch_code": "from helion.runtime.triton import prefetch_code as helion_prefetch_code",
+            "helion_tma_cache_policy": "from helion.runtime.triton import tma_cache_policy as helion_tma_cache_policy",
             "helion_tensor_maps": "from helion.runtime.triton import tensor_maps as helion_tensor_maps",
             "helion_triton_helpers": "from helion.runtime.triton import helpers as helion_triton_helpers",
             "nvshmem": "import torch.distributed._symmetric_memory._nvshmem_triton as nvshmem",

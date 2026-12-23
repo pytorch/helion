@@ -12,6 +12,7 @@ from ... import exc
 from ...language import _decorators
 from ...language.atomic_ops import _to_ast_values
 from ...language.atomic_ops import atomic_add
+from ...language.atomic_ops import atomic_sem
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _to_sympy
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
 @_decorators.codegen(atomic_add, "metal")
 def _(state: CodegenState) -> ast.AST:
     target, index = state.proxy_arg(0), state.proxy_arg(1)
-    sem = state.proxy_arg(len(state.ast_args) - 1)
+    sem = atomic_sem(state.proxy_args)
     assert isinstance(target, torch.Tensor) and isinstance(index, list)
     host = HostFunction.current()
     if target not in host.tensor_to_origin:

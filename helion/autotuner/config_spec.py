@@ -3071,13 +3071,19 @@ class ConfigSpec:
             new_num_threads[i] = fit_thread_count(num_thread, clamped[nt_spec.block_id])
         config["num_threads"] = new_num_threads
 
-    def transport_picks(self, config: Mapping[str, object]) -> list[str]:
-        """Each ``cross_loop_transport`` entry's rule pick under ``config``
-        (the key's absence): tagged words, but keyed peer counters for a mirror
-        without a Gluon ring to poll it."""
+    def transport_picks(
+        self, config: Mapping[str, object], *, refused: str | None = None
+    ) -> list[str]:
+        """Each ``cross_loop_transport`` entry's pick under ``config`` without
+        the key, where the compiler decides: tagged words, but keyed peer
+        counters for a mirror without a Gluon ring to poll it or whose tagged
+        words a rule only codegen checks refused (``refused``: the refusal,
+        ``CompileEnvironment.tagged_mirrors_refused``; e.g. ring pollers past
+        their register floor).  A config that spells the key is honored or
+        refused (``_normalize_transport``, ``TaggedRefusal``)."""
         ring = ring_depth(config, self.backend_name) > 0
         return [
-            "counter" if entry.mirror and not ring else "tagged"
+            "counter" if entry.mirror and (refused or not ring) else "tagged"
             for entry in self.cross_loop_transport_entries
         ]
 
@@ -3105,7 +3111,9 @@ class ConfigSpec:
         picks = self.transport_picks(config)
         values = config.get("cross_loop_transport")
         if values is None:
-            # Absent: the rule picks, legal by construction.
+            # Absent: the compiler picks (``transport_picks``); a rule only
+            # codegen checks may still refuse its tagged mirrors, which then
+            # take keyed peer counters (``GluonRegeneration``).
             return
         if not isinstance(values, (list, tuple)) or len(values) != len(entries):
             if not fix:

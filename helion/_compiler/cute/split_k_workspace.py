@@ -547,8 +547,7 @@ def analyze_split_k_reduction(
         atomic.graph is not root.graph
         or atomic.users
         or atomic.kwargs
-        or len(atomic.args) != 4
-        or atomic.args[3] != "relaxed"
+        or not atomic_ops.plain_relaxed_atomic_add(atomic)
         or not _is_call(atomic.args[0], _tracing_ops._host_tensor)
         or not isinstance(atomic.args[1], (tuple, list))
         or len(atomic.args[1]) != 2

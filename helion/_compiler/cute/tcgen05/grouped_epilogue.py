@@ -568,9 +568,11 @@ def analyze_grouped_worklist_epilogue(
         out_tensor = sink_node.args[0].meta.get("val")
         subscripts = sink_node.args[1]
         val_node = sink_node.args[2]
-        sem = sink_node.args[3]
+        sem = atomic_ops.atomic_sem(sink_node.args)
         if (
             sem != "relaxed"
+            # The epilogue scatters every live row; a masked atomic is not this sink.
+            or atomic_ops.atomic_extra_mask(sink_node.args) is not None
             or bool(sink_node.users)
             or not isinstance(out_tensor, torch.Tensor)
             or out_tensor.ndim != 2

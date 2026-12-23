@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+from typing import TYPE_CHECKING
 from typing import Callable
+from typing import TypeGuard
 
 import torch
 from torch._inductor.codegen.simd import constant_repr
@@ -15,6 +17,9 @@ from .._compiler.utils import normalize_index_slices
 from .._compiler.utils import refuse_bool_index_entry
 from . import _decorators
 from .tile_interface import TileInterface
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = [
     "atomic_add",
@@ -45,10 +50,21 @@ def _prepare_mem_args(
     index: list[object],
     *values: object,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> tuple:
+    """An atomic's arguments as its fake, ref, codegen and FX node take
+    them: ``(target, index, *values, sem, extra_mask)``, its signature's
+    order (``atomic_sem``, ``atomic_extra_mask``)."""
+    from .._compiler.compile_environment import CompileEnvironment
     from .tile_proxy import Tile
 
     _validate_sem(sem)
+    if (
+        extra_mask is not None
+        and CompileEnvironment.has_current()
+        and not CompileEnvironment.current().backend.supports_masked_atomics
+    ):
+        raise CompileEnvironment.current().backend.unsupported("an atomic's extra_mask")
     for value in values:
         if isinstance(value, TileInterface):
             # A tile is an index.  As a value it would reach the trace,
@@ -59,7 +75,29 @@ def _prepare_mem_args(
     index = Tile._prepare_index(index)
     index = Tile._tiles_to_sizes_for_index(index)
     index = normalize_index_slices(target.shape, index)
-    return (target, index, *values, sem)
+    return (target, index, *values, sem, extra_mask)
+
+
+def atomic_sem(args: Sequence[object]) -> object:
+    """The memory semantic among an atomic's arguments (``_prepare_mem_args``)."""
+    return args[-2]
+
+
+def atomic_extra_mask(args: Sequence[object]) -> object:
+    """The ``extra_mask`` among an atomic's arguments (``_prepare_mem_args``)."""
+    return args[-1]
+
+
+def plain_relaxed_atomic_add(node: object) -> TypeGuard[torch.fx.Node]:
+    """``node`` is an unmasked relaxed ``hl.atomic_add``, the form the update
+    matchers rewrite."""
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is atomic_add
+        and atomic_sem(node.args) == "relaxed"
+        and atomic_extra_mask(node.args) is None
+    )
 
 
 def _to_ast_values(values: list[object]) -> list[ast.AST]:
@@ -85,6 +123,7 @@ def _ref_atomic_binop(
     index: list[object],
     value: torch.Tensor | float | bool,
     op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    extra_mask: torch.Tensor | None,
 ) -> torch.Tensor:
     """Shared ref implementation for simple atomic binary ops (xchg/and/or/xor/max/min).
 
@@ -92,7 +131,14 @@ def _ref_atomic_binop(
     which returns the old values. For xchg, pass op=lambda old, val: val:
     each of these ops is associative.
     """
-    return _ref_update(target, index, op, _ref_operand(target, value), associative=True)
+    return _ref_update(
+        target,
+        index,
+        op,
+        _ref_operand(target, value),
+        associative=True,
+        extra_mask=extra_mask,
+    )
 
 
 def _ref_operand(target: torch.Tensor, value: object) -> torch.Tensor:
@@ -130,9 +176,11 @@ def _ref_update(
     *operands: torch.Tensor,
     associative: bool = False,
     eager_indices: bool = False,
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write ``update(old, *operands)`` at ``target[index]`` and return the
-    old values, as an atomic does lane by lane.
+    old values, as an atomic does lane by lane; the lanes ``extra_mask``
+    (broadcast as an operand) leaves out only read.
 
     The index takes a tile as its slice and a 0-d tensor as its number, as
     ref mode subscripts with them; an index tensor of another shape keeps
@@ -195,11 +243,21 @@ def _ref_update(
             operands = tuple(
                 _ref_broadcast(operand, view.shape, tile_dims) for operand in operands
             )
+            updated = update(view, *operands)
+            if extra_mask is not None:
+                keep = _ref_broadcast(extra_mask.bool(), view.shape, tile_dims)
+                updated = torch.where(keep, updated, view)
             # pyrefly: ignore [bad-index, unsupported-operation]
-            target[idx_tuple] = update(view, *operands)
+            target[idx_tuple] = updated
             return prev
+    # A lane the mask leaves out names no element: its index may be out of
+    # range even under ``eager_indices``, whose rules hold for the kept lanes.
     coords, keep, tile_dims = _ref_lane_coords(
-        target, index, drop_out_of_range=not eager_indices, tiles=tiles
+        target,
+        index,
+        drop_out_of_range=not eager_indices or extra_mask is not None,
+        wrap_negative=eager_indices,
+        tiles=tiles,
     )
     offsets = torch.full_like(coords[0], target.storage_offset())
     for coord, stride in zip(coords, target.stride(), strict=True):
@@ -207,6 +265,11 @@ def _ref_update(
     operands = tuple(
         _ref_broadcast(operand, offsets.shape, tile_dims) for operand in operands
     )
+    if extra_mask is not None:
+        masked = _ref_broadcast(extra_mask.bool(), offsets.shape, tile_dims)
+        if eager_indices and keep is not None and bool((masked & ~keep).any()):
+            raise IndexError("index out of range in a lane extra_mask keeps")
+        keep = masked if keep is None else keep & masked
     return _ref_in_turn(target, offsets, keep, update, operands, associative)
 
 
@@ -400,6 +463,7 @@ def _ref_lane_coords(
     index: list[object],
     *,
     drop_out_of_range: bool = False,
+    wrap_negative: bool = False,
     tiles: list[int | None],
 ) -> tuple[list[torch.Tensor], torch.Tensor | None, dict[int, int]]:
     """Each lane's coordinate along every dim of ``target``, laid out like
@@ -412,11 +476,12 @@ def _ref_lane_coords(
     elements of an index tensor outside its dim, the negative ones among
     them, instead leave their lanes out of the returned mask, at the
     clamped coordinate a load in a device loop reads, as a subscript store
-    there drops them; the mask is None where nothing can be dropped (no
-    index tensor, or eager rules). Last come the dims that the slices of
-    tiles take, each with the block size ``tiles`` gives for it (None for an
-    entry that is no tile).  A float number in the index raises, as a float
-    index tensor does and as compiled code refuses it."""
+    there drops them (with ``wrap_negative``, a negative one inside its dim
+    wraps first, as in eager indexing); the mask is None where nothing can
+    be dropped (no index tensor, or eager rules). Last come the dims that
+    the slices of tiles take, each with the block size ``tiles`` gives for
+    it (None for an entry that is no tile).  A float number in the index
+    raises, as a float index tensor does and as compiled code refuses it."""
     tensors = [idx for idx in index if isinstance(idx, torch.Tensor)]
     cartesian = CompileEnvironment.tensor_indexers_are_cartesian(tensors)
     group = () if cartesian else torch.broadcast_shapes(*(t.shape for t in tensors))
@@ -456,6 +521,8 @@ def _ref_lane_coords(
         coord = torch.as_tensor(idx, device=target.device, dtype=torch.int64)
         inside: torch.Tensor | None = None
         if drop_out_of_range and isinstance(idx, torch.Tensor):
+            if wrap_negative:
+                coord = torch.where(coord < 0, coord + size, coord)
             inside = (coord >= 0) & (coord < size)
             coord = coord.clamp(0, size - 1)
         else:
@@ -502,6 +569,7 @@ def atomic_add(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically add a value to a target tensor.
@@ -516,6 +584,13 @@ def atomic_add(
         value: Value(s) to add (tensor or scalar).
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified,
+            as Triton's masked atomics leave it: the caller discards those
+            lanes, and a defined value (0, as a masked ``hl.load`` reads)
+            would cost a select on every used result. A masked-off lane's
+            index may be out of range. ``hl.atomic_cas`` takes none.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -540,13 +615,18 @@ def _(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
-) -> tuple[torch.Tensor, object, torch.Tensor | float | int, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_add)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # Ahead of the backend's own shape, which does not read the entries as
     # ``compute_shape`` does.
@@ -570,6 +650,7 @@ def _(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_add")
@@ -583,6 +664,7 @@ def _(
         # 2**24 + (1 + 1) is 2**24 + 2.
         associative=not (target.dtype.is_floating_point or target.dtype.is_complex),
         eager_indices=True,
+        extra_mask=extra_mask,
     )
 
 
@@ -596,6 +678,7 @@ def atomic_xchg(
     index: list[object],
     value: torch.Tensor | float | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically exchange (set) a value at ``target[index]``.
@@ -606,6 +689,9 @@ def atomic_xchg(
         value: New value(s) to set.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -619,13 +705,18 @@ def _(
     index: list[object],
     value: torch.Tensor | float | bool,
     sem: str = "relaxed",
-) -> tuple[torch.Tensor, object, object, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_xchg)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -637,10 +728,11 @@ def _(
     index: list[object],
     value: torch.Tensor | float | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_xchg")
-    return _ref_atomic_binop(target, index, value, lambda old, val: val)
+    return _ref_atomic_binop(target, index, value, lambda old, val: val, extra_mask)
 
 
 # -- atomic_and/or/xor --
@@ -653,6 +745,7 @@ def atomic_and(
     index: list[object],
     value: torch.Tensor | int | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically apply bitwise AND with ``value`` to ``target[index]``.
@@ -663,6 +756,9 @@ def atomic_and(
         value: Value(s) to AND with.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -672,14 +768,22 @@ def atomic_and(
 
 @_decorators.prepare_args(atomic_and)
 def _(
-    target: torch.Tensor, index: list[object], value: object, sem: str = "relaxed"
-) -> tuple[torch.Tensor, object, object, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    target: torch.Tensor,
+    index: list[object],
+    value: object,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_and)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -691,10 +795,11 @@ def _(
     index: list[object],
     value: torch.Tensor | int | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_and")
-    return _ref_atomic_binop(target, index, value, torch.bitwise_and)
+    return _ref_atomic_binop(target, index, value, torch.bitwise_and, extra_mask)
 
 
 @has_side_effect
@@ -704,6 +809,7 @@ def atomic_or(
     index: list[object],
     value: torch.Tensor | int | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically apply bitwise OR with ``value`` to ``target[index]``.
@@ -714,6 +820,9 @@ def atomic_or(
         value: Value(s) to OR with.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -723,14 +832,22 @@ def atomic_or(
 
 @_decorators.prepare_args(atomic_or)
 def _(
-    target: torch.Tensor, index: list[object], value: object, sem: str = "relaxed"
-) -> tuple[torch.Tensor, object, object, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    target: torch.Tensor,
+    index: list[object],
+    value: object,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_or)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -742,10 +859,11 @@ def _(
     index: list[object],
     value: torch.Tensor | int | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_or")
-    return _ref_atomic_binop(target, index, value, torch.bitwise_or)
+    return _ref_atomic_binop(target, index, value, torch.bitwise_or, extra_mask)
 
 
 @has_side_effect
@@ -755,6 +873,7 @@ def atomic_xor(
     index: list[object],
     value: torch.Tensor | int | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically apply bitwise XOR with ``value`` to ``target[index]``.
@@ -765,6 +884,9 @@ def atomic_xor(
         value: Value(s) to XOR with.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -774,14 +896,22 @@ def atomic_xor(
 
 @_decorators.prepare_args(atomic_xor)
 def _(
-    target: torch.Tensor, index: list[object], value: object, sem: str = "relaxed"
-) -> tuple[torch.Tensor, object, object, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    target: torch.Tensor,
+    index: list[object],
+    value: object,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_xor)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -793,10 +923,11 @@ def _(
     index: list[object],
     value: torch.Tensor | int | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_xor")
-    return _ref_atomic_binop(target, index, value, torch.bitwise_xor)
+    return _ref_atomic_binop(target, index, value, torch.bitwise_xor, extra_mask)
 
 
 # -- atomic_max/min --
@@ -809,6 +940,7 @@ def atomic_max(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically update ``target[index]`` with the maximum of current value
@@ -820,6 +952,9 @@ def atomic_max(
         value: Value(s) to compare with.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -829,14 +964,22 @@ def atomic_max(
 
 @_decorators.prepare_args(atomic_max)
 def _(
-    target: torch.Tensor, index: list[object], value: object, sem: str = "relaxed"
-) -> tuple[torch.Tensor, object, object, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    target: torch.Tensor,
+    index: list[object],
+    value: object,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_max)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -848,10 +991,11 @@ def _(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_max")
-    return _ref_atomic_binop(target, index, value, torch.maximum)
+    return _ref_atomic_binop(target, index, value, torch.maximum, extra_mask)
 
 
 @has_side_effect
@@ -861,6 +1005,7 @@ def atomic_min(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically update ``target[index]`` with the minimum of current value
@@ -871,7 +1016,10 @@ def atomic_min(
         index: Indices selecting elements to update. Can include tiles.
         value: Value(s) to compare with.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
-        ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+            ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Mask beyond the automatic tile-bounds masking, as ``hl.load``
+            and ``hl.store`` take it: lanes where it is False do no
+            read-modify-write, and their returned old value is unspecified.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the update.
@@ -881,14 +1029,22 @@ def atomic_min(
 
 @_decorators.prepare_args(atomic_min)
 def _(
-    target: torch.Tensor, index: list[object], value: object, sem: str = "relaxed"
-) -> tuple[torch.Tensor, object, object, str]:
-    return _prepare_mem_args(target, index, value, sem=sem)
+    target: torch.Tensor,
+    index: list[object],
+    value: object,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    return _prepare_mem_args(target, index, value, sem=sem, extra_mask=extra_mask)
 
 
 @_decorators.register_fake(atomic_min)
 def _(
-    target: torch.Tensor, index: list[object], value: torch.Tensor, sem: str = "relaxed"
+    target: torch.Tensor,
+    index: list[object],
+    value: torch.Tensor,
+    sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -900,10 +1056,11 @@ def _(
     index: list[object],
     value: torch.Tensor | float,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_min")
-    return _ref_atomic_binop(target, index, value, torch.minimum)
+    return _ref_atomic_binop(target, index, value, torch.minimum, extra_mask)
 
 
 # -- atomic_cas --
@@ -917,6 +1074,7 @@ def atomic_cas(
     expected: torch.Tensor | float | bool,
     value: torch.Tensor | float | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Atomically compare-and-swap a value at ``target[index]``.
@@ -934,6 +1092,9 @@ def atomic_cas(
         value: New value(s) to write if comparison succeeds.
         sem: Memory ordering semantics. One of ``"relaxed"``, ``"acquire"``,
             ``"release"``, ``"acq_rel"``. Defaults to ``"relaxed"``.
+        extra_mask: Not taken: Triton's compare-and-swap has no masked form,
+            and a masked-off lane would still need an in-bounds element to
+            swap. Passing one raises.
 
     Returns:
         torch.Tensor: The previous value(s) stored at ``target[index]`` before the compare-and-swap.
@@ -954,7 +1115,14 @@ def _(
     expected: object,
     value: object,
     sem: str = "relaxed",
-) -> tuple[torch.Tensor, object, object, object, str]:
+    extra_mask: torch.Tensor | None = None,
+) -> tuple[object, ...]:
+    if extra_mask is not None:
+        raise exc.InvalidAPIUsage(
+            "hl.atomic_cas takes no extra_mask: Triton's compare-and-swap has no "
+            "masked form, and a masked-off lane would still need an in-bounds "
+            "element to swap. Select the lanes' expected and new values instead"
+        )
     return _prepare_mem_args(target, index, expected, value, sem=sem)
 
 
@@ -965,6 +1133,7 @@ def _(
     expected: torch.Tensor,
     value: torch.Tensor,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     target_shape = SubscriptIndexing.result_shape(target, index)
     return target.new_empty(target_shape)
@@ -977,6 +1146,7 @@ def _(
     expected: torch.Tensor | float | bool,
     value: torch.Tensor | float | bool,
     sem: str = "relaxed",
+    extra_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _validate_sem(sem)
     _refuse_device_load_target(target, "atomic_cas")

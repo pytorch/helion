@@ -1075,6 +1075,10 @@ class StaticPipelinePlan:
     # roots whose tasks every rank waits for before a launch exits.
     peer_edges: frozenset[tuple[int, int]] = frozenset()
     done_roots: frozenset[int] = frozenset()
+    # Producers of peer pairs without the done barrier that only their root
+    # barriers' waits order after every rank's launch (``_unordered_reuse_roots``):
+    # a ring's body, which makes their peer stores, keeps those waits.
+    barrier_gated_producers: frozenset[int] = frozenset()
     barrier_cover_sources: BarrierCoverSources = ()
     # Roots after every synchronized root: they neither wait nor publish.
     trailing_roots: frozenset[int] = frozenset()
@@ -4151,6 +4155,15 @@ def build_static_pipeline_plan(
                 )
                 or proposal
             )
+        # Parity and credit already keep in-band roots from reusing live buffers.
+        done_roots, barrier_gated = _unordered_reuse_roots(
+            tuple(pair for pair, _ in peer_pairs),
+            peer_edges,
+            peer_counters,
+            dependency_graph.inband_read_roots,
+            dependency_graph.inband_poll_roots,
+            proposal.root_barrier_edges,
+        )
         barrier_reasons, form_failures = _barrier_reasons(
             proposal,
             obligations_by_root_pair,
@@ -4165,14 +4178,8 @@ def build_static_pipeline_plan(
             barrier_reasons=barrier_reasons,
             form_failures=form_failures,
             peer_edges=peer_edges,
-            # Parity and credit already keep in-band roots from reusing live buffers.
-            done_roots=_unordered_reuse_roots(
-                tuple(pair for pair, _ in peer_pairs),
-                peer_edges,
-                peer_counters,
-                dependency_graph.inband_read_roots,
-                proposal.root_barrier_edges,
-            ),
+            done_roots=done_roots,
+            barrier_gated_producers=barrier_gated,
             peer_counters=peer_counters,
         )
 
@@ -4274,31 +4281,44 @@ def _unordered_reuse_roots(
     peer_edges: frozenset[tuple[int, int]],
     peer_counters: tuple[ReadinessCounterPlan, ...],
     inband_read_roots: frozenset[int],
+    inband_poll_roots: frozenset[int],
     root_barrier_edges: frozenset[tuple[int, int]],
-) -> frozenset[int]:
-    """Roots of the peer pairs whose next-launch writes need the done barrier.
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Roots of the peer pairs whose next-launch writes need the done barrier,
+    and the producers of the other pairs that only root barriers order after
+    every rank's launch (``StaticPipelinePlan.barrier_gated_producers``).
 
     A pair's data and counter are reused safely once every rank's readers ended.
     A root ends before every rank's launch does if each launch waits on all its
     tasks: through a whole-root peer edge, inband words polled in full, or a
     local root barrier into such a root. A writer whose every task waits on every
-    rank runs after their launches.
+    rank runs after their launches: through a whole-root peer edge or a total
+    keyed wait, or a local root barrier from such a root or from roots polling
+    every rank's inband words (``inband_poll_roots``; not those roots, whose
+    own stores may come before their polls).
     """
-    gated = {consumer for _, consumer in peer_edges} | {
+    waited = {consumer for _, consumer in peer_edges} | {
         consumer.consumer_root
         for plan in peer_counters
         for consumer in plan.consumers
         if consumer.consumer_site_id is None
         and consumer.keys_by_consumer.has_total_source()
     }
+    gated = set(waited)
+    while (
+        grown := {
+            c for p, c in root_barrier_edges if p in gated or p in inband_poll_roots
+        }
+        - gated
+    ):
+        gated |= grown
     ended = {producer for producer, _ in peer_edges} | inband_read_roots
     while grown := {p for p, c in root_barrier_edges if c in ended} - ended:
         ended |= grown
-    return frozenset(
-        root
-        for producer, consumer in peer_pairs
-        if producer not in gated and consumer not in ended
-        for root in (producer, consumer)
+    unordered = [(p, c) for p, c in peer_pairs if c not in ended]
+    return (
+        frozenset(root for p, c in unordered if p not in gated for root in (p, c)),
+        frozenset(p for p, _ in unordered if p in gated - waited),
     )
 
 

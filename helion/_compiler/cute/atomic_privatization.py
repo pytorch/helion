@@ -70,7 +70,8 @@ from ... import exc
 from ...language import _tracing_ops
 from ...language._decorators import is_api_func
 from ...language.atomic_ops import ATOMIC_OPS
-from ...language.atomic_ops import atomic_add
+from ...language.atomic_ops import atomic_sem
+from ...language.atomic_ops import plain_relaxed_atomic_add
 from ...language.inline_asm_ops import inline_asm_elementwise
 from ...language.memory_ops import store
 from ..ast_extension import create
@@ -212,7 +213,7 @@ def _orders_memory(node: torch.fx.Node, routing_ops: tuple[object, ...]) -> bool
     if node.op != "call_function":
         return False
     if node.target in ATOMIC_OPS:
-        return bool(node.args[-1] != "relaxed")
+        return bool(atomic_sem(node.args) != "relaxed")
     if node.target is inline_asm_elementwise:
         return not node.args[4]
     return (
@@ -237,11 +238,8 @@ def _privatizable_shape(value: torch.Tensor) -> bool:
 
 def _privatizable_use(user: torch.fx.Node, node: torch.fx.Node) -> bool:
     return bool(
-        user.op == "call_function"
-        and user.target is atomic_add
-        and len(user.args) == 4
+        plain_relaxed_atomic_add(user)
         and user.args[0] is node
-        and user.args[3] == "relaxed"
         and not user.users
         and not any(leaf is node for leaf in pytree.tree_leaves(user.args[1:]))
     )

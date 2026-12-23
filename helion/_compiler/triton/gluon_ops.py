@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import hashlib
 import math
+import operator
 import threading
 import types
 from typing import TYPE_CHECKING
@@ -55,11 +56,18 @@ from ...autotuner.config_spec import cluster_barrier_offset
 from ...language import memory_ops
 from ...language._tracing_ops import _for_loop
 from ...language._tracing_ops import _for_loop_step
+from ...language._tracing_ops import _if
 from ...language._tracing_ops import _new_var
+from ...language._tracing_ops import _phi
+from ...language._tracing_ops import _while_loop
+from ...language._tracing_ops import is_for_loop_target
 from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.matmul_ops import dot_scaled
 from ...language.view_ops import subscript
+
+# Its stage hook compiles Gluon kernels without LLVM's SLP vectorizer.
+from ...runtime.triton import gluon_slp  # noqa: F401
 from ..ast_extension import ExtendedAST
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
@@ -76,6 +84,7 @@ from ..device_ir_analysis import matmul_operand_positions
 from ..indexing_strategy import concrete_extents
 from ..matmul_utils import _pad_tensor
 from ..matmul_utils import dot_operand
+from ..node_masking import loop_carries
 from . import gluon_layout
 
 if TYPE_CHECKING:
@@ -453,7 +462,7 @@ def _copied(smem, TRANSPOSED: gl.constexpr):  # pyrefly: ignore [bad-function-de
 @gluon.jit
 def copy_wait(copy, TRANSPOSED: gl.constexpr = None):  # pyrefly: ignore [bad-function-definition]
     """A deferred TMA copy's value (``_copied``) once it lands
-    (``gluon_pipeline._deferred_waits``)."""
+    (``gluon_pipeline.sink_waits``)."""
     smem, bar = copy
     mbarrier.wait(bar, phase=0)
     mbarrier.invalidate(bar)
@@ -938,9 +947,9 @@ tl_namespace.__getattr__ = _tl  # pyrefly: ignore [missing-attribute]
 
 @gl_builtin
 def store_layout(ptr: Any, value: Any, _semantic: Any = None) -> Any:
-    """``value`` in the layout a store of it through ``ptr`` takes (Triton's coalesced
-    one): a push packs its words from the registers its tile's local store writes, so
-    that store's conversion serves both (``HelionGluonSemantic.store_layout``)."""
+    """``value`` in the layout a store of it through ``ptr`` takes: a push packs its
+    words from the registers its tile's local store writes, so that store's
+    conversion serves both (``HelionGluonSemantic.store_layout``)."""
     return _semantic.store_layout(ptr, value)
 
 
@@ -1386,10 +1395,22 @@ def acc_layout(M: Any, N: Any, dtype: Any = gl.float32) -> TensorMemoryLayout:
 
 
 @gluon.jit
+def acc_tile(M: gl.constexpr, N: gl.constexpr, DTYPE: gl.constexpr = gl.float32):  # pyrefly: ignore [bad-function-definition]
+    """A dot's tensor-memory accumulator."""
+    return allocate_tensor_memory(DTYPE, [M, N], acc_layout(M, N, DTYPE))
+
+
+@gluon.jit
+def operand_tile(DTYPE: gl.constexpr, ROWS: gl.constexpr, COLS: gl.constexpr):
+    """Tensor memory for a dot's operand A, packed as tcgen05 reads it."""
+    layout: gl.constexpr = TensorMemoryLayout([ROWS, COLS], col_stride=1)  # pyrefly: ignore [bad-argument-type, bad-assignment]
+    return allocate_tensor_memory(DTYPE, [ROWS, COLS], layout)
+
+
+@gluon.jit
 def acc_alloc(M: gl.constexpr, N: gl.constexpr, DTYPE: gl.constexpr = gl.float32):  # pyrefly: ignore [bad-function-definition]
     """A dot's tensor-memory accumulator and its barrier."""
-    tm = allocate_tensor_memory(DTYPE, [M, N], acc_layout(M, N, DTYPE))
-    return tm, mma_barrier()  # pyrefly: ignore [bad-argument-count]
+    return acc_tile(M, N, DTYPE), mma_barrier()  # pyrefly: ignore [bad-argument-count]
 
 
 @gluon.jit
@@ -1408,12 +1429,15 @@ def acc_put(tm, value, _semantic: Any = None):
 
 
 @gluon.jit
-def acc_get(tm, done=None, count=0, operands=()):
+def acc_get(tm, done=None, count=0, operands=(), FREE: gl.constexpr = False):  # pyrefly: ignore [bad-function-definition]
     """Tensor memory ``tm`` into registers; with ``done`` (an asynchronous
     MMA's barrier, its MMA number ``count`` next), once that MMA completes,
-    the shared memory it reads (``operands``) live until then."""
+    the shared memory it reads (``operands``) live until then; ``FREE``: the
+    barrier is then invalidated (a task dot's own, ``codegen_tmem_dot``)."""
     if done is not None:
         mma_wait(done, count, 1, operands)
+        if FREE:
+            mbarrier.invalidate(done.index(0))
     if (
         tm.dtype == gl.float32
         and tm.shape[0] == 128
@@ -1461,28 +1485,136 @@ def acc_buffers(M: gl.constexpr, N: gl.constexpr, B: gl.constexpr):
     return allocate_tensor_memory(gl.float32, [B, M, N], acc_layout(M, N))
 
 
+# A ring several rings merged into when tensor memory ran short (``gluon_ring``'s
+# ``_acc_plan``): a narrower accumulator is the first ``N`` columns of its tile,
+# a wider one all ``TILES`` of the ring's (as many tiles of its counter).
+
+
 @gluon.jit
-def acc_claim(buffers, empty, tile):
+def _acc_slot(buffers, tile, N: gl.constexpr, TILES: gl.constexpr):
+    """Accumulator ``tile`` of a ring (``N`` and ``TILES``: a merged ring's)."""
+    B: gl.constexpr = buffers.shape[0]
+    M: gl.constexpr = buffers.shape[1]
+    W: gl.constexpr = buffers.shape[2]
+    if TILES > 1:
+        gl.static_assert(TILES == B)
+        slot = reinterpret(
+            buffers, gl.float32, [1, M, B * W], acc_layout(M, B * W)
+        ).index(0)  # pyrefly: ignore [bad-argument-count]
+    elif N > 0:
+        K: gl.constexpr = W // max(N, 1)  # pyrefly: ignore [bad-assignment]
+        slot = reinterpret(
+            buffers.index(tile % B), gl.float32, [K, M, N], acc_layout(M, N)
+        ).index(0)  # pyrefly: ignore [bad-argument-count]
+    else:
+        slot = buffers.index(tile % B)
+    return slot
+
+
+@gluon.jit
+def acc_claim(buffers, empty, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """MMA side: accumulator ``tile``, once its reader released it."""
     B: gl.constexpr = buffers.shape[0]
-    mbarrier.wait(empty.index(tile % B), ((tile // B) & 1) ^ 1)
-    return buffers.index(tile % B)
+    for t in gl.static_range(TILES):
+        mbarrier.wait(empty.index((tile + t) % B), (((tile + t) // B) & 1) ^ 1)
+    return _acc_slot(buffers, tile, N, TILES)  # pyrefly: ignore [bad-argument-count]
 
 
 @gluon.jit
-def acc_commit(full, tile):
+def acc_slot(buffers, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
+    """MMA side: accumulator ``tile`` of a step group's later dot, which the
+    group's first dot claimed (``acc_claim``: one free barrier for the
+    group's accumulators)."""
+    return _acc_slot(buffers, tile, N, TILES)  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
+def acc_commit(full, tile, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """MMA side: accumulator ``tile`` is ready once this thread's MMAs complete."""
-    tcgen05_commit(full.index(tile % full.shape[0]))
+    for t in gl.static_range(TILES):
+        tcgen05_commit(full.index((tile + t) % full.shape[0]))
 
 
 @gluon.jit
-def acc_take(buffers, full, empty, tile):
+def acc_take(buffers, full, empty, tile, N: gl.constexpr = 0, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
     """Reader side: accumulator ``tile``, read into the body, then released."""
     B: gl.constexpr = buffers.shape[0]
-    mbarrier.wait(full.index(tile % B), (tile // B) & 1)
-    acc = acc_get(buffers.index(tile % B))
-    mbarrier.arrive(empty.index(tile % B))
+    for t in gl.static_range(TILES):
+        mbarrier.wait(full.index((tile + t) % B), ((tile + t) // B) & 1)
+    acc = acc_get(_acc_slot(buffers, tile, N, TILES))  # pyrefly: ignore [bad-argument-count]
+    for t in gl.static_range(TILES):
+        mbarrier.arrive(empty.index((tile + t) % B))
     return acc
+
+
+@gluon.jit
+def acc_wait(full, tile, TILES: gl.constexpr = 1):  # pyrefly: ignore [bad-function-definition]
+    """Reader side: a step group's accumulators of ``tile`` ready
+    (``gluon_ring.RingLowering._step_groups``), or a dot's ``TILES`` tiles
+    (a lane's step, ``_place_lane_reads``); each dot's ``acc_load`` reads
+    the result, which orders the loads after it."""
+    B: gl.constexpr = full.shape[0]
+    for t in gl.static_range(TILES):
+        mbarrier.wait(full.index((tile + t) % B), ((tile + t) // B) & 1)
+    return tile
+
+
+@gluon.jit
+def acc_load(
+    buffers,
+    empty,
+    tile,
+    ready,
+    N: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+    TILES: gl.constexpr = 1,  # pyrefly: ignore [bad-function-definition]
+    lane_empty=None,
+    lane_step=0,
+    LANE: gl.constexpr = 0,  # pyrefly: ignore [bad-function-definition]
+):
+    """Reader side: a step group dot's accumulator ``tile``, once the group's
+    are ``ready`` (``acc_wait``), read into the body, then released: the
+    group's free barrier counts its dots' loads.  ``LANE``: the step's lane
+    entry ``lane_step`` (``gluon_ring.ring_lane_read``), read before the
+    accumulator, freed with it (a plain arrive)."""
+    B: gl.constexpr = buffers.shape[0]
+    acc = acc_get(_acc_slot(buffers, tile, N, TILES))  # pyrefly: ignore [bad-argument-count]
+    for t in gl.static_range(TILES):
+        mbarrier.arrive(empty.index((tile + t) % B))
+    if LANE > 0:
+        # (No proxy fence: the entry's reads are in registers before the
+        # arrive, which the producer's TMA write of the entry waits for, as a
+        # TMA pipeline's consumer release; a fence here costs GLM-5.3 B=8 128K
+        # +0.5 us.)
+        mbarrier.arrive(lane_empty.index(lane_step % LANE))  # pyrefly: ignore [missing-attribute, unsupported-operation]
+    return acc
+
+
+# A carried accumulator (``gluon_ring``'s ``_CARRIED``): the body writes each
+# step's rewritten accumulator, the MMA side accumulates the step onto it, and
+# the body reads it back once those MMAs complete; ``ready`` and ``done`` are a
+# barrier each, ``count`` the steps so far on either side.
+
+
+@gluon.jit
+def carry_ready(ready):
+    """Body side: the step's accumulator and every operand the body stores for
+    its MMAs written (``acc_put``, ``carry_store``): ready for them."""
+    mbarrier.arrive(ready.index(0))
+
+
+@gluon.jit
+def carry_claim(tm, ready, count):
+    """MMA side: the accumulator once the body wrote step ``count``'s."""
+    mbarrier.wait(ready.index(0), count & 1)
+    return tm
+
+
+@gluon.jit
+def carry_take(tm, done, count):
+    """Body side: the accumulator once the MMAs of the steps before ``count``
+    complete (which frees the operands the body stores for the next step)."""
+    mma_wait(done, count, 1)
+    return acc_get(tm)
 
 
 @gluon.jit
@@ -1498,14 +1630,45 @@ def tmem_dot(
     own=None,
     TAIL=None,
     TAIL_INDEX=0,
+    KEEP: gl.constexpr = False,  # pyrefly: ignore [bad-function-definition]
+    LAST=None,
 ):
     """``tm += a @ b`` (``=`` while ``fresh``), arriving on ``done[count % S]``
     and on ``own`` (its restages' barrier beside a ring channel's); with
     ``SYNC`` it waits for the MMA.  A tail step (``TAIL_INDEX`` >= 0) reads A
-    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  Its
-    operands, for the wait that frees them (``acc_get``)."""
+    from that tile of tensor memory ``TAIL`` (``gluon_ring.tail_fill``).  A
+    packed group's MMA (``gluon_ring._pack_loops``) frees its slot only as the
+    group's last (``LAST`` at run time, else the one not ``KEEP``), whose
+    commit covers the group's earlier MMAs; those (``KEEP``) arrive on ``own``
+    alone.  Its operands, for the wait that frees them (``acc_get``)."""
     s = count % S
-    if TAIL is not None:
+    if LAST is not None:
+        gl.static_assert(TAIL is None and not SYNC)
+        if own is None:
+            tcgen05_mma(
+                a,
+                b,
+                tm,
+                use_acc=fresh == 0,
+                mbarriers=[done.index(s)],
+                mbarrier_preds=[LAST],
+            )
+        else:
+            tcgen05_mma(
+                a,
+                b,
+                tm,
+                use_acc=fresh == 0,
+                mbarriers=[done.index(s), own.index(0)],
+                mbarrier_preds=[LAST, True],
+            )
+    elif KEEP:
+        gl.static_assert(TAIL is None and not SYNC)
+        if own is None:
+            tcgen05_mma(a, b, tm, use_acc=fresh == 0)
+        else:
+            tcgen05_mma(a, b, tm, use_acc=fresh == 0, mbarriers=[own.index(0)])
+    elif TAIL is not None:
         # (A tail's dot issues from the MMA partition: no restage barrier.)
         gl.static_assert(own is None)
         if TAIL_INDEX >= 0:
@@ -1810,11 +1973,74 @@ class SharedValue:
 
 
 @dataclasses.dataclass(frozen=True)
+class WaitRecord:
+    """A wait for an asynchronous result, as its emitter states it, on the
+    waiting call (``ExtendedAST._plan``): ``gluon_pipeline.sink_waits`` moves
+    its statement down its block to the first statement that reads the
+    statement's result or the call's arguments, might write ``copied`` (a
+    copy's source: kernel arguments), or (``blocking``: it frees what they wait
+    for) might wait.  The step of argument ``counter`` (the next statement)
+    moves with it.  ``back_edge``: the MMA side's wait for the body's step,
+    which the next step's independent MMAs pass across the loop's back edge
+    instead (``gluon_ring._rotate_loop``)."""
+
+    blocking: bool = False
+    counter: int | None = None
+    copied: frozenset[int] | None = None
+    back_edge: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class Stamp:
+    """A timeline stamp's statement (``ExtendedAST._plan``): it stamps the
+    statement right after it (``before``) or right before it.  No stamp stops
+    a wait, and a wait moves with the stamps after it
+    (``gluon_pipeline.sink_waits``); a rotated loop's statements move with
+    their stamps (``gluon_ring._rotate_loop``): a profiled kernel runs the
+    served order."""
+
+    before: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class RingOp:
+    """A ring statement, as its emitter states it (``ExtendedAST._plan``), so
+    the ring's passes find it by what it does, not by its helper's name: its
+    ``role``; an MMA's (``mma``, ``mma_scaled``) or its accumulator ring's
+    statement's (``claim``, ``commit``, ``take``, ``tile``: the counter's
+    step) ``dot`` node (names repeat across a kernel's graphs); a slot
+    statement's (``acquire``, ``skip``, a shared slot's step ``capture`` and
+    ``free``) ring ``step`` (None: no producer puts the slot) and producer
+    ``group``.  The dots one step issues share one claim and one commit
+    (``gluon_ring.RingLowering._step_groups``)."""
+
+    role: str
+    dot: torch.fx.Node | None = None
+    step: int | None = None
+    group: int | None = None
+
+
+def waiting(call: str, record: WaitRecord | None) -> ast.AST:
+    """Call ``call``, a wait ``record`` states (``WaitRecord``)."""
+    node = expr_from_string(call)
+    node._plan = record  # pyrefly: ignore [missing-attribute]
+    return node
+
+
+def wait_record(node: ast.AST) -> WaitRecord | None:
+    """The wait a call's emitter recorded on it (``WaitRecord``)."""
+    plan = getattr(node, "_plan", None)
+    return plan if isinstance(plan, WaitRecord) else None
+
+
+@dataclasses.dataclass(frozen=True)
 class TensorMemoryValue:
     """A tcgen05 dot's result left in its tensor memory ``tm`` for the dot that
-    accumulates onto it (``chained``), read by nothing else."""
+    accumulates onto it (``chained``), read by nothing else; ``held``: the ring
+    counts ``tm`` live through the root (a task's asynchronous chain)."""
 
     tm: str
+    held: bool = False
 
 
 def is_dot(node: torch.fx.Node) -> bool:
@@ -1955,6 +2181,62 @@ def dot_operands(node: torch.fx.Node) -> list[tuple[torch.fx.Node, int]] | None:
     return None if uses and other else uses
 
 
+def cat_part(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
+    """Load ``node``'s place in a cat of loads: (the ``torch.cat``, its index
+    there, the count) where the cat's only use of it is as one of a power of
+    two (at least two) loads of one tensor, each of one shape, nothing else
+    reading any, concatenated along their first dimension; else None."""
+    if node.target is not memory_ops.load or len(node.users) != 1:
+        return None
+    (cat,) = node.users
+    if cat.target is not aten.cat.default or cat.kwargs:
+        return None
+    parts = cat.args[0]
+    dim = cat.args[1] if len(cat.args) > 1 else 0
+    if (
+        not isinstance(parts, (list, tuple))
+        or len(parts) < 2
+        or len(parts).bit_count() != 1
+    ):
+        return None
+    value = cast("torch.Tensor", node.meta["val"])
+    if (
+        not isinstance(dim, int)
+        or value.ndim == 0
+        or dim % value.ndim != 0
+        or len(set(parts)) != len(parts)
+    ):
+        return None
+    for part in parts:
+        if (
+            not isinstance(part, torch.fx.Node)
+            or part.target is not memory_ops.load
+            or part.args[0] is not node.args[0]
+            or len(part.users) != 1
+            or tuple(cast("torch.Tensor", part.meta["val"]).shape) != value.shape
+        ):
+            return None
+    return cat, list(parts).index(node), len(parts)
+
+
+def stack_of(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int] | None:
+    """Load ``node``'s place in a stacked operand: (the ``torch.cat``, its
+    index there, the count) where it is one of two, four or eight 2-D loads of
+    a cat of loads (``cat_part``) and the cat feeds dots alone
+    (``dot_operands``); else None.  The ring puts such loads in one slot at
+    consecutive boxes and the dots read them as one operand (``gluon_ring``'s
+    stacked view)."""
+    part = cat_part(node)
+    if (
+        part is None
+        or part[2] > 8
+        or cast("torch.Tensor", node.meta["val"]).ndim != 2
+        or not dot_operands(part[0])
+    ):
+        return None
+    return part
+
+
 def reaches(node: torch.fx.Node) -> set[torch.fx.Node]:
     """The nodes ``node``'s value reaches, not through memory (a load's index or a
     stored value is no use of it)."""
@@ -1977,13 +2259,102 @@ def dot_input(
     reads it off the load's code): None if it feeds none (a load's index or a
     stored value is no feed); ``(TRANSPOSED,)`` if every use is an operand an MMA
     reads in place (``stage``'s orientation), directly or through one 2-D
-    transpose; else ``(None,)``."""
+    transpose; ``(False,)`` (the memory as is) if MMAs read it in place in both
+    orders, which tcgen05 reads but of a ``_k_major`` dtype; else ``(None,)``."""
     if not any(map(is_dot, reaches(node))):
         return None
     orientations = {
         _read_in_place(device_function, node, *use) for use in dot_operands(node) or ()
     }
+    if orientations == {False, True}:
+        value = cast("torch.Tensor", node.meta["val"])
+        return (None if _k_major(_tl_type(value, [1]).element_ty) else False,)
     return (orientations.pop(),) if len(orientations) == 1 else (None,)
+
+
+# The op modules an index computation may not pass through (effects;
+# ``loaded_index`` refuses control flow's results itself).
+_INDEX_BARRIERS = frozenset(
+    ["atomic_ops", "distributed_ops", "barrier", "pdl_ops", "inline_asm_ops",
+     "inline_triton_ops", "random_ops", "debug_ops"]
+)  # fmt: skip
+
+
+def loaded_index(
+    device_function: DeviceFunction, node: torch.fx.Node
+) -> dict[torch.fx.Node, int] | None:
+    """The loads whose values load ``node``'s indices and mask read (its index
+    loads: a top-k row, an expert route), each by its depth (1: read by
+    ``node``'s indices; 2: by an index load's; ...), through pure ops and the
+    inputs a loop captures from its parent; {} if they read none, None if
+    they read a value through anything else (a loop-carried or branch result,
+    a store, an atomic, a collective).  A ring producer replays a
+    loaded-index load's index loads at any depth (``gluon_ring``)."""
+    loads: dict[torch.fx.Node, int] = {}
+    todo = [(arg, 1) for arg in _address_nodes(node)]
+    seen: set[tuple[torch.fx.Node, int]] = set()
+    while todo:
+        value, depth = todo.pop()
+        if (value, depth) in seen:
+            continue
+        seen.add((value, depth))
+        target = value.target
+        if target is memory_ops.load:
+            loads[value] = max(loads.get(value, 0), depth)
+            todo += [(arg, depth + 1) for arg in _address_nodes(value)]
+        elif value.op == "placeholder":
+            outer = _captured(device_function, value)
+            if outer is False:
+                return None
+            if isinstance(outer, torch.fx.Node):
+                todo.append((outer, depth))
+        elif value.op != "call_function" or (
+            getattr(target, "__module__", "").rsplit(".", 1)[-1] in _INDEX_BARRIERS
+            or target in (memory_ops.store, _phi, _if, _while_loop)
+            or is_for_loop_target(target)
+            or (
+                target is operator.getitem
+                and isinstance(source := value.args[0], torch.fx.Node)
+                and (
+                    source.target in (_if, _while_loop)
+                    or is_for_loop_target(source.target)
+                )
+            )
+        ):
+            return None
+        else:
+            todo += [(arg, depth) for arg in value.all_input_nodes]
+    return loads
+
+
+def _address_nodes(load: torch.fx.Node) -> list[torch.fx.Node]:
+    """The nodes a load's indices and mask name (not its tensor)."""
+    nodes: list[torch.fx.Node] = []
+    torch.fx.map_arg(list(load.args[1:3]), nodes.append)
+    return nodes
+
+
+def _captured(
+    device_function: DeviceFunction, placeholder: torch.fx.Node
+) -> torch.fx.Node | bool:
+    """A loop body's input as its parent passes it (True: a constant); False
+    for a carried one or one of a graph without a parent."""
+    info = device_function.graph_info(placeholder.graph)
+    entry = control_flow_parent_entries(device_function.graph_infos()).get(
+        info.graph_id
+    )
+    if entry is None or not isinstance(info, ForLoopGraphInfo):
+        return False
+    loop, slot = entry
+    inputs = cast("list[object]", loop.args[slot])
+    index = placeholder.graph.find_nodes(op="placeholder").index(placeholder)
+    if index >= len(inputs) or any(
+        carry.placeholder is placeholder
+        for carry in loop_carries(loop, placeholder.graph)
+    ):
+        return False
+    outer = inputs[index]
+    return outer if isinstance(outer, torch.fx.Node) else True
 
 
 def _read_in_place(
@@ -2023,12 +2394,33 @@ def _transposed(lhs: bool, view: list[int]) -> bool:
     return view.index(rank - 1) != (rank - 1 if lhs else rank - 2)
 
 
+def read_in_place(statement: ast.stmt) -> ast.Call | None:
+    """The load ``statement`` assigns that a tcgen05 MMA reads in place, else
+    None: a TMA copy for MMAs (``DESCRIPTOR_LOADS`` with ``TRANSPOSED``,
+    ``plan_load``), or a load ``dot_input`` gave ``stage``'s layout, plain or
+    broadcast, whose software-pipelined slot the MMA reads
+    (``gluon_pipeline._pipelined``).  Nothing else orders that memory's next
+    write after the MMA, which therefore completes synchronously
+    (``gluon_pipeline._synchronous``)."""
+    if not isinstance(statement, ast.Assign):
+        return None
+    value = statement.value
+    if _is_tl_call(value, DESCRIPTOR_LOADS):
+        return value if any(k.arg == "TRANSPOSED" for k in value.keywords) else None
+    if _is_tl_call(value, frozenset(["broadcast_to"])):
+        value = value.args[0]
+    plan = getattr(value, "_plan", None)
+    if _is_tl_call(value, frozenset(["load"])) and plan and plan[0] is not None:
+        return value
+    return None
+
+
 def plan_load(
     device_function: DeviceFunction, node: torch.fx.Node, value: ast.AST
 ) -> None:
     """Put ``dot_input`` on the load calls of ``value`` (a load's code); a TMA copy
     MMAs read in place (``value`` itself: ``DESCRIPTOR_LOADS``) copies for them
-    (``_copied``), for MMAs reading it in either order too (``_read_both``)."""
+    (``_copied``)."""
     plan = dot_input(device_function, node)
     for call in ast.walk(value):
         if _is_load(call) and isinstance(call, ExtendedAST):
@@ -2050,24 +2442,8 @@ def plan_load(
                             f"{ALIAS}.load_branch({{value}})", value=branch
                         ),
                     )
-    if _is_tl_call(value, DESCRIPTOR_LOADS) and plan:
-        transposed = (
-            plan[0] if plan[0] is not None else _read_both(device_function, node)
-        )
-        if transposed is not None:
-            value.keywords.append(ast.keyword("TRANSPOSED", ast.Constant(transposed)))
-
-
-def _read_both(device_function: DeviceFunction, node: torch.fx.Node) -> bool | None:
-    """False (the copy as is) if MMAs read TMA copy ``node`` in place in both
-    orders, which tcgen05 reads but of a ``_k_major`` dtype; else None."""
-    value = cast("torch.Tensor", node.meta["val"])
-    uses = dot_operands(node)
-    if not uses or _k_major(_tl_type(value, [1]).element_ty):
-        return None
-    if any(_read_in_place(device_function, node, *use) is None for use in uses):
-        return None
-    return False
+    if _is_tl_call(value, DESCRIPTOR_LOADS) and plan and plan[0] is not None:
+        value.keywords.append(ast.keyword("TRANSPOSED", ast.Constant(plan[0])))
 
 
 def _tl_type(value: torch.Tensor, shape: list[int]) -> tl.block_type:
@@ -2246,6 +2622,16 @@ def chained(device_function: DeviceFunction, node: torch.fx.Node) -> bool:
     )
 
 
+def per_step(device_function: DeviceFunction, node: torch.fx.Node) -> bool:
+    """Whether the dot starts its accumulator at each statement (none, or a zero
+    fill), outside a reduction loop: its result is a fresh value every step."""
+    acc = _accumulator(node)
+    info = device_function.graph_info(node.graph)
+    return (acc is None or _zero_fill(acc)) and not isinstance(
+        info, ReductionLoopGraphInfo
+    )
+
+
 def codegen_node(interp: GraphInterpreter, node: torch.fx.Node) -> object:
     """The gluon lowering of a ring slot's consumers (``gluon_ring``) and of every
     tcgen05 dot; NotImplemented for other nodes (Triton's lowering)."""
@@ -2300,14 +2686,22 @@ def codegen_tmem_dot(
     completion: tuple[str, str, str] | None = None,
     ring: tuple[str, ...] | None = None,
     scale_slots: tuple[str, str] | None = None,
+    step: bool = False,
+    carry: tuple[str, ...] | None = None,
+    keep: bool = False,
+    counted: bool = True,
 ) -> ast.AST | TensorMemoryValue:
     """The dot as a tcgen05 MMA, its accumulator in tensor memory through its loop
-    (``resident``, or ``ring``'s), else per statement: onto the tensor memory a
-    dot it accumulates onto left its result in (``chained``), its own result
-    read only if no dot accumulates onto it.  It completes on ``completion`` (a
-    ring channel's ``done``, ``count``, ``S``), else on its own; a scaled one on
-    a channel takes its block scales in ``scale_slots`` (the ring's
-    ``slot_scales`` of each)."""
+    (``resident``, or ``ring``'s: claimed and taken around the loop, or around
+    the statement with ``step``, ``per_step``; a ``carry``'s, ``carry_ready``),
+    else per statement: onto the tensor memory a dot it accumulates onto left
+    its result in (``chained``), its own result read only if no dot accumulates
+    onto it.  It completes on ``completion`` (a ring channel's ``done``,
+    ``count``, ``S``), else on its own; a scaled one on a channel takes its
+    block scales in ``scale_slots`` (the ring's ``slot_scales`` of each).
+    ``keep``: its MMA frees no channel slot (``KEEP``: other readers of a shared
+    slot follow); ``counted``: it steps the channel's counter (not a shared
+    slot's later reader, which completes on the step its first reader took)."""
     cg = cast("GenerateAST", interp.cg)
     device_function = cg.device_function
     a_pos, b_pos = matmul_operand_positions()[node.target]
@@ -2319,15 +2713,23 @@ def codegen_tmem_dot(
         """The accumulator ``x`` with ``batch`` (squeezed without)."""
         return f"tl.reshape({x}, {[*batch, M, N]})" if squeeze else x
 
+    def typed(x: str) -> str:
+        """The result ``x`` read from tensor memory, as the dot's dtype."""
+        if (dtype := node.meta["val"].dtype) == torch.float32:
+            return x
+        return f"{x}.to({CompileEnvironment.current().backend.dtype_str(dtype)})"
+
     k_pad = padded_k(node)
-    loops = cg._active_loop_stack()
+    # The loops the MMAs' set-up and read go around (none: at the statement).
+    loops = [] if step else cg._active_loop_stack()
     in_place = ring is not None or resident(device_function, node)
     acc_node = _accumulator(node)
     onto = interp.env[acc_node] if isinstance(acc_node, torch.fx.Node) else None
     onto = onto if isinstance(onto, TensorMemoryValue) else None
     read = not in_place and not chained(device_function, node)
     barrier = device_function.new_var("tmem_done")
-    prefix: list[str] = []
+    prefix: list[str | ast.stmt] = []
+    suffix: list[str | ast.stmt]
     # A dot in a loop issues asynchronously, on its own barrier ``own``: a
     # statement reading its result waits for it (a loop-resident accumulator's
     # commits once after the loop), and a restaged operand lives until then:
@@ -2337,21 +2739,32 @@ def codegen_tmem_dot(
     # _synchronous``, ``_copy_buffer``).  Beside a ring channel's barrier the
     # MMA arrives on both: a step of the channel may be a register read, which
     # orders no MMA.  (A scaled dot's block scales are tensor memory it
-    # allocates at the dot.)
-    lazy = bool(loops) and node.target is not dot_scaled
-    in_step = lazy and read and all(user.op != "output" for user in node.users)
-    beside = (
-        completion is not None
-        and ring is None
-        and lazy
-        and (
-            read
-            or not all(
-                isinstance(interp.env[cast("torch.fx.Node", node.args[p])], SharedValue)
-                for p in (a_pos, b_pos)
-            )
-        )
+    # allocates at the dot.)  A body dot on ring slots at a task's statements
+    # (``task``) issues so too: its arrival frees its slots, and its read waits
+    # for it, sunk to the first use, then frees its barrier (``FREE``).  One
+    # restaging a register operand with no read in its step (a chain's earlier
+    # dot), or reading memory other than ring slots in place (a TMA copy, which
+    # ``gluon_pipeline._synchronous`` drains), still waits.
+    values = [interp.env[cast("torch.fx.Node", node.args[p])] for p in (a_pos, b_pos)]
+    unstaged = all(isinstance(v, SharedValue) for v in values)
+    slots = device_function.ring.slots() if device_function.ring is not None else set()
+    copies = any(
+        isinstance(v, SharedValue)
+        and not {n.id for n in ast.walk(v.expr) if isinstance(n, ast.Name)} & slots
+        for v in values
     )
+    stepped = read and all(user.op != "output" for user in node.users)
+    task = (
+        not loops
+        and completion is not None
+        and ring is None
+        and node.target is not dot_scaled
+        and not copies
+        and (unstaged or stepped)
+    )
+    lazy = (bool(loops) or task) and node.target is not dot_scaled
+    in_step = lazy and stepped
+    beside = completion is not None and ring is None and lazy and (read or not unstaged)
     own: tuple[str, ...] = ()
     if (completion is None and ring is None) or beside:
         own = (
@@ -2385,12 +2798,60 @@ def codegen_tmem_dot(
                 k_pad,
                 own if lazy and not in_step else (),
             )
+    if carry is not None:
+        # (The body's statements but the MMA side's ``carry_claim``,
+        # ``tmem_dot`` and ``acc_commit``.)  A chain's later dots issue onto
+        # the first's claim; its last is ready once the chain's operands are
+        # stored (each dot's before its statements), commits and is taken.
+        tm, ready, finished, steps = carry
+        claimed = onto.tm if onto else device_function.new_var("tmem_acc")
+        last = not chained(device_function, node)
+        statements = [
+            *([] if onto else [f"{ALIAS}.acc_put({tm}, {view('{acc}')})"]),
+            *([f"{ALIAS}.carry_ready({ready})"] if last else []),
+            *([] if onto else [f"{claimed} = {{claim}}"]),
+            issue
+            := f"{ALIAS}.tmem_dot({{a}}, {{b}}, {claimed}, 0, {done}, {count}, {depth}, False)",
+            f"{count} = {count} + 1",
+        ]
+        name = ""
+        if last:
+            name = device_function.new_var(node.name)
+            statements += [
+                f"{ALIAS}.acc_commit({finished}, {steps})",
+                f"{steps} = {steps} + 1",
+                f"{name} = {view(f'{ALIAS}.carry_take({tm}, {finished}, {steps})', 1)}",
+            ]
+        values = {
+            "a": operand_asts[a_pos],
+            "b": operand_asts[b_pos],
+            "claim": waiting(
+                f"{ALIAS}.carry_claim({tm}, {ready}, {steps})",
+                WaitRecord(back_edge=True),
+            ),
+        }
+        if not onto:
+            values["acc"] = cast(
+                "ast.AST", interp.env[cast("torch.fx.Node", _accumulator(node))]
+            )
+        for statement in statements:
+            added = statement_from_string(statement, **values)
+            if statement is issue:
+                added._plan = RingOp("mma", node)  # pyrefly: ignore [missing-attribute]
+            cg.add_statement(added)
+        return (
+            create(ast.Name, id=name, ctx=ast.Load())
+            if last
+            else TensorMemoryValue(claimed)
+        )
     if device_function.ring is not None:
         # Beside the ring's accumulators: what the dot allocates itself, its
         # accumulator around its loop (else at the dot) and its block scales at
         # the dot (the ring charges its channels' ``slot_scales``).
-        if ring is None:
-            device_function.ring.nested_tmem(node, (M, N), bool(loops))
+        # (A task's asynchronous dot holds it to its read: through its root,
+        # once for its chain.)
+        if ring is None and not (onto and onto.held):
+            device_function.ring.nested_tmem(node, (M, N), bool(loops) or task)
         if scale_slots is None:
             for tile in _scale_tmem(node):
                 device_function.ring.nested_tmem(node, tile, False)
@@ -2407,18 +2868,38 @@ def codegen_tmem_dot(
     tm = onto.tm if onto else device_function.new_var("tmem_acc")
     name = device_function.new_var(node.name)
     if ring is not None:
-        buffers, full_barriers, empty, tile = ring
+        # (A merged ring's: its view's arguments, the tiles a dot live with this
+        # one claimed ahead of it and the tiles it takes, ``_acc_plan``.)
+        buffers, full_barriers, empty, tile, *merged = ring
+        args, ahead, tiles = merged or ("", "0", "1")
+        claimed = tile if ahead == "0" else f"{tile} + {ahead}"
+        claim = statement_from_string(
+            f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {claimed}{args})"
+        )
+        prefix.append(claim)
         # Set until the dot's first MMA (of each loop) issues.
-        fresh = device_function.new_var("tmem_fresh", dce=True)
-        prefix += [
-            f"{tm} = {ALIAS}.acc_claim({buffers}, {empty}, {tile})",
-            f"{fresh} = 1",
-        ]
+        fresh = "1" if step else device_function.new_var("tmem_fresh", dce=True)
+        if not step:
+            prefix.append(f"{fresh} = 1")
+        take = waiting(
+            f"{ALIAS}.acc_take({buffers}, {full_barriers}, {empty}, {tile}{args})",
+            WaitRecord(blocking=True, counter=3),
+        )
+        result = view("{take}", 1)
+        commit = "" if tiles == "1" else f", TILES={tiles}"
         suffix = [
-            f"{ALIAS}.acc_commit({full_barriers}, {tile})",
-            f"{name} = {view(f'{ALIAS}.acc_take({buffers}, {full_barriers}, {empty}, {tile})', 1)}",
-            f"{tile} = {tile} + 1",
+            statement_from_string(
+                f"{ALIAS}.acc_commit({full_barriers}, {tile}{commit})"
+            ),
+            statement_from_string(
+                f"{name} = {typed(result) if step else result}", take=take
+            ),
+            statement_from_string(f"{tile} = {tile} + {tiles}"),
         ]
+        for statement, role in zip(
+            (claim, *suffix), ("claim", "commit", "take", "tile"), strict=True
+        ):
+            statement._plan = RingOp(role, node)  # pyrefly: ignore [missing-attribute]
     elif in_place:
         # ``name`` joins the loop-carried accumulator's rename group, so before
         # the loop it names the accumulator's initial value: a zero fill the
@@ -2435,19 +2916,26 @@ def codegen_tmem_dot(
             suffix.append(f"{ALIAS}.acc_free({own[0]})")
     else:
         fresh = "0" if accumulator is not None else "1"
-        prefix.append(
-            f"{barrier} = {ALIAS}.mma_barrier()"
-            if onto
-            else f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})"
-        )
         suffix = [f"{ALIAS}.acc_free({barrier})"]
+        if task and not own:
+            # (Its slots' barrier tracks it, the chain's read a later dot's.)
+            prefix += [] if onto else [f"{tm} = {ALIAS}.acc_tile({M}, {N})"]
+            suffix = []
+        elif onto:
+            prefix.append(f"{barrier} = {ALIAS}.mma_barrier()")
+        else:
+            prefix.append(f"{tm}, {barrier} = {ALIAS}.acc_alloc({M}, {N})")
         sync = not lazy
+    after = [s if isinstance(s, ast.stmt) else statement_from_string(s) for s in suffix]
+    before = [
+        s if isinstance(s, ast.stmt) else statement_from_string(s) for s in prefix
+    ]
     if loops:
-        loops[-1].outer_prefix.extend(map(statement_from_string, prefix))
-        loops[-1].outer_suffix.extend(map(statement_from_string, suffix))
+        loops[-1].outer_prefix.extend(before)
+        loops[-1].outer_suffix.extend(after)
     else:
-        for statement in prefix:
-            cg.add_statement(statement_from_string(statement))
+        for statement in before:
+            cg.add_statement(statement)
     if not in_place and accumulator is not None and not onto:
         cg.add_statement(
             statement_from_string(
@@ -2471,22 +2959,34 @@ def codegen_tmem_dot(
             b_scale=operand_asts[b_scale],
         )
     else:
+        if keep and sync:
+            from ..device_function import RingFallback
+
+            raise RingFallback(
+                f"{node.name}: a synchronous MMA reads a shared slot", "shares"
+            )
         call = expr_from_string(
             f"{ALIAS}.tmem_dot({{a}}, {{b}}, {tmem}, {sync}"
-            f"{f', {own[0]}' if beside else ''})",
+            f"{f', {own[0]}' if beside else ''}{', KEEP=True' if keep else ''})",
             a=operand_asts[a_pos],
             b=operand_asts[b_pos],
         )
     tmem_ops = device_function.new_var("tmem_ops") if in_step else None
-    cg.add_statement(
+    mma = (
         statement_from_string(f"{tmem_ops} = {{call}}", call=call)
         if tmem_ops
         else create(ast.Expr, value=call)
     )
-    for counter in (count, own[1]) if beside else (count,):
+    mma._plan = RingOp("mma_scaled" if node.target is dot_scaled else "mma", node)  # pyrefly: ignore [missing-attribute]
+    cg.add_statement(mma)
+    for counter in (*((count,) if counted else ()), *((own[1],) if beside else ())):
         cg.add_statement(statement_from_string(f"{counter} = {counter} + 1"))
     if fresh not in ("0", "1"):
         cg.add_statement(statement_from_string(f"{fresh} = 0"))
+    if step:  # (the ring's take reads the result)
+        for statement in after:
+            cg.add_statement(statement)
+        return create(ast.Name, id=name, ctx=ast.Load())
     if in_place:
         # The loop carries the accumulator unchanged; it lives in tensor memory.
         cg.add_statement(
@@ -2496,15 +2996,24 @@ def codegen_tmem_dot(
     # (An asynchronous MMA's result: once it completes.)
     wait = f", {own[0]}, {own[1]}" if lazy and read else ""
     wait += f", {tmem_ops}" if tmem_ops else ""
-    result = view(f"{ALIAS}.acc_get({tm}{wait})", 1)
-    if (dtype := node.meta["val"].dtype) != torch.float32:
-        result = f"{result}.to({CompileEnvironment.current().backend.dtype_str(dtype)})"
+    if task and read:
+        # (Its barrier freed by the read, wherever it sinks.)
+        wait, after = f"{wait}, FREE=True", []
+    get = f"{ALIAS}.acc_get({tm}{wait})"
     if read:
-        cg.add_statement(statement_from_string(f"{name} = {result}"))
+        cg.add_statement(
+            statement_from_string(
+                f"{name} = {typed(view('{get}', 1))}",
+                get=waiting(get, WaitRecord() if wait else None),
+            )
+        )
     if not loops:
-        for statement in suffix:
-            cg.add_statement(statement_from_string(statement))
-    return create(ast.Name, id=name, ctx=ast.Load()) if read else TensorMemoryValue(tm)
+        for statement in after:
+            cg.add_statement(statement)
+    if read:
+        return create(ast.Name, id=name, ctx=ast.Load())
+    held = (onto is not None and onto.held) or (task and ring is None)
+    return TensorMemoryValue(tm, held)
 
 
 def _stage_call(

@@ -1239,12 +1239,23 @@ class CompileEnvironment:
         self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
             contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
         )
-        # Set while ``generate_ast`` regenerates a kernel whose gluon ring the
-        # lowering rejected (``RingFallback``): the rejection's reason.
-        self.ring_disabled: str | None = None
-        # Set while ``generate_ast`` regenerates a kernel whose ring's operand
-        # fills the lowering rejected (``RingFillFallback``): the reason.
-        self.ring_fills_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel without what its gluon
+        # ring lowering rejected (``RingFallback``): each such feature's reason
+        # (``gluon_ring.RING_FEATURES``: "ring", "fills", "shares", "lanes",
+        # "releases").
+        self.ring_off: dict[str, str] = {}
+        # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
+        # overfilled tensor memory (``AccRingsShort``): whether the dots a step
+        # issues keep a ring each (no step groups), each ring's merged ring, and
+        # whether per-step dots issue from the body.
+        self.acc_groups_disabled = False
+        self.acc_merged: dict[object, tuple[object, str, str]] | None = None
+        self.acc_steps_body = False
+        # Set while ``generate_ast`` regenerates a kernel whose mirrors' tagged
+        # words, the compiler's pick (no ``cross_loop_transport``), a rule only
+        # codegen checks refused (``TaggedRefusal``): the refusal; the mirrors
+        # take keyed peer counters (``ConfigSpec.transport_picks``).
+        self.tagged_mirrors_refused: str | None = None
         # The warnings ``warn_dropped`` printed for this kernel.
         self.dropped_requests: set[str] = set()
         # Whether ``warn_oversized_thread_tensor`` warned for this kernel.

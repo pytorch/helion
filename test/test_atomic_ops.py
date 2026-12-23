@@ -33,6 +33,7 @@ from helion._testing import xfailIfPallas
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -16422,3 +16423,266 @@ class TestFragmentCapturedAtomicIndexNative(TestCase):
                     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
                     torch.testing.assert_close(public[0].cpu(), x, rtol=0, atol=0)
                     torch.testing.assert_close(public[1].cpu(), limits, rtol=0, atol=0)
+
+
+@helion.kernel(static_shapes=True)
+def _masked_int_atomics(
+    add: torch.Tensor,
+    xchg: torch.Tensor,
+    and_: torch.Tensor,
+    or_: torch.Tensor,
+    xor: torch.Tensor,
+    max_: torch.Tensor,
+    min_: torch.Tensor,
+    rows: torch.Tensor,
+    values: torch.Tensor,
+    keep: torch.Tensor,
+) -> torch.Tensor:
+    """Each integer atomic into its own target at ``rows`` (distinct), under
+    ``keep``."""
+    for tile in hl.tile(rows.size(0)):
+        row, value, live = rows[tile], values[tile], keep[tile]
+        hl.atomic_add(add, [row], value, extra_mask=live)
+        hl.atomic_xchg(xchg, [row], value, extra_mask=live)
+        hl.atomic_and(and_, [row], value, extra_mask=live)
+        hl.atomic_or(or_, [row], value, extra_mask=live)
+        hl.atomic_xor(xor, [row], value, extra_mask=live)
+        hl.atomic_max(max_, [row], value, extra_mask=live)
+        hl.atomic_min(min_, [row], value, extra_mask=live)
+    return add
+
+
+@helion.kernel(static_shapes=True)
+def _masked_float_atomics(
+    add: torch.Tensor,
+    xchg: torch.Tensor,
+    max_: torch.Tensor,
+    min_: torch.Tensor,
+    rows: torch.Tensor,
+    values: torch.Tensor,
+    keep: torch.Tensor,
+) -> torch.Tensor:
+    """``_masked_int_atomics``' float atomics."""
+    for tile in hl.tile(rows.size(0)):
+        row, value, live = rows[tile], values[tile], keep[tile]
+        hl.atomic_add(add, [row], value, extra_mask=live)
+        hl.atomic_xchg(xchg, [row], value, extra_mask=live)
+        hl.atomic_max(max_, [row], value, extra_mask=live)
+        hl.atomic_min(min_, [row], value, extra_mask=live)
+    return add
+
+
+@helion.kernel(static_shapes=True)
+def _masked_tickets(
+    counter: torch.Tensor, keep: torch.Tensor, slots: torch.Tensor
+) -> torch.Tensor:
+    """A ticket per kept lane from one counter: the kept lanes' old values
+    are distinct and run from 0."""
+    for tile in hl.tile(keep.size(0)):
+        slots[tile] = hl.atomic_add(counter, [tile.index * 0], 1, extra_mask=keep[tile])
+    return slots
+
+
+@helion.kernel(static_shapes=True)
+def _masked_add_2d(
+    out: torch.Tensor, x: torch.Tensor, keep: torch.Tensor
+) -> torch.Tensor:
+    for tile_m, tile_n in hl.tile(out.size()):
+        hl.atomic_add(
+            out, [tile_m, tile_n], x[tile_m, tile_n], extra_mask=keep[tile_m, tile_n]
+        )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def _masked_add_leading_one(out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(out.size(0)):
+        values = x[tile]
+        hl.atomic_add(out, [tile], values, extra_mask=(values > 0)[None, :])
+    return out
+
+
+_MASKED_OPS = {
+    "add": torch.add,
+    "xchg": lambda old, value: value,
+    "and": torch.bitwise_and,
+    "or": torch.bitwise_or,
+    "xor": torch.bitwise_xor,
+    "max": torch.maximum,
+    "min": torch.minimum,
+}
+
+
+@onlyBackends(["triton"])
+class TestMaskedAtomics(RefEagerTestBase, TestCase):
+    def _keeps(self, *shape: int) -> dict[str, torch.Tensor]:
+        return {
+            "random": torch.rand(*shape, device=DEVICE) < 0.5,
+            "none": torch.zeros(*shape, dtype=torch.bool, device=DEVICE),
+            "all": torch.ones(*shape, dtype=torch.bool, device=DEVICE),
+        }
+
+    def test_masked_atomics_match_torch(self) -> None:
+        """Masked-off lanes, whose rows are out of range, do no
+        read-modify-write: every target equals torch's op applied at the kept
+        rows alone."""
+        n = 300
+        rows = torch.randperm(512, device=DEVICE)[:n].to(torch.int32)
+        lane = torch.arange(n, device=DEVICE)
+        # Past the end, negative inside (eager indexing would wrap it), and
+        # negative outside.
+        outside = torch.stack([rows + 512, -1 - rows, -513 - rows])[lane % 3, lane]
+        for dtype, kernel, ops in (
+            (torch.int32, _masked_int_atomics, list(_MASKED_OPS)),
+            (torch.float32, _masked_float_atomics, ["add", "xchg", "max", "min"]),
+        ):
+            if dtype.is_floating_point:
+                values = torch.randn(n, device=DEVICE)
+                start = torch.randn(512, device=DEVICE)
+            else:
+                values = torch.randint(-1000, 1000, (n,), device=DEVICE, dtype=dtype)
+                start = torch.randint(-1000, 1000, (512,), device=DEVICE, dtype=dtype)
+            for name, keep in self._keeps(n).items():
+                with self.subTest(dtype=dtype, keep=name):
+                    outs = [start.clone() for _ in ops]
+                    lane_rows = torch.where(keep, rows, outside)
+                    code_and_output(kernel, (*outs, lane_rows, values, keep))
+                    kept = rows[keep].long()
+                    for op, out in zip(ops, outs, strict=True):
+                        expected = start.clone()
+                        expected[kept] = _MASKED_OPS[op](start[kept], values[keep])
+                        torch.testing.assert_close(out, expected, msg=op)
+
+    def test_masked_tickets(self) -> None:
+        """The kept lanes' old values (the only defined ones) are distinct
+        tickets from 0, and the counter ends at their count."""
+        for name, keep in self._keeps(1000).items():
+            with self.subTest(keep=name):
+                counter = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+                slots = torch.full((1000,), -1, dtype=torch.int32, device=DEVICE)
+                code_and_output(_masked_tickets, (counter, keep, slots))
+                count = int(keep.sum())
+                self.assertTrue(int(counter) == count)
+                self.assertTrue(sorted(slots[keep].tolist()) == list(range(count)))
+
+    def test_masked_atomic_on_tiles(self) -> None:
+        """A tile-indexed masked atomic adds the kept lanes alone."""
+        x = torch.randn(100, 96, device=DEVICE)
+        for name, keep in self._keeps(100, 96).items():
+            with self.subTest(keep=name):
+                out = torch.zeros_like(x)
+                _, result = code_and_output(
+                    _masked_add_2d, (out, x, keep), block_sizes=[32, 32]
+                )
+                torch.testing.assert_close(result, torch.where(keep, x, 0.0))
+
+    def test_masked_atomic_drops_the_masks_leading_ones(self) -> None:
+        """A mask with dims of one element ahead of the atomic's region masks
+        it as hl.store's would (``mask_without_leading_ones``)."""
+        x = torch.randn(96, device=DEVICE)
+        _, result = code_and_output(
+            _masked_add_leading_one, (torch.zeros_like(x), x), block_sizes=[32]
+        )
+        torch.testing.assert_close(result, torch.where(x > 0, x, 0.0))
+
+    @skipIfRefEager("checks generated code")
+    @skipIfTileIR("TileIR has no tensor-descriptor atomics")
+    def test_masked_atomic_ands_its_mask(self) -> None:
+        """The extra mask joins the tile-bounds mask of the atomic's lanes,
+        and a tensor-descriptor atomic under it takes the pointer form."""
+        x = torch.randn(100, 96, device=DEVICE)
+        keep = self._keeps(100, 96)["random"]
+        code, result = code_and_output(
+            _masked_add_2d,
+            (torch.zeros_like(x), x, keep),
+            block_sizes=[32, 32],
+            atomic_indexing="tensor_descriptor",
+        )
+        live = re.search(r"(\w+) = tl\.load\(keep \+", code)
+        assert live is not None, code
+        self.assertRegex(
+            code, rf"tl\.atomic_add\([^\n]*mask=[^\n]* & {live.group(1)}\b"
+        )
+        self.assertNotIn(".atomic_add([", code)
+        torch.testing.assert_close(result, torch.where(keep, x, 0.0))
+
+    def test_atomic_cas_takes_no_extra_mask(self) -> None:
+        @helion.kernel(static_shapes=True)
+        def masked_cas(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+            for tile in hl.tile(x.size(0)):
+                hl.atomic_cas(x, [tile], 0, 1, extra_mask=keep[tile])
+            return x
+
+        x = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+        with self.assertRaises(helion.exc.InvalidAPIUsage) as caught:
+            code_and_output(masked_cas, (x, self._keeps(8)["random"]))
+        self.assertTrue("takes no extra_mask" in str(caught.exception))
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton"])
+@skipIfRefEager("checks a compile-time refusal")
+def test_a_backend_without_masked_atomics_refuses_the_mask(cpu_codegen: None) -> None:
+    """A backend whose atomics take no predicate (``supports_masked_atomics``)
+    refuses an atomic's ``extra_mask``."""
+    from helion._compiler.triton.backend import TritonBackend
+
+    keep = torch.ones(16, dtype=torch.bool)
+    with (
+        patch.object(TritonBackend, "supports_masked_atomics", False),
+        pytest.raises(helion.exc.BackendUnsupported, match="an atomic's extra_mask"),
+    ):
+        _masked_tickets._bind_isolated(
+            (
+                torch.zeros(1, dtype=torch.int32),
+                keep,
+                torch.zeros(16, dtype=torch.int32),
+            )
+        )
+
+
+@helion.kernel(static_shapes=True)
+def _atomic_forms(
+    x: torch.Tensor, rows: torch.Tensor, keep: torch.Tensor
+) -> torch.Tensor:
+    for tile in hl.tile(rows.size(0)):
+        row = rows[tile]
+        hl.atomic_add(x, [row], 1)
+        hl.atomic_max(x, [row], 1, "release")
+        hl.atomic_cas(x, [row], 0, 1)
+        hl.atomic_xchg(x, [row], 1, extra_mask=keep[tile])
+    return x
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton"])
+@skipIfRefEager("checks the lowered graph")
+def test_an_atomic_node_ends_with_its_sem_and_mask(cpu_codegen: None) -> None:
+    """Every lowered atomic, CAS too, ends with its memory semantic and its
+    ``extra_mask`` (None when none is given), where ``atomic_sem`` and
+    ``atomic_extra_mask`` read them."""
+    from helion.language.atomic_ops import ATOMIC_OPS
+    from helion.language.atomic_ops import atomic_extra_mask
+    from helion.language.atomic_ops import atomic_sem
+
+    bound = _atomic_forms.bind(
+        (
+            torch.zeros(64, dtype=torch.int32),
+            torch.arange(32, dtype=torch.int32),
+            torch.ones(32, dtype=torch.bool),
+        )
+    )
+    forms = [
+        (node.target.__name__, atomic_sem(node.args), atomic_extra_mask(node.args))
+        for graph in bound.host_function.device_ir.graphs
+        for node in graph.graph.nodes
+        if node.op == "call_function" and node.target in ATOMIC_OPS
+    ]
+    assert [form[:2] for form in forms] == [
+        ("atomic_add", "relaxed"),
+        ("atomic_max", "release"),
+        ("atomic_cas", "relaxed"),
+        ("atomic_xchg", "relaxed"),
+    ], forms
+    assert [form[2] for form in forms[:3]] == [None, None, None]
+    assert isinstance(forms[3][2], torch.fx.Node)
