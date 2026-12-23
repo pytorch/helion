@@ -632,14 +632,13 @@ class TestFragmentNax(TestCase):
             self.assertFalse(early(msl, tensor), tensor)
 
     def test_lane_order(self) -> None:
-        """3-, 5- and 6-bit codes beside x, whose bits in natural order the
-        fold leaves to each element, take lane order
+        """3-, 4-, 5- and 6-bit codes beside x take lane order
         (``fragment_mma._lane_order``) on both sides: a lane's codes of each
         of its two weight rows over the K tile's four steps are 32 adjacent
         ones, which one array window of ``bits`` 32-bit words holds, read
-        before the steps, each code at a constant word and shift, with no
-        division, remainder or word load left in the elements.  4-bit codes
-        don't straddle words and keep natural order."""
+        before the steps from narrow words (alignment-safe for any view base),
+        each code at a constant word and shift, with no division, remainder or
+        word load left in the elements."""
         lanes = "16 * _fn + 8 * _fs + 4 * ((_fi >> 3) & 1) + (_fi & 3)"
         for bits in (3, 4, 5, 6):
             with self.subTest(bits=bits):
@@ -647,10 +646,6 @@ class TestFragmentNax(TestCase):
                 msl = _render(affine_mm_f16, args, fragment_config([16, 16, 128]))
                 loop = msl[msl.index("for (int offset_2") :]
                 forms = set(re.findall(r"int _e_k = ([^;]+);", loop))
-                if bits == 4:
-                    self.assertNotIn(lanes, forms)
-                    self.assertNotIn("_mbw", loop)
-                    continue
                 self.assertEqual(forms, {lanes})
                 # Each 32-bit word from its two 16-bit halves.
                 words = re.findall(
@@ -676,6 +671,36 @@ class TestFragmentNax(TestCase):
                     )
                 for absent in ("floor_divide", "remainder", "w["):
                     self.assertNotIn(absent, loop)
+
+    def test_4bit_large_weight_uses_64bit_window_offset(self) -> None:
+        """A >= 256 MiB 4-bit weight (N=131072, K=8192 -> 512 MiB, bit offsets
+        past 2**31) emits 64-bit ``const long`` array-window offsets and
+        alignment-safe narrow-word loads on CPU-only codegen."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def w4_big(x: torch.Tensor, w_u8: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w_u8.size(0)
+            out = torch.empty([m, n], dtype=torch.float16, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k, block_size=128):
+                    byte = w_u8[tile_n, tile_k.index // 2].to(torch.int32)
+                    nib = ((byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF).to(
+                        torch.float16
+                    )
+                    acc = hl.dot(x[tile_m, tile_k], nib.T, acc=acc)
+                out[tile_m, tile_n] = acc.to(torch.float16)
+            return out
+
+        x = torch.empty((8, 8192), dtype=torch.float16)
+        w_u8 = torch.empty((131072, 4096), dtype=torch.uint8)
+        msl = _render(w4_big, (x, w_u8), fragment_config([16, 32], num_warps=4))
+        loop = msl[msl.index("for (int offset_2") :]
+        self.assertIn("const long _mbw0_x = ", loop)
+        self.assertIn("static_cast<long>(offset_1)", loop)
+        self.assertIn("const long _mbw0_w = (_mbw0_x >> 5) * 4;", loop)
+        self.assertNotIn("w_u8[", loop)
 
     def test_padded_eight_by_eight(self) -> None:
         """A plan with row values or a chained operand keeps the 8x8 atom
