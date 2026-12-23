@@ -22,11 +22,13 @@ import helion
 from helion import exc
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
 from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
+from helion.autotuner.config_spec import L2GroupingSpec
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -290,6 +292,43 @@ def test_full_width_store_requires_tma_rhs(strides: tuple[int, int]) -> None:
         wt = torch.empty_strided((512, 128), strides, dtype=torch.bfloat16)
         bk = full_width_store._bind_isolated((x, wt, False))
         assert _staged_plan(bk) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _full_width_stats(
+    a: torch.Tensor, b: torch.Tensor, y: torch.Tensor, sums: torch.Tensor
+) -> None:
+    m, k = a.size()
+    n = b.size(1)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, a[i, t], b[t, :])
+        v = acc.to(a.dtype)
+        y[i, :] = v
+        sums[i] = torch.sum(v.float(), -1)
+
+
+def test_full_width_stats_has_no_grouping() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 1024), dtype=torch.bfloat16)
+        wt = torch.empty((256, 1024), dtype=torch.bfloat16).T
+        out = torch.empty((16384, 256), dtype=x.dtype)
+        sums = torch.empty((16384,), dtype=torch.float32)
+        bk = _full_width_stats._bind_isolated((x, wt, out, sums))
+        spec = bk.config_spec
+        assert not spec.l2_groupings
+        assert not seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05)
+        config = dict(spec.default_config().config)
+        repair.fix_search_config(spec.tcgen05, config)
+        assert not config.get("l2_groupings")
+        code = bk.to_code(spec.default_config())
+        assert "sums[tcgen05_st_row] = " in code
+        assert "_cute_bf16_roundtrip_f32x2(tcgen05_st_" in code
+
+        # A second root's grouping cannot be used for the full-width dot.
+        spec.l2_groupings.append(L2GroupingSpec([2, 3]))
+        assert not seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05)
 
 
 def test_full_width_store_paired_ctas() -> None:

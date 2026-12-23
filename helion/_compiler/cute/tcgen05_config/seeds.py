@@ -4443,9 +4443,10 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
     descriptors from the runtime tensor shapes, but the seed runs whole
     256x256 tiles only (an output edge's partial tiles take the pair search
     instead); the other constraints are structural: a full-tile (NOT
-    edge+K-tail) CtaGroup.TWO 16-bit (bf16/fp16) GEMM, the 256x256 CTA tile
-    reachable, a direct-entry-valid ``bk``, the ``(ab=3, c=2)`` stage tuple
-    admitted, and a seed ring that fits beside every output's C ring
+    edge+K-tail) CtaGroup.TWO 16-bit (bf16/fp16) GEMM, an L2 grouping for
+    the M block, the 256x256 CTA tile reachable, a direct-entry-valid ``bk``,
+    the ``(ab=3, c=2)`` stage tuple admitted, and a seed ring that fits
+    beside each output's C ring
     (``full_tile_direct_entry_seed_pipeline``). Both ``optional_fragments``
     (to add the FFI search surface) and
     ``CuteTcgen05ClusterM2FfiHeuristic`` (to gate the seed) use this so they
@@ -4490,6 +4491,11 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
     if ab3 is not None and ab3.output_dtype_bytes not in (None, 2):
         return False
     if state.matmul_explicit_epi_tile_compatible is not True:
+        return False
+    # A full-width dot in "for i in hl.tile(m)" can still cover
+    # 256x256 tiles. Its 1D grid has no M/N grouping for the seed.
+    axes = state.matmul_block_ids
+    if axes is None or axes[0] not in state.config_spec.l2_groupings.valid_block_ids():
         return False
     fragments = facts._matmul_block_fragments(state)
     if fragments is None:
