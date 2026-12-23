@@ -5,7 +5,8 @@ whole (``:``) rather than tiled by a block variable, optionally walked across
 an outer unit-step tile axis ``tile_h`` (``FixedBlockSizeSource(1)`` of static
 extent ``H``):
 
-1. ``w[:, tile_k].T`` or, for ``addmm``, its K-major view ``b[tile_k, :]``:
+1. ``w[:, tile_k].T`` (K contiguous) or, for ``addmm``, ``b[tile_k, :]``
+   (K or N contiguous):
    ``H = 1``, ``2 <= D <= 256``, ``logical_n = D``,
    ``bn = 8`` for ``D <= 8`` (TMA zero-filled when ``D < 8``) or
    ``ceil(D / 16) * 16`` for ``D > 8`` (e.g. MoE routers / small-N projections
@@ -49,7 +50,7 @@ _MAX_FIXED_N = 256
 
 @dataclass(frozen=True)
 class Tcgen05FixedNInfo:
-    """Geometry and flat 2-D TMA view facts for a K-major un-tiled fixed-N RHS."""
+    """Geometry and flat 2-D TMA view facts for an un-tiled fixed-N RHS."""
 
     width: int
     heads: int
@@ -289,20 +290,20 @@ def analyze_fixed_n_rhs(
     ndim = source_fake.ndim
     if ndim < 2:
         return None
-    # Fixed-N RHS layouts are only lowered through a TMA flat-2D view; require
-    # the N row pitch to be a 16-byte multiple. For the same K-major
-    # storage a caller may pass w and read w[:, t].T or pass b = w.T
-    # and read b[t, :]. Retain the source axes for the runtime TMA view.
+    # The runtime TMA view indexes B by (N, K). Retain the source axes
+    # independently of which dimension has unit stride.
     n_dim = 1 if ndim == 2 and perm is None else ndim - 2
     s_n = _static_int(source_fake.stride(n_dim))
-    if s_n is None or (s_n * source_fake.element_size()) % 16 != 0:
+    if s_n is None:
         return None
 
-    # Case 1: Rank-2 [D, K].T or [K, D] (K-major, H = 1, no tile_h).
+    # Case 1: Rank-2 [D, K].T or [K, D] (H = 1, no tile_h).
     # For H = 1, any static 2 <= D <= 256 is admitted: D <= 8 runs a native
     # 8-column tcgen05 tile (zero-filled by TMA when D < 8), and D > 8 pads
     # ``bn`` up to the next multiple of 16 while keeping ``logical_n = D``.
     if ndim == 2:
+        from .search_plan import _tma_strides_aligned
+
         # Only addmm(acc, a, b) passes b at args[2] to the staged
         # epilogue's full-row store check. Claiming hl.dot(a, b, acc)
         # here would hide its warp and tcgen05 MMA-DAG configurations.
@@ -320,7 +321,12 @@ def analyze_fixed_n_rhs(
                 d is not None
                 and k_bid is not None
                 and 2 <= d <= _MAX_FIXED_N
-                and s_k == 1
+                and s_k is not None
+                # b[t, :] may broadcast a column across N. Require the K
+                # tile to advance even when N has unit stride.
+                and s_k > 0
+                and (perm is None or s_k == 1)
+                and _tma_strides_aligned((s_n, s_k), source_fake.element_size())
             ):
                 bn = 8 if d <= 8 else ((d + 15) // 16) * 16
                 return (
@@ -339,6 +345,10 @@ def analyze_fixed_n_rhs(
                         logical_n=d,
                     ),
                 )
+        return None
+
+    # Higher ranks use a flat K-major TMA view with 16-byte aligned N pitch.
+    if (s_n * source_fake.element_size()) % 16 != 0:
         return None
 
     # Case 2: Rank-3 [H, D, K].T (single-dot per-head) OR [J, 2, K].T (H=1 pair).

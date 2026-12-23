@@ -269,10 +269,24 @@ def test_full_width_store_default(n: int, side: bool) -> None:
         assert ("'kind': 'tcgen05_d_tma'" in code) is side
 
 
-def test_full_width_store_requires_k_major_rhs() -> None:
+@pytest.mark.parametrize("side", [False, True])
+def test_full_width_store_n_major_rhs(side: bool) -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((16384, 512), dtype=torch.bfloat16)
         wt = torch.empty((512, 128), dtype=torch.bfloat16)
+        bk = full_width_store._bind_isolated((x, wt, side))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "sums[tcgen05_st_row] = cutlass.BFloat16(" in code
+        assert "OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN" in code
+        assert "'stride_dims': [1, 0]" in code
+        assert ("'kind': 'tcgen05_d_tma'" in code) is side
+
+
+@pytest.mark.parametrize("strides", [(129, 1), (1, 513), (0, 1), (1, 1), (256, 2)])
+def test_full_width_store_requires_tma_rhs(strides: tuple[int, int]) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty_strided((512, 128), strides, dtype=torch.bfloat16)
         bk = full_width_store._bind_isolated((x, wt, False))
         assert _staged_plan(bk) is None
 

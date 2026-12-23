@@ -35,10 +35,13 @@ def test_staged_paired_ctas_preserve_rounded_sum() -> None:
 
 
 @pytest.mark.parametrize("side", [False, True])
-def test_full_width_sum_paired_ctas(side: bool) -> None:
+@pytest.mark.parametrize("n_major", [False, True])
+def test_full_width_sum_paired_ctas(side: bool, n_major: bool) -> None:
     _requires_sm100()
     x = torch.randint(-3, 4, (16384, 512), device=DEVICE).bfloat16()
     wt = torch.randint(-3, 4, (128, 512), device=DEVICE).bfloat16().T
+    if n_major:
+        wt = wt.contiguous()
     args = (x, wt, side)
     fn = full_width_store.bind(args).compile_config(staged_pair_config())
     got = fn(*args)
