@@ -1208,8 +1208,8 @@ def _auxiliary_cast_operand(
 def _column_broadcast_operand(
     node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, str] | None:
-    """The operand a column broadcast (``v[:, None]``, ``v.unsqueeze(-1)``)
-    makes a column, with its local-value template
+    """The operand a column broadcast (``v[:, None]``, ``v.unsqueeze(-1)``,
+    ``v.reshape([tile_m, 1])``) makes a column, with its local-value template
     (``_canonical_aux_load_operand``): an fp32 conversion of a load under
     the broadcast is the template, as for a 2-D auxiliary load
     (``b[tile_n].to(torch.float32)[:, None]``). Any other operand comes
@@ -1224,8 +1224,8 @@ def _column_broadcast_operand(
 def _row_broadcast_operand(
     node: torch.fx.Node,
 ) -> tuple[torch.fx.Node, str] | None:
-    """The operand a row broadcast (``v[None, :]``, ``v.unsqueeze(0)``)
-    makes a ``[1, tile_n]`` row vector, with its local-value template
+    """The operand a row broadcast (``v[None, :]``, ``v.unsqueeze(0)``,
+    ``v.reshape([1, tile_n])``) makes a row, with its local-value template
     (``_canonical_aux_load_operand``)."""
     row = _mask_base_from_broadcast(node, data_axis=1)
     if row is None:
@@ -1560,7 +1560,7 @@ def _is_auxiliary_tensor_expr_node(node: torch.fx.Node, depth: int = 0) -> bool:
     load_node, _, _ = _aux_load_operand(node)
     if _is_helion_load_node(load_node):
         return True
-    # a column-broadcast 1-D expression (``expr[:, None]``, e.g.
+    # a column-broadcast 1-D expression (``expr.reshape([tile_m, 1])`` or
     # ``bias[tile_m][:, None]`` or ``torch.rsqrt(ss[tile_m] / d + eps)[:, None]``),
     # a device-computed side-K column vector, a row broadcast, or a small 2-D
     # row reduction (``torch.sum(part[tile_m, :], dim=-1)``), so the carrier
@@ -4502,32 +4502,40 @@ def _mask_base_from_broadcast(
     *,
     data_axis: int,
 ) -> torch.fx.Node | None:
-    """Return the rank-1 mask broadcast along the other 2-D axis."""
+    """Return the rank-1 operand broadcast along the other 2-D axis."""
     from ...language import view_ops
 
-    if condition.op != "call_function" or condition.kwargs:
+    if condition.op != "call_function" or condition.kwargs or len(condition.args) != 2:
+        return None
+    base, index = condition.args
+    if not isinstance(base, torch.fx.Node):
         return None
     if condition.target is view_ops.subscript:
-        if len(condition.args) != 2:
-            return None
-        base, index = condition.args
         if (
-            isinstance(base, torch.fx.Node)
-            and isinstance(index, (list, tuple))
+            isinstance(index, (list, tuple))
             and len(index) == 2
             and isinstance(index[data_axis], slice)
             and index[data_axis] == slice(None)
             and index[1 - data_axis] is None
         ):
             return base
-        return None
-    if condition.target is torch.ops.aten.unsqueeze.default:
-        if len(condition.args) != 2:
-            return None
-        base, dim = condition.args
-        if isinstance(base, torch.fx.Node) and dim in (
-            1 - data_axis,
-            -1 - data_axis,
+    elif condition.target is torch.ops.aten.unsqueeze.default:
+        if index in (1 - data_axis, -1 - data_axis):
+            return base
+    elif condition.target in (
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+    ):
+        # Inductor emits scale[tm].reshape([tm, 1]) for scale[tm][:, None]
+        # and scale[tn].reshape([1, tn]) for scale[tn][None, :]. FX can
+        # record either spelling as aten.view or aten.reshape.
+        vector = base.meta.get("val")
+        if (
+            isinstance(vector, torch.Tensor)
+            and vector.ndim == 1
+            and isinstance(index, (list, tuple))
+            and len(index) == 2
+            and _static_nonneg_int(index[1 - data_axis]) == 1
         ):
             return base
     return None
