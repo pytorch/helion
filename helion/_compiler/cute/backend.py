@@ -4624,6 +4624,8 @@ class CuteBackend(Backend):
             "_cute_red_add_f16_vec": "from helion._compiler.cute.vec_utils import red_add_f16_vec as _cute_red_add_f16_vec",
             "_cute_red_add_bf16_vec": "from helion._compiler.cute.vec_utils import red_add_bf16_vec as _cute_red_add_bf16_vec",
             "_cute_column_pack_bf16x2": "from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2 as _cute_column_pack_bf16x2",
+            "_cute_col_sum_unpack_bf16x2": "from helion._compiler.cute._warp_mma_runtime import unpack_bf16x2 as _cute_col_sum_unpack_bf16x2",
+            "_cute_col_sum_unpack_f16x2": "from helion._compiler.cute.device.ptx import unpack_f16x2 as _cute_col_sum_unpack_f16x2",
             "_cute_column_unpack_bf16x2": "from helion._compiler.cute._flash_row_mma_runtime import unpack_bf16x2 as _cute_column_unpack_bf16x2",
             "_cute_rank1_pack_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_pack_bf16x2 as _cute_rank1_pack_bf16x2",
             "_cute_rank1_mul_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_mul_bf16x2 as _cute_rank1_mul_bf16x2",

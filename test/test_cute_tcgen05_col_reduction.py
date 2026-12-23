@@ -266,6 +266,8 @@ def test_dense_col_stats_and_standalone_col_sum_codegen() -> None:
         code = bound.to_code(bound.config_spec.compiler_seed_configs[0])
         assert "tcgen05_col_exchange" in code
         assert "col_sum.iterator" in code
+        assert "_cute_col_sum_unpack_bf16x2(" in code
+        assert "cute.arch.add_packed_f32x2(" in code
         assert "col_sq.iterator" in code
         assert "col_max.iterator" in code
         assert "cute.arch.fmax(" in code
@@ -277,6 +279,34 @@ def test_dense_col_stats_and_standalone_col_sum_codegen() -> None:
         code_s = bound_s.to_code(bound_s.config_spec.default_config())
         assert "tcgen05_col_exchange" in code_s
         assert "part.iterator" in code_s
+        assert "_cute_col_sum_unpack" not in code_s
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _exp_col_sum(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, part: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.size()
+    for tm, tn in hl.tile([m, b.size(1)], block_size=[128, None]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        x = torch.exp(acc)
+        out[tm, tn] = x.to(a.dtype)
+        part[tm.id, tn] = x.to(a.dtype).float().sum(0)
+    return out
+
+
+def test_col_sum_keeps_transcendental_chain_unpacked() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((256, 128), dtype=torch.float16)
+        b = torch.empty((128, 128), dtype=torch.float16)
+        part = torch.empty((2, 128), dtype=torch.float32)
+        args = (a, b, torch.empty_like(a), part)
+        bound = _exp_col_sum._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_col_exchange" in code
+        assert "_cute_col_sum_unpack" not in code
 
 
 def test_col_reduction_edge_guards() -> None:
