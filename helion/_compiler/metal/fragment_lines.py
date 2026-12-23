@@ -65,6 +65,7 @@ from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import ReductionLowering
 from . import mpp_lines
 from . import positional_rebind
+from .fragment_mma import frag_acc_type
 from .fragment_mma import fragment_elements
 from .fragment_mma import fragment_grid
 from .fragment_mma import plan_atom
@@ -1079,6 +1080,7 @@ def emit_line_reduce(
     combine = FAST_COMBINE[op] if fast else COMBINE[op]
     atom = state_atom(state)
     element = atom.element(root_arg.id)
+    fv_type = frag_acc_type(state, root)
     for r in range(rows):
         lines = [
             f"{pad}{{",
@@ -1106,12 +1108,12 @@ def emit_line_reduce(
             if rounded:
                 lines += [
                     f"{inner}    if (_e_m < {block_m} && _e_n < {block_n}) {{",
-                    f"{inner}        float _fv = {element};",
+                    f"{inner}        {fv_type} _fv = {element};",
                     *("    " + b for b in body),
                     f"{inner}    }}",
                 ]
             else:
-                lines += [f"{inner}    float _fv = {element};", *body]
+                lines += [f"{inner}    {fv_type} _fv = {element};", *body]
             lines.append(f"{inner}}}")
         state.line_acc = saved
         tie = (FAST_LANE_COMBINE if fast else LANE_COMBINE).get(op)

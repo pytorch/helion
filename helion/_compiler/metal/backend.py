@@ -1853,13 +1853,21 @@ class MetalBackend(Backend):
                 fragment_blocks=tuple(
                     (g.m_block, g.n_block, g.k_block)
                     for g in plan.by_matmul.values()
-                    if g.levels or (g.fold is not None and is_additive_fold(g.fold))
+                    if g.levels
+                    or (
+                        g.fold is not None
+                        and is_additive_fold(g.fold, allow_float_bits=True)
+                    )
                 ),
                 fragment_k_factor=max(
                     (
                         g.k_factor
                         for g in plan.by_matmul.values()
-                        if g.levels or (g.fold is not None and is_additive_fold(g.fold))
+                        if g.levels
+                        or (
+                            g.fold is not None
+                            and is_additive_fold(g.fold, allow_float_bits=True)
+                        )
                     ),
                     default=1,
                 ),
