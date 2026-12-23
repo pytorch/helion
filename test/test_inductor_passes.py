@@ -1506,6 +1506,42 @@ class TestSplitKReduction(TestCase):
             matmul.allow_fp16_reduced_precision_reduction = saved
 
 
+@skipUnlessBackends(["cute"])
+class TestIndependentMatmul(TestCase):
+    def test_independent_products_share_left(self):
+        def fn(a, b, c, w):
+            return a @ w.t(), b @ w.t(), c @ w.t()
+
+        xs = [cuda_tensor(2048, 4096, dtype=torch.bfloat16) for _ in range(3)]
+        w = cuda_tensor(4096, 4096, dtype=torch.bfloat16)
+        (source,) = helion_sources(fn, *xs, w)
+        self.assertIn("hl.tile([4096, 2048])", source)
+        lhs = re.findall(r"torch\.addmm\(\w+, (\w+),", source)
+        self.assertEqual(len(lhs), 3)
+        self.assertEqual(len(set(lhs)), 1)
+        self.assertIn("out2[tile_x, tile_y]", source)
+
+    def test_shared_input_keeps_decode_orientation(self):
+        def fn(x, w, u):
+            return x @ w.t(), x @ u.t()
+
+        w = cuda_tensor(14336, 4096, dtype=torch.bfloat16)
+        u = cuda_tensor(14336, 4096, dtype=torch.bfloat16)
+        for m, grid in ((16, [14336, 16]), (64, [64, 14336])):
+            x = cuda_tensor(m, 4096, dtype=torch.bfloat16)
+            (source,) = helion_sources(fn, x, w, u)
+            self.assertIn(f"hl.tile({grid})", source)
+
+    def test_distinct_weight_views(self):
+        def fn(x, w):
+            return x @ w[:4096].t(), x @ w[4096:].t()
+
+        x = cuda_tensor(2048, 4096, dtype=torch.bfloat16)
+        w = cuda_tensor(8192, 4096, dtype=torch.bfloat16)
+        (source,) = helion_sources(fn, x, w)
+        self.assertIn("hl.tile([2048, 4096])", source)
+
+
 class TestPaddedFactoryRdim(TestCase):
     @skipUnlessCuteAvailable("prefers_persistent_padded_reduction() is CuTe's")
     def test_a_broadcast_rdim_keeps_its_loop(self):
