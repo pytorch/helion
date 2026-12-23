@@ -23,6 +23,8 @@ from helion import exc
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_row_reduction import staged_pair_config
+from helion._testing.cute_row_reduction import staged_rounded_row_sum
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -210,6 +212,44 @@ def _staged_plan(bk: object) -> object:
             if fx_node.target is torch.ops.aten.addmm.default
         )
         return analyze_tcgen05_staged_epilogue(graphs, mma)
+
+
+@pytest.mark.parametrize("n", [32, 128])
+@pytest.mark.parametrize(
+    "dtype, cast", [(torch.bfloat16, "BFloat16"), (torch.float16, "Float16")]
+)
+def test_staged_scalar_store_dtype(n: int, dtype: torch.dtype, cast: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, n), dtype=torch.bfloat16)
+        sums = torch.empty((512, 1), dtype=dtype)
+        bk = staged_rounded_row_sum._bind_isolated((x, wt, sums))
+        code = bk.to_code(
+            helion.Config(
+                block_sizes=[128, 64],
+                pid_type="flat",
+                tcgen05_persistence_model="non_persistent",
+                tcgen05_strategy="role_local_monolithic",
+                tcgen05_layout_strategy="default",
+                tcgen05_c_stages=2,
+            )
+        )
+        # The subgroup and full-row paths share the rounded sum with FP32 math.
+        assert f"tcgen05_st_s1b = cutlass.Float32(cutlass.{cast}(" in code
+        assert f"] = cutlass.{cast}(tcgen05_st_s1b)" in code
+
+
+def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty((128, 512), dtype=torch.bfloat16).T
+        sums = torch.empty((16384, 1), dtype=x.dtype)
+        bk = staged_rounded_row_sum._bind_isolated((x, wt, sums))
+        code = bk.to_code(staged_pair_config())
+        tile = "cutlass.utils.blackwell_helpers.compute_epilogue_tile_shape((64, 128), True"
+        assert f"cute.flat_divide(tcgen05_st_tAcc, {tile}" in code
+        assert f"'epi_tile_raw_expr': '{tile}" in code
+        assert code.count("tcgen05_st_wp_bar.arrive_and_wait()") == 4
 
 
 def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:

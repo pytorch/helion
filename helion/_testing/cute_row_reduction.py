@@ -11,6 +11,8 @@ alone, over a tunable N tile whose width also sizes the partials;
 that stored value (its auxiliary loads ride along). Each partial is
 ``part[tile_m, tile_n.id]``: one value per row and N tile, which the caller
 folds over the N tiles (``reference_partials`` computes them in torch).
+``staged_rounded_row_sum`` stores a rounded sum and uses it in the matrix output.
+``staged_pair_config`` exercises the reduction across paired CTAs.
 """
 
 from __future__ import annotations
@@ -199,3 +201,36 @@ def configured(bound: BoundKernel, overrides: dict[str, object]) -> helion.Confi
             if key not in ("tcgen05_persistence_model", "tcgen05_cta_group")
         }
     return helion.Config.from_dict({**config, **overrides})
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def staged_rounded_row_sum(
+    x: torch.Tensor, wt: torch.Tensor, sums: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v = acc.to(x.dtype).float()
+        s = torch.sum(v, 1).to(sums.dtype)
+        sums[tile_m, tile_n.id] = s
+        y[tile_m, tile_n] = (v + s[:, None].float()).to(x.dtype)
+    return y
+
+
+def staged_pair_config() -> helion.Config:
+    return helion.Config(
+        block_sizes=[128, 64],
+        pid_type="persistent_blocked",
+        tcgen05_cta_group="two",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=1,
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=2,
+    )

@@ -8,12 +8,29 @@ import torch
 
 import helion
 from helion._testing import DEVICE
+from helion._testing.cute_row_reduction import staged_pair_config
+from helion._testing.cute_row_reduction import staged_rounded_row_sum
 import helion.language as hl
 
 
 def _requires_sm100() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("requires Blackwell (SM100+) GPU")
+
+
+def test_staged_paired_ctas_preserve_rounded_sum() -> None:
+    _requires_sm100()
+    # Integer dots and sums are exact in FP32, so a duplicated TMEM
+    # subtile (previously twice the expected sum) is unambiguous.
+    x = torch.randint(-3, 4, (16384, 512), device=DEVICE).bfloat16()
+    wt = torch.randint(-3, 4, (128, 512), device=DEVICE).bfloat16().T
+    sums = torch.empty((16384, 1), dtype=x.dtype, device=DEVICE)
+    fn = staged_rounded_row_sum.bind((x, wt, sums)).compile_config(staged_pair_config())
+    out = fn(x, wt, sums)
+    v = (x.float() @ wt.float()).bfloat16().float()
+    expected = v.sum(1, keepdim=True).bfloat16()
+    torch.testing.assert_close(sums, expected, atol=0, rtol=0)
+    torch.testing.assert_close(out, (v + expected.float()).bfloat16(), atol=0, rtol=0)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
