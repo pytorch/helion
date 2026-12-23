@@ -24,6 +24,7 @@ import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 import torch.distributed as dist
 
+from .._compat import _max_threads_per_block
 from .._compat import _regs_per_block
 from .._compat import amd_base_arch
 from .._compat import config_device_capability
@@ -4221,6 +4222,37 @@ class ConfigSpec:
 
         if self.supports_config_key("range_warp_specializes"):
             config["range_warp_specializes"] = range_warp_specializes
+
+        # Triton warp specialization adds at least one extra warp on top of
+        # ``num_warps`` (``ttg.total-num-warps``).  During autotuner repair,
+        # keep at least one warp of headroom under both the CTA thread limit
+        # and the per-block register budget to avoid guaranteed
+        # ``out of resource: threads`` load failures.
+        if (
+            _fix_invalid
+            and self.backend_name == "triton"
+            and any(range_warp_specializes)
+        ):
+            num_warps = config.get("num_warps", DEFAULT_NUM_WARPS)
+            if isinstance(num_warps, int):
+                max_threads = _max_threads_per_block()
+                if warps_to_threads(num_warps + 1) > max_threads:
+                    while (
+                        num_warps > 1 and warps_to_threads(num_warps + 1) > max_threads
+                    ):
+                        num_warps //= 2
+                    config["num_warps"] = num_warps
+                maxnreg = cast("int | None", config.get("maxnreg"))
+                if maxnreg is not None and supports_maxnreg():
+                    limit = _regs_per_block() // warps_to_threads(max(4, num_warps) + 1)
+                    if maxnreg > limit:
+                        valid = [
+                            v for v in AUTOTUNED_MAXNREG if v is not None and v <= limit
+                        ]
+                        if valid:
+                            config["maxnreg"] = max(valid)
+                        else:
+                            config.pop("maxnreg", None)
 
         surface.normalize_finalize(
             self, config, fix_invalid=_fix_invalid, provided_keys=provided_keys

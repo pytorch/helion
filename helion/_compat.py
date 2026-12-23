@@ -908,6 +908,15 @@ def _regs_per_block() -> int:
 
 
 @functools.cache
+def _max_threads_per_block() -> int:
+    """Max threads per block on the current CUDA device."""
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        return props.max_threads_per_block  # pyrefly: ignore[missing-attribute]
+    return 1024
+
+
+@functools.cache
 def requires_torch_version(min_version: str) -> bool:
     """Check if PyTorch version meets the minimum requirement.
 
