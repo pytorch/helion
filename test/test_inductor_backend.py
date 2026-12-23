@@ -2295,6 +2295,66 @@ def check_max_pool_gradient_written_indices(
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_matmul_reduction(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b):
+            y = a @ b
+            return y, y.float().sum(-1)
+
+        # Exact integer products. Changing the reduction order preserves
+        # the sum, and a missing partial or a transposed store changes it.
+        for m, n in ((4096, 1024), (8192, 512)):
+            with self.subTest(m=m, n=n):
+                a = torch.randint(-1, 2, (m, 64), dtype=torch.bfloat16, device=DEVICE)
+                b = torch.randint(-1, 2, (64, n), dtype=a.dtype, device=DEVICE)
+                sources = self.compile(
+                    fn, a, b, backend="cute", expected=fn(a, b), tol=0
+                )
+                self.assertIn("torch.sum(", sources[0])
+                self.assertEqual(len(sources), 2)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    @skipIfRefEager("pin the dot and fold configurations")
+    def test_wide_matmul_fold(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b):
+            return (a @ b).float().sum(-1)
+
+        a = torch.zeros(4096, 512, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(512, 32768, dtype=a.dtype, device=DEVICE)
+        a[:, 0] = 1
+        # Exact powers of two whose FP32 sum is the rounded value of
+        # 0.1 in every group of 128 columns.
+        exponents = (-4, -5, -8, -9, -12, -13, -16, -17, -20, -21, -24, -25, -27)
+        b[0].view(-1, 128)[:, : len(exponents)] = b.new_tensor(
+            [2.0**e for e in exponents]
+        )
+        dot, fold = self.compile(fn, a, b, backend="cute", tol=1.0e-5)
+        self.assertIn("return ws", dot)
+        kernel = PyCodeCache.load(dot).kernel
+        ws = kernel.bind((a, b)).compile_config(
+            helion.Config(block_sizes=[128, 128, 64])
+        )(a, b)
+        self.assertEqual(ws.shape, (4096, 256))
+        self.assertEqual(ws, torch.full_like(ws, 0.1), atol=0, rtol=0)
+        out = torch.empty(4096, device=DEVICE)
+        args = ws, out
+        cfg = helion.Config(
+            block_sizes=[1],
+            num_threads=[1, 32],
+            cute_vector_widths=[1, 1],
+            reduction_loops=[None],
+        )
+        PyCodeCache.load(fold).kernel.bind(args).compile_config(cfg)(*args)
+        self.assertEqual(out, torch.full_like(out, 25.6), atol=0, rtol=0)
+
     @needs_native_matmul
     @skipIfRefEager("ref mode does not trace Helion template kernels")
     def test_matmul_epilogue_feeds_template(self):
