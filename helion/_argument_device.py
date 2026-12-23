@@ -38,7 +38,8 @@ def _has_argument_device(value: object) -> bool:
     if isinstance(value, (tuple, list)):
         return any(_has_argument_device(item) for item in value)
     if isinstance(value, dict):
-        return any(_has_argument_device(item) for item in value.values())
+        # Match discovery even when a subclass overrides values().
+        return any(_has_argument_device(item) for _, item in value.items())  # noqa: PERF102
     return False
 
 
@@ -93,8 +94,9 @@ def _find_argument_device_with_path(
 def _find_argument_device(values: Sequence[object]) -> torch.device:
     """Return the first device found by normal kernel argument traversal."""
     # Most callers only need the leading tensor's device, not a reusable path.
-    if values and (device := _leaf_device(values[0])) is not None:
-        return device
+    if (type(values) is tuple or type(values) is list) and values:
+        if (device := _leaf_device(values[0])) is not None:
+            return device
     result = _find_argument_device_with_path(values)
     if result is None:
         raise exc.NoTensorArgs
@@ -122,11 +124,15 @@ def _device_at_path(values: Sequence[object], path: _DevicePath) -> torch.device
         if step.kind == "sequence":
             if not isinstance(value, (tuple, list)) or not isinstance(step.key, int):
                 return None
-            if step.key < 0 or step.key >= len(value):
+            # Discovery iterates. A record may override indexing and slicing.
+            for position, item in enumerate(value):
+                if position == step.key:
+                    value = item
+                    break
+                if _has_argument_device(item):
+                    return None
+            else:
                 return None
-            if any(_has_argument_device(item) for item in value[: step.key]):
-                return None
-            value = value[step.key]
             continue
 
         if not isinstance(value, dict):

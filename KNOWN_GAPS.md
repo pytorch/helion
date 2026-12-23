@@ -9314,12 +9314,40 @@ these labelled lines.
   plus(x)
   ```
 
+  Conversely, selecting the current device to match the grid can leave
+  the binding targeting a different GPU. The first tensor can be read
+  only for its shape. With `shape` on GPU 0, call the kernel below with
+  `x` first on GPU 1, then on GPU 0, inside
+  `with torch.cuda.device(x.device)` each time.
+
+  ```python
+  @helion.kernel(autotune_effort="none", backend="triton", static_shapes=True)
+  def read(shape, x):
+      out = torch.empty_like(x)
+      for t in hl.tile(shape.size(0)):
+          out[t] = x[t] + 1
+      return out
+  ```
+
+  With 64-element inputs on two B200s at `648e44022`, both calls use
+  the same bound kernel targeting GPU 0. Its grid sees only `x` and
+  `out`. The results are correct on these identical GPUs, but on mixed
+  hardware the binding can supply the wrong target for the grid, e.g.
+  an RDNA target for CDNA operands. Mixed hardware was not measured.
+
 - Since: reproduced with and without the AOT discovery change, including
   on upstream main at `4cad43b53` with an ordinary kernel.
 - Why deferred: selecting a launch context changes the hot path for every
   Triton kernel. The ordinary and cached launches, argument device
   resolution, caller streams and explicit cross-device access must agree.
-  That needs its own correctness tests and timings on multiple GPUs.
+  The binding needs the target before code generation, while the grid's
+  actual operands can depend on host allocations and control flow.
+  Switching on tensor operands at launch alone misses a prefetch-only
+  grid that receives a tensor map as an integer address. It also leaves
+  implicit random seeds and in-process autotuning events on the original
+  GPU. On two B200s with graph benchmarking off, a two-config search
+  with that experimental switch ran on GPU 1 while all 3,946
+  `do_bench` events recorded on GPU 0.
 - Pinned by: none.
 
 ## indirect-memory-effects-in-inline-assembly
