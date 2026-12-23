@@ -2620,7 +2620,7 @@ def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
         state.search_enabled
         and state.member_count <= 1
         and state.exact_shape_aux_kernel_detected
-        and state.exact_aux_tma_provable
+        and (state.exact_aux_tma_provable or facts.column_major_epi_tma(state))
         # an operand the epi_tma ring carries (not only an excluded mask)
         and not facts.exact_aux_mask_only(state)
     )

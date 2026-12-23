@@ -439,6 +439,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
     _refuse_layouts_off_their_tensor_maps(ctx)
     c_bool_storage = bool(plan.get("c_bool_storage"))
+    column_major = bool(plan.get("c_column_major"))
     c_ptr_expr = (
         f"cute.recast_ptr(arg{c_idx}.iterator, dtype=cutlass.Uint8)"
         if c_bool_storage
@@ -474,6 +475,7 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         copy_op="cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp()",
         tensor_name=c_tensor_name,
         bool_storage=c_bool_storage,
+        column_major=column_major,
         # The ring stages the kernel's epilogue subtile, which the
         # epilogue (output) dtype sizes; an operand of another dtype keeps
         # that subtile in its own element type. Without this a bf16
@@ -489,7 +491,11 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 bm,
                 bn,
                 str(plan["epi_dtype"]),
-                c_layout="cutlass.utils.layout.LayoutEnum.ROW_MAJOR",
+                c_layout=(
+                    "cutlass.utils.layout.LayoutEnum.COL_MAJOR"
+                    if column_major
+                    else "cutlass.utils.layout.LayoutEnum.ROW_MAJOR"
+                ),
             )
         ),
     )

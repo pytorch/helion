@@ -3014,7 +3014,7 @@ def _tcgen05_tma_aux_tensor_is_legal(
     """Whether a staged auxiliary tile may be bulk-loaded from ``tensor``.
 
     The aux rings (``tcgen05_aux_load_mode`` ``"tma"`` / ``"epi_tma"``) are
-    filled through a row-major TensorMap over the host tensor
+    normally filled through a row-major TensorMap over the host tensor
     (``append_tcgen05_epilogue_tma_wrapper`` with the ROW_MAJOR epilogue
     tile), so the operand's contiguous axis has to be its last one and its
     base and outer strides have to satisfy the TensorMap proof above; a
@@ -3024,6 +3024,16 @@ def _tcgen05_tma_aux_tensor_is_legal(
     return _tcgen05_tma_matrix_major(
         tensor
     ) == "row" and _tcgen05_tma_tensor_is_aligned(env, tensor)
+
+
+def _column_aux_tma_legal(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    """A matrix that the epilogue can stage along its contiguous columns."""
+    return (
+        tensor.ndim == 2
+        and tensor.dtype in (torch.float16, torch.bfloat16)
+        and _tcgen05_tma_matrix_major(tensor) == "col"
+        and _tcgen05_tma_tensor_is_aligned(env, tensor)
+    )
 
 
 def _tcgen05_grouped_rhs_keeps_store_protocol(rhs_info: _MmaOperandInfo) -> bool:
@@ -3334,33 +3344,21 @@ def host_function_cp_async_a_layouts(
     return tuple(layouts) or None
 
 
-def host_function_exact_aux_tma_provable(
-    env: CompileEnvironment, host_function: HostFunction
-) -> bool:
-    """Return False when a staged auxiliary operand fails the aux TMA proof.
-
-    The aux rings of ``tcgen05_aux_load_mode`` ``"tma"`` / ``"epi_tma"`` are
-    filled through a row-major TensorMap over every exact-shape rank-2 or
-    rank-3 auxiliary operand of the analyzed store chains (the descriptors
-    ``epi_tma_aux_tensor_descriptors`` / ``c_input_aux_tensor_descriptors``
-    stage); codegen refuses either mode
-    unless each passes ``_tcgen05_tma_aux_tensor_is_legal``. Evaluated at
-    bind time (``CuteTcgen05ClusterM2FfiHeuristic.register_facts``) under
-    the same proof scope as the operand proof, so the search surface, the
-    seeds and the normalizer never offer the staged modes to a kernel whose
-    residual, gate or seed is an offset, strided or column-major view.
-    """
-
-    provable, _ = host_function_exact_aux_tma_proof_status(env, host_function)
-    return provable
+@dataclass(frozen=True)
+class _AuxTmaProof:
+    row_major: bool
+    failed_only_on_rank2_masks: bool = False
+    column_major_dtype: torch.dtype | None = None
 
 
 def host_function_exact_aux_tma_proof_status(
     env: CompileEnvironment, host_function: HostFunction
-) -> tuple[bool, bool]:
-    """Return ``(provable, failure_is_rank2_bool_only)`` for staged aux TMA.
+) -> _AuxTmaProof:
+    """Return the row-major proof, mask exception and column-major operand dtype.
 
-    ``failure_is_rank2_bool_only`` is True when ``provable`` is False and
+    Only an epilogue-issued load into the matching column-major layout
+    can use the last proof. The producer warp requires the first.
+    ``failed_only_on_rank2_masks`` is True when the row-major proof fails and
     every tensor failing ``_tcgen05_tma_aux_tensor_is_legal`` is a rank-2
     boolean mask, allowing ``fallback_cluster_search_enabled`` to stay on for
     sole-mask kernels regardless of output count (without requiring
@@ -3369,14 +3367,22 @@ def host_function_exact_aux_tma_proof_status(
     from .aux_tensor import host_function_tcgen05_exact_shape_aux_tensors
 
     with _host_function_tma_proof_scope(env, host_function):
+        tensors = host_function_tcgen05_exact_shape_aux_tensors(host_function)
         failed = [
             tensor
-            for tensor in host_function_tcgen05_exact_shape_aux_tensors(host_function)
+            for tensor in tensors
             if not _tcgen05_tma_aux_tensor_is_legal(env, tensor)
         ]
         if not failed:
-            return True, False
-        return False, all(t.ndim == 2 and t.dtype is torch.bool for t in failed)
+            return _AuxTmaProof(row_major=True)
+        if len(tensors) == 1 and _column_aux_tma_legal(env, tensors[0]):
+            return _AuxTmaProof(row_major=False, column_major_dtype=tensors[0].dtype)
+        return _AuxTmaProof(
+            row_major=False,
+            failed_only_on_rank2_masks=all(
+                t.ndim == 2 and t.dtype is torch.bool for t in failed
+            ),
+        )
 
 
 @contextlib.contextmanager
@@ -33538,6 +33544,13 @@ def _emit_mma_pipeline(
             epi_tma_reason: str | None = None
             if not plan.tcgen05_use_tma_store_epilogue:
                 epi_tma_reason = "requires the TMA-store epilogue"
+            elif plan.output_column_major:
+                if len(epi_tma_descriptors) != 1 or not _column_aux_tma_legal(
+                    env, epi_tma_descriptors[0].host_tensor_val
+                ):
+                    epi_tma_reason = (
+                        "requires one aligned column-major auxiliary matrix"
+                    )
             elif not all(
                 _tcgen05_tma_aux_tensor_is_legal(env, desc.host_tensor_val)
                 for desc in epi_tma_descriptors
@@ -33612,6 +33625,9 @@ def _emit_mma_pipeline(
                         "bm": plan.bm,
                         "bn": plan.bn,
                         **(
+                            {"c_column_major": True} if plan.output_column_major else {}
+                        ),
+                        **(
                             {"c_leading_passthrough": True}
                             if ring.has_leading_passthrough
                             else {}
@@ -33646,6 +33662,7 @@ def _emit_mma_pipeline(
                     epi_tma_plan,
                     descriptor_dtype_strs=epi_tma_dtype_strs,
                     tile_shape_expr=plan.tcgen05_plan.epi_tile,
+                    column_major=plan.output_column_major,
                     # TMA producer: the SIMT thread count is unused.
                     c_input_warp_thread_count=0,
                     epi_warp_count=tcgen05_matmul_plan.epi_warp_count,
@@ -42437,13 +42454,14 @@ def _emit_tcgen05_aux_pipeline_setup(
     c_input_warp_thread_count: int,
     epi_warp_count: int,
     defer_sync: bool,
+    column_major: bool = False,
 ) -> list[ast.AST]:
     """Emit the prefix statements that construct the aux SMEM rings
     + ``c_pipeline_aux`` ``PipelineAsync`` for cycle 2 of the
     producer-body split (``cute_plan.md`` §7.5.3.2).
 
     Per descriptor, allocates a SMEM ring sized by
-    ``make_smem_layout_epi(<aux_dtype>, ROW_MAJOR, epi_tile,
+    ``make_smem_layout_epi(<aux_dtype>, layout, epi_tile,
     plan.stage_count)`` — each ring stage holds ONE subtile
     (``epi_tile``-shaped slice) of the per-output-tile aux region,
     not the full ``(bm, bn)`` tile. Per-subtile staging keeps the
@@ -42483,6 +42501,7 @@ def _emit_tcgen05_aux_pipeline_setup(
     """
     extra_args = ", defer_sync=True" if defer_sync else ""
     stage_count = plan.stage_count
+    layout = "COL_MAJOR" if column_major else "ROW_MAJOR"
     lines: list[ast.AST] = []
     for ring, dtype_str in zip(plan.rings, descriptor_dtype_strs, strict=True):
         lines.extend(
@@ -42490,7 +42509,7 @@ def _emit_tcgen05_aux_pipeline_setup(
                 statement_from_string(
                     f"{ring.smem_layout} = "
                     f"cutlass.utils.blackwell_helpers.make_smem_layout_epi("
-                    f"{dtype_str}, cutlass.utils.layout.LayoutEnum.ROW_MAJOR, "
+                    f"{dtype_str}, cutlass.utils.layout.LayoutEnum.{layout}, "
                     f"{tile_shape_expr}, {stage_count})"
                 ),
                 statement_from_string(

@@ -18134,15 +18134,9 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
                 env, host_function
             )
             output_staging = host_function_matmul_output_staging(env, host_function)
-            # The staged aux modes (``tma`` / ``epi_tma``) bulk-load every
-            # exact-shape auxiliary operand through a row-major TensorMap;
-            # the same proof over those operands keeps both modes off the
-            # search surface, the seeds and the normalizer for an offset,
-            # strided or column-major residual / gate view (codegen refuses
-            # them with ``TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON``).
-            aux_provable, aux_fail_r2_bool_only = (
-                host_function_exact_aux_tma_proof_status(env, host_function)
-            )
+            # Both producers need the row-major proof. The epilogue can
+            # also load a column-major residual into a matching layout.
+            aux = host_function_exact_aux_tma_proof_status(env, host_function)
             cp_async_a_layouts = (
                 None
                 if provable
@@ -18189,9 +18183,10 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             env.config_spec.tcgen05.cp_async_a_min_block_k = max(
                 layout.min_block_k for layout in cp_async_a_layouts
             )
-        env.config_spec.tcgen05.exact_aux_tma_provable = aux_provable
+        env.config_spec.tcgen05.exact_aux_tma_provable = aux.row_major
+        env.config_spec.tcgen05.column_major_aux_dtype = aux.column_major_dtype
         env.config_spec.tcgen05.exact_aux_tma_failure_is_rank2_bool_only = (
-            aux_fail_r2_bool_only
+            aux.failed_only_on_rank2_masks
         )
         env.config_spec.tcgen05.matmul_output_matches_extents = output_matches
         env.config_spec.tcgen05.matmul_output_staging = output_staging
