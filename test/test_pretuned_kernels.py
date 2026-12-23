@@ -2935,6 +2935,57 @@ class TestPretunedKernelsCorrectness(TestCase):
     def test_per_token_group_fp8_quant(self):
         self._run_vllm_ported_correctness("per_token_group_fp8_quant")
 
+    def test_per_token_group_fp8_quant_fp32_scales(self):
+        if not is_cuda():
+            self.skipTest("Pretuned kernels require CUDA / ROCm.")
+        if torch.cuda.get_device_capability() < (8, 9):
+            self.skipTest("per_token_group_fp8_quant requires FP8 support (SM89+).")
+        module = _import_pretuned_kernel_module("per_token_group_fp8_quant")
+        kernel = module.per_token_group_fp8_quant
+        ref = module._per_token_group_fp8_quant_torch
+        group_size = 128
+        eps, fp8_min, fp8_max = 1e-10, -448.0, 448.0
+
+        def run_and_check(
+            inp: torch.Tensor, scale_ue8m0: bool
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            num_tokens, hidden_size = inp.shape
+            groups = hidden_size // group_size
+            oq = torch.empty_like(inp, dtype=torch.float8_e4m3fn)
+            os_ = torch.empty((num_tokens, groups), device=DEVICE, dtype=torch.float32)
+            oq_ref = torch.empty_like(oq)
+            os_ref = torch.empty_like(os_)
+            const = (group_size, eps, fp8_min, fp8_max, scale_ue8m0)
+            kernel(inp, oq, os_, *const)
+            ref(inp, oq_ref, os_ref, *const)
+            self.assertFalse(torch.isnan(os_).any().item())
+            self.assertFalse(torch.isnan(oq.float()).any().item())
+            torch.testing.assert_close(os_, os_ref, rtol=1e-5, atol=0.0)
+            self.assertTrue(torch.equal(oq.view(torch.uint8), oq_ref.view(torch.uint8)))
+            return oq, os_
+
+        # UE8M0 exponent boundary: 14.0625 / 448 > 2**-5 -> 0.0625 (not 0.03125).
+        inp_boundary = torch.full(
+            (4, 2048), 14.0625, device=DEVICE, dtype=torch.bfloat16
+        )
+        _, os_ue8m0 = run_and_check(inp_boundary, scale_ue8m0=True)
+        torch.testing.assert_close(
+            os_ue8m0, torch.full_like(os_ue8m0, 0.0625), rtol=0.0, atol=0.0
+        )
+        run_and_check(inp_boundary, scale_ue8m0=False)
+
+        # Ordinary BF16 groups and FP16/BF16 zero rows across both scale modes.
+        torch.manual_seed(0)
+        inp_rand = torch.randn((64, 2048), device=DEVICE, dtype=torch.bfloat16)
+        for scale_ue8m0 in (False, True):
+            run_and_check(inp_rand, scale_ue8m0=scale_ue8m0)
+            for dtype in (torch.float16, torch.bfloat16):
+                inp_zero = torch.zeros((4, 2048), device=DEVICE, dtype=dtype)
+                oq_zero, _ = run_and_check(inp_zero, scale_ue8m0=scale_ue8m0)
+                self.assertTrue(
+                    torch.equal(oq_zero.float(), torch.zeros_like(oq_zero.float()))
+                )
+
     # CuTe compiles these kernels cold in ~40-50s on B200.
     @slowIfBackends(["cute"])
     @pytest.mark.timeout(300)

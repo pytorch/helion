@@ -59,7 +59,7 @@ def per_token_group_fp8_quant(
     for tile_m, tile_gn, tile_n in hl.tile(
         [num_tokens, groups_per_row, group_size], block_size=[1, None, group_size]
     ):
-        x_blk = input[tile_m, tile_gn, tile_n]
+        x_blk = input[tile_m, tile_gn, tile_n].to(torch.float32)
         y_s_blk = torch.clamp(torch.amax(torch.abs(x_blk), dim=-1), min=eps)
         y_s_blk = y_s_blk / fp8_max
 
@@ -155,18 +155,44 @@ def correctness_check() -> None:
     """Assert the Helion kernel matches the torch reference (used by the tests)."""
     torch.manual_seed(0)
     group_size = 128
-    const = (group_size, 1e-10, -448.0, 448.0, False)
-    for num_tokens, hidden_size in _bench_shapes():
-        inp = torch.randn(num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
+    eps, fp8_min, fp8_max = 1e-10, -448.0, 448.0
+
+    def _assert_matches(
+        inp: torch.Tensor, scale_ue8m0: bool, *, exact_bytes: bool = False
+    ) -> None:
+        num_tokens, hidden_size = inp.shape
         groups = hidden_size // group_size
         oq = torch.empty_like(inp, dtype=torch.float8_e4m3fn)
         os = torch.empty((num_tokens, groups), device="cuda", dtype=torch.float32)
         oq_ref = torch.empty_like(oq)
         os_ref = torch.empty_like(os)
+        const = (group_size, eps, fp8_min, fp8_max, scale_ue8m0)
         per_token_group_fp8_quant(inp, oq, os, *const)
         _per_token_group_fp8_quant_torch(inp, oq_ref, os_ref, *const)
-        torch.testing.assert_close(os, os_ref, rtol=1e-2, atol=1e-6)
-        torch.testing.assert_close(oq.float(), oq_ref.float(), rtol=0.2, atol=0.2)
+        assert not torch.isnan(os).any()
+        assert not torch.isnan(oq.float()).any()
+        torch.testing.assert_close(os, os_ref, rtol=1e-5, atol=0.0)
+        if exact_bytes:
+            assert torch.equal(oq.view(torch.uint8), oq_ref.view(torch.uint8))
+        else:
+            torch.testing.assert_close(oq.float(), oq_ref.float(), rtol=1e-2, atol=1e-2)
+
+    for num_tokens, hidden_size in _bench_shapes():
+        inp = torch.randn(num_tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
+        _assert_matches(inp, scale_ue8m0=False)
+
+    # Validate FP32 scales and quantized bytes across both scale modes.
+    for scale_ue8m0 in (False, True):
+        inp_rand = torch.randn(64, 2048, device="cuda", dtype=torch.bfloat16)
+        _assert_matches(inp_rand, scale_ue8m0=scale_ue8m0, exact_bytes=True)
+        # 14.0625 / 448.0 > 2**-5 -> UE8M0 scale must be 0.0625, not 0.03125.
+        inp_boundary = torch.full(
+            (4, 2048), 14.0625, device="cuda", dtype=torch.bfloat16
+        )
+        _assert_matches(inp_boundary, scale_ue8m0=scale_ue8m0, exact_bytes=True)
+        for dtype in (torch.float16, torch.bfloat16):
+            inp_zero = torch.zeros((4, 2048), device="cuda", dtype=dtype)
+            _assert_matches(inp_zero, scale_ue8m0=scale_ue8m0, exact_bytes=True)
 
 
 def main(verbose: bool = True) -> dict:
