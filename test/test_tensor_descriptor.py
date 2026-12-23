@@ -2733,6 +2733,25 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
 
             return copy_grid_rows
 
+        def make_read_tile_id(static_shapes: bool):
+            @helion.kernel(
+                config=helion.Config(
+                    block_sizes=[64],
+                    indexing="tensor_descriptor",
+                ),
+                static_shapes=static_shapes,
+            )
+            def read_tile_id(x: torch.Tensor) -> torch.Tensor:
+                _, n = x.size()
+                rows = 4
+                out = torch.empty([rows, n], device=x.device, dtype=x.dtype)
+                for tile_b in hl.tile(rows, block_size=1):
+                    for tile_n in hl.tile(n):
+                        out[tile_b.begin, tile_n] = x[tile_b.id, tile_n]
+                return out
+
+            return read_tile_id
+
         def make_scalar_noncontiguous_dims(static_shapes: bool):
             @helion.kernel(
                 config=helion.Config(
@@ -2770,6 +2789,12 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                 (
                     "copy_grid_rows",
                     make_copy_grid_rows(static_shapes),
+                    (x,),
+                    x[:4],
+                ),
+                (
+                    "read_tile_id",
+                    make_read_tile_id(static_shapes),
                     (x,),
                     x[:4],
                 ),
@@ -2828,25 +2853,6 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
 
             return read_tile_count
 
-        def make_read_tile_id(static_shapes: bool):
-            @helion.kernel(
-                config=helion.Config(
-                    block_sizes=[64],
-                    indexing="tensor_descriptor",
-                ),
-                static_shapes=static_shapes,
-            )
-            def read_tile_id(x: torch.Tensor) -> torch.Tensor:
-                _, n = x.size()
-                rows = 4
-                out = torch.empty([rows, n], device=x.device, dtype=x.dtype)
-                for tile_b in hl.tile(rows, block_size=1):
-                    for tile_n in hl.tile(n):
-                        out[tile_b.begin, tile_n] = x[tile_b.id, tile_n]
-                return out
-
-            return read_tile_id
-
         def make_read_indirect_rows(static_shapes: bool):
             @helion.kernel(
                 config=helion.Config(
@@ -2903,13 +2909,6 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
                     make_read_tile_count(static_shapes),
                     (x,),
                     x[4].expand(4, 128),
-                    "x",
-                ),
-                (
-                    "read_tile_id",
-                    make_read_tile_id(static_shapes),
-                    (x,),
-                    x[:4],
                     "x",
                 ),
                 (
