@@ -833,6 +833,29 @@ def producer_ring_aux_mask_only(state: CuteTcgen05Config) -> bool:
     )
 
 
+def column_major_epi_tma(state: CuteTcgen05Config) -> bool:
+    """A single aligned residual with the same layout and type as the output."""
+    dense = state.dense_gemm_facts
+    pipeline = state.pipeline_smem_facts
+    return (
+        state.column_major_aux_dtype is not None
+        and not state.materialized_matmul_block_ids
+        and dense is not None
+        and dense.batch is None
+        and not dense.leading_batch
+        and dense.output_column_major
+        # A broadcast scale is read through the direct load path. On an
+        # edge tile its register layout can differ from the accumulator's.
+        and dense.single_residual
+        and dense.input_dtype == dense.output_dtype == state.column_major_aux_dtype
+        and not dense.row_reduction_partials
+        and pipeline is not None
+        and pipeline.output_column_major
+        and not pipeline.rows
+        and pipeline.exact_aux_itemsizes == pipeline.ring_aux_itemsizes == (2,)
+    )
+
+
 def exact_aux_mask_only(state: CuteTcgen05Config) -> bool:
     """Whether the kernel's exact-shape operands are all excluded from the
     epilogue-issued ``epi_tma`` ring (``stages_through_epi_tma_ring``, which
@@ -2087,7 +2110,10 @@ def _dense_aligned_n_proved_plans(
         sixteen_bit
         and not facts.plain_epilogue
         and block_m in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
-        and state.exact_aux_tma_provable
+        and (
+            state.exact_aux_tma_provable
+            or (block_m == TCGEN05_TWO_CTA_BLOCK_M and column_major_epi_tma(state))
+        )
         and state.pipeline_smem_facts is not None
         and bool(state.pipeline_smem_facts.ring_aux_itemsizes)
     ):

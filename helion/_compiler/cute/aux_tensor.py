@@ -105,7 +105,7 @@ def _rank2_bool_row_aligned(host_tensor: torch.Tensor) -> bool:
     """Whether a rank-2 boolean mask has contiguous, 16-byte-aligned rows
     (``stride(1) == 1``, ``shape[1] % 16 == 0``, ``stride(0) % 16 == 0``).
     Base-address 16-byte alignment is checked at bind time by
-    ``host_function_exact_aux_tma_provable`` under the TMA proof scope."""
+    ``host_function_exact_aux_tma_proof_status`` under the TMA proof scope."""
     return (
         host_tensor.ndim == 2
         and host_tensor.dtype is torch.bool
@@ -208,7 +208,7 @@ def stages_through_epi_tma_ring(
     rank-3 boolean masks stay on direct reads so they never fail the bind-time
     TMA proof for sibling non-boolean operands. A row-aligned rank-2 mask whose
     base address is not 16-byte aligned still enters the ring facts and is
-    turned off for ``epi_tma`` by ``host_function_exact_aux_tma_provable``
+    turned off for ``epi_tma`` by ``host_function_exact_aux_tma_proof_status``
     while preserving ``fallback_cluster_search_enabled``."""
     if broadcast_axis is not None:
         return False
@@ -970,7 +970,7 @@ def host_function_tcgen05_exact_shape_aux_tensors(
     rank-2 or rank-3 leaf of a tcgen05 store chain, plus a row-aligned rank-2
     boolean mask when every exact-shape operand of that matmul is a rank-2 boolean mask), each host tensor once; the bind-time aux TMA
     proof
-    (``cute_mma.host_function_exact_aux_tma_provable``) runs over them.
+    (``cute_mma.host_function_exact_aux_tma_proof_status``) runs over them.
     """
     graphs = host_function.device_ir.graphs
     tensors: dict[int, torch.Tensor] = {}

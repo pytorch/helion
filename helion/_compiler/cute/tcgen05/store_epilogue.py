@@ -3934,16 +3934,19 @@ def _codegen_cute_store_tcgen05_tile(
                 use_ldmatrix_s2r = (
                     aux_pipeline_uses_tma_load
                     and retile_for_r2s
-                    and not tcgen05_value.output_column_major
+                    and (not tcgen05_value.output_column_major or aux_epilogue_issued)
                     and aux_dtype_str == target_dtype
                     and aux_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
+                )
+                aux_layout = (
+                    "COL_MAJOR" if tcgen05_value.output_column_major else "ROW_MAJOR"
                 )
                 s2r_copy_setup = (
                     [
                         (
                             f"{tiled_copy_s2r_var}_r2s_atom = "
                             f"cutlass.utils.blackwell_helpers.get_smem_store_op("
-                            f"cutlass.utils.layout.LayoutEnum.ROW_MAJOR, "
+                            f"cutlass.utils.layout.LayoutEnum.{aux_layout}, "
                             f"{aux_dtype_str}, cutlass.Float32, {tiled_copy_t2r})"
                         ),
                         (

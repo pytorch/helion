@@ -83,6 +83,8 @@ class DenseGemmFacts:
     output_count: int = 1
     # Widest stored element size across all outputs sharing the C ring (bytes).
     max_output_itemsize: int = 0
+    # Every operand in this epilogue can be staged by the residual ring.
+    single_residual: bool = False
 
     @property
     def extended_epilogue(self) -> bool:
@@ -421,6 +423,14 @@ def prove_dense_gemm_facts(
         exchange_bytes=gemm.exchange_bytes,
         row_reduction_partials=gemm.row_reduction_partials,
         has_2d_aux=has_2d_aux,
+        single_residual=(
+            gemm.output_count == 1
+            and has_2d_aux
+            and additive_aux
+            and not pointwise_steps
+            and len(gemm.chain.steps) == 1
+            and len(gemm.chain.auxiliary_tensor_loads) == 1
+        ),
         output_count=gemm.output_count,
         max_output_itemsize=gemm.max_output_itemsize or gemm.output.dtype.itemsize,
     )

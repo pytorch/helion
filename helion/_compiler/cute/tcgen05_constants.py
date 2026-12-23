@@ -1945,14 +1945,13 @@ TCGEN05_AUX_LOAD_MODES_STAGED = (
     TCGEN05_AUX_LOAD_MODE_TMA,
     TCGEN05_AUX_LOAD_MODE_EPI_TMA,
 )
-# Both staged modes bulk-load every exact-shape auxiliary operand through a
-# row-major TensorMap; codegen refuses them with this reason unless each
-# operand proves a 16-byte base, 16-byte outer strides and a unit last stride
-# (``cute_mma._tcgen05_tma_aux_tensor_is_legal``), and the normalizer /
-# search surface mirror the bind-time proof (``exact_aux_tma_provable``).
+# Both staged modes accept row-major TensorMaps. The epilogue also accepts
+# a column-major residual on a matching paired aligned-N tile. Both layouts
+# need the same TensorMap base and outer-stride alignment.
 TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON = (
     "requires TMA-legal auxiliary tensors (a 16-byte base, 16-byte outer "
-    "strides and a contiguous last axis)"
+    "strides and contiguous rows, or a matching column-major residual "
+    "for the paired aligned-N epilogue)"
 )
 TCGEN05_SCHED_CONSUMER_WAIT_MODE_CONFIG_KEY = "tcgen05_sched_consumer_wait_mode"
 TCGEN05_SCHED_CONSUMER_WAIT_MODE_NORMAL = "normal"
