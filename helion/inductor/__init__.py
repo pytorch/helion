@@ -106,6 +106,7 @@ def _register() -> None:
     this one. Also registers HelionChoices, helion.inductor.config as the
     options' "helion." namespace, which puts it in the FX graph cache key,
     ExplicitCasts as a joint-graph pre-pass after any set before it,
+    a conversion decomposition for when that pass will not run,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
     before it, HelionPostGradPrePass as a post-grad custom pre-pass, after any
     set before it, and the user lowerings of helion.inductor.lowering (inert

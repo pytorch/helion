@@ -1151,9 +1151,12 @@ class InductorBackendTestCase(TestCase):
         with config.patch(emulate_precision_casts=False):
             for fn, arg in ((narrow, x), (widen, b)):
                 self.compile(fn, arg, expected=fn(arg), tol=0, backend=backend)
-            torch._dynamo.reset()
-            with config.patch(use_post_grad_passes=False):
-                self.compile(narrow, x, expected=narrow(x), tol=0, backend=backend)
+            for joint, post in ((False, True), (False, False), (True, False)):
+                torch._dynamo.reset()
+                with config.patch(
+                    use_joint_graph_passes=joint, use_post_grad_passes=post
+                ):
+                    self.compile(narrow, x, expected=narrow(x), tol=0, backend=backend)
 
     def check_explicit_attention_rounding(self, backend):
         def attention(q, k, v, explicit=True, shared=False):
@@ -1210,6 +1213,18 @@ class InductorBackendTestCase(TestCase):
             u = (a / (torch.exp(-a) + 1)).bfloat16()
             return u + 2, F.silu(b) + 2
 
+        def training(x):
+            # Both paths on b are independent of the backward. The
+            # partitioner's CSE can merge them even in a training graph.
+            u, v = both(x.detach())
+            return u, v, x + 1
+
+        region = torch.compiler.nested_compile_region(training)
+
+        def nested(x, y):
+            # A single call is inlined, before the partitioner runs.
+            return (*region(x), *region(y))
+
         x = torch.linspace(0.99, 1.01, 4096, device=DEVICE)
         b = torch.linspace(-6, 6, 4096, device=DEVICE).bfloat16()
         with config.patch(emulate_precision_casts=False):
@@ -1225,6 +1240,29 @@ class InductorBackendTestCase(TestCase):
             stock = self.stock_inductor(lambda t: F.silu(t) + 2, b)
             expected = both(b)[0], stock
             self.compile(both, b, expected=expected, tol=0, backend=backend)
+            with config.patch(use_joint_graph_passes=False):
+                self.compile(
+                    training,
+                    b.requires_grad_(),
+                    expected=(*expected, b + 1),
+                    tol=0,
+                    backend=backend,
+                )
+                self.result[2].sum().backward()
+                self.assertEqual(b.grad, torch.ones_like(b))
+                b.grad = None
+                c = b.detach().clone().requires_grad_()
+                self.compile(
+                    nested,
+                    b,
+                    c,
+                    expected=(*expected, b + 1) * 2,
+                    tol=0,
+                    backend=backend,
+                )
+                (self.result[2].sum() + self.result[5].sum()).backward()
+                for t in (b, c):
+                    self.assertEqual(t.grad, torch.ones_like(t))
 
     def check_emulated_pointwise(self, backend):
         """Under emulate_precision_casts each element of a bf16 or fp16
@@ -5223,6 +5261,30 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         with V.set_choices_handler(Choices()):
             sources = self.compile(lambda x: torch.var_mean(x, -1), x)
         self.assertEqual(len(sources), 2)
+
+    def test_explicit_cast_cache(self):
+        # The FX cache ignores source metadata. Even with joint passes
+        # disabled, mark the explicit cast before cache lookup.
+        def implicit(x):
+            return F.silu(x) + 2
+
+        def explicit(x):
+            a = x.float()
+            return (a / (torch.exp(-a) + 1)).bfloat16() + 2
+
+        x = torch.linspace(-6, 6, 4096, device=DEVICE).bfloat16()
+        with (
+            fresh_cache(),
+            config.patch(
+                use_joint_graph_passes=False,
+                emulate_precision_casts=False,
+                fx_graph_cache=True,
+                force_disable_caches=False,
+            ),
+        ):
+            stock = self.stock_inductor(implicit, x)
+            self.compile(implicit, x, expected=stock, tol=0)
+            self.compile(explicit, x, expected=explicit(x), tol=0)
 
     def test_explicit_cast_without_cuda_pass(self):
         def cpu_io(x):

@@ -19,6 +19,7 @@ import sympy
 import torch
 from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
+from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
@@ -38,8 +39,10 @@ from torch._inductor.lowering import make_pointwise
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops as inductor_ops
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 import torch.nn.functional as F
 from torch.utils import _pytree as pytree
 
@@ -57,7 +60,9 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import fake_cuda
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import restored_triton_libdevice
@@ -163,6 +168,68 @@ class Keywords(CustomGraphPass):
 
 
 class TestSourceHash(TestCase):
+    def test_explicit_cast_cache(self):
+        # Both decompose to the same prim. Only the second softmax must
+        # round its input, even if the joint pass is disabled or replaced.
+        def implicit(x):
+            return torch.softmax(x, -1, dtype=torch.float16)
+
+        def explicit(x):
+            return torch.softmax(x.half(), -1)
+
+        def render(fn):
+            gm = torch._dynamo.export(fn, assume_static_by_default=True)(
+                torch.ones(13, 2)
+            ).graph_module
+            mode = FakeTensorMode(shape_env=ShapeEnv(), allow_non_fake_inputs=True)
+            codes = []
+            with (
+                fake_cuda(),
+                patch.object(GraphLowering, "save_output_code", codes.append),
+            ):
+                compile_fx(gm, [cuda_tensor(13, 2, mode=mode)])
+            (source,) = SOURCE_RE.findall("\n".join(codes))
+            return source
+
+        class UserPass(CustomGraphPass):
+            called = False
+
+            def __call__(self, graph):
+                self.called = True
+
+            def uuid(self):
+                return "user"
+
+        user = UserPass()
+        for joint, passes in (
+            (False, config.joint_custom_pre_pass),
+            (False, None),
+            (True, user),
+        ):
+            with (
+                fresh_cache(),
+                config.patch(
+                    cuda_backend="helion",
+                    use_joint_graph_passes=joint,
+                    joint_custom_pre_pass=passes,
+                    emulate_precision_casts=False,
+                    fx_graph_cache=True,
+                    fx_graph_remote_cache=False,
+                    force_disable_caches=False,
+                ),
+                helion_config.patch(backend="triton", autotune_effort="none"),
+                torch.no_grad(),
+            ):
+                hits = counters["inductor"]["fxgraph_cache_hit"]
+                plain = render(implicit)
+                rounded = render(explicit)
+                self.assertNotIn("tmp0.to(torch.float16)", plain)
+                self.assertIn("tmp0.to(torch.float16)", rounded)
+                self.assertEqual(render(explicit), rounded)
+                self.assertEqual(render(implicit), plain)
+                self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], hits + 2)
+        self.assertTrue(user.called)
+
     def test_covers_subpackages(self):
         # _source_hash, in Inductor's FX graph cache key, hashes every module of
         # helion.inductor: a change to the codegen in codegen/, to a pass in

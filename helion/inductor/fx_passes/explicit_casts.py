@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 import torch
 from torch._inductor import config
+from torch._inductor import decomposition
 from torch._inductor import ir
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.virtualized import V
+from torch.fx.experimental.proxy_tensor import fetch_object_proxy
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Sequence
 
 _CONVERT = torch.ops.prims.convert_element_type.default
 _COPY = torch.ops.aten._to_copy.default
@@ -119,6 +129,10 @@ class ExplicitCasts(CustomGraphPass):
     def __call__(self, graph: torch.fx.Graph) -> None:
         if config.cuda_backend != "helion":
             return
+        self.mark(list(graph.find_nodes(op="call_function", target=_CONVERT)))
+
+    @staticmethod
+    def mark(nodes: Sequence[torch.fx.Node]) -> None:
         # A user can replace the post-grad pre-pass independently of
         # this pass. Only emit _to_copy if its restore is installed.
         from .post_grad import HelionPostGradPrePass
@@ -127,7 +141,7 @@ class ExplicitCasts(CustomGraphPass):
             isinstance(p, HelionPostGradPrePass)
             for p in get_custom_graph_passes(config.post_grad_custom_pre_pass)
         )
-        for node in list(graph.find_nodes(op="call_function", target=_CONVERT)):
+        for node in nodes:
             if not explicit_downcast(node):
                 continue
             x, dtype = node.args
@@ -163,6 +177,47 @@ class ExplicitCasts(CustomGraphPass):
         return get_hash_for_files((__file__,))
 
 
+@dataclass(frozen=True)
+class _TraceConversion:
+    """Mark while tracing if the joint pass is disabled or replaced.
+
+    Post-grad runs after FX cache lookup. For FP32 x = [2049, 2048],
+    softmax(x, -1, dtype=torch.float16) and softmax(x.half(), -1) would
+    share a key. Reusing the first kernel skips tmp0.to(torch.float16)
+    in the second, giving [0.73, 0.27] instead of [0.5, 0.5].
+    """
+
+    inner: Callable[[torch.Tensor, torch.dtype], object] | None
+
+    def __call__(self, a: torch.Tensor, dtype: torch.dtype) -> object:
+        if self.inner is not None:
+            result = self.inner(a, dtype)
+            if result is not NotImplemented:
+                return result
+        if (
+            config.cuda_backend != "helion"
+            or a.device.type != "cuda"
+            or not a.dtype.is_floating_point
+            or dtype not in (torch.bfloat16, torch.float16)
+            or (
+                config.use_joint_graph_passes
+                and any(
+                    isinstance(p, ExplicitCasts)
+                    for p in get_custom_graph_passes(config.joint_custom_pre_pass)
+                )
+            )
+            or (mode := get_proxy_mode()) is None
+        ):
+            return NotImplemented
+        # Trace the original prim without re-entering this decomposition.
+        with mode.enable_decompositions({}):
+            result = _CONVERT(a, dtype)
+        proxy = fetch_object_proxy(mode.tracer, result)
+        if not isinstance(proxy, torch.Tensor):
+            ExplicitCasts.mark([proxy.proxy.node])
+        return result
+
+
 def is_explicit_copy(node: torch.fx.Node) -> bool:
     """A downcast using _to_copy while Inductor rewrites the graph."""
     return (
@@ -186,7 +241,16 @@ def restore_conversions(graph: torch.fx.Graph, *, direct: bool = False) -> None:
 
 
 def register_explicit_casts() -> None:
-    """Append to the user's joint passes. A later option can replace these."""
+    """Register the joint pass and its tracing fallback for Helion CUDA."""
+    # A stock compile before import may already have cached a copy.
+    # Don't take the snapshot early: other decompositions can still register.
+    tables = [decomposition.decompositions]
+    if decomposition.fast_random_decomps.cache_info().currsize:
+        tables.append(decomposition.fast_random_decomps())
+    for table in tables:
+        current = table.get(_CONVERT)
+        if not isinstance(current, _TraceConversion):
+            table[_CONVERT] = _TraceConversion(current)
     passes = get_custom_graph_passes(config.joint_custom_pre_pass)
     if not any(isinstance(p, ExplicitCasts) for p in passes):
         config.joint_custom_pre_pass = [*passes, ExplicitCasts()]
