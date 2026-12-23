@@ -510,6 +510,63 @@ def test_sum_cute_selects_only_measured_inputs() -> None:
     assert select(sample((1, shape[1]))) is None
 
 
+def _gb300_tensor(
+    shape: tuple[int, ...],
+    columns: bool = False,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        device=torch.device("cuda"),
+        is_cuda=True,
+        dtype=dtype,
+        ndim=len(shape),
+        shape=shape,
+        size=lambda dim: shape[dim],
+        data_ptr=lambda: 4096,
+        is_contiguous=lambda: not columns,
+        mT=SimpleNamespace(is_contiguous=lambda: columns),
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", ["addmv_cute", "chunk_bmm_cute"])
+def test_addmv_and_chunk_bmm_presets(name: str) -> None:
+    runner = _import_pretuned_runner()
+    assert runner.KERNELS.count(name) == 1
+    assert runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    module = _import_pretuned_kernel_module(name)
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        if name == "addmv_cute":
+            select = table.autotune_addmv_cute
+            for m, k in module.SHAPES:
+                bias, a, v = (
+                    _gb300_tensor(s, dtype=torch.float32) for s in ((m,), (m, k), (k,))
+                )
+                assert select(bias, a, v) == table._CONFIGS[m, k]
+                assert select(bias, a, a) is None
+                v.data_ptr = lambda: 4112
+                assert select(bias, a, v) is None
+        else:
+            assert module._product.fn is import_example("bmm").bmm.fn
+            product = table.autotune_chunk_bmm_cute
+            mask = table.autotune_zero_between_segments
+            for batch, tokens, width, k in module.SHAPES:
+                size = batch * tokens // width
+                a = _gb300_tensor((size, width, k))
+                b = _gb300_tensor((size, k, width), columns=True)
+                assert product(a, b) == table._PRODUCT[size, width]
+                assert product(a, _gb300_tensor(b.shape)) is None
+                values = _gb300_tensor((size, width, width))
+                ids = _gb300_tensor((size, width), dtype=torch.int32)
+                assert mask(values, ids) == table._MASK[size, width]
+                assert mask(values, a) is None
+                ids.data_ptr = lambda: 4112
+                assert mask(values, ids) is None
+
+
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 @pytest.mark.parametrize("name", ["addmm_cute", "baddbmm_cute"])
@@ -518,19 +575,7 @@ def test_residual_matrix_presets_match_measured_layouts(name: str) -> None:
     assert runner.KERNELS.count(name) == 1
     assert runner._supported_hardware(name) == {"gb300"}
     table = _import_pretuned_heuristic(name, "sm103")
-
-    def sample(shape: tuple[int, ...], columns: bool = False) -> SimpleNamespace:
-        return SimpleNamespace(
-            device=torch.device("cuda"),
-            is_cuda=True,
-            dtype=torch.bfloat16,
-            ndim=len(shape),
-            shape=shape,
-            size=lambda dim: shape[dim],
-            data_ptr=lambda: 4096,
-            is_contiguous=lambda: not columns,
-            mT=SimpleNamespace(is_contiguous=lambda: columns),
-        )
+    sample = _gb300_tensor
 
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
         if name == "addmm_cute":
@@ -3341,6 +3386,53 @@ class TestPretunedCuteCodegen(TestCase):
 
     def test_matmul_cute(self) -> None:
         self._check_matrix_presets("matmul_cute", remaining=False)
+
+    def test_addmv_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("addmv_cute")
+        table = _import_pretuned_heuristic("addmv_cute", "sm103")
+        for shape in module.SHAPES:
+            args = module.inputs(*shape)
+            for x in args:
+                x.random_(-2, 3)
+            actual = module.addmv_cute(*args)
+            torch.testing.assert_close(actual, torch.addmv(*args), atol=0, rtol=0)
+            bound = module.addmv_cute.bind(args)
+            expected = helion.Config.from_dict(table._CONFIGS[shape])
+            self.assertEqual(
+                bound._config, bound.config_spec.normalized_config(expected)
+            )
+
+    def test_chunk_bmm_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("chunk_bmm_cute")
+        table = _import_pretuned_heuristic("chunk_bmm_cute", "sm103")
+        for shape in module.SHAPES:
+            a, b, ids = module.inputs(*shape)
+            # One sequence in the first batch item, several in the rest.
+            ids[0].zero_()
+            a.random_(-2, 3)
+            b.random_(-2, 3)
+            width, k = shape[-2:]
+            lhs, rhs = a.view(-1, width, k), b.view(-1, width, k).mT
+            with patch.object(
+                module._example_kernel,
+                "default_autotuner_fn",
+                side_effect=AssertionError("the chunk BMM product started a search"),
+            ):
+                actual = module.chunk_bmm_cute(a, b, ids)
+            expected = module.reference(a, b, ids)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            key = (lhs.size(0), width)
+            product = module._product.bind((lhs, rhs))
+            self.assertEqual(
+                product._config, helion.Config.from_dict(table._PRODUCT[key])
+            )
+            mask = module.zero_between_segments.bind(
+                (actual.view(-1, width, width), ids.view(-1, width))
+            )
+            config = helion.Config.from_dict(table._MASK[key])
+            self.assertEqual(mask._config, mask.config_spec.normalized_config(config))
 
     def test_residual_matrix_presets(self) -> None:
         _require_table_gpu(self, "sm103")

@@ -74,6 +74,8 @@ pretuned_kernels/
 ├── bmm_cute/                         # GB300 BF16 batch matrix multiplication from examples/bmm.py
 ├── addmm_cute/                       # GB300 BF16 matrix multiplication with a residual
 ├── baddbmm_cute/                     # GB300 BF16 batched matrix multiplication with a residual
+├── addmv_cute/                       # GB300 FP32 matrix-vector product with a bias
+├── chunk_bmm_cute/                   # GB300 BF16 batched products with a sequence mask
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -154,6 +156,8 @@ discovery files.
 | `bmm_cute` | Four [GB300 BF16 batched products](bmm_cute/bmm_cute.py), including both 16-way layouts | PyTorch, Inductor and Quack when installed |
 | `addmm_cute` | [GB300 BF16 addmm](addmm_cute/addmm_cute.py) at 4096 × 4096 × 4096 with a full residual, contiguous or transposed right input | PyTorch, Inductor and Quack when installed |
 | `baddbmm_cute` | [GB300 batched addmm](baddbmm_cute/baddbmm_cute.py) with 16 BF16 products at widths 1024 and 2048, rounding once after the residual | PyTorch, Inductor and Quack when installed |
+| `addmv_cute` | [FP32 matrix-vector product plus bias](addmv_cute/addmv_cute.py) at 4096 × 4096 and 1024 × 65536 (GB300) | PyTorch, default and tuned Inductor |
+| `chunk_bmm_cute` | [BF16 sequence-masked product](chunk_bmm_cute/chunk_bmm_cute.py) over full chunks of 128 and 256 tokens (GB300). Times both the product from `examples/bmm.py` and the mask | PyTorch, default and tuned Inductor |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |
