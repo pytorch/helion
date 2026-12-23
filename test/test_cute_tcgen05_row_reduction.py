@@ -44,6 +44,10 @@ from helion._testing.cute_row_reduction import mm_row_stats
 from helion._testing.cute_row_reduction import mm_rowsum
 from helion._testing.cute_row_reduction import mm_rowsum_then_relu
 from helion._testing.cute_row_reduction import partials
+from helion._testing.search_harness import skip_accuracy_baseline
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.logger import AutotuningLogger
+from helion.autotuner.metrics import AutotuneMetrics
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -423,6 +427,36 @@ def test_the_aligned_n_tile_takes_only_partials_of_its_physical_tiles() -> None:
     assert f"// cutlass.Int32(192)) * {stride}" in store
     # (the launch sizes ``part`` from the same projected block size)
     assert re.search(r"^_BLOCK_SIZE_\d+ = 192$", code, re.MULTILINE)
+
+
+def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> None:
+    args = matmul_args(1024, 1024, 512, device=CPU_DEVICE)
+    bound = mm_rowsum_into_its_own_partials._bind_isolated(args)
+    with skip_accuracy_baseline():
+        provider = LocalBenchmarkProvider(
+            bound,
+            bound.settings,
+            bound.config_spec,
+            args,
+            AutotuningLogger(bound.settings),
+            AutotuneMetrics(),
+        )
+    try:
+        # Both search blocks are 256. The host allocates four columns for
+        # one and six for the other, using the physical width in cdiv.
+        ordinary = aligned_n_bf16_config(tcgen05_tile_n=0, tcgen05_ab_stages=4)
+        narrow = aligned_n_bf16_config(tcgen05_tile_n=192, tcgen05_ab_stages=6)
+        assert provider._output_shape_key(ordinary) == (256,)
+        assert provider._output_shape_key(narrow) == (192,)
+        provider._last_baseline_config = bound.config_spec.default_config()
+        assert provider._shape_matched_baseline_templates(narrow)
+        for base, target, width in ((ordinary, narrow, 192), (narrow, ordinary, 256)):
+            matched = provider._config_with_output_block_sizes(base, target)
+            assert matched is not None
+            assert provider._output_shape_key(matched) == (width,)
+            assert f"block_n = {width}\n" in bound.to_code(matched)
+    finally:
+        provider.cleanup()
 
 
 def test_the_pair_hand_off_is_charged_on_the_128_row_pair_only() -> None:

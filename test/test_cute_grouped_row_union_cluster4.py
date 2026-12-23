@@ -112,6 +112,11 @@ def test_ordinary_profile_and_original_allocation(case):
     with bound.env:
         projected = bound.env.backend.codegen_config(config)
     assert projected.block_sizes == [80, 256, 64]
+    widths, settings = bound.env.backend.output_block_sizes(
+        bound.config_spec, config, (0,)
+    )
+    assert widths == projected.block_sizes
+    assert settings[SCHEDULE_KEY] == TRANSPOSED_SCHEDULE
     assert config.block_sizes == [128, 64, 128]
     assert source.count("StaticPersistentTileScheduler.create(") == 3
     assert "tcgen05_work_tile_smem" not in source

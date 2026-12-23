@@ -2033,16 +2033,38 @@ class CuteBackend(Backend):
     def codegen_config(self, config: Config) -> Config:
         from ..compile_environment import CompileEnvironment
         from .pdl_ops import has_explicit_pdl
-        from .tcgen05_config import facts
 
         if has_explicit_pdl():
             # Explicit markers own the launch and release placement. Project
             # away automatic PDL for every ordinary/specialized body renderer.
             config = type(config).from_dict({**config.config, "cute_pdl": False})
-        state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+        return self._project_tiles(CompileEnvironment.current().config_spec, config)
+
+    @staticmethod
+    def _project_tiles(spec: ConfigSpec, config: Config) -> Config:
+        from .tcgen05_config import facts
+
+        state = spec.tcgen05
         return facts.project_dense_aligned_n_codegen(
             state, facts.project_row_union_codegen(state, config)
         )
+
+    def output_block_sizes(
+        self, spec: ConfigSpec, config: Config, indices: tuple[int, ...]
+    ) -> tuple[list[int], dict[str, object]]:
+        from .dense_aligned_n import SWAP_AB_KEY
+        from .dense_aligned_n import TILE_N_KEY
+        from .grouped_row_union import CONFIG_KEY
+        from .grouped_row_union import SCHEDULE_KEY
+
+        # A returned tensor sized with cdiv(n, block_n) uses the physical
+        # width. At n=1024, a 256 block with tcgen05_tile_n=192 produces
+        # six columns, while the unprojected block produces four.
+        physical = self._project_tiles(spec, config)
+        if all(physical.block_sizes[i] == config.block_sizes[i] for i in indices):
+            return config.block_sizes, {}
+        keys = (TILE_N_KEY, SWAP_AB_KEY, CONFIG_KEY, SCHEDULE_KEY)
+        return physical.block_sizes, {k: config[k] for k in keys if k in config}
 
     # Bump when config_value_priors() changes its candidate distribution.
     config_value_priors_version = 4

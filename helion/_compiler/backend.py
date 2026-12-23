@@ -1096,6 +1096,13 @@ class Backend(abc.ABC):
         """Resolve a backend-owned physical schedule without mutating search input."""
         return config
 
+    def output_block_sizes(
+        self, spec: ConfigSpec, config: Config, indices: tuple[int, ...]
+    ) -> tuple[list[int], dict[str, object]]:
+        """Physical block sizes and the backend settings a baseline must
+        inherit to reproduce those at the returned tensor's shape axes."""
+        return config.block_sizes, {}
+
     def config_value_priors(self, config_spec: ConfigSpec) -> dict[str, ValuePrior]:
         """Per-config-key priors that bias the autotuner's random exploration.
 
