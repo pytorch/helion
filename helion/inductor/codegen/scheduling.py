@@ -313,15 +313,35 @@ class HelionScheduling(SIMDScheduling):
         corrections (it no longer knows the index is non-negative), and the
         backend does not see that consecutive tile_x are consecutive addresses,
         so its loads do not vectorize. A schedule with a matmul keeps
-        Inductor's tiling except to restore unit matrix axes (dot_layouts())."""
+        Inductor's tiling unless it dropped a unit axis (dot_layouts()) or
+        loop merging flattened the matrix axes."""
         inductor_tiling, scores = super().get_tiling_and_scores(
             node_schedule, numel, reduction_numel, coalesce_analysis
         )
         for node in node_schedule:
             if isinstance(node, BaseSchedulerNode) and (layouts := dot_layouts(node)):
-                ((_, shape),) = layouts
+                ((rows_on_x, shape),) = layouts
                 if shape:
                     return cls.create_tiling(shape, [reduction_numel]), scores
+                if not isinstance(node, SchedulerNode):
+                    return inductor_tiling, scores
+                # When neither operand varies over M or N, Inductor can
+                # merge both axes. In a 1-D loop the dot still emits
+                #     tmp3 = tmp2.expand(tile_y, tile_r)
+                # with no tile_y. Restore the axes from the dot's output.
+                ranges, _ = node.get_ranges()
+                *batch, m, n = cast("ComputedBuffer", node.node).get_size()
+                # Keep [B*M, N] @ a shared weight a 2-D dot. Only
+                # [M*N], [B, M*N] or [B*M*N] lost a matrix axis.
+                if len(ranges) == 1 or (len(ranges) == 2 and batch == [ranges[0]]):
+                    if rows_on_x:
+                        m, n = n, m
+                    size = [b for b in batch if b != 1] + [m, n]
+                    tiling = cls.create_tiling(size, [reduction_numel])
+                    if cls.tiling_is_compatible(
+                        node_schedule, numel, reduction_numel, tiling
+                    ):
+                        return tiling, scores
                 return inductor_tiling, scores
         if dims := natural_tiling(node_schedule, numel, reduction_numel):
             tiling = cls.create_tiling(*dims)

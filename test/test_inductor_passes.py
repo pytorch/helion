@@ -2218,6 +2218,44 @@ class TestMatmulFusion(TestCase):
 
 
 class TestMatmulPlan(TestCase):
+    @skipUnlessBackends(["cute"])
+    def test_merged_matmul_axes(self):
+        def check(fn, *batch):
+            a = cuda_tensor(*batch, 128, 256, dtype=torch.bfloat16)
+            b = cuda_tensor(*batch, 256, 384, dtype=torch.bfloat16)
+            (source,) = helion_sources(fn, a, b)
+            return source
+
+        source = check(lambda a, b: torch.ones_like(a) @ torch.ones_like(b))
+        self.assertIn("for tile_y, tile_x in hl.tile([128, 384]):", source)
+        self.assertIn(".expand(tile_y, tile_r)", source)
+        self.assertIn(".expand(tile_r, tile_x)", source)
+
+        # Only the batch and K vary. Keep the batch separate from M and N.
+        def batched(a, b):
+            return torch.bmm(a[:, :1].expand_as(a), b[:, :, :1].expand_as(b))
+
+        source = check(batched, 3)
+        self.assertIn("for tile_z, tile_y, tile_x in hl.tile([3, 128, 384]):", source)
+        self.assertIn("torch.baddbmm(", source)
+
+        # Batch can merge with M when every batch reads the same B.
+        # That product already has two matrix axes, even when transposed.
+        a = cuda_tensor(4, 128, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 384, dtype=torch.bfloat16)
+        (source,) = helion_sources(
+            lambda a, b: torch.bmm(a, b.expand(4, 256, 384)), a, b
+        )
+        self.assertIn("hl.tile([512, 384])", source)
+        self.assertIn("torch.addmm(", source)
+
+        a = cuda_tensor(1, 1, 64, dtype=torch.bfloat16).expand(64, 256, 64)
+        w = cuda_tensor(1, 1000, 64, dtype=torch.bfloat16)
+        with patch.object(HelionChoices, "transpose_bmm", return_value=True):
+            (source,) = helion_sources(torch.bmm, a, w.mT.expand(64, 64, 1000))
+        self.assertIn("hl.tile([1000, 16384])", source)
+        self.assertIn("torch.addmm(", source)
+
     def test_broadcast_operand_is_not_staged(self):
         # A K-major operand expanded along N (a 0 stride) is read as it is, as
         # the CuTe host staging leaves it: an aligned copy would write every
