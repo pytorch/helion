@@ -13,6 +13,7 @@ The GPU side is ``test_cute_tcgen05_row_reduction_gpu``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import re
 from typing import TYPE_CHECKING
@@ -429,8 +430,11 @@ def test_the_aligned_n_tile_takes_only_partials_of_its_physical_tiles() -> None:
     assert re.search(r"^_BLOCK_SIZE_\d+ = 192$", code, re.MULTILINE)
 
 
-def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> None:
-    args = matmul_args(1024, 1024, 512, device=CPU_DEVICE)
+@contextmanager
+def _rowsum_provider(
+    n: int, k: int
+) -> Iterator[tuple[BoundKernel, LocalBenchmarkProvider]]:
+    args = matmul_args(n, n, k, device=CPU_DEVICE)
     bound = mm_rowsum_into_its_own_partials._bind_isolated(args)
     with skip_accuracy_baseline():
         provider = LocalBenchmarkProvider(
@@ -442,6 +446,13 @@ def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> Non
             AutotuneMetrics(),
         )
     try:
+        yield bound, provider
+    finally:
+        provider.cleanup()
+
+
+def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> None:
+    with _rowsum_provider(1024, 512) as (bound, provider):
         # Both search blocks are 256. The host allocates four columns for
         # one and six for the other, using the physical width in cdiv.
         ordinary = aligned_n_bf16_config(tcgen05_tile_n=0, tcgen05_ab_stages=4)
@@ -455,8 +466,23 @@ def test_baseline_matches_the_physical_columns_of_the_returned_partials() -> Non
             assert matched is not None
             assert provider._output_shape_key(matched) == (width,)
             assert f"block_n = {width}\n" in bound.to_code(matched)
-    finally:
-        provider.cleanup()
+
+
+def test_narrow_partials_when_the_reference_tile_cannot_be_resized() -> None:
+    with _rowsum_provider(4096, 4096) as (bound, provider):
+        # Search repair maps the primary's two-CTA schedule back to 256x256.
+        # The reference can still use a 128-row tile with a narrower N.
+        provider._last_baseline_config = bound.config_spec.default_config()
+        seeds = {
+            provider._baseline_config_key(s)
+            for s in bound.config_spec.autotune_seed_configs()
+        }
+        for width in (16, 64, 128):
+            target = helion.Config(block_sizes=[width, 128, 16])
+            (matched,) = provider._shape_matched_baseline_templates(target)
+            assert matched.block_sizes[-1] == 64
+            assert provider._baseline_config_key(matched) not in seeds
+            assert f"block_n = {width}\n" in bound.to_code(matched)
 
 
 def test_the_pair_hand_off_is_charged_on_the_128_row_pair_only() -> None:

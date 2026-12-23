@@ -1103,6 +1103,12 @@ class Backend(abc.ABC):
         inherit to reproduce those at the returned tensor's shape axes."""
         return config.block_sizes, {}
 
+    def unpin_reference_tiles(
+        self, spec: ConfigSpec, reference: Config
+    ) -> Config | None:
+        """An alternative reference template if a schedule pins the output tile."""
+        return None
+
     def config_value_priors(self, config_spec: ConfigSpec) -> dict[str, ValuePrior]:
         """Per-config-key priors that bias the autotuner's random exploration.
 

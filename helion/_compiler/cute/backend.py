@@ -2066,6 +2066,26 @@ class CuteBackend(Backend):
         keys = (TILE_N_KEY, SWAP_AB_KEY, CONFIG_KEY, SCHEDULE_KEY)
         return physical.block_sizes, {k: config[k] for k in keys if k in config}
 
+    def unpin_reference_tiles(
+        self, spec: ConfigSpec, reference: Config
+    ) -> Config | None:
+        from .tcgen05_config.knobs import CUTE_TCGEN05_OPTION_KEYS
+
+        # Repair can turn block_n=64 back into block_n=256. Then
+        # part = empty([m, cdiv(4096, block_n)])
+        # has 16 columns where the candidate has 64. Recompute the MMA
+        # schedule for the resized blocks, keeping the reference's other
+        # settings, including user tunables.
+        if not spec.tcgen05.search_enabled:
+            return None
+        return type(reference).from_dict(
+            {
+                k: v
+                for k, v in reference.config.items()
+                if k not in CUTE_TCGEN05_OPTION_KEYS
+            }
+        )
+
     # Bump when config_value_priors() changes its candidate distribution.
     config_value_priors_version = 4
     pure_scalar_helpers = PURE_HELPERS

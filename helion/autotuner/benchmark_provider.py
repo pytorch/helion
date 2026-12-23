@@ -3587,11 +3587,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _shape_matched_baseline_templates(self, config: Config) -> list[Config]:
         """Deduplicated, normalized baseline templates for ``config``'s output
         shape, preferring the primary baseline's template (preserving promoted
-        execution-default arithmetic) over ``autotune_reference_config()``."""
+        execution-default arithmetic) over ``autotune_reference_config()``.
+        If neither can take the requested widths, let the backend release
+        the reference's tile constraints before retrying it."""
         raw_templates: list[Config] = []
         if self._last_baseline_config is not None:
             raw_templates.append(self._last_baseline_config)
-        raw_templates.append(self.config_spec.autotune_reference_config())
+        reference = self.config_spec.autotune_reference_config()
+        raw_templates.append(reference)
 
         candidates: list[Config] = []
         seen_cfg_keys: set[object] = set()
@@ -3604,6 +3607,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 continue
             seen_cfg_keys.add(cfg_key)
             candidates.append(ref_cfg)
+        if not candidates:
+            template = self.config_spec.backend.unpin_reference_tiles(
+                self.config_spec, reference
+            )
+            if template is not None:
+                ref_cfg = self._config_with_output_block_sizes(template, config)
+                if ref_cfg is not None:
+                    candidates.append(ref_cfg)
         return candidates
 
     def _record_shape_matched_baseline_failure(
