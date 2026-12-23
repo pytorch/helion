@@ -1,27 +1,27 @@
-"""The post-grad passes helion.inductor adds to Inductor's, for cuda_backend
-"helion": a rewrite of its own (split_cat_reductions()), and, before PyTorch
-2.17, one that Inductor's own passes keep to Triton, which Helion kernels can
-take too."""
+"""Helion's post-grad passes for Inductor. Split cat reductions, preserve
+output view layouts for CuTe matmul epilogues and, before PyTorch 2.17,
+apply the online softmax rewrite Inductor only enables for Triton."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
+import torch
 from torch._inductor import config as inductor_config
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.custom_graph_pass import get_hash_for_files
+from torch._inductor.fx_passes.reinplace import _get_view_base
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 
+from .. import config
 from ..lowering.softmax_division import ieee_division
 from ..support import ONLINE_SOFTMAX
 from ..support import emulate_half_erf
+from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
+from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
 from .online_softmax import online_softmax_patterns
-
-if TYPE_CHECKING:
-    import torch
 
 
 class HelionPostGradPrePass(CustomGraphPass):
@@ -77,10 +77,69 @@ def register_pre_pass() -> None:
         inductor_config.post_grad_custom_pre_pass = [*passes, HelionPostGradPrePass()]
 
 
+def reads_matmul(node: torch.fx.Node) -> bool:
+    """Whether a pointwise expression reads a product through views."""
+    aten = torch.ops.aten
+    pending = list(node.all_input_nodes)
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        base = _get_view_base(pending.pop())
+        if base in seen:
+            continue
+        seen.add(base)
+        if isinstance(
+            base.target, torch._ops.OpOverload
+        ) and base.target.overloadpacket in (
+            aten.mm,
+            aten.bmm,
+            aten.addmm,
+            aten.baddbmm,
+        ):
+            return True
+        if pointwise(base):
+            pending.extend(base.all_input_nodes)
+    return False
+
+
+def preserve_matmul_output_strides(graph: torch.fx.Graph) -> None:
+    """Let the epilogue write directly to its output view's storage.
+
+    For y = (a @ b).T + c.T, return y.T, y.sum(0), letting lowering
+    choose a contiguous y can give the product two stores of the same
+    values, out0[tile_y, tile_x] = v and out1[tile_y, tile_x] = v,
+    to buffers with opposite strides. Give y its FX stride order
+    before lowering y.T. Both users can then read the same buffer.
+
+    For contiguous h = baddbmm(bias, a, b) + r, returning h.squeeze(0)
+    with h.float().var(-1) can inline both adds into the reduction.
+    Realizing h before its users lets the scheduler place the adds
+    in the dot and the reduction read h directly.
+    """
+    for out in graph.output_node().all_input_nodes:
+        source = _get_view_base(out)
+        if (
+            source is not out
+            and pointwise(source)
+            and isinstance(value := source.meta.get("val"), torch.Tensor)
+            and value.device.type == "cuda"
+            and all(isinstance(d, int) for d in (*value.shape, *value.stride()))
+            and isinstance(result := out.meta.get("val"), torch.Tensor)
+            and all(isinstance(d, int) for d in (*result.shape, *result.stride()))
+            # Only constrain layout for a view of the whole result.
+            and result.numel() == value.numel()
+            and is_non_overlapping_and_dense_or_false(result)
+            and (not value.is_contiguous() or len(source.users) > 1)
+            and is_non_overlapping_and_dense_or_false(value)
+            and reads_matmul(source)
+        ):
+            source.meta["inductor_realize_to_strides"] = True
+
+
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
-    before it (`inner`). With cuda_backend "helion" before PyTorch 2.17 it
+    before it (`inner`). For CuTe it sets the stride hint on matmul
+    epilogues. With cuda_backend "helion" before PyTorch 2.17 it
     rewrites softmax to online softmax, as Inductor does for Triton:
     torch.softmax(x, -1) is then one pass over each row for the max and the
     sum of exps (online_softmax_reduce), and one that writes
@@ -94,6 +153,15 @@ class HelionPostGradPass(CustomGraphModulePass):
     def __call__(self, gm: torch.fx.GraphModule) -> None:
         if self.inner is not None:
             self.inner(gm)
+        # Choosing where to store the base also changes which kernel
+        # computes the epilogue. Only CuTe has been measured for this
+        # tradeoff between dot tile choices and an extra matrix store.
+        if (
+            inductor_config.cuda_backend == "helion"
+            and config.backend == "cute"
+            and native_matmul_enabled()
+        ):
+            preserve_matmul_output_strides(gm.graph)
         # As Inductor applies its replacements, under pattern_matcher.
         if (
             ONLINE_SOFTMAX is None
@@ -106,9 +174,9 @@ class HelionPostGradPass(CustomGraphModulePass):
             gm.recompile()
 
     def uuid(self) -> object:
-        # Inductor's FX graph cache key holds it, with cuda_backend,
-        # online_softmax and pattern_matcher, which __call__ reads. None, which
-        # asks to skip caching, stays None.
+        # Inductor's FX graph cache key includes both Inductor's and
+        # Helion's registered config options read by __call__. None,
+        # which asks to skip caching, stays None.
         inner = None
         if self.inner is not None and (inner := self.inner.uuid()) is None:
             return None

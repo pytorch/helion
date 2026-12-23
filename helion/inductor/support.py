@@ -60,6 +60,18 @@ def numerics_modes() -> list[str]:
     ]
 
 
+def native_matmul_enabled() -> bool:
+    """Shared precision policy for graph rewrites and dot lowering."""
+    # Under emulate_precision_casts the product is cuBLAS's (eager's
+    # own mm), as with stock Inductor, whose native matmul is off:
+    # a dot would sum K in another order.
+    return (
+        helion_config.native_matmul
+        and not numerics_modes()
+        and not config.emulate_precision_casts
+    )
+
+
 def emulate_half_erf() -> bool:
     """Whether an FP16 erf may use the single-rounding CuTe lowering.
 
