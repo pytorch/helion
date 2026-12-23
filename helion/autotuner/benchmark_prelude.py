@@ -627,18 +627,37 @@ class BenchmarkPrelude:
             return None
         return hashlib.sha256(repr(parts).encode()).hexdigest()
 
-    def save(self, path: str) -> None:
+    def save(self, path: str, *, search_args: Sequence[object] | None = None) -> None:
         """Write the prelude for the benchmark worker (``load_prelude``): the
         steps' functions as the worker loads a candidate's, and one tree of
         all arguments, so tensors that share storage across the steps and
         the timed call still share it there. Raises ``PreludeUnsupported``
         when a function or an argument cannot cross."""
         trees = [list(self.args), *(list(step.args) for step in self.steps)]
+        # In `ws = dot(a, b); fold(ws, out)`, the worker needs a
+        # PreludeOutput for ws so every replay reads the dot it just ran.
+        # The tuner must bind fold to the actual ws: a PreludeOutput
+        # cannot be subscripted by ws[tile_x, :]. Save the binding in the
+        # same tree to preserve aliases, only when a tensor was replaced.
+        has_search_args = (
+            search_args is not None
+            and bool(self.steps)
+            and any(
+                isinstance(leaf, PreludeOutput) for leaf in tree_flatten(self.args)[0]
+            )
+        )
+        if has_search_args:
+            assert search_args is not None
+            trees.append(list(search_args))
         try:
             specs = [_serialize_compiled_fn(step.fn) for step in self.steps]
             portable = _make_portable_args(trees)
             save_tensor_tree(
-                {"functions": specs, "args": trees if portable is None else portable},
+                {
+                    "functions": specs,
+                    "args": trees if portable is None else portable,
+                    "has_search_args": has_search_args,
+                },
                 path,
             )
         except Exception as error:
@@ -659,16 +678,27 @@ def read_prelude(path: str) -> BenchmarkPrelude:
     and shared storage. The file is a trusted temporary artifact of the
     parent process, as the kernel arguments are
     (``kernel_args.load_trusted_kernel_args``)."""
+    return read_prelude_and_args(path)[0]
+
+
+def read_prelude_and_args(
+    path: str,
+) -> tuple[BenchmarkPrelude, tuple[object, ...]]:
+    """The prelude to replay and the arguments to bind in the tuner."""
     payload = torch.load(path, weights_only=False)
     trees = cast("list[list[object]]", resolve_portable_args(payload["args"]))
     functions = [_load_compiled_fn(spec) for spec in payload["functions"]]
-    return BenchmarkPrelude(
+    search_args = (
+        tuple(trees.pop()) if payload.get("has_search_args") else tuple(trees[0])
+    )
+    prelude = BenchmarkPrelude(
         tuple(
             PreludeStep(fn, tuple(args))
             for fn, args in zip(functions, trees[1:], strict=True)
         ),
         tuple(trees[0]),
     )
+    return prelude, search_args
 
 
 @functools.cache
