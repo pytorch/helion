@@ -132,6 +132,7 @@ from .logger import restored_from_worker
 from .logger import runtime_error_message
 from .precompile_future import PrecompileContext
 from .precompile_future import PrecompileFuture
+from .precompile_future import PrecompileStartError
 from .precompile_future import _detach_error
 from .precompile_future import _ExtractedLaunchArgs
 from .precompile_future import _serialize_compiled_fn
@@ -2714,7 +2715,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         not read (either may hide such a crash) fails the attempt with
         ``_BaselineAttemptError``; one that finished, failed with an error
         it reported (the attempt's run reports the failure as it always has)
-        or could not start leaves the attempt as without a pool
+        or whose start the system refused leaves the attempt as without a pool
         (``autotune_precompile`` off, or a backend such as CuTe without one).
 
         The ranks of a distributed search fail an attempt alike, so all back
@@ -2845,22 +2846,30 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         could not be read here, or when it reported an unrecoverable runtime
         error (a spawned child runs the kernel, on its own device context);
         and the error a precompile that failed reported, both None when it
-        finished or could not start.  The precompile reports no failure itself
+        finished or the system refused its start (any other error of the
+        start is raised).  The precompile reports no failure itself
         (``report_failures``): the attempt's run that follows reports it,
         once.  An unrecoverable runtime error from the host code a fork
         precompile runs in this process is raised, as for a candidate."""
         future = self._create_precompile_future(config, fn, baseline=True)
         try:
-            future.start()
-        except OSError as e:
+            # (started by the call, which ends the worker when it is
+            # interrupted)
+            future()
+        except PrecompileStartError as e:
+            if not e.refused:
+                raise
+            # (the start's own error: an exception that a signal handler
+            # raised in the wait, whatever its type, is the caller's)
             # The system refused the process (a fork without memory or
-            # process slots): the attempt compiles without the deadline.
+            # process slots), to this process or to the worker's
+            # supervisor, which is known only when the future is waited
+            # for: the attempt compiles without the deadline.
             self.log.debug(
                 f"The accuracy baseline's precompile of {config!r} could not "
                 f"start ({e}); compiling it in-process"
             )
             return None, None
-        future()
         if future.failure_reason == "timeout":
             return _BaselineAttemptError(
                 f"{future.failure_error()}, killed after {future.elapsed:.1f}s",

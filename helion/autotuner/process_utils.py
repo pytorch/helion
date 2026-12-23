@@ -1540,6 +1540,11 @@ class WorkerGroup:
         follow this one, so a step that raises (an interrupt, a signal
         handler's exception) does not keep the other workers from theirs,
         and a worker that such a step left is let go of in a second pass.
+        That holds for an error raised inside a step, not for one raised
+        between two of them: an interrupt there ends the call with workers
+        that were not let go of, which a second call lets go of and which
+        otherwise end when this process exits (KNOWN_GAPS.md,
+        interrupt-between-the-steps-of-a-teardown-leaves-workers).
         The first error is raised afterwards. Ends with the wait for the
         supervisors that were let go last
         (``release_retired_supervisors``)."""
