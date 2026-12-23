@@ -22,6 +22,7 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
 from torch._inductor.codegen.simd import SIMDKernel
@@ -44,15 +45,18 @@ from torch.utils import _pytree as pytree
 
 from helion._compat import requires_torch_version
 from helion._compiler import backend_registry
+from helion._compiler import inductor_lowering_extra
 from helion._compiler.cute import inductor_plan
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import in_ref_eager_mode
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -82,12 +86,15 @@ from helion.inductor.choices import sums_16bit_reads
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.scheduling import Unsupported
+from helion.inductor.codegen.scheduling import backend_ops
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
+from helion.inductor.lowering.division_modes import DIV_MODES
+from helion.inductor.lowering.division_modes import lowering_of_division_modes
 from helion.inductor.lowering.max_pool_gradient import SCATTER_ADD
 from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
 from helion.inductor.lowering.max_pool_gradient import pool_of
@@ -177,6 +184,20 @@ class TestSourceHash(TestCase):
             "lowering/reduction_order.py",
         }
         self.assertLessEqual(expected, hashed)
+
+    def test_covers_shared_division_lowering(self):
+        # The FX graph cache must miss when a change to the shared floor
+        # algorithm changes the generated kernel, e.g. the cast before floor.
+        shared = pathlib.Path(inductor_lowering_extra.__file__)
+        read_bytes = pathlib.Path.read_bytes
+
+        def changed(path):
+            return read_bytes(path) + (b"# changed" if path == shared else b"")
+
+        with patch.object(pathlib.Path, "read_bytes", changed):
+            self.assertNotEqual(
+                helion_config._hash_sources(), helion_config._source_hash
+            )
 
     def test_covers_backend_rules(self):
         # So does a change to any registered backend's matmul rules
@@ -528,7 +549,7 @@ class TestReductionOrder(TestCase):
         # helion.inductor._register() runs again in tests: a second wrapper
         # would apply a lowering twice, and permute a reduction's input twice,
         # which undoes a swap of two dims.
-        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV]
+        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV, *DIV_MODES]
         before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         register_lowerings()
         after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
@@ -929,6 +950,48 @@ class TestPaddedSoftmax(TestCase):
             with self.subTest(fn.__name__):
                 sources = self.sources(fn, (4, 6, 8), (6, 8))
                 self.assertNotIn("extra_mask", "\n".join(sources))
+
+
+class TestInductorDivisionModes(TestCase):
+    def test_float_floor_takes_out_the_remainder(self):
+        def fn(x, y):
+            return x // y, torch.div(x, 0.1, rounding_mode="floor")
+
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend):
+                x = cuda_tensor(3, 17, dtype=torch.bfloat16).t()
+                y = cuda_tensor(3, dtype=torch.float32)
+                (source,) = helion_sources(fn, x, y, backend=backend)
+                self.assertIn("torch.fmod(", source)
+                self.assertIn("hl._div_rn(", source)
+                self.assertIn("hl._mul_rn(", source)
+
+    def test_tensor_quotient_rounds_before_truncation(self):
+        def fn(x, y):
+            return torch.div(x, y, rounding_mode="trunc")
+
+        x = cuda_tensor(3, 17, dtype=torch.float16).t()
+        y = cuda_tensor(3, dtype=torch.float16)
+        (source,) = helion_sources(fn, x, y)
+        self.assertRegex(
+            source, r"(?s)hl\._div_rn\(.*\.to\(torch\.float16\).*torch\.trunc\("
+        )
+
+    def test_symbolic_operand_declines(self):
+        for fn in (lambda x: x // x.shape[1], lambda x: x.shape[1] // x):
+            mode, size = symbolic_size(4)
+            x = cuda_tensor(8, size, mode=mode)
+            with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+                helion_sources(fn, x, backend="triton")
+
+    def test_other_divisions_go_to_the_replaced_lowering(self):
+        def replaced(a, b, *, rounding_mode):
+            return a, b, rounding_mode
+
+        lowering = lowering_of_division_modes(replaced)
+        for backend, mode in (("triton", "floor"), ("helion", None)):
+            with config.patch(cuda_backend=backend):
+                self.assertEqual(lowering(1, 2, rounding_mode=mode), (1, 2, mode))
 
 
 class TestSoftmaxDivision(TestCase):
@@ -1506,6 +1569,42 @@ class TestSplitKReduction(TestCase):
             matmul.allow_fp16_reduced_precision_reduction = saved
 
 
+@skipUnlessBackends(["cute"])
+class TestIndependentMatmul(TestCase):
+    def test_independent_products_share_left(self):
+        def fn(a, b, c, w):
+            return a @ w.t(), b @ w.t(), c @ w.t()
+
+        xs = [cuda_tensor(2048, 4096, dtype=torch.bfloat16) for _ in range(3)]
+        w = cuda_tensor(4096, 4096, dtype=torch.bfloat16)
+        (source,) = helion_sources(fn, *xs, w)
+        self.assertIn("hl.tile([4096, 2048])", source)
+        lhs = re.findall(r"torch\.addmm\(\w+, (\w+),", source)
+        self.assertEqual(len(lhs), 3)
+        self.assertEqual(len(set(lhs)), 1)
+        self.assertIn("out2[tile_y, tile_x]", source)
+
+    def test_shared_input_keeps_decode_orientation(self):
+        def fn(x, w, u):
+            return x @ w.t(), x @ u.t()
+
+        w = cuda_tensor(14336, 4096, dtype=torch.bfloat16)
+        u = cuda_tensor(14336, 4096, dtype=torch.bfloat16)
+        for m, grid in ((16, [14336, 16]), (64, [64, 14336])):
+            x = cuda_tensor(m, 4096, dtype=torch.bfloat16)
+            (source,) = helion_sources(fn, x, w, u)
+            self.assertIn(f"hl.tile({grid})", source)
+
+    def test_distinct_weight_views(self):
+        def fn(x, w):
+            return x @ w[:4096].t(), x @ w[4096:].t()
+
+        x = cuda_tensor(2048, 4096, dtype=torch.bfloat16)
+        w = cuda_tensor(8192, 4096, dtype=torch.bfloat16)
+        (source,) = helion_sources(fn, x, w)
+        self.assertIn("hl.tile([2048, 4096])", source)
+
+
 class TestPaddedFactoryRdim(TestCase):
     @skipUnlessCuteAvailable("prefers_persistent_padded_reduction() is CuTe's")
     def test_a_broadcast_rdim_keeps_its_loop(self):
@@ -1528,6 +1627,101 @@ class TestPaddedFactoryRdim(TestCase):
         )
         self.assertIn("rdim = hl.zeros([tile_x, 3000]).size(1)", source)
         self.assertNotIn("for tile_r", source)
+
+
+@skipUnlessBackends(["cute"])
+class TestSingletonMatmul(TestCase):
+    def test_private_operands_with_unit_axes(self):
+        def fn(a, b):
+            return a.relu() @ b.abs()
+
+        for batch in ((), (3,)):
+            for m, n in ((1, 128), (128, 1), (1, 1)):
+                with self.subTest(batch=batch, m=m, n=n):
+                    a = cuda_tensor(*batch, m, 256, dtype=torch.bfloat16)
+                    b = cuda_tensor(*batch, 256, n, dtype=torch.bfloat16)
+                    (source,) = helion_sources(fn, a, b)
+                    self.assertIn("torch.relu(", source)
+                    self.assertIn("torch.abs(", source)
+                    self.assertRegex(source, r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+    def test_private_operands_with_unit_k(self):
+        for m, n in ((1, 128), (128, 1), (128, 256), (1, 1)):
+            a = cuda_tensor(m, 1, dtype=torch.bfloat16)
+            b = cuda_tensor(1, n, dtype=torch.bfloat16)
+            for fn in (
+                lambda a, b: a.relu() @ b.abs(),
+                lambda a, b: torch.mm(a.relu(), b.abs(), out_dtype=torch.float32),
+            ):
+                with self.subTest(m=m, n=n, fn=fn):
+                    (source,) = helion_sources(fn, a, b)
+                    self.assertIn("torch.relu(", source)
+                    self.assertIn("torch.abs(", source)
+                    self.assertIn(" * ", source)
+
+    def test_returned_operand_precedes_dot(self):
+        def left(a, b):
+            y = a.relu()
+            return y @ b, y
+
+        def right(a, b):
+            y = b.relu()
+            return a @ y, y
+
+        for batch in ((), (1,), (3,)):
+            for fn, m, n in ((left, 64, 1), (right, 1, 64)):
+                with self.subTest(batch=batch, m=m, n=n):
+                    a = cuda_tensor(*batch, m, 128, dtype=torch.bfloat16)
+                    b = cuda_tensor(*batch, 128, n, dtype=torch.bfloat16)
+                    producer, product = helion_sources(fn, a, b)
+                    self.assertIn("torch.relu(", producer)
+                    self.assertRegex(product, r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
+
+    def test_gemv_keeps_matrix_loads(self):
+        # A [K] load expanded in the kernel hides the layout from simt_gemv.
+        a = cuda_tensor(1, 1024, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 1024, dtype=torch.bfloat16).t()
+        (source,) = helion_sources(torch.mm, a, b)
+        self.assertIn("for tile_y, tile_x in hl.tile([1, 128]):", source)
+        self.assertIn("in0[tile_y, tile_r]", source)
+        self.assertIn("in1[tile_r, tile_x]", source)
+        self.assertIn("torch.addmm(", source)
+        self.assertIn("out0[tile_y, tile_x]", source)
+        self.assertNotIn(".expand(", source)
+
+    def test_bmm_matrix_and_batch_axes(self):
+        for batch, m, n in ((3, 1, 128), (3, 128, 1), (3, 1, 1), (1, 1, 128)):
+            with self.subTest(batch=batch, m=m, n=n):
+                a = cuda_tensor(batch, m, 1024, dtype=torch.bfloat16)
+                b = cuda_tensor(batch, 1024, n, dtype=torch.bfloat16)
+                (source,) = helion_sources(torch.bmm, a, b)
+                dims = [m, n] if batch == 1 else [batch, m, n]
+                self.assertIn(f"hl.tile({dims})", source)
+                self.assertRegex(
+                    source,
+                    r"torch\.(?:addmm|mm)\("
+                    if batch == 1
+                    else r"torch\.(?:baddbmm|bmm)\(",
+                )
+                self.assertNotIn(".expand(", source)
+
+    def test_inner_dimension_one(self):
+        # K=1 leaves a pointwise dot, even inside another dot's operands.
+        a = cuda_tensor(1, 1, dtype=torch.bfloat16)
+        b = cuda_tensor(1, 512, dtype=torch.bfloat16)
+        c = cuda_tensor(512, 256, dtype=torch.bfloat16)
+        (source,) = helion_sources(lambda a, b, c: (a @ b) @ c, a, b, c)
+        self.assertIn(" * ", source)
+        self.assertEqual(source.count("torch.addmm("), 1)
+
+    def test_opposite_vectors(self):
+        # One flat output axis for both products, with different matrix axes.
+        a = cuda_tensor(1, 512, dtype=torch.bfloat16)
+        b = cuda_tensor(512, 256, dtype=torch.bfloat16)
+        sources = helion_sources(lambda a, b: (a @ b, b.t() @ a.t()), a, b)
+        self.assertEqual(len(sources), 2)
+        self.assertIn("hl.tile([1, 256])", "".join(sources))
+        self.assertIn("hl.tile([256, 1])", "".join(sources))
 
 
 class TestTransposeMatmul(TestCase):
@@ -1564,6 +1758,23 @@ class TestTransposeMatmul(TestCase):
             ),
         ):
             return HelionChoices().transpose_matmul(a, b)
+
+    @skipUnlessBackends(["cute"])
+    def test_transposed_dot_and_row_sum(self):
+        def fn(x, w):
+            y = x @ w.T
+            return y, y.float().sum(-1)
+
+        x = cuda_tensor(8192, 1024, dtype=torch.bfloat16)
+        w = cuda_tensor(1024, 1024, dtype=torch.bfloat16)
+        with patch.object(HelionChoices, "transpose_matmul", return_value=True):
+            dot, row = helion_sources(fn, x, w)
+        self.assertIn("for tile_y, tile_x in hl.tile([1024, 8192]):", dot)
+        self.assertIn("in0[tile_y, tile_r]", dot)
+        self.assertIn("in1[tile_r, tile_x]", dot)
+        self.assertIn("out0[tile_y, tile_x]", dot)
+        self.assertIn("for tile_x in hl.tile(8192):", row)
+        self.assertIn("in0[tile_x, :]", row)
 
     def test_skinny_rule_reads_the_offsets(self):
         # b sliced from a graph input: a ReinterpretView at the slice's offset
@@ -1944,7 +2155,187 @@ class TestZeroPadLowering(TestCase):
         self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
 
 
+@skipUnlessBackends(["cute"])
+class TestMatmulFusion(TestCase):
+    def test_product_rounding_before_epilogue(self):
+        def fn(base, wide, a, b, c):
+            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
+            return (y.float() - base).to(a.dtype) @ c
+
+        for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
+            a = cuda_tensor(64, 128, dtype=dtype)
+            b = cuda_tensor(128, 64, dtype=dtype)
+            c = cuda_tensor(64, 64, dtype=dtype)
+            for wide in (False, True):
+                with self.subTest(dtype=dtype, wide=wide):
+                    first, second = helion_sources(
+                        functools.partial(fn, base, wide), a, b, c
+                    )
+                    epilogue = first[first.index("torch.addmm(") : first.index(" - ")]
+                    self.assertEqual(f"acc.to({dtype})" in epilogue, not wide)
+                    self.assertIn("torch.addmm(", second)
+
+    def test_pointwise_between_products(self):
+        a = cuda_tensor(128, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 512, dtype=torch.bfloat16)
+        c = cuda_tensor(512, 384, dtype=torch.bfloat16)
+        first, second = helion_sources(lambda a, b, c: F.gelu(a @ b) @ c, a, b, c)
+        self.assertLess(first.index("torch.addmm("), first.index("torch.erf("))
+        self.assertIn("torch.addmm(", second)
+        self.assertNotIn("torch.erf(", second)
+
+    def test_reduction_before_dot_operand(self):
+        a = cuda_tensor(1, 256, dtype=torch.bfloat16)
+        (src,) = helion_sources(
+            lambda a: (a * a.square().sum(-1, keepdim=True)) @ a.mT, a
+        )
+        self.assertLess(src.index("torch.sum("), src.index("torch.mm("))
+        self.assertNotIn("in1[()]", src)
+
+    def test_dense_input_reuse(self):
+        for m, n, fused in (
+            (256, 512, False),
+            (2048, 128, True),
+            (2048, 512, False),
+            (8192, 512, True),
+            (1024, 1024, False),
+            (8192, 1024, True),
+            (8192, 768, False),
+        ):
+            with self.subTest(m=m, n=n):
+                a = cuda_tensor(m, 4096, dtype=torch.bfloat16)
+                w = cuda_tensor(n, 4096, dtype=torch.bfloat16)
+                kernels = helion_sources(lambda a, w: F.linear(F.gelu(a), w), a, w)
+                self.assertEqual(len(kernels), 1 if fused else 2)
+
+    def test_broadcast_rsqrt_reuse(self):
+        def fn(x, var, w):
+            return (x.float() * torch.rsqrt(var + 1e-5)).to(x.dtype) @ w
+
+        x = cuda_tensor(128, 512, dtype=torch.bfloat16)
+        var = cuda_tensor(128, 1, dtype=torch.float32)
+        for n in (1024, 4096):
+            with self.subTest(n=n):
+                w = cuda_tensor(n, 512, dtype=torch.bfloat16).t()
+                sources = helion_sources(fn, x, var, w)
+                self.assertEqual(len(sources), 1 if n == 1024 else 2)
+                self.assertIn("torch.rsqrt(", sources[0])
+                self.assertIn("torch.addmm(", sources[-1])
+                self.assertEqual("torch.rsqrt(" in sources[-1], n == 1024)
+
+    def test_gelu_reuse_on_either_operand(self):
+        # GELU on A repeats across N, GELU on B across M, even when
+        # linear transposes B. The other operand's abs stays in the dot.
+        for m, n in ((4096, 512), (512, 4096)):
+            a = cuda_tensor(m, 256, dtype=torch.bfloat16)
+            b = cuda_tensor(256, n, dtype=torch.bfloat16)
+            w = cuda_tensor(n, 256, dtype=torch.bfloat16)
+            for fn, rhs, extent in (
+                (lambda a, b: F.gelu(a) @ b.abs(), b, n),
+                (lambda a, b: a.abs() @ F.gelu(b), b, m),
+                (lambda a, w: F.linear(a.abs(), F.gelu(w)), w, m),
+            ):
+                with self.subTest(m=m, n=n, extent=extent, rhs=rhs.shape):
+                    sources = helion_sources(fn, a, rhs)
+                    self.assertEqual(len(sources), 1 if extent == 512 else 2)
+                    self.assertIn("torch.erf(", sources[0])
+                    self.assertIn("torch.abs(", sources[-1])
+                    self.assertIn("torch.addmm(", sources[-1])
+                    if extent == 4096:
+                        self.assertNotIn("torch.erf(", sources[-1])
+
+    def test_two_cheap_operands(self):
+        a = cuda_tensor(4096, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 4096, dtype=torch.bfloat16)
+        (source,) = helion_sources(lambda a, b: a.relu() @ b.abs(), a, b)
+        dot = source.index("torch.addmm(")
+        self.assertLess(source.index("torch.relu("), dot)
+        self.assertLess(source.index("torch.abs("), dot)
+        self.assertNotIn(".expand(", source)
+
+    def test_bmm_scales_over_flattened_heads(self):
+        def fn(x, y, scale):
+            q = (x * scale).transpose(1, 2).flatten(0, 1)
+            k = (y * 0.25).transpose(1, 2).flatten(0, 1)
+            return torch.bmm(q, k.mT)
+
+        scale = cuda_tensor(3, 1, dtype=torch.bfloat16)
+        for m, n in ((128, 256), (1, 256), (128, 1)):
+            with self.subTest(m=m, n=n):
+                x = cuda_tensor(2, m, 3, 64, dtype=torch.bfloat16)
+                y = cuda_tensor(2, n, 3, 64, dtype=torch.bfloat16)
+                (source,) = helion_sources(fn, x, y, scale)
+                self.assertIn("tile_z.index % 3", source)
+                self.assertIn("// 3", source)
+                self.assertRegex(source, r"torch\.(?:baddbmm|bmm)\(")
+
+    def test_bmm_over_flattened_heads(self):
+        def scores(q, k):
+            q = F.gelu(q.transpose(1, 2)).flatten(0, 1)
+            k = (k.transpose(1, 2) * 0.3).flatten(0, 1)
+            return torch.bmm(q, k.mT)
+
+        q = cuda_tensor(2, 128, 3, 64, dtype=torch.float16)
+        k = cuda_tensor(2, 4096, 3, 64, dtype=torch.float16)
+        gelu, dot = helion_sources(scores, q, k)
+        self.assertIn("torch.erf(", gelu)
+        self.assertNotIn("torch.erf(", dot)
+        self.assertIn("0.3", dot)
+        self.assertIn("torch.baddbmm(", dot)
+
+    def test_returned_operand_is_computed_once(self):
+        def fn(a, b):
+            x = a.relu()
+            return x, x @ b
+
+        a = cuda_tensor(128, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 384, dtype=torch.bfloat16)
+        operand, dot = helion_sources(fn, a, b)
+        self.assertIn("hl.tile(32768)", operand)
+        self.assertIn("torch.relu(", operand)
+        self.assertIn("torch.addmm(", dot)
+        self.assertNotIn("torch.relu(", dot)
+
+
 class TestMatmulPlan(TestCase):
+    @skipUnlessBackends(["cute"])
+    def test_merged_matmul_axes(self):
+        def check(fn, *batch):
+            a = cuda_tensor(*batch, 128, 256, dtype=torch.bfloat16)
+            b = cuda_tensor(*batch, 256, 384, dtype=torch.bfloat16)
+            (source,) = helion_sources(fn, a, b)
+            return source
+
+        source = check(lambda a, b: torch.ones_like(a) @ torch.ones_like(b))
+        self.assertIn("for tile_y, tile_x in hl.tile([128, 384]):", source)
+        self.assertIn(".expand(tile_y, tile_r)", source)
+        self.assertIn(".expand(tile_r, tile_x)", source)
+
+        # Only the batch and K vary. Keep the batch separate from M and N.
+        def batched(a, b):
+            return torch.bmm(a[:, :1].expand_as(a), b[:, :, :1].expand_as(b))
+
+        source = check(batched, 3)
+        self.assertIn("for tile_z, tile_y, tile_x in hl.tile([3, 128, 384]):", source)
+        self.assertIn("torch.baddbmm(", source)
+
+        # Batch can merge with M when every batch reads the same B.
+        # That product already has two matrix axes, even when transposed.
+        a = cuda_tensor(4, 128, 256, dtype=torch.bfloat16)
+        b = cuda_tensor(256, 384, dtype=torch.bfloat16)
+        (source,) = helion_sources(
+            lambda a, b: torch.bmm(a, b.expand(4, 256, 384)), a, b
+        )
+        self.assertIn("hl.tile([512, 384])", source)
+        self.assertIn("torch.addmm(", source)
+
+        a = cuda_tensor(1, 1, 64, dtype=torch.bfloat16).expand(64, 256, 64)
+        w = cuda_tensor(1, 1000, 64, dtype=torch.bfloat16)
+        with patch.object(HelionChoices, "transpose_bmm", return_value=True):
+            (source,) = helion_sources(torch.bmm, a, w.mT.expand(64, 64, 1000))
+        self.assertIn("hl.tile([1000, 16384])", source)
+        self.assertIn("torch.addmm(", source)
+
     def test_broadcast_operand_is_not_staged(self):
         # A K-major operand expanded along N (a 0 stride) is read as it is, as
         # the CuTe host staging leaves it: an aligned copy would write every
@@ -1994,6 +2385,22 @@ class TestMatmulPlan(TestCase):
         self.assertTrue(transposes(152))
         self.assertFalse(transposes(148))
         self.assertFalse(transposes(152, a_strides=(4096 * 4096, 1, 4096)))
+
+
+class TestTwoStepVariance(TestCase):
+    def test_square_of_deviations(self):
+        # x.square() decomposes to x * x before lowering. A short rdim
+        # instead exercises Inductor's own square op in var_mean_sum_:
+        # tmp8 = torch.square(tmp7), formerly "Unsupported: square".
+        def fn(x):
+            return torch.var_mean(x, -1, correction=0)
+
+        x = cuda_tensor(3, 17, dtype=torch.bfloat16).t()
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                (source,) = helion_sources(fn, x, backend=backend)
+                self.assertIn("torch.square(", source)
+                self.assertIn(".to(torch.float32)", source)
 
 
 class TestWelfordMerges(TestCase):
@@ -2574,6 +2981,73 @@ class TestLayoutSplit(TestCase):
                 self.assertEqual(reads_masked_parts(node), expected)
 
 
+class TestInductorRoundedProduct(TestCase):
+    def test_product_rounds_only_where_requested(self):
+        def fn(x, y):
+            # Inductor can use a single FMA for scales 1 and -1.
+            # A general scale asks for mul_rn before that FMA.
+            return torch.addcmul(x, x, y, value=-2), x * y
+
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend):
+                x = cuda_tensor(3, 17, dtype=torch.float16).t()
+                y = cuda_tensor(3, dtype=torch.float16)
+                (source,) = helion_sources(fn, x, y, backend=backend)
+                self.assertEqual(source.count("hl._mul_rn("), 1)
+                self.assertRegex(source, r"= tmp\d+ \* tmp\d+")
+        self.assertNotIn("mul_rn", backend_ops("metal"))
+
+
+class TestInductorRoundedDivision(TestCase):
+    @staticmethod
+    def addcdiv(x, y):
+        return torch.addcdiv(x, x, y)
+
+    def test_quotient_dtype(self):
+        for backend in ("cute", "triton"):
+            for dtype in (torch.bfloat16, torch.float64):
+                with self.subTest(backend=backend, dtype=dtype):
+                    x = cuda_tensor(3, 17, dtype=dtype).t()
+                    y = cuda_tensor(3, dtype=dtype)
+                    (source,) = helion_sources(self.addcdiv, x, y, backend=backend)
+                    if dtype == torch.bfloat16:
+                        self.assertIn(".to(torch.float32)", source)
+                        self.assertIn(" = hl._div_rn(", source)
+                    else:
+                        self.assertNotIn("div_rn", source)
+                        self.assertIn(" / ", source)
+
+    def test_rounding_is_local_to_the_op(self):
+        def fn(x, y):
+            return torch.addcdiv(x, x, y), x / y
+
+        args = cuda_tensor(37), cuda_tensor(37)
+        (source,) = helion_sources(fn, *args)
+        self.assertIn(" = hl._div_rn(", source)
+        self.assertIn(" / ", source)
+        self.assertNotIn("div_rn", backend_ops("metal"))
+
+    def test_rounding_survives_fast_math(self):
+        for backend, instruction in (
+            ("triton", "tl.div_rn("),
+            ("cute", "rounding=cute.math.RoundingMode.NEAREST_EVEN"),
+        ):
+            with self.subTest(backend=backend), helion_config.patch(fast_math=True):
+                (source,) = helion_sources(
+                    self.addcdiv, cuda_tensor(37), cuda_tensor(37), backend=backend
+                )
+                with cpu_render_target():
+                    kernel = PyCodeCache.load(source).kernel
+                    # HELION_INTERPRET=1 skips code generation at bind time.
+                    # Render this kernel even in the reference-mode test lane.
+                    with patch.object(kernel.settings, "ref_mode", RefMode.OFF):
+                        bound = cpu_bind(
+                            kernel, tuple(torch.ones(37) for _ in range(3))
+                        )
+                        code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn(instruction, code)
+
+
 class TestEmulatePrecisionCasts(TestCase):
     """Inductor's emulate_precision_casts in helion.inductor: the rounding
     round trips of the IR reach the Helion source, and every kernel compiles
@@ -2708,7 +3182,9 @@ class TestEmulatePrecisionCasts(TestCase):
 
 
 class TestMixOrderPartialsSum(TestCase):
-    """HelionKernel.mix_order_partial_finishes(): a mix-order reduction's sum
+    """Mix-order fusion and the partials it emits.
+
+    HelionKernel.mix_order_partial_finishes(): a mix-order reduction's sum
     over x reduces its workspace partials in a Helion kernel of its own, not
     with the wrapper's torch.sum, when its kernels are searched."""
 
@@ -2753,6 +3229,45 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertIn("for tile_r in hl.tile(128):", searched)
         self.assertIn("for tile_x in hl.tile(512):", searched)
         self.assertIn("dtype=torch.float64", searched)
+
+    def test_mix_order_extension_with_prologue(self):
+        # The first two sums form a pair. Adding the sum of y to the
+        # workspace would emit y = g * w as an epilogue after its use.
+        # A strided w exercises a broadcast over both reduced dims.
+        def fn(x, g, w):
+            y = g * w
+            return x.sum(-1), (x * g).sum((0, 1)), y, y.sum((0, 1))
+
+        x, g = (cuda_tensor(8, 1024, 641, dtype=torch.bfloat16) for _ in range(2))
+        w = cuda_tensor(1282, dtype=torch.bfloat16)[::2]
+        sources = helion_sources(fn, x, g, w, **{"triton.mix_order_reduction": True})
+        (pair,) = [source for source in sources if "ws[" in source]
+        self.assertIn("ws[0, tile_y, :]", pair)
+        self.assertNotIn("ws[1,", pair)
+        self.assertTrue(
+            any(" * " in s and "torch.sum" in s for s in sources if s != pair)
+        )
+
+    def test_mix_order_pointwise_reuse(self):
+        # A strided input, a contiguous temporary and a full-sized output.
+        # CuTe can replay the load in a second pass. Triton reads it once.
+        def fn(x, a):
+            y = x + a.cumsum(-1)
+            return x.sum((0, 1)), y + y.sum(-1, keepdim=True)
+
+        x = cuda_tensor(8, 1024, 641, dtype=torch.bfloat16)
+        a = cuda_tensor(8, 1024, 1282, dtype=torch.bfloat16)[:, :, ::2]
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                (source,) = helion_sources(
+                    fn,
+                    x,
+                    a,
+                    backend=backend,
+                    **{"triton.mix_order_reduction": True, "inplace_buffers": True},
+                )
+                self.assertIn("ws[0, tile_y, :]", source)
+                self.assertEqual("in_out0" in source, backend == "triton")
 
     def test_unsearched_kernels_keep_torch_sum(self):
         # Unsearched (autotune effort none), or on a PyTorch whose mix-order

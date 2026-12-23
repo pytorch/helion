@@ -15,12 +15,15 @@ from torch._inductor.choices import FusionScore
 from torch._inductor.choices import InductorChoices
 from torch._inductor.choices import Sortable
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import InputBuffer
 from torch._inductor.ir import MutableBox
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
+from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.loop_body import MemoryUsageType
@@ -32,6 +35,8 @@ from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.scheduler import refresh_group_node_dependencies
+from torch._inductor.sizevars import join_dimensions
+from torch._inductor.utils import decompose_index
 from torch._inductor.utils import sympy_product
 from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
@@ -702,10 +707,9 @@ def reindex_onto_reduction(
     return score
 
 
-# The pointwise nodes reindex_onto_reduction() reindexed: the operation names
-# of the node it reindexed them as (a fused group or the node), and each one's
-# loops before. Neither holds a scheduler node, so an entry no kernel claims
-# goes with its node and its scheduler.
+# A speculative reindex keeps the original loops and the names of the
+# operations reindexed together. Neither holds a scheduler node, so an
+# unclaimed entry expires with its node and scheduler.
 _UNFUSED_REINDEX: weakref.WeakKeyDictionary[
     SchedulerNode, tuple[frozenset[str], tuple[Any, ...]]
 ] = weakref.WeakKeyDictionary()
@@ -721,12 +725,9 @@ def fused_reindex(node: BaseSchedulerNode) -> None:
 
 
 def restore_unfused_reindex(node: BaseSchedulerNode) -> None:
-    """Give the nodes of a pointwise kernel that reindex_onto_reduction()
-    reindexed, and no reduction then took, their own loops back, when the
-    kernel holds the nodes reindexed together and only them, and forget the
-    loops of every node of the kernel: its loops are final once it is
-    emitted. A kernel that fused them with other nodes keeps the loops they
-    fused with."""
+    """Restore a rejected producer's loops if its group is still intact.
+    A group that fused with other nodes keeps the loops it fused with.
+    Once the kernel is emitted, discard all its saved loop states."""
     nodes = [sn for sn in node.get_nodes() if isinstance(sn, SchedulerNode)]
     entries = [_UNFUSED_REINDEX.pop(sn, None) for sn in nodes]
     if node.is_reduction() or not entries or any(e is None for e in entries):
@@ -741,20 +742,16 @@ def restore_unfused_reindex(node: BaseSchedulerNode) -> None:
         refresh_group_node_dependencies(node)
 
 
-def holds_reduction_prologue(node: BaseSchedulerNode) -> bool:
-    """Whether `node` holds a pointwise node one of its reductions reads, a
+def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
+    """Whether `groups` hold a pointwise node one of their reductions reads, a
     producer fused before it (reindex_onto_reduction()): Inductor's
     mix-order codegen emits every pointwise node of a pair's non-contiguous
     node after the pair's reductions, as their epilogue
     (SIMDScheduling._split_mix_order_reduction_epilogue()); the contiguous
     node's run before them."""
-    nodes = node.get_nodes()
-    reductions = [sn for sn in nodes if sn.is_reduction()]
-    return any(
-        not sn.is_reduction() and sn.get_operation_names() & reduction.ancestors
-        for sn in nodes
-        for reduction in reductions
-    )
+    nodes = [sn for group in groups for sn in group.get_nodes()]
+    pointwise = OrderedSet(sn.get_name() for sn in nodes if not sn.is_reduction())
+    return any(sn.is_reduction() and pointwise & sn.ancestors for sn in nodes)
 
 
 def static_layout(node: IRNode) -> bool:
@@ -789,20 +786,268 @@ def storage_offset(node: IRNode) -> int:
     return offset
 
 
-def is_pad(node: IRNode) -> bool:
-    """Whether operand node is itself a pad not yet computed: a
-    TensorBox(StorageBox(Pointwise)) that reads one buffer through ops.masked, as
-    constant_pad_nd lowers to (e.g. the pad that Inductor's pad_mm adds to align a
-    matmul's dim). A pad behind a view, as the view that folds a padded 3-D
-    activation into a Linear's mm, is not recognized and stays inlined."""
-    if not (isinstance(node, TensorBox) and isinstance(node.data, StorageBox)):
+# These pointwise operations can cost more than a separate pass once
+# each operand tile is recomputed for many output tiles.
+EXPENSIVE_PROLOGUE_OPS = (
+    "erf",
+    "exp",
+    "exp2",
+    "log",
+    "tanh",
+    "sigmoid",
+    "sin",
+    "cos",
+    "sqrt",
+    "rsqrt",
+)
+
+
+def dot_operand_reductions(pw: Pointwise) -> set[str | None]:
+    """The reductions feeding a computed operand. None denotes a pointwise input."""
+    return {
+        buf.get_reduction_type()
+        for name in pw.get_read_names()
+        if isinstance(buf := V.graph.try_get_buffer(name), ComputedBuffer)
+    }
+
+
+def padded_operand(pw: Pointwise) -> bool:
+    # A pad reads a single tensor. A concatenation can read multiple
+    # tensors through masks in one K loop.
+    return "masked" in pw.inner_fn_opcount().used_ops and len(pw.get_read_names()) == 1
+
+
+def fuse_repeated_operand(pw: Pointwise, read: MemoryDep, extent: int) -> bool:
+    """Use N for a left operand and M for a right operand.
+
+    At N=1024 and K=4096 on GB300, gelu(a) @ b took 53.25 us
+    fused and 67.20 us separate at M=8192, but 21.86 us fused and
+    12.92 us separate at M=1024 (sustained). Cheap math can repeat
+    farther. Don't charge a cast or gather like a dense map of an
+    input of the same dtype.
+    """
+    if extent == 1:
+        return True
+    ops = pw.inner_fn_opcount().used_ops
+    expensive = any(op in ops for op in EXPENSIVE_PROLOGUE_OPS)
+    if expensive and extent > 2048:
         return False
-    pointwise = node.data.data
+    names = pw.get_read_names()
+    if len(names) != 1 or ops == OrderedSet(["load"]):
+        return True
+    name = next(iter(names))
+    if V.graph.get_dtype(name) != pw.get_dtype():
+        return True
+    if not expensive:
+        return extent <= 4096
+    if len(read.size) != 3:
+        return True
+    rows, cols, k = map(int, read.size)
+    if extent <= 512:
+        # With a long K, computing an expensive prologue in every
+        # tile can cost more than a separate pass even over a short
+        # output axis. Favor skinny products with many independent
+        # rows of A (columns of B). At N=512 and K=4096, GELU fused
+        # into A lost at M=256 through 4096 and won at M=8192.
+        return k <= 512 or max(rows, cols) >= 16 * extent
+    # A wide cooperative GEMM can share the transformed tile across
+    # 1024 outputs. It needs full clusters and enough independent
+    # output tiles to fill the GPU. At N=1024, GELU on the input won
+    # for M=8192 and 16384 and lost for M=256, 1024 and 4096.
+    return extent % 1024 == 0 and rows * cols >= 32 * 256 * 1024
+
+
+def realize_dot_operand(operand: IRNode) -> None:
+    """Expose a pointwise operand to fusion, also under a reshape or transpose.
+
+    For gelu(a @ b) @ c this gives the scheduler a chance to attach gelu to
+    the first dot, where it runs once per element. Inlined into the second
+    dot, it would run once per output column tile.
+
+    A plain view of an input has no computation to expose.
+    """
+    if not isinstance(operand, TensorBox):
+        return
+    storage = operand.data
+    while isinstance(storage, BaseView):
+        storage = storage.data
+    if not isinstance(storage, StorageBox) or not isinstance(storage.data, Pointwise):
+        return
+    storage.realize()
+
+
+def projected_operand(node: BaseSchedulerNode) -> bool:
+    """A pending broadcast can fuse only into its consumer. In any other
+    kernel several tiles would write each element. Check the current loop
+    size since Inductor can roll back a failed fusion trial."""
     return (
-        isinstance(pointwise, Pointwise)
-        and "masked" in pointwise.inner_fn_opcount().used_ops
-        and len(pointwise.get_read_names()) == 1
+        isinstance(node, SchedulerNode)
+        and node in _UNFUSED_REINDEX
+        and isinstance(node.node, ComputedBuffer)
+        and node.group[1][0] != node.node.get_numel()
     )
+
+
+def project_dot_prologue(
+    scheduler: Scheduler, producer: SchedulerNode, consumer: BaseSchedulerNode
+) -> int:
+    """Match a private pointwise operand to the dot's broadcast read.
+
+    relu(a) @ b writes an [M, K] temporary at m*K + k. The dot reads
+    it at the same address over [M, N, K]. Expressing the producer in
+    those coordinates lets Inductor prove the dependency and remove
+    the store. The Helion operand still has just two tile axes:
+
+        tmp = torch.relu(in0[tile_y, tile_r].to(torch.float32))
+        acc = torch.addmm(acc, tmp.to(torch.bfloat16), b)
+
+    Where a producer reads a prior GEMM, leave it available to fuse with
+    that GEMM's epilogue. Never broadcast a pad. With equal volumes
+    ordinary fusion can still use it without repeating it.
+    """
+    if (
+        not isinstance(producer.node, ComputedBuffer)
+        or not isinstance(producer.node.data, Pointwise)
+        # A copy inserted by lowering for TMA alignment has no source op.
+        # Inlining it would turn in0[tile_y, tile_r] back into a misaligned
+        # read such as in0[tile_y, tile_r.index + 1].
+        or (
+            producer.node.get_origin_node() is None
+            and producer.node.data.inner_fn_opcount().used_ops == OrderedSet(["load"])
+        )
+        or "dot" in dot_operand_reductions(producer.node.data)
+        or producer.has_aliasing_or_mutation()
+        or producer.has_side_effects()
+        or padded_operand(producer.node.data)
+        or len(producer.read_writes.writes) != 1
+    ):
+        return 0
+    write = next(iter(producer.read_writes.writes))
+    if not (
+        isinstance(write, MemoryDep)
+        and write.mode is None
+        and scheduler.can_buffer_be_removed_through_fusion(
+            write.name, consumer.get_operation_names()
+        )
+    ):
+        return 0
+    reads = [r for r in consumer.unmet_dependencies if r.name == write.name]
+    if len(reads) != 1 or not isinstance(reads[0], MemoryDep):
+        return 0
+    if not consumer.is_reduction():
+        # [1, 1] @ [1, N] loses its one-trip K reduction. Its scalar read
+        # buf[0] also loses every loop axis. Reintroduce one to emit
+        # relu(in0[()]) * in1[tile_x] in the product's pointwise kernel.
+        extent = consumer.group[1][0]
+        aten = torch.ops.aten
+        if not (
+            isinstance(extent, (int, sympy.Integer))
+            and extent > 1
+            and write.index == reads[0].index == 0
+            and any(
+                origin.target in (aten.mm.default, aten.mm.dtype, aten.addmm.default)
+                for sn in consumer.get_nodes()
+                if isinstance(sn.node, ComputedBuffer)
+                and isinstance(sn.node.data, Pointwise)
+                and write.name in sn.used_buffer_names()
+                for origin in sn.node.get_origins()
+            )
+        ):
+            return 0
+        state = producer.snapshot_loop_state()
+        producer.apply_loop_reindexing([sympy.S.One])
+        producer.expand_dimension_for_pointwise_node(0, int(extent))
+        score = scheduler.score_fusion_memory(producer, consumer)
+        if score <= 0:
+            producer.restore_loop_state(state)
+            return 0
+        _UNFUSED_REINDEX.setdefault(
+            producer, (frozenset(producer.get_operation_names()), state)
+        )
+        return score
+    if not any(
+        sn.is_native_matmul() and write.name in sn.used_buffer_names()
+        for sn in consumer.get_nodes()
+    ):
+        return 0
+    read = reads[0]
+    used = [v for v in read.var_names if v in read.index.free_symbols]
+    if (
+        not used
+        or read.index.free_symbols - set(used)
+        or len(read.var_names) - len(used) > 1
+    ):
+        return 0
+    order = memory_order(read.index, used, read.ranges) or used
+    body = producer._body
+    original = list(body.iter_vars)
+    (store,) = body_indices(producer, write.name, stores=True)
+    store_order = memory_order(store, original, body.var_ranges)
+    if store_order is None:
+        return 0
+    dims = [read.ranges[v] for v in order]
+    if sympy_product(dims) != producer.group[1][0]:
+        return 0
+    perm = [order.index(v) if v in order else len(order) for v in read.var_names]
+    # For A with N=1 (or B with M=1), the dot has no broadcast axis.
+    axis = perm.index(len(order)) if len(order) < len(perm) else None
+    extent = int(read.size[axis]) if axis is not None else 1
+    if not fuse_repeated_operand(producer.node.data, read, extent):
+        return 0
+
+    state = producer.snapshot_loop_state()
+    # A contiguous [K, N] buffer can be produced in [N, K] loop order.
+    # Reindex the flat offset in storage order before splitting into tiles.
+    store_perm = [
+        *(i for i, v in enumerate(original) if v not in store_order),
+        *(original.index(v) for v in store_order),
+    ]
+    if store_perm != sorted(store_perm):
+        producer.apply_new_loop_order(store_perm)
+    producer.apply_loop_reindexing([*dims, sympy.S.One] if axis is not None else dims)
+    producer.apply_new_loop_order(perm)
+    if axis is not None:
+        producer.expand_dimension_for_pointwise_node(axis, extent)
+    # A transpose followed by flatten(0, 1) packs batch and head
+    # into z. A permutation alone writes (z * M + m) * K + k,
+    # whereas the dot reads ((z // H * M + m) * H + z % H) * K + k.
+    # Recover the producer's coordinates from that exact read offset,
+    # including for other inputs such as a per-head scale.
+    body = producer._body
+    variables: dict[sympy.Expr, Any] = dict(
+        zip(read.var_names, body.iter_vars, strict=True)
+    )
+    target = sympy_subs(read.index, variables)
+    flat = body_indices(producer, write.name, stores=True)[0]
+    if flat != target:
+        indices = decompose_index(target, dims)
+        sub = dict(zip((variables[v] for v in order), indices, strict=True))
+
+        def reindex(expr: sympy.Expr) -> sympy.Expr:
+            if expr == flat:
+                return target
+            mapped = V.graph.sizevars.simplify_with_ranges(
+                sympy_subs(expr, sub), body.var_ranges
+            )
+            return cast(
+                "sympy.Expr", mapped.replace(lambda part: part.is_Add, join_dimensions)
+            )
+
+        producer.apply_indexing_exprs(
+            {key: reindex(expr) for key, expr in body.indexing_exprs.items()}
+        )
+    producer.refresh_dependencies(
+        normalize=not inductor_config.loop_ordering_after_fusion,
+        need_clear_tiling_cache=True,
+    )
+    score = scheduler.score_fusion_memory(producer, consumer)
+    if score <= 0:
+        producer.restore_loop_state(state)
+        return 0
+    _UNFUSED_REINDEX.setdefault(
+        producer, (frozenset(producer.get_operation_names()), state)
+    )
+    return score
 
 
 def masked_loads(sn: BaseSchedulerNode) -> int:
@@ -1709,8 +1954,7 @@ class HelionChoices(InductorChoices):
         that Helion does not emit, as in a @ b + torch.tensor(2.0) with the
         scalar on the CPU.
 
-        With the CuTe backend, it also gives a pad operand (is_pad()) a kernel of
-        its own."""
+        CuTe exposes computed operands to the scheduler for fusion."""
         device = mat1.get_device_or_error()
         if not (device.type == "cuda" and inductor_config.cuda_backend == "helion"):
             return super().use_native_matmul(mat1, mat2)
@@ -1725,11 +1969,13 @@ class HelionChoices(InductorChoices):
             and mat1.get_dtype() in MATMUL_DTYPES
             and static_layout(mat1)
             and static_layout(mat2)
-            # InductorChoices' default declines dims of size 1 too: Inductor's
-            # native matmul does not take them yet. The sizes are static here.
-            and min(int(n) for n in (*mat1.get_size()[-2:], mat2.get_size()[-1])) > 1
+            # The CuTe path restores the matrix axes Inductor drops for a
+            # single row or column (dot_layouts), including a decode GEMV.
+            and min(int(n) for n in (*mat1.get_size()[-2:], mat2.get_size()[-1]))
+            >= (1 if config.backend == "cute" else 2)
         )
         if native and config.backend == "cute":
+            # Expose competing placements to fusion (realize_dot_operand).
             # A pad is computed by its own kernel, and the dot reads its buffer
             # as tiles. For a @ b with b [512, 197951] column-major, whose N
             # pad_mm pads to 197952:
@@ -1752,8 +1998,7 @@ class HelionChoices(InductorChoices):
             # loads the dot makes anyway: 125 us, against 486 us for both
             # kernels, whose pad reads and writes all of b.
             for operand in (mat1, mat2):
-                if is_pad(operand):
-                    operand.realize()
+                realize_dot_operand(operand)
         return native
 
     @staticmethod
@@ -1770,15 +2015,43 @@ class HelionChoices(InductorChoices):
         sizes: dict[str, Any] = {}
         if mat2 is not None:
             *batch, m, k = (int(size) for size in mat1.get_size())
+            n = int(mat2.get_size()[-1])
+            # Static layout permits symbolic strides on singleton dimensions.
+            # GEMV and outer products need none of the dense-GEMM rewrites.
+            if 1 in (m, n, k):
+                return MatmulPlan()
             sizes.update(
                 rank=2 + len(batch),
                 batch=batch[0] if batch else None,
                 m=m,
-                n=int(mat2.get_size()[-1]),
+                n=n,
                 k=k,
             )
             for operand in operands:
                 mat = (mat1, mat2)[operand]
+                # BaseView.get_layout() returns its source layout. After
+                # exposing a pointwise operand, e.g. (x * scale).flatten(0, 1),
+                # that can have four strides for a three-axis bmm. Only a
+                # ReinterpretView carries strides for the view itself.
+                view = mat.data if isinstance(mat, TensorBox) else mat
+                if isinstance(view, BaseView) and not isinstance(view, ReinterpretView):
+                    return MatmulPlan()
+                # A prologue on a graph input can disappear into the dot.
+                # Its tentative strides are no basis for transposing
+                # gelu(a) @ b into b.T @ gelu(a).T. A buffer computed by
+                # an earlier dot's epilogue will be stored either way.
+                # A direct pad also keeps its plan, since the scheduler
+                # never broadcasts it across the other operand's axis.
+                if (
+                    isinstance(mat.get_layout(), FlexibleLayout)
+                    and isinstance(
+                        buf := V.graph.try_get_buffer(mat.get_name()), ComputedBuffer
+                    )
+                    and isinstance(buf.data, Pointwise)
+                    and not padded_operand(buf.data)
+                    and "dot" not in dot_operand_reductions(buf.data)
+                ):
+                    return MatmulPlan()
                 name = "ab"[operand]
                 strides = tuple(int(stride) for stride in mat.get_layout().stride)
                 sizes[f"{name}_strides"] = strides
@@ -1789,7 +2062,7 @@ class HelionChoices(InductorChoices):
     def transpose_matmul(self, mat1: IRNode, mat2: IRNode) -> bool:
         """Whether helion.inductor lowers mat1 @ mat2 as its transposed product
         (lowering/mm.py, MatmulPlan.transpose). Asks use_native_matmul() first,
-        which may realize a pad operand. Inert outside cuda_backend "helion",
+        which may realize a computed operand. Inert outside cuda_backend "helion",
         as are the other matmul questions below."""
         if not (
             mat1.get_device_or_error().type == "cuda"
@@ -1836,8 +2109,8 @@ class HelionChoices(InductorChoices):
         )
 
     def _rewritable(self, mat1: IRNode, mat2: IRNode) -> bool:
-        """may_rewrite(), then use_native_matmul(), which may realize a pad
-        operand."""
+        """may_rewrite(), then use_native_matmul(), which may realize a
+        computed operand."""
         return self.may_rewrite(mat1) and self.use_native_matmul(mat1, mat2)
 
     def stage_matmul_operand(
@@ -2002,7 +2275,8 @@ class HelionChoices(InductorChoices):
         (mix_order_split()). Neither node may already be in a mix-order
         kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
-        (holds_reduction_prologue()). helion.inductor takes such a pair in
+        (holds_reduction_prologue()). can_fuse() checks the latter condition
+        again when extending a pair. helion.inductor takes such a pair in
         can_fuse(), can_fuse_horizontal(), score_fusion() and HelionScheduling's
         can_fuse_horizontal() and fuse(). From PyTorch 2.17 on, Inductor's
         own fusion hooks take it, as they take Triton's (SIMDScheduling's
@@ -2083,9 +2357,62 @@ class HelionChoices(InductorChoices):
         computing a cat of equal parts stays out of a reduction kernel that
         loops over long chunks or runs (masked_into_looped_split()), and a
         reduction stays out of a BatchNorm over a cat kept as one kernel
-        (reduction_beside_parts_kept_whole())."""
+        (reduction_beside_parts_kept_whole()). A mix-order pair's
+        non-contiguous side takes no extension that would schedule a
+        pointwise producer after its reduction (holds_reduction_prologue()). A dot
+        may take a private operand broadcast over one output axis
+        (project_dot_prologue).
+        The projected producer may only fuse into its consumer."""
+        if (
+            config.backend == "cute"
+            and inductor_config.cuda_backend == "helion"
+            and (device := node1.get_device()) is not None
+            and device.type == "cuda"
+        ):
+            if projected_operand(node2):
+                return False
+            if projected_operand(node1):
+                if not scheduler.can_buffer_be_removed_through_fusion(
+                    next(iter(node1.get_buffer_names())), node2.get_operation_names()
+                ):
+                    return False
+            elif (
+                isinstance(node1, SchedulerNode)
+                and not node1.is_reduction()
+                and (
+                    (node2.is_reduction() and node2.is_native_matmul())
+                    or (
+                        not node2.is_reduction()
+                        and node1.group[1][0] == 1
+                        and isinstance(node2, (SchedulerNode, FusedSchedulerNode))
+                    )
+                )
+            ):
+                shared_data_score = (
+                    project_dot_prologue(scheduler, node1, node2) or shared_data_score
+                )
         if masked_into_looped_split(node1, node2) or (
             reduction_beside_parts_kept_whole(node1, node2)
+        ):
+            return False
+        # FusedMixOrderReductions also asks can_fuse() about extending
+        # either side of an existing pair. Apply takes_mix_order_pair()'s
+        # prologue check to the combined non-contiguous side then too.
+        # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
+        # makes the wrapper read y before its allocation (UnboundLocalError):
+        #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
+        #     buf3 = empty_strided_cuda(...)
+        #     helion_fused_mul_1(..., reinterpret_tensor(buf3, ...))
+        if (
+            inductor_config.cuda_backend == "helion"
+            and node1.is_reduction()
+            and (device := node1.get_device()) is not None
+            and device.type == "cuda"
+            and isinstance(
+                pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
+            )
+            and node1 is pair.node2
+            and holds_reduction_prologue(node1, node2)
         ):
             return False
         if HelionChoices.mix_order_reductions(node1, node2):

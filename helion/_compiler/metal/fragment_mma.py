@@ -256,7 +256,11 @@ def nax_storage(element: str) -> str:
 def nax_read(element: str, value: str) -> str:
     """A lane's kept fragment element ``value`` (:func:`nax_storage`) as
     its ``element`` type."""
-    return f"as_type<bfloat>({value})" if element == "bfloat" else value
+    if element == "bfloat":
+        return f"as_type<bfloat>({value})"
+    if element == "char":
+        return f"static_cast<int8_t>({value})"
+    return value
 
 
 @dataclasses.dataclass(frozen=True)
@@ -456,10 +460,15 @@ def same_16bit_operands(group: MppGroup) -> bool:
     )
 
 
+def same_int8_operands(group: MppGroup) -> bool:
+    """Whether ``group``'s two operands are both ``int8``."""
+    return group.lhs.dtype == torch.int8 and group.rhs.dtype == torch.int8
+
+
 def nax_operands(groups: Iterable[MppGroup]) -> bool:
-    """Whether each of ``groups`` has operands both half or both bfloat,
-    the cooperative tensors' types the 16x16 atom runs fast."""
-    return all(same_16bit_operands(g) for g in groups)
+    """Whether each of ``groups`` has operands both half, both bfloat, or
+    both int8, the cooperative tensors' types the 16x16 atom runs fast."""
+    return all(same_16bit_operands(g) or same_int8_operands(g) for g in groups)
 
 
 def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
@@ -586,8 +595,10 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
         )
 
     if not group.lhs.dtype.is_floating_point:
-        # MSL's is_simdgroup_matrix_element: half, bfloat and float only.
-        refuse(f"{group.lhs.dtype} operands, which simdgroup_matrix can't hold")
+        if not (same_int8_operands(group) and nax_available()):
+            # MSL's is_simdgroup_matrix_element: half, bfloat and float only;
+            # int8 x int8 -> int32 runs only on the M5's 16x16 NAX atom.
+            refuse(f"{group.lhs.dtype} operands, which simdgroup_matrix can't hold")
     if group.k_factor != 1 and whole_k(group):
         # A ':' K held as parts is a merged stack over a persistent dim,
         # whose parts the elements would read by a slice's lanes.
@@ -757,7 +768,8 @@ def column_loops(plan: MppPlan) -> frozenset[int]:
     loops: set[int] = set()
     for group in plan.by_matmul.values():
         if not group.levels and not (
-            group.fold is not None and is_additive_fold(group.fold)
+            group.fold is not None
+            and is_additive_fold(group.fold, allow_float_bits=True)
         ):
             continue
         for operand in (group.lhs, group.rhs):
@@ -1287,7 +1299,11 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
         or any(tile_side(group, side) for side in (0, 1))
     )
     element = "float"
-    if (natural or current_plan().native_fragment_dtype) and same_16bit_operands(group):
+    if atom.nax and same_int8_operands(group):
+        element = "char"
+    elif (natural or current_plan().native_fragment_dtype) and same_16bit_operands(
+        group
+    ):
         element = CompileEnvironment.current().backend.dtype_str(group.lhs.dtype)
     return natural, element
 
@@ -1979,6 +1995,18 @@ def _copies(pad: str, count: int, lines: list[str]) -> list[str]:
     return out
 
 
+def frag_acc_type(state: EmitState, root: str) -> str:
+    """The C++ element type of fragment accumulator ``root``: ``"float"``
+    for float accumulators and float32 folds of int32 products
+    (``coop_fold_float``), ``"int"`` for int32 accumulators and int32 folds."""
+    if root in state.coop_fold_float:
+        return "float"
+    entry = state.coop_group.get(root)
+    if entry is not None and entry[1][2] == "int":
+        return "int"
+    return "float"
+
+
 def fragment_elements(
     coop: str,
     root: str,
@@ -2006,7 +2034,8 @@ def fragment_elements(
     lines = [f"{inner}int {row} = {row_at};", f"{inner}int {col} = {col_at};"]
     saved = state.put
     state.put = element
-    value = [f"float _fv = {element};"] if read else []
+    acc_t = frag_acc_type(state, root)
+    value = [f"{acc_t} _fv = {element};"] if read else []
     captured = runs is not None
     if root in state.coop_rounded:
         lines += [
@@ -2069,8 +2098,12 @@ def emit_fragment_acc(
     )
     if keyword(call, "fold") is not None:
         # A fold's update reads its product's element at the same slot: both
-        # are float fragments of one grid, whose lane layout is fixed.
+        # are fragments of one grid, whose lane layout is fixed.
         state.coop_fold.add(name)
+        bits = keyword(call, "bits")
+        if bits is not None and ast.literal_eval(bits) == "float":
+            # Float32 carry over an int32 product is stored natively as float[].
+            state.coop_fold_float.add(name)
     state.coop_tile[name] = (block_m, block_n)
     state.fragments[name] = (rows, cols, flipped)
     if keyword(call, "by_fragment") is not None:
@@ -2079,10 +2112,17 @@ def emit_fragment_acc(
     # extents and so lie inside the blocks unless a block of 1 grew to 8.
     if tm > block_m or tn > block_n:
         state.coop_rounded.add(name)
-    value = float(fill if seed is None else 0.0)
-    start = f"{value!r}f"
-    if value and state.split > 1:
-        start = f"{SIMDGROUP} == 0 ? {start} : 0.0f"
+    acc_t = frag_acc_type(state, name)
+    if acc_t == "int":
+        ival = int(fill if seed is None else 0)
+        start = repr(ival)
+        if ival and state.split > 1:
+            start = f"{SIMDGROUP} == 0 ? {start} : 0"
+    else:
+        value = float(fill if seed is None else 0.0)
+        start = f"{value!r}f"
+        if value and state.split > 1:
+            start = f"{SIMDGROUP} == 0 ? {start} : 0.0f"
     # Another fragment group's result (``mpp_matmul._carry_seeds``), which
     # a lane holds at the same slots when both grids are one; a K loop SIMD
     # groups split starts from a filled accumulator alone
@@ -2096,7 +2136,7 @@ def emit_fragment_acc(
         )
     count = 2 * rows * cols if nax else rows * cols
     if nax:
-        parts.append(f"{pad}float {name}[{count}];")
+        parts.append(f"{pad}{acc_t} {name}[{count}];")
     else:
         parts.append(f"{pad}simdgroup_float8x8 {name}[{count}];")
     if source is not None:
@@ -2208,11 +2248,10 @@ def _lane_order(
     """Whether a 16x16-atom run whose sides are both laid out as A
     fragments takes lane order (:meth:`FragmentAtom.side_decls`, the sides
     ``lane_sides`` builds) rather than natural order (``sides``): where a
-    side's elements read packed codes that straddle words, whose bit
-    positions the fold leaves to each element in natural order
-    (``bit_windows.find_codes``), and in lane order a lane's codes of a row
-    over the steps take an array window of 32-bit words with constant
-    shifts (``bit_windows._array_window``); and no side is chained,
+    side's elements read packed sub-byte codes (straddling or single-word,
+    ``bit_windows.find_codes(..., folded=True)``) that in lane order form an
+    array window of 32-bit words with constant shifts
+    (``bit_windows._array_window``); and no side is chained,
     hoisted or a tile, which read their fragments in natural order (nor,
     :func:`_run_setup`, in a K loop that loads a tile ahead).  On an
     M5 Max the 5-bit 202048 x 6656 projection at 8 rows ([16, 16, 128] over
@@ -2226,15 +2265,15 @@ def _lane_order(
             or _side_tile(loop) is not None
         ):
             return False
-    straddling = []
+    packed = []
     for side, (loop, _, _, decls) in enumerate(sides):
         if not loop.body:
             continue
         body, env, element_facts = element_body(loop, decls, 0, 0, facts, tables, state)
-        if find_codes(body, env, element_facts, state.tensor_types):
-            straddling.append(side)
+        if find_codes(body, env, element_facts, state.tensor_types, True):
+            packed.append(side)
     atom = state_atom(state)
-    for side in straddling:
+    for side in packed:
         loop, _, count, decls = lane_sides()[side]
         codes: list[list[Code]] = []
         merged: dict[str, Fact] = {}
@@ -3024,18 +3063,20 @@ def _nax_mmas(run: _Run, step: int, b: int, pad: str) -> list[str]:
     and V it dequantizes per head-dim element, ``test_grouped_scales``;
     ``matmul2d_copy_repro`` in ``helion/_testing/metal_fragment.py``)."""
     t = run.frag_type
+    op_t = "int8_t" if t == "char" else t
+    dst_t = "int" if t == "char" else "float"
     blocks = run.cols // 2
     op = f"matmul2d<{nax_descriptor(run.b_trans)}, execution_simdgroup> _nax_op;"
     tensors = [
-        f"auto _nax_a = _nax_op.get_left_input_cooperative_tensor<{t}, {t}, float>();",
-        f"auto _nax_b = _nax_op.get_right_input_cooperative_tensor<{t}, {t}, float>();",
+        f"auto _nax_a = _nax_op.get_left_input_cooperative_tensor<{op_t}, {op_t}, {dst_t}>();",
+        f"auto _nax_b = _nax_op.get_right_input_cooperative_tensor<{op_t}, {op_t}, {dst_t}>();",
         # The operands' types without their address space: in a template
         # function, as MLX's export wraps the body (``MetalLaunch.to_mlx``),
         # decltype keeps ``thread`` and no destination overload matches.
         (
             "auto _nax_c = _nax_op.get_destination_cooperative_tensor"
             "<metal::remove_addrspace_t<decltype(_nax_a)>, "
-            "metal::remove_addrspace_t<decltype(_nax_b)>, float>();"
+            f"metal::remove_addrspace_t<decltype(_nax_b)>, {dst_t}>();"
         ),
     ]
 
@@ -3207,6 +3248,10 @@ class _VectorDim:
     #: another K offset (:func:`prefetch_loads`).
     offset_ast: ast.expr
     guard: str | None = None
+    #: Whether a false ``guard`` masks all four elements to zero (``masks[d]``
+    #: is ``_UNMASKED``, so every test in ``guard`` is constant across the four
+    #: elements along ``d`` and no partial-vector element can be live).
+    zero_else: bool = False
 
 
 @dataclasses.dataclass
@@ -3257,10 +3302,12 @@ def vector_view(
     along that its extent masks or clamps, the other or an outer index
     masked: a jagged GEMM's rows bounded by their group's end) reads a run
     as one vector where its four elements are all live (``guard``), the
-    four positions taken unclamped, and each element on its own, masked as
-    before, elsewhere (at a dim's last tile, a group's last rows)."""
+    four positions taken unclamped; elsewhere, a false guard zeroes all
+    four directly when the unit-stride dim is unmasked (``zero_else``),
+    and loads each element masked on its own when the unit-stride dim is
+    masked, clamped or signed."""
     view = _side_view(loop)
-    if view is None or element not in ("half", "bfloat") or len(loop.body) != 1:
+    if view is None or element not in ("half", "bfloat", "char") or len(loop.body) != 1:
         return None
     args, masks, outer, index, wide, narrow = view
     tensor = args[0]
@@ -3306,7 +3353,16 @@ def vector_view(
         if tests:
             guard = expr(parse_expr(" and ".join(dict.fromkeys(tests))))
         offset_ast = parse_expr(" + ".join(offset) or "0")
-        found.append(_VectorDim(pos, index[1 - d], expr(offset_ast), offset_ast, guard))
+        found.append(
+            _VectorDim(
+                pos,
+                index[1 - d],
+                expr(offset_ast),
+                offset_ast,
+                guard,
+                zero_else=masks[d] == _UNMASKED,
+            )
+        )
     if not found:
         return None
     # Both dims may qualify; the positions (:func:`_runs_along`) pick the one
@@ -3403,9 +3459,11 @@ def _vector_reads(
 
     Where the view's loads are masked (the dim's ``guard``), the four load
     so under the guard, in the pointer's own address space (MLX binds a
-    short input in ``constant`` memory: :data:`PACKED_READ`), and else each
-    element as ``fallback(i, indent)`` writes it.  An unguarded load reads
-    through a device pointer (``MSLKernel.device_views``)."""
+    short input in ``constant`` memory: :data:`PACKED_READ`), and else either
+    zero directly (``dim.zero_else``: the unit-stride dim is unmasked, so a
+    false guard masks all four elements) or each element as
+    ``fallback(i, indent)`` writes it.  An unguarded load reads through a
+    device pointer (``MSLKernel.device_views``)."""
     if (end - first) % VECTOR or first % VECTOR:
         return None
     vec = f"{vector.storage}4"
@@ -3438,17 +3496,25 @@ def _vector_reads(
         read = vector.convert(
             f"{PACKED_READ}<{vector.packed()}>({vector.tensor} + ({dim.offset}))"
         )
+        else_lines = (
+            [
+                f"{pad}        {atom.element(array, str(g + c))} = 0;"
+                for c in range(VECTOR)
+            ]
+            if dim.zero_else
+            else [
+                line
+                for c in range(VECTOR)
+                for line in fallback(g + c, pad + "        ")
+            ]
+        )
         lines += [
             *head,
             f"{pad}    if ({dim.guard}) {{",
             f"{pad}        const {vec} _fv = {read};",
             *(f"{pad}        {put}" for put in puts),
             f"{pad}    }} else {{",
-            *(
-                line
-                for c in range(VECTOR)
-                for line in fallback(g + c, pad + "        ")
-            ),
+            *else_lines,
             f"{pad}    }}",
             f"{pad}}}",
         ]
@@ -4680,6 +4746,7 @@ def emit_split_combine(
         if name in state.coop_group
     }
     fragments: list[str] = []
+    int_flags: list[bool] = []
     for run in runs:
         assert isinstance(run.iter, ast.Call)
         acc = run.iter.args[0]
@@ -4692,16 +4759,26 @@ def emit_split_combine(
         held = [f"{root}[{i}]" for i in range((1 + state.nax) * rows * cols)]
         if held[0] not in fragments:
             fragments += held
+            int_flags += [frag_acc_type(state, root) == "int"] * len(held)
     if state.nax:
         count = len(fragments)
         state.split_slots = max(
             state.split_slots, (state.split - 1) * count * SIMD_WIDTH
         )
+        # Reinterpret the shared float scratch as threadgroup int* for int32
+        # accumulators so int bits are never treated as float NaNs under fast
+        # math, while keeping emit_split_adds's leading barrier intact.
         emit_split_adds(
             fragments,
-            [f"{element} = 0.0f;" for element in fragments],
+            [
+                f"{element} = {'0' if is_int else '0.0f'};"
+                for element, is_int in zip(fragments, int_flags, strict=True)
+            ],
             lambda simdgroup, i: (
-                f"{SPLIT_BUFFER}[({simdgroup} * {count} + {i}) * {SIMD_WIDTH} + {LANE}]"
+                f"reinterpret_cast<threadgroup int*>({SPLIT_BUFFER})"
+                f"[({simdgroup} * {count} + {i}) * {SIMD_WIDTH} + {LANE}]"
+                if int_flags[i]
+                else f"{SPLIT_BUFFER}[({simdgroup} * {count} + {i}) * {SIMD_WIDTH} + {LANE}]"
             ),
             state.split,
             parts,
@@ -4741,6 +4818,11 @@ def fragment_acc_keywords(
     the plan takes the 16x16 atom (:func:`plan_atom`), and
     ``by_fragment=True`` for a few-row group (``_Operand.few_rows``)."""
     atom = plan_atom(cg)
+    if same_int8_operands(group) and not atom.nax:
+        why = nax_refusal(cg, current_plan()) or "16x16 NAX atom unavailable"
+        raise metal_unsupported(
+            f"metal_matmul='fragment' needs the 16x16 NAX atom for int8 operands ({why}); use metal_matmul='mpp'"
+        )
     grid = fragment_grid(group, m, n, k, atom)
     plan = current_plan()
     # A few-row group's runs order their MMAs fragment by fragment

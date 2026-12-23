@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import logging
 from typing import TYPE_CHECKING
+from typing import Literal
 from typing import cast
 
 import sympy
@@ -15,7 +16,10 @@ import torch
 from torch._dynamo.convert_frame import compile_lock
 from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import ExactWeakKeyDictionary
+from torch._inductor import config as inductor_config
 from torch._inductor.codecache import PyCodeCache
+from torch._inductor.codecache import code_hash
+from torch._inductor.codecache import get_path
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import Buffer
@@ -41,6 +45,7 @@ from torch._inductor.select_algorithm import (
 )
 from torch._inductor.select_algorithm import PartialRender
 from torch._inductor.utils import GPU_ALIGN_BYTES
+from torch._inductor.utils import IndentedBuffer
 from torch._inductor.utils import Placeholder
 from torch._inductor.utils import convert_shape_to_symint
 from torch._inductor.virtualized import V
@@ -73,6 +78,7 @@ from ..compile_environment import HELION_STATIC_STRIDES_ATTR
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
+from ..host_tensor_placeholders import namespace_inductor_record
 from ..indexing_strategy import SubscriptIndexing
 from ..output_header import _active_library_imports
 from ..type_info import CallableType
@@ -92,6 +98,7 @@ if TYPE_CHECKING:
     from typing import Iterable
 
     from torch._guards import Source
+    from torch._inductor.codegen.wrapper import PythonWrapperCodegen
     from torch._inductor.ir import MultiOutput
     from torch._inductor.scheduler import BaseSchedulerNode
 
@@ -101,6 +108,71 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+
+class _HelionInductorKernel(ExternalTritonTemplateKernel):
+    """Use unique wrapper symbols even when Triton shares its kernel names."""
+
+    _rendered_source: str | None = None
+
+    def codegen_template_body(self, *args: object, **kwargs: object) -> str:
+        source = cast("str", super().codegen_template_body(*args, **kwargs))
+        self._rendered_source = source
+        return source
+
+    def estimate_kernel_num_bytes(self) -> int:
+        # ExternalTritonTemplateKernel's _RealOutputNode has no get_dtype(),
+        # and Helion templates emit no Triton benchmark harness.
+        return 0
+
+    def imports_for_benchmark_kernel(self) -> str:
+        return ""
+
+    def codegen_kernel_benchmark(self, num_gb: float | None) -> IndentedBuffer:
+        # Helion templates emit plain Python host launchers with no Triton
+        # `grid_fn`; the inherited benchmark harness fails on `grid_fn=None`.
+        return IndentedBuffer()
+
+    def emit_kernel_override(
+        self,
+        wrapper: PythonWrapperCodegen,
+        src_code: str,
+        kernel_name: str,
+        node_schedule: Sequence[BaseSchedulerNode],
+        kernel_path: str,
+        get_kernel_metadata: Callable[
+            [Sequence[BaseSchedulerNode], PythonWrapperCodegen], tuple[str, str]
+        ],
+    ) -> Literal[True]:
+        if (rendered := self._rendered_source) is not None:
+            # The scheduler may use `triton_` for KERNEL_NAME for cache reuse.
+            # Our kernels are spliced inline, not imported by that name from a
+            # separate module, so the callable and every suffixed global need
+            # the wrapper's unique name. Undo only this exact substitution,
+            # keeping any prefix/suffix that Inductor added around the render.
+            rendered = rendered.replace(str(Placeholder.DESCRIPTIVE_NAME), kernel_name)
+            rendered = rendered.replace("#pragma CMT", "#")
+            placeholder = str(Placeholder.KERNEL_NAME)
+            nonunique = rendered.replace(placeholder, "triton_")
+            unique = rendered.replace(placeholder, kernel_name)
+            if nonunique != unique:
+                if nonunique in src_code:
+                    src_code = src_code.replace(nonunique, unique, 1)
+                    _, _, kernel_path = get_path(code_hash(src_code.strip()), "py")
+                elif unique not in src_code:
+                    log.debug(
+                        "inline Helion template %s did not match expected "
+                        "non-unique render in emitted source",
+                        kernel_name,
+                    )
+        return super().emit_kernel_override(
+            wrapper,
+            src_code,
+            kernel_name,
+            node_schedule,
+            kernel_path,
+            get_kernel_metadata,
+        )
 
 
 class _CodeExpr(str):
@@ -358,13 +430,20 @@ class HelionTemplateBuffer(TemplateBuffer):
         def _make_kernel_render(
             out_node: TemplateBuffer, hint_override: object = None
         ) -> tuple[object, Callable[[], PartialRender]]:
-            kernel = ExternalTritonTemplateKernel(out_node)
+            kernel = _HelionInductorKernel(out_node)
 
             def render() -> PartialRender:
                 return tb_self._render_with_hooks(kernel)
 
             return kernel, render
 
+        # Under `benchmark_fusion`, Inductor's `speedup_by_fusion` only skips
+        # benchmarking non-Triton templates when they are `node1`; a producer
+        # fused into a Helion template (`node2`) routes to
+        # `TritonScheduling.benchmark_codegened_module`, which cannot run a
+        # plain Helion host launcher. Refuse prologue fusion in that mode.
+        if inductor_config.benchmark_fusion:
+            allowed_prologue_inps = OrderedSet()
         prologue_input_key = (
             "load_input_fusion_allowed_inputs"
             if torch_uses_template_producer_fusion()
@@ -378,6 +457,8 @@ class HelionTemplateBuffer(TemplateBuffer):
             named_inputs=named_inputs,  # pyrefly: ignore[unexpected-keyword]
             **{prologue_input_key: allowed_prologue_inps},
         )
+        if inductor_config.benchmark_fusion:
+            self.allow_prologue_fusion = False
 
     @staticmethod
     def _refresh_range_tree_node_symbols(kernel: Any) -> None:  # noqa: ANN401
@@ -886,8 +967,9 @@ class HelionTemplateBuffer(TemplateBuffer):
         # or values the generated code reads only when one of its sources can
         # be passed in its place (see ``_reads_besides_loads``).
         # One source stands in for every parameter a buffer is passed for.
+        prologue_enabled = fusion_enabled and not inductor_config.benchmark_fusion
         stand_in_fields: dict[str, frozenset[str]] = {}
-        if fusion_enabled:
+        if prologue_enabled:
             reads = _reads_besides_loads(bound_kernel, realized_inputs.keys())
             for param_name, fields in reads.items():
                 buf_name = realized_inputs[param_name].get_name()
@@ -917,7 +999,8 @@ class HelionTemplateBuffer(TemplateBuffer):
             allowed_prologue_inps=OrderedSet(
                 inp.get_name()
                 for inp in inputs  # type: ignore[union-attr]
-                if inp.get_name() not in unfused_inp_names
+                if prologue_enabled
+                and inp.get_name() not in unfused_inp_names
                 and inp.get_name() not in no_stand_in_inp_names
             ),
             named_inputs=realized_inputs,
@@ -925,7 +1008,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             stand_in_fields=stand_in_fields,
             **buffer_kwargs,
         )
-        buf.allow_prologue_fusion = fusion_enabled
+        buf.allow_prologue_fusion = prologue_enabled
         buf.allow_epilogue_fusion = fusion_enabled
         for inp in mutated_nodes:
             V.graph.never_reuse_buffers.add(inp.get_name())
@@ -1016,6 +1099,11 @@ class HelionTemplateBuffer(TemplateBuffer):
         host_fn = self._helion_kernel.name
         inner_fn = f"_helion_{host_fn}"
         inner_fn_placeholder = f"{inner_fn}_{Placeholder.KERNEL_NAME}"
+        namespace_inductor_record(
+            root,
+            str(Placeholder.KERNEL_NAME),
+            device_code_in_strings=self._bound_kernel.env.backend.device_code_in_strings,
+        )
 
         module_level_vars: dict[str, str] = {
             target.id: f"{target.id}_{Placeholder.KERNEL_NAME}"
@@ -1025,6 +1113,7 @@ class HelionTemplateBuffer(TemplateBuffer):
             if isinstance(target, ast.Name)
         }
 
+        device_def: ast.FunctionDef | None = None
         # Rename functions, module-level vars, and all references to them.
         for node in ast.walk(root):
             if isinstance(node, ast.FunctionDef):
@@ -1032,11 +1121,29 @@ class HelionTemplateBuffer(TemplateBuffer):
                     node.name = str(Placeholder.KERNEL_NAME)
                 elif node.name == inner_fn:
                     node.name = inner_fn_placeholder
+                    device_def = node
             elif isinstance(node, ast.Name):
                 if node.id == inner_fn:
                     node.id = inner_fn_placeholder
                 elif node.id in module_level_vars:
                     node.id = module_level_vars[node.id]
+        if device_def is not None:
+            # The decorator runs at definition time: only capture assignments
+            # that the wrapper has initialized before its device function.
+            preceding = {
+                target.id
+                for stmt in itertools.takewhile(
+                    lambda stmt: stmt is not device_def, root.body
+                )
+                if isinstance(stmt, ast.Assign)
+                for target in stmt.targets
+                if isinstance(target, ast.Name)
+            }
+            self._bound_kernel.env.backend.scope_inductor_kernel_globals(
+                device_def,
+                inner_fn,
+                {k: v for k, v in module_level_vars.items() if v in preceding},
+            )
 
     def _build_and_unparse(
         self,

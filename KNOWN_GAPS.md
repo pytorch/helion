@@ -4556,9 +4556,29 @@ these labelled lines.
   the 36; fixed below it (`block_size=2`) it reaches the 12. Reference
   mode does the same: the 36 elements with `hl.tile(n)` and with
   `block_size=8`, the 12 with `block_size=2`. The default config's block
-  holds a small tile (8 for six elements), so the kernel is the statement
-  on whole tensors until a search or a longer tensor gives it a smaller
-  block. With an index tensor that no tile gives beside the two
+  holds that small tile (8 for its six elements), so the kernel is the
+  statement on whole tensors until a search, a longer tensor, more
+  elements in the rest of the tile or a compiler seed gives it a smaller
+  block. On sm90 and sm100 the Triton reduction seed
+  (`TritonReductionHeuristic`) is the autotune-off default of a kernel
+  that also has a sized reduction, and it sizes the tile's block for the
+  live budget and the launch. With a row sum of `x` in a first loop and
+  the copy `dst[c, c, :] = y[c, c, :] * 2` in a second, the seed gives six
+  columns beside rows of 9000 a block of 2, and two columns a block of 1
+  where the first loop's block is tunable and `x` has 1024 rows. Where
+  that seed is not the default (the other targets, and the TileIR
+  backend, which ranks no seed for the kernel), the default config has a
+  block of 1 for two columns beside rows of 9000: on a B200 the TileIR
+  backend writes the two pairs `(c[i], c[i])` of the four. With static
+  shapes the seed gives the tile no smaller block for other chunks of the
+  kernel's copied axes than beside their default chunks, or keeps the
+  seed with the chunks that the allocator sized: where no seed with the
+  default chunks compiles, and where no seed holds every such tile of the
+  kernel at the larger of its two blocks. With `static_shapes=False`, or
+  a symbolic extent in a live tile that the config does not tile, it
+  keeps the seed with the chunks that the allocator sized, which can
+  split a tile that the default chunks hold. With an index tensor that no
+  tile gives beside the two
   (`out[c, a, c]` with a range `a`) the subscript is refused by name when
   the kernel is bound, unless no config can split the tile. CuTe (its
   code on a thread model): the assignment and `hl.store` store the six
@@ -4575,7 +4595,16 @@ these labelled lines.
   that split the tile and keeps the ones that hold it: a redesign of how
   a tile at two dims is refused, on four backends, judged by the
   generated code of the suite and of the ports.
-- Pinned by: none.
+- Pinned by: the seed's block where it holds the tile, in
+  `test/test_autotuner_heuristics.py::TestTritonReductionHeuristic::test_tile_index_at_two_dims_keeps_its_block`,
+  and the result of that kernel at the autotune-off default where the
+  reduction seed is that default, in
+  `::test_tile_index_at_two_dims_reaches_every_pair_at_the_default`. The
+  first test also holds five seeds that split a tile: 128 for 256 columns
+  with dynamic shapes, 1 for two columns beside a kept axis that cannot
+  be whole, 1 for the first of two tiles in one grid, and 16 for 32 int8
+  columns, once as the tile's own block and once as a block that the
+  kernel derives. No test holds the elements that a split tile reaches.
 
 ## hl-reduce-other-outside-an-integer-inputs-dtype
 
@@ -5547,44 +5576,6 @@ these labelled lines.
   and rounded) changes the results and the result dtypes of kernels that
   compile today on Pallas and Metal, whose devices (TPU, MPS) were not at
   hand to compare with eager; only the Pallas interpreter runs here.
-- Pinned by: none.
-
-## pallas-power-that-is-a-fill-with-ones
-
-- Area: the Pallas backend: a power whose result is one constant, stored
-  into a tile. Inductor lowers a power with a literal exponent of 0 or a
-  literal base of 1 to a fill with ones (`x ** 0`, `1 ** x`, `1.0 ** x`).
-- What is wrong: the kernel binds and fails when it runs.
-
-  ```python
-  for tile in hl.tile(x.size(0)):
-      out[tile] = x[tile] ** 0
-  ```
-
-  Under the Pallas interpreter on the CPU (`HELION_PALLAS_INTERPRET=1`),
-  with an fp32 or an int32 `x` of 16 elements: "ValueError: Invalid shape
-  for `swap`. Ref shape: (16,). Expected shape: (16,). Value shape: ()."
-  The same for `1 ** x` (int32, fp32) and `1.0 ** x` (fp32). The fill
-  reads no tensor, and the generated kernel stores a value without
-  dimensions:
-
-  ```python
-  v_0 = jnp.array(1, dtype=jnp.float32)
-  out[:] = v_0
-  ```
-
-  `broadcast_value_for_store` (`helion/_compiler/pallas/codegen.py`)
-  broadcasts a stored value when its traced shape is not the tile's, and
-  the traced shape of the fill is the tile's. `torch.ones_like(v)`,
-  `torch.full_like(v, 1.0)`, `v * 0 + 1` and `v ** 0 + v` store eager's
-  values: the first two are built with their shape (`jnp.full`), the
-  others read `v`. Not run on a TPU.
-- Since: on `main` when this entry was added.
-- Why deferred: the Pallas backend has to give a value that reads no
-  tensor the shape of its tile, where it prints the constant or at every
-  store. Either changes the code that it generates for kernels that work,
-  and the interpreter is the only Pallas execution on this hardware:
-  judging the change takes a TPU.
 - Pinned by: none.
 
 ## loop-scalar-exponent-out-of-range
@@ -9300,45 +9291,35 @@ these labelled lines.
   represents the two operators, on every backend.
 - Pinned by: none.
 
-## aot-heuristic-discovery-reads-the-first-gpu
+## triton-launch-on-a-noncurrent-device
 
-- Area: heuristic discovery for AOT kernels (`helion.aot_kernel`, every
-  backend) on a machine whose GPUs differ in kind. The entries that
-  `pretuned_kernels/_example_kernel.py` builds look their file up for the
-  device of the kernel's tensors and are not affected.
-- What is wrong: Put `k`, an `aot_kernel` of one `hl.tile` loop, in `k.py`
-  beside `_helion_aot_k_cuda_sm90.py`, whose `autotune_k` returns
-  `block_sizes=[16]`, and `_helion_aot_k_cuda_sm100.py`, whose returns
-  `[32]` (`key_k` returns 0 in both), on a machine with an SM90 H100 at
-  ordinal 0 and an SM100 B200 at ordinal 1:
+- Area: the Triton default launcher in eager execution on a multi-GPU
+  host. The launch device can differ from the binding's target.
+- What is wrong: on two B200s with device 0 current, the following
+  raises `ValueError: Pointer argument cannot be accessed from Triton
+  (cpu tensor?)` on a cold call and after a successful warmup on
+  device 1. The same input works inside `with torch.cuda.device(x.device)`.
+  The device used for AOT heuristic selection does not change which
+  device the Triton driver launches on.
 
   ```python
+  @helion.kernel(autotune_effort="none", backend="triton")
+  def plus(x):
+      out = torch.empty_like(x)
+      for t in hl.tile(x.size(0)):
+          out[t] = x[t] + 1
+      return out
+
   x = torch.ones(64, device="cuda:1")
-  bound = k.bind((x,))
-  config = bound.settings.autotuner_fn(bound, (x,)).autotune()
-  print(config.config["block_sizes"])
+  plus(x)
   ```
 
-  This prints `[16]`, the H100's config, for a kernel on the B200. With
-  the two devices exchanged it prints `[32]`, the B200's config, for a
-  kernel on the H100. `find_heuristic_file`, the lookup behind the
-  kernel's binding key and its config, takes no device and reads
-  `get_hardware_info()`, the first GPU; the tuned-config cache names its
-  hardware in the same way. One device's kind was simulated through its
-  device properties (name and capability) on a machine of B200s: these
-  are reproduced selections, not measured kernel failures on mixed
-  hardware.
-- Since: reproduced on main at `a3a16f6c4`.
-- Why deferred: An AOT kernel loads one key function per process, before
-  a kernel is bound and without a device (`HeuristicKeyFunction`), and
-  the config lookup (`AOTAutotuneCache`) has to read the file that the
-  key came from: changing only the config lookup would pair one file's
-  key with another file's configs. A fix selects the model from the
-  device of a call's arguments in the key function, which runs before
-  binding for every AOT kernel, and gives the discovery cache a hardware
-  identity: without a structural policy its key names the kernel and the
-  data directory, not the hardware. End-to-end validation needs GPUs of two
-  kinds in one machine.
+- Since: reproduced with and without the AOT discovery change, including
+  on upstream main at `4cad43b53` with an ordinary kernel.
+- Why deferred: selecting a launch context changes the hot path for every
+  Triton kernel. The ordinary and cached launches, argument device
+  resolution, caller streams and explicit cross-device access must agree.
+  That needs its own correctness tests and timings on multiple GPUs.
 - Pinned by: none.
 
 ## indirect-memory-effects-in-inline-assembly
@@ -9628,44 +9609,6 @@ these labelled lines.
   `test_computed_operands_add_no_gather_to_a_kernel_with_an_integer_extremum`
   and `test_a_kernel_that_is_being_lowered_counts_as_one_with_an_extremum`,
   which go with it.
-
-## tensor-descriptor-choices-use-the-current-gpu
-
-- Area: `ConfigSpec` load, store, atomic and prefetch indexing choices
-  for an explicitly targeted GPU, and the descriptor-dependent epilogue
-  choices. CuTe and Triton share this detection.
-- What is wrong: With Triton's tensor-descriptor API installed, put an
-  SM80 A100 at the current ordinal and request an SM100 B200 at another
-  ordinal. In a fresh process, this reports an SM100 target but no
-  `tensor_descriptor` choice:
-
-  ```python
-  spec = ConfigSpec(backend=CuteBackend(), device=torch.device("cuda:1"),
-                    target_device_capability=(10, 0))
-  print(spec.target_device_capability, spec.valid_indexing_types())
-  ```
-
-  With simulated device properties, the result was `(10, 0)` and
-  `("pointer", "block_ptr")`. Reverse the two devices in another fresh
-  process and request `(8, 0)`: the SM80 spec incorrectly offers
-  `("pointer", "tensor_descriptor")`. Atomic and prefetch choices
-  follow the same wrong-device decision. The calculation caches one
-  answer based on `torch.cuda.current_device()`. Bound kernels already
-  pass the target's capability explicitly; direct CuTe specs can now
-  resolve it from their requested device, but share the same indexing
-  calculation. These are reproduced configuration results, not measured
-  kernel failures on mixed hardware.
-- Since: Reproduced on upstream main at `f1d2bf392` with the explicit
-  capability used by a bound kernel, and on the direct-spec path after
-  requested-device capability resolution.
-- Why deferred: A target-aware answer must agree across the search
-  space, descriptor lowering and epilogue validation, while preserving
-  Triton's installed API checks, ROCm/XPU behavior and saved configs.
-  Changing only the indexing menu can advertise a descriptor that a
-  later stage still rejects. End-to-end validation of both directions
-  requires devices on opposite sides of the SM90 boundary; the release
-  was qualified on homogeneous B200s.
-- Pinned by: No test pins the incorrect indexing choices.
 
 ## grid-floors-use-the-current-gpu
 
@@ -11745,6 +11688,51 @@ these labelled lines.
 - Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph`
   (`slab_numel == 576`).
 
+## compiler-seeds-ranked-outside-the-host-function
+
+- Area: Triton, the compiler seeds that a binding ranks
+  (`BoundKernel._rank_compiler_seeds`, at once or deferred): a kernel with
+  a tile whose block size stays symbolic outside the tunables, for a
+  heuristic that resolves every block of a candidate
+  (`TritonH100MatmulHeuristic._full_block_map`). Such a block size is one
+  that the kernel derives from a registered block size
+  (`rows = hl.register_block_size(2, 4)`, `hl.tile(n, block_size=rows //
+  2)`), an int argument (`hl.tile(n, block_size=bs)`), or an input size
+  that is not specialized. The reduction seed (`TritonReductionHeuristic`)
+  sizes every candidate with that function; the Triton matmul seeds call
+  it through `_launch_grid` and `_kernel_smem_demands`.
+- What is wrong: the ranking does not enter the host function, and
+  resolving such a block needs it (`CompileEnvironment.config_value`,
+  `_block_size_block_id`, `HostFunction.current()`). The heuristic raises
+  `NoCurrentFunction`, `rank_compiler_seed_configs` logs it at debug level
+  and goes on, and the binding has no seed from that heuristic. With a
+  row sum of `x` in a first loop and
+
+  ```python
+  rows = hl.register_block_size(2, 4)
+  for t in hl.tile(cols.size(0), block_size=rows // 2):
+      c = cols[t]
+      dst[c, c, :] = y[c, c, :] * 2
+  ```
+
+  in a second, bound under sm90 hardware, `ConfigSpec.seeds` holds no
+  compiler default and no heuristic that fired, so the autotune-off
+  default is the base default config. With the host function entered,
+  `TritonReductionHeuristic.get_seed_config` returns a seed for the same
+  binding (`block_sizes [4]`, `reduction_loops [None, 4096]` for `x` of
+  4 x 128 and `y` of 2 x 2 x 9000). A row sum alone whose loop takes an
+  int argument as its block size (`x` of 4096 x 256, `bs = 4`) has no
+  compiler default either. The matmul seeds were not measured.
+- Since: on `main` when the entry was added.
+- Why deferred: entering the host function around the ranking turns the
+  seeds on for these kernels on every target that such a heuristic
+  covers. Their autotune-off default on sm90 and sm100 and their search
+  seeds change, which takes timings of kernels with such blocks, for the
+  reduction seed and the matmul seeds, and a check of each heuristic's
+  sizing against blocks that move with another block's size or with an
+  argument.
+- Pinned by: none.
+
 ## whole-kept-axis-passes-the-triton-tensor-limit
 
 - Area: the chunk of a rollable axis that no sized reduction reads: the
@@ -12948,80 +12936,35 @@ these labelled lines.
 
 ## supervisor-cleanup-walks-all-of-proc
 
-- Area: `scripts/process_supervisor.py` on Linux: the cleanup of a stopped
-  command in `scripts/run_tests.py` and `scripts/autoreview.py`.
-- What is wrong: `_reap_children` finds the supervisor's children by reading
-  `/proc/<pid>/stat` of every process on the host, in every pass of a loop
-  that sleeps 10 ms (a kernel without `/proc/<pid>/task/<tid>/children`
-  leaves it no shorter list). A child's grace starts when a walk first lists
-  it and its KILL waits for the walk after its deadline, so slow walks spend
-  the budget the cleanup is given in seconds (2.0 s of TERM grace a child,
-  5.0 s for the cleanup, 0.5 s more to reap, 6.0 s in the parent): a command
-  that ignores TERM over a child that ignores it too takes both graces and
-  about five walks. Reproducer on any host: slow each walk in the supervisor
-  process, here through the `replace_supervisor` fixture of
-  `test/test_autoreview.py`,
-
-  ```python
-  replace_supervisor("""
-  import time
-  from pathlib import Path
-  walk = Path.iterdir
-  def slow(self):
-      time.sleep(1.5)
-      return walk(self)
-  Path.iterdir = slow
-  """)
-  ```
-
-  and cancel `run_subprocess` on a command that ignores TERM once its
-  worker, which ignores TERM too, runs in the command's group or detached
-  (the two TERM-ignoring cases of
-  `test_cancellation_gives_descendants_term_grace`, with these lines in
-  place of that test's clock and without its `finish_proc` limit; a try that
-  does not reproduce ends `[term grace] cancelled`, and the check stops
-  there, because without that clock nothing writes the signal log the test
-  reads next). Where the cancellation should be confirmed it ends
-  `supervisor cleanup exceeded its deadline; forcibly stopped its group,
-  detached-child cleanup is unconfirmed` (the parent's limit) or `supervisor
-  cleanup failed; detached-child cleanup is unconfirmed` (the supervisor's):
-  on a quiet host (load 42 to 112 on 144 CPUs) in 12 of 12 cases at 1.5 s a
-  walk, 6 of 6 at 1.0 s, 3 of 6 at 0.5 s and 1 of 12 at 0.25 s.
-  `run_tests.py` answers these errors by keeping its GPU claim. Without the
-  slowing, on a host with 3,246 to 3,452 processes one walk took 175 to
-  238 ms, the loop made 4 to 6 passes a second and was bound by the CPU; at
-  a load of 198 to 294 and niceness 19 the four cases of that test, then on
-  a real clock, failed in 6 of 20 runs (8 cases: six times the parent's
-  error, twice the supervisor's). The errors were seen again on 2026-11-29,
-  under memory pressure.
-- Since: on `main` when the entry was added.
-- Why deferred: the walk is how the loop learns which children exist, so
-  making it rare is a redesign of the cleanup, not a local correction: the
-  loop has to keep the children it knows between walks, signal them from
-  that list at their deadlines, walk only to discover adopted ones and take
-  its end from `waitpid`. That changes when signals are sent and children
-  reaped in the cleanup of every test lane and every review, which work
-  today, and judging it takes measurements on loaded hosts with thousands
-  of processes. It is also a change to the workflow's own tools, which
-  `AGENTS.md` leaves to the user (When a tool or these instructions are
-  wrong).
-- Pinned by: no test holds the budget under slow walks. Two run the real
-  loop on a real clock.
-  `test_runner_retires_children_before_successor_and_claim_release` in
-  `test/test_agent_scripts.py` (a child that ignores TERM, one grace, then
-  the claim's release) fails on a slow enough host with these two errors
-  (with each walk slowed by 1.5 s in two of its four modes, by 3.0 s in all
-  four). The no-abort cases of
-  `test_completion_or_abort_terminates_reviewer_descendants` in
-  `test/test_autoreview.py` hold a command and the cleanup after it inside
-  the command's limit (`timeout=5`; once the supervisor's exit is seen,
-  `finish_proc` skips its 6 s wait) and fail first on that limit, `timed
-  out after 5s` (any cleanup error follows after `; `): the detached case
-  at 3.0 s a walk.
-  `test_cancellation_gives_descendants_term_grace` runs real processes under
-  a supervisor whose clock the test owns, and
-  `test_cleanup_drains_late_adopted_generations` pins the grace arithmetic
-  on a simulated one.
+- Area: Linux test and review supervisors on kernels without a readable
+  `/proc/thread-self/children`. Finding an adopted worker requires reading
+  process parentage from `/proc/<pid>/stat`.
+- What is wrong: on cancellation, two mandatory discovery walks can
+  still exhaust the parent's 6 s cleanup limit if each takes 3 s.
+  Simulate a command in
+  the supervisor's group that ignores TERM and leaves one detached
+  worker that ignores TERM. In
+  `test_cleanup_slow_discovery_keeps_the_signal_and_reap_deadlines`,
+  increase the walk cost to 3 s and adopt just PID 124. With 20 ms from
+  KILL to reap, the first walk ends at 3 s and the second starts at
+  3.03 s. The supervisor cannot find the worker before the parent's
+  deadline. The runner reports unconfirmed cleanup and retains its GPU
+  claim. This is a simulated delay. No 3 s walk has been measured here.
+- Since: reproduced on main at `4cad43b53`, where the supervisor also
+  walks on every poll and the same simulation fails at 1.5 s per walk.
+  The supervisor now tracks children between walks and uses the kernel's
+  per-thread list when available. At 1.5 s per walk the two-worker test
+  finishes in 5.04 s, including staggered exits. After a command
+  finishes on its own the supervisor allows up to 30 s for worker
+  exit, while keeping the same signal deadlines. This extra wait ends
+  if the parent cancels or exits.
+- Why deferred: when discovering each generation takes half the entire
+  timeout, changing the polling frequency cannot make the generations
+  visible in time. Removing this dependency would require a different
+  way to track descendants across forks and session changes on these
+  kernels. Extending the deadline changes the cancellation contract.
+- Pinned by: none at 3 s. The 1.5 s case and adoption without a direct
+  child exit are covered by the cleanup tests in `test/test_autoreview.py`.
 
 ## cute-tcgen05-allocation-after-relinquish
 
@@ -13210,16 +13153,14 @@ these labelled lines.
 ## index-type-chosen-from-element-count
 
 - Area: the index type of a kernel and the address arithmetic the lowerings
-  write in it; measured on CuTe and on Triton. Two mechanisms. The automatic
-  type (no `index_dtype` given) is chosen from the element counts of the
-  arguments: `_tensor_index_class` in `helion/runtime/kernel.py` counts a
-  tensor's elements, and both the bind's choice (`_resolve_index_widths`) and
-  the binding key of a kernel without static shapes
-  (`_dynamic_tensor_width_key`) ask it. Reached by a tensor argument that is a
-  view of few elements spaced far apart in a large storage, and by a kernel
-  that allocates a tensor of more elements than any argument has. The other
-  mechanism is CuTe's alone: under `index_dtype=torch.uint32` an offset of
-  2**31 or more is added to a tensor's pointer as a negative number.
+  write in it. Automatic indexing picks a width from the element counts,
+  dimension sizes and strides of the tensors in the argument pytree and
+  unregistered dataclass fields. This misses tensors in closure cells.
+  A kernel can also allocate a larger tensor itself. An explicit
+  `index_dtype` keeps its requested width for strided inputs, including
+  those whose last element offset exceeds the type's maximum. CuTe also
+  treats large unsigned offsets as signed. Under `index_dtype=torch.uint32`
+  an offset of 2**31 or more is added to a tensor's pointer as a negative number.
   The ordinary CuTe exchange for compressed split panels widens its scalar
   tensor addresses before multiplying by the physical strides. It verifies
   the input and output layouts at launch and declines synthetic K lane folds.
@@ -13229,12 +13170,12 @@ these labelled lines.
   state the limit (`cute_mma.launch_index_reach`), and a launch with a
   tensor whose last element lies past it is refused
   (`launcher._validate_index_reach`).
-- What is wrong: a view with few elements whose last element lies past
-  2**31 - 1 elements from its first gets 32-bit indices, because the index
-  type is chosen from the element count, and the generated code multiplies an
-  index by the view's stride in that type.
+- What is wrong: under an explicit `index_dtype=torch.int32`, the product
+  of a row and its stride can overflow. The resulting offset can point
+  outside the tensor's storage.
 
   ```python
+  @helion.kernel(index_dtype=torch.int32)
   def add_one(x, out):
       for tile in hl.tile(x.size(0)):
           out[tile] = x[tile] + 1
@@ -13245,8 +13186,9 @@ these labelled lines.
   out = torch.zeros(2100, dtype=torch.int8)
   ```
 
-  Bound on `(x, out)`, the kernel takes int32 indices
-  (`_tensor_index_class(x, 2**31 - 1)` is 0). Measured on a CPU, no device:
+  Automatic indexing now takes int64 for this view. With explicit int32,
+  `_tensor_index_class(x, 2**31 - 1)` is still 0. The original measurements
+  on a CPU, before automatic indexing widened this case, were:
   - CuTe, with and without static shapes: the code loads
     `(x.iterator + cutlass.Int32(indices_0) * cutlass.Int32(x.layout.stride[0]))`.
     Run for every thread by `helion._testing.cute_thread_simulator`, the
@@ -13271,7 +13213,22 @@ these labelled lines.
   and the contiguous copy of the view. So does the far view itself under
   `index_dtype=torch.int64`, without static shapes.
 
-  The same choice misses a tensor that the kernel allocates: the type is
+  Automatic indexing also misses a tensor in a callable's closure.
+  For example, in
+  `test/test_binding_guard_schema.py`, bind `_row_sum_plus_callable` with
+  dynamic shapes on a (5, 64) tensor and `_rows_of(table)`:
+
+  ```python
+  table = torch.empty_strided((5,), (2**29,), device="meta")
+  ```
+
+  The closure reads `table[rows]`. On row 4 the offset is 2**31. The
+  binding chooses int32 and CuTe emits
+  `cutlass.Int32(indices_0) * cutlass.Int32(addend_of_closure_0.layout.stride[0])`.
+  Triton also binds this case with int32. Checked the generated source
+  on CPU, on main and with automatic stride checks.
+
+  Automatic indexing misses a tensor that the kernel allocates. The type is
   chosen from the arguments (`_resolve_index_widths(settings, args)`), before
   the kernel's own tensors exist.
 
@@ -13294,8 +13251,7 @@ these labelled lines.
   with static shapes refuses the kernel with `IndexOffsetOutOfRangeForInt32`,
   as above.
 
-  The second mechanism is not the choice's, and no change of the choice
-  reaches it. Under `index_dtype=torch.uint32` a kernel takes tensors of up
+  Under `index_dtype=torch.uint32` a kernel takes tensors of up
   to 2**32 - 1 elements (`_resolve_index_widths` compares an argument's
   element count with the type's maximum), and CuTe extends a uint32 offset to
   the address as a signed number. For `add_one` on the view above, whose last
@@ -13312,31 +13268,25 @@ these labelled lines.
 - Since: on `main` when the entry was added.
 - Why deferred: the second of the three meanings of too large in
   `AGENTS.md` (Fix What You Find) for the far view and for the unsigned
-  offset, and the first for the tensor that the kernel allocates.
+  offset, and the first for the tensor that the kernel allocates and
+  the closure cells.
 
-  The far view. Each way to close its two holes (CuTe; Triton without
-  static shapes) alters the generated code, the results or the timing of
-  programs that work today, in code that the change which added this entry
-  does not touch (`helion/runtime/kernel.py`,
-  `helion/_compiler/indexing_strategy.py` and the address arithmetic of the
-  backends), and is judged by a measurement of its own on devices, for one
-  the cost of a 64-bit multiply in every address under both backends:
-  - Choosing the type from the offset of the last element is a change of
-    `_tensor_index_class`, which serves the choice
-    (`_resolve_index_widths`), the key (`_dynamic_tensor_width_key`) and
-    the standalone AOT files (they link it by source). It turns the refusal
-    that Triton's kernels with static shapes get today into a 64-bit
-    kernel, and it changes the code of the program that pins the refusal:
-    with tensor descriptors that program keeps 32-bit indices and widens
-    the one product (`tl.cast(indices_0[:, None], tl.int64) * 536870912`).
-  - Widening the product in generated code makes every address of every
-    kernel without static shapes a 64-bit multiply, on both backends; its
-    cost is measured on devices.
-  - Checking the span on the host at each call is new work on the call path
-    of every such kernel.
-  - A refusal for CuTe alone is a new check at the CuTe bind, since its
-    lowerings write their offsets in many places: a bind that succeeds today
-    would raise.
+  Covering closure cells needs a common walk for the binder, its dynamic
+  key and standalone guards. A walk of every closure cell would ask for
+  strides even where the function is unused,
+  running caller code that can resize an already keyed input. Reading
+  through the tensor base class instead need not give the strides the
+  trace sees (`exact-metadata-does-not-ask-a-captured-tensor-through-caller-code`).
+
+  An explicit int32 may be deliberate. For instance Triton can use
+  32-bit descriptor coordinates and widen just the pointer fallback
+  (`tl.cast(indices_0[:, None], tl.int64) * 536870912`). Refusing the bind
+  based on span alone would reject those valid programs. CuTe worklist
+  stores can also widen just the offsets (`_Rows.element`). With dynamic
+  shapes, Triton may see only a symbolic span. Forcing wide products
+  for all such pointer accesses or checking their span at every launch
+  calls for separate device measurements. CuTe emits those products
+  in multiple lowering paths, as for unsigned offsets below.
 
   The tensor that the kernel allocates: the first meaning, a change of the
   order in which a bind is made and not a local correction. The tensor has
@@ -13361,7 +13311,7 @@ these labelled lines.
   A limit of 2**31 - 1 for uint32 at the bind refuses kernels that bind
   today, on every backend. Judging either takes a tensor of 2**31 elements
   or more on a device.
-- Pinned by: Triton's refusal under static shapes, in
+- Pinned by: Triton's refusal with explicit int32 under static shapes in
   `test/test_tensor_descriptor_codegen.py::test_descriptor_fallback_widens_before_multiplying_a_large_stride`
   (a meta tensor of 512 elements with a row stride of 2**29); no test holds
   the overflow, the kernel's own tensor or the unsigned offset.
@@ -16272,6 +16222,38 @@ these labelled lines.
   `TestPallas.test_fori_loop_nested_same_tensor_scratch_miscompiles`
   (`@unittest.expectedFailure`).
 
+## inductor-var-mean-nonfinite-mean
+
+- Area: the mean returned by `torch.var_mean` on CUDA, in stock Inductor
+  and helion.inductor (Triton and CuTe). Both Inductor's two-step
+  variance and a persistent Welford reduction can use a sum for the mean.
+- What is wrong: on B200 with PyTorch 2.17.0.dev20261201, the mean of
+  an rdim containing an infinity and finite values can be inf where
+  eager returns NaN. For example, with the default reduction settings:
+
+  ```python
+  def stats(x):
+      return torch.var_mean(x, -1, correction=0)
+
+  x = torch.ones(4, 16, device="cuda")
+  for i in range(3):
+      x[i, i] = float("inf")
+  ```
+
+  The first three means are NaN in eager and inf with either compiled
+  backend. The first three variances are NaN in all three. For an rdim
+  of 3 instead of 16, eager gives [NaN, inf, NaN] for those means and
+  stock Inductor gives [inf, inf, inf], as does helion.inductor once
+  the two-step variance's `square` compiles.
+- Since: reproduced for rdims of 16 and 17 on main at `148b6d980` with
+  both Helion backends, and for all three sizes with stock Inductor.
+- Why deferred: matching eager requires its Welford reduction order.
+  In particular, returning NaN for every infinite mean would get the
+  second mean wrong at an rdim of 3. Replicating eager's assignment of
+  elements to threads and its merges would replace the reduction strategy
+  for working kernels and change finite results and performance.
+- Pinned by: none.
+
 ## inductor-div-by-constant-reciprocal
 
 - Area: helion.inductor on every backend, and stock Inductor alike: a
@@ -16491,35 +16473,6 @@ these labelled lines.
   plan on `lane_arg_relations` (about 2 us more host time a launch on an
   M4 Pro) and changes the generated code of masked loads in kernels that
   work today with tensors PyTorch allocated.
-- Pinned by: none.
-
-## inductor-compute-cast-skips-emulated-rounding
-
-- Area: helion.inductor's casts under `emulate_precision_casts`, Triton and
-  CuTe kernels.
-- What is wrong: a cast to bf16 or fp16 that computes in float32
-  (`ops.to_dtype(x, dtype)` with compute types) widens a float32 `x`
-  without rounding it to the narrow dtype, as stock Triton does
-  (`triton_compute_type()`). The mode's round trips in the IR round the
-  low-precision pointwise ops, but a lowering that ends with such a cast and
-  no barrier leaves its result unrounded for a consumer fused after it:
-  `quantized_decomposed.dequantize_per_channel(..., out_dtype=torch.bfloat16)`
-  (`torch/_inductor/lowering.py`, its final `ops.to_dtype(val, out_dtype)`),
-  then `.sum(dim=-1)`. For a 64 x 128 int8 input whose rows start
-  `[1, 2, -3]` and are zero otherwise, per-row scale `1.00390625`, zero
-  point 0, axis 0, the three values round in bf16 to 1, 2 and -3.015625, so
-  eager's row sum is -0.015625; the unrounded float32 values sum to 0.
-  Derived from reading Inductor's lowerings; not yet run on a CUDA device.
-  Metal rounds every such cast (`rounds_narrow_casts()` in
-  `helion/inductor/codegen/overrides.py`), as stock Inductor's
-  `MetalOverrides.to_dtype()` does.
-- Since: on `main` when the entry was added (helion.inductor took the mode
-  on Triton and CuTe with "[inductor] Honor emulate_precision_casts as stock
-  Inductor does").
-- Why deferred: rounding every compute-typed narrow cast on Triton and CuTe
-  changes their generated code and results under the mode, against stock
-  Triton's, which only CUDA measurements can judge; the change that found
-  the gap is about Metal.
 - Pinned by: none.
 
 ## overlapping-captures-leave-the-streams-on-a-capture
@@ -17700,103 +17653,13 @@ these labelled lines.
   the worker started.
 - Pinned by: none.
 
-## autodiff-reverse-cumsum-loses-suffix-values
-
-- Area: experimental autodiff, the backward of a floating-point
-  `torch.cumsum` across a full dimension.
-- What is wrong: `_rewrite_reverse_cumsum` in
-  `helion/experimental/autodiff.py` replaces a reverse scan with
-  `g.sum(d, keepdim=True) - g.cumsum(d) + g`. A value before a suffix
-  can contaminate that suffix. On PyTorch 2.17.0.dev20261218, the FX
-  backward returned by `differentiate_graph` for `x.cumsum(1)` on a
-  1 by 4 float32 input has the following error.
-
-  ```python
-  g = torch.tensor([[float("nan"), 1.0, 2.0, 3.0]])
-  eager = g.flip([1]).cumsum(1).flip([1])  # [[nan, 6, 5, 3]]
-  actual = g.sum(1, keepdim=True) - g.cumsum(1) + g  # all NaNs
-  ```
-
-  A leading positive infinity also gives all NaNs. With a leading
-  `1e20`, cancellation leaves the last three values at 1, 2 and 3.
-- Since: eb1867f09, Add multi tile loop support to autodiff (#2338).
-- Why deferred: the rewrite avoids a tiled flip with incorrect indexing.
-  A fix needs a reverse scan in generated backward kernels as well as
-  the executable FX graph. It changes generated gradients and their
-  reduction order independently of the nightly type annotations. It
-  needs separate numerical and device checks for the scan axis, tile
-  boundaries and accumulation dtypes on each supported backend.
-- Pinned by: none.
-
-## nested-tensor-ends-the-process-in-a-prepared-guard
-
-- Area: the prepared argument guard (`_make_prepared_arg_guard`,
-  `helion/runtime/kernel.py`) of the prepared calls that a kernel call
-  tries first (`Kernel._prepared_front`) and of a `BoundKernel`'s direct
-  prepared call (`_direct_prepared_call`), on every backend that prepares
-  calls (Pallas does not). Reached by a strided nested tensor, and by the
-  batched nested tensor that `torch.vmap` over a nested tensor passes,
-  also one kept after the transform returns, where such a guard checks a
-  plain tensor: as an argument, or inside an argument whose contents the
-  guard reads (a list was measured).
-- What is wrong: both tensors are exactly `torch.Tensor`, and the batched
-  one is not nested by `is_nested`, so they pass the Python checks of a
-  guard such as `add_one`'s below. (On Triton the guard of a kernel with
-  two or more input tensors also checks their storages, and
-  `untyped_storage()` raises for the batched tensor: that guard refuses
-  it in Python.) The guard's last check, dynamo's `TensorGuards` C++
-  check (`cxx_tensor_check`), compares each tensor's Python type and
-  their distinctness, then reads its sizes and strides, before its
-  dispatch keys, dtype and device; it has no Python exception boundary,
-  so the `c10::Error` of those reads ends the process with exit status
-  134.
-
-  ```python
-  add_one(torch.randn(64, device="cuda"))  # prepares the call
-  add_one(torch.nested.nested_tensor(
-      [torch.randn(24, device="cuda"), torch.randn(40, device="cuda")]))
-  # "NestedTensorImpl doesn't support strides"
-  torch.vmap(add_one)(torch.nested.nested_tensor(...))
-  # "sizes() is not supported for batched nested tensors"
-  ```
-
-  Measured on `main` at ab8b7aabb, Triton and CuTe, on a B200: a kernel
-  call, a direct `BoundKernel` call, a list argument, a call inside
-  `torch.vmap` and a call with a kept batched tensor each end the process.
-  A call that the front refuses walks its arguments for such a tensor
-  before it tries the other prepared calls (`_holds_nested_tensor`) and
-  goes to its dispatch, which raises a `RuntimeError`. The walk reads
-  `is_nested`, which an active `TorchFunctionMode` answers: a mode that
-  answers it falsely while it forwards the rest lets a nested tensor
-  reach those guards as well.
-- Since: on `main` when the entry was added.
-- Why deferred: a check in the guard costs every call of every kernel,
-  while the cause is elsewhere. Reading `<path>.shape is not None` for
-  each tensor that the C++ check covers, before it, raises a translated
-  error for both tensors, which the guard takes as a refusal; but every
-  guard a call tries pays the reads. Host time a call on one B200, with
-  1/2/4/8 shapes in rotation (median of 8 interleaved rounds): a 1-D add
-  +0.12/+0.45/+0.80/+1.52 us (base 13.6-18.5 us), a scalar axpy
-  +0.30/+0.48/+0.82/+1.83 us (base 13.9-19.1 us), paged attention
-  +0.61/+1.31/+2.44/+4.88 us (base 27.7-38.1 us, +12.8 % at eight
-  shapes). Reading `is_nested` alone costs less (paged attention +2.93 us
-  at eight shapes) and misses the batched tensor. The cause is that
-  dynamo's `TensorGuards` check has no Python exception boundary: an
-  error raised there as a Python exception would be a refusal, at no
-  cost to the calls it accepts.
-- Pinned by: none for the front and the direct call, which end the
-  process; `test/test_prepared_call.py`,
-  `test_nested_tensor_behind_the_front_goes_to_its_dispatch` (slow) and
-  `test_nested_call_tries_only_the_bucket_it_walked_for` hold the walk
-  behind the front.
-
 ## triton-fixed-tile-block-not-a-power-of-two
 
-- Area: the Triton backend, a tile loop whose fixed block size is not a
-  power of two (`hl.tile(n, block_size=3)`), among them
-  `examples/paged_attention.py` at a head group that is not a power of two
-  (`hl.tile([num_q_blocks, num_heads], block_size=[1, num_queries_per_kv])`
-  at 24 query heads over 8 KV heads, 40 over 8, 12 over 2 or 28 over 4).
+- Area: Triton and backends that share its range lowering, including
+  TileIR and Gluon, for a tile loop whose fixed block size is not a
+  power of two (`hl.tile(n, block_size=3)`). The paged attention example
+  splits each KV group into equal power-of-two tiles of query heads
+  on those backends.
 - What is wrong: such a kernel does not compile. The tile's index renders
   as `tl.arange(0, _BLOCK_SIZE_k)` (`TritonBackend.arange_expr`) with
   `_BLOCK_SIZE_k = tl.constexpr(3)`, and Triton refuses the range:
@@ -17823,10 +17686,77 @@ these labelled lines.
 - Why deferred: the index of such a tile would have to run over the next
   power of two with a mask of the lanes past the block size, which every
   access, reduction, view and dot over the tile then carries as it
-  carries the mask of a partial last tile. The paged example flattens
-  such a tile through a view into the `G * q_block` rows of its dots, and
-  the padded rows inside that view would have to be kept out of its
-  masks, row reductions and dots: a lowering of padded rows through views
-  and dots that the Triton backend does not have, judged on its own.
-- Pinned by: none (the head-group tests in `test/test_examples.py` run on
-  CuTe only).
+  carries the mask of a partial last tile. Flattening a padded tile
+  through a view would also require carrying the mask of the padded
+  rows through reductions and dots.
+- Pinned by: none for arbitrary fixed tiles. The example workaround is
+  covered by `test_paged_attention_split_head_groups` in
+  `test/test_examples.py`.
+
+## xpu-bound-kernel-reuses-another-models-dot-minimum
+
+- Area: the in-memory bound-kernel cache on XPU.
+  `_device_specialization_key` in `helion/runtime/kernel.py` keys
+  `device.type`, CUDA capability, and the promotion key. Capability is
+  `None` for every non-CUDA device, and the device index is not in the
+  key.
+- What is wrong: the second bind of one kernel on a different XPU model
+  reuses the first bind, including the `min_dot_size` taken from the
+  first device's properties. Identical models have the same properties,
+  so the minimum matches. A floor that is too small allows a tile the
+  other model's `min_dot_size` rejects. Stock Triton's frontend asserts
+  at compile time that a dot's extents are at least that minimum, so
+  an undersized tile should fail the compile rather than return a wrong
+  value. That was read from the stock frontend; the Intel Triton fork
+  was not installed, and it was not run on an XPU. A floor that is too
+  large raises a smaller tile to that floor
+  (`BlockSizeSpec.update_min`), so that model never runs the smaller
+  tile. Before "[compiler] Pass the device to
+  torch.xpu.get_device_properties in _min_dot_size", `_min_dot_size`
+  read the current XPU's properties. With cold caches, two models whose
+  minima differ, and `xpu:1` current, binding a static-shape matmul on
+  `xpu:0` and then on `xpu:1` with the same shapes, strides and dtypes
+  made the second bind right: the first bind stored `xpu:1`'s
+  properties and the reuse handed them back. With `xpu:0` current for
+  the first bind, the second bind on `xpu:1` is wrong on main as well.
+- Since: on main when the entry was added. The properties read is what
+  "[compiler] Pass the device to torch.xpu.get_device_properties in
+  _min_dot_size" corrects.
+- Why deferred: the fix covers the in-memory bound-kernel key, the fast
+  dispatch key, and the per-model extractor schemas, as in "[compiler]
+  Key the in-memory bound-kernel cache on the XPU hardware name".
+- Pinned by: none.
+
+## tileir-scan-of-a-matrix-product
+
+- Area: TileIR on B200, a scan of a matrix product in one device
+  program. The generated backward of a single-loop matrix product
+  now materializes products feeding its reverse scans in PyTorch.
+- What is wrong: the scan returns incorrect partial sums. For example,
+  with TileIR, run the kernel below on two 64 by 32 FP32 tensors of
+  integers from -2 through 2, with seed 20. On B200, 4004 of the 4096
+  values differed from `(a @ b.T).flip(1).cumsum(1).flip(1)`, with
+  maximum absolute error 217. The values are exactly representable.
+  The product alone and the scan of a stored product both matched.
+
+  ```python
+  @helion.kernel(config=helion.Config(block_sizes=[32]))
+  def product_then_scan(a, b):
+      out = a.new_empty([a.size(0), b.size(0)])
+      for row in hl.tile(a.size(0)):
+          out[row, :] = hl.cumsum(a[row, :] @ b[:, :].T, 1, reverse=True)
+      return out
+  ```
+
+- Since: reproduced on main at `148b6d980` with the CI compiler
+  (Triton-to-tile-IR `817190b130`) and PyTorch 2.13.0. The underlying
+  `tl.dot` followed by `tl.associative_scan` also failed in the forward
+  direction, and on FP16 and BF16 operands in reverse.
+- Why deferred: arbitrary device code needs a way to split dependent
+  operations across launches or a fix in the TileIR compiler. Reversing
+  the product orientation just changes which tile sizes fail. Forcing
+  IEEE FP32 products instead of tensor cores slowed a 128 by 128 by 128
+  tile from 24 to 1580 microseconds over 65536 rows.
+- Pinned by: none for hand-written kernels. The generated backward
+  workaround is covered by `test_cumsum_before_square_matmul` and
+  `test_tileir_scans_of_both_matmul_inputs` in `test/test_autodiff.py`.

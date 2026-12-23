@@ -416,19 +416,14 @@ def entirely_nan(t: torch.Tensor, chunk_size: int = 2**22) -> bool:
     """Whether ``t`` is a non-empty floating-point tensor of NaNs only.
 
     A tensor whose first element is a number returns at once.  Otherwise
-    this checks chunks of ``chunk_size`` elements of the flattened tensor (a
-    copy of a non-contiguous one, as in ``_chunked_rms``: an expanded row
-    costs its logical size) and stops at the first one holding a number.
+    this checks chunks of ``chunk_size`` elements in logical order and stops
+    at the first one holding a number.
     """
     if not (t.is_floating_point() or t.is_complex()) or t.numel() == 0:
         return False
     if not bool(torch.isnan(t[(0,) * t.dim()])):
         return False
-    flat = t.reshape(-1)
-    return all(
-        bool(torch.isnan(flat[start : start + chunk_size]).all())
-        for start in range(0, flat.numel(), chunk_size)
-    )
+    return all(bool(torch.isnan(chunk).all()) for chunk in _flat_chunks(t, chunk_size))
 
 
 def fp4_bytes(t: torch.Tensor) -> torch.Tensor:
@@ -489,7 +484,8 @@ def assert_close(
     to the global output scale, not to the element's own magnitude, so a fixed
     elementwise atol falsely rejects every config that restructures the
     reduction (e.g. all split_k > 1 matmul configs). The scaling never
-    tightens the check.
+    tightens the check. On MPS and TPU, an overflow in the float32 sum
+    of squares leaves the original atol in effect.
 
     With ``atol_scale="peak"`` the floor is instead
     ``atol * max(|expected|)`` over the finite elements of each floating-point
@@ -678,6 +674,75 @@ def _is_number(leaf: object) -> bool:
     return isinstance(leaf, (int, float, complex, np.number))
 
 
+def _can_flatten_as_view(t: torch.Tensor) -> bool:
+    # Even x[:, ::2] can flatten without a copy if x has even width.
+    step = None
+    for size, stride in zip(reversed(t.shape), reversed(t.stride()), strict=True):
+        if size > 1:
+            if step is not None and stride != step:
+                return False
+            step = stride * size
+    return True
+
+
+def _copy_flat_slice(t: torch.Tensor, start: int, out: torch.Tensor) -> None:
+    """Copy t.reshape(-1)[start:start + out.numel()] directly into out."""
+    inner = t.numel() // t.size(0)
+    first, offset = divmod(start, inner)
+    end, tail = divmod(start + out.numel(), inner)
+    if first == end:
+        _copy_flat_slice(t[first], offset, out)
+        return
+
+    # Copy complete leading indices together. Only the edges need to
+    # descend a dimension, e.g. a chunk spanning x[0, 3:] through x[7, :2].
+    if offset:
+        count = inner - offset
+        _copy_flat_slice(t[first], offset, out[:count])
+        out = out[count:]
+        first += 1
+    if first < end:
+        middle = t[first:end]
+        out[: middle.numel()].view_as(middle).copy_(middle)
+    if tail:
+        _copy_flat_slice(t[end], 0, out[-tail:])
+
+
+def _flat_chunks(t: torch.Tensor, chunk_size: int) -> Iterator[torch.Tensor]:
+    """Yield the slices of t.reshape(-1), copying at most one chunk at a time.
+
+    Flattening x[:, 1:] or x.T before slicing can exhaust device memory
+    before the scan begins. Keep the same flat intervals even when
+    their boundaries fall inside multiple dimensions.
+    """
+    if (
+        t.numel() <= chunk_size
+        or t.device.type == "tpu"
+        or t.is_quantized
+        or t.is_contiguous()
+        or _can_flatten_as_view(t)
+    ):
+        flat = t.reshape(-1)
+        for start in range(0, flat.numel(), chunk_size):
+            yield flat[start : start + chunk_size]
+        return
+
+    for start in range(0, t.numel(), chunk_size):
+        chunk = t.new_empty((min(chunk_size, t.numel() - start),))
+        _copy_flat_slice(t, start, chunk)
+        yield chunk
+
+
+def _comparison_chunks(
+    actual: torch.Tensor, expected: torch.Tensor, chunk_size: int
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    return zip(
+        _flat_chunks(actual, chunk_size),
+        _flat_chunks(expected, chunk_size),
+        strict=True,
+    )
+
+
 def _assert_non_finite_bytes_match(
     actual: torch.Tensor, expected: torch.Tensor, chunk_size: int = 2**22
 ) -> None:
@@ -690,12 +755,8 @@ def _assert_non_finite_bytes_match(
         )
     if actual.device != expected.device:
         actual = actual.to(expected.device)
-    actual_flat = actual.reshape(-1)
-    expected_flat = expected.reshape(-1)
     chunk_size = _accuracy_chunk_size(expected, chunk_size)
-    for start in range(0, expected_flat.numel(), chunk_size):
-        a8 = actual_flat[start : start + chunk_size]
-        b8 = expected_flat[start : start + chunk_size]
+    for a8, b8 in _comparison_chunks(actual, expected, chunk_size):
         non_finite = ~torch.isfinite(a8.to(torch.float32)) | ~torch.isfinite(
             b8.to(torch.float32)
         )
@@ -722,11 +783,9 @@ def _assert_complex_nan_parts_close(
     whenever either part of each is a NaN, so ``NaN+1j`` would match
     ``NaN+999j``; the other values are left to it.  Chunked as
     ``_chunked_assert_close`` is."""
-    actual_parts = torch.view_as_real(actual.resolve_conj()).reshape(-1, 2)
-    expected_parts = torch.view_as_real(expected.resolve_conj()).reshape(-1, 2)
-    for start in range(0, actual_parts.shape[0], chunk_size):
-        actual_chunk = actual_parts[start : start + chunk_size]
-        expected_chunk = expected_parts[start : start + chunk_size]
+    for i, (a, b) in enumerate(_comparison_chunks(actual, expected, chunk_size)):
+        actual_chunk = torch.view_as_real(a.resolve_conj())
+        expected_chunk = torch.view_as_real(b.resolve_conj())
         nan = actual_chunk.isnan().any(-1) | expected_chunk.isnan().any(-1)
         if not nan.any():
             continue
@@ -741,7 +800,7 @@ def _assert_complex_nan_parts_close(
             index = int(nan.nonzero()[int((~close).nonzero()[0, 0]), 0])
             raise AssertionError(
                 "Complex values holding a NaN differ in a part during autotuner "
-                f"accuracy check, first at flat index {start + index}: actual "
+                f"accuracy check, first at flat index {i * chunk_size + index}: actual "
                 f"{complex(*actual_chunk[index].tolist())}, expected "
                 f"{complex(*expected_chunk[index].tolist())}"
             )
@@ -868,7 +927,7 @@ class AccuracyCheck:
     # Bump whenever a behavior reachable from ``assert_close`` changes: cached
     # autotune results are keyed by it, and the loose cache key holds no hash
     # of Helion's source.
-    VERSION: ClassVar[int] = 4
+    VERSION: ClassVar[int] = 5
 
     def __post_init__(self) -> None:
         for name in ("atol", "rtol"):
@@ -979,28 +1038,36 @@ def _chunked_rms(t: torch.Tensor, chunk_size: int) -> float:
 
 
 def _compute_rms(t: torch.Tensor, chunk_size: int) -> float:
-    flat = t.reshape(-1)
-    if flat.numel() == 0:
+    if t.numel() == 0:
         return 0.0
     if t.device.type == "tpu":
         # XLA fuses the conversion, mask, square, and reduction. Keeping the
         # whole reduction on device avoids one host synchronization per chunk.
-        total, count = _finite_sum_of_squares(flat.to(torch.float32))
+        total, count = _finite_sum_of_squares(t.reshape(-1).to(torch.float32))
         return math.sqrt(total / count) if count else 0.0
     chunk_size = _accuracy_chunk_size(t, chunk_size)
-    # Accumulate in float64 so large-magnitude outputs cannot overflow the
-    # sum of squares. MPS has no float64; use float32 there — an overflow to
-    # inf makes the RMS non-finite, and the caller then keeps the unscaled
-    # atol floor.
+    # Accumulate in float64 to avoid overflow for float32 and narrower
+    # inputs. MPS has no float64, so it accumulates in float32.
     acc_dtype = torch.float32 if t.device.type in ("mps", "tpu") else torch.float64
     total = 0.0
     count = 0
-    for start in range(0, flat.numel(), chunk_size):
-        chunk_total, chunk_count = _finite_sum_of_squares(
-            flat[start : start + chunk_size].to(acc_dtype)
-        )
+    for chunk in _flat_chunks(t, chunk_size):
+        chunk_total, chunk_count = _finite_sum_of_squares(chunk.to(acc_dtype))
         total += chunk_total
         count += chunk_count
+    if math.isinf(total) and t.dtype == torch.float64:
+        # A finite value such as 1e200 can overflow when squared. Retry
+        # only on overflow so finite sums keep their original rounding.
+        # Map the peak into [2, 4) with a power of two. Even for the largest
+        # float64 the multiplier is then normal (2**-1022).
+        peak = _compute_peak(t, chunk_size)
+        scale = math.ldexp(1.0, 2 - math.frexp(peak)[1])
+        total = 0.0
+        for chunk in _flat_chunks(t, chunk_size):
+            chunk_total, _ = _finite_sum_of_squares(chunk * scale)
+            total += chunk_total
+        # Rounding must not push the result past the largest finite value.
+        return min(peak, math.sqrt(total / count) / scale)
     return math.sqrt(total / count) if count else 0.0
 
 
@@ -1011,11 +1078,9 @@ def _chunked_peak(t: torch.Tensor, chunk_size: int) -> float:
 
 
 def _compute_peak(t: torch.Tensor, chunk_size: int) -> float:
-    flat = t.reshape(-1)
     chunk_size = _accuracy_chunk_size(t, chunk_size)
     peak = 0.0
-    for start in range(0, flat.numel(), chunk_size):
-        chunk = flat[start : start + chunk_size]
+    for chunk in _flat_chunks(t, chunk_size):
         if chunk.dtype != torch.float64:
             chunk = chunk.to(torch.float32)
         magnitude = torch.where(
@@ -1034,9 +1099,8 @@ def _scaled_atol(
     """``atol`` scaled by the expected tensor's scale (see ``assert_close``)."""
     if atol_scale == "rms":
         rms = _chunked_rms(expected, chunk_size)
-        # The RMS skips non-finite baseline elements; it can still overflow
-        # on MPS (float32 accumulation), and that must not disable the gate:
-        # keep the unscaled floor in that case.
+        # On MPS and TPU the float32 sum can still overflow. Keep
+        # the unscaled floor in that case.
         if math.isfinite(rms):
             return atol * max(1.0, rms)
     elif atol_scale == "peak":
@@ -1113,9 +1177,7 @@ def _assert_close_fp8_ulp(
     dtype = expected.dtype
     atol = _scaled_atol(expected, atol, chunk_size, atol_scale)
     chunk_size = _accuracy_chunk_size(expected, chunk_size)
-    actual_flat = actual.reshape(-1)
-    expected_flat = expected.reshape(-1)
-    total = expected_flat.numel()
+    total = expected.numel()
     mismatches = 0
     non_finite_mismatches = 0
     up = 0
@@ -1123,9 +1185,7 @@ def _assert_close_fp8_ulp(
     worst_rank = -1.0
     worst_index = 0
     worst_diff = worst_actual = worst_expected = 0.0
-    for start in range(0, total, chunk_size):
-        a8 = actual_flat[start : start + chunk_size]
-        b8 = expected_flat[start : start + chunk_size]
+    for i, (a8, b8) in enumerate(_comparison_chunks(actual, expected, chunk_size)):
         a = a8.to(torch.float32)
         b = b8.to(torch.float32)
         both_nan = torch.isnan(a) & torch.isnan(b)
@@ -1160,7 +1220,7 @@ def _assert_close_fp8_ulp(
             rank = float(excess[local])
             if rank > worst_rank:
                 worst_rank = rank
-                worst_index = start + local
+                worst_index = i * chunk_size + local
                 worst_diff = float(diff[local])
                 worst_actual, worst_expected = float(a[local]), float(b[local])
         differs = ~(equal | both_nan)
@@ -1252,11 +1312,9 @@ def _chunked_assert_close(
         # the scalar result. A larger chunk amortizes TPU dispatch overhead while
         # keeping temporary tensors bounded.
         chunk_size = _accuracy_chunk_size(actual, chunk_size)
-    actual_flat = actual.reshape(-1)
-    expected_flat = expected.reshape(-1)
-    for start in range(0, actual_flat.numel(), chunk_size):
-        actual_chunk = actual_flat[start : start + chunk_size]
-        expected_chunk = expected_flat[start : start + chunk_size]
+    for actual_chunk, expected_chunk in _comparison_chunks(
+        actual, expected, chunk_size
+    ):
         if actual.device.type == "tpu":
             if actual.dtype.is_floating_point or actual.dtype.is_complex:
                 if _allclose_equal_nan(

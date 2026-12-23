@@ -31,6 +31,7 @@ from torch._inductor.ir import IRNode
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import ReductionHint
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
@@ -49,7 +50,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
-from ..support import dot_rows_on_x
+from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
 from ..support import names_rdim
@@ -341,9 +342,10 @@ def feeds_only_dots(node: torch.fx.Node | None) -> bool:
     )
 
 
-def rounded_dot_dtype(node: torch.fx.Node | None) -> torch.dtype | None:
-    """The dtype loop-body dot `node` rounds its product to before anything else
-    reads it: its reduction's dtype, reached through casts to that dtype only, as
+def dot_reduction(node: torch.fx.Node | None) -> tuple[bool, torch.dtype | None]:
+    """Whether loop-body dot `node` has a dot reduction, and the dtype
+    it rounds its product to before anything else reads it. This is its
+    reduction's dtype, reached through casts to that dtype only, as
     in ops.reduction(bf16, bf16, "dot", dot) for a bf16 a @ b, or with
     to_dtype(dot, bf16) between them when the product is saved for backward.
     None for a product read in fp32, as torch.mm(a, b, out_dtype=torch.float32)
@@ -353,12 +355,12 @@ def rounded_dot_dtype(node: torch.fx.Node | None) -> torch.dtype | None:
         (node,) = node.users
         if node.target == "to_dtype":
             dtypes.append(cast("torch.dtype", node.args[2]))
-        elif node.target == "reduction":
+        elif node.target == "reduction" and node.args[3] == "dot":
             dtypes.append(cast("torch.dtype", node.args[1]))
-            return dtypes[0] if len(set(dtypes)) == 1 else None
+            return True, dtypes[0] if len(set(dtypes)) == 1 else None
         else:
-            return None
-    return None
+            break
+    return False, None
 
 
 @dataclass(frozen=True)
@@ -523,8 +525,30 @@ class HelionCSEProxy(CSEProxy):
 
     def dot(self, x: CSEVariable, y: CSEVariable) -> CSEVariable:
         kernel = cast("HelionKernel", self.kernel)
-        rounded = rounded_dot_dtype(V.interpreter.current_node)
+        reduced, rounded = dot_reduction(V.interpreter.current_node)
+        if not reduced:
+            # For K=1 Inductor drops the reduction. The pointwise dot may
+            # itself be inlined into the operands of another, reduced dot.
+            return self._default(
+                "mul",
+                (self.to_dtype(x, torch.float32), self.to_dtype(y, torch.float32)),
+                {},
+            )
         return kernel.dot(kernel.as_tensor(x), kernel.as_tensor(y), rounded)
+
+    def div_rn(self, x0: CSEVariable, x1: CSEVariable) -> CSEVariable:
+        # Even with compute upcasting off, addcdiv needs the fp32 quotient:
+        # -1 + x / y for fp16 x = y = 33 gives -5.96e-8 on Triton. Widen
+        # before CSE so it types tmp4 as fp32 and keeps the cast in
+        #     tmp4 = hl._div_rn(tmp2, tmp3)
+        #     tmp5 = tmp4.to(torch.float16)
+        # Without it 2144 / 65 truncates to 32 instead of 33.
+        def widen(arg: CSEVariable) -> CSEVariable:
+            if arg.dtype in (torch.float16, torch.bfloat16):
+                return self.to_dtype(arg, torch.float32)
+            return arg
+
+        return self._default("div_rn", (widen(x0), widen(x1)), {})
 
     def to_dtype(
         self,
@@ -1072,7 +1096,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         super().__init__(tiling, **kwargs)
         self.outer_vars: OrderedSet[CSEVariable] = OrderedSet()
         # A matmul orders r0_ between its dot's row and column axes, so dot
-        # operands read [rows, r0_] and [r0_, cols] (dot_axes()). An outer
+        # operands read [y, r0_] and [r0_, x] (dot_axes()). An outer
         # reduction orders r0_ before x: its x is contiguous in memory and
         # r0_ strided, so that a tile's last dim is the contiguous one, as in the
         # first kernel of a split var_mean over the first dim of a [401408, 144]:
@@ -1082,20 +1106,32 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # and the autotuner must find lanes and vectors along a dim that is not.
         matmul = self.is_native_matmul
         outer = self.inside_reduction and self.reads_strided_rdim(self.features)
-        self.dot_rows, self.dot_cols = self.dot_axes() if matmul else ("y", "x")
+        self.swap_dot_inputs = False
         order = (
-            ("z0_", self.dot_rows, "r0_", self.dot_cols)
+            ("z0_", "y", "r0_", "x")
             if matmul or outer
             else ("z0_", "y", "x", "q_", "r0_")
         )
         numels = {**self.numels}
+        roots = {tree.prefix: tree for tree in self.range_trees}
+        if matmul and "y" in roots and "x" in roots:
+            # Keep the dot's rows on tile_y and columns on tile_x even for
+            # (b.T @ a.T).T, where Inductor's contiguous x indexes the rows:
+            #     for tile_y, tile_x in hl.tile([N, M]):
+            #         ...
+            #         out0[tile_y, tile_x] = acc.to(torch.bfloat16)
+            row, col = self.dot_axes()
+            self.swap_dot_inputs = self.transpose_shared_rhs(col)
+            if self.swap_dot_inputs:
+                row, col = col, row
+            roots["y"], roots["x"] = roots[row], roots[col]
+            numels["y"], numels["x"] = numels[row], numels[col]
         if self.runs is not None:
             # The runs are a tile of the outer loop and tile_r spans one run
             # (rdim_runs()).
             numels["q_"], numels["r0_"] = map(sympy.Integer, self.runs)
         self.axes = tuple(axis for axis in order if axis in numels)
         self.outer_axes = tuple(axis for axis in self.axes if axis != "r0_")
-        roots = {tree.prefix: tree for tree in self.range_trees}
         self.symbols = {
             axis: RUN_INDEX if axis == "q_" else roots[axis].index_sym()
             for axis in self.axes
@@ -1136,10 +1172,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.has_fp32_dot = False
         # The 16-bit dtypes of the dots' operands (split_k_reduction).
         self.half_dot_dtypes: OrderedSet[torch.dtype] = OrderedSet()
-        # Whether the kernel draws random numbers; see rand(), and whether it
-        # draws random integers (randint64()).
+        # hl.rand needs CuTe's word0 stream. The other draws inline helpers
+        # from rng.py that address the Philox words directly.
         self.uses_rand = False
-        self.uses_randint = False
+        self.extra_imports: OrderedSet[str] = OrderedSet()
         # Whether store() wrote the parts of a complex output (codegen_kernel()
         # then asks ptxas for -O2).
         self.stores_complex_parts = False
@@ -1212,18 +1248,84 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.segment_pass = 0
         self.segment_passes: dict[int, int] = {}
 
+    @staticmethod
+    def _split_iteration_ranges(
+        groups: Iterable[sympy.Expr], lengths: Sequence[Sequence[sympy.Expr]]
+    ) -> tuple[
+        list[list[sympy.Expr]], list[list[Callable[[list[sympy.Expr]], sympy.Expr]]]
+    ]:
+        # A fused producer of [M, K] may have one flat loop spanning
+        # [M, 1, K]. The restored unit axis has no loop variable.
+        groups = list(groups)
+        ranges, getters = SIMDKernel._split_iteration_ranges(
+            [size for size in groups if size != 1], lengths
+        )
+        nonunit = iter(ranges)
+        return [next(nonunit) if size != 1 else [] for size in groups], getters
+
     def dot_axes(self) -> tuple[str, str]:
         """The axes of the dot's rows and columns: (y, x), or (x, y) where the loop
         order Inductor picks from the output's layout puts the rows on x
-        (dot_rows_on_x()), as for the transposed product of lowering/mm.py,
-        whose dot then reads [tile_x, tile_r] @ [tile_r, tile_y]. The kernel's
-        dots agree (HelionScheduling.can_fuse())."""
+        (dot_layouts()), as for the transposed product of lowering/mm.py.
+        The kernel's dots agree (HelionScheduling.can_fuse())."""
         rows_on_x: OrderedSet[bool] = OrderedSet()
         for node in self.features.node_schedule:
             if isinstance(node, SchedulerNode):
-                rows_on_x |= dot_rows_on_x(node)
+                rows_on_x.update(rows for rows, _ in dot_layouts(node))
         assert len(rows_on_x) <= 1, "a kernel's dots run their rows on one axis"
         return ("x", "y") if True in rows_on_x else ("y", "x")
+
+    def transpose_shared_rhs(self, col_axis: str) -> bool:
+        """Put a common operand on the left of independent CuTe matmuls.
+
+        For (a @ b, c @ b) this emits b.T @ a.T and b.T @ c.T, writing
+        the transposed tiles into the original outputs. This also undoes
+        lowering's transpose of (a @ b, a @ c), where the common a.T
+        would be on the right. Keep the skinny orientation below CuTe's
+        64-row MMA minimum in either direction.
+        """
+        schedule = self.features.node_schedule
+        if (
+            helion_config.backend != "cute"
+            or len(schedule) < 2
+            or self.numels.keys() != {"x", "y", "r0_"}
+            or min(self.numels["x"], self.numels["y"]) < 64
+        ):
+            return False
+        plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
+        shared = None
+        for node in schedule:
+            if not isinstance(node, SchedulerNode) or not node.is_native_matmul():
+                return False
+            body = node._body
+            loads = body.memory_usage[MemoryUsageType.LOAD]
+            if (
+                len(body.iter_vars) != 2
+                or len(body.reduce_vars) != 1
+                or len(loads) != 2
+                or not body.op_counts.keys() <= plain
+            ):
+                return False
+            y, x = body.iter_vars
+            (k,) = body.reduce_vars
+            col = x if col_axis == "x" else y
+            # The same buffer can supply two different slices of weights.
+            # Match the complete load, including its offset.
+            rhs = None
+            for load in loads:
+                name = load.buffer_name
+                if name is None or V.graph.get_dtype(name) not in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    return False
+                index = body.indexing_exprs[load.index_name]
+                if index.free_symbols == {col, k}:
+                    rhs = (name, index)
+            if rhs is None or (shared is not None and shared != rhs):
+                return False
+            shared = rhs
+        return True
 
     def __enter__(self) -> Self:
         if self.mix_order_reduction and "y" not in self.symbols:
@@ -1850,7 +1952,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
     def value_shape(self, axes: Iterable[str]) -> TileShape:
         """Shape of a value over `axes`: their tiles in the kernel's axis order,
-        (z, rows, r0_, cols) with a dot (dot_axes()), (z, y, r0_, x) with an
+        (z, y, r0_, x) with a dot (dot_axes()) or with an
         outer reduction (reads_strided_rdim()) and (z, y, x, r0_) without. A
         value holds only its own tiles, since an r0_-only value in a matmul's K
         loop is [tile_r] next to [tile_y, tile_r] but [tile_r, 1] next to
@@ -2190,7 +2292,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             expected = layout.offset + sum(  # pyrefly: ignore [unsupported-operation]
                 self.symbols[dim] * stride  # pyrefly: ignore [unsupported-operation]
                 for dim, stride in zip(dims, layout.stride, strict=True)
+                # Restored unit matrix axes contribute zero to the index,
+                # whatever stride the original operand has on that axis.
                 if dim is not None
+                and (not self.is_native_matmul or self.extents[dim] != 1)
             )
             if V.graph.sizevars.statically_known_equals(index, expected):
                 kept = [i for i, dim in enumerate(dims) if dim is not None]
@@ -2678,11 +2783,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if self.uses_rand and helion_config.backend == "cute":
             after_fast_math.append('cute_rng_stream="word0"')
         imports, settings = _kernel_header(
-            extra_imports=(
-                ["from helion.inductor.codegen.rng import randint64"]
-                if self.uses_randint
-                else ()
-            ),
+            extra_imports=list(self.extra_imports),
             before_fast_math=before_fast_math,
             after_fast_math=after_fast_math,
         )
@@ -3075,12 +3176,36 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if deallocate_ws:
             self.deallocate_workspaces()
 
+    def dot_load_axes(self, axes: list[str]) -> list[str]:
+        """Keep a singleton matrix axis on a direct dot load. Without it a
+        [1, K] GEMV operand loads as [K] and expands inside the K loop,
+        hiding its matrix layout from the backend."""
+        node = V.interpreter.current_node
+        while node is not None and len(node.users) == 1:
+            user = next(iter(node.users))
+            if user.target == "dot" and dot_reduction(user)[0]:
+                lhs, rhs = user.args[1:]
+                if node is lhs and node is not rhs and self.extents["y"] == 1:
+                    return [*axes[:-1], "y", "r0_"]
+                if node is rhs and node is not lhs and self.extents["x"] == 1:
+                    return [*axes, "x"]
+            if user.target != "to_dtype":
+                break
+            node = user
+        return axes
+
     def load(self, name: str, index: sympy.Expr) -> CSEVariable:
         if name in self.outer_stores:
             return self.outer_stores[name]
         buffer = V.graph.get_buffer(name)
         index = self.tile_index(index)
         axes = self.index_axes(index)
+        if (
+            self.is_native_matmul
+            and "r0_" in axes
+            and 1 in (self.extents["y"], self.extents["x"])
+        ):
+            axes = self.dot_load_axes(axes)
         if (
             self.persistent_reduction
             and "r0_" in axes
@@ -3376,8 +3501,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if not node_reads[node].isdisjoint(derived_buffers):
                 depends_on_names.add(node)
                 derived_buffers.update(node_writes[node])
-        rounded_nodes: OrderedSet[SchedulerNode] = OrderedSet(
-            node for node in later if reads_discontinuously(node, names, dtype)
+        # The epilogue can now feed a second dot. For a bf16 product
+        # of 257, (a @ b).float() - 256 must read 256 and return zero.
+        # Subtracting from the fp32 accumulator directly returns one.
+        # Keep the cast of the materialized product before its first use:
+        #     tmp2 = acc.to(torch.bfloat16).to(torch.float32)
+        #     tmp3 = tmp2 - 256.0
+        rounded_nodes: OrderedSet[SchedulerNode] = (
+            depends_on_names.copy()
+            if value in self.dot_results
+            and any(
+                isinstance(user.node, SchedulerNode)
+                and isinstance(user.node.node, ComputedBuffer)
+                and user.node.is_native_matmul()
+                for node in depends_on_names
+                for output in node.get_outputs()
+                for user in output.users
+            )
+            else OrderedSet(
+                node for node in later if reads_discontinuously(node, names, dtype)
+            )
         )
         if not rounded_nodes:
             return
@@ -4028,6 +4171,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             f"hl.rand([], seed={seed}, offsets={offset}.to(torch.int64) & 0xFFFFFFFF)"
         )
 
+    def randn(self, seed: CSEVariable, offset: CSEVariable) -> str:
+        self.extra_imports.add("from helion.inductor.codegen.rng import randn")
+        return f"randn({seed}, {offset})"
+
     def randint64(
         self,
         seed: CSEVariable,
@@ -4054,7 +4201,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # the node's codegen, would log "Error in codegen" before the error.
             self.unsupported_ops.add("randint64")
             return "0"
-        self.uses_randint = True
+        self.extra_imports.add("from helion.inductor.codegen.rng import randint64")
         return f"randint64({seed}, {offset}, {lo}, {hi})"
 
     def reduction_accumulator(
@@ -4086,11 +4233,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def dot(
         self, lhs: CSEVariable, rhs: CSEVariable, rounded: torch.dtype | None
     ) -> CSEVariable:
-        """`lhs @ rhs`, whose product is rounded to `rounded` (rounded_dot_dtype())
+        """`lhs @ rhs`, whose product is rounded to `rounded` (dot_reduction())
         before anything else reads it."""
         batch = ["z0_"] if "z0_" in self.numels else []
-        lhs = self.dot_operand(lhs, [*batch, self.dot_rows, "r0_"])
-        rhs = self.dot_operand(rhs, [*batch, "r0_", self.dot_cols])
+        if self.swap_dot_inputs:
+            lhs, rhs = rhs, lhs
+        lhs = self.dot_operand(lhs, [*batch, "y", "r0_"])
+        rhs = self.dot_operand(rhs, [*batch, "r0_", "x"])
         self.has_fp32_dot |= torch.float32 in (lhs.dtype, rhs.dtype)
         for dtype in (lhs.dtype, rhs.dtype):
             if dtype is torch.bfloat16 or dtype is torch.float16:
@@ -4110,8 +4259,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # by torch.mm(a, b, out_dtype=torch.float32), keeps the
             # accumulator: torch.mm of bf16 tiles would round it to bf16.
             op = "bmm" if batch else "mm"
-            axes = [*batch, self.dot_rows, self.dot_cols]
-            tiles = tuple(TILE_NAMES[axis] for axis in axes)
+            tiles = tuple(TILE_NAMES[axis] for axis in self.outer_axes)
             line = f"torch.{op}({lhs}, {rhs})"
             return self.cse.generate(self.compute, line, dtype=rounded, shape=tiles)
         # Each dot has its own accumulator, so horizontally fused dots stay apart.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import functools
+import itertools
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -61,6 +63,149 @@ def test_template_fusion_version_boundary(monkeypatch, torch_version, producer_a
     monkeypatch.setattr(torch, "__version__", torch_version)
     monkeypatch.setattr(ir, "TemplateBuffer", _ProducerTemplate)
     assert _compat.torch_uses_template_producer_fusion() is producer_api
+
+
+@pytest.mark.parametrize("unique_names", [False, True])
+def test_inline_templates_keep_unique_wrapper_names(
+    monkeypatch: pytest.MonkeyPatch, unique_names: bool
+) -> None:
+    if not _compat.supports_torch_compile_fusion():
+        pytest.skip("this PyTorch build lacks Helion template fusion entrypoints")
+    from torch._inductor import config as inductor_config
+    from torch._inductor.codecache import PyCodeCache
+    from torch._inductor.codegen.simd import SIMDScheduling
+    from torch._inductor.codegen.triton import TritonScheduling
+    from torch._inductor.sizevars import SizeVarAllocator
+    from torch._inductor.utils import IndentedBuffer
+
+    from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+    from helion._compiler._inductor.template_buffer import _HelionInductorKernel
+
+    # Exercise Helion's real placeholder renamer with Inductor's two substitution
+    # paths without a GPU.
+    backend = SimpleNamespace(
+        device_code_in_strings=False,
+        scope_inductor_kernel_globals=lambda *args: None,
+    )
+
+    def render_body(_self: object, i: int) -> str:
+        root = ast.parse(
+            f"_BLOCK_SIZE_0 = {i}\n"
+            f"def _helion_k(): return _BLOCK_SIZE_0, 'triton_'\n"
+            f"def k(): return _helion_k()\n"
+        )
+        template = HelionTemplateBuffer.__new__(HelionTemplateBuffer)
+        template._helion_kernel = SimpleNamespace(name="k")  # type: ignore[assignment]
+        template._bound_kernel = SimpleNamespace(  # type: ignore[assignment]
+            env=SimpleNamespace(backend=backend)
+        )
+        template._rename_with_placeholders(root)
+        return ast.unparse(root)
+
+    monkeypatch.setattr(
+        select_algorithm.ExternalTritonTemplateKernel,
+        "codegen_template_body",
+        render_body,
+    )
+    header = IndentedBuffer()
+    suffixes = itertools.count()
+    wrapper = SimpleNamespace(
+        src_to_kernel={},
+        header=header,
+        comment="#",
+        next_kernel_suffix=lambda: str(next(suffixes)),
+        add_import_once=lambda _: None,
+    )
+    scheduler = object.__new__(TritonScheduling)
+    calls: list[str] = []
+    template_buf = SimpleNamespace(
+        get_size=lambda: [1],
+        get_layout=lambda: SimpleNamespace(
+            device=torch.device("cpu"), dtype=torch.float32, size=[1], stride=[1]
+        ),
+        get_name=lambda: "buf0",
+        allowed_prologue_inps=OrderedSet(),
+        load_input_fusion_allowed_inputs=OrderedSet(),
+    )
+    with (
+        V.set_graph_handler(
+            SimpleNamespace(
+                wrapper_code=wrapper,
+                sizevars=SizeVarAllocator(),
+                device_ops=SimpleNamespace(),
+            )
+        ),
+        inductor_config.patch(
+            {
+                "triton.descriptive_names": False,
+                "triton.unique_kernel_names": unique_names,
+            }
+        ),
+    ):
+        for i in (1, 2):
+            kernel = _HelionInductorKernel(template_buf)  # type: ignore[arg-type]
+            src = kernel.codegen_template_body(i)
+            assert kernel.estimate_kernel_num_bytes() == 0
+            assert kernel.imports_for_benchmark_kernel() == ""
+            bench = kernel.codegen_kernel_benchmark(None).getvalue()
+            assert bench == ""
+            calls.append(
+                scheduler.define_kernel(f"# prefix\n{src}\n{bench}# suffix", [], kernel)
+            )
+        standalone = SIMDScheduling.generate_kernel_code_from_nodes(
+            SimpleNamespace(codegen_template=lambda *args, **kwargs: src),
+            [
+                SimpleNamespace(
+                    is_template=lambda: True,
+                    get_prologue_template_epilogue=lambda _: ([], None, []),
+                )
+            ],
+            benchmark_kernel=True,
+        )
+    assert standalone.startswith("_BLOCK_SIZE_0_triton_ = 2\n")
+    assert "def triton_():" in standalone
+    code = header.getvalue()
+    assert code.count("# prefix") == code.count("# suffix") == 2
+    module = PyCodeCache.load(code)
+    assert [getattr(module, call)() for call in calls] == [
+        (1, "triton_"),
+        (2, "triton_"),
+    ]
+
+
+def test_benchmark_fusion_disables_prologue_fusion(
+    monkeypatch: pytest.MonkeyPatch, template_api: tuple[str, type, str]
+) -> None:
+    if not _compat.supports_torch_compile_fusion():
+        pytest.skip("this PyTorch build lacks Helion template fusion entrypoints")
+    from torch._inductor import config as inductor_config
+
+    from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+
+    torch_version, template_cls, hook = template_api
+    monkeypatch.setattr(torch, "__version__", torch_version)
+    _compat.torch_uses_template_producer_fusion.cache_clear()
+    monkeypatch.setattr(ir.TemplateBuffer, "__init__", template_cls.__init__)
+    monkeypatch.setattr(
+        ir.TemplateBuffer, hook, getattr(template_cls, hook), raising=False
+    )
+    monkeypatch.setattr(
+        ir.TemplateBuffer,
+        "get_allowed_prologue_inps",
+        _LegacyTemplate.get_allowed_prologue_inps,
+        raising=False,
+    )
+    with inductor_config.patch(benchmark_fusion=True):
+        template = HelionTemplateBuffer(
+            layout=None,  # type: ignore[arg-type]
+            inputs=[],
+            kernel=None,  # type: ignore[arg-type]
+            bound_kernel=None,  # type: ignore[arg-type]
+            constant_args={},
+            allowed_prologue_inps=OrderedSet(("producer",)),
+        )
+    assert template.allow_prologue_fusion is False
+    assert template.get_allowed_prologue_inps() == OrderedSet()
 
 
 class _LegacyTemplate:

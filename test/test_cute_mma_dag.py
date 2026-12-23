@@ -7492,6 +7492,17 @@ def test_varying_bound_loops_are_admitted_with_their_largest_extent() -> None:
         assert dag.mma_dag_config_reason(facts, {0: bm, 1: 64, 2: 64}, 4, 2) is None
 
 
+def test_dependent_launch_keeps_mma_side_loads_coherent() -> None:
+    bound = _bind_chunk_scan()
+    for pdl in (False, True):
+        config = _config(16, 64, 64, warps=4, stages=2, cute_pdl=pdl)
+        body = _kernel_body(_source(bound, config))
+        assert ("griddepcontrol_wait()" in body) is pdl
+        assert f"{RT}.ldg_bf16_as_f32(" in body
+        assert f"{RT}.ldg_b32(" in body
+        assert (", nc=True)" in body) is not pdl
+
+
 def test_varying_bound_loops_render_the_bound_mask_and_dynamic_trips() -> None:
     bound = _bind_chunk_scan()
     body = _kernel_body(_source(bound, _config(16, 64, 64, warps=4, stages=2)))

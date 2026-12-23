@@ -28,6 +28,7 @@ from typing import Callable
 from typing import ClassVar
 from typing import Hashable
 from typing import Literal
+from typing import NamedTuple
 from typing import Sequence
 from typing import TypeVar
 from typing import cast
@@ -35,6 +36,8 @@ from typing import overload
 
 import torch
 
+from .._argument_device import _canonicalize_argument_device
+from ..runtime.kernel import _resolved_argument_device
 from ..runtime.structural_policy import StructuralPolicyError
 from .aot_structural_policy import load_policy_module
 from .aot_structural_policy import model_configs
@@ -207,6 +210,25 @@ def aot_key(*args: object, batched: BatchedSpec = None) -> Hashable:
     return tuple(sorted(features.items()))
 
 
+def _aot_device(args: Sequence[object]) -> torch.device | None:
+    """Resolve accelerator ordinals as binding does. CPU renderers and
+    TPU discovery use the hardware provider's default target."""
+    if args and isinstance(args[0], torch.Tensor):
+        device = args[0].device
+        if device.index is not None:
+            return device
+        device = _canonicalize_argument_device(device)
+    else:
+        device = _resolved_argument_device(args)
+    return device if device is not None and device.type in ("cuda", "xpu") else None
+
+
+class _KeyModel(NamedTuple):
+    key: KeyFunction | None = None
+    path: Path | None = None
+    target: tuple[str, str] | None = None
+
+
 class HeuristicKeyFunction:
     """
     Key function that loads key_<kernel> from the heuristic file.
@@ -214,13 +236,12 @@ class HeuristicKeyFunction:
     In evaluate mode, loads the generated key function from the heuristic file.
     In other modes, falls back to using all shape features.
 
-    The key function is loaded at the kernel's first call, in the mode of
-    that call, from the file the kernel's ``AOTAutotuneCache`` selects from:
+    Each target loads its key function on first use, in the mode of the
+    kernel's first call, from the file its ``AOTAutotuneCache`` selects from:
     the lookup names the AOT data directory, as the cache's does. It is kept
-    for the kernel object: a process that changes its data directory or its
-    mode afterwards keeps it, as under a structural policy. Without a
-    structural policy the object keeps the file as well
-    (``heuristic_file``), and its caches select from that file instead of
+    for this kernel and hardware even when the data directory or mode
+    changes. Without a structural policy the object keeps the file as
+    well, and its caches select from that device's file instead of
     looking up again (``AOTAutotuneCache._find_heuristic_file``): each
     binding's cache has the data directory of its own time, and a lookup
     under another directory would hand the kernel the configs of one
@@ -246,28 +267,55 @@ class HeuristicKeyFunction:
         self.batched = batched
         self.user_key = user_key
         self.structural_policy: StructuralPolicy | None = None
-        # The plain heuristic file this object executed for its key function,
-        # which its kernel's caches then select from. None before the first
-        # call, after a first call outside evaluate mode, where no file was
-        # found or the file could not be executed, and under a structural
-        # policy.
-        self.heuristic_file: Path | None = None
-        self._loaded: bool = False
-        self._key_fn: KeyFunction | None = None
+        self._models: dict[torch.device | None, _KeyModel] = {}
+        self._targets: dict[tuple[str, str], _KeyModel] = {}
+        self._mode: str | None = None
 
-    def _load_key_function(self) -> KeyFunction | None:
-        """Load key_<kernel> function from the heuristic file if available."""
-        if self._loaded:
-            return self._key_fn
+    @property
+    def heuristic_file(self) -> Path | None:
+        """The first call's plain heuristic, for single-device inspection."""
+        return next(iter(self._models.values()), _KeyModel()).path
 
-        if self.structural_policy is not None:
-            return self._load_policy_key_function()
+    @property
+    def _key_fn(self) -> KeyFunction | None:
+        return next(iter(self._models.values()), _KeyModel()).key
 
-        # Only load heuristics in evaluate mode
-        aot_mode = os.environ.get("HELION_AOT_MODE", "evaluate").lower()
-        if aot_mode != "evaluate":
-            self._loaded = True
+    def _file_for(self, device: torch.device | None) -> Path | None:
+        model = self._models.get(device)
+        return model.path if model is not None else None
+
+    def _binding_target(self, args: Sequence[object]) -> tuple[str, str] | None:
+        """The hardware of the key already evaluated for this binding."""
+        if not self._models:
             return None
+        model = self._models.get(_aot_device(args))
+        return model.target if model is not None else None
+
+    def _target_model(self, device: torch.device | None) -> _KeyModel:
+        if device is None:
+            return self._load_model(device)
+        from .aot_cache import _hardware_for
+
+        try:
+            hardware = _hardware_for(device)
+        except (RuntimeError, AssertionError):
+            # Plain discovery can fall back to shape features, e.g. a
+            # CUDA FakeTensor rendered on a host without that device.
+            # A structural policy still requires its validated selector.
+            if self.structural_policy is not None:
+                raise
+            return _KeyModel()
+        target = (hardware.hardware_id, hardware.compute_capability)
+        # Two ordinals of the same hardware can share a bound kernel.
+        # Pin the same model even if the lookup directories changed.
+        if target not in self._targets:
+            model = self._load_model(device)._replace(target=target)
+            self._targets.setdefault(target, model)
+        return self._targets[target]
+
+    def _load_model(self, device: torch.device | None) -> _KeyModel:
+        if self.structural_policy is not None:
+            return _KeyModel(self._load_policy_key_function(device))
 
         # Use shared heuristic file discovery
         try:
@@ -281,6 +329,7 @@ class HeuristicKeyFunction:
                 self.kernel_source_file,
                 kernel_name=self.kernel_name,
                 data_dir=get_aot_data_dir(),
+                device=device,
             )
 
             if heuristic_path is not None:
@@ -307,34 +356,31 @@ class HeuristicKeyFunction:
                     HeuristicKeyFunction._key_fn_cache[cache_key] = getattr(
                         module, f"key_{self.kernel_name}", None
                     )
-                self._key_fn = HeuristicKeyFunction._key_fn_cache[cache_key]
-                self.heuristic_file = heuristic_path
+                return _KeyModel(self._key_fn_cache[cache_key], heuristic_path)
         except StructuralPolicyError:
             raise
         except Exception:
             pass  # Silently fall back to full features
 
-        self._loaded = True
-        return self._key_fn
+        return _KeyModel()
 
-    def _load_policy_key_function(self) -> KeyFunction | None:
+    def _load_policy_key_function(
+        self, device: torch.device | None
+    ) -> KeyFunction | None:
         """Validate a fixed-policy model before its key can influence binding."""
         from .aot_cache import find_heuristic_file
         from .aot_cache import get_aot_data_dir
 
         policy = self.structural_policy
         assert policy is not None
-        if os.environ.get("HELION_AOT_MODE", "evaluate").lower() != "evaluate":
-            self._loaded = True
-            return None
         path = find_heuristic_file(
             self.kernel_source_file,
             self.kernel_name,
             get_aot_data_dir(),
             policy=policy,
+            device=device,
         )
         if path is None:
-            self._loaded = True
             return None
         source = path.read_bytes()
         cache_key = (
@@ -351,13 +397,30 @@ class HeuristicKeyFunction:
             if not callable(key_fn):
                 raise StructuralPolicyError("AOT model has no indexed key selector")
             self._key_fn_cache[cache_key] = key_fn
-        self._key_fn = self._key_fn_cache[cache_key]
-        self._loaded = True
-        return self._key_fn
+        return self._key_fn_cache[cache_key]
 
     def __call__(self, *args: object) -> Hashable:
         """Generate specialization key from arguments."""
-        heuristic_key_fn = self._load_key_function()
+        if self._mode is None:
+            self._mode = os.environ.get("HELION_AOT_MODE", "evaluate").lower()
+        heuristic_key_fn = None
+        if self._mode in ("collect", "measure"):
+            from .aot_cache import _check_training_target
+
+            # Equal capabilities can reuse a binding without constructing
+            # another cache. Check the target before the lookup as well.
+            _check_training_target(_aot_device(args))
+        elif self._mode == "evaluate":
+            device = _aot_device(args)
+            model = self._models.get(device)
+            if model is None:
+                # Publish the key and its source together. A cache selecting
+                # for an earlier binding must still see that binding's file.
+                model = self._target_model(device)
+                # An unavailable device has no model identity to pin yet.
+                if device is None or model.target is not None:
+                    model = self._models.setdefault(device, model)
+            heuristic_key_fn = model.key
 
         if self.user_key is not None:
             # User provided a key function

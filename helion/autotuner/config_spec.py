@@ -26,6 +26,7 @@ import torch.distributed as dist
 
 from .._compat import _regs_per_block
 from .._compat import amd_base_arch
+from .._compat import config_device_capability
 from .._compat import device_num_sm
 from .._compat import get_triton_version
 from .._compat import is_amd_cdna_device
@@ -43,6 +44,7 @@ from .._compiler.tile_dependency import inband_rules
 from .._utils import indexing_uses_tensor_descriptor
 from .._utils import prev_power_of_2
 from .._utils import widest_halvable
+from ..exc import BackendUnsupported
 from ..exc import InvalidConfig
 from ..runtime.config import _copy_config_structure
 from ..runtime.structural_policy import SelectedConfig
@@ -68,6 +70,7 @@ from .config_fragment import PermutationFragment
 from .config_fragment import PowerOfTwoFragment
 from .config_fragment import _fragment_domain_fields
 from .config_fragment import assert_integer_power_of_two
+from .search_surface import EMPTY_SEARCH_SURFACE
 import helion
 
 if TYPE_CHECKING:
@@ -87,10 +90,10 @@ if TYPE_CHECKING:
     from .._compiler.cute.cute_flash_bwd_row_mma import FlashBwdRowFacts
     from .._compiler.cute.cute_mma_dag import CuteMmaDagFacts
     from .._compiler.cute.cute_register_subblocks import RegisterSubblockFacts
-    from .._compiler.cute.loop_nesting import TileLoopPath
     from .._compiler.cute.selection.radix_selection import RadixSelectionGraph
     from .._compiler.cute.split_k_cluster import ClusterKFacts
     from .._compiler.cute.tcgen05_config import CuteTcgen05Config
+    from .._compiler.loop_nesting import TileLoopPath
     from ..runtime.config import IndexingLiteral
     from ..runtime.config import PidTypeLiteral
     from .config_generation import ConfigGeneration
@@ -742,6 +745,30 @@ class MemoryOpFact(NamedTuple):
     # two rules of config normalization (``packet_store_policy.store_policy_reaches_a_packet``,
     # ``search_surface.loads_take_packets`` through ``_reads_along``).
     subscript_is_scalar: tuple[bool, ...] = ()
+    # Per subscript position: the length a step-1 slice (``:``, ``a:b``) reads
+    # along its dim, else 0 (a tile, an index tensor, a scalar, a stepped
+    # slice). Aligned with ``subscript_block_ids``.
+    subscript_slice_runs: tuple[int, ...] = ()
+    # The blocks that the op relies on beyond their lanes: what it reaches or
+    # stores depends on the block size, and nothing checks that it is the
+    # statement on whole tensors at any one.
+    # - A block whose lanes the subscript pairs with other lanes block by
+    #   block. One that two entries carry, as a tile or as a dim of an index
+    #   tensor (``dst[tile, tile, :]``, ``dst[c, c, :]`` with ``c =
+    #   cols[tile]``, ``out[tile, i + i, :]`` with ``i = tile.index``), is
+    #   reached against itself (KNOWN_GAPS.md,
+    #   one-tiles-index-tensor-at-two-dims-indexes-by-block). So are the
+    #   blocks of an index tensor beside another index tensor, 0-d ones
+    #   included (KNOWN_GAPS.md, tile-index-and-range-pair-by-block and
+    #   index-tensor-of-several-dims-apart-from-another-index-tensor).
+    # - A block that the subscript's region and an operand that nothing
+    #   compares with it, the value of a store or the mask of a load or
+    #   store, do not have at the same dim: ``out[1, :] = y[tile]`` stores a
+    #   block over a whole row, and ``out[tile, :] = x[:, :]`` whole rows
+    #   through a block (KNOWN_GAPS.md,
+    #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
+    #   one element broadcasts, and is no such dim.
+    relied_block_ids: tuple[int, ...] = ()
 
 
 class AccumulatorFact(NamedTuple):
@@ -952,6 +979,17 @@ class PointwiseElementwiseFact(NamedTuple):
       but LANES do not (separate vector instructions over the same threads), so the max is what
       bounds a num_warps starvation cap: the product of the op's extents at untiled positions,
       or for a gathered op its ``gather_numel``.
+    - ``untiled_contig_run``: the shortest run, in elements, that the full-extent ops moving a
+      slab read along their stride-1 dim through a step-1 slice (``out[tile, :] =
+      table[ids[tile], :]``; ``MemoryOpFact.subscript_slice_runs``); 0 when one of them
+      addresses that dim any other way (a tile, an index tensor, a scalar, a stepped slice).
+      Ops of a rolled alternative graph are left out: they copy the ones outside it.
+    - ``relied_block_ids``: the blocks that the kernel's code may rely on beyond their lanes,
+      so that it can be what its source says at one block size and not at another. One
+      whose tile gives the kernel a scalar that places or counts a program's block
+      (``tile.begin``, ``tile.end``, ``tile.id``, ``tile.count``): ``out[tile.id, :] =
+      y[tile]`` stores each block to a row, which is right where the block is the row. And
+      the ones that a load or store relies on (``MemoryOpFact.relied_block_ids``).
     - ``row_gather``: the kernel has a LOAD behind a loaded index that takes rows
       (``MemoryOpFact.row_gather``), as an embedding lookup does, and every element gather
       beside it fetches along blocks the rows are picked along
@@ -972,6 +1010,8 @@ class PointwiseElementwiseFact(NamedTuple):
     gather_stride: int = 1
     max_op_slab_numel: int = 1
     row_gather: bool = False
+    untiled_contig_run: int = 0
+    relied_block_ids: tuple[int, ...] = ()
 
 
 def shrink_block_sizes_for_numel_constraints(
@@ -1420,6 +1460,21 @@ class ConfigSpec:
                 "tuple[int, int] | None",
                 target_device_capability,
             )
+
+        # Keep descriptor lowering and all indexing menus on the same
+        # target, even if the current GPU changes between bind and render.
+        # A direct spec's backend may not otherwise need a capability.
+        if (
+            target_device_capability is _TARGET_DEVICE_CAPABILITY_UNSET
+            and self.target_device_capability is None
+            and device is not None
+            and device.type == "cuda"
+            and self.search_surface is EMPTY_SEARCH_SURFACE
+        ):
+            self.target_device_capability = config_device_capability(device)
+        self.tensor_descriptor_supported = supports_tensor_descriptor(
+            self.target_device_capability, device
+        )
 
         # XCD count for the *compile* device, captured once so xcd_remap's
         # support/search/normalize decisions match the device used in codegen
@@ -2489,7 +2544,7 @@ class ConfigSpec:
     def _should_keep_epilogue_subtile_for_autotune(self) -> bool:
         if self.epilogue_subtile_autotune_choices is None:
             return False
-        return supports_tensor_descriptor()
+        return self.tensor_descriptor_supported
 
     def fix_epilogue_subtile_store_indexing(self, config: dict[str, object]) -> None:
         """Force subtiled store indexing to tensor_descriptor for correctness."""
@@ -2535,7 +2590,8 @@ class ConfigSpec:
 
         if arch >= (10, 0):
             arch_enabled = (
-                self.epilogue_subtile_candidate_enabled and supports_tensor_descriptor()
+                self.epilogue_subtile_candidate_enabled
+                and self.tensor_descriptor_supported
             )
         else:
             arch_enabled = False
@@ -2554,7 +2610,7 @@ class ConfigSpec:
             self.epilogue_subtile_autotune_choices = EPILOGUE_SUBTILE_DEFAULT_CHOICES
 
     def valid_indexing_types(self) -> tuple[IndexingLiteral, ...]:
-        if supports_tensor_descriptor():
+        if self.tensor_descriptor_supported:
             return ("pointer", "tensor_descriptor")
         if not self.backend.supports_block_ptr_indexing():
             return ("pointer",)
@@ -2562,7 +2618,7 @@ class ConfigSpec:
 
     def valid_atomic_indexing_types(self) -> tuple[IndexingLiteral, ...]:
         """Atomic ops only support pointer and tensor_descriptor (no block_ptr)."""
-        if supports_tensor_descriptor():
+        if self.tensor_descriptor_supported:
             return ("pointer", "tensor_descriptor")
         return ("pointer",)
 
@@ -2639,16 +2695,26 @@ class ConfigSpec:
         ``reason`` explains why the pid_type is unavailable for this kernel; it is
         recorded (first reason wins) and surfaced by the search-space logger. When
         verbose search-space logging is enabled it is also logged live.
+
+        If no choice would remain, raise BackendUnsupported without changing
+        the spec. The failed-bind handler still needs a default config.
         """
 
+        remaining = tuple(t for t in self.allowed_pid_types if t != pid_type)
+        if not remaining:
+            reasons = {**self.disallowed_pid_type_reasons, pid_type: reason}
+            details = ", ".join(
+                f"{pt} ({reasons[pt]})" if reasons.get(pt) else pt
+                for pt in VALID_PID_TYPES
+            )
+            raise BackendUnsupported(
+                self.backend_name, f"any pid_type for this kernel. Ruled out {details}"
+            )
         newly_disabled = pid_type in self.allowed_pid_types
         self.disallowed_pid_type_causes.setdefault(pid_type, set()).add(reason)
         if newly_disabled and reason is not None:
             self.disallowed_pid_type_reasons.setdefault(pid_type, reason)
-        self.allowed_pid_types = tuple(
-            [x for x in self.allowed_pid_types if x != pid_type]
-        )
-        assert self.allowed_pid_types
+        self.allowed_pid_types = remaining
         if newly_disabled and reason is not None and self.log_restrictions_verbose:
             _live_log_restriction(
                 f"pid_type={pid_type!r} disabled", reason, self.log_restrictions_verbose
@@ -3005,13 +3071,19 @@ class ConfigSpec:
             new_num_threads[i] = fit_thread_count(num_thread, clamped[nt_spec.block_id])
         config["num_threads"] = new_num_threads
 
-    def transport_picks(self, config: Mapping[str, object]) -> list[str]:
-        """Each ``cross_loop_transport`` entry's rule pick under ``config``
-        (the key's absence): tagged words, but keyed peer counters for a mirror
-        without a Gluon ring to poll it."""
+    def transport_picks(
+        self, config: Mapping[str, object], *, refused: str | None = None
+    ) -> list[str]:
+        """Each ``cross_loop_transport`` entry's pick under ``config`` without
+        the key, where the compiler decides: tagged words, but keyed peer
+        counters for a mirror without a Gluon ring to poll it or whose tagged
+        words a rule only codegen checks refused (``refused``: the refusal,
+        ``CompileEnvironment.tagged_mirrors_refused``; e.g. ring pollers past
+        their register floor).  A config that spells the key is honored or
+        refused (``_normalize_transport``, ``TaggedRefusal``)."""
         ring = ring_depth(config, self.backend_name) > 0
         return [
-            "counter" if entry.mirror and not ring else "tagged"
+            "counter" if entry.mirror and (refused or not ring) else "tagged"
             for entry in self.cross_loop_transport_entries
         ]
 
@@ -3039,7 +3111,9 @@ class ConfigSpec:
         picks = self.transport_picks(config)
         values = config.get("cross_loop_transport")
         if values is None:
-            # Absent: the rule picks, legal by construction.
+            # Absent: the compiler picks (``transport_picks``); a rule only
+            # codegen checks may still refuse its tagged mirrors, which then
+            # take keyed peer counters (``GluonRegeneration``).
             return
         if not isinstance(values, (list, tuple)) or len(values) != len(entries):
             if not fix:

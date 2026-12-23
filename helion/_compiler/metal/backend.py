@@ -3,6 +3,7 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import functools
 import itertools
@@ -12,6 +13,7 @@ from typing import Any
 from typing import ClassVar
 from typing import Sequence
 from typing import cast
+import weakref
 
 import sympy
 import torch
@@ -30,6 +32,7 @@ from ..backend import BackendState
 from ..backend import DeviceIRStage
 from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
+from ..loop_nesting import tile_loop_paths
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
 from ._constants import FLAT_TID
@@ -58,7 +61,6 @@ from .thread_counts import serialize_auto_threads
 from .thread_counts import shrink_tile_threads
 
 if TYPE_CHECKING:
-    import ast
     from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Mapping
@@ -85,6 +87,7 @@ if TYPE_CHECKING:
     from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
     from ..inductor_lowering import GraphInterpreter
+    from ..loop_nesting import TileLoopPath
     from ..reduction_strategy import BlockReductionStrategy
     from ..tile_dispatch import TileStrategyDispatch
     from ..tile_strategy import DeviceGridState
@@ -1018,6 +1021,8 @@ class MetalBackend(Backend):
         #: layout (``MetalRetry``, set after a pass whose ops' layouts keep
         #: none in registers: ``mpp_lines.publish_lines``).
         self.mpp_lines_off = False
+        #: Retry without the local handoff if its lane schedule or scratch fails.
+        self.materialized_dots_off = False
         self._tid_axes: set[int] = set()
         # Set by ``pre_codegen`` (see ``allows_elided_tile_mask``), and
         # cleared by ``create_loop_strategy`` because strategies of the next
@@ -1064,6 +1069,13 @@ class MetalBackend(Backend):
         # Threads left for the current loop's literal-size tiles when the
         # kernel's tiles overflow the budget (_serialize_nested_auto_tiles).
         self._literal_tile_limit: int | None = None
+        # The stacks of nested tile loops of ``_loops_fn``, the threads each
+        # loop takes, by its blocks, and the strategies of the enclosing loops
+        # ``create_loop_strategy`` planned before the dispatcher asked for them.
+        self._loops_fn: weakref.ref[DeviceFunction] | None = None
+        self._loop_paths: tuple[TileLoopPath, ...] = ()
+        self._loop_threads: dict[tuple[int, ...], int] = {}
+        self._loops_ahead: dict[tuple[int, ...], TileStrategy] = {}
         # The kernel's root grids and their trips, for screening autotune
         # candidates (``grid_budget``); recorded once the device IR is analysed.
         self._grid_roots: tuple[RootWork, ...] = ()
@@ -1176,6 +1188,48 @@ class MetalBackend(Backend):
     @property
     def function_decorator(self) -> str:
         return "metal_jit"
+
+    def scope_inductor_kernel_globals(
+        self,
+        fn: ast.FunctionDef,
+        original_name: str,
+        renamed_globals: Mapping[str, str],
+    ) -> None:
+        from .lane_reduction import ALIAS_CHECKS_PREFIX
+        from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
+
+        # The MSL translator reads the device body as data. Keep its symbols
+        # and the compiler metadata in the same namespace, even when the
+        # surrounding Python module contains several generated kernels.
+        original = {new: old for old, new in renamed_globals.items()}
+        for stmt in fn.body:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and node.id in original:
+                    node.id = original[node.id]
+        remapped = {
+            f"{ALIAS_CHECKS_PREFIX}{original_name}": f"{ALIAS_CHECKS_PREFIX}{fn.name}",
+            f"{MATERIALIZED_DOTS_PREFIX}{original_name}": f"{MATERIALIZED_DOTS_PREFIX}{fn.name}",
+        }
+        metadata = {remapped.get(k, k): v for k, v in renamed_globals.items()}
+        metadata_dict = ast.Dict(
+            keys=[ast.Constant(key) for key in metadata],
+            values=[ast.Name(id=name, ctx=ast.Load()) for name in metadata.values()],
+        )
+        for i, decorator in enumerate(fn.decorator_list):
+            if (
+                isinstance(decorator, ast.Name)
+                and decorator.id == self.function_decorator
+            ):
+                call = ast.Call(
+                    func=ast.Name(id=self.function_decorator, ctx=ast.Load()),
+                    args=[],
+                    keywords=[ast.keyword(arg="metadata", value=metadata_dict)],
+                )
+                fn.decorator_list[i] = ast.fix_missing_locations(
+                    ast.copy_location(call, decorator)
+                )
+                return
+        raise AssertionError("missing Metal device decorator")
 
     @property
     def constexpr_type(self) -> str:
@@ -1802,13 +1856,21 @@ class MetalBackend(Backend):
                 fragment_blocks=tuple(
                     (g.m_block, g.n_block, g.k_block)
                     for g in plan.by_matmul.values()
-                    if g.levels or (g.fold is not None and is_additive_fold(g.fold))
+                    if g.levels
+                    or (
+                        g.fold is not None
+                        and is_additive_fold(g.fold, allow_float_bits=True)
+                    )
                 ),
                 fragment_k_factor=max(
                     (
                         g.k_factor
                         for g in plan.by_matmul.values()
-                        if g.levels or (g.fold is not None and is_additive_fold(g.fold))
+                        if g.levels
+                        or (
+                            g.fold is not None
+                            and is_additive_fold(g.fold, allow_float_bits=True)
+                        )
                     ),
                     default=1,
                 ),
@@ -2006,11 +2068,14 @@ class MetalBackend(Backend):
         shares its storage with a tensor the kernel writes.  The operands the
         plan staged for their run-time strides go to ``metal_jit`` too
         (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
+        from ..device_function import TensorArg
         from .lane_reduction import record_alias_checks
         from .metal_jit import assembled_buffers_fit
+        from .metal_jit import check_materialized_dot_body
         from .metal_jit import fragment_tile_bytes
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
+        from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
         from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
         from .mpp_matmul import metal_unsupported
         from .repeated_loop import register_repeated_stores
@@ -2040,6 +2105,20 @@ class MetalBackend(Backend):
                         f"{INVARIANT_VIEWS_GLOBAL} = {tuple(names)!r}"
                     )
                 )
+        if plan.materialized_dots:
+            check_materialized_dot_body(
+                fn_def.body,
+                statements,
+                self._launch_dims(),
+                {
+                    a.name: a.fake_value.dtype
+                    for a in ctx.sorted_arguments
+                    if isinstance(a, TensorArg)
+                },
+            )
+            statements.append(
+                statement_from_string(f"{MATERIALIZED_DOTS_PREFIX}{fn_def.name} = True")
+            )
         tiles = set() if self.invariant_views else plan.invariant_tiles()
         # The line reductions' exchanges, which MSL emission declares, count
         # too (``mpp_lines.publish_lines``).
@@ -2185,6 +2264,7 @@ class MetalBackend(Backend):
                     metal_matmul(config) == "mpp"
                     and metal_mpp_stage_nibbles(config) in (1, 3)
                 ),
+                allow_materialized_dots=not self.materialized_dots_off,
             )
             self.mpp_plan_refused = False
             self.mpp_plan_views = self.mpp_plan_narrow and reads_narrowed_views(
@@ -2366,6 +2446,7 @@ class MetalBackend(Backend):
         launch = self._launch_dims()
         codegen.max_thread_block_dims = list(launch)
         if len(self._root_dims) == 1:
+            self._reject_oversized_launch(launch)
             # An in-place update that the root's own threads repeat lands once.
             function = codegen.device_function
             guard_atomic_adds(function, launch)
@@ -2415,13 +2496,7 @@ class MetalBackend(Backend):
         # Each root fits a threadgroup, but their per-axis maximum need not:
         # refuse here rather than when Metal builds the pipeline.  A phased
         # launch that lays each root out anew fits (``relayout_roots``).
-        if math.prod(launch) > MAX_THREADS_PER_THREADGROUP:
-            raise exc.BackendUnsupported(
-                "metal",
-                f"roots laid out in {self._root_dims} threads share a "
-                f"{list(launch)} launch, more than "
-                f"{MAX_THREADS_PER_THREADGROUP} threads per threadgroup",
-            )
+        self._reject_oversized_launch(launch)
         if self._phase_state is not None:
             order_phases(
                 codegen,
@@ -2440,6 +2515,23 @@ class MetalBackend(Backend):
         )
         write_updates_once(bodies, guarded)
         record_repeated_reads(codegen.device_function, guarded)
+
+    def _reject_oversized_launch(self, launch: tuple[int, int, int]) -> None:
+        """Refuse a launch over Metal's threadgroup limit.  Sibling loops, like
+        roots, can each fit while their per-axis maximum doesn't."""
+        if math.prod(launch) <= MAX_THREADS_PER_THREADGROUP:
+            return
+        roots = (
+            f"roots laid out in {self._root_dims} threads share "
+            if len(self._root_dims) > 1
+            else ""
+        )
+        raise exc.BackendUnsupported(
+            self.name,
+            f"{roots}a {list(launch)} launch, more than "
+            f"{MAX_THREADS_PER_THREADGROUP} threads per threadgroup; lower "
+            f"num_threads or block_sizes{budget_note()}",
+        )
 
     def _per_tile_cases(self, fn: DeviceFunction) -> tuple[Any, Any] | None:
         """The two roots of ``fn`` if it launches per tile
@@ -3100,15 +3192,42 @@ class MetalBackend(Backend):
         with the same thread budget management, inactive block ID filtering,
         and auto-capping.
 
-        Both paths treat an over-subscribed threadgroup the same way: a config
-        that leaves every ``num_threads`` on auto is capped to 1024 and covers
-        the remainder with a lane loop, while one that asks for more than 1024
-        threads explicitly is rejected.  Users hitting that rejection should
-        lower ``num_threads`` or ``block_sizes``.
+        Both paths cap a config that leaves every ``num_threads`` on auto to
+        1024 threads and cover the remainder with a lane loop.  Metal also
+        shrinks a nested loop's explicit counts to what the loops around it
+        leave (``_fit_enclosing_loops``), and refuses a launch still past 1024
+        (``_reject_oversized_launch``): lower ``num_threads`` or
+        ``block_sizes`` then.
+
+        The dispatcher asks for the loops in graph order, an inner loop before
+        the device loop around it, so the enclosing loops are planned first
+        and kept until asked for: a strategy claims names when it is built.
         """
         # Imported here for the cycle ``threadgroup_budget`` names.
         from ..compile_environment import CompileEnvironment
+        from ..host_function import HostFunction
         from .search_surface import fragment_tiles
+
+        if self._loops_fn is None or self._loops_fn() is not fn:
+            self._loops_fn = weakref.ref(fn)
+            self._loop_paths = tile_loop_paths(
+                HostFunction.current().device_ir, fn.codegen.codegen_graphs
+            )
+            self._loop_threads = {}
+            self._loops_ahead = {}
+        loop = tuple(block_ids)
+        if (ahead := self._loops_ahead.pop(loop, None)) is not None:
+            return ahead
+        # Two nests can reuse registered block sizes in opposite orders, each
+        # loop around the other: the first asked for counts one thread until
+        # it is planned, and is then fitted beside the other.
+        self._loop_threads.setdefault(loop, 1)
+        for enclosing in self._enclosing_loops(loop):
+            for outer in enclosing:
+                if outer not in self._loop_threads:
+                    self._loops_ahead[outer] = self.create_loop_strategy(
+                        fn, list(outer), config
+                    )
 
         self._mask_elision = False
         self._literal_tile_limit = None
@@ -3118,8 +3237,6 @@ class MetalBackend(Backend):
         self._thread_budget = threadgroup_budget(config)
         self._num_warps = int(config.num_warps)
         self._planned_blocks = list(block_ids)
-        from ..host_function import HostFunction
-
         self.several_roots = len(HostFunction.current().device_ir.root_ids) > 1
         self._fragment_tiles = fragment_tiles(
             CompileEnvironment.current().config_spec, config
@@ -3130,9 +3247,72 @@ class MetalBackend(Backend):
         config = self._config_with_reduction_thread_budget(fn, block_ids, config)
         from ..per_thread_planning import plan_per_thread_loop_strategy
 
+        roots_apart_differ = self.roots_apart_differ
         strategy = plan_per_thread_loop_strategy(self, fn, block_ids, config)
+        fitted = self._fit_enclosing_loops(strategy, config)
+        if fitted is not config:
+            self.roots_apart_differ = roots_apart_differ
+            strategy = plan_per_thread_loop_strategy(self, fn, block_ids, fitted)
         self._reject_dynamic_thread_extents(strategy)
+        self._loop_threads[loop] = math.prod(strategy.thread_block_sizes())
         return strategy
+
+    def _enclosing_loops(self, loop: tuple[int, ...]) -> list[TileLoopPath]:
+        """The tile loops around the one over the blocks ``loop``, the grid's
+        first, on each stack of nested loops that runs it."""
+        return [path[: path.index(loop)] for path in self._loop_paths if loop in path]
+
+    def _fit_enclosing_loops(self, strategy: TileStrategy, config: Config) -> Config:
+        """``config`` with the counts of a nested loop shrunk, last block
+        first, to the largest divisors of their blocks that fit a threadgroup
+        beside the loops around it.  Read from the planned ``strategy``: an axis
+        the planner drops or caps launches fewer threads than its count asks
+        for, and a loop that fits keeps its counts.  Its auto counts already fit
+        (``_serialize_nested_auto_tiles``), so only explicit ones shrink."""
+        from ..compile_environment import CompileEnvironment
+        from ..host_function import HostFunction
+        from ..tile_strategy import PerThreadNDTileStrategy
+
+        loop = tuple(strategy.block_ids)
+        around = max(
+            (
+                math.prod(self._loop_threads[outer] for outer in enclosing)
+                for enclosing in self._enclosing_loops(loop)
+            ),
+            default=1,
+        )
+        total = around * math.prod(strategy.thread_block_sizes())
+        if total <= MAX_THREADS_PER_THREADGROUP:
+            return config
+        # A kernel with a device loop has no flattened tiles
+        # (``tile_loop_keeps_nd_layout``).
+        assert isinstance(strategy, PerThreadNDTileStrategy)
+        env = CompileEnvironment.current()
+        tunable = env.config_spec.num_threads.valid_block_ids()
+        blocks: list[int] = []
+        sizes: list[int] = []
+        threads: list[int] = []
+        for block_id, size in reversed([*zip(loop, strategy.block_size, strict=True)]):
+            count = strategy._static_thread_extent_for_block(block_id, size)
+            if block_id in tunable and isinstance(size, int) and (count or 1) > 1:
+                blocks.append(block_id)
+                sizes.append(size)
+                threads.append(count or 1)
+        after_loop = blocks_reduced_after_loop(HostFunction.current().device_ir)
+        chosen, _ = serialize_auto_threads(
+            sizes,
+            threads,
+            range(len(blocks)),
+            total,
+            MAX_THREADS_PER_THREADGROUP,
+            to_one={i for i, b in enumerate(blocks) if b in after_loop},
+        )
+        num_threads = self._mutable_num_threads(config)
+        changed = False
+        for block_id, was, count in zip(blocks, threads, chosen, strict=True):
+            if count != was:
+                changed |= self._record_thread_count(env, num_threads, block_id, count)
+        return self._finalize_thread_config(config, num_threads, changed)
 
     def _reject_dynamic_thread_extents(self, strategy: TileStrategy) -> None:
         """Reject a thread axis whose extent Helion cannot resolve statically.

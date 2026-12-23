@@ -786,6 +786,15 @@ class InductorBackendTestCase(TestCase):
         )
         self.assertIn("torch.amax(", source)
 
+    def check_two_step_variance(self, backend):
+        def fn(x):
+            return torch.var_mean(x, -1, correction=0)
+
+        x = torch.randn(17, 5, 3, device=DEVICE)
+        self.compile(fn, x, tol=1e-5, backend=backend)
+        y = torch.randn(2, 37, device=DEVICE, dtype=torch.bfloat16).t()
+        self.compile(fn, y, expected=fn(y), tol=0, backend=backend)
+
     def check_pow(self, backend):
         """Floating-point ops.pow lowers to torch.pow(a, b) with scalar operands
         promoted to 0-d tensors, covering scalar bases (sinusoidal positional
@@ -824,6 +833,92 @@ class InductorBackendTestCase(TestCase):
         ):
             (source,) = self.compile(torch.pow, u, v, tol=tol, backend=backend)
             self.assertIn("torch.pow(", source)
+
+    def check_rounded_product(self, backend):
+        def fn(x, y):
+            return torch.addcmul(torch.full_like(x, 2), x, y, value=-2)
+
+        # The first product rounds to 1 in fp32 before scaling by -2.
+        for dtype in (torch.float32, torch.float64):
+            x = torch.tensor([1.0001, 1.00000001, 0.9999], device=DEVICE, dtype=dtype)
+            y = torch.tensor([0.9999, 0.99999999, 1.0001], device=DEVICE, dtype=dtype)
+            x = x[:, None].repeat(1, 17).t()
+            self.compile(fn, x, y, expected=fn(x, y), tol=0, backend=backend)
+
+    def check_rounded_division(self, backend):
+        # An approximate 33 / 33 falls just below 1.
+        def fn(x, y):
+            return torch.addcdiv(torch.full_like(x, -1), x, y)
+
+        y = torch.tensor([33.0, 41.0, -33.0], device=DEVICE)
+        x = (y[:, None] * torch.arange(-18, 19, device=DEVICE)).t()
+        self.compile(fn, x, y, expected=fn(x, y), tol=0, backend=backend)
+        a, b = x.half(), y.half()
+        self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
+
+        # Even with narrow loads, addcdiv needs the fp32 quotient,
+        # while trunc must round it to the result dtype before truncating.
+        def narrow(x, y):
+            return (
+                fn(x, y),
+                torch.div(x, y, rounding_mode="trunc"),
+                torch.div(x, 41.0, rounding_mode="trunc"),
+            )
+
+        with config.patch({"triton.codegen_upcast_to_fp32": False}):
+            for dtype in (torch.float16, torch.bfloat16):
+                a = torch.tensor([33, 2144, 2048, 41], device=DEVICE, dtype=dtype)
+                b = torch.tensor([33, 65, 3, 41], device=DEVICE, dtype=dtype)
+                self.compile(
+                    narrow, a, b, expected=narrow(a, b), tol=0, backend=backend
+                )
+
+    def check_float_trunc_division(self, backend):
+        def fn(x, y):
+            return (
+                torch.div(x, y, rounding_mode="trunc"),
+                torch.div(x, 41.0, rounding_mode="trunc"),
+                torch.div(x, 3.0000001, rounding_mode="trunc"),
+                torch.div(2209, y, rounding_mode="trunc"),
+                torch.div(2209.0, y, rounding_mode="trunc"),
+            )
+
+        x = torch.tensor([33.0, 41.0, 2144.0], device=DEVICE)
+        x = x[:, None].repeat(1, 17).t()
+        y = torch.tensor([33.0, 41.0, 65.0], device=DEVICE)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            a, b = x.to(dtype), y.to(dtype)
+            self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
+
+        def mixed(x, y):
+            return x // y, torch.div(x, y, rounding_mode="trunc")
+
+        # Promotion to fp16 rounds both int tensors and wider 0-d floats.
+        for x, y in (
+            (
+                torch.tensor([2049], device=DEVICE),
+                torch.tensor([3.0], device=DEVICE).half(),
+            ),
+            (
+                torch.tensor([65.0, 2144.0], device=DEVICE).half(),
+                torch.tensor(65.01, device=DEVICE),
+            ),
+        ):
+            self.compile(mixed, x, y, expected=mixed(x, y), tol=0, backend=backend)
+
+    def check_float_floor_division(self, backend):
+        # 1 / 0.1 rounds up to 10 in fp32, but 1 // 0.1 is 9.
+        def fn(x, y):
+            return torch.div(x, y, rounding_mode="floor"), x // 0.1, 0.1 // y
+
+        x = torch.arange(-25, 26, device=DEVICE, dtype=torch.float32).view(3, 17).t()
+        # Large quotients need the floor rounded to the output dtype
+        # before the correction to the nearest whole number.
+        x[0, 0], x[1, 0], x[1, 2] = -2592, -2740, -1618
+        y = torch.tensor([0.1, -0.1, 0.057281494140625], device=DEVICE)
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            a, b = x.to(dtype), y.to(dtype)
+            self.compile(fn, a, b, expected=fn(a, b), tol=0, backend=backend)
 
     def check_softmax_reciprocal(self, backend):
         """A softmax divides its exps by their sum, which lies in [1, rdim]
@@ -913,6 +1008,18 @@ class InductorBackendTestCase(TestCase):
             self.assertRaisesRegex(Exception, f"Unsupported: {re.escape(names)}"),
         ):
             self.torch_compile(fn, fullgraph=True)(*args)
+
+    def check_randn(self, backend):
+        # Two seeds and two offset expressions: one for the transposed
+        # tensor and one for the noise broadcast over its first dimension.
+        def fn(x):
+            a = torch.randn_like(x, dtype=torch.float32)
+            b = torch.randn(x.size(-1), device=x.device)
+            return x + a + b
+
+        x = torch.randn(127, 29, device=DEVICE, dtype=torch.bfloat16).t()
+        expected = self.stock_inductor(fn, x)
+        self.compile(fn, x, expected=expected, tol=1e-6, backend=backend)
 
     def check_randint(self, backend):
         # Stock Inductor's integers, bit for bit (rng.randint64()): ranges of
@@ -1101,6 +1208,24 @@ class InductorBackendTestCase(TestCase):
                     helion_ulps = self.ulps(helion, eager)
                     worse = (helion_ulps > stock_ulps).sum().item()
                     self.assertEqual(worse, 0, name)
+
+    def check_emulated_dequantize_sum(self, backend):
+        # Both the product and its sum fit FP32 exactly. Rounding each
+        # product to BF16 before summing leaves a nonzero residual.
+        def fn(x, scales, zeros):
+            dequantized = torch.ops.quantized_decomposed.dequantize_per_channel.default(
+                x, scales, zeros, 0, -128, 127, torch.int8, out_dtype=torch.bfloat16
+            )
+            return dequantized.sum(dim=-1)
+
+        x = torch.zeros(64, 128, dtype=torch.int8, device=DEVICE)
+        x[:, :3] = torch.tensor([1, 2, -3], dtype=x.dtype, device=DEVICE)
+        scales = torch.full((64,), 1.00390625, device=DEVICE)
+        zeros = torch.zeros(64, dtype=torch.int32, device=DEVICE)
+        expected = fn(x, scales, zeros)
+        self.assertEqual(expected, torch.full_like(expected, -0.015625))
+        result, _ = self.under_emulation(fn, x, scales, zeros, backend=backend)
+        self.assertEqual(result, expected, atol=0, rtol=0)
 
     def check_emulated_reductions(self, backend):
         """Reductions under the mode: their sums run in another order than
@@ -1516,6 +1641,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
         elif case == "native_matmul_off":
             self.enterContext(helion_config.patch(native_matmul=False))
         elif case == "size_1":
+            # The Triton backend keeps this extern. CuTe covers the native
+            # product in TestInductorCute.test_singleton_mm.
             args = [randn(1, 64), b]
         expect_dot = case == "none"
         sources = self.compile(
@@ -2169,11 +2296,134 @@ def check_max_pool_gradient_written_indices(
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
     @needs_native_matmul
+    @skipIfRefEager("ref mode does not trace Helion template kernels")
+    def test_matmul_epilogue_feeds_template(self):
+        # The next SchedulerNode wraps a template, not a native matmul.
+        # Asking it for its reduction type raises on HelionTemplateBuffer.
+        def fn(a, b):
+            return scale_kernel(torch.relu(a @ b))
+
+        a = torch.ones((64, 4096), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.ones((4096, 128), dtype=torch.bfloat16, device=DEVICE)
+        self.compile(fn, a, b, expected=fn(a, b), expect_helion=False, backend="cute")
+
+    @needs_native_matmul
+    def test_product_rounding_before_epilogue(self):
+        def fn(base, wide, a, b, c):
+            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
+            return (y.float() - base).to(a.dtype) @ c
+
+        # The first column is base + 1, halfway between base and base + 2.
+        # Reading the fp32 accumulator directly gives one instead of zero.
+        for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
+            a = torch.zeros((64, 128), device=DEVICE, dtype=dtype)
+            b = torch.zeros((128, 64), device=DEVICE, dtype=dtype)
+            c = torch.zeros((64, 64), device=DEVICE, dtype=dtype)
+            a[:, 0] = base
+            a[:, 1] = 1
+            b[:2, 0] = 1
+            c[0, :] = 1
+            for wide in (False, True):
+                with self.subTest(dtype=dtype, wide=wide):
+                    self.compile(
+                        functools.partial(fn, base, wide),
+                        a,
+                        b,
+                        c,
+                        expected=torch.full_like(c, int(wide)),
+                        tol=0,
+                        backend="cute",
+                    )
+
+    @needs_native_matmul
+    def test_singleton_returned_operand(self):
+        def fn(a, b):
+            y = a.relu()
+            return y @ b, y
+
+        self.compile(fn, randn(64, 128), randn(128, 1), backend="cute")
+
+    @needs_native_matmul
+    def test_singleton_mm(self):
+        self.compile(torch.mm, randn(1, 1024), randn(128, 1024).t(), backend="cute")
+        self.compile(
+            lambda a, b: (a @ b).relu(), randn(128, 256), randn(256, 1), backend="cute"
+        )
+        self.compile(torch.matmul, randn(1, 1), randn(1, 128), backend="cute")
+
+    @needs_native_matmul
+    def test_outer_product_overflow(self):
+        def overflow(a, b):
+            return (
+                torch.isinf(a @ b),
+                torch.isinf(torch.mm(a, b, out_dtype=torch.float16)),
+                torch.isinf(torch.mm(a, b, out_dtype=torch.float32)),
+            )
+
+        a = torch.full((1, 1), 400.0, dtype=torch.float16, device=DEVICE)
+        b = a.expand(1, 128).contiguous()
+        self.compile(overflow, a, b, expected=overflow(a, b), backend="cute")
+
+    @needs_native_matmul
+    def test_singleton_bmm(self):
+        self.compile(torch.bmm, randn(3, 1, 256), randn(3, 256, 128), backend="cute")
+        self.compile(
+            lambda a, b: torch.bmm(a, b).relu(),
+            randn(3, 128, 256),
+            randn(3, 256, 1),
+            backend="cute",
+        )
+        self.compile(
+            lambda a, b: torch.bmm(a, b),
+            randn(1, 1, 256),
+            randn(1, 256, 128),
+            backend="cute",
+        )
+
+    @needs_native_matmul
     def test_bmm_epilogue(self):
         self.check_bmm_epilogue("cute")
 
     def test_mix_order_reduction(self):
         self.check_mix_order_reduction("cute")
+
+    def test_mix_order_extension_with_prologue(self):
+        # The wrapper used to pass y to the pair before allocating it.
+        def fn(x):
+            y = x * x
+            return x.sum(1), x.sum(0), y, y.sum(0)
+
+        x = torch.randint(-2, 3, (8192, 640), device=DEVICE, dtype=torch.float32)
+        with config.patch({"triton.mix_order_reduction": True}):
+            self.compile(fn, x, backend="cute", tol=0)
+
+    def test_mix_order_pointwise_reuse(self):
+        # Reusing the cumsum would clobber an input of the last pass.
+        def fn(x, a):
+            y = x + a.cumsum(-1)
+            return x.sum(0), y + y.sum(1, keepdim=True)
+
+        x, a = (
+            torch.randint(-2, 3, (8192, 640), device=DEVICE, dtype=torch.float32)
+            for _ in range(2)
+        )
+        with config.patch(
+            {"triton.mix_order_reduction": True, "inplace_buffers": True}
+        ):
+            self.compile(fn, x, a, backend="cute", tol=0)
+
+    def test_mix_order_pointwise_output(self):
+        # Interchange needs to drop the first copy of the store of y.
+        def fn(x, a):
+            y = x + a
+            return x.sum(0), y, y.sum(1)
+
+        x, a = (
+            torch.randint(-2, 3, (8192, 640), device=DEVICE, dtype=torch.float32)
+            for _ in range(2)
+        )
+        with config.patch({"triton.mix_order_reduction": True}):
+            self.compile(fn, x, a, backend="cute", tol=0)
 
     @needs_native_matmul
     def test_dot_keeps_k_loop(self):
@@ -2311,11 +2561,11 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         if not transposes(8192, 1024, 4096):
             self.assertIn("for tile_y, tile_x in hl.tile([8192, 1024]):", source)
         else:
-            # The dot's rows (tile_x, b's 1024 columns) are tiled first.
-            self.assertIn("for tile_x, tile_y in hl.tile([1024, 8192]):", source)
-            self.assertIn("tmp0 = in0[tile_x, tile_r]", source)
-            self.assertIn("tmp1 = in1[tile_r, tile_y]", source)
-            self.assertIn("out0[tile_x, tile_y] = acc.to(torch.bfloat16)", source)
+            # The dot's rows (tile_y, b's 1024 columns) are tiled first.
+            self.assertIn("for tile_y, tile_x in hl.tile([1024, 8192]):", source)
+            self.assertIn("tmp0 = in0[tile_y, tile_r]", source)
+            self.assertIn("tmp1 = in1[tile_r, tile_x]", source)
+            self.assertIn("out0[tile_y, tile_x] = acc.to(torch.bfloat16)", source)
             self.assertIn(
                 "empty_strided_cuda((1024, 8192), (1, 1024), torch.bfloat16)",
                 self.code,
@@ -2334,7 +2584,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(512, 1280), randn(1000, 1280).t(), tol=1e-2, backend="cute"
         )
         if transposes(512, 1000, 1280):
-            self.assertIn("for tile_x, tile_y in hl.tile([1000, 512]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1000, 512]):", source)
         else:
             self.assertIn("for tile_y, tile_x in hl.tile([512, 1000]):", source)
         # So does one whose N an aligned 128-row pair tiles finer transposed.
@@ -2342,7 +2592,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(1000, 2048), randn(1024, 2048).t(), tol=1e-2, backend="cute"
         )
         if transposes(1000, 1024, 2048):
-            self.assertIn("for tile_x, tile_y in hl.tile([1024, 1000]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1024, 1000]):", source)
         else:
             self.assertIn("for tile_y, tile_x in hl.tile([1000, 1024]):", source)
         # So does a square-ish product of a row-major b, though not of a column-major
@@ -2351,8 +2601,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(2048, 2560), randn(2560, 2560), tol=1e-2, backend="cute"
         )
         if transposes(2048, 2560, 2560, b_n_major=True):
-            self.assertIn("for tile_x, tile_y in hl.tile([2560, 2048]):", source)
-            self.assertIn("tmp0 = in0[tile_x, tile_r]", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([2560, 2048]):", source)
+            self.assertIn("tmp0 = in0[tile_y, tile_r]", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (2560, 2560), (1, 2560), 0)", self.code
             )
@@ -2379,8 +2629,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(128, 1000), randn(1000, 768), tol=1e-2, backend="cute"
         )
         if skinny_transposes(128, 768, 1000, b_n_major=True):
-            self.assertIn("for tile_x, tile_y in hl.tile([768, 128]):", source)
-            self.assertIn("tmp0 = in0[tile_x, tile_r]", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([768, 128]):", source)
+            self.assertIn("tmp0 = in0[tile_y, tile_r]", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (768, 1000), (1, 768), 0)", self.code
             )
@@ -2392,7 +2642,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(2048, 768), randn(768, 20008), tol=1e-2, backend="cute"
         )
         if misaligned_transposes(2048, 20008, 768):
-            self.assertIn("for tile_x, tile_y in hl.tile([20008, 2048]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([20008, 2048]):", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (20008, 768), (1, 20008), 0)", self.code
             )
@@ -2408,7 +2658,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             backend="cute",
         )
         if epilogue_bound_transposes(2048, 19712, 512):
-            self.assertIn("for tile_x, tile_y in hl.tile([19712, 2048]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([19712, 2048]):", source)
             self.assertIn(
                 "empty_strided_cuda((19712, 2048), (1, 19712), torch.bfloat16)",
                 self.code,
@@ -2426,7 +2676,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(512, 1000), randn(1000, 1280), tol=1e-2, backend="cute"
         )
         if misaligned_a_transposes(512, 1280, 1000):
-            self.assertIn("for tile_x, tile_y in hl.tile([1280, 512]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1280, 512]):", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (1280, 1000), (1, 1280), 0)", self.code
             )
@@ -2438,7 +2688,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(2048, 512), randn(512, 20000), tol=1e-2, backend="cute"
         )
         if n_edge_transposes(2048, 20000, 512):
-            self.assertIn("for tile_x, tile_y in hl.tile([20000, 2048]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([20000, 2048]):", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (20000, 512), (1, 20000), 0)", self.code
             )
@@ -2457,9 +2707,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         if skinny_batched_transposes(1024, 64, 128, 128):
             self.assertIn(
-                "for tile_z, tile_x, tile_y in hl.tile([1024, 128, 64]):", source
+                "for tile_z, tile_y, tile_x in hl.tile([1024, 128, 64]):", source
             )
-            self.assertIn("tmp0 = in0[tile_z, tile_x, tile_r]", source)
+            self.assertIn("tmp0 = in0[tile_z, tile_y, tile_r]", source)
             self.assertIn(
                 "empty_strided_cuda((1024, 128, 64), (8192, 1, 128), torch.bfloat16)",
                 self.code,
@@ -2502,7 +2752,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             )
             self.assertIn('dot_precision="tf32"', source)
             if wide_tf32_transposes(8192, 9216, 256):
-                self.assertIn("for tile_x, tile_y in hl.tile([9216, 8192]):", source)
+                self.assertIn("for tile_y, tile_x in hl.tile([9216, 8192]):", source)
                 self.assertIn(
                     "empty_strided_cuda((9216, 8192), (1, 9216), torch.float32)",
                     self.code,
@@ -2546,19 +2796,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             tol=1e-2,
             backend="cute",
         )
-        if not misaligned_bmm_transposes(64, 1000, 1000, 64):
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([64, 1000, 1000]):", source
+        )
+        if misaligned_bmm_transposes(64, 1000, 1000, 64):
+            self.assertIn("tmp0 = in0[tile_z, tile_y, tile_r]", source)
+            self.assertIn("tmp1 = in1[tile_z, tile_r, tile_x]", source)
             self.assertIn(
-                "for tile_z, tile_y, tile_x in hl.tile([64, 1000, 1000]):", source
-            )
-        else:
-            # The dot's rows (tile_x, b's 1000 columns) follow the batch.
-            self.assertIn(
-                "for tile_z, tile_x, tile_y in hl.tile([64, 1000, 1000]):", source
-            )
-            self.assertIn("tmp0 = in0[tile_z, tile_x, tile_r]", source)
-            self.assertIn("tmp1 = in1[tile_z, tile_r, tile_y]", source)
-            self.assertIn(
-                "out0[tile_z, tile_x, tile_y] = acc.to(torch.bfloat16)", source
+                "out0[tile_z, tile_y, tile_x] = acc.to(torch.bfloat16)", source
             )
             self.assertIn(
                 "empty_strided_cuda((64, 1000, 1000), (1000000, 1, 1000), "
@@ -2600,14 +2845,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         self.assertIn("for tile_y, tile_x in hl.tile([256, 384]):", source)
         # The transposed product with a fused epilogue (an MLP's
-        # relu(x @ w.t())) keeps its rows on tile_x and the epilogue in it.
+        # relu(x @ w.t())) keeps its rows on tile_y and the epilogue in it.
         a, b = randn(4096, 1024), randn(1024, 1024).t()
         transposed = transposes(4096, 1024, 1024)
         (source,) = self.compile(
             lambda a, b: torch.relu(a @ b), a, b, tol=1e-2, backend="cute"
         )
         if transposed:
-            self.assertIn("for tile_x, tile_y in hl.tile([1024, 4096]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1024, 4096]):", source)
         # a @ b + a @ c with c row-major transposes a @ b only, so the two dots stay in
         # kernels of their own (HelionScheduling.can_fuse()).
         # (small integers keep each bf16 product, and their sum, exact)
@@ -2623,7 +2868,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             self.assertEqual(len(sources), 2)
             self.assertTrue(
                 any(
-                    "for tile_x, tile_y in hl.tile([1024, 4096]):" in s for s in sources
+                    "for tile_y, tile_x in hl.tile([1024, 4096]):" in s for s in sources
                 )
             )
             self.assertTrue(
@@ -2646,6 +2891,48 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             backend="cute",
         )
         self.assertIn("for tile_y, tile_x in hl.tile([4096, 1024]):", sources[-1])
+
+    @needs_native_matmul
+    def test_reduction_before_dot_operand(self):
+        def fn(a):
+            return (a * a.square().sum(-1, keepdim=True)) @ a.mT
+
+        a = torch.ones((1, 256), device=DEVICE, dtype=torch.bfloat16)
+        self.compile(fn, a, expected=fn(a), tol=0, backend="cute")
+
+    @needs_native_matmul
+    def test_tanh_on_dot_inputs(self):
+        def fn(a, b):
+            return a.tanh() @ b.tanh()
+
+        a = randn(128, 256, dtype=torch.bfloat16)
+        b = randn(256, 128, dtype=torch.bfloat16)
+        # Each torch.tanh(tmp).to(torch.bfloat16) rounds before the dot.
+        # FP32 eager skips both casts and differs near cancellation.
+        (source,) = self.compile(fn, a, b, expected=fn(a, b), backend="cute")
+        self.assertEqual(source.count("torch.tanh("), 2)
+
+    @needs_native_matmul
+    def test_matmul_prologues_and_epilogue(self):
+        def fn(a, b, c):
+            return (a.relu() @ b.neg()).relu() @ c
+
+        # With signs as inputs the first product is exact in bf16.
+        a = randn(128, 256).sign()
+        b = randn(256, 512).sign()
+        c = randn(512, 384).sign()
+        first, second = self.compile(fn, a, b, c, backend="cute")
+        self.assertEqual(first.count("torch.relu("), 2)
+        self.assertNotIn("torch.relu(", second)
+
+    @needs_native_matmul
+    def test_bmm_sliced_operands(self):
+        def fn(a, b):
+            return torch.bmm(a[:, :, 1:].relu(), b[:, :, 1:].neg().mT)
+
+        a = randn(3, 37, 66, dtype=torch.float16)
+        b = randn(3, 61, 66, dtype=torch.float16)
+        self.compile(fn, a, b, backend="cute")
 
     @needs_native_matmul
     @config.patch(force_shape_pad=True)
@@ -2910,6 +3197,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_emulated_batch_invariance(self):
         self.check_emulated_batch_invariance("cute")
 
+    def test_emulated_dequantize_sum(self):
+        self.check_emulated_dequantize_sum("cute")
+
     def test_emulated_reductions(self):
         self.check_emulated_reductions("cute")
 
@@ -2937,10 +3227,25 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_partials_sum(self):
         self.check_partials_sum("cute")
 
+    def test_rounded_product(self):
+        self.check_rounded_product("cute")
+
+    def test_rounded_division(self):
+        self.check_rounded_division("cute")
+
+    def test_float_trunc_division(self):
+        self.check_float_trunc_division("cute")
+
+    def test_float_floor_division(self):
+        self.check_float_floor_division("cute")
+
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the CuTe backend.
         self.check_softmax_reciprocal("cute")
+
+    def test_two_step_variance(self):
+        self.check_two_step_variance("cute")
 
     def test_pow(self):
         self.check_pow("cute")
@@ -3934,6 +4239,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         self.assertIn('cute_rng_stream="word0"', source)
 
+    def test_randn(self):
+        self.check_randn("cute")
+
     def test_randint(self):
         self.check_randint("cute")
 
@@ -3975,6 +4283,9 @@ def repeat_kv_case():
 @onlyBackends(["triton"])
 @instantiate_parametrized_tests
 class TestInductorBackend(InductorBackendTestCase):
+    def test_randn(self):
+        self.check_randn("triton")
+
     def test_randint(self):
         self.check_randint("triton")
 
@@ -4839,6 +5150,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     def test_emulated_batch_invariance(self):
         self.check_emulated_batch_invariance("triton")
 
+    def test_emulated_dequantize_sum(self):
+        self.check_emulated_dequantize_sum("triton")
+
     def test_emulated_reductions(self):
         self.check_emulated_reductions("triton")
 
@@ -4852,10 +5166,25 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     def test_partials_sum(self):
         self.check_partials_sum("triton")
 
+    def test_rounded_product(self):
+        self.check_rounded_product("triton")
+
+    def test_rounded_division(self):
+        self.check_rounded_division("triton")
+
+    def test_float_trunc_division(self):
+        self.check_float_trunc_division("triton")
+
+    def test_float_floor_division(self):
+        self.check_float_floor_division("triton")
+
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the Triton backend.
         self.check_softmax_reciprocal("triton")
+
+    def test_two_step_variance(self):
+        self.check_two_step_variance("triton")
 
     def test_pow(self):
         self.check_pow("triton")
@@ -6772,13 +7101,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         x = torch.zeros(1, device=DEVICE)
         self.compile(fn, x, expected=self.stock_inductor(fn, x))
 
-    # One case per name that unsupported() and HelionScheduling report (9 > 8:
-    # each is a separate check); test_gather_unsupported has the index ones.
+    # One case per name that unsupported() and HelionScheduling report.
+    # test_gather_unsupported has the index ones.
     @parametrize(
         "case",
         [
             "xor_sum",
-            "randn",
             "dynamic",
             "strict_reduction",
             "batch_invariant",
@@ -6797,8 +7125,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             # The one reduction type of Inductor's that Helion kernels lack.
             fn = lambda x: torch.ops.prims.xor_sum(x, [1])  # noqa: E731
             args = [torch.randint(0, 100, (64, 100), device=DEVICE, dtype=torch.int32)]
-        elif case == "randn":
-            fn = lambda x: x + torch.randn_like(x)  # noqa: E731
         elif case == "dynamic":
             torch._dynamo.mark_dynamic(x, 0)
         elif case == "combo_kernels":
@@ -6806,7 +7132,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             args = [x, torch.randn(32, 50, device=DEVICE)]
         names, patches = {
             "xor_sum": ("xor_sum", {}),
-            "randn": ("randn", {}),
             "dynamic": ("dynamic_shape", {}),
             "strict_reduction": ("strict_reduction", {"numerics": "strict_reduction"}),
             "batch_invariant": ("batch_invariant", {"batch_invariant": True}),

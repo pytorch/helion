@@ -324,6 +324,24 @@ def trace_back_to_load(arg: object, load_op: object) -> torch.fx.Node | None:
     return None
 
 
+def operand_loads(arg: object, load_op: object) -> list[torch.fx.Node]:
+    """The loads a matmul operand reads (``trace_back_to_load``): one, or each
+    of a cat's along rows (the stacked boxes of one ring slot)."""
+    load = trace_back_to_load(arg, load_op)
+    if load is not None:
+        return [load]
+    if (
+        isinstance(arg, torch.fx.Node)
+        and arg.target is torch.ops.aten.cat.default
+        and isinstance(arg.args[0], (list, tuple))
+        and (arg.args[1] if len(arg.args) > 1 else 0) == 0
+    ):
+        loads = [trace_back_to_load(part, load_op) for part in arg.args[0]]
+        if all(load is not None for load in loads):
+            return cast("list[torch.fx.Node]", loads)
+    return []
+
+
 def _rank_reduction_scaled_baddbmm_batch_block_id(
     node: torch.fx.Node,
     env: CompileEnvironment,
@@ -833,14 +851,120 @@ def _index_dims(subscript: object) -> tuple[int | torch.SymInt, ...]:
     )
 
 
+def _lane_block_ids(env: CompileEnvironment, subscript: object) -> list[int]:
+    """The blocks whose lanes a subscript entry carries: the block of a tile,
+    and of each dim of an index tensor (``ids[tile]``, ``tile.index + 1``).
+    None for a scalar of a block (``tile.begin``), a slice or a number."""
+    val = subscript.meta.get("val") if isinstance(subscript, torch.fx.Node) else None
+    if isinstance(val, torch.Tensor):
+        sizes: tuple[object, ...] = tuple(val.shape)
+    elif isinstance(val, torch.SymInt) and is_block_size_index(val):
+        sizes = (val,)
+    else:
+        return []
+    return [
+        block_id
+        for size in sizes
+        if (block_id := env.resolve_block_id(size)) is not None
+    ]
+
+
+def _misplaced_block_ids(
+    env: CompileEnvironment,
+    region: Sequence[int | torch.SymInt],
+    operand: Sequence[int | torch.SymInt],
+) -> set[int]:
+    """The blocks that an ``operand`` of a load or store (a stored value, a
+    mask) and the ``region`` of the subscript, each by its sizes, do not have
+    at the same dim, counted from the last: a block of the operand where the
+    region has another size or no dim, and a block of the region where the
+    operand has another size than one."""
+    misplaced: set[int] = set()
+    for offset in range(1, len(operand) + 1):
+        operand_size = operand[-offset]
+        operand_block = env.resolve_block_id(operand_size)
+        region_block = (
+            env.resolve_block_id(region[-offset]) if offset <= len(region) else None
+        )
+        if operand_block != region_block and not (
+            isinstance(operand_size, int) and operand_size == 1
+        ):
+            misplaced.update(
+                block_id
+                for block_id in (operand_block, region_block)
+                if block_id is not None
+            )
+    return misplaced
+
+
+def _relied_block_ids(
+    env: CompileEnvironment,
+    node: torch.fx.Node,
+    tensor: torch.Tensor,
+    index_list: torch.fx.node.Argument,
+    subscripts: Sequence[object],
+) -> tuple[int, ...]:
+    """``MemoryOpFact.relied_block_ids`` of the load or store ``node`` of
+    ``tensor[index_list]``, whose subscript entries on dims of the tensor are
+    ``subscripts`` (a placeholder of a rolled or nested graph resolved)."""
+    lanes = [block_id for k in subscripts for block_id in _lane_block_ids(env, k)]
+    index_tensors = [
+        k
+        for k in subscripts
+        if isinstance(k, torch.fx.Node) and isinstance(k.meta.get("val"), torch.Tensor)
+    ]
+    relied = {block_id for block_id in lanes if lanes.count(block_id) > 1}
+    if len(index_tensors) > 1:
+        relied.update(
+            block_id for k in index_tensors for block_id in _lane_block_ids(env, k)
+        )
+    # Nothing compares the value of a store or the mask of a load or store
+    # with the subscript's region.
+    is_load = node.target is hl.load
+    shapes = [
+        operand.meta["val"].shape
+        for operand in (node.args[2:3] if is_load else node.args[2:4])
+        if isinstance(operand, torch.fx.Node)
+        and isinstance(operand.meta.get("val"), torch.Tensor)
+    ]
+    if shapes:
+        region = _indexed_region_sizes(env, tensor, index_list, new_axes=True)
+        for shape in shapes:
+            relied |= _misplaced_block_ids(env, region, shape)
+    return tuple(sorted(relied))
+
+
+def _slice_run(
+    env: CompileEnvironment, subscript: object, size: int | torch.SymInt
+) -> int:
+    """The elements a step-1 slice with constant bounds reads along a dim of
+    ``size``, else 0 (a bound computed in the kernel included)."""
+    if (
+        not isinstance(subscript, slice)
+        or subscript.step not in (None, 1)
+        or not all(
+            bound is None or isinstance(bound, int)
+            for bound in (subscript.start, subscript.stop)
+        )
+    ):
+        return 0
+    return env.size_hint(compute_slice_size(subscript, size))
+
+
 def _indexed_region_sizes(
-    env: CompileEnvironment, tensor: torch.Tensor, index_list: torch.fx.node.Argument
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+    index_list: torch.fx.node.Argument,
+    *,
+    new_axes: bool = False,
 ) -> list[int | torch.SymInt]:
     """The sizes of the region ``tensor[index_list]`` addresses.
 
     The dims ``SubscriptIndexing.compute_shape`` gives the subscript, but a
     slice contributes its own length: the reduction dim that stands for it is
-    allocated when the subscript is typed, not here.
+    allocated when the subscript is typed, not here. With ``new_axes`` a
+    ``None`` of the subscript has its dim of one element, as the value of the
+    subscript has it.
     """
     index = cast(
         "list[object]", torch.fx.map_arg(index_list, lambda node: node.meta["val"])
@@ -853,6 +977,8 @@ def _indexed_region_sizes(
         zip(indexed_dims(tensor.ndim, index), index, strict=True)
     ):
         if dim is None:
+            if new_axes:
+                sizes.append(1)
             continue
         size = tensor.shape[dim]
         if isinstance(k, slice):
@@ -2037,8 +2163,7 @@ class DeviceIRAnalysis:
                     (positions[1], "rhs"),
                 ):
                     if arg_index < len(node.args):
-                        load = trace_back_to_load(node.args[arg_index], load_op)
-                        if load is not None:
+                        for load in operand_loads(node.args[arg_index], load_op):
                             operands.setdefault(load, operand)
 
         for graph_id, node, memory_op_index in memory_op_slots(
@@ -2081,6 +2206,8 @@ class DeviceIRAnalysis:
             row_gather: bool | None = None
             loaded_index_block_ids: tuple[int | None, ...] = ()
             subscript_is_scalar: tuple[bool, ...] = ()
+            subscript_slice_runs: tuple[int, ...] = ()
+            relied_block_ids: tuple[int, ...] = ()
             inner_extent: int | None = None
             accessed_numel = 0
             new_axes = 0
@@ -2117,6 +2244,10 @@ class DeviceIRAnalysis:
                     subscript_is_scalar = tuple(
                         is_scalar_subscript(subscript) for _, subscript in indexed
                     )
+                    subscript_slice_runs = tuple(
+                        _slice_run(env, subscript, fake.shape[dim])
+                        for dim, subscript in indexed
+                    )
                     # Every subscript with the dim it addresses: ``None`` adds
                     # an axis and addresses no dim of the tensor
                     # (``dim_subscripts``).  In a rolled or nested graph a
@@ -2132,6 +2263,9 @@ class DeviceIRAnalysis:
                         for dim, k in dim_subscripts(fake.ndim, index_list)
                     ]
                     subscripts = [k for _, k in addressed]
+                    relied_block_ids = _relied_block_ids(
+                        env, node, fake, index_list, subscripts
+                    )
                     if any(_is_gather_subscript(env, k) for k in subscripts):
                         gather_numel = _numel_at_unit_tiles(
                             env, _indexed_region_sizes(env, fake, index_list)
@@ -2199,6 +2333,8 @@ class DeviceIRAnalysis:
                         loaded_index_block_ids=loaded_index_block_ids,
                         new_axes=new_axes,
                         subscript_is_scalar=subscript_is_scalar,
+                        subscript_slice_runs=subscript_slice_runs,
+                        relied_block_ids=relied_block_ids,
                     ),
                 )
             )
@@ -2574,6 +2710,10 @@ class DeviceIRAnalysis:
         from ..language.inline_triton_ops import triton_kernel
         from ..language.reduce_ops import _reduce
         from ..language.scan_ops import _associative_scan
+        from ..language.tile_ops import tile_begin
+        from ..language.tile_ops import tile_count
+        from ..language.tile_ops import tile_end
+        from ..language.tile_ops import tile_id
 
         reduction_fact = spec.reduction_kernel_fact
         if (
@@ -2685,6 +2825,31 @@ class DeviceIRAnalysis:
 
         tiled_ids = {block_size.block_id for block_size in spec.block_sizes}
         contiguous_block_ids: set[int] = set()
+        # Per full-extent op moving a slab outside a rolled graph, the run its
+        # stride-1 dim reads through a step-1 slice (0 when it addresses that
+        # dim any other way). An op of one element per tiled element (the ids
+        # of a lookup) moves nothing beside the slabs and adds no run. A tile
+        # whose block the kernel fixes is no tile here: under
+        # ``hl.tile([b, t], block_size=[1, None])`` the ids ``ids[tile_b,
+        # tile_t]`` count the batch as a slab, and that lookup keeps the floor.
+        untiled_runs: list[int] = []
+        env = CompileEnvironment.current()
+        relied_block_ids = {
+            block_id
+            for memory_fact in spec.memory_op_facts
+            for block_id in memory_fact.relied_block_ids
+        }
+        # The scalars of a tile that place or count the block of a program.
+        tile_scalars = (tile_begin, tile_end, tile_id, tile_count)
+        relied_block_ids.update(
+            block_id
+            for graph in self.graphs
+            for node in graph.nodes
+            if node.op == "call_function" and node.target in tile_scalars
+            for arg in node.args
+            if isinstance(arg, torch.fx.Node)
+            and (block_id := env.resolve_block_id(arg.meta.get("val"))) is not None
+        )
         slab_numel = 0
         max_op_slab_numel = 1
         storage_itemsize = 1
@@ -2744,6 +2909,21 @@ class DeviceIRAnalysis:
             ):
                 if block_id is not None and stride == 1 and block_id in tiled_ids:
                     contiguous_block_ids.add(block_id)
+            if op_slab > 1 and memory_fact.graph_id not in rolled_graph_ids:
+                untiled_runs.append(
+                    next(
+                        (
+                            run
+                            for stride, run in zip(
+                                memory_fact.subscript_strides,
+                                memory_fact.subscript_slice_runs,
+                                strict=True,
+                            )
+                            if stride == 1
+                        ),
+                        0,
+                    )
+                )
             for block_id, scale, stride in zip(
                 memory_fact.subscript_affine_block_ids,
                 memory_fact.subscript_index_scales,
@@ -2762,6 +2942,8 @@ class DeviceIRAnalysis:
             sfu_ops=sfu_op_count,
             gather_stride=gather_stride,
             max_op_slab_numel=max_op_slab_numel,
+            untiled_contig_run=min(untiled_runs, default=0),
+            relied_block_ids=tuple(sorted(relied_block_ids)),
             # An element gather beside the rows fetches once per element of
             # its index. Along the blocks the rows are picked along
             # (``scales[ids[tile]]``, one per row) that is nothing next to the

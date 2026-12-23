@@ -2575,6 +2575,7 @@ class IndexingStrategy:
         subscript: list[object],
         value: ast.AST,
         sem: ast.AST,
+        extra_mask: ast.AST | None = None,
     ) -> ast.AST:
         raise NotImplementedError
 
@@ -4068,10 +4069,18 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         descriptor_block_shape: list[int | torch.SymInt] = []
         sizes = fake_tensor.size()
         strides = fake_tensor.stride()
-        if env.index_dtype == torch.int64 and not env.backend.host_tensor_descriptors(
-            config
+        if (
+            env.index_dtype == torch.int64
+            and not env.backend.host_tensor_descriptors(config)
+            and (
+                env.settings.index_dtype is not None
+                or not env.backend.uses_triton_compiler
+            )
         ):
-            # Preserve the established fallback for device-created descriptors.
+            # Keep pointers for an explicit int64 request and where the
+            # layout guard does not key extents (td_layout_extractor).
+            # Otherwise a binding for (2**20, 2048) can reuse a descriptor
+            # with tl.cast(offset_0, tl.int32) for (2**31, 64).
             return False
         # Both host and device descriptors take signed Int32 tile coordinates.
         # Direct inputs key this width class in their descriptor layout guard.
@@ -4173,7 +4182,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         if not self.is_supported(state, fake_tensor, subscript):
             gather = _row_gather(state, fake_tensor, subscript)
             if isinstance(gather, _RowGather):
-                return self._codegen_gather(state, fake_tensor, gather, extra_mask)
+                return self._codegen_gather(
+                    state, fake_tensor, gather, extra_mask, eviction_policy
+                )
             if gather is not None:
                 log.info(
                     "%s: a pointer gather, no TMA gather: %s",
@@ -4237,6 +4248,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         )
         # Load from tensor descriptor with permuted offsets
         backend = CompileEnvironment.current().backend
+        state.device_function.record_tma_load(desc_arg.name, eviction_policy)
         load_expr = expr_from_string(
             backend.descriptor_call(
                 "load",
@@ -4292,6 +4304,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         fake_tensor: torch.Tensor,
         gather: _RowGather,
         extra_mask: ast.AST | None,
+        eviction_policy: ast.AST | None = None,
     ) -> ast.AST:
         """``gather``'s rows by one TMA gather, on a descriptor of one row's
         column box laid out for ``gather.count`` of them."""
@@ -4299,6 +4312,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         desc = state.device_function.tensor_descriptor_arg(
             fake_tensor, box.block_shape, gather_rows=gather.count
         ).name
+        state.device_function.record_tma_load(desc, eviction_policy)
         result = expr_from_string(
             CompileEnvironment.current().backend.descriptor_call(
                 "gather", desc, f"{{rows}}, tl.cast({box.offsets[1]}, tl.int32)"
@@ -4458,11 +4472,16 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         subscript: list[object],
         value: ast.AST,
         sem: ast.AST,
+        extra_mask: ast.AST | None = None,
     ) -> ast.AST:
         fallback = PointerIndexingStrategy().codegen_atomic
-        # TileIR doesn't support tt.descriptor_reduce yet
-        if CompileEnvironment.current().backend_name == "tileir":
-            return fallback(op, state, fake_tensor, subscript, value, sem)
+        # A TMA reduction takes no per-lane mask; TileIR doesn't support
+        # tt.descriptor_reduce yet
+        if (
+            extra_mask is not None
+            or CompileEnvironment.current().backend_name == "tileir"
+        ):
+            return fallback(op, state, fake_tensor, subscript, value, sem, extra_mask)
         # Only certain ops are supported by TMA reduce, each for some dtypes
         if fake_tensor.dtype not in self._TMA_ATOMIC_DTYPES.get(op, ()):
             return fallback(op, state, fake_tensor, subscript, value, sem)

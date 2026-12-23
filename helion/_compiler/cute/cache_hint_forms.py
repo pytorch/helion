@@ -1,6 +1,6 @@
 """The PTX forms of a CuTe load site's cache hint.
 
-Grouped TMA operand copies and their search use the staged L2 priorities here.
+Grouped and batched TMA copies and their search use the staged L2 priorities here.
 
 Role: general-purpose emitter.  The device helpers that write hinted loads as
 inline PTX (``l2_policy``, ``masked_packet_load``, ``element_policy_loads``)

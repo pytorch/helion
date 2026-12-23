@@ -76,15 +76,13 @@ class HelionPrinter(PythonPrinter):
 
 
 def rounds_narrow_casts() -> bool:
-    """Whether a cast to bf16 or fp16 that computes in float32
-    (use_compute_types) rounds to the narrow dtype before widening back: on
-    Metal, as stock Inductor's MetalOverrides.to_dtype() rounds every such
-    cast, under emulate_precision_casts or not. Triton and CuTe widen without
-    rounding, as stock Triton does (triton_compute_type()): under the mode,
-    its round trips in the IR round their low-precision pointwise ops, and a
-    cast of a float32 value with no downcast before it stays unrounded
-    (KNOWN_GAPS.md, inductor-compute-cast-skips-emulated-rounding)."""
-    return helion_config.backend == "metal"
+    """Round compute casts before widening BF16 and FP16 back to FP32.
+
+    Metal always rounds. Under precision emulation a lowering can end
+    with a compute cast alone (e.g. per-channel dequantization), without
+    an explicit round trip in the IR to protect its fused consumers.
+    """
+    return helion_config.backend == "metal" or config.emulate_precision_casts
 
 
 class HelionOverrides(OpOverrides):
@@ -149,7 +147,7 @@ class HelionOverrides(OpOverrides):
     ) -> CSEVariable | str:
         if use_compute_types:
             compute_dtype = upcast_compute_type(dtype)
-            if rounds_narrow_casts() and compute_dtype != dtype:
+            if rounds_narrow_casts() and compute_dtype != dtype and x.dtype != dtype:
                 # Rounded to dtype, as eager's cast rounds, then computed in
                 # compute_dtype.
                 return f"{x}.to({dtype}).to({compute_dtype})"
@@ -200,6 +198,11 @@ class HelionOverrides(OpOverrides):
 
     @staticmethod
     # pyrefly: ignore [bad-override]
+    def randn(seed: CSEVariable, offset: CSEVariable) -> str:
+        return cast("HelionKernel", V.kernel).randn(seed, offset)
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def randint64(
         seed: CSEVariable, offset: CSEVariable, low: CSEVariable, high: CSEVariable
     ) -> str:
@@ -214,6 +217,19 @@ class HelionOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def fma(x: str, y: str, z: str) -> str:
         return f"torch.addcmul({z}, {x}, {y})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def div_rn(x: CSEVariable, y: CSEVariable) -> str:
+        # TritonOverrides.div_rn uses ordinary division outside fp32.
+        if x.dtype != torch.float32 or y.dtype != torch.float32:
+            return f"{x} / {y}"
+        return f"hl._div_rn({x}, {y})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def mul_rn(x: str, y: str) -> str:
+        return f"hl._mul_rn({x}, {y})"
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -254,8 +270,8 @@ TORCH_FUNCTIONS = {
     **{name: f"torch.{name}" for name in [
         "minimum", "maximum", "logical_and", "logical_or", "logical_not",
         "logical_xor", "relu", "abs", "sign", "signbit", "isinf", "isnan", "reciprocal",
-        "sqrt", "rsqrt", "pow", "exp", "exp2", "expm1", "log", "log1p", "log2", "log10",
-        "sigmoid", "erfc", "erfinv", "lgamma", "i0", "sin", "cos", "tan", "sinh",
+        "sqrt", "rsqrt", "square", "pow", "exp", "exp2", "expm1", "log", "log1p", "log2",
+        "log10", "sigmoid", "erfc", "erfinv", "lgamma", "i0", "sin", "cos", "tan", "sinh",
         "cosh", "tanh", "asin", "acos", "atan", "asinh", "acosh", "atanh", "atan2",
         "floor", "ceil", "trunc", "round", "copysign", "hypot", "nextafter", "fmod",
         "remainder", "bitwise_left_shift", "bitwise_right_shift",

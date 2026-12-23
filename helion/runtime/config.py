@@ -986,7 +986,11 @@ class Config(Mapping[str, object]):
                 already take part in dependent launch (native plans launched
                 with it, bodies with their own wait or release, the
                 materialized-fission producer) and pre-sm_90 targets generate
-                exactly the knob-off code.
+                exactly the knob-off code. The single-token rank-1 recurrence
+                schedules, including the split schedule, keep stream order
+                because their noncoherent loads can issue before the wait.
+                Explicit PDL markers select ordinary lowering for these
+                recurrences so the kernel can honor the wait.
             cute_pdl_capture_overlap: During CUDA graph capture, permit a proved
                 paired attention kernel to read inputs before its PDL dependency
                 completes when none of its known pending ancestors can write

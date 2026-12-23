@@ -2369,6 +2369,50 @@ def test_loaded_tile_extent_controls_coordinate_and_count_width(tmp_path):
     assert out.tolist() == [0, 1, 2, 3, 4, 5, 6, -9]
 
 
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_automatic_index_width_covers_strided_views(static_shapes: bool) -> None:
+    @helion.kernel(static_shapes=static_shapes, index_dtype=None)
+    def add_one(x, out):
+        for row, col in hl.tile(x.size()):
+            out[row, col] = x[row, col] + 1
+
+    # The first view ends at exactly INT32_MAX. Raising its row stride by
+    # one takes the sum past it even though both products still fit.
+    meta = torch.device("meta")
+    out = torch.empty((5, 64), device=meta)
+    stride = 2**29 - 16
+    near = torch.empty_strided(out.shape, (stride, 1), device=meta)
+    far = torch.empty_strided(out.shape, (stride + 1, 1), device=meta)
+    with cpu_render_target():
+        narrow = add_one.bind((near, out))
+        wide = add_one.bind((far, out))
+        assert narrow.env.index_dtype == torch.int32
+        assert wide.env.index_dtype == torch.int64
+        assert add_one.bind((near, out)) is narrow
+        assert add_one.bind((far, out)) is wide
+        # The view's data pointer already includes its storage offset.
+        shifted = torch.empty(2**32, device=meta).as_strided(
+            out.shape, near.stride(), storage_offset=2**31
+        )
+        rebased = add_one.bind((shifted, out))
+        assert rebased.env.index_dtype == torch.int32
+        if not static_shapes:
+            key = add_one._specialization_key
+            assert key(near) == key(shifted)
+            assert key(near) != key(far)
+        rebased.to_code(helion.Config(block_sizes=[4, 32]))
+        code = wide.to_code(
+            helion.Config(block_sizes=[4, 32]), output_origin_lines=False
+        )
+    if _get_backend() == "cute":
+        assert "cutlass.Int64(indices_0) * cutlass.Int64(x.layout.stride[0])" in code
+    else:
+        assert (
+            "indices_0 = (offset_0 + tl.arange(0, _BLOCK_SIZE_0)).to(tl.int64)" in code
+        )
+
+
 @skipUnlessBackends(["triton"])
 def test_empty_input_can_supply_a_wide_nonempty_tile_axis():
     from helion.runtime.kernel import _tensor_key

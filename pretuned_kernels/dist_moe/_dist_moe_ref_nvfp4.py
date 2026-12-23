@@ -1,4 +1,4 @@
-"""Eager checks for NVFP4 requantization and signed peer projections."""
+"""Eager checks for NVFP4 input publication, requantization and peer projections."""
 
 from __future__ import annotations
 
@@ -18,6 +18,69 @@ if TYPE_CHECKING:
 _bindings = import_path(Path(__file__).with_name("_dist_moe_bindings.py"))
 _grouped = import_path(Path(__file__).with_name("_dist_moe_ref_grouped.py"))
 _mx = import_path(Path(__file__).with_name("_dist_moe_ref_mxfp8.py"))
+
+
+def _edges(device: torch.device) -> torch.Tensor:
+    return torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=device)
+
+
+def _encode(
+    x: torch.Tensor, edges: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the packed E2M1 values, natural group scales and row reciprocals."""
+    peak = x.abs().amax(-1)
+    # The BF16 magnitude reduction saturates NaN peaks to +inf.
+    # The row multiplier becomes zero, so finite groups keep
+    # their signs and use the smallest positive scale.
+    peak = torch.where(peak.isnan(), torch.inf, peak)
+    # Preserve both FP32 reciprocal roundings of the token scale.
+    global_scale = 2688.0 * peak.amax(-1).clamp(min=1e-8).reciprocal()
+    inverse = global_scale.reciprocal()
+    raw = peak * global_scale[:, None] * (1.0 / 6.0)
+    block = raw.abs().clamp(2.0**-9, 448.0).to(torch.float8_e4m3fn)
+    scales = block.view(torch.uint8)
+    value = x * (global_scale[:, None] / block.float())[..., None]
+    mag = value.abs()
+    code = torch.bucketize(mag, edges, out_int32=True).byte()
+    # At these three midpoints the higher code is even. Preserve -0.
+    code += (mag == 0.75) | (mag == 1.75) | (mag == 3.5)
+    code |= torch.signbit(value).byte() << 3
+    # The saturating E2M1 conversion maps either sign of NaN to +6.
+    code = torch.where(value.isnan(), 7, code)
+    payload = (code[..., ::2] | (code[..., 1::2] << 4)).view(torch.int32)
+    return payload, scales, inverse
+
+
+@_bindings.register
+class PublishRows(_bindings.Reference):
+    kernel = "helion_nvfp4_wire._quant_nv_routes_into_wire"
+
+    def fill(self, arguments: Arguments, seed: int) -> None:
+        data = arguments["x_TGP"]
+        _mx._fill_publication(arguments, data, arguments["ids_TK"], seed)
+        arguments.regions["x_at"].copy_(data.view(torch.uint8).flatten())
+
+    def eager(self, arguments: Arguments) -> Callable[[], None]:
+        data = (
+            arguments.regions["x_at"]
+            .view(torch.bfloat16)
+            .view(*arguments["q_TGP"].shape[:2], 16)
+        )
+        edges = _edges(data.device)
+
+        def program() -> None:
+            payload, scales, inverse = _encode(data.float(), edges)
+            arguments["q_TGP"].copy_(payload)
+            arguments["s_TG"].copy_(scales)
+            arguments["inv_T"].copy_(inverse)
+            _mx._publish_routes(
+                arguments,
+                arguments["ids_TK"],
+                arguments["routing_TK"],
+                arguments["header_1"],
+            )
+
+        return program
 
 
 @_bindings.register
@@ -57,30 +120,10 @@ class Requantize(_bindings.Reference):
         atoms = arguments["atom_rows"]
         rows = (atoms[atoms >= 0, None] + torch.arange(128, device=q.device)).flatten()
         scales = _mx._scale_indices(q.size(0), q.size(1), q.device)[rows]
-        edges = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=q.device)
+        edges = _edges(q.device)
 
         def program() -> None:
-            x = data[rows].float()
-            peak = x.abs().amax(-1)
-            # The BF16 magnitude reduction saturates NaN peaks to +inf.
-            # The row multiplier becomes zero, so finite groups keep
-            # their signs and use the smallest positive scale.
-            peak = torch.where(peak.isnan(), torch.inf, peak)
-            # Preserve both FP32 reciprocal roundings of the token scale.
-            global_scale = 2688.0 * peak.amax(-1).clamp(min=1e-8).reciprocal()
-            inv[rows] = global_scale.reciprocal()
-            raw = peak * global_scale[:, None] * (1.0 / 6.0)
-            block = raw.abs().clamp(2.0**-9, 448.0).to(torch.float8_e4m3fn)
-            sf[scales] = block.view(torch.uint8)
-            value = x * (global_scale[:, None] / block.float())[..., None]
-            mag = value.abs()
-            code = torch.bucketize(mag, edges, out_int32=True).byte()
-            # At these three midpoints the higher code is even. Preserve -0.
-            code += (mag == 0.75) | (mag == 1.75) | (mag == 3.5)
-            code |= torch.signbit(value).byte() << 3
-            # The saturating E2M1 conversion maps either sign of NaN to +6.
-            code = torch.where(value.isnan(), 7, code)
-            q[rows] = (code[..., ::2] | (code[..., 1::2] << 4)).view(torch.int32)
+            q[rows], sf[scales], inv[rows] = _encode(data[rows].float(), edges)
 
         return program
 

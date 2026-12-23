@@ -1,7 +1,8 @@
 """SM100+ 32/16-byte noncoherent loads with an L2 evict-first policy.
 
-``memory_ops`` emits these for a full, naturally aligned packet of a source
-that no store or atomic in the kernel can alias, on SM100+ with CUDA 13+.
+On SM100+ with CUDA 13+, ``memory_ops`` emits these in stream-ordered
+kernels for a full, naturally aligned packet of a source that no store
+or atomic in the kernel can alias.
 The predicated packets of a masked row strip (``masked_packet_load``) take
 the same noncoherent evict-first load at an ``nc_l2_first`` site, at every
 width from 4 to 64 bytes, as they carry every L2 policy family, at 32 and 64

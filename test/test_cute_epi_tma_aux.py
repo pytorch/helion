@@ -32,6 +32,7 @@ from helion._compiler.cute.tcgen05_constants import tcgen05_aux_ring_smem_bytes_
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 import helion.language as hl
 
 pytestmark = skipUnlessBackends(["cute"])
@@ -693,6 +694,30 @@ def test_gpu_tma_illegal_aux_views_are_refused(view: str) -> None:
     bound.set_config(helion.Config.from_dict(fixed))
     out = bound(a, b, g, d)
     torch.testing.assert_close(out, torch.addmm(g * d, a, b.T), rtol=2e-2, atol=2e-1)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="requires a Blackwell tcgen05 pair",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_gpu_column_major_residual_clips_the_last_tile(dtype: torch.dtype) -> None:
+    # Different extents expose an accidental transpose. The last physical
+    # 224-column tile has only 96 valid columns in both the load and store.
+    def matrix(rows: int, cols: int) -> torch.Tensor:
+        return torch.randint(-2, 3, (cols, rows), device=DEVICE, dtype=dtype).T
+
+    a, b, r = matrix(512, 384), matrix(384, 768), matrix(512, 768)
+    out = torch.empty_like(r)
+    bound = _residual_into.bind((a, b, r, out))
+    bound.set_config(
+        aligned_n_bf16_config(
+            tcgen05_tile_n=224, tcgen05_ab_stages=4, tcgen05_aux_load_mode="epi_tma"
+        )
+    )
+    bound(a, b, r, out)
+    expected = torch.addmm(r.float(), a.float(), b.float()).to(dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

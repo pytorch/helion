@@ -173,6 +173,7 @@ def _iter_eligible_epilogue_chains(
     (by default exactly, which guards a symbolic extent).
     """
     from ..language.atomic_ops import atomic_add
+    from ..language.atomic_ops import atomic_extra_mask
     from ..language.memory_ops import store
 
     descriptor_output_nodes = descriptor_output_nodes or set()
@@ -183,7 +184,10 @@ def _iter_eligible_epilogue_chains(
             atomic_add,
         ):
             continue
-        if output_node.target is atomic_add and output_node.users:
+        if output_node.target is atomic_add and (
+            output_node.users or atomic_extra_mask(output_node.args) is not None
+        ):
+            # A piece would take the whole tile's mask.
             continue
         if output_node.target is atomic_add and not env.backend.uses_triton_compiler:
             continue

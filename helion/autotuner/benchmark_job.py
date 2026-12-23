@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import gc
 import os
+import traceback
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -53,6 +54,7 @@ from .tensor_serialization import save_tensor_tree
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
+    from typing import TypeGuard
 
     from ..runtime.kernel import CompiledConfig
     from .precompile_future import SerializedCompiledFunction
@@ -560,6 +562,66 @@ def _load_trusted_baseline_output(path: str) -> object:
     return _load_uncached_baseline_output(path)
 
 
+def _plain_tensor_args(
+    args: object, device: torch.device
+) -> TypeGuard[Sequence[torch.Tensor]]:
+    return (type(args) is tuple or type(args) is list) and all(
+        type(t) is torch.Tensor
+        and t.device == device
+        and t.layout == torch.strided
+        and not t.is_nested
+        and not t.is_neg()
+        and not t._is_zerotensor()
+        and t.dtype
+        in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.bool,
+        )
+        for t in args
+    )
+
+
+def _restore_view(ref: torch.Tensor, device: torch.device) -> torch.Tensor:
+    return torch.empty(0, dtype=ref.dtype, device=device).set_(
+        ref.untyped_storage().to(device=device),
+        ref.storage_offset(),
+        ref.size(),
+        ref.stride(),
+    )
+
+
+@functools.cache
+def _staged_post_args(path: str, device: torch.device) -> Sequence[torch.Tensor] | None:
+    """Cache the decision too: only the first candidate tries the full load."""
+    try:
+        _load_trusted_baseline_output(path)
+        return None  # Fits in the ordinary worker cache.
+    except torch.OutOfMemoryError as error:
+        message = str(error)
+    # Outside the handler, drop any cycles holding the partial load before
+    # allocating a single reference on the device.
+    gc.collect()
+
+    def on_host(storage: torch.types.Storage, location: str) -> torch.types.Storage:
+        # Mapping everything to the CPU must not hide a device mismatch.
+        if location != str(device):
+            raise torch.OutOfMemoryError(message)
+        return storage
+
+    args = torch.load(path, map_location=on_host, mmap=True, weights_only=False)
+    if not _plain_tensor_args(args, torch.device("cpu")):
+        raise torch.OutOfMemoryError(message)
+    return args
+
+
 @dataclasses.dataclass(frozen=True)
 class _PrimaryBaselineLeafRef:
     """Placeholder saved in a shape-matched baseline overlay file where a
@@ -688,30 +750,58 @@ class AccuracyCheckJob:
                 _unload_compiled_fn(fn)
 
         try:
-            assert_close(
-                output,
-                baseline_output,
-                atol=self.atol,
-                rtol=self.rtol,
-                scale_atol_by_expected_rms=self.scale_atol,
-                fp8_accuracy=self.fp8_accuracy,
-            )
+            self._check(output, baseline_output)
             if (
                 self.mutated_arg_indices
                 and self.check_input_accuracy
                 and self.baseline_post_args_path is not None
             ):
-                assert_close(
-                    args,
-                    _load_trusted_baseline_output(self.baseline_post_args_path),
-                    atol=self.atol,
-                    rtol=self.rtol,
-                    scale_atol_by_expected_rms=self.scale_atol,
-                    fp8_accuracy=self.fp8_accuracy,
-                )
+                self._check_post_args(args, self.baseline_post_args_path, device)
         except AssertionError as e:
             return AccuracyCheckResult(ok=False, message=str(e))
         return AccuracyCheckResult(ok=True)
+
+    def _check(self, actual: object, expected: object) -> None:
+        assert_close(
+            actual,
+            expected,
+            atol=self.atol,
+            rtol=self.rtol,
+            scale_atol_by_expected_rms=self.scale_atol,
+            fp8_accuracy=self.fp8_accuracy,
+        )
+
+    def _check_post_args(
+        self, args: Sequence[object], path: str, device: torch.device | None
+    ) -> None:
+        if (
+            device is not None
+            and self.primary_baseline_path in (None, self.baseline_path)
+            and _plain_tensor_args(args, device)
+        ):
+            host = _staged_post_args(path, device)
+            if (
+                host is not None
+                and type(host) is type(args)
+                and len(host) == len(args)
+                and all(
+                    a.shape == b.shape and a.dtype == b.dtype
+                    for a, b in zip(args, host, strict=True)
+                )
+            ):
+                # Check every argument, even an input the baseline never wrote.
+                # Keep the whole view so the device reductions for scaled atol
+                # see exactly the same values, strides and chunk boundaries.
+                try:
+                    for actual, ref in zip(args, host, strict=True):
+                        self._check(actual, _restore_view(ref, device))
+                except AssertionError as error:
+                    # torch.testing can keep the failed pair alive through
+                    # a traceback cycle, costing the next candidate a view.
+                    traceback.clear_frames(error.__traceback__)
+                    raise
+                return
+        self._check(args, _load_trusted_baseline_output(path))
 
 
 def merge_shape_matched_baseline(

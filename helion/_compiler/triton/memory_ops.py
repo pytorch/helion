@@ -18,7 +18,6 @@ from typing import cast
 
 import torch
 
-from ..._compat import supports_tensor_descriptor
 from ...language import _decorators
 from ...language.matmul_ops import dot
 from ...language.memory_ops import PREFETCH_SLOT_META
@@ -465,7 +464,7 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
             and state.codegen.load_transform is None
             and (
                 ring_slot := device_fn.ring.codegen_load(
-                    state, tensor, [*subscript], extra_mask, strategy
+                    state, tensor, [*subscript], extra_mask, strategy, eviction_policy
                 )
             )
         ):
@@ -566,7 +565,7 @@ def tensor_prefetch_possible(
     env = CompileEnvironment.current()
     if (
         not prefetch_is_bulk(tensor, index, has_extra_mask)
-        or not supports_tensor_descriptor()
+        or not env.config_spec.tensor_descriptor_supported
         or torch.cuda.memory.get_allocator_backend() != "native"
         or not 1 <= tensor.ndim <= 5
         or tensor.element_size() not in _TMA_ELEMENT_SIZES

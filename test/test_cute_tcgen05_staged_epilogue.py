@@ -21,8 +21,12 @@ import torch.nn.functional as F
 import helion
 from helion import exc
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+from helion._compiler.cute.tcgen05_config import repair
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import staged_pair_config
+from helion._testing.cute_row_reduction import staged_rounded_row_sum
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -210,6 +214,227 @@ def _staged_plan(bk: object) -> object:
             if fx_node.target is torch.ops.aten.addmm.default
         )
         return analyze_tcgen05_staged_epilogue(graphs, mma)
+
+
+@pytest.mark.parametrize("n", [32, 128])
+@pytest.mark.parametrize(
+    "dtype, cast", [(torch.bfloat16, "BFloat16"), (torch.float16, "Float16")]
+)
+def test_staged_scalar_store_dtype(n: int, dtype: torch.dtype, cast: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, n), dtype=torch.bfloat16)
+        sums = torch.empty((512, 1), dtype=dtype)
+        bk = staged_rounded_row_sum._bind_isolated((x, wt, sums))
+        code = bk.to_code(
+            helion.Config(
+                block_sizes=[128, 64],
+                pid_type="flat",
+                tcgen05_persistence_model="non_persistent",
+                tcgen05_strategy="role_local_monolithic",
+                tcgen05_layout_strategy="default",
+                tcgen05_c_stages=2,
+            )
+        )
+        # The subgroup and full-row paths share the rounded sum with FP32 math.
+        assert f"tcgen05_st_s1b = cutlass.Float32(cutlass.{cast}(" in code
+        assert f"] = cutlass.{cast}(tcgen05_st_s1b)" in code
+
+
+def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty((128, 512), dtype=torch.bfloat16).T
+        sums = torch.empty((16384, 1), dtype=x.dtype)
+        bk = staged_rounded_row_sum._bind_isolated((x, wt, sums))
+        code = bk.to_code(staged_pair_config())
+        tile = "cutlass.utils.blackwell_helpers.compute_epilogue_tile_shape((64, 128), True"
+        assert f"cute.flat_divide(tcgen05_st_tAcc, {tile}" in code
+        assert f"'epi_tile_raw_expr': '{tile}" in code
+        assert code.count("tcgen05_st_wp_bar.arrive_and_wait()") == 4
+
+
+@pytest.mark.parametrize(
+    "n, side",
+    [(16, False), (32, True), (64, False), (128, True), (256, False), (256, True)],
+)
+def test_full_width_store_default(n: int, side: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty((n, 512), dtype=torch.bfloat16).T
+        bk = full_width_store._bind_isolated((x, wt, side))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "sums[tcgen05_st_row] = cutlass.BFloat16(" in code
+        assert "_cute_bf16_roundtrip_f32x2(tcgen05_st_" in code
+        assert "'stride_dims': [1, 0]" in code
+        assert ("'kind': 'tcgen05_d_tma'" in code) is side
+
+
+@pytest.mark.parametrize("side", [False, True])
+def test_full_width_store_n_major_rhs(side: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty((512, 128), dtype=torch.bfloat16)
+        bk = full_width_store._bind_isolated((x, wt, side))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "sums[tcgen05_st_row] = cutlass.BFloat16(" in code
+        assert "OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN" in code
+        assert "'stride_dims': [1, 0]" in code
+        assert ("'kind': 'tcgen05_d_tma'" in code) is side
+
+
+@pytest.mark.parametrize("strides", [(129, 1), (1, 513), (0, 1), (1, 1), (256, 2)])
+def test_full_width_store_requires_tma_rhs(strides: tuple[int, int]) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty_strided((512, 128), strides, dtype=torch.bfloat16)
+        bk = full_width_store._bind_isolated((x, wt, False))
+        assert _staged_plan(bk) is None
+
+
+def test_full_width_store_paired_ctas() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty((128, 512), dtype=torch.bfloat16).T
+        bk = full_width_store._bind_isolated((x, wt, False))
+        code = bk.to_code(staged_pair_config())
+        assert code.count("tcgen05_st_wp_bar.arrive_and_wait()") == 2
+
+
+@pytest.mark.parametrize("pid_type", ["flat", "persistent_interleaved"])
+def test_full_width_store_one_cta_search(pid_type: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((8192, 4096), dtype=torch.bfloat16)
+        b = torch.empty((4096, 128), dtype=x.dtype)
+        bk = full_width_store._bind_isolated((x, b, True))
+        spec = bk.config_spec.tcgen05
+        sample: dict[str, object] = {
+            "block_sizes": [512, 64],
+            "pid_type": pid_type,
+            "tcgen05_cluster_m": 1,
+        }
+        repair.fix_search_config(spec, sample)
+        assert sample["block_sizes"] == [128, 64]
+        code = bk.to_code(helion.Config.from_dict(sample))
+        assert "tcgen05_st_row" in code
+        assert "dot_product_0 = " not in code
+        pair = dict(staged_pair_config())
+        pair["block_sizes"] = [256, 64]
+        repair.fix_search_config(spec, pair)
+        assert pair["block_sizes"] == [256, 64]
+        assert pair["tcgen05_cluster_m"] == 2
+
+
+@pytest.mark.parametrize("side", [False, True])
+@pytest.mark.parametrize("block_k", [16, 64, None])
+def test_full_width_store_scalar_fallback(side: bool, block_k: int | None) -> None:
+    with gb300_target(), forbid_cuda_work():
+        m = 64 if block_k is None else 16384
+        x = torch.empty((m, 512), dtype=torch.bfloat16)
+        wt = torch.empty((128, 512), dtype=torch.bfloat16).T
+        bk = full_width_store._bind_isolated((x, wt, side))
+        config = (
+            bk.config_spec.default_config()
+            if block_k is None
+            else helion.Config(block_sizes=[64, block_k], pid_type="flat")
+        )
+        code = bk.to_code(config)
+        assert "_BLOCK_SIZE_0 = 64" in code
+        assert "dot_product_0 = " in code
+        assert "_lane_acc = " in code
+        assert "tcgen05_st_row" not in code
+
+
+@pytest.mark.parametrize("side", [False, True])
+@pytest.mark.parametrize("a_offset, b_offset", [(1, 0), (0, 1), (8, 0), (0, 8)])
+def test_full_width_store_operand_alignment(
+    a_offset: int, b_offset: int, side: bool
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        # Both operands stay below the host staging threshold. Eight BF16
+        # elements preserve 16-byte alignment even at a nonzero offset.
+        x = torch.empty(256 * 512 + a_offset, dtype=torch.bfloat16)
+        b = torch.empty(128 * 512 + b_offset, dtype=x.dtype)
+        args = (x[a_offset:].view(256, 512), b[b_offset:].view(128, 512).T, side)
+        bk = full_width_store._bind_isolated(args)
+        config = (
+            helion.Config(block_sizes=[128, 64], pid_type="flat")
+            if side
+            else bk.config_spec.default_config()
+        )
+        code = bk.to_code(config)
+        aligned = max(a_offset, b_offset) == 8
+        assert ("tcgen05_st_row" in code) is aligned
+        assert ("dot_product_0 = " in code) is not aligned
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_tiled_whole_tile_sum_is_not_a_row_sum(expand: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def whole_tile(
+        x: torch.Tensor, b: torch.Tensor, expand: hl.constexpr
+    ) -> torch.Tensor:
+        m, k = x.size()
+        n = b.size(1)
+        out = torch.empty((m, n), device=x.device, dtype=x.dtype)
+        for i, j in hl.tile([m, n]):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for t in hl.tile(k):
+                acc = torch.addmm(acc, x[i, t], b[t, j])
+            v = acc.to(x.dtype).float()
+            flat = v.reshape(1, -1)
+            if expand:
+                total = flat.expand(v.size(0), -1).sum(1)
+            else:
+                total = flat.sum(1).expand(v.size(0))
+            out[i, j] = (v + total[:, None]).to(x.dtype)
+        return out
+
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 512), dtype=torch.bfloat16)
+        b = torch.empty((128, 512), dtype=x.dtype).T
+        bk = whole_tile._bind_isolated((x, b, expand))
+        assert _staged_plan(bk) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reapply_sum(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = b.size(1)
+    out = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], b[t, :])
+        v = acc.to(x.dtype).float()
+        out[i, :] = (v + v.sum(1)[:, None]).to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize("m, n", [(64, 128), (512, 128), (512, 8)])
+def test_full_width_tile_only(m: int, n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((m, 512), dtype=torch.bfloat16)
+        b = torch.empty((n, 512), dtype=x.dtype).T
+        bk = _reapply_sum._bind_isolated((x, b))
+        cfg = (
+            bk.config_spec.default_config()
+            if m == 64
+            else helion.Config(
+                block_sizes=[64, 64] if n == 128 else [128, 16], pid_type="flat"
+            )
+        )
+        assert "tcgen05_st_row" not in bk.to_code(cfg)
+
+
+def test_full_width_store_narrow_rhs() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16384, 512), dtype=torch.bfloat16)
+        wt = torch.empty((8, 512), dtype=torch.bfloat16).T
+        bk = full_width_store._bind_isolated((x, wt, False))
+        assert _staged_plan(bk) is None
+        code = bk.to_code(helion.Config(block_sizes=[128, 16], pid_type="flat"))
+        assert "dot_product_0 = " in code
 
 
 def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
@@ -946,3 +1171,101 @@ def _const_reduction_staged_decline_kernel(
         mu = torch.mean(torch.full_like(acc, 1.0), dim=1, keepdim=True)
         out[tile_m, tile_n] = (acc * mu).to(x.dtype)
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _full_width_reduce_to_float(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, mode: hl.constexpr
+) -> None:
+    m, k = x.shape
+    n = w.size(1)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[t, :])
+        v = acc.to(x.dtype)
+        if mode == "sum":
+            out[i] = v.sum(1).float()
+        elif mode == "mean":
+            out[i] = v.mean(1).float() + 0.5
+        elif mode == "fp32":
+            out[i] = v.sum(1, dtype=torch.float32)
+        elif mode == "offset":
+            out[i + 1] = v.sum(1).float()
+        elif mode == "broadcast":
+            out[i] = v.reshape(1, -1).sum(1).expand(v.size(0)).float()
+        elif mode == "narrow_exp":
+            out[i] = torch.exp(v - v.amax(1)[:, None]).sum(1, dtype=torch.float32)
+        elif mode == "narrow_input":
+            out[i] = acc.sum(1, dtype=x.dtype).float()
+        elif mode == "integer":
+            out[i] = v.int().sum(1).float()
+
+
+@pytest.mark.parametrize(
+    "dtype,cast", [(torch.bfloat16, "BFloat16"), (torch.float16, "Float16")]
+)
+def test_full_width_reduction_rounds_before_widening(
+    dtype: torch.dtype, cast: str
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=dtype)
+        w = torch.empty((32, 256), dtype=dtype).T
+        out = torch.empty((512,), dtype=torch.float32)
+
+        def render(mode: str) -> str:
+            bk = _full_width_reduce_to_float._bind_isolated((x, w, out, mode))
+            return bk.to_code(bk.config_spec.default_config())
+
+        rounded = f"cutlass.Float32(cutlass.{cast}(tcgen05_st_r0))"
+        assert f"out[tcgen05_st_row] = {rounded}" in render("sum")
+        mean = render("mean")
+        assert mean.index("tcgen05_st_r0 * cutlass.Float32(0.03125)") < mean.index(
+            f"{rounded} + 0.5"
+        )
+        assert "out[tcgen05_st_row] = tcgen05_st_r0" in render("fp32")
+
+
+@pytest.mark.parametrize(
+    "mode,size",
+    [
+        ("sum", 513),
+        ("offset", 512),
+        ("integer", 512),
+        ("broadcast", 512),
+        ("narrow_input", 512),
+        ("narrow_exp", 512),
+    ],
+)
+def test_full_width_reduction_declines_unsupported_store(mode: str, size: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        w = torch.empty((32, 256), dtype=torch.bfloat16).T
+        out = torch.empty((size,), dtype=torch.float32)
+        bk = _full_width_reduce_to_float._bind_isolated((x, w, out, mode))
+        assert _staged_plan(bk) is None
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _subgroup_sum_to_float(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.shape
+    n = w.size(1)
+    sums = torch.empty((m, n // 32), dtype=torch.float32, device=x.device)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[t, j])
+        groups = acc.to(x.dtype).reshape(i.block_size, -1, 32)
+        sums[i, j.begin // 32 + hl.arange(0, j.block_size // 32)] = groups.sum(
+            -1
+        ).float()
+    return sums
+
+
+def test_subgroup_sum_rounds_before_widening() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        w = torch.empty((256, 128), dtype=torch.bfloat16)
+        bk = _subgroup_sum_to_float._bind_isolated((x, w))
+        code = bk.to_code(helion.Config(block_sizes=[128, 128, 64], pid_type="flat"))
+        assert "cutlass.Float32(cutlass.BFloat16(tcgen05_st_gred))" in code

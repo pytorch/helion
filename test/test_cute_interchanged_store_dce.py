@@ -1248,6 +1248,25 @@ def test_unproved_coverage_or_effect_preserves_store(mutation: str) -> None:
     assert _prune(loop)[0] == 0
 
 
+@pytest.mark.parametrize(
+    ("expression", "removed"),
+    [
+        ("cutlass.Float32(0.0)", 1),
+        ("cutlass.Int32(1)", 1),
+        ("opaque(0.0)", 0),
+        ("cutlass.Float32(opaque())", 0),
+        ("cutlass.Float32(0.0, x=opaque())", 0),
+    ],
+)
+def test_lane_prefix_literal_conversion(expression: str, removed: int) -> None:
+    first, serial, final, candidates = _interchanged(_program())
+    first.body.insert(0, ast.parse(expression).body[0])
+    assert (
+        eliminate_interchanged_stores(first, serial, final, candidates, _PAIRS, set())
+        == removed
+    )
+
+
 def test_lane_dependent_serial_range_preserves_store() -> None:
     loop = _program()
     serial = cast("ast.For", loop.body[2])

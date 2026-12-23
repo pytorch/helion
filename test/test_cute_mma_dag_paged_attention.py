@@ -122,7 +122,7 @@ _STORE = """\
             hl.store(
                 out,
                 [q_idx, tile_h.index, hl.arange(head_dim)],
-                acc.view([q_block_size, num_queries_per_kv, head_dim]),
+                acc.view([q_block_size, heads_per_tile, head_dim]),
                 extra_mask=q_mask,
             )
 """
@@ -135,7 +135,7 @@ _TABLE_STORE = """\
             hl.store(
                 out,
                 [rows, tile_h.index, hl.arange(head_dim)],
-                acc.view([q_block_size, num_queries_per_kv, head_dim]),
+                acc.view([q_block_size, heads_per_tile, head_dim]),
             )
 """
 
@@ -2705,8 +2705,8 @@ def test_repair_keeps_a_configured_block_in_its_range() -> None:
 _LEAD_BLOCK = (
     (_LEAD, "    num_q_blocks = q.size(0) + num_seqs * q_block_size\n"),
     (
-        "[num_q_blocks, num_heads], block_size=[1, num_queries_per_kv]",
-        "[num_q_blocks, num_heads], block_size=[q_block_size, num_queries_per_kv]",
+        "[num_q_blocks, num_heads], block_size=[1, heads_per_tile]",
+        "[num_q_blocks, num_heads], block_size=[q_block_size, heads_per_tile]",
     ),
     ("        gid = q_blk_tile.begin\n", "        gid = q_blk_tile.id\n"),
 )

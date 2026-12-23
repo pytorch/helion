@@ -1887,10 +1887,40 @@ class TestExamples(RefEagerTestBase, TestCase):
         self.assertEqual(config.config["cute_mma_dag"], "warp")
         self.assertEqual(config.config["loop_orders"], [[1, 0]])
 
-    # Triton cannot lower a head group that is not a power of two: the
-    # example's hl.tile(..., block_size=[1, num_queries_per_kv]) indexes its
-    # head tile with a tl.arange over the block size of three, and
-    # tl.arange needs a power-of-two range.
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_requires_whole_head_groups(self):
+        mod = import_path(EXAMPLES_DIR / "paged_attention.py")
+        kernel = mod.paged_attention_kernel
+        kernel.reset()
+        self.addCleanup(kernel.reset)
+        self.addCleanup(setattr, kernel, "configs", kernel.configs)
+        kernel.configs = [helion.Config(block_sizes=[1, 1, 1])]
+        args = paged_batch(
+            [1],
+            [16],
+            num_heads=10,
+            num_kv_heads=3,
+            head_dim=64,
+            dtype=HALF_DTYPE,
+            device=DEVICE,
+        )
+        q, key, value, *rest = args
+        with self.assertRaisesRegex(AssertionError, "incomplete query head group"):
+            mod.paged_attention(*args)
+        with self.assertRaisesRegex(AssertionError, "key and value head counts differ"):
+            mod.paged_attention(q[:, :9], key, value[:, :, :2], *rest)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("the example's reductions over hl.arange need the compiler")
+    def test_paged_attention_split_head_groups(self):
+        # Odd groups split to one head, groups of six to two. In both
+        # cases every subgroup must use the original KV head.
+        self._check_paged_attention([4, 2, 2], reserved_pages=1, heads=(12, 4))
+        self._check_paged_attention(
+            [1, 4, 4], lens=([1] * 3, [40, 37, 20]), heads=(12, 2)
+        )
+
     @onlyBackends(["cute"])
     @skipIfNotCUDA()
     @skipIfRefEager("the example's reductions over hl.arange need the compiler")

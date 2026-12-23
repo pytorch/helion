@@ -547,8 +547,7 @@ def analyze_split_k_reduction(
         atomic.graph is not root.graph
         or atomic.users
         or atomic.kwargs
-        or len(atomic.args) != 4
-        or atomic.args[3] != "relaxed"
+        or not atomic_ops.plain_relaxed_atomic_add(atomic)
         or not _is_call(atomic.args[0], _tracing_ops._host_tensor)
         or not isinstance(atomic.args[1], (tuple, list))
         or len(atomic.args[1]) != 2
@@ -1290,11 +1289,11 @@ def _swap_output_major(proof: SplitKWorkspaceProof) -> SplitKWorkspaceProof:
     a kernel: bf16 256 x 512 x 197952 with b stored [K, N] runs
 
         def kernel(in0, in1, out0):  # in0 = b.T, in1 = a.T, out0 = out.T
-            for tile_x, tile_y in hl.tile([512, 256]):
-                acc = hl.zeros([tile_x, tile_y], dtype=torch.float32)
+            for tile_y, tile_x in hl.tile([512, 256]):
+                acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
                 for tile_r in hl.tile(197952):
-                    acc = torch.addmm(acc, in0[tile_x, tile_r], in1[tile_r, tile_y])
-                out0[tile_x, tile_y] = acc.to(torch.bfloat16)
+                    acc = torch.addmm(acc, in0[tile_y, tile_r], in1[tile_r, tile_x])
+                out0[tile_y, tile_x] = acc.to(torch.bfloat16)
 
     with out0 of strides (1, 512). The schedule's producer then multiplies
     the partitions of in1.T = a by in0.T = b into row-major partials of the

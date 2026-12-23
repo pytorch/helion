@@ -18,7 +18,6 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
-from ..runtime.kernel import _INT32_INDEX_LIMIT
 from ..runtime.kernel import _tensor_index_class
 from ..runtime.settings import _env_get_bool
 from . import config as helion_config
@@ -114,14 +113,13 @@ def names_rdim(rnumel: sympy.Expr) -> bool:
 
 def indexes_with_int32(sizes: Sequence[sympy.Expr | int]) -> bool:
     """Whether Helion's automatic index width is Int32 for a kernel whose
-    largest tensor has `sizes`: the test it applies to each tensor of a
-    kernel (runtime.kernel._tensor_index_class: Int64 for more than
-    2**31 - 1 elements, or for none with a dim beyond that).  False for
-    symbolic sizes, whose width Helion picks per call."""
+    largest tensor is contiguous with `sizes`. A strided view can require
+    wider indices even at the same sizes. False for symbolic sizes, whose
+    width Helion picks per call."""
     if not all(isinstance(size, int) or size.is_Integer for size in sizes):
         return False
     tensor = torch.empty([int(size) for size in sizes], device="meta")
-    return _tensor_index_class(tensor, _INT32_INDEX_LIMIT) == 0
+    return _tensor_index_class(tensor, None) == 0
 
 
 def factory_names_rdim(size: int) -> bool:
@@ -202,12 +200,20 @@ def split_k_reduction(dtypes: Iterable[torch.dtype]) -> str:
     ]
 
 
-def dot_rows_on_x(node: BaseSchedulerNode) -> OrderedSet[bool]:
+def dot_layouts(
+    node: BaseSchedulerNode,
+) -> OrderedSet[tuple[bool, tuple[sympy.Expr, ...]]]:
     """For each native matmul in `node`, whether its dot's rows are the x loop
     var rather than y: the var whose coefficient in the output's store index
     is the output's row stride (an N-contiguous output, as lowering/mm.py's
-    transposed product writes, puts them on x)."""
-    rows_on_x: OrderedSet[bool] = OrderedSet()
+    transposed product writes, puts them on x).
+
+    With one row or column Inductor drops that axis. Restore the matrix
+    shape for the Helion tiles, with rows on y, columns on x and a batch
+    of one omitted as usual. Dots of a kernel must agree on this shape:
+    [M, 1] and [1, M] have identical flattened iteration spaces.
+    """
+    layouts: OrderedSet[tuple[bool, tuple[sympy.Expr, ...]]] = OrderedSet()
     for snode in node.get_nodes():
         if not (
             isinstance(snode, SchedulerNode)
@@ -215,10 +221,16 @@ def dot_rows_on_x(node: BaseSchedulerNode) -> OrderedSet[bool]:
             and snode.is_native_matmul()
         ):
             continue
+        size = snode.node.get_size()
+        if 1 in size[-2:]:
+            shape = size[1:] if len(size) == 3 and size[0] == 1 else size
+            layouts.add((False, tuple(shape)))
+            continue
         body = snode._body
         pointwise = list(body.var_ranges)[: len(snode._sizes[0])]
         (store,) = body.memory_usage[MemoryUsageType.STORE_REDUCTION]
         index = body.indexing_exprs[store.index_name]
         row_stride = snode.node.get_layout().stride[-2]
-        rows_on_x.add(len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride)
-    return rows_on_x
+        rows_on_x = len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride
+        layouts.add((rows_on_x, ()))
+    return layouts

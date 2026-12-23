@@ -429,8 +429,12 @@ class TestRuntimeSizes(unittest.TestCase):
             ("eq", ("size", "w", 0), 128),
         ):
             self.assertIn(guard, k.runtime_sizes.guards)
-        _, inputs, outputs = k.runtime_sizes.at({"x": (1, 40, 8, 16), "w": (128,)})
-        self.assertEqual((inputs, outputs), (((40, 8, 16), (8, 16)), ((40, 8, 16),)))
+        for count in (1, 40):
+            _, inputs, outputs = k.runtime_sizes.at(
+                {"x": (1, count, 8, 16), "w": (128,)}
+            )
+            view = (count, 8, 16)
+            self.assertEqual((inputs, outputs), ((view, (8, 16)), (view,)))
 
     def test_literal_zero_index_bakes_no_stride(self) -> None:
         """A dim indexed by the literal 0 adds nothing to the offset, so its

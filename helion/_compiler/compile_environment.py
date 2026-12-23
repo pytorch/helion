@@ -711,12 +711,10 @@ def _holds_for_sizes(
 
 # Where torch and Helion live: the guards their code records take a symbolic
 # size to be at least 2, as Helion does throughout.
-_COMPILER_DIRS = tuple(
-    os.path.join(path, "")
-    for path in (
-        *torch.__path__,
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    )
+_TORCH_DIRS = tuple(os.path.join(path, "") for path in torch.__path__)
+_COMPILER_DIRS = (
+    *_TORCH_DIRS,
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ""),
 )
 
 
@@ -745,6 +743,15 @@ def _recorded_by_compiler(guard: ShapeGuard) -> bool:
         and location.filename.startswith(_COMPILER_DIRS)
         and not _in_builtin_call(location)
     )
+
+
+def _recorded_by_torch(guard: ShapeGuard) -> bool:
+    """Whether torch's shape machinery recorded ``guard``, in a frame of its
+    own (``infer_size``, ``is_contiguous``)."""
+    location = guard.sloc.framework_loc
+    return isinstance(
+        location, traceback.FrameSummary
+    ) and location.filename.startswith(_TORCH_DIRS)
 
 
 # Legacy ShapeEnv unifier retained for Helion.
@@ -1232,12 +1239,23 @@ class CompileEnvironment:
         self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
             contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
         )
-        # Set while ``generate_ast`` regenerates a kernel whose gluon ring the
-        # lowering rejected (``RingFallback``): the rejection's reason.
-        self.ring_disabled: str | None = None
-        # Set while ``generate_ast`` regenerates a kernel whose ring's operand
-        # fills the lowering rejected (``RingFillFallback``): the reason.
-        self.ring_fills_disabled: str | None = None
+        # Set while ``generate_ast`` regenerates a kernel without what its gluon
+        # ring lowering rejected (``RingFallback``): each such feature's reason
+        # (``gluon_ring.RING_FEATURES``: "ring", "fills", "shares", "lanes",
+        # "releases").
+        self.ring_off: dict[str, str] = {}
+        # Set while ``generate_ast`` regenerates a kernel whose accumulator rings
+        # overfilled tensor memory (``AccRingsShort``): whether the dots a step
+        # issues keep a ring each (no step groups), each ring's merged ring, and
+        # whether per-step dots issue from the body.
+        self.acc_groups_disabled = False
+        self.acc_merged: dict[object, tuple[object, str, str]] | None = None
+        self.acc_steps_body = False
+        # Set while ``generate_ast`` regenerates a kernel whose mirrors' tagged
+        # words, the compiler's pick (no ``cross_loop_transport``), a rule only
+        # codegen checks refused (``TaggedRefusal``): the refusal; the mirrors
+        # take keyed peer counters (``ConfigSpec.transport_picks``).
+        self.tagged_mirrors_refused: str | None = None
         # The warnings ``warn_dropped`` printed for this kernel.
         self.dropped_requests: set[str] = set()
         # Whether ``warn_oversized_thread_tensor`` warned for this kernel.
@@ -5151,6 +5169,65 @@ class CompileEnvironment:
         assert expr is not None
         self.config_value_expressions[expr] = expression
         return symint
+
+    def fixed_block_sizes_are_numbers(self) -> bool:
+        """Whether every block size that the kernel fixes is a number, so
+        that a config gives each block its size without the host function. A
+        symbolic one (a block size derived from another, ``block_size=rows //
+        2``; an int argument; an input size that is not specialized) is
+        resolved inside the host function alone (KNOWN_GAPS.md,
+        compiler-seeds-ranked-outside-the-host-function)."""
+        return all(
+            not isinstance(info.block_size_source, FixedBlockSizeSource)
+            or isinstance(info.block_size_source.value, int)
+            for info in self.block_sizes
+        )
+
+    def block_size_constrained_by_tracing(self, block_id: int) -> bool:
+        """Whether tracing holds the block size of ``block_id`` to something
+        that not every block size is, so that the kernel is what its source
+        says only at the configs that agree. It replaced the block size's
+        symbol by an integer (``int(tile.block_size)``), or guarded on it:
+        with a test the kernel's code makes (``tile.block_size > 64``), each
+        evaluated at the hint (KNOWN_GAPS.md, python-number-taken-at-a-hint
+        and symbolic-bool-number-taken-at-a-hint), or with what a view of the
+        tile's values needs (``ids[tile].reshape(-1, 2)`` records
+        ``Eq(Mod(u0, 2), 0)``).
+
+        What torch records about a size of at least 2 is no such guard
+        (``Ne(u0, 1)`` where it broadcasts a dim): Helion takes a symbolic
+        size to be that, and its code is the same at a block of one. A
+        guard from any other frame has to hold with every tile's block at
+        one or more and with any value of what else it reads, which no size
+        bounds: ``tile.block_size > 1``, which Helion evaluates for the
+        kernel, does not; neither does ``b.block_size + t.block_size > 2``
+        beside a block ``b`` of one, nor ``tile.block_size + n > 1`` with an
+        int argument ``n``."""
+        symbols = _to_sympy(self.block_sizes[block_id].var).free_symbols
+        tile_symbols = {
+            symbol
+            for info in self.block_sizes
+            if info.is_tile
+            for symbol in _to_sympy(info.var).free_symbols
+        }
+
+        def holds(guard: ShapeGuard) -> bool:
+            if _recorded_by_torch(guard):
+                return _holds_for_sizes(guard.expr)
+            return _holds_for_sizes(
+                guard.expr,
+                {
+                    typing.cast("sympy.Expr", symbol): ValueRanges(
+                        1 if symbol in tile_symbols else -int_oo, int_oo
+                    )
+                    for symbol in guard.expr.free_symbols
+                },
+            )
+
+        return not symbols or any(
+            not symbols.isdisjoint(guard.expr.free_symbols) and not holds(guard)
+            for guard in self.shape_env.guards
+        )
 
     def check_config_values_unspecialized(self) -> None:
         """Raise TunableSpecialized when tracing has evaluated a value the

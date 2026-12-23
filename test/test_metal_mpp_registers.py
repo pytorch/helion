@@ -5,6 +5,7 @@ in registers, the lanes' elements at layouts factored into lane bases
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 from fractions import Fraction
 import re
@@ -1206,6 +1207,36 @@ class TestCodeWindows(TestCase):
             [],
         )
         self.assertEqual(run(5, [5 * c for c in range(32)]), [])
+
+    def test_array_window_fractional_long_offset(self) -> None:
+        """``window_lines`` renders 64-bit array-window offsets through
+        ``to_msl`` and preserves exact integer division for fractional
+        coefficients (e.g. ``Fraction(5, 2)``)."""
+        codes = [
+            [
+                bit_windows.Code(
+                    f"c{i}",
+                    "w",
+                    "ushort",
+                    16,
+                    Affine.of(0),
+                    Affine(Fraction(5 * i), (("offset_2", Fraction(5, 2)),)),
+                    5,
+                    Affine.of(1023),
+                )
+            ]
+            for i in range(32)
+        ]
+        facts = {"offset_2": Fact(128, 0, 1024)}
+        (window,) = bit_windows.plan_windows(codes, facts, lambda: "_mbw0")
+        lines = bit_windows.window_lines(
+            window, lambda expr: ast.unparse(expr).replace("offset_2", "_k_sub")
+        )
+        self.assertEqual(
+            lines[0],
+            "const long _mbw0_x = ((static_cast<long>(_k_sub) / 2L) * 5L);",
+        )
+        self.assertLess(lines[0].index("/ 2L"), lines[0].index("* 5L"))
 
 
 class TestRolledSteps(TestCase):

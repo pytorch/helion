@@ -12,6 +12,7 @@ import builtins
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import csv
+from dataclasses import dataclass
 from functools import partial
 import importlib.util
 import inspect
@@ -37,6 +38,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import helion
 from helion import exc
@@ -51,6 +53,7 @@ from helion._testing import cpu_render_target
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
+from helion._testing import patch_target_facts
 from helion._testing import skipIfRefEager
 from helion._testing.aot_export_scenarios import HELD_A
 from helion._testing.aot_export_scenarios import HELD_B
@@ -176,6 +179,217 @@ def test_aot_config_that_the_binding_refuses_falls_back() -> None:
                     with pytest.raises(exc.InvalidConfig, match="tcgen05"):
                         bound.config_spec.normalized_config(stored)
                     assert selected == bound.config_spec.default_config()
+
+
+def _target_kernel(tmp_path: Path) -> helion.Kernel:
+    source = tmp_path / "source.py"
+    source.write_text(
+        "import torch\n"
+        "import helion.language as hl\n"
+        "def demo(x: torch.Tensor) -> torch.Tensor:\n"
+        "    out = torch.empty_like(x)\n"
+        "    for tile in hl.tile(x.size(0)):\n"
+        "        out[tile] = x[tile] + 1\n"
+        "    return out\n"
+    )
+    with patch.dict(sys.modules):
+        return helion.aot_kernel(load_generated_module(source).demo, backend="triton")
+
+
+@onlyBackends(["triton", "cute"])
+def test_aot_key_falls_back_without_device_properties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    with cpu_render_target():
+        kernel = _target_kernel(tmp_path)
+        with FakeTensorMode():
+            x = torch.empty(64, device=torch.device("cuda:0"))
+        # A previous CPU render may have cached simulated CUDA properties.
+        get_hardware_info.cache_clear()
+        try:
+            assert kernel._key_fn(x) == aot_key(x)
+        finally:
+            get_hardware_info.cache_clear()
+
+        # A render without a GPU cannot pin a model for a later launch.
+        (tmp_path / "heuristic_demo.py").write_text(
+            "def key_demo(*args): return 7\n"
+            "def autotune_demo(*args): return {'block_sizes': [16]}\n"
+        )
+        hardware = HardwareInfo("cuda", "B200", "13.0", "sm100")
+        with patch.object(aot_cache_module, "get_hardware_info", return_value=hardware):
+            assert kernel._key_fn(x) == 7
+
+
+@pytest.mark.parametrize("mode", ["collect", "measure"])
+@onlyBackends(["triton", "cute"])
+def test_aot_training_rejects_mixed_hardware_including_callbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", mode)
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    primary = HardwareInfo("cuda", "B200", "13.0", "sm100")
+    other = HardwareInfo("cuda", "B100", "13.0", "sm100")
+    monkeypatch.setattr(
+        aot_cache_module,
+        "get_hardware_info",
+        lambda device=None: other if device == torch.device("cuda:1") else primary,
+    )
+    with (
+        cpu_render_target(),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+    ):
+        kernel = _target_kernel(tmp_path)
+        with FakeTensorMode():
+            x = torch.empty(64, device=torch.device("cuda:0"))
+            y = torch.empty(64, device=torch.device("cuda:1"))
+        bound = kernel.bind((x,))
+        with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+            AOTAutotuneCache(BaseSearch(bound, (y,)))
+        cache = AOTAutotuneCache(BaseSearch(bound, (x,)))
+        if mode == "collect":
+            cache._collect_fn = lambda: iter([(y,)])
+            with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+                cache._maybe_run_input_fn_workflows()
+            assert not kernel._aot_workflow_done
+            cache._collect_fn = lambda: iter([])
+
+        # A failure after the first timing must not leave a partial CSV
+        # that a retry will skip (measure) or append to (one-shot).
+        cache._measure_fn = lambda: iter([(x,), (y,)])
+        with (
+            patch.object(
+                cache,
+                "_get_all_configs_for_kernel",
+                return_value=[Config(block_sizes=[16])],
+            ),
+            patch.object(
+                type(bound), "compile_config", return_value=lambda *args: None
+            ),
+            patch("triton.testing.do_bench", return_value=1.25) as timer,
+        ):
+            with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+                cache._maybe_run_input_fn_workflows()
+            assert timer.call_count == 1
+            assert not kernel._aot_workflow_done
+            assert not cache._measurements_file.exists()
+            assert not cache._configs_file.exists()
+            cache._measure_fn = lambda: iter([(x,)])
+            cache._maybe_run_input_fn_workflows()
+            with cache._measurements_file.open() as rows:
+                assert len(list(csv.DictReader(rows))) == 1
+
+        # A warm binding alone cannot validate the next call. The
+        # two targets have the same compute capability.
+        with patch.object(type(bound), "__call__", return_value=x):
+            kernel(x)
+            with pytest.raises(exc.InvalidAPIUsage, match="first visible GPU"):
+                kernel(y)
+
+
+@pytest.mark.parametrize("order", [(0, 1, 0), (1, 0, 1)])
+@onlyBackends(["triton", "cute"])
+def test_aot_key_and_config_follow_the_argument_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[int, ...]
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    devices = (torch.device("cuda:0"), torch.device("cuda:1"))
+    targets = {
+        devices[0]: HardwareInfo("cuda", "H100", "13.0", "sm90"),
+        devices[1]: HardwareInfo("cuda", "B200", "13.0", "sm100"),
+    }
+    monkeypatch.setattr(
+        aot_cache_module,
+        "get_hardware_info",
+        lambda device=None: targets[device or devices[0]],
+    )
+    kernel = _target_kernel(tmp_path)
+    for index, device in enumerate(devices):
+        path = (
+            tmp_path
+            / f"_helion_aot_source_cuda_{targets[device].compute_capability}.py"
+        )
+        path.write_text(
+            f"def key_demo(*args): return {index}\n"
+            f"def autotune_demo(*args): return {{'block_sizes': [{16 << index}]}}\n"
+        )
+
+    with (
+        patch.dict(aot_cache_module._heuristic_file_cache, clear=True),
+        patch.dict(HeuristicKeyFunction._key_fn_cache, clear=True),
+        patch.dict(AOTAutotuneCache._heuristic_modules, clear=True),
+        cpu_render_target(),
+    ):
+        with FakeTensorMode():
+            inputs = [torch.empty(64, device=device) for device in devices]
+        caches = []
+        for index in order:
+            x = inputs[index]
+            cap = (9 + index, 0)
+            with (
+                patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                patch_target_facts(capability=cap),
+            ):
+                bound = kernel.bind((x,))
+                cache = AOTAutotuneCache(BaseSearch(bound, (x,)))
+            assert kernel._key_fn(x) == index
+            assert kernel._key_fn({"device": devices[index]}) == index
+            assert cache.hardware_id == targets[devices[index]].hardware_id
+            caches.append(cache)
+        # Select after all bindings exist, so a single last-loaded path
+        # cannot accidentally pair a key with the other model.
+        for cache, index in zip(caches, order, strict=True):
+            selected = cache._get_heuristic_config()
+            assert selected is not None and selected.block_sizes == [16 << index]
+
+
+@pytest.mark.parametrize("same_hardware", [True, False])
+@onlyBackends(["triton", "cute"])
+def test_aot_same_capability_preserves_model_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_hardware: bool
+) -> None:
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    monkeypatch.delenv("HELION_HEURISTIC_DIR", raising=False)
+    devices = (torch.device("cuda:0"), torch.device("cuda:1"))
+    first = HardwareInfo("cuda", "B200", "13.0", "sm100")
+    other = HardwareInfo("cuda", "B100", "13.0", "sm100")
+    targets = {devices[0]: first, devices[1]: first if same_hardware else other}
+    monkeypatch.setattr(
+        aot_cache_module,
+        "get_hardware_info",
+        lambda device=None: targets[device or devices[0]],
+    )
+    with (
+        patch.dict(aot_cache_module._heuristic_file_cache, clear=True),
+        patch.dict(HeuristicKeyFunction._key_fn_cache, clear=True),
+        patch.dict(AOTAutotuneCache._heuristic_modules, clear=True),
+        cpu_render_target(),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+    ):
+        kernel = _target_kernel(tmp_path)
+        with FakeTensorMode():
+            inputs = [torch.empty(64, device=device) for device in devices]
+        bound = []
+        for i, x in enumerate(inputs):
+            data = tmp_path / str(i)
+            data.mkdir()
+            monkeypatch.setenv("HELION_AOT_DATA_DIR", str(data))
+            (data / "heuristic_demo.py").write_text(
+                "def key_demo(*args): return 0\n"
+                f"def autotune_demo(*args): return {{'block_sizes': [{16 << i}]}}\n"
+            )
+            binding = kernel.bind((x,))
+            bound.append(binding)
+            cache = AOTAutotuneCache(BaseSearch(binding, (x,)))
+            selected = cache._get_heuristic_config()
+            assert selected is not None
+            assert selected.block_sizes == ([16] if same_hardware or i == 0 else [32])
+        assert (bound[0] is bound[1]) == same_hardware
 
 
 def test_future_cuda_arch_does_not_load_sm103_aot_fallback(tmp_path: Path) -> None:
@@ -1022,11 +1236,14 @@ def _stub_export_cache(
     cache._get_heuristic_config = lambda _args, snapshot=None: Config(block_sizes=[16])
     cache._find_heuristic_file = lambda: heuristic_path
     cache.kernel = _BoundKernelStub(
-        settings=SimpleNamespace(static_shapes=static, index_dtype=None),
+        settings=SimpleNamespace(
+            static_shapes=static, index_dtype=None, backend="triton"
+        ),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
             index_dtype=torch.int32,
             wide_empty_grid=False,
+            backend=get_backend("triton"),
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
@@ -1322,6 +1539,7 @@ def test_standalone_preserves_cute_launcher_import(tmp_path: Path) -> None:
 
 def _standalone_cache() -> AOTAutotuneCache:
     cache = object.__new__(AOTAutotuneCache)
+    cache._model_device = None
     # These legacy fixtures use a mocked code generator with no backend restrictions.
     cache._validate_bundle = Mock()
     cache._left_to_the_tuner = lambda config: config
@@ -1413,12 +1631,8 @@ def test_a_static_export_under_held_overrides_keeps_its_calls_in_one_entry(
     # The tuning data stores a pointer config, and the backend's hook, which
     # answers by the binding, selects descriptor indexing for one call of
     # the kernel and leaves the config alone for another (stubbed: by the
-    # size of the argument). The descriptor guards are one flag for the
-    # file and part of its entry, so a static export under held overrides
-    # has them for every call: both calls are variants of one entry, and
-    # the file dispatches each to its own. Guards read off the config of
-    # the call at hand would keep the two calls in two entries, each of
-    # which writes the file without the other's variant.
+    # size of the argument). Under held overrides every call still needs
+    # guards, and both calls must remain in the same file.
     output_path = tmp_path / "source_demo_standalone.py"
     held: list[str | None] = [None]
     cache = _stub_export_cache(
@@ -1445,14 +1659,17 @@ def test_a_static_export_under_held_overrides_keeps_its_calls_in_one_entry(
         # Of each entry: its descriptor guards, what its kernel holds, and
         # the number of its variants.
         return [
-            (key[-2], key[-1], len(variants))
+            (
+                all(v.tensor_descriptor_guards for v in variants.values()),
+                key[-1],
+                len(variants),
+            )
             for key, variants in AOTAutotuneCache._compiled_kernel_variants.items()
         ]
 
     AOTAutotuneCache.clear_caches()
     try:
-        # Without held overrides the hook is not asked: the guards are read
-        # off the stored configs, which need none.
+        # Without held overrides neither pointer variant needs a guard.
         assert [exported(2), exported(3)] == [2, 3]
         assert entries() == [(False, "", 2)]
         held[0] = _HELD_DESCRIPTORS
@@ -1711,6 +1928,60 @@ def test_dynamic_width_guard_preserves_keyword_heuristics(
         assert pick(x) == pick(x=x) == expected
 
 
+@pytest.mark.parametrize("name", ["sum", "zip", "getattr", "type", "dataclasses"])
+def test_dynamic_width_guard_checks_strided_views(tmp_path: Path, name: str) -> None:
+    @dataclass
+    class Payload:
+        tensors: list[torch.Tensor]
+
+    # The kernel's name can shadow a builtin or module used by the guard.
+    path = generate_standalone_file(
+        name, [f"def {name}(x): return 1\n"], "", tmp_path, expected_width=0
+    )
+    pick = runpy.run_path(str(path))[name]
+    meta = torch.device("meta")
+    near = torch.empty_strided((2, 2), (2**31 - 2, 1), device=meta)
+    far = torch.empty_strided((2, 2), (2**31 - 1, 1), device=meta)
+    assert pick(near) == pick(Payload([near])) == 1
+    with pytest.raises(ValueError, match="requested index width"):
+        pick(far)
+    with pytest.raises(ValueError, match="requested index width"):
+        pick(Payload([far]))
+
+
+@skipIfRefEager("checks the compiled index type")
+def test_dynamic_width_guard_on_contiguous_launch_inputs(tmp_path: Path) -> None:
+    @helion.kernel(
+        backend="pallas",
+        pallas_interpret=True,
+        debug_dtype_asserts=False,
+        index_dtype=None,
+        static_shapes=False,
+    )
+    def copy_view(x, out):
+        for row in hl.tile(x.size(0)):
+            out[row] = x[row]
+
+    meta = torch.device("meta")
+    far = torch.empty_strided((257,), (2**24,), device=meta)
+    dense = torch.empty(far.shape, device=meta)
+    bound = cpu_bind(copy_view, (far, dense))
+    assert bound.env.index_dtype == torch.int32
+    assert copy_view._specialization_key(far) == copy_view._specialization_key(dense)
+    path = generate_standalone_file(
+        "copy_view",
+        ["def copy_view(x, out): return 1\n"],
+        "",
+        tmp_path,
+        expected_width=0,
+        use_strides=bound.env.backend.indexes_strided_inputs,
+    )
+    pick = runpy.run_path(str(path))["copy_view"]
+    assert pick(far, dense) == 1
+    with pytest.raises(ValueError, match="requested index width"):
+        pick(torch.empty(2**31, device=meta), dense)
+
+
 def test_ordinary_selector_keeps_its_imports_and_builtins(tmp_path: Path) -> None:
     # Neither child imports torch, and the public name shadows the model's int.
     path = generate_standalone_file(
@@ -1857,7 +2128,9 @@ def test_compile_saved_model_with_training_only_helion_import(
             assert selected is not None and selected.block_sizes == [32]
             with (
                 patch.object(cache, "_find_heuristic_file", return_value=None),
-                patch.object(AOTAutotuneCache, "_no_heuristic_warned", {"demo"}),
+                patch.object(
+                    AOTAutotuneCache, "_no_heuristic_warned", {(str(source), "demo")}
+                ),
             ):
                 cache.get()
                 assert (
@@ -1992,11 +2265,14 @@ def test_dynamic_standalone_still_accepts_pointer_config(tmp_path: Path) -> None
     cache.data_dir = tmp_path
     cache.hardware_id = "test-hardware"
     cache.kernel = BoundKernelStub(
-        settings=SimpleNamespace(static_shapes=False, index_dtype=None),
+        settings=SimpleNamespace(
+            static_shapes=False, index_dtype=None, backend="triton"
+        ),
         host_function=SimpleNamespace(constexpr_args={}),
         env=SimpleNamespace(
             index_dtype=torch.int32,
             wide_empty_grid=False,
+            backend=get_backend("triton"),
             specialized_vars=set(),
             without_storage_facts=contextlib.nullcontext,
             without_per_call_facts=lambda *, static_aot=False: contextlib.nullcontext(),
@@ -3098,6 +3374,252 @@ def test_an_aot_kernel_keys_and_selects_from_the_heuristic_of_its_data_directory
         AOTAutotuneCache.clear_caches()
 
 
+@pytest.mark.parametrize("mode", ["evaluate", "compile"])
+@pytest.mark.parametrize("missing", ["file", "selector"])
+def test_a_heuristic_can_decline_an_unmeasured_shape(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    missing: str,
+) -> None:
+    cache = _stub_export_cache(
+        tmp_path,
+        static=True,
+        heuristic=(
+            "def autotune_demo(x):\n"
+            "    if x.numel() == 16:\n"
+            "        return {'block_sizes': [16]}\n"
+            "    return None\n"
+        ),
+    )
+    cache.mode = mode
+    del cache._get_heuristic_config
+    default = Config(block_sizes=[32])
+    cache.autotuner = SimpleNamespace(
+        config_spec=SimpleNamespace(default_config=lambda: default),
+        settings=SimpleNamespace(ignore_warnings=()),
+    )
+    with patch.object(AOTAutotuneCache, "_no_heuristic_warned", set()):
+        assert cache.get() == default
+        assert "No heuristic found" not in capsys.readouterr().err
+        assert not any("Failed to load" in msg for msg in _export_warnings(caplog))
+        assert not (tmp_path / "source_demo_standalone.py").exists()
+        assert cache._get_heuristic_config((torch.empty(16),)) == Config(
+            block_sizes=[16]
+        )
+        model = None
+        if missing == "selector":
+            model = tmp_path / "other.py"
+            model.write_text("def autotune_other(x): return {}\n")
+        with patch.object(cache, "_find_heuristic_file", return_value=model):
+            assert cache.get() == default
+            assert "No heuristic found for 'demo'" in capsys.readouterr().err
+            assert cache.get() == default
+            assert "No heuristic found" not in capsys.readouterr().err
+
+
+def _export_static_table(
+    tmp_path: Path,
+    kernel: helion.Kernel,
+    table: str,
+    inputs: tuple[torch.Tensor, ...],
+    *,
+    miss: bool = False,
+) -> None:
+    path = tmp_path / "table.py"
+    path.write_text(table)
+    with (
+        cpu_render_target(),
+        patch(
+            "helion.autotuner.aot_cache.get_hardware_info",
+            return_value=HardwareInfo("cuda", "CPU proof", "13.0", "sm100"),
+        ),
+    ):
+        for value in inputs:
+            args = (value,)
+            bound = cpu_bind(kernel, args)
+            cache = AOTAutotuneCache(BaseSearch(bound, args))
+            cache.mode = "compile"
+            with patch.object(cache, "_find_heuristic_file", return_value=path):
+                selected = cache.get()
+                if miss:
+                    assert selected == bound.config_spec.default_config()
+                    cache._maybe_run_compile()
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
+def test_static_miss_does_not_normalize_other_shapes(tmp_path: Path) -> None:
+    _export_static_table(
+        tmp_path,
+        helion.kernel(_target_kernel(tmp_path).fn, static_shapes=True),
+        "CONFIGS = [{'block_sizes': [8, 8]}]\n"
+        "def autotune_demo(x): return CONFIGS[0] if x.ndim == 2 else None\n",
+        (torch.empty(16),),
+        miss=True,
+    )
+    assert not (tmp_path / "source_demo_standalone.py").exists()
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
+def test_static_export_drops_unused_descriptor_guards(tmp_path: Path) -> None:
+    # The TileIR lane also selects Triton tests. Only Triton accepts the
+    # prefetch_indexing option whose normalization we are testing here.
+    _export_static_table(
+        tmp_path,
+        helion.kernel(
+            _target_kernel(tmp_path).fn, backend="triton", static_shapes=True
+        ),
+        "CONFIGS = [{'block_sizes': [16], 'prefetch_indexing': 'tensor_descriptor'}]\n"
+        "def autotune_demo(x): return CONFIGS[0]\n",
+        (torch.arange(64, dtype=torch.float32),),
+    )
+    run = load_generated_module(tmp_path / "source_demo_standalone.py").demo
+    view = torch.arange(68, dtype=torch.float32)[4:]
+    torch.testing.assert_close(run(view, _launcher=interpret_triton_kernel), view + 1)
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
+@pytest.mark.parametrize("reduction", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_static_table_can_select_configs_for_different_ranks(
+    tmp_path: Path, reduction: bool, reverse: bool
+) -> None:
+    # The two bindings either tile different ranks or only the second has
+    # a reduction slot. Neither uses the vector entry's prefetch option.
+    if reduction:
+        body = (
+            "    out = x.new_empty((x.size(0),))\n"
+            "    for i in hl.tile(x.size(0)):\n"
+            "        if x.ndim == 1:\n"
+            "            out[i] = x[i] + 1\n"
+            "        else:\n"
+            "            out[i] = x[i, :].sum(1)\n"
+        )
+        matrix = {"block_sizes": [16], "reduction_loops": [32]}
+    else:
+        body = (
+            "    out = torch.empty_like(x)\n"
+            "    for tile in hl.tile(x.size()):\n"
+            "        out[tile] = x[tile] + 1\n"
+        )
+        matrix = {"block_sizes": [8, 8]}
+    source = tmp_path / "source.py"
+    source.write_text(
+        "import torch\nimport helion.language as hl\ndef demo(x):\n"
+        + body
+        + "    return out\n"
+    )
+    vector = {"block_sizes": [16], "prefetch_indexing": "tensor_descriptor"}
+    x = torch.arange(64, dtype=torch.float32)
+    inputs = (x, x.view(2, 32))
+    _export_static_table(
+        tmp_path,
+        helion.kernel(
+            load_generated_module(source).demo, backend="triton", static_shapes=True
+        ),
+        f"CONFIGS = {[vector, matrix]!r}\n"
+        "def autotune_demo(x): return CONFIGS[x.ndim - 1]\n",
+        inputs[::-1] if reverse else inputs,
+    )
+    run = load_generated_module(tmp_path / "source_demo_standalone.py").demo
+    for value in inputs:
+        expected = value.sum(1) if reduction and value.ndim == 2 else value + 1
+        torch.testing.assert_close(
+            run(value, _launcher=interpret_triton_kernel), expected
+        )
+    offset = torch.arange(68, dtype=torch.float32)[4:]
+    # Only the row sum's binding can normalize both entries. It drops
+    # the unused prefetch option and admits views of the same layout.
+    if reduction:
+        matrix_view = offset.view(2, 32)
+        torch.testing.assert_close(
+            run(matrix_view, _launcher=interpret_triton_kernel), matrix_view.sum(1)
+        )
+    with pytest.raises(ValueError, match="No standalone variant"):
+        run(offset, _launcher=interpret_triton_kernel)
+
+
+def _mixed_descriptor_cache(tmp_path: Path, selector: str) -> AOTAutotuneCache:
+    # Return each variant's block size to identify the child that ran.
+    cache = _stub_export_cache(
+        tmp_path,
+        static=True,
+        heuristic=(
+            "CONFIGS = [{'block_sizes': [16], 'indexing': 'tensor_descriptor'}, "
+            "{'block_sizes': [32]}, {'block_sizes': [64]}]\n"
+            f"def autotune_demo(x): return CONFIGS[{selector}]\n"
+        ),
+    )
+    del cache._get_heuristic_config
+    cache.kernel.to_triton_code = lambda config: _stub_code(config.block_sizes[0])
+    return cache
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_static_mixed_table_guards_pointer_variants(
+    tmp_path: Path, reverse: bool
+) -> None:
+    # Native packed MXFP8 loads can require an aligned base even for pointer
+    # indexing. Refuse a one-byte offset before calling the generated child.
+    cache = _mixed_descriptor_cache(tmp_path, "x.numel() - 2")
+    for size in (3, 2) if reverse else (2, 3):
+        _bind_static_export_inputs(cache, torch.empty(size, dtype=torch.uint8))
+        cache._maybe_run_compile()
+    run = runpy.run_path(str(tmp_path / "source_demo_standalone.py"))["demo"]
+    for size, block in ((2, 16), (3, 32)):
+        assert run(torch.empty(size, dtype=torch.uint8)) == block
+        with pytest.raises(ValueError, match="No standalone variant"):
+            run(torch.empty(size + 1, dtype=torch.uint8)[1:])
+
+
+def test_static_mixed_table_distinguishes_pointer_alignments(tmp_path: Path) -> None:
+    cache = _mixed_descriptor_cache(tmp_path, "{0: 0, 1: 1, 4: 2}[x.storage_offset()]")
+    x = torch.empty(68, dtype=torch.float32)
+    views = [x[offset : offset + 64] for offset in (0, 1, 4)]
+    for view in views:
+        _bind_static_export_inputs(cache, view)
+        cache._maybe_run_compile()
+    run = runpy.run_path(str(tmp_path / "source_demo_standalone.py"))["demo"]
+    assert [run(view) for view in views] == [16, 32, 64]
+
+
+def test_static_mixed_table_rejects_indistinguishable_alignments(
+    tmp_path: Path,
+) -> None:
+    cache = _mixed_descriptor_cache(tmp_path, "int(x.storage_offset() == 8)")
+    x = torch.empty(72, dtype=torch.float32)
+    # Both views have an aligned base and a nonzero offset.
+    _bind_static_export_inputs(cache, x[4:68])
+    cache._maybe_run_compile()
+    _bind_static_export_inputs(cache, x[8:])
+    with pytest.raises(RuntimeError, match="static standalone call-key collision"):
+        cache._maybe_run_compile()
+
+
+def test_missing_heuristic_warning_is_per_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = _stub_export_cache(tmp_path / "first")
+    second = _stub_export_cache(tmp_path / "second")
+    for cache in (first, second):
+        cache.autotuner = SimpleNamespace(settings=SimpleNamespace(ignore_warnings=()))
+    with patch.object(AOTAutotuneCache, "_no_heuristic_warned", set()):
+        with patch.object(
+            first.autotuner.settings, "ignore_warnings", (exc.NoAOTHeuristicWarning,)
+        ):
+            first._warn_missing_heuristic()
+            assert not capsys.readouterr().err
+        for cache in (first, second):
+            cache._warn_missing_heuristic()
+            assert "No heuristic found for 'demo'" in capsys.readouterr().err
+            cache._warn_missing_heuristic()
+            assert not capsys.readouterr().err
+
+
 def test_a_heuristic_that_defines_a_dataclass_keys_and_selects_in_evaluate_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3551,32 +4073,25 @@ def test_a_plain_dynamic_export_reads_the_configs_of_an_imported_function(
 def test_a_static_export_reads_the_configs_of_the_bytes_it_selects_from(
     tmp_path: Path,
 ) -> None:
-    # A static export reads the heuristic's configs for the descriptor
-    # guards of its file. Where they are the ``_C`` of ``autotune_<kernel>``
-    # it reads them from the bytes it read the file as, which its selector
-    # is handed as well: once the file holds other configs, the next export
-    # reads those, for the guards and for the selection alike.
-    guards: list[tuple[bool, bytes]] = []
-
-    def compile_static(
-        heuristic_file: Path,
-        kernel_name: str,
-        *,
-        tensor_descriptor_guards: bool,
-        model_source: bytes,
-        selected_config: Config | None,
-    ) -> None:
-        guards.append((tensor_descriptor_guards, model_source))
-
+    # Replace a decision tree at the same path. The second export must
+    # select and guard its variant from the new snapshot.
     descriptor = _C_FUNCTION.replace("[64]}", "[64], 'indexing': 'tensor_descriptor'}")
     cache = _stub_export_cache(tmp_path, static=True, heuristic=descriptor)
-    cache._compile_current_static_shape = compile_static
+    del cache._get_heuristic_config
+    cache.kernel.to_triton_code = lambda config: _stub_code(
+        config.indexing == "tensor_descriptor"
+    )
+    output_path = tmp_path / "source_demo_standalone.py"
+    view = torch.empty(3)[1:]
     AOTAutotuneCache.clear_caches()
     try:
         cache._maybe_run_compile()
+        assert _call_exported(output_path, 2) is True
+        with pytest.raises(ValueError, match="No standalone variant"):
+            runpy.run_path(str(output_path))["demo"](view)
         cache._find_heuristic_file().write_text(_C_FUNCTION)
         cache._maybe_run_compile()
-        assert guards == [(True, descriptor.encode()), (False, _C_FUNCTION.encode())]
+        assert runpy.run_path(str(output_path))["demo"](view) is False
     finally:
         AOTAutotuneCache.clear_caches()
 
@@ -3714,11 +4229,7 @@ def test_static_aot_compile_dispatches_descriptor_alignment(tmp_path: Path) -> N
     for tensor, expected in ((aligned, 1), (unaligned, 2)):
         _bind_static_export_inputs(cache, tensor)
         result = expected
-        cache._compile_current_static_shape(
-            heuristic_path,
-            "demo",
-            tensor_descriptor_guards=True,
-        )
+        cache._compile_current_static_shape(heuristic_path, "demo")
 
     output_path = tmp_path / "source_demo_standalone.py"
     module = _load_generated(output_path, "test_static_aot_descriptor_alignment")

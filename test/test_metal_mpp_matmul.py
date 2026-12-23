@@ -4765,8 +4765,18 @@ class TestMppMatmulRejects(_MppCase):
     def test_launch(self) -> None:
         message = "needs whole 32-thread SIMD groups and at most 1024 threads"
         self._rejects(sibling17, (self.x, self.y, self.bias), None, message)
-        config = helion.Config(block_sizes=[32, 32, 16], num_threads=[32, 32, 2])
-        self._rejects(plain_g, (self.x, self.y), config, message)
+
+    def test_k_threads_fit_the_launch(self) -> None:
+        """A K loop's explicit threads shrink to what the tile around it
+        leaves of 1024, so the op launches instead of being refused."""
+        config = helion.Config(
+            block_sizes=[32, 32, 16], num_threads=[32, 32, 2], num_warps=32
+        )
+        config = mpp_only(plain_g, (self.x, self.y), config)
+        out, code, _ = _run(plain_g, (self.x, self.y), config)
+        _close(out, _mm(self.x, self.y))
+        self._assert_mpp(code)
+        self.assertIn("_block_dims=(32, 32, 1)", code)
 
     def test_tile_over_256(self) -> None:
         x = torch.randn(1024, 64, device=DEVICE, dtype=torch.float16)
@@ -19561,7 +19571,7 @@ class TestMppTileSharing(unittest.TestCase):
                 self.assertRegex(
                     msl,
                     r"_mpp_op_1\.run\([^\n]*\n\s*\}\n\s*\}\n"
-                    r"(\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);\n){2}"
+                    r"\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);\n"
                     r"\s*m_i = ",
                 )
 

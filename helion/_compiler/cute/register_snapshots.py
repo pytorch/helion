@@ -647,7 +647,7 @@ def snapshot_chains(
                 if (
                     target.target is not creation_ops.full
                     or target.meta["val"].dtype != torch.int32
-                    or node.args[3] != "relaxed"
+                    or not atomic_ops.plain_relaxed_atomic_add(node)
                     or not isinstance(value, torch.Tensor)
                     or not (
                         same(value.shape)

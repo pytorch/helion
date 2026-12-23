@@ -24,6 +24,7 @@ from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -403,6 +404,25 @@ def test_dual_b_2cta_codegen_and_seeds(layout: str) -> None:
         assert "tma_atom_b2" in src
         assert "'dual_b': True" in src
         assert "tcgen05_dual_t2r" in src
+
+
+def test_dual_b_shared_left_respects_loop_order() -> None:
+    x = torch.empty(128, 512, dtype=torch.bfloat16)
+    wg = torch.empty(1536, 512, dtype=x.dtype)
+    with gb300_target():
+        bound = _glu_silu._bind_isolated((x, wg, torch.empty_like(wg)))
+        config = helion.Config(
+            block_sizes=[128, 64, 64],
+            pid_type="persistent_interleaved",
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_ab_stages=2,
+            tcgen05_c_stages=2,
+            tcgen05_acc_stages=2,
+            loop_orders=[[1, 0]],
+        )
+        src = bound.to_triton_code(config)
+        assert "PersistentTileSchedulerParams(((1536 + _BLOCK_SIZE_1" in src
 
 
 def test_dual_b_seeded_variants_clc_bk128_and_split_k() -> None:
@@ -1523,6 +1543,41 @@ def test_dual_b_fp8_clamp_and_swap_ab_sm100() -> None:
     )
     ref_s = ((x8_s.float() @ wg8.float().T) * sx_s * sg).to(torch.bfloat16)
     torch.testing.assert_close(k_s(x8_s, wg8, sx_s, sg), ref_s, atol=6.5e-2, rtol=2e-2)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _shared_right_subtract(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i, j in hl.tile([a.size(0), b.size(1)]):
+        x = hl.zeros([i, j], dtype=torch.float32)
+        y = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(a.size(1)):
+            right = b[r, j]
+            x = torch.addmm(x, a[i, r], right)
+            y = torch.addmm(y, c[i, r], right)
+        out[i, j] = (x - y).to(out.dtype)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("n", [13, 16])
+def test_dual_b_shared_right_decode_sm100(n: int) -> None:
+    require_blackwell_tcgen05_runtime()
+    # Small integers give exact FP32 dot products. The rows around the
+    # destination must retain their sentinel even for a clipped final tile.
+    a = torch.randint(-1, 2, (512, 256), device=DEVICE).bfloat16()
+    c = torch.randint(-1, 2, a.shape, device=DEVICE).bfloat16()
+    b = torch.randint(-1, 2, (n, 256), device=DEVICE).bfloat16().T
+    storage = torch.full((18, 512), -1024, dtype=a.dtype, device=DEVICE)
+    expected = storage.clone()
+    expected[1 : n + 1] = ((a.float() - c.float()) @ b.float()).T.to(a.dtype)
+    args = (a, b, c, storage[1 : n + 1].T)
+    bound = _shared_right_subtract._bind_isolated(args)
+    tc = bound.config_spec.tcgen05
+    assert tc.dual_b_count == 2 and tc.swap_ab
+    bound.set_config(bound.config_spec.compiler_seed_configs[0])
+    bound(*args)
+    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cuda

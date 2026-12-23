@@ -664,6 +664,12 @@ class Backend(abc.ABC):
         return True
 
     @property
+    def supports_masked_atomics(self) -> bool:
+        """Whether ``hl.atomic_*`` takes an ``extra_mask`` here: its atomics'
+        lowering predicates their lanes."""
+        return False
+
+    @property
     def folds_static_program_counts(self) -> bool:
         """Whether a statically known program count may be folded into the
         grouped-ordering arithmetic (``L2GroupingProgramIDs``)."""
@@ -1096,6 +1102,19 @@ class Backend(abc.ABC):
         """Resolve a backend-owned physical schedule without mutating search input."""
         return config
 
+    def output_block_sizes(
+        self, spec: ConfigSpec, config: Config, indices: tuple[int, ...]
+    ) -> tuple[list[int], dict[str, object]]:
+        """Physical block sizes and the backend settings a baseline must
+        inherit to reproduce those at the returned tensor's shape axes."""
+        return config.block_sizes, {}
+
+    def unpin_reference_tiles(
+        self, spec: ConfigSpec, reference: Config
+    ) -> Config | None:
+        """An alternative reference template if a schedule pins the output tile."""
+        return None
+
     def config_value_priors(self, config_spec: ConfigSpec) -> dict[str, ValuePrior]:
         """Per-config-key priors that bias the autotuner's random exploration.
 
@@ -1220,6 +1239,10 @@ class Backend(abc.ABC):
         during reductions (e.g., fp16 -> fp32).
         """
         ...
+
+    # Automatic index width accounts for the strides seen by device code.
+    # A launcher that always materializes contiguous inputs can opt out.
+    indexes_strided_inputs: bool = True
 
     def tile_index_dtype(
         self, index_dtype: torch.dtype, *, serial_device_lane: bool = False
@@ -2640,6 +2663,20 @@ class Backend(abc.ABC):
         generated function signature.
         """
         return self.function_decorator
+
+    def scope_inductor_kernel_globals(
+        self,
+        fn: ast.FunctionDef,
+        original_name: str,
+        renamed_globals: Mapping[str, str],
+    ) -> None:
+        """Scope a device kernel's globals in Inductor's namespaced wrapper.
+
+        Most backends resolve the renamed names from the wrapper's module. A
+        backend whose launcher interprets the device body may bind metadata
+        with the original names instead.
+        """
+        return None
 
     @property
     @abc.abstractmethod

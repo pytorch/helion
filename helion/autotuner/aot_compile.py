@@ -50,6 +50,7 @@ from .._compiler.output_code_utils import host_functions_read
 from .._compiler.output_code_utils import imports_helion
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
+from ..runtime.kernel import _index_tensors
 from ..runtime.kernel import _tensor_index_class
 
 if TYPE_CHECKING:
@@ -777,6 +778,7 @@ def generate_standalone_file(
     dynamic_groups: list[tuple[tuple[object, ...], list[int]]] | None = None,
     index_limit: int | None = None,
     expected_width: int | None = None,
+    use_strides: bool = True,
     specialized_input_facts: SpecializedInputFacts = (),
     runtime_guards: tuple[RuntimeGuard, ...] = (),
     runtime_guard_plans: tuple[tuple[RuntimeGuard, ...], ...] | None = None,
@@ -799,8 +801,10 @@ def generate_standalone_file(
         output_dir: Fallback directory when *kernel_source_file* is ``None``.
         kernel_source_file: When set, writes next to the source file.
         dispatch_keys: Optional static call keys parallel to *triton_codes*.
-        tensor_descriptor_guards: Include tensor-descriptor runtime predicates in
-            static dispatch keys.
+        tensor_descriptor_guards: At least one static variant uses tensor-descriptor
+            runtime predicates. Try its more specific key before any plain key.
+        use_strides: Include argument strides in an ordinary dynamic width
+            guard when the device uses the input layout as given.
         expected_width: Bound index width class for a dynamic artifact with one
             compiled binding. Reject incompatible calls before invoking the child.
         specialized_input_facts: Binding-time literals and tensor metadata that an
@@ -1082,16 +1086,24 @@ def generate_standalone_file(
                 f"\ndef {kernel_name}(*args, **kwargs):",
                 "    bound = _STANDALONE_SIGNATURE.bind(*args, **kwargs)",
                 "    bound.apply_defaults()",
-                "    key = _standalone_call_key(",
-                "        tuple(bound.arguments[name] for name in _STANDALONE_PARAMETER_NAMES),",
-                f"        tensor_descriptor_guards={tensor_descriptor_guards!r},",
-                "    )",
-                "    try:",
-                "        fn = _STANDALONE_VARIANTS[key]",
-                "    except KeyError:",
-                "        raise ValueError(",
-                '            f"No standalone variant for call signature {key!r}"',
-                "        ) from None",
+                "    values = tuple(bound.arguments[name] for name in _STANDALONE_PARAMETER_NAMES)",
+                f"    key = _standalone_call_key(values, tensor_descriptor_guards={tensor_descriptor_guards!r})",
+                "    fn = _STANDALONE_VARIANTS.get(key)",
+            ]
+        )
+        if tensor_descriptor_guards:
+            # A binding that needs no descriptor predicates can share this
+            # file. Report the original alignment in case both lookups miss.
+            parts.extend(
+                [
+                    "    if fn is None:",
+                    "        fn = _STANDALONE_VARIANTS.get(_standalone_call_key(values))",
+                ]
+            )
+        parts.extend(
+            [
+                "    if fn is None:",
+                '        raise ValueError(f"No standalone variant for call signature {key!r}")',
                 "    return fn(*args, **kwargs)",
                 "",
             ]
@@ -1106,7 +1118,8 @@ def generate_standalone_file(
             parts.extend(
                 [
                     f"def {guard_name}():",
-                    "    from builtins import RuntimeError, ValueError, any, bool, int, isinstance, max, next, tuple",
+                    "    from builtins import RuntimeError, ValueError, any, bool, getattr, int, isinstance, max, next, sum, tuple, type, zip",
+                    "    import dataclasses",
                     "    import inspect",
                     "    import torch",
                     f"    signatures = tuple(inspect.signature(child) for child in ({children},))",
@@ -1117,6 +1130,7 @@ def generate_standalone_file(
             if expected_width is not None:
                 parts.extend(
                     [
+                        textwrap.indent(inspect.getsource(_index_tensors), "    "),
                         textwrap.indent(inspect.getsource(_tensor_index_class), "    "),
                         textwrap.indent(
                             inspect.getsource(_dynamic_tensor_width_key), "    "
@@ -1173,8 +1187,8 @@ def generate_standalone_file(
             if expected_width is not None:
                 parts.extend(
                     [
-                        "        tensors = torch.utils._pytree.tree_leaves(tuple(bound.arguments.values()))",
-                        f"        width = max((_dynamic_tensor_width_key(x, {index_limit!r}) for x in tensors if isinstance(x, torch.Tensor)), default=0)",
+                        "        tensors = _index_tensors(tuple(bound.arguments.values()))",
+                        f"        width = max((_dynamic_tensor_width_key(x, {index_limit!r}, use_strides={use_strides!r}) for x in tensors), default=0)",
                         f"        if width > {expected_width}:",
                         '            raise ValueError("No standalone variant for the requested index width")',
                     ]

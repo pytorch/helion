@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 
 from ..._utils import prev_power_of_2
@@ -111,9 +112,12 @@ class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
             return []
         ((m, n, k),) = blocks
         tunable = set(spec.block_sizes.valid_block_ids())
-        if not {m, n, k} <= tunable:
+        if not {m, n} <= tunable:
             return []
-        specs = {b: spec.block_sizes.block_id_lookup(b) for b in (m, n, k)}
+        k_tunable = k in tunable
+        specs = {b: spec.block_sizes.block_id_lookup(b) for b in (m, n)}
+        if k_tunable:
+            specs[k] = spec.block_sizes.block_id_lookup(k)
         rows_extent = specs[m].size_hint
         if rows_extent > MAX_ROWS:
             return []
@@ -127,40 +131,63 @@ class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
         # At 2 to 32 rows the fragment runs win.
         if parts_unseeded(spec):
             return []
-        # At most MAX_STEPS 8-deep steps of the op's K, which a K held as
-        # parts spans ``fragment_k_factor`` times per index of its block: a
-        # power-of-two block of whole steps, or no seed.
+        # Tunable K blocks take at most MAX_STEPS 8-deep steps; fixed K blocks
+        # (e.g. grouped quantization) allow up to step_depth * MAX_STEPS
+        # (32-deep steps on 16x16 NAX, 8-deep on 8x8).
         factor = facts.fragment_k_factor
-        widest = prev_power_of_2(8 * MAX_STEPS // factor)
-        k_tile = min(widest, next_power_of_2(specs[k].size_hint))
-        if k_tile * factor % 8 or k_tile * factor > 8 * MAX_STEPS:
-            return []
-        k_tiles = [k_tile]
-        # A K held as parts also gets half that tile: its elements decode
-        # two positions per index of the block, and on an M5 Max int4_gemm's
-        # fragment runs at 4 to 16 rows ran 62-64 us at a 32-wide packed K
-        # block against 73-120 us at the 64-wide one, where a search seeded
-        # only there stayed (4 x 8192 x 7168).
-        half = k_tile // 2
-        if factor > 1 and half and half * factor % 8 == 0:
-            k_tiles.append(half)
-        # K's block on one SIMD group's threads, M's and N's on one: a lane's
-        # elements then lie at K positions affine in its thread, whose packed
-        # words and shifts fold (``affine_fold``); left to the default thread
-        # counts, the 5-bit head above ran 2.5 ms at the seed's tile, 2.1 ms
-        # this way.
-        threaded = set(spec.num_threads.valid_block_ids()) == {m, n, k}
         keys: dict[str, object] = {METAL_MATMUL: "fragment"}
-        if threaded:
-            keys["num_threads"] = [
-                SIMD_WIDTH if item.block_id == k else 1 for item in spec.num_threads
+        if k_tunable:
+            widest = prev_power_of_2(8 * MAX_STEPS // factor)
+            k_tile = min(widest, next_power_of_2(specs[k].size_hint))
+            if k_tile * factor % 8 or k_tile * factor > 8 * MAX_STEPS:
+                return []
+            k_tiles = [k_tile]
+            # A K held as parts also gets half that tile: its elements decode
+            # two positions per index of the block, and on an M5 Max int4_gemm's
+            # fragment runs at 4 to 16 rows ran 62-64 us at a 32-wide packed K
+            # block against 73-120 us at the 64-wide one, where a search seeded
+            # only there stayed (4 x 8192 x 7168).
+            half = k_tile // 2
+            if factor > 1 and half and half * factor % 8 == 0:
+                k_tiles.append(half)
+            # K's block on one SIMD group's threads, M's and N's on one: a lane's
+            # elements then lie at K positions affine in its thread, whose packed
+            # words and shifts fold (``affine_fold``); left to the default thread
+            # counts, the 5-bit head above ran 2.5 ms at the seed's tile, 2.1 ms
+            # this way.
+            threaded = set(spec.num_threads.valid_block_ids()) == {m, n, k}
+            if threaded:
+                keys["num_threads"] = [
+                    SIMD_WIDTH if item.block_id == k else 1 for item in spec.num_threads
+                ]
+            base_tiles = [
+                ({m: ROW_BLOCK, n: columns, k: tile}, {"num_warps": s, **keys})
+                for tile in k_tiles
+                for columns in COLUMN_BLOCKS
+                for s in _splits(facts.fragment_splits, specs[k].size_hint, tile)
             ]
-        base_tiles = [
-            ({m: ROW_BLOCK, n: columns, k: tile}, {"num_warps": s, **keys})
-            for tile in k_tiles
-            for columns in COLUMN_BLOCKS
-            for s in _splits(facts.fragment_splits, specs[k].size_hint, tile)
-        ]
+        else:
+            # Fixed K block (e.g. grouped quantization with block_size=128/256):
+            # validate step bounds and seed M/N tiles with 4 and 8 K-split warps.
+            threaded = False
+            fixed_k = env.block_sizes[k]
+            if not isinstance(fixed_k.size, (int, torch.SymInt)):
+                return []
+            k_extent = env.size_hint(fixed_k.size)
+            k_step = fixed_k.from_config_assert(env.config_spec.default_config())
+            step_depth = 32 if facts.fragment_nax else 8
+            if (
+                not isinstance(k_step, int)
+                or k_step <= 0
+                or k_step * factor % step_depth != 0
+                or k_step * factor > step_depth * MAX_STEPS
+            ):
+                return []
+            base_tiles = [
+                ({m: ROW_BLOCK, n: columns}, {"num_warps": s, **keys})
+                for columns in COLUMN_BLOCKS
+                for s in _splits(facts.fragment_splits, k_extent, k_step, (4, 8))
+            ]
         tiles = list(base_tiles)
         if facts.fragment_native_dtype and not facts.fragment_nax:
             tiles += [
@@ -182,13 +209,19 @@ class MetalFragmentMatmulHeuristic(AutotunerHeuristic):
         return block_seeds(spec, tiles)
 
 
-def _splits(splits: bool, extent: int, tile: int) -> tuple[int, ...]:
+def _splits(
+    splits: bool,
+    extent: int,
+    tile: int,
+    choices: tuple[int, ...] = SPLITS,
+) -> tuple[int, ...]:
     """The SIMD groups a seed splits a K loop of ``extent`` over at ``tile``
-    (one where the loop can't split): :data:`SPLITS`, each capped at the
-    largest power of two the loop has tiles for, since a SIMD group past the
-    loop's tile count would idle and still pay the combine after it."""
+    (one where the loop can't split): ``choices`` (default :data:`SPLITS`),
+    each capped at the largest power of two the loop has tiles for, since a
+    SIMD group past the loop's tile count would idle and still pay the combine
+    after it."""
     if not splits:
         return (1,)
     k_tiles = -(-extent // tile)
     cap = 1 << (k_tiles.bit_length() - 1)
-    return tuple(sorted({min(s, cap) for s in SPLITS}))
+    return tuple(sorted({min(s, cap) for s in choices}))

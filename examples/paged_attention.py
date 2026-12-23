@@ -13,8 +13,8 @@ Based on the PyTorch blog post "Portable paged attention in Helion"
 vLLM Triton attention backend ``triton_unified_attention.py``:
 https://github.com/vllm-project/vllm/blob/main/vllm/v1/attention/ops/triton_unified_attention.py
 
-Structure of the kernel (GQA supported; a query tile covers all query heads
-of one KV head, so a tile never straddles KV heads):
+Structure of the kernel (GQA supported; a query tile covers heads of one
+KV head, splitting a group into equal power-of-two tiles on Triton):
 
 - **Flat q-block grid**: programs are indexed by a global q-block id and
   resolve their sequence through a vectorized rank reduction over
@@ -72,7 +72,7 @@ def _next_power_of_2(n: int) -> int:
 
 # Default tile shapes, measured on the source kernel: block_sizes are
 # (q_block, boundary pages, full pages), block_m is
-# num_queries_per_kv * q_block and block_n is pages * page_size. The
+# heads_per_tile * q_block and block_n is pages * page_size. The
 # autotuner measures these per specialization key and keeps the fastest;
 # configs whose q_block exceeds the ladder ceiling of a key (the prefill
 # shapes under a decode key) are dropped automatically.
@@ -147,7 +147,17 @@ def paged_attention_kernel(
     head_dim = hl.specialize(q.size(2))
     num_kv_heads = hl.specialize(key_cache.size(2))
     page_size = hl.specialize(key_cache.size(1))
+    assert num_heads > 0 and num_kv_heads > 0
+    assert num_heads % num_kv_heads == 0, "incomplete query head group"
+    assert value_cache.size(2) == num_kv_heads, "key and value head counts differ"
     num_queries_per_kv = hl.specialize(num_heads // num_kv_heads)
+    # Triton requires a power-of-two range. The lowest set bit is the
+    # largest such divisor, so even the last tile stays in one KV group.
+    heads_per_tile = (
+        num_queries_per_kv & -num_queries_per_kv
+        if _TRITON_HEAD_TILES
+        else num_queries_per_kv
+    )
     assert page_size == value_cache.size(1)
     assert head_dim == key_cache.size(3) == value_cache.size(3)
 
@@ -163,7 +173,7 @@ def paged_attention_kernel(
     num_q_blocks = q.size(0) // q_block_size + num_seqs
 
     for q_blk_tile, tile_h in hl.tile(
-        [num_q_blocks, num_heads], block_size=[1, num_queries_per_kv]
+        [num_q_blocks, num_heads], block_size=[1, heads_per_tile]
     ):
         gid = q_blk_tile.begin
 
@@ -188,12 +198,12 @@ def paged_attention_kernel(
 
         # blocks past this sequence's last q block are padding
         if q_block_offset < query_len:
-            block_m = num_queries_per_kv * q_block_size
+            block_m = heads_per_tile * q_block_size
             kv_head = tile_h.begin // num_queries_per_kv
 
-            # q tile [q_block, num_queries_per_kv, head_dim] -> [block_m, head_dim]
+            # q tile [q_block, heads_per_tile, head_dim] -> [block_m, head_dim]
             q_idx = query_start + q_block_offset + hl.arange(q_block_size)
-            head_idx = tile_h.begin + hl.arange(num_queries_per_kv)
+            head_idx = tile_h.begin + hl.arange(heads_per_tile)
             q_mask = q_idx[:, None, None] < query_end
             qt = hl.load(q, [q_idx, head_idx, hl.arange(head_dim)], extra_mask=q_mask)
             qt = qt.flatten(start_dim=0, end_dim=1)
@@ -281,7 +291,7 @@ def paged_attention_kernel(
                 scores = hl.dot(qt, k, out_dtype=torch.float32) * scale
                 # causal mask: query position i attends to kv < context_len + i + 1
                 q_row = (q_block_offset + hl.arange(q_block_size)).repeat_interleave(
-                    num_queries_per_kv, dim=0
+                    heads_per_tile, dim=0
                 )
                 scores = torch.where(
                     kv_pos[None, :] < context_len + q_row[:, None] + 1,
@@ -301,10 +311,16 @@ def paged_attention_kernel(
             hl.store(
                 out,
                 [q_idx, tile_h.index, hl.arange(head_dim)],
-                acc.view([q_block_size, num_queries_per_kv, head_dim]),
+                acc.view([q_block_size, heads_per_tile, head_dim]),
                 extra_mask=q_mask,
             )
     return out
+
+
+# TileIR and Gluon also lower the head range with Triton's arange.
+_TRITON_HEAD_TILES = hl.constexpr(
+    paged_attention_kernel.settings.backend in ("triton", "tileir", "gluon")
+)
 
 
 # %%

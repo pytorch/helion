@@ -15,6 +15,7 @@ import shutil
 import sys
 import textwrap
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest import SkipTest
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ from helion._compiler.compile_environment import shape_env_var_hints
 from helion._compiler.cute.autotune.search_surface import CuteSearchSurface
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.target_facts import B200
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import cpu_render_target
 from helion._testing import cuda_page_touch
 from helion._testing import default_cute_mma_support
@@ -52,6 +54,9 @@ from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.search_surface import BackendSearchSurface
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from helion._compiler.backend import Backend
 
 pytestmark = pytest.mark.cpu_only
 
@@ -79,6 +84,74 @@ def test_direct_cute_config_uses_the_scoped_target() -> None:
         assert (external.target_device_capability, external.num_sm) == ((9, 0), 120)
     assert _compat.target_device_capability is probe
     assert config_spec.device_num_sm is sm_probe
+
+
+@pytest.mark.parametrize("backend", [TritonBackend, CuteBackend])
+def test_descriptor_choices_follow_the_bound_gpu(backend: type[Backend]) -> None:
+    # Simulate two devices on opposite sides of the SM90 boundary.
+    # Keep the other GPU current throughout construction and validation.
+    capabilities = [(8, 0), (10, 0)]
+    with (
+        patch.object(_compat, "_supports_tensor_descriptor", return_value=True),
+        patch.object(config_spec, "get_num_xcd", return_value=1),
+        patch.object(torch.cuda, "current_device", return_value=0) as current,
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(
+            _compat, "_target_device_capability", side_effect=capabilities.__getitem__
+        ),
+    ):
+        for ordinal in (1, 0):
+            current.return_value = 1 - ordinal
+            implicit = ConfigSpec(
+                backend=backend(), device=torch.device("cuda", ordinal), num_sm=128
+            )
+            spec = ConfigSpec(
+                backend=backend(),
+                device=torch.device("cuda", ordinal),
+                target_device_capability=capabilities[ordinal],
+                num_sm=128,
+            )
+            expected = ordinal == 1
+            assert implicit.target_device_capability == capabilities[ordinal]
+            assert implicit.tensor_descriptor_supported == expected
+            assert _compat.supports_tensor_descriptor() != expected
+            for choices in (
+                spec.indexing.inner.choices,
+                spec.atomic_indexing.inner.choices,
+                spec.prefetch_indexing.inner.choices,
+                spec.valid_indexing_types(),
+                spec.valid_atomic_indexing_types(),
+                spec.valid_prefetch_indexing_types(),
+            ):
+                assert ("tensor_descriptor" in choices) == expected
+            spec.epilogue_subtile_candidate_enabled = True
+            spec.configure_epilogue_subtile_autotune(
+                [torch.empty(1, 8192), torch.empty(8192, 1)]
+            )
+            assert spec._should_keep_epilogue_subtile_for_autotune() == expected
+
+
+@pytest.mark.skipif(not _compat.triton_is_available(), reason="requires Triton")
+def test_descriptor_availability_recovers_after_cuda_becomes_visible() -> None:
+    import triton.language as tl
+
+    installed = functools.cache(_compat._supports_tensor_descriptor.__wrapped__)
+    with (
+        patch.object(_compat, "_supports_tensor_descriptor", installed),
+        patch.object(torch.version, "hip", None),
+        patch.object(tl, "make_tensor_descriptor", create=True),
+        patch.object(torch.xpu, "is_available", return_value=False),
+        patch.object(torch.cuda, "is_available", return_value=False) as available,
+        patch.object(torch.cuda, "current_device", return_value=0) as current,
+        patch.object(
+            _compat, "_target_device_capability", side_effect=[(10, 0), (8, 0)]
+        ),
+    ):
+        assert not _compat.supports_tensor_descriptor()
+        available.return_value = True
+        assert _compat.supports_tensor_descriptor()
+        current.return_value = 1
+        assert not _compat.supports_tensor_descriptor()
 
 
 @onlyBackends(["cute"])
@@ -166,12 +239,14 @@ def test_indexed_capability_retries_after_cuda_becomes_visible() -> None:
         assert cached.cache_info().hits == 1
 
 
-@onlyBackends(["cute"])
-def test_direct_config_handles_only_an_unavailable_cuda_ordinal() -> None:
+@pytest.mark.parametrize("backend_type", [TritonBackend, CuteBackend])
+def test_direct_config_handles_only_an_unavailable_cuda_ordinal(
+    backend_type: type[Backend],
+) -> None:
     # Exercise Torch's actual get_device_capability -> get_device_properties
     # validation with one visible ordinal; only device discovery is simulated.
     cached = functools.cache(_compat._target_device_capability.__wrapped__)
-    backend = CuteBackend()
+    backend = backend_type()
     device = torch.device("cuda:1")
     with (
         mock_cuda_unavailable(),

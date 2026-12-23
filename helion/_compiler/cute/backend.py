@@ -2033,15 +2033,57 @@ class CuteBackend(Backend):
     def codegen_config(self, config: Config) -> Config:
         from ..compile_environment import CompileEnvironment
         from .pdl_ops import has_explicit_pdl
-        from .tcgen05_config import facts
 
         if has_explicit_pdl():
             # Explicit markers own the launch and release placement. Project
             # away automatic PDL for every ordinary/specialized body renderer.
             config = type(config).from_dict({**config.config, "cute_pdl": False})
-        state = CompileEnvironment.current().config_spec._cute_tcgen05_config
+        return self._project_tiles(CompileEnvironment.current().config_spec, config)
+
+    @staticmethod
+    def _project_tiles(spec: ConfigSpec, config: Config) -> Config:
+        from .tcgen05_config import facts
+
+        state = spec.tcgen05
         return facts.project_dense_aligned_n_codegen(
             state, facts.project_row_union_codegen(state, config)
+        )
+
+    def output_block_sizes(
+        self, spec: ConfigSpec, config: Config, indices: tuple[int, ...]
+    ) -> tuple[list[int], dict[str, object]]:
+        from .dense_aligned_n import SWAP_AB_KEY
+        from .dense_aligned_n import TILE_N_KEY
+        from .grouped_row_union import CONFIG_KEY
+        from .grouped_row_union import SCHEDULE_KEY
+
+        # A returned tensor sized with cdiv(n, block_n) uses the physical
+        # width. At n=1024, a 256 block with tcgen05_tile_n=192 produces
+        # six columns, while the unprojected block produces four.
+        physical = self._project_tiles(spec, config)
+        if all(physical.block_sizes[i] == config.block_sizes[i] for i in indices):
+            return config.block_sizes, {}
+        keys = (TILE_N_KEY, SWAP_AB_KEY, CONFIG_KEY, SCHEDULE_KEY)
+        return physical.block_sizes, {k: config[k] for k in keys if k in config}
+
+    def unpin_reference_tiles(
+        self, spec: ConfigSpec, reference: Config
+    ) -> Config | None:
+        from .tcgen05_config.knobs import CUTE_TCGEN05_OPTION_KEYS
+
+        # Repair can turn block_n=64 back into block_n=256. Then
+        # part = empty([m, cdiv(4096, block_n)])
+        # has 16 columns where the candidate has 64. Recompute the MMA
+        # schedule for the resized blocks, keeping the reference's other
+        # settings, including user tunables.
+        if not spec.tcgen05.search_enabled:
+            return None
+        return type(reference).from_dict(
+            {
+                k: v
+                for k, v in reference.config.items()
+                if k not in CUTE_TCGEN05_OPTION_KEYS
+            }
         )
 
     # Bump when config_value_priors() changes its candidate distribution.
@@ -3366,6 +3408,7 @@ class CuteBackend(Backend):
         from .gdn_recurrence import mark_gdn_recurrence_exponentials
         from .gdn_recurrence import plan_gdn_recurrence
         from .literal_dims import annotate_literal_dims
+        from .pdl_ops import has_explicit_pdl
         from .register_region import plan_register_region
         from .selection.radix_selection import plan_radix_selection_root
         from .selection.topk import plan_topk_root
@@ -3472,18 +3515,18 @@ class CuteBackend(Backend):
             if mma_plan.attention is not None and mma_plan.attention.paired_items:
                 device_function.cute_state.lanes.attention_item_group = 2
             return
-        plan_single_token_rank1_recurrence(graphs, tile_strategy)
-        if (
-            DeviceFunction.current().cute_state.root_plans.single_token_rank1_plan
-            is not None
-        ):
-            return
-        split_t1_plan = plan_split_single_token_rank1_recurrence(graphs, tile_strategy)
-        DeviceFunction.current().cute_state.root_plans.split_single_token_rank1_plan = (
-            split_t1_plan
-        )
-        if split_t1_plan is not None:
-            return
+        # The single-token schedules use ld.global.nc. An explicit wait
+        # requires a schedule whose input loads stay behind it.
+        if not has_explicit_pdl():
+            plans = device_function.cute_state.root_plans
+            plan_single_token_rank1_recurrence(graphs, tile_strategy)
+            if plans.single_token_rank1_plan is not None:
+                return
+            plans.split_single_token_rank1_plan = (
+                plan_split_single_token_rank1_recurrence(graphs, tile_strategy)
+            )
+            if plans.split_single_token_rank1_plan is not None:
+                return
 
         plan_fixed_token_rank1_recurrence(graphs, tile_strategy)
         if device_function.cute_state.root_plans.fixed_token_rank1_plan is not None:

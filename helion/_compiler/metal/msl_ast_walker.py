@@ -147,6 +147,9 @@ class EmitState:
     #: The folds' roots (``mpp_matmul._plan_fold``): their update loops read
     #: the product's tensor, of the same group, at the same index.
     coop_fold: set[str] = dataclasses.field(default_factory=set)
+    #: Fragment fold roots whose carry holds float32 over an int32 product
+    #: (``bits='float'``); kept natively as ``float[]`` on fragment runs.
+    coop_fold_float: set[str] = dataclasses.field(default_factory=set)
     #: The roots whose elements hold another type's bits, to that type and
     #: the tensor's own: a float32 fold of an int8 product, in an int32
     #: tensor of the product's op (``mpp_matmul.MppGroup.bits_of``).  Their
@@ -363,7 +366,18 @@ class EmitState:
         return root
 
     def barrier(self, parts: list[str], pad: str) -> None:
-        """Emit a threadgroup barrier at this point of the body."""
+        """Emit a threadgroup barrier at this point of the body, skipping an
+        immediately redundant barrier when no memory or control flow intervened."""
+        for prev in reversed(parts):
+            stripped = prev.strip()
+            if not stripped:
+                continue
+            if stripped == "threadgroup_barrier(mem_flags::mem_threadgroup);":
+                self.tg_written = set()
+                return
+            if stripped.startswith("thread auto& ") and " = _mpp_" in stripped:
+                continue
+            break
         parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
         self.tg_written = set()
 

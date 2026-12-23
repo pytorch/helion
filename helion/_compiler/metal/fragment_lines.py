@@ -65,6 +65,7 @@ from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import ReductionLowering
 from . import mpp_lines
 from . import positional_rebind
+from .fragment_mma import frag_acc_type
 from .fragment_mma import fragment_elements
 from .fragment_mma import fragment_grid
 from .fragment_mma import plan_atom
@@ -85,6 +86,7 @@ from .mpp_matmul import _carry
 from .mpp_matmul import _classify_uses
 from .mpp_matmul import _insert
 from .mpp_matmul import _pointwise
+from .mpp_matmul import _static_tile
 from .mpp_matmul import block_id_of
 from .mpp_matmul import current_plan
 from .mpp_matmul import metal_unsupported
@@ -194,10 +196,23 @@ class _Rows:
             return False
         return self.over_block(value.size())
 
+    def _blocks(self, shape: Sequence[object]) -> set[int | None]:
+        """The block ids (None for a non-block dim) of ``shape``'s
+        non-singleton dims, treating fixed size-1 tiles (other than
+        ``self.block`` itself) as size-1 dims."""
+        return {
+            b
+            for s in shape
+            if s != 1
+            and (
+                (b := block_id_of(s)) is None or b == self.block or _static_tile(b) != 1
+            )
+        }
+
     def over_block(self, shape: Sequence[object]) -> bool:
         """Whether ``shape`` lies over the block (and batch and size-1
         dims): one element per row, which a line holds."""
-        dims = {block_id_of(s) for s in shape if s != 1}
+        dims = self._blocks(shape)
         return self.block in dims and dims <= {self.block, *self.batch}
 
     def recomputed(self, node: Node) -> bool:
@@ -207,7 +222,7 @@ class _Rows:
         val = node.meta.get("val")
         if not isinstance(val, torch.Tensor) or val.ndim == 0:
             return self.groups[0].recomputable(node)
-        dims = {block_id_of(s) for s in val.size() if s != 1}
+        dims = self._blocks(val.size())
         return (
             dims <= {self.block, *self.batch}
             and self.groups[0].recomputable(node)
@@ -1065,6 +1080,7 @@ def emit_line_reduce(
     combine = FAST_COMBINE[op] if fast else COMBINE[op]
     atom = state_atom(state)
     element = atom.element(root_arg.id)
+    fv_type = frag_acc_type(state, root)
     for r in range(rows):
         lines = [
             f"{pad}{{",
@@ -1092,12 +1108,12 @@ def emit_line_reduce(
             if rounded:
                 lines += [
                     f"{inner}    if (_e_m < {block_m} && _e_n < {block_n}) {{",
-                    f"{inner}        float _fv = {element};",
+                    f"{inner}        {fv_type} _fv = {element};",
                     *("    " + b for b in body),
                     f"{inner}    }}",
                 ]
             else:
-                lines += [f"{inner}    float _fv = {element};", *body]
+                lines += [f"{inner}    {fv_type} _fv = {element};", *body]
             lines.append(f"{inner}}}")
         state.line_acc = saved
         tie = (FAST_LANE_COMBINE if fast else LANE_COMBINE).get(op)

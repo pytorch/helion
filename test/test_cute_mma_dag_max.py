@@ -41,6 +41,17 @@ def _maxima(
     return out, scalar_out
 
 
+def _row_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, n = a.size(0), hl.specialize(b.size(1))
+    out = torch.empty([m], dtype=torch.float32, device=a.device)
+    for tm in hl.tile(m):
+        value = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(a.size(1)):
+            value = hl.dot(a[tm, tk], b[tk, :], acc=value)
+        out[tm] = torch.sum(value, dim=1)
+    return out
+
+
 def _running_max(a: torch.Tensor, b: torch.Tensor, initial: float) -> torch.Tensor:
     m, steps = a.size(0), b.size(0)
     hl.specialize(a.size(1))
@@ -102,10 +113,17 @@ def _render(
 
 
 @pytest.mark.parametrize("mode", ["warp", "tcgen05"])
-@pytest.mark.parametrize(("axis", "scalar"), [(0, False), (1, False), (1, True)])
-def test_fragment_and_vector_maxima(mode: str, axis: int, scalar: bool) -> None:
+@pytest.mark.parametrize(
+    ("axis", "scalar", "k_major"),
+    [(0, False, False), (1, False, False), (1, True, False), (1, False, True)],
+)
+def test_fragment_and_vector_maxima(
+    mode: str, axis: int, scalar: bool, k_major: bool
+) -> None:
     a = torch.empty((64, 64), dtype=torch.bfloat16)
     b = torch.empty((64, 64), dtype=torch.bfloat16)
+    if k_major:
+        b = b.T
     program, source = _render(
         _maxima, (a, b, hl.constexpr(axis), hl.constexpr(scalar)), mode, [64, 32]
     )
@@ -120,6 +138,17 @@ def test_fragment_and_vector_maxima(mode: str, axis: int, scalar: bool) -> None:
         assert (".octet_max(" if axis == 0 else ".lane_group_max(") in source
     elif axis == 0 or scalar:
         assert ".lane_group_max(" in source
+
+
+@pytest.mark.parametrize("mode", ["warp", "tcgen05"])
+@pytest.mark.parametrize("k_major", [False, True])
+def test_full_width_dot_row_sum_keeps_mma_dag(mode: str, k_major: bool) -> None:
+    a = torch.empty((64, 64), dtype=torch.bfloat16)
+    b = torch.empty((64, 64), dtype=a.dtype)
+    program, _ = _render(_row_sum, (a, b.T if k_major else b), mode, [64, 32])
+    (reduction,) = program.reduces
+    assert reduction.kind == "sum"
+    assert reduction.orient == "rows"
 
 
 @pytest.mark.parametrize("mode", ["warp", "tcgen05"])

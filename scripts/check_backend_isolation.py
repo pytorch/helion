@@ -75,7 +75,7 @@ ALLOWLIST: dict[str, dict[str, int]] = {
         "type_import": 1,
     },
     "helion/_compiler/metal/reduction.py": {
-        "import": 2,
+        "import": 1,
     },
     "helion/_compiler/metal/row_reduction_heuristic.py": {
         "import": 1,
@@ -98,7 +98,7 @@ ALLOWLIST: dict[str, dict[str, int]] = {
     },
     "helion/autotuner/config_spec.py": {
         "import": 3,
-        "type_import": 9,
+        "type_import": 8,
     },
     "helion/autotuner/heuristic_generator.py": {
         "import": 1,

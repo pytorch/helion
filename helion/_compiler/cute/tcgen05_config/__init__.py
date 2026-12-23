@@ -297,6 +297,9 @@ class CuteTcgen05Config:
         # kernel's K-loop carries two contractions sharing A lowered into one
         # ``2 * block_n``-wide tcgen05 UMMA; 1 otherwise.
         self.dual_b_count: int = 1
+        # A pair A0 @ B, A1 @ B shares B.T in the stacked orientation.
+        # Its program grid is (N, M) unless swap-AB cancels the transpose.
+        self.dual_b_shared_rhs: bool = False
         self.dual_b_has_preact: bool = False
         self.dual_b_preact_dtype_bytes: int = 0
         self.dual_b_interleaved_only: bool = False
@@ -386,12 +389,11 @@ class CuteTcgen05Config:
         # False when an exact-shape rank-2 or rank-3 auxiliary operand of the
         # analyzed store chains fails the aux TMA proof (a 16-byte base and outer
         # strides, a contiguous last axis: ``cute_mma``
-        # ``_tcgen05_tma_aux_tensor_is_legal``). The staged aux modes
-        # (``tma`` / ``epi_tma``) bulk-load those operands through a
-        # row-major TensorMap and codegen refuses them otherwise, so the
-        # search surface, the seeds and the normalizer mirror the proof.
-        # Decided beside ``matmul_operands_tma_provable``.
+        # ``_tcgen05_tma_aux_tensor_is_legal``). The epilogue also accepts
+        # a single aligned column-major matrix when its type and layout
+        # match the output (``facts.column_major_epi_tma``).
         self.exact_aux_tma_provable: bool = True
+        self.column_major_aux_dtype: torch.dtype | None = None
         self.exact_aux_tma_failure_is_rank2_bool_only: bool = False
         # Every MMA store's destination is exactly the GEMM's (M, N)
         # (``host_function_matmul_output_matches_extents``): the persistent

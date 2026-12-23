@@ -75,6 +75,7 @@ from helion._compiler.cute.tcgen05_constants import (
 )
 from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import default_cute_mma_support
+from helion._testing import import_example
 from helion._testing import patch_cute_mma_support
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
@@ -100,11 +101,14 @@ from helion._testing.cute_dense_tcgen05 import scaled_mm_into
 from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
 from helion._testing.cute_dense_tcgen05 import unsupported_epilogue_mm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion._testing.cute_inductor_epilogues import masked_residual_mm_into
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.llm.configs import validate_sparse_config_shape
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
+from helion.runtime.cute.plan_facts import tcgen05_static_tensor_maps
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -2686,6 +2690,7 @@ def test_batched_multicast_pairs_physical_n_tiles() -> None:
     assert paired.block_sizes == [1, 256, 256, 64]
     code = bound.to_code(paired)
     assert "_helion_cute_cluster_shape = (2, 2, 1)" in code
+    assert "cache_policy=" not in code
     implicit = paired.config.copy()
     implicit.pop("l2_groupings")
     assert bound.to_code(helion.Config.from_dict(implicit)) == code
@@ -2699,6 +2704,55 @@ def test_batched_multicast_pairs_physical_n_tiles() -> None:
         target = other.config_spec._cute_tcgen05_config
         assert facts._dense_aligned_n_plan(target, options[1].config) is not None
         assert facts._dense_aligned_n_plan(target, paired.config) is None
+
+
+def test_batch_broadcast_preserves_the_joint_search_space() -> None:
+    bmm = import_example("bmm").bmm
+    a = torch.empty(4, 256, 256, dtype=torch.bfloat16)
+    b = torch.empty(4, 256, 128, dtype=torch.bfloat16)
+    baseline = bmm._bind_isolated((a, b)).config_spec.structural_fingerprint()
+    assert "load_eviction_policies" in {field[0] for field in baseline}
+    for args in ((a, b[:1].expand_as(b)), (a[:1].expand_as(a), b)):
+        assert bmm._bind_isolated(args).config_spec.structural_fingerprint() == baseline
+
+
+def test_batched_tma_cache_hints_follow_the_load_slots() -> None:
+    bound = bind_bmm((16, 512, 768, 1024), torch.bfloat16)
+    spec = bound.config_spec
+    key = "load_eviction_policies"
+    with bound.env:
+        search = ConfigGeneration(spec)
+        pair = next(
+            cfg
+            for _, cfg in search.seed_flat_config_pairs()
+            if cfg.get("tcgen05_tile_n") == 192 and cfg.get("tcgen05_cluster_n") == 2
+        )
+        menu = next(d.values for d in spec.iter_search_dimensions() if d.name == key)
+    choices = [[], ["streaming", ""], ["", "streaming"], ["streaming", "streaming"]]
+    assert menu == choices
+    # The LLM may repeat the normalized form of the empty choice.
+    for policies in [*choices, ["", ""]]:
+        requested = helion.Config.from_dict(pair.config | {key: policies})
+        with bound.env:
+            validate_sparse_config_shape({key: policies}, config_spec=spec)
+            config = search.unflatten(search.flatten(requested))
+            assert spec.search_proposal(requested, {})[0] == config
+        if not any(policies):
+            assert key not in config.config
+            continue
+        assert config.get(key) == policies
+        code = bound.to_code(config)
+        for operand, policy in zip("ab", policies, strict=True):
+            loads = [
+                line
+                for line in code.splitlines()
+                if f"cute.copy(tma_atom_{operand}," in line
+            ]
+            assert loads
+            for line in loads:
+                assert ("cache_policy=_cute_tma_l2_evict_first()" in line) == bool(
+                    policy
+                )
 
 
 def test_a_compute_bound_batch_keeps_its_default() -> None:
@@ -3570,16 +3624,21 @@ def test_a_transposed_double_edge_off_the_pairs_keeps_the_model_neutral() -> Non
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _residual_mm(
-    a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor
+    a: torch.Tensor,
+    b: torch.Tensor,
+    residual: torch.Tensor,
+    scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """A residual of the output's shape added to the FP32 accumulator."""
     m, k = a.shape
     n = b.shape[1]
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    out = torch.empty_like(residual, dtype=a.dtype)
     for rows, cols in hl.tile((m, n)):
         acc = hl.zeros((rows, cols), dtype=torch.float32)
         for inner in hl.tile(k):
             acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        if scale is not None:
+            acc = acc * scale[rows, cols]
         out[rows, cols] = (acc + residual[rows, cols].to(torch.float32)).to(out.dtype)
     return out
 
@@ -3633,6 +3692,119 @@ def test_additive_epilogues_take_the_aligned_pair(kind):
         bound.to_code(
             aligned_n_bf16_config(**{**config.config, "tcgen05_ab_stages": 7})
         )
+
+
+def test_column_major_residual_ring_matches_the_output_layout() -> None:
+    a, b, _out = _empty_bf16_mm_args(512, 768, 512)
+    r = torch.empty((768, 512), dtype=torch.bfloat16).T
+    bound = _residual_mm._bind_isolated((a.T, b, r))
+    state = bound.config_spec._cute_tcgen05_config
+    assert surface.epi_tma_search_enabled(state)
+    assert not surface._aux_tma_search_enabled(state)
+    assert any(
+        cfg.get("tcgen05_aux_load_mode") == "epi_tma"
+        for cfg, _ in facts._dense_aligned_n_proved_plans(state, 224, block_m=256)
+    )
+    assert all(
+        cfg.get("tcgen05_aux_load_mode") != "epi_tma"
+        for cfg, _ in facts._dense_aligned_n_proved_plans(state, 224, block_m=512)
+    )
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224, tcgen05_ab_stages=4, tcgen05_aux_load_mode="epi_tma"
+    )
+    code = bound.to_code(config)
+    aux, _ab, dest = wrapper_plans(code)
+    assert aux["kind"] == "tcgen05_aux_tma"
+    assert aux["c_column_major"] and dest["d_column_major"]
+    (tensor_map,) = tcgen05_static_tensor_maps(aux)
+    assert tensor_map.contiguous == 0
+    assert (
+        "make_smem_layout_epi(cutlass.BFloat16, cutlass.utils.layout.LayoutEnum.COL_MAJOR"
+        in code
+    )
+    assert "get_smem_store_op(cutlass.utils.layout.LayoutEnum.COL_MAJOR" in code
+    # A per-row scale is an additional guarded read on a clipped tile.
+    scale = torch.empty(512, 1, dtype=torch.float32).expand_as(r)
+    scaled = _residual_mm._bind_isolated((a.T, b, r, scale))
+    assert not surface.epi_tma_search_enabled(scaled.config_spec._cute_tcgen05_config)
+    with pytest.raises(InvalidConfig, match="only epilogue step"):
+        scaled.to_code(config)
+    # Keep the contiguous axis but lose the required 16-byte outer stride.
+    padded = torch.empty((768, 513), dtype=torch.bfloat16)[:, :512].T
+    other = _residual_mm._bind_isolated((a.T, b, padded))
+    assert not surface.epi_tma_search_enabled(other.config_spec._cute_tcgen05_config)
+    with pytest.raises(InvalidConfig, match="TMA-legal auxiliary"):
+        other.to_code(config)
+
+
+@pytest.mark.parametrize("column_major", [False, True])
+def test_clipped_epi_tma_repairs_placement_without_losing_the_ring(
+    column_major: bool,
+) -> None:
+    a, b, out = _empty_bf16_mm_args(512, 768, 512)
+    r = torch.empty(768, 512, dtype=a.dtype).T if column_major else out
+    bound = _residual_mm._bind_isolated((a, b, r))
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=4,
+        tcgen05_aux_load_mode="epi_tma",
+        tcgen05_aux_load_placement="pre_acc_wait",
+    )
+    with pytest.raises(InvalidConfig, match="post_acc_wait"):
+        bound._normalized_config_copy(config)
+    sample = dict(config.config)
+    with bound.env:
+        bound.config_spec.normalize(sample, _fix_invalid=True)
+    assert sample["tcgen05_aux_load_mode"] == "epi_tma"
+    assert sample["tcgen05_aux_load_placement"] == "post_acc_wait"
+    assert "tcgen05_aux_smem_layout_0 = " in bound.to_code(
+        helion.Config.from_dict(sample)
+    )
+
+
+def test_clipped_masked_residual_keeps_pre_acc_wait() -> None:
+    # The mask stays on a direct load. Edge tiles take their own store
+    # path, so the full tiles can prefetch ahead of the accumulator wait.
+    a, b, out = _empty_bf16_mm_args(512, 768, 512)
+    mask = torch.empty_like(out, dtype=torch.bool)
+    bound = masked_residual_mm_into._bind_isolated(
+        (a, b, mask, torch.empty_like(out), out)
+    )
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=4,
+        tcgen05_aux_load_mode="epi_tma",
+        tcgen05_aux_load_placement="pre_acc_wait",
+    )
+    assert "tcgen05_full_tile =" in bound.to_code(config)
+    sample = dict(config.config)
+    with bound.env:
+        bound.config_spec.normalize(sample, _fix_invalid=True)
+    assert sample["tcgen05_tile_n"] == 224
+    assert sample["tcgen05_aux_load_mode"] == "epi_tma"
+    assert sample["tcgen05_aux_load_placement"] == "pre_acc_wait"
+
+
+def test_clipped_bias_and_residual_require_post_acc_wait() -> None:
+    a, b, out = _empty_bf16_mm_args(512, 768, 512)
+    bias = torch.empty(768, dtype=a.dtype)
+    bound = bias_residual_mm_into._bind_isolated(
+        (a, b, bias, torch.empty_like(out), out)
+    )
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224,
+        tcgen05_ab_stages=4,
+        tcgen05_aux_load_mode="epi_tma",
+        tcgen05_aux_load_placement="pre_acc_wait",
+    )
+    with pytest.raises(InvalidConfig, match="post_acc_wait"):
+        bound._normalized_config_copy(config)
+    sample = dict(config.config)
+    with bound.env:
+        bound.config_spec.normalize(sample, _fix_invalid=True)
+    assert sample["tcgen05_aux_load_mode"] == "epi_tma"
+    assert sample["tcgen05_aux_load_placement"] == "post_acc_wait"
+    assert "tcgen05_full_tile =" not in bound.to_code(helion.Config.from_dict(sample))
 
 
 def test_epi_tma_residual_ring_is_priced_at_the_physical_width():

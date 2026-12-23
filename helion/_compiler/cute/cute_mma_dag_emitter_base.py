@@ -1006,15 +1006,6 @@ class _IndexEvaluator(_Evaluator):
         return self.emitter.typed(ast.unparse(result), node.meta["val"].dtype)
 
 
-def _load_args(address: str, pred: str | None, readonly: bool) -> str:
-    """The argument list of a per-lane global load: the address, the Int32
-    predicate of a ``*_pred`` form, or ``nc=True`` for the read-only
-    (``ld.global.nc``) form of an unpredicated load."""
-    if pred is not None:
-        return f"{address}, {pred}"
-    return f"{address}, nc=True" if readonly else address
-
-
 def _reduce_combine(kind: str, lhs: str, rhs: str) -> str:
     """One fp32 reduction step, preserving ``amax``'s NaN propagation."""
     if kind == "sum":
@@ -1625,11 +1616,25 @@ class MmaDagEmitterBase:
         return "cutlass.Int32(0)" if dtype == torch.int32 else "cutlass.Float32(0.0)"
 
     def readonly(self, access: Access) -> bool:
-        """Whether no store of the program writes the tensor ``access`` reads:
-        its loads may take the read-only (``ld.global.nc``) path, which is
-        coherent across launches and 3-4 % faster on the side loads of the
-        state recurrences (fwd_h at s1 shapes: 2.69 against 2.79 us)."""
+        """Whether no store of this program writes the tensor the access reads."""
         return _storage(access) not in self.stored_storages
+
+    def _load_args(self, address: str, pred: str | None, readonly: bool) -> str:
+        """A predicated load takes an Int32 predicate. An unpredicated load
+        may use ld.global.nc only if the input is immutable from grid launch,
+        including the time before a dependent grid waits for its producer.
+
+        Keep the read-only path for stream-ordered launches. An earlier
+        fwd_h measurement at s1 shapes took 2.69 us with read-only side
+        loads and 2.79 us with ordinary loads (1.04x speedup).
+        """
+        from .pdl_ops import pdl_allows_noncoherent_loads
+
+        if pred is not None:
+            return f"{address}, {pred}"
+        if readonly and pdl_allows_noncoherent_loads(self.df.config):
+            return f"{address}, nc=True"
+        return address
 
     def scalar_load(
         self,
@@ -1641,14 +1646,13 @@ class MmaDagEmitterBase:
     ) -> str:
         """One element widened to fp32 or int32, zero under a false predicate.
 
-        Floating and int32 loads use the read-only form when ``readonly``
-        and unpredicated. Byte loads always use their predicated integer row.
+        Byte loads always use their predicated integer row.
         """
         if dtype in (torch.int8, torch.uint8):
             op = "ldg_s8_pred" if dtype == torch.int8 else "ldg_u8_pred"
             return f"{_RUNTIME}.{op}({address}, {pred or 'cutlass.Int32(1)'})"
         suffix = "" if pred is None else "_pred"
-        args = _load_args(address, pred, readonly)
+        args = self._load_args(address, pred, readonly)
         if dtype == torch.float32:
             return f"{_RUNTIME}.ldg_f32{suffix}({args})"
         if dtype == torch.int32:
@@ -1675,7 +1679,7 @@ class MmaDagEmitterBase:
         its address where it does not follow the first (``pair_hi_address``)."""
         lo, hi = self.df.new_var("md_lo"), self.df.new_var("md_hi")
         suffix = "" if pred is None else "_pred"
-        args = _load_args(address, pred, readonly)
+        args = self._load_args(address, pred, readonly)
         # A byte pair must read exactly two bytes, including at an odd base;
         # an int32 pair loads as two integer words.
         if not paired or dtype in (torch.int8, torch.uint8, torch.int32):

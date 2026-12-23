@@ -2603,7 +2603,11 @@ def _block_admits(state: CuteTcgen05Config, axis: int, size: int) -> bool:
     indices = facts._matmul_block_indices(state)
     if indices is None:
         return True
-    spec = state.config_spec.block_sizes[indices[axis]]
+    return _block_index_admits(state, indices[axis], size)
+
+
+def _block_index_admits(state: CuteTcgen05Config, index: int, size: int) -> bool:
+    spec = state.config_spec.block_sizes[index]
     fragment = spec._fragment(state.config_spec)
     return spec.min_size <= size and fragment.low <= size <= fragment.high
 
@@ -9747,6 +9751,25 @@ def _is_validated_cluster_m2_full_tile_search_candidate(
     return cluster_m2_bk_is_valid(bk, constraints)
 
 
+def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -> None:
+    # With b[t, :], N is fixed and the full (M, N, K) view is read-only.
+    # M can still be tuned. A one-CTA [512, 64] sample takes a scalar
+    # dot_product_0 loop over K instead of the [128, 64] tile's cute.gemm.
+    if not state.staged_epilogue or state.cp_async_a_provable:
+        return
+    specs = facts._matmul_axis_specs(state)
+    blocks = config.get("block_sizes")
+    if specs is None or not isinstance(blocks, list):
+        return
+    mi = specs[0][0]
+    if mi is None or mi >= len(blocks):
+        return
+    bm = blocks[mi]
+    limit = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    if type(bm) is int and bm > limit and _block_index_admits(state, mi, limit):
+        blocks[mi] = limit
+
+
 def _fix_cluster_m1_persistent_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -9761,6 +9784,7 @@ def _fix_cluster_m1_persistent_search_config(
         return
     config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
+        _fix_staged_one_cta_m(state, config)
         return
     block_sizes, m_index, n_index, k_index = config_view
     if (
@@ -9982,6 +10006,7 @@ def _fix_cluster_m1_flat_block_m_search_config(
         return
     view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
+        _fix_staged_one_cta_m(state, config)
         return
     block_sizes, m_index, _n_index, _k_index = view
     bm = block_sizes[m_index]
@@ -10124,8 +10149,8 @@ def epi_tma_refusal(
     of the config's blocks (an aligned-N width's clipped last N tile over
     whole carrier tiles included), the default-layout normal TMA-store
     epilogue, no producer warp, the CtaGroup.TWO pair for a clustered
-    config (not its ``bm=128`` tile), a row-major output (rank-2 or batched
-    rank-3) and the plain K loop.
+    config (not its ``bm=128`` tile) and the plain K loop. Column-major
+    outputs require a matching residual on the paired aligned-N tile.
     On a materialized chain the ring renders on every GEMM launch with an
     operand it carries (``chain_launches``), each judged as
     ``region_launch_config`` projects it; its AB ring is priced beside
@@ -10135,7 +10160,16 @@ def epi_tma_refusal(
         return "requires a single-member matmul"
     if not state.exact_shape_aux_kernel_detected:
         return "requires an exact-shape auxiliary operand in the epilogue chain"
-    if not state.exact_aux_tma_provable:
+    dense = state.dense_gemm_facts
+    column_major = facts.column_major_epi_tma(state)
+    if not (state.exact_aux_tma_provable or column_major):
+        if (
+            state.column_major_aux_dtype is not None
+            and dense is not None
+            and dense.output_column_major
+            and not dense.single_residual
+        ):
+            return "requires the column-major residual to be the only epilogue step"
         return TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON
     if region is None and state.materialized_matmul_block_ids:
         # The ring renders on the launches with an operand it carries; a
@@ -10168,7 +10202,10 @@ def epi_tma_refusal(
         return "requires integer tcgen05 block sizes"
     bm, bn, bk = cast("int", bm), cast("int", bn), cast("int", bk)
     stored_bn = _stored_block_n(config, bn)
-    if not facts._static_full_tiles(state, bm=bm, bn=stored_bn, bk=bk, region=region):
+    clipped = not facts._static_full_tiles(
+        state, bm=bm, bn=stored_bn, bk=bk, region=region
+    )
+    if clipped:
         # An aligned-N width over whole carrier tiles clips only the last N
         # tile (4096 = 18 x 224 + 64): every tile takes the clipping TMA
         # store (``cute_mma``'s ``tcgen05_partial_output_tma_store``) and
@@ -10232,8 +10269,26 @@ def epi_tma_refusal(
         if bm not in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M):
             return "is not validated on the bm=128 CtaGroup.TWO epilogue tile"
     pipeline_facts = facts._launch_pipeline_facts(state, region)
-    if pipeline_facts is not None and pipeline_facts.output_column_major:
+    if column_major:
+        if not (
+            cluster_m == 2
+            and bm == TCGEN05_TWO_CTA_BLOCK_M
+            and config.get("tcgen05_cluster_n", 1) == 1
+            and stored_bn != bn
+        ):
+            return "column-major auxiliary loads require a paired aligned-N tile"
+    elif pipeline_facts is not None and pipeline_facts.output_column_major:
         return "requires a row-major output"
+    # The partial-output TMA store refuses reads before the accumulator
+    # wait. A separate edge body permits those reads. Column-major
+    # staging has only been validated after the wait, even for whole tiles.
+    partial_store = (
+        clipped and pipeline_facts is not None and pipeline_facts.epi_tma_can_clip
+    )
+    if (partial_store or column_major) and config.get(
+        TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
+    ) == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT:
+        return "requires post_acc_wait for a partial-output or column-major TMA store"
     if (
         config.get(FANOUT_CONFIG_KEY, "off") not in ("off", "shared")
         or config.get("cute_materialized_operand_schedule", "off") != "off"
@@ -10310,6 +10365,19 @@ def _normalize_epi_tma(
             if config.get(key, 0) != 0:
                 config[key] = 0
     reason = epi_tma_refusal(state, config)
+    if (
+        fix_invalid
+        and reason is not None
+        and config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+        == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+    ):
+        # Keep a sampled ring when placement alone prevents it.
+        after_wait = {
+            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+        }
+        if epi_tma_refusal(state, {**config, **after_wait}) is None:
+            config.update(after_wait)
+            reason = None
     if reason is None:
         limit = smem.epi_tma_ab_stage_limit(state, config)
         ab_stages = config.get("tcgen05_ab_stages", 2)
@@ -13423,6 +13491,19 @@ def normalize_strategy(
         config.get("tcgen05_cluster_m", 1),
         config.get("tcgen05_cluster_n", 1),
     )
+    # A shared-RHS pair walks [N, M] in the program. A multicast cluster
+    # must vary physical N, so its peers share the same A (= B.T) tile.
+    if (
+        state.dual_b_shared_rhs
+        and not state.swap_ab
+        and cluster_shape[1] != 1
+        and config.get("l2_groupings", [1]) != [1]
+    ):
+        # The grouped decoder forms N peers on its second PID axis.
+        # Our second axis is M, so leave the physical cluster walk alone.
+        if not fix_invalid:
+            raise InvalidConfig("shared-RHS multicast requires l2_groupings=[1]")
+        config["l2_groupings"] = [1]
     # The clustered scheduler binds physical M/N dimensions to work-tile
     # coordinates 0/1. Reordering is safe for a single CTA, but clustered
     # scheduling must become block-ID-aware before those coordinates move.

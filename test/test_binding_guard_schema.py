@@ -34,6 +34,7 @@ from helion._testing.binding_observation import (
     observe_compiled_binding as _compile_observer,
 )
 from helion._testing.binding_observation import scalar_additions as _offset
+from helion._testing.binding_observation import tensor_that_dispatches_its_strides
 from helion.autotuner import BooleanFragment
 from helion.autotuner import LocalAutotuneCache
 from helion.autotuner.base_search import BaseSearch
@@ -3810,7 +3811,7 @@ def test_closure_tensors_are_in_the_exact_metadata():
     sized = torch.empty(9)
     sized.size = lambda: torch.Size((3,))
     restrided = _RestridedParameter(torch.empty(11))
-    dispatched = _tensor_that_dispatches_its_strides(13)
+    dispatched = tensor_that_dispatches_its_strides(13)
     assert _input_tensor_metadata(
         (
             y,
@@ -3841,29 +3842,6 @@ class _Derived(torch.Tensor):
 class _RestridedParameter(torch.nn.Parameter):
     def stride(self, *args):
         return (2,)
-
-
-class _DispatchesItsStrides(torch.Tensor):
-    @classmethod
-    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
-        return (1,)
-
-
-def _tensor_that_dispatches_its_strides(elements):
-    """A tensor of the class ``torch.Tensor`` that asks Python for its
-    strides: made of a class with a ``__torch_dispatch__`` and strides of
-    its own, and assigned the class ``torch.Tensor`` afterwards, it keeps
-    the dispatch key of the tensor that it was made as.  Asked for its
-    strides it calls a torch dispatch mode, and raises where none is on
-    the stack."""
-    tensor = torch.Tensor._make_wrapper_subclass(
-        _DispatchesItsStrides,
-        (elements,),
-        dtype=torch.float32,
-        dispatch_sizes_strides_policy="strides",
-    )
-    tensor.__class__ = torch.Tensor
-    return tensor
 
 
 def _sparse_csr():
@@ -4040,10 +4018,13 @@ def test_exact_metadata_runs_no_code_of_a_captured_tensor(route):
     elif route == "metaclass":
         captured = torch.zeros(4).as_subclass(Posing)
     elif route == "dispatch_key":
-        captured = _tensor_that_dispatches_its_strides(4)
+        captured = tensor_that_dispatches_its_strides(4)
     else:
         captured = torch.zeros(4)
         if route == "instance_attribute":
+            # A non-contiguous view would need its strides for the width
+            # key of a tensor argument, but it is in a closure here.
+            captured = torch.zeros(8)[::2]
 
             def own_stride(*args):
                 ask("stride")
@@ -4287,6 +4268,51 @@ def test_exact_input_metadata_does_not_ask_a_torch_mode_for_a_captured_tensor():
         ((("sequence", tuple, 0),), (64, 512), (512, 1)),
         ((("sequence", tuple, 1), ("closure", 0)), (384,), (1,)),
     )
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_index_width_of_a_dataclass_field():
+    @helion.kernel(static_shapes=False, index_dtype=None)
+    def copy_field(out, holder):
+        for tile in hl.tile(out.size(0)):
+            out[tile] = holder.a[0][tile]
+
+    meta = torch.device("meta")
+    out = torch.empty(5, device=meta)
+    near = _DataclassPair([torch.empty_like(out)], 0)
+    far = _DataclassPair([torch.empty_strided((5,), (2**29,), device=meta)], 0)
+    with cpu_render_target():
+        assert copy_field.bind((out, near)).env.index_dtype == torch.int32
+        assert copy_field.bind((out, far)).env.index_dtype == torch.int64
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_index_width_of_an_argument_keyed_while_reading_a_closure():
+    # The inner call takes wide as an argument. Only the captured
+    # tensor that calls it may omit the stride check.
+    inner = helion.kernel(_ordinary.fn, static_shapes=False)
+    outer = helion.kernel(_add_one_beside_a_function_and_flag, static_shapes=False)
+    meta = torch.device("meta")
+    wide = torch.empty_strided((4,), (2**30,), device=meta)
+    keys = []
+
+    class Reenter(torch.Tensor):
+        def size(self, *args):
+            keys.append(inner.specialization_key((wide,)))
+            return super().size(*args)
+
+    captured = torch.empty(4).as_subclass(Reenter)
+
+    def unused():
+        return captured
+
+    with cpu_render_target():
+        expected = inner.specialization_key((wide,))
+        assert expected != inner.specialization_key((torch.empty(4, device=meta),))
+        outer.specialization_key((torch.empty(8), unused))
+        assert keys and all(key == expected for key in keys)
 
 
 @onlyBackends(["triton", "cute"])

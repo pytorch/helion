@@ -164,13 +164,15 @@ SIMDGROUP = "_frag_sg"
 SPLIT_BUFFER = "_frag_split"
 
 
-def is_additive_fold(fold: MppGroup) -> bool:
+def is_additive_fold(fold: MppGroup, *, allow_float_bits: bool = False) -> bool:
     """Whether ``fold``'s loop carry is updated purely additively
     (``acc = acc + term`` or ``acc = acc - term`` with ``term`` independent of
     ``acc`` and no non-unit ``alpha`` scaling the carry), starting from a
     constant fill in float32, so SIMD groups can split its K loop and sum
     their partial accumulators at the end."""
-    if fold.bits_of is not None:
+    if fold.bits_of is not None and not (
+        allow_float_bits and fold.bits_of == torch.float32
+    ):
         return False
     assert fold.upd is not None
     placeholder, new = fold.upd.args[0], fold.upd.args[1]
@@ -261,7 +263,11 @@ def split_refusal(
     loops: dict[Node, list[tuple[MppGroup, Node]]] = {}
     for group in plan.by_matmul.values():
         if not group.levels:
-            if allow_folded and group.fold is not None and is_additive_fold(group.fold):
+            if (
+                allow_folded
+                and group.fold is not None
+                and is_additive_fold(group.fold, allow_float_bits=True)
+            ):
                 fold = group.fold
                 assert fold.upd is not None
                 loops.setdefault(fold.levels[0].owner, []).append((fold, fold.upd))

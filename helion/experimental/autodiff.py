@@ -713,7 +713,7 @@ class GraphAnalyzer:
         Args are ``(combine_graph_id, input, dim, reverse, ...)``. When the
         combine helper is a single ``add`` it is a cumulative sum →
         ``aten.cumsum`` (whose backward is a reverse cumsum that Helion can
-        codegen via ``flip``+``cumsum``). Other combiners (``mul``=cumprod,
+        codegen via ``hl.cumsum(..., reverse=True)``). Other combiners (``mul``=cumprod,
         ``maximum``=cummax, …) and reverse scans are not yet supported.
         """
         graph_id = node.args[0]
@@ -730,15 +730,18 @@ class GraphAnalyzer:
         if reverse:
             raise exc.AutodiffNotSupported("reverse associative_scan not supported")
         helper = self.all_graphs[graph_id]
-        combine_ops = [
-            getattr(n.target, "_opname", None) or getattr(n.target, "__name__", "")
-            for n in helper.graph.nodes
-            if n.op == "call_function"
-        ]
-        if combine_ops != ["add"]:
+        calls = [n for n in helper.graph.nodes if n.op == "call_function"]
+        operands = list(helper.graph.find_nodes(op="placeholder"))
+        if not (
+            len(calls) == 1
+            and len(operands) == 2
+            and calls[0].target in (operator.add, torch.add, torch.ops.aten.add.Tensor)
+            and not calls[0].kwargs
+            and sorted(map(id, calls[0].args)) == sorted(map(id, operands))
+            and helper.graph.output_node().args[0] is calls[0]
+        ):
             raise exc.AutodiffNotSupported(
-                f"associative_scan with combine {combine_ops} is not supported "
-                "(only cumulative sum / add is differentiable here)"
+                "associative_scan requires a cumulative sum of both operands"
             )
         new_node = compute_graph.call_function(
             torch.ops.aten.cumsum.default, (node_map[input_node], dim)
@@ -1917,7 +1920,7 @@ def _render_arg(arg: object, var_map: dict) -> str:
     return repr(arg)
 
 
-def _render_op(node: torch.fx.Node, var_map: dict) -> str:
+def _render_op(node: torch.fx.Node, var_map: dict, *, host: bool = False) -> str:
     """Render a backward FX call_function node to a Helion-source RHS
     expression, resolving operands via ``var_map``. The single generic op
     renderer used by both the top-level backward walker and the combine_fn
@@ -1970,6 +1973,12 @@ def _render_op(node: torch.fx.Node, var_map: dict) -> str:
         return f"{args_r[0]}.contiguous()"
     kwargs = _strip_unsupported_kwargs(op_name, dict(node.kwargs))
     kwargs_r = [f"{k}={_render_arg(v, var_map)}" for k, v in kwargs.items()]
+    if target is _reverse_cumsum:
+        if host:
+            value, dim = args_r
+            scan = ", ".join([f"torch.flip({value}, [{dim}])", dim, *kwargs_r])
+            return f"torch.flip(torch.cumsum({scan}), [{dim}])"
+        return f"hl.cumsum({', '.join(args_r + kwargs_r)}, reverse=True)"
     # _to_copy / convert_element_type → tensor.to(dtype); dtype may be in args
     # (AOT bw graphs) or kwargs. With no dtype, alias the input.
     if op_name in ("_to_copy", "convert_element_type"):
@@ -2135,13 +2144,9 @@ def _convert_scan_op_bw_to_helion(
     def render(arg: object) -> str:
         return _render_arg(arg, node_to_var)
 
-    def render_op(node: torch.fx.Node) -> str:
-        return _render_op(node, node_to_var)
-
     grad_buffer_names: list[str] = [f"grad_{nm}" for nm in kernel_input_names]
 
     indent = "    "
-    device_loop_count = [0]
     # host_lines: kernel-host code emitted before the device wrapper.
     # body: device-wrapper interior (one or more scan loops).
     # post_lines: kernel-host code emitted after the wrapper, operating
@@ -2289,8 +2294,16 @@ def _convert_scan_op_bw_to_helion(
                     carry_output_nodes.add(u)
 
     device_nodes: set[torch.fx.Node] = set()
+    device_loop_count = 0
     for n in backward_graph.nodes:
         if n.op == "call_function" and n.target is _scan_op:
+            # Placement of inter-scan expressions depends on the final
+            # loop count. Single-block scans inline into their caller.
+            xs = n.args[2]
+            assert isinstance(xs, (list, tuple)) and isinstance(xs[0], Node)
+            first = xs[0].meta.get("val")
+            if isinstance(first, torch.Tensor) and first.ndim and first.shape[0] != 1:
+                device_loop_count += 1
             device_nodes.add(n)
             for u in n.users:
                 if u.op == "call_function" and u.target is operator.getitem:
@@ -2496,7 +2509,6 @@ def _convert_scan_op_bw_to_helion(
                 )
                 inner = indent + "    "
                 scan_idx_expr = f"{tile_var}.id"
-                device_loop_count[0] += 1
 
             xs_slice_vars: list[str] = []
             for x_node, _, inner_shape in xs_origins:
@@ -2734,7 +2746,15 @@ def _convert_scan_op_bw_to_helion(
                 target_list = post_lines_inside
             else:
                 target_list = post_lines
-        target_list.append(f"{indent}{v} = {render_op(n)}")
+        # Only multiple device loops place post_lines_inside in a wrapper.
+        host = (
+            target_list is host_lines
+            or target_list is post_lines
+            or (target_list is body and device_loop_count == 1)
+            or (target_list is post_lines_inside and device_loop_count <= 1)
+        )
+        rhs = _render_op(n, node_to_var, host=host)
+        target_list.append(f"{indent}{v} = {rhs}")
         # Restore original var names so subsequent host-scope nodes
         # don't reference wrapper-scoped loaded_* variables.
         if n in device_nodes and saved_vars:
@@ -2791,7 +2811,7 @@ def _convert_scan_op_bw_to_helion(
     src_lines.extend(host_lines)
     # Helion requires exactly one top-level device loop; wrap the body in
     # a 1-iter outer loop when zero or more than one loop was emitted.
-    if device_loop_count[0] == 0:
+    if device_loop_count == 0:
         # Inline path (all scans had n_blocks==1): body was emitted without
         # any tile loop.  Add a 1-iter wrapper to satisfy Helion's device-loop
         # requirement, but keep post_lines_inside at the host level so that
@@ -2801,7 +2821,7 @@ def _convert_scan_op_bw_to_helion(
             src_lines.append(indent + line)
         src_lines.extend(post_lines_inside)
         src_lines.extend(post_lines)
-    elif device_loop_count[0] != 1:
+    elif device_loop_count != 1:
         # Multiple scan loops: wrap everything together.
         src_lines.append(f"{indent}for _outer in hl.tile(1, block_size=1):")
         for line in body:
@@ -2846,16 +2866,18 @@ def _rewrite_convert_element_type(graph: torch.fx.Graph) -> None:
             graph.erase_node(node)
 
 
-def _rewrite_reverse_cumsum(graph: torch.fx.Graph) -> bool:
-    """Rewrite cumsum's backward ``rev(cumsum(rev(g, [d]), d), [d])`` into the
-    flip-free algebraic form ``g.sum(d, keepdim=True) - cumsum(g, d) + g``.
+def _reverse_cumsum(
+    g: torch.Tensor, dim: int, *, dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    """Executable FX counterpart of the backward kernel's reverse scan."""
+    return g.flip([dim]).cumsum(dim, dtype=dtype).flip([dim])
 
-    AOT differentiates ``aten.cumsum`` using ``prims.rev`` (reverse-scan), but
-    Helion's ``flip`` is unreliable in tiled kernels, so the flip-based form
-    produces wrong gradients. The identity ``sum_{i>=j} g_i = total - sum_{i<j}
-    g_i = total - cumsum(g)_j + g_j`` uses only cumsum/sum/sub/add (all
-    correctly supported), giving the correct reverse cumulative sum. Fires only
-    on the exact rev∘cumsum∘rev pattern, so other kernels are unaffected.
+
+def _rewrite_reverse_cumsum(graph: torch.fx.Graph) -> bool:
+    """Fuse AOT's two reversals and cumsum so codegen scans the whole axis.
+
+    Flipping within a tile can reverse the wrong coordinates. Subtracting
+    prefixes from a total also loses small suffixes and spreads NaNs.
     """
     rev = torch.ops.prims.rev.default
     cumsum = torch.ops.aten.cumsum.default
@@ -2877,19 +2899,20 @@ def _rewrite_reverse_cumsum(graph: torch.fx.Graph) -> bool:
             and inner.target is rev
         ):
             continue
+        if not isinstance(dim, int):
+            continue
+        # AOT canonicalizes negative axes for prims.rev but can keep
+        # the original negative dim on aten.cumsum.
+        value = cs.meta.get("val")
+        if dim < 0 and isinstance(value, torch.Tensor):
+            dim += value.ndim
         if outer_dims != [dim] or inner.args[1] != [dim]:
             continue
-        g = inner.args[0]
         with graph.inserting_before(outer):
-            total = graph.call_function(
-                torch.ops.aten.sum.dim_IntList, (g, [dim], True)
+            res = graph.call_function(
+                _reverse_cumsum, (inner.args[0], dim), dict(cs.kwargs)
             )
-            csum = graph.call_function(cumsum, (g, dim))
-            sub = graph.call_function(torch.ops.aten.sub.Tensor, (total, csum))
-            res = graph.call_function(torch.ops.aten.add.Tensor, (sub, g))
-            for nn in (total, csum, sub, res):
-                if outer.meta:
-                    nn.meta = outer.meta.copy()
+            res.meta = outer.meta.copy()
         outer.replace_all_uses_with(res)
         graph.erase_node(outer)
         fired = True
@@ -3271,6 +3294,7 @@ class FXToHelionConverter:
         compute_graph: torch.fx.Graph | None = None,
     ) -> None:
         self.backward_graph = backward_graph
+        self.host_only = False
         self.input_mappings = input_mappings
         self.input_tensors = input_tensors
         self.grad_input_order = [m.tensor_name for m in input_mappings]
@@ -3420,24 +3444,29 @@ class FXToHelionConverter:
         return self.forward_whole_inputs.get(name, 0) > iter_ndim
 
     def _iter_tensor_name(self) -> str:
-        """Name of the input that spans the iteration shape (highest rank).
+        """Prefer a full operand over one broadcast across its tiled axis.
 
-        An input the forward reads whole does not span it unless every input
-        is read whole. Ties go to the first tensor in ``grad_input_order``.
+        An input the forward reads whole does not span the iteration shape
+        unless every input is read whole. Preserve input order when shapes
+        tie or neither covers the other. A matmul's iteration tensor is
+        still the left operand.
         """
         names = [
             name
             for name in self.grad_input_order
             if name not in self.forward_whole_inputs
         ] or self.grad_input_order
-        best: str | None = None
-        best_ndim = -1
+        best = max(names, key=lambda name: len(self.tensor_shapes[name]))
+        if self._has_root_matmul:
+            return best
         for name in names:
-            ndim = len(self.tensor_shapes[name])
-            if ndim > best_ndim:
-                best_ndim = ndim
+            old, new = self.tensor_shapes[best], self.tensor_shapes[name]
+            if (
+                len(old) == len(new)
+                and old != new
+                and all(a == 1 or a == b for a, b in zip(old, new, strict=True))
+            ):
                 best = name
-        assert best is not None
         return best
 
     def _has_reductions(self) -> bool:
@@ -3520,6 +3549,142 @@ class FXToHelionConverter:
             f"reduce to {grad_shape} via dims {all_reduced}; pass an explicit "
             "reduction in the forward kernel"
         )
+
+    @staticmethod
+    def _sum_post_op(node: Node) -> bool:
+        """A scalar or cast operation to perform on a combined gradient."""
+        return (
+            node.target
+            in (
+                torch.ops.prims.convert_element_type.default,
+                torch.ops.aten._to_copy.default,
+            )
+            or (
+                node.target in (torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar)
+                and any(isinstance(arg, (float, int)) for arg in node.args)
+            )
+        ) and len(node.all_input_nodes) == 1
+
+    @staticmethod
+    def _sum_view(node: Node) -> bool:
+        return node.target in (
+            torch.ops.aten.alias.default,
+            torch.ops.aten.view.default,
+            torch.ops.aten.squeeze.dim,
+            torch.ops.aten.unsqueeze.default,
+        )
+
+    def _gradient_sums(self, computations: list[Node]) -> set[Node]:
+        """Sums read only as gradients through views, casts and literal scales."""
+
+        @functools.cache
+        def terminal(node: Node) -> bool:
+            return all(
+                user.op == "output"
+                or (
+                    (self._sum_post_op(user) or self._sum_view(user)) and terminal(user)
+                )
+                for user in node.users
+            )
+
+        return {
+            node
+            for node in computations
+            if node.target
+            in (torch.ops.aten.sum.dim_IntList, torch.ops.aten.sum.default)
+            and terminal(node)
+        }
+
+    def _scan_program_axes(
+        self, computations: list[Node], iter_shape: tuple[int, ...]
+    ) -> set[int]:
+        """Axes a reverse scan and its intermediate reductions need whole.
+
+        Only a sum that flows directly to a gradient (possibly through
+        views or a final cast or scale) can accumulate across programs.
+        An intermediate such as a softmax denominator must see every
+        element before its consumers run.
+        """
+        iter_ndim = len(iter_shape)
+
+        @functools.cache
+        def map_axis(value: Node, dim: int) -> int | None:
+            # Walk back to the tensor whose axes the loader supplies.
+            # Extents alone cannot distinguish a square matrix from its
+            # transpose, including through a pointwise operation.
+            shape = tuple(value.meta["val"].shape)
+            if not shape:
+                return None
+            dim %= len(shape)
+            if shape[dim] == 1:
+                return None
+            if value.target is torch.ops.aten.permute.default:
+                source, order = value.args
+                assert isinstance(source, Node) and isinstance(order, (tuple, list))
+                axis = order[dim]
+                assert isinstance(axis, int)
+                return map_axis(source, axis % len(order))
+            if value.target in (_reverse_cumsum, torch.ops.aten.cumsum.default):
+                source = value.args[0]
+                assert isinstance(source, Node)
+                return map_axis(source, dim)
+            if self._sum_view(value) or value.target is torch.ops.aten.squeeze.dims:
+                source = value.args[0]
+                assert isinstance(source, Node)
+                before = tuple(source.meta["val"].shape)
+                old_dims = [i for i, size in enumerate(before) if size != 1]
+                new_dims = [i for i, size in enumerate(shape) if size != 1]
+                if tuple(before[i] for i in old_dims) == tuple(
+                    shape[i] for i in new_dims
+                ):
+                    return map_axis(source, old_dims[new_dims.index(dim)])
+            if inputs := self._same_shape_tensor_inputs(value, allow_broadcast=True):
+                axes = {map_axis(source, dim) for source in inputs}
+                if len(axes) != 1:
+                    raise exc.AutodiffNotSupported("ambiguous reduction or scan axis")
+                return next(iter(axes))
+            # A single-loop matmul keeps the contraction axis and the
+            # output columns whole, even when they have different widths.
+            if self._has_root_matmul and len(shape) == iter_ndim:
+                return dim
+            if value.op != "placeholder" and shape.count(shape[dim]) > 1:
+                raise exc.AutodiffNotSupported("ambiguous reduction or scan axis")
+            if shape == iter_shape:
+                return dim
+            # Reductions and singleton insertions can change axis positions
+            # without changing rank. Preserve order through those views.
+            dims = [i for i, size in enumerate(shape) if size != 1]
+            extents = tuple(shape[d] for d in dims)
+            for axes in (range(iter_ndim), self._non_reduced_dims):
+                slots = [d for d in axes if iter_shape[d] != 1]
+                if extents == tuple(iter_shape[d] for d in slots):
+                    return slots[dims.index(dim)]
+            if len(extents) >= iter_ndim:
+                raise exc.AutodiffNotSupported("cannot map a reduction or scan axis")
+            return _match_dims(extents, iter_shape)[dims.index(dim)]
+
+        required: set[int] = set()
+        for node in computations:
+            if node.target is _reverse_cumsum:
+                dim = node.args[1]
+                assert isinstance(dim, int)
+                source = node.args[0]
+                assert isinstance(source, Node)
+                if (axis := map_axis(source, dim)) is not None:
+                    required.add(axis)
+            elif getattr(node.target, "_opname", None) in self._REDUCTION_OPS:
+                if node in self._terminal_sums:
+                    continue
+                source = node.args[0]
+                assert isinstance(source, Node)
+                shape = tuple(source.meta["val"].shape)
+                dims, _ = _reduction_dims_and_keepdim(
+                    node, ndim=len(shape), implicit_all=True
+                )
+                for dim in dims:
+                    if (axis := map_axis(source, dim)) is not None:
+                        required.add(axis)
+        return required
 
     def _get_backward_reduce_dims(self, iter_ndim: int) -> list[int]:
         """Reduce dim indices from backward graph reduction ops, normalized
@@ -3652,10 +3817,37 @@ class FXToHelionConverter:
         self._non_reduced_dims = [
             d for d in range(iter_ndim) if d not in self._forward_reduced_dims
         ]
+        has_reverse_scan = any(node.target is _reverse_cumsum for node in computations)
+        self._validate_aliased_expand_counts(computations)
+        self._terminal_sums = self._gradient_sums(computations)
+        if has_reverse_scan:
+            required = self._scan_program_axes(computations, iter_shape)
+            whole = set(self._full_slice_dims) | required
+            if len(whole) == iter_ndim and not self._has_root_matmul:
+                whole = required.union(self._forward_reduced_dims)
+            self._full_slice_dims = sorted(whole)
         self._tiled_dims = [
             d for d in range(iter_ndim) if d not in self._full_slice_dims
         ]
 
+        # A mask or weight read whole by the forward can broadcast
+        # against a transposed scan. Its leading axis need not be the
+        # iteration axis, even when their extents agree.
+        self._whole_inputs = {
+            name
+            for name in self.forward_untiled_inputs
+            if self._has_root_matmul
+            or (
+                has_reverse_scan
+                and name in self.tensor_shapes
+                and len(self.tensor_shapes[name]) == iter_ndim
+                and self.tensor_shapes[name] != iter_shape
+                and any(self.tensor_shapes[name][d] != 1 for d in self._tiled_dims)
+                and all(
+                    d in self._full_slice_dims for d in self.forward_full_slice_dims
+                )
+            )
+        }
         self._needs_broadcast = any(
             len(s) < iter_ndim for s in self.grad_out_shapes
         ) or any(len(self.tensor_shapes[p]) < iter_ndim for p in self.tensor_shapes)
@@ -3666,10 +3858,11 @@ class FXToHelionConverter:
         self._use_reduction_kernel_path = (
             (
                 self._backward_has_reductions
+                or has_reverse_scan
                 or self._has_cumulative_ops()
                 or self._has_root_matmul
             )
-            and iter_ndim >= 2
+            and (iter_ndim >= 2 or has_reverse_scan)
             and len(self._full_slice_dims) > 0
         )
 
@@ -3695,14 +3888,76 @@ class FXToHelionConverter:
                 "over the contraction dimension instead."
             )
 
+        self._scan_products: set[Node] = set()
+        self._host_grads: dict[str, Node] = {}
+        if self._has_root_matmul and has_reverse_scan and output_node is not None:
+            from ..runtime.settings import _get_backend
+
+            # Match the default backend of the generated @helion.kernel().
+            if _get_backend() == "tileir":
+                computations = self._split_scan_products(
+                    computations, output_node, iter_shape
+                )
+
+        self._partial_sum_nodes = self._partial_sums(output_node, iter_shape)
+        self._sum_tails: dict[str, tuple[str, torch.dtype, list[Node]]] = {}
         computation_lines, node_to_var = self._generate_computation(
             computations, placeholders
         )
         output_assignments = self._generate_output_assignments(output_node, node_to_var)
+        # For example, an integer activation has no gradient, leaving
+        # just the shared weight gradient computed in PyTorch.
+        self.host_only = bool(self._host_grads) and not output_assignments
 
         return self._build_source(
             input_params, output_grad_names, computation_lines, output_assignments
         )
+
+    def _split_scan_products(
+        self, computations: list[Node], output: Node, iter_shape: tuple[int, ...]
+    ) -> list[Node]:
+        """Keep a reverse scan and its matmul input out of the same TileIR program.
+
+        On B200, scanning an MMA result can silently restart the scan
+        inside the tile. Compute a row-aligned product once in PyTorch
+        and load its rows in the generated kernel. A weight gradient
+        reduces across rows, so compute that whole gradient in PyTorch.
+        """
+        products: dict[Node, set[Node]] = {}
+        scanned: dict[Node, set[Node]] = {}
+        for node in computations:
+            inputs = node.all_input_nodes
+            products[node] = (
+                {node}
+                if getattr(node.target, "_opname", None) in _MATMUL_OPNAMES
+                else set().union(*(products.get(arg, set()) for arg in inputs))
+            )
+            scanned[node] = (
+                products[node]
+                if node.target is _reverse_cumsum
+                else set().union(*(scanned.get(arg, set()) for arg in inputs))
+            )
+
+        outputs = output.args[0]
+        if not isinstance(outputs, (tuple, list)):
+            outputs = (outputs,)
+        device: set[Node] = set()
+        for name, value in zip(self.grad_input_order, outputs, strict=False):
+            if not isinstance(value, Node):
+                continue
+            contributing = scanned.get(value)
+            if contributing:
+                if self._needs_partial_gradient(name, iter_shape) or any(
+                    tuple(dot.meta["val"].shape) != iter_shape for dot in contributing
+                ):
+                    self._host_grads[f"grad_{name}"] = value
+                    continue
+                self._scan_products.update(contributing)
+            device.add(value)
+        for node in reversed(computations):
+            if node in device and node not in self._scan_products:
+                device.update(node.all_input_nodes)
+        return [node for node in computations if node in device]
 
     def _get_var_name(self, node_name: str) -> str:
         """Map backward graph node name to generated variable name.
@@ -3731,7 +3986,9 @@ class FXToHelionConverter:
         return f"grad_out_{index}"
 
     @staticmethod
-    def _same_shape_tensor_inputs(node: Node) -> tuple[Node, ...] | None:
+    def _same_shape_tensor_inputs(
+        node: Node, *, allow_broadcast: bool = False
+    ) -> tuple[Node, ...] | None:
         target = node.target
         val = node.meta.get("val")
         if (
@@ -3760,6 +4017,17 @@ class FXToHelionConverter:
             if isinstance(arg.meta.get("val"), torch.Tensor)
             and arg.meta["val"].ndim > 0
         ]
+        if allow_broadcast and torch.Tag.pointwise in target.tags:
+            # A broadcast operand need not use the iteration axes. Follow
+            # the full-sized operands through the pointwise operation.
+            return (
+                tuple(
+                    source
+                    for source in tensor_inputs
+                    if source.meta["val"].shape == val.shape
+                )
+                or None
+            )
         if not tensor_inputs or any(
             tuple(source.meta["val"].shape) != tuple(val.shape)
             for source in tensor_inputs
@@ -3922,10 +4190,8 @@ class FXToHelionConverter:
                     # without the None axes of a tiled broadcast load.
                     if not all(dim in self._full_slice_dims for dim in mapped):
                         return False
-                elif any(
-                    shape[dim] == 1 and iter_shape[dim] != 1 for dim in self._tiled_dims
-                ):
-                    return False
+                # A full-rank parameter keeps its singleton axis via
+                # the reduction loader's literal 0:1 slice.
             return True
 
         return prove(node)
@@ -3948,7 +4214,18 @@ class FXToHelionConverter:
                 for source in node.all_input_nodes
                 if isinstance(source.meta.get("val"), torch.Tensor)
             ]
-            if not inputs or not isinstance(node.target, torch._ops.OpOverload):
+            if not inputs:
+                continue
+            if node.target is _reverse_cumsum:
+                axes, _ = _reduction_dims_and_keepdim(node, ndim=value.ndim)
+                unexpanded = aliased.get(inputs[0], set())
+                if axes & unexpanded:
+                    raise exc.AutodiffNotSupported(
+                        "cumsum over an aliased expand requires explicit replication"
+                    )
+                aliased[node] = unexpanded
+                continue
+            if not isinstance(node.target, torch._ops.OpOverload):
                 continue
             op_name = node.target._opname
             source = inputs[0]
@@ -3968,6 +4245,14 @@ class FXToHelionConverter:
                 aliased[node] = {
                     dim if keepdim else dim - sum(axis < dim for axis in axes)
                     for dim in source_axes - axes
+                }
+            elif op_name == "permute" and source_axes:
+                order = node.args[1]
+                assert isinstance(order, (tuple, list))
+                aliased[node] = {
+                    dim
+                    for dim, axis in enumerate(order)
+                    if isinstance(axis, int) and axis % len(order) in source_axes
                 }
             elif op_name in {"view", "squeeze", "unsqueeze"}:
                 if not source_axes:
@@ -4004,6 +4289,53 @@ class FXToHelionConverter:
                     }
                 aliased[node] = missing
 
+    def _needs_partial_gradient(self, name: str, iter_shape: tuple[int, ...]) -> bool:
+        """Shared weights, including broadcast axes, receive one partial per tile."""
+        if not self._use_reduction_kernel_path or not self._tiled_dims:
+            return False
+        if name in self._whole_inputs:
+            return True
+        shape = self.tensor_shapes[name]
+        if len(shape) == len(iter_shape):
+            return any(shape[d] != iter_shape[d] for d in self._tiled_dims)
+        return shape != tuple(iter_shape[d] for d in self._tiled_dims)
+
+    def _sum_source(self, out_node: Node) -> tuple[Node, Node, list[Node]]:
+        """Trace views and final value operations back to a possible sum."""
+        current = out_node
+        tail: list[Node] = []
+        before = current
+        while self._sum_post_op(current) or self._sum_view(current):
+            if self._sum_post_op(current):
+                tail.append(current)
+                (current,) = current.all_input_nodes
+                before = current
+            else:
+                source = current.args[0]
+                assert isinstance(source, Node)
+                current = source
+        return current, before, tail
+
+    def _partial_sums(
+        self, output: Node | None, iter_shape: tuple[int, ...]
+    ) -> set[Node]:
+        """Terminal sums that store a partial before the host combines tiles."""
+        if output is None or not self._terminal_sums:
+            return set()
+        outputs = output.args[0]
+        if not isinstance(outputs, (tuple, list)):
+            outputs = (outputs,)
+        partials = set()
+        for name, node in zip(self.grad_input_order, outputs, strict=False):
+            if not isinstance(node, Node) or not self._needs_partial_gradient(
+                name, iter_shape
+            ):
+                continue
+            node, _, _ = self._sum_source(node)
+            if node in self._terminal_sums:
+                partials.add(node)
+        return partials
+
     def _generate_computation(
         self, computations: list[Node], placeholders: list[Node]
     ) -> tuple[list[str], dict[str, str]]:
@@ -4017,7 +4349,6 @@ class FXToHelionConverter:
             (computation_lines, node_to_var) where node_to_var maps node names
             to generated variable names (including aliases from skipped ops).
         """
-        self._validate_aliased_expand_counts(computations)
         lines = []
         node_to_var: dict[str, str] = {}
 
@@ -4048,6 +4379,9 @@ class FXToHelionConverter:
         logical_shapes: dict[str, bool] = {}
         elided_padding: dict[str, tuple[int, ...]] = {}
         for node in computations:
+            if node in self._scan_products:
+                node_to_var[node.name] = f"_scan_{node.name}_tile"
+                continue
             target = node.target
             op_name = getattr(target, "_opname", None)
 
@@ -4450,9 +4784,27 @@ class FXToHelionConverter:
             # memory_format, device, etc. are not silently dropped.
             arg_vars = [process_arg(arg) for arg in node.args]
             kwarg_strs = [f"{k}={v!r}" for k, v in node.kwargs.items()]
+            if node in self._partial_sum_nodes and node.meta["val"].dtype in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                # The FP32 buffer cannot undo an overflow or rounding
+                # inside a tile. Round only after combining the partials.
+                kwarg_strs = [kw for kw in kwarg_strs if not kw.startswith("dtype=")]
+                kwarg_strs.append("dtype=torch.float32")
             all_args_str = ", ".join(arg_vars + kwarg_strs)
 
-            if op_name is not None and arg_vars:
+            if target is torch.ops.aten.sum.default and self._use_reduction_kernel_path:
+                # Whole-tile sums need explicit axes for multi-axis lowering.
+                source = node.args[0]
+                assert isinstance(source, Node)
+                dimensions = list(range(source.meta["val"].ndim))
+                code = (
+                    f"torch.sum({', '.join([*arg_vars, str(dimensions), *kwarg_strs])})"
+                )
+            elif target is _reverse_cumsum:
+                code = f"hl.cumsum({all_args_str}, reverse=True)"
+            elif op_name is not None and arg_vars:
                 if hasattr(torch, op_name):
                     code = f"torch.{op_name}({all_args_str})"
                 else:
@@ -4500,7 +4852,7 @@ class FXToHelionConverter:
             grad_name = f"grad_{self.grad_input_order[i]}"
             # AOT Autograd emits None for non-differentiable inputs; skip
             # instead of asserting so other gradients are still generated.
-            if out_node is None:
+            if out_node is None or grad_name in self._host_grads:
                 continue
             if not isinstance(out_node, Node):
                 raise exc.AutodiffNotSupported(
@@ -4508,6 +4860,19 @@ class FXToHelionConverter:
                     "FX Node or None); cannot generate gradient assignment"
                 )
             var_name = node_to_var.get(out_node.name, self._get_var_name(out_node.name))
+            # A narrow cast or scale of a completed gradient cannot run
+            # on its separate partials. Keep the variable before that
+            # operation for a split store and emit the tail on the host.
+            current, before, tail = self._sum_source(out_node)
+            if tail and current in self._terminal_sums:
+                # Scalar scales and casts commute with the shape changes.
+                # Give the unscaled partial the gradient's shape so views
+                # after a cast need not carry an already rounded value.
+                value = node_to_var[before.name]
+                param = self._grad_target(grad_name)
+                if before.meta["val"].shape != out_node.meta["val"].shape:
+                    value = f"{value}.reshape({param}.shape)"
+                self._sum_tails[grad_name] = (value, before.meta["val"].dtype, tail)
             assignments.append((grad_name, var_name))
 
         return assignments
@@ -4523,6 +4888,8 @@ class FXToHelionConverter:
 
         iter_tensor_name = self._iter_tensor_name()
         iter_var = f"grad_{iter_tensor_name}"
+        if iter_var in self._host_grads:
+            iter_var = iter_tensor_name
         iter_shape = self.tensor_shapes[iter_tensor_name]
         iter_ndim = len(iter_shape)
 
@@ -4560,15 +4927,18 @@ class FXToHelionConverter:
             "tuple[torch.Tensor, ...]" if multi_output else "torch.Tensor"
         )
 
-        assigned_grads = {grad_name for grad_name, _ in output_assignments}
-        body: list[ast.stmt] = [
-            parse_stmt(
-                f"{g} = torch."
-                f"{'empty_like' if g in assigned_grads else 'zeros_like'}"
-                f"({g.removeprefix('grad_')})"
+        # AOT can leave a gradient absent (e.g. for a boolean mask).
+        # The caller still consumes its slot, so never return an unwritten
+        # allocation. Keep the ordinary outputs uninitialized until stored.
+        assigned = {name for name, _ in output_assignments}
+        body: list[ast.stmt] = []
+        for name in output_grad_names:
+            if name in self._host_grads:
+                continue
+            factory = "empty_like" if name in assigned else "zeros_like"
+            body.append(
+                parse_stmt(f"{name} = torch.{factory}({self._grad_target(name)})")
             )
-            for g in output_grad_names
-        ]
 
         loop_body: list[ast.stmt] = []
 
@@ -4592,7 +4962,8 @@ class FXToHelionConverter:
                 else:
                     shape_parts.append(dim_vars[dim_idx])
                     dim_idx += 1
-            body.append(parse_stmt(f"{', '.join(shape_parts)} = {iter_var}.shape"))
+            if n_tiled:
+                body.append(parse_stmt(f"{', '.join(shape_parts)} = {iter_var}.shape"))
 
             # Same example: full_indices = [tile_0, ':', tile_1].
             full_indices: list[str] = []
@@ -4606,10 +4977,11 @@ class FXToHelionConverter:
 
             for p in input_params:
                 tensor_ndim = self._param_ndim(p)
-                if self._has_root_matmul and p in self.forward_untiled_inputs:
-                    # Weight loaded fully in the forward (e.g. a matmul weight):
-                    # load all of it so the contraction dim stays whole; its
-                    # gradient accumulates across the tile loop (split-reduction).
+                if tensor_ndim == 0:
+                    load_expr = f"{p}[()]"
+                elif p in self._whole_inputs:
+                    # A shared mask or weight has its own axes. Any
+                    # gradient accumulates across the tile loop.
                     load_expr = f"{p}[{', '.join([':'] * tensor_ndim)}]"
                 elif self._is_extra_axis_whole_input(p, iter_ndim):
                     # A whole-loaded input introducing an extra axis beyond the
@@ -4650,34 +5022,59 @@ class FXToHelionConverter:
                     # extent. Preserve its literal size for local expansion.
                     shape = self._param_shape(p)
                     indices = [
-                        "0:1" if shape[dim] == iter_shape[dim] == 1 else index
+                        "0:1"
+                        if shape[dim] == 1
+                        and (iter_shape[dim] == 1 or dim in tiled_dims)
+                        else index
                         for dim, index in enumerate(full_indices)
                     ]
                     load_expr = f"{p}[{', '.join(indices)}]"
                 loop_body.append(parse_stmt(f"{p}_tile = {load_expr}"))
+
+            if self._scan_products or self._host_grads:
+                # Render the product from full operands in the wrapper,
+                # then load its rows like any other iteration tensor.
+                required = self._scan_products.union(self._host_grads.values())
+                for node in reversed(self.backward_graph.nodes):
+                    if node in required:
+                        required.update(node.all_input_nodes)
+                names: dict[Node, str] = {}
+                for node in self.backward_graph.nodes:
+                    if node not in required:
+                        continue
+                    if node.op == "placeholder":
+                        names[node] = self._get_var_name(node.name).removesuffix(
+                            "_tile"
+                        )
+                        continue
+                    name = f"_scan_{node.name}"
+                    names[node] = name
+                    body.append(
+                        parse_stmt(f"{name} = {_render_op(node, names, host=True)}")
+                    )
+                    if node in self._scan_products:
+                        loop_body.append(
+                            parse_stmt(
+                                f"{name}_tile = {name}[{', '.join(full_indices)}]"
+                            )
+                        )
+                for grad_name, result in self._host_grads.items():
+                    body.append(parse_stmt(f"{grad_name} = {names[result]}"))
 
             for line in computation_lines:
                 loop_body.append(parse_stmt(line))
 
             # Outputs spanning iter or tiled shape store directly; smaller
             # outputs need partial-buffer accumulation across tiles.
-            tiled_shape = tuple(iter_shape[d] for d in tiled_dims)
             split_reduction_outputs: list[tuple[str, str, str]] = []
             normal_outputs: list[tuple[str, str]] = []
             for grad_name, var_name in output_assignments:
                 out_tensor = self._grad_target(grad_name)
-                out_shape = self.tensor_shapes.get(out_tensor, ())
-                # A fully-loaded (shared) weight's grad reduces over the tile
-                # loop, so it must accumulate even when its ndim equals iter_ndim
-                # (e.g. a square [n, n] matmul weight). Anything else spanning the
-                # iter/tiled shape stores directly; smaller outputs accumulate too.
-                untiled_weight = (
-                    self._has_root_matmul and out_tensor in self.forward_untiled_inputs
-                )
-                spans_iter = len(out_shape) == iter_ndim or out_shape == tiled_shape
-                if len(out_shape) == 0 or (spans_iter and not untiled_weight):
+                if not self._needs_partial_gradient(out_tensor, iter_shape):
                     normal_outputs.append((grad_name, var_name))
                 else:
+                    if grad_name in self._sum_tails:
+                        var_name = self._sum_tails[grad_name][0]
                     split_reduction_outputs.append(
                         (grad_name, var_name, f"{grad_name}_parts")
                     )
@@ -4716,12 +5113,15 @@ class FXToHelionConverter:
                     # `zeros` (not `empty`) so any slot the loop doesn't write
                     # contributes 0 rather than uninitialized garbage (which in
                     # fp16 is frequently a NaN bit pattern).
+                    dtype = f"{out_tensor}.dtype"
+                    if grad_name in self._sum_tails:
+                        dtype = str(self._sum_tails[grad_name][1])
                     body.append(
                         parse_stmt(
                             f"{partial_name} = torch.zeros("
                             f"[_num_blocks, {trailing_dims}],"
                             f" dtype=torch.promote_types("
-                            f"{out_tensor}.dtype, torch.float32),"
+                            f"{dtype}, torch.float32),"
                             f" device={out_tensor}.device)"
                         )
                     )
@@ -4734,7 +5134,11 @@ class FXToHelionConverter:
                         "loads whole, needs a sum across tiles"
                     )
                 out_ndim = len(self.tensor_shapes.get(out_tensor, ()))
-                if out_ndim == iter_ndim:
+                if n_tiled == 0:
+                    # A single program owns every element, including
+                    # lower-rank gradients. There are no partial buffers.
+                    store_idx = ", ".join([":"] * out_ndim) or "()"
+                elif out_ndim == iter_ndim:
                     store_idx = ", ".join(full_indices)
                 elif out_ndim == n_tiled:
                     store_idx = ", ".join(tile_vars)
@@ -4757,7 +5161,11 @@ class FXToHelionConverter:
                     )
                 )
 
-            if n_tiled == 1:
+            if n_tiled == 0:
+                # Every axis must stay whole, e.g. a vector cumsum.
+                tile_target = ast.Name(id="_outer", ctx=ast.Store())
+                tile_iter = parse_expr("hl.tile(1, block_size=1)")
+            elif n_tiled == 1:
                 tile_target = ast.Name(id=tile_vars[0], ctx=ast.Store())
                 if use_block_size:
                     tile_iter = parse_expr(
@@ -4772,22 +5180,26 @@ class FXToHelionConverter:
                 )
                 tile_iter = parse_expr(f"hl.tile([{', '.join(dim_vars)}])")
 
-            body.append(
-                ast.For(
-                    target=tile_target,
-                    iter=tile_iter,
-                    body=loop_body,
-                    orelse=[],
+            if not self.host_only:
+                body.append(
+                    ast.For(
+                        target=tile_target,
+                        iter=tile_iter,
+                        body=loop_body,
+                        orelse=[],
+                    )
                 )
-            )
 
             for grad_name, _var_name, partial_name in split_reduction_outputs:
                 out_tensor = self._grad_target(grad_name)
-                body.append(
-                    parse_stmt(
-                        f"{grad_name} = {partial_name}.sum(0).to({out_tensor}.dtype)"
-                    )
-                )
+                total = f"{partial_name}.sum(0)"
+                if grad_name in self._sum_tails:
+                    _, dtype, tail = self._sum_tails[grad_name]
+                    total += f".to({dtype})"
+                    for op in reversed(tail):
+                        (source,) = op.all_input_nodes
+                        total = _render_op(op, {source: total}, host=True)
+                body.append(parse_stmt(f"{grad_name} = {total}.to({out_tensor}.dtype)"))
         elif needs_broadcast:
             dim_vars = [f"_dim_{i}" for i in range(iter_ndim)]
             tile_vars = [f"tile_{i}" for i in range(iter_ndim)]
@@ -4912,7 +5324,7 @@ class FXToHelionConverter:
             name="backward_kernel",
             args=func_args,
             body=body,
-            decorator_list=[parse_expr("helion.kernel()")],
+            decorator_list=[] if self.host_only else [parse_expr("helion.kernel()")],
             returns=return_annotation,
         )
 
@@ -6144,6 +6556,42 @@ def _make_init_tensors(
     return tuple(out)
 
 
+def _size_reverse_scan_default(bound: BoundKernel, graph: torch.fx.Graph) -> None:
+    """Size the tiled axes of an untuned Triton or TileIR scan backward.
+
+    The old sum supplied a reduction seed. A scan alone has no reduction
+    loop, so the generic default takes 32 rows even when a single row
+    fills a program. Budget 1024 lanes across the rows, keeping at least
+    one row. Wider tiles sharply increase latency on B200 for FP32 scans.
+    """
+    spec = bound.config_spec
+    if spec.backend_name not in ("triton", "tileir") or not len(spec.block_sizes):
+        return
+    # Keep the matmul default on TileIR. Smaller row tiles replicate
+    # the weight gradient partials and slow the final reduction.
+    if spec.backend_name == "tileir" and any(
+        getattr(node.target, "_opname", None) in _MATMUL_OPNAMES for node in graph.nodes
+    ):
+        return
+    width = max(
+        (
+            int(node.meta["val"].shape[node.args[1]])
+            for node in graph.nodes
+            if node.target is _reverse_cumsum
+        ),
+        default=0,
+    )
+    if not width or spec.compiler_default_config is not None:
+        return
+    padded = 1 << (width - 1).bit_length()
+    remaining = max(1, 1024 // padded)
+    for block in spec.block_sizes:
+        fragment = block._fragment(spec)
+        if block.default_size is None:
+            block.default_size = fragment.clamp(min(fragment.default(), remaining))
+        remaining = max(1, remaining // block._fragment(spec).default())
+
+
 def _analysis_config(bound: BoundKernel, analysis_bound: BoundKernel) -> Config:
     """The config to trace ``analysis_bound``, ``bound`` without its AST rewrites.
 
@@ -6185,11 +6633,15 @@ def backward(
 
     The backward kernel is generated as an independent Helion kernel with its
     own ConfigSpec, allowing separate autotuning from the forward kernel.
+    On TileIR, a scan of a matrix product can require PyTorch operations
+    outside the device loop. If they compute all gradients, there is no
+    kernel to autotune and the returned Triton source is empty.
 
-    Supports a single tile loop with elementwise ops and the reductions
-    ``sum``, ``mean``, ``amax``, ``amin``. Other reductions (``prod``,
-    ``var``, ``std``, ``argmax``/``argmin``, ``cumsum``, ``cumprod``, ...)
-    raise :class:`~helion.exc.AutodiffNotSupported`.
+    Supports elementwise ops, the reductions ``sum``, ``mean``, ``amax`` and
+    ``amin``, and forward cumulative sums (a plain addition of both
+    operands) over a whole axis. Reverse scans, scans that restart across
+    tiles, and other reductions such as ``prod``, ``var``, ``std``, ``argmax``,
+    ``argmin`` and ``cumprod`` raise :class:`~helion.exc.AutodiffNotSupported`.
 
     Args:
         kernel: A @helion.kernel decorated function (must be called once first)
@@ -6218,6 +6670,23 @@ def backward(
         out = my_kernel(x, y)
         grad_x, grad_y = helion.experimental.backward(my_kernel, grad_out, x, y)
     """
+    # TileIR can materialize a product in the wrapper. Keep tracing,
+    # autotuning and cached calls in the same precision: CUDA autocast
+    # can otherwise turn that FP32 result into an overflowing FP16 value.
+    if torch.is_autocast_enabled():
+        from ..runtime.settings import _get_backend
+
+        if _get_backend() == "tileir":
+            with torch.autocast("cuda", enabled=False):
+                return backward(
+                    kernel,
+                    grad_out,
+                    *inputs,
+                    return_code=return_code,
+                    autotune=autotune,
+                    autotune_effort=autotune_effort,
+                )
+
     # Pre-validate for var/std BEFORE checking AutodiffKernelNotCalled.
     # ``var``/``std`` decompose to ``_inductor_lowering_extra`` nodes that cause
     # an opaque ``InductorLoweringError`` at forward-kernel codegen time; the
@@ -6225,6 +6694,7 @@ def backward(
     # running ``_validate_supported_reductions`` here via a fresh bind() we
     # surface a clear ``AutodiffNotSupported`` error from backward() regardless
     # of whether the forward compiled successfully.
+    dynamic_scan = False
     try:
         _pre_bound = kernel.bind(inputs)
         if _pre_bound.host_function is not None:
@@ -6233,6 +6703,10 @@ def backward(
             for _gi_pre in _pre_bound.host_function.device_ir.graphs:
                 if isinstance(_gi_pre, _RGI_pre):
                     _validate_supported_reductions(_gi_pre.graph)
+                    dynamic_scan = not _pre_bound.settings.static_shapes and any(
+                        getattr(node.target, "__name__", "") == "_associative_scan"
+                        for node in _gi_pre.graph.nodes
+                    )
                     break
     except exc.AutodiffNotSupported:
         raise
@@ -6294,6 +6768,9 @@ def backward(
     )
 
     cache_key = (autotune, autotune_effort, scalar_args, _fwd_block_sizes, _device_key)
+    # A forward scan can fit one tile on one call and restart on the next.
+    if dynamic_scan:
+        cache_key = (*cache_key, tuple(t.shape for t in tensor_inputs))
     cache: dict[tuple, tuple[Any, ...]] | None = getattr(
         bound, "_backward_compiled_cache", None
     )
@@ -6367,9 +6844,15 @@ def backward(
         # the forward, and can add constructs the analysis cannot follow.
         analysis_bound = bound
         assert bound.host_function is not None
-        if bound.host_function.backend_rewrote_ast:
+        if dynamic_scan or bound.host_function.backend_rewrote_ast:
+            # Use this call's size hints for the scan boundary check, even
+            # when the dynamic binding was first traced at another size.
             analysis_bound = kernel._bind_isolated(inputs, rewrite_ast=False)
-            analysis_bound._config = _analysis_config(bound, analysis_bound)
+            analysis_bound._config = (
+                _analysis_config(bound, analysis_bound)
+                if bound.host_function.backend_rewrote_ast
+                else bound._config
+            )
         host_function = analysis_bound.host_function
         assert host_function is not None
         graphs = host_function.device_ir.graphs
@@ -6431,6 +6914,35 @@ def backward(
                 config_block_sizes[bs_info.block_id] = int(
                     bs_info.block_size_source.value
                 )
+        # AOT sees whole tensors. A scan that restarts in each forward
+        # tile cannot be represented by one aten.cumsum over that axis.
+        for scan in fwd_graph.nodes:
+            if getattr(scan.target, "__name__", "") != "_associative_scan":
+                continue
+            value, dim = scan.args[1:3]
+            if isinstance(value, Node) and isinstance(dim, int):
+                with host_function:
+                    bid = analysis_bound.env.get_block_id(value.meta["val"].shape[dim])
+                if bid is not None:
+                    block = analysis_bound.env.block_sizes[bid]
+                    extent = block.size
+                    if isinstance(extent, torch.SymInt):
+                        # Scalar arguments are unbacked even under static
+                        # shapes. Use this call's value, never the hint
+                        # stored by a previous call to the same binding.
+                        resolved = _resolve_symnode_expr(str(extent), scalar_values)
+                        extent = (
+                            extent.node.hint
+                            if resolved is None and dynamic_scan
+                            else resolved
+                        )
+                    if block.is_tile and not (
+                        isinstance(extent, int)
+                        and extent <= config_block_sizes.get(bid, 0)
+                    ):
+                        raise exc.AutodiffNotSupported(
+                            "cumsum across multiple forward tiles"
+                        )
         analyzer = GraphAnalyzer(
             fwd_graph,
             scalar_values=scalar_values,
@@ -6712,11 +7224,14 @@ def backward(
             )
         else:
             bwd_args = (*grad_outs, *converter_inputs)
-        bwd_bound = bwd_fn.bind(bwd_args)
+        if not converter.host_only:
+            bwd_bound = bwd_fn.bind(bwd_args)
 
-        bwd_fn.settings.autotune_effort = autotune_effort  # pyrefly: ignore [missing-attribute]
-        if autotune:
-            bwd_fn.autotune(bwd_args)
+            bwd_fn.settings.autotune_effort = autotune_effort  # pyrefly: ignore [missing-attribute]
+            if autotune_effort == "none" and not is_scan_hop:
+                _size_reverse_scan_default(bwd_bound, backward_graph)
+            if autotune:
+                bwd_fn.autotune(bwd_args)
 
         # Serialise cache initialisation with the module-level lock to
         # eliminate the TOCTOU race between (A) reading cache=None,
@@ -6833,6 +7348,8 @@ def backward(
         )
 
     if return_code:
+        if bwd_bound is None:
+            return grads, bwd_source, ""
         if bwd_bound._config is None:  # pyrefly: ignore [missing-attribute]
             bwd_bound._config = bwd_bound._unsearched_default_config()  # pyrefly: ignore [missing-attribute]
         triton_code: str = bwd_bound.to_triton_code(bwd_bound._config)  # pyrefly: ignore [missing-attribute]

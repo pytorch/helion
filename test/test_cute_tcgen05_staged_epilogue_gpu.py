@@ -7,13 +7,85 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.tcgen05_config import repair
 from helion._testing import DEVICE
+from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import staged_pair_config
+from helion._testing.cute_row_reduction import staged_rounded_row_sum
 import helion.language as hl
 
 
 def _requires_sm100() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("requires Blackwell (SM100+) GPU")
+
+
+def test_staged_paired_ctas_preserve_rounded_sum() -> None:
+    _requires_sm100()
+    # Integer dots and sums are exact in FP32, so a duplicated TMEM
+    # subtile (previously twice the expected sum) is unambiguous.
+    x = torch.randint(-3, 4, (16384, 512), device=DEVICE).bfloat16()
+    wt = torch.randint(-3, 4, (128, 512), device=DEVICE).bfloat16().T
+    sums = torch.empty((16384, 1), dtype=x.dtype, device=DEVICE)
+    fn = staged_rounded_row_sum.bind((x, wt, sums)).compile_config(staged_pair_config())
+    out = fn(x, wt, sums)
+    v = (x.float() @ wt.float()).bfloat16().float()
+    expected = v.sum(1, keepdim=True).bfloat16()
+    torch.testing.assert_close(sums, expected, atol=0, rtol=0)
+    torch.testing.assert_close(out, (v + expected.float()).bfloat16(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("side", [False, True])
+@pytest.mark.parametrize("n_major", [False, True])
+def test_full_width_sum_paired_ctas(side: bool, n_major: bool) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (16384, 512), device=DEVICE).bfloat16()
+    wt = torch.randint(-3, 4, (128, 512), device=DEVICE).bfloat16().T
+    if n_major:
+        wt = wt.contiguous()
+    args = (x, wt, side)
+    fn = full_width_store.bind(args).compile_config(staged_pair_config())
+    got = fn(*args)
+    y = (x.float() @ wt.float()).bfloat16()
+    if side:
+        out, got = got
+        torch.testing.assert_close(out, torch.relu(y), atol=0, rtol=0)
+    torch.testing.assert_close(got, y.sum(1), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("pid_type", ["flat", "persistent_interleaved"])
+def test_full_width_sum_repaired_tile(pid_type: str) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (8192, 4096), device=DEVICE).bfloat16()
+    b = torch.randint(-3, 4, (4096, 128), device=DEVICE).bfloat16()
+    args = (x, b, True)
+    bound = full_width_store.bind(args)
+    sample: dict[str, object] = {
+        "block_sizes": [512, 64],
+        "pid_type": pid_type,
+        "tcgen05_cluster_m": 1,
+    }
+    repair.fix_search_config(bound.config_spec.tcgen05, sample)
+    assert sample["block_sizes"] == [128, 64]
+    fn = bound.compile_config(helion.Config.from_dict(sample))
+    out, sums = fn(*args)
+    y = (x.float() @ b.float()).bfloat16()
+    torch.testing.assert_close(out, torch.relu(y), atol=0, rtol=0)
+    torch.testing.assert_close(sums, y.float().sum(1).bfloat16(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("side", [False, True])
+def test_full_width_sum_unaligned_rhs(side: bool) -> None:
+    _requires_sm100()
+    x = torch.randint(-1, 2, (512, 512), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (128 * 512 + 1,), device=DEVICE).bfloat16()
+    wt = w[1:].view(128, 512).T
+    got = full_width_store(x, wt, side)
+    y = (x.float() @ wt.float()).bfloat16()
+    if side:
+        out, got = got
+        torch.testing.assert_close(out, torch.relu(y), atol=0, rtol=0)
+    torch.testing.assert_close(got, y.sum(1), atol=0, rtol=0)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -296,3 +368,58 @@ def test_staged_epilogue_qknorm_rc_2pass_gpu() -> None:
     ref_rstd = torch.rsqrt((ref_t * ref_t).mean(-1, keepdim=True) + 1e-6)
     ref = (ref_t * ref_rstd * nw.float() * cos.float()).to(torch.bfloat16)
     torch.testing.assert_close(out, ref, atol=5e-2, rtol=5e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_then_widen(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    n = w.size(1)
+    narrow = torch.empty((m,), device=x.device, dtype=torch.float32)
+    wide = torch.empty_like(narrow)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[t, :])
+        v = acc.to(x.dtype)
+        narrow[i] = v.sum(1).float()
+        wide[i] = v.sum(1, dtype=torch.float32)
+    return narrow, wide
+
+
+def test_full_width_bf16_sum_then_widen() -> None:
+    _requires_sm100()
+    x = torch.zeros((512, 256), device=DEVICE, dtype=torch.bfloat16)
+    x[:, 0] = 1
+    w = torch.ones((32, 256), device=DEVICE, dtype=torch.bfloat16)
+    w[-1, 0] = 1 / 32
+    narrow, wide = _sum_then_widen(x, w.T)
+    # Both destinations are FP32. Only the first sum rounds through BF16.
+    torch.testing.assert_close(narrow, torch.full_like(narrow, 31), atol=0, rtol=0)
+    torch.testing.assert_close(wide, torch.full_like(wide, 31 + 1 / 32), atol=0, rtol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _narrow_exp_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.shape
+    n = w.size(1)
+    out = torch.empty((m,), device=x.device, dtype=torch.float32)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[t, :])
+        v = acc.to(x.dtype)
+        out[i] = torch.exp(v - v.amax(1)[:, None]).sum(1, dtype=torch.float32)
+    return out
+
+
+def test_full_width_sum_of_bf16_exp() -> None:
+    _requires_sm100()
+    x = torch.zeros((512, 256), device=DEVICE, dtype=torch.bfloat16)
+    w = x.new_zeros((32, 256))
+    x[:, 0] = 1
+    w[0, 0] = -1
+    got = _narrow_exp_sum(x, w.T)
+    # The exponential rounds to BF16 before the FP32 sum.
+    torch.testing.assert_close(got, torch.full_like(got, 31.3671875), atol=0, rtol=0)

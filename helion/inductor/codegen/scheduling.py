@@ -10,6 +10,7 @@ import sympy
 from torch._inductor import config
 from torch._inductor import metrics
 from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import OpOverrides
 from torch._inductor.codegen.common import WorkspaceZeroMode
 from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
@@ -28,6 +29,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Where
 
 from ..._compiler._inductor.template_buffer import HelionTemplateBuffer
+from ..._compiler.backend import HandlerOpOverrides
 from ..._compiler.backend_registry import get_backend
 from ..._compiler.metal._constants import MAX_DIRECT_BUFFER_SLOTS
 from .. import config as helion_config
@@ -38,7 +40,7 @@ from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
 from ..support import UPCAST_TO_FP32
-from ..support import dot_rows_on_x
+from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import mix_order_split
 from ..support import numerics_modes
@@ -129,18 +131,27 @@ def backend_ops(backend: str) -> OrderedSet[str]:
     NotImplementedError; unsupported() names it instead: "Unsupported: lgamma".
     index_expr, value_expr and masked are HelionKernel code (hl.load, tile
     indices) rather than torch calls, rand is hl.rand(...), which CuTe
-    compiles though its op overrides have no rand, and randint64 a helper of
-    torch ops (HelionKernel.randint64())."""
+    compiles though its op overrides have no rand, and randn and randint64
+    call helpers in rng.py."""
     cls = type(get_backend(backend).inductor_op_overrides())
     torch_calls = OrderedSet(
         name
         for name in vars(HelionOverrides)
         if name in vars(OpsHandler)
-        and name not in ("index_expr", "value_expr", "masked", "rand", "randint64")
+        and name
+        not in ("index_expr", "value_expr", "masked", "rand", "randn", "randint64")
     )
-    return HELION_OPS - OrderedSet(
+    missing = OrderedSet(
         name for name in torch_calls if getattr(cls, name) is getattr(OpsHandler, name)
     )
+    # Metal inherits a plain multiply, which can fuse with the next add.
+    if cls.mul_rn is OpOverrides.mul_rn:
+        missing.add("mul_rn")
+    # hl._div_rn calls the backend's handler even under fast_math.
+    handler = type(get_backend(backend).handler_op_overrides())
+    if handler.div_rn is HandlerOpOverrides.div_rn:
+        missing.add("div_rn")
+    return HELION_OPS - missing
 
 
 def has_dot(node: BaseSchedulerNode) -> bool:
@@ -162,7 +173,7 @@ def supported(backend: str) -> OrderedSet[str]:
 
 def unsupported(node: SchedulerNode) -> list[str]:
     """What `node` uses that HelionKernel does not support: a dynamic shape, its
-    op and reduction names that supported() lacks, e.g. randn_like's "randn",
+    op and reduction names that supported() lacks, e.g. "xor_sum",
     the numerics modes that are on (numerics_modes()), a CPU scalar input, a
     dynamic index, a direct index with a Where and an arg reduction over
     several dims."""
@@ -311,15 +322,38 @@ class HelionScheduling(SIMDScheduling):
         tiles. Helion lowers the // and % of a reshaped index with sign
         corrections (it no longer knows the index is non-negative), and the
         backend does not see that consecutive tile_x are consecutive addresses,
-        so its loads do not vectorize. A schedule with a matmul keeps Inductor's tiling,
-        which follows the dot's dims."""
+        so its loads do not vectorize. A schedule with a matmul keeps
+        Inductor's tiling unless it dropped a unit axis (dot_layouts()) or
+        loop merging flattened the matrix axes."""
         inductor_tiling, scores = super().get_tiling_and_scores(
             node_schedule, numel, reduction_numel, coalesce_analysis
         )
-        if not any(
-            isinstance(node, BaseSchedulerNode) and has_dot(node)
-            for node in node_schedule
-        ) and (dims := natural_tiling(node_schedule, numel, reduction_numel)):
+        for node in node_schedule:
+            if isinstance(node, BaseSchedulerNode) and (layouts := dot_layouts(node)):
+                ((rows_on_x, shape),) = layouts
+                if shape:
+                    return cls.create_tiling(shape, [reduction_numel]), scores
+                if not isinstance(node, SchedulerNode):
+                    return inductor_tiling, scores
+                # When neither operand varies over M or N, Inductor can
+                # merge both axes. In a 1-D loop the dot still emits
+                #     tmp3 = tmp2.expand(tile_y, tile_r)
+                # with no tile_y. Restore the axes from the dot's output.
+                ranges, _ = node.get_ranges()
+                *batch, m, n = cast("ComputedBuffer", node.node).get_size()
+                # Keep [B*M, N] @ a shared weight a 2-D dot. Only
+                # [M*N], [B, M*N] or [B*M*N] lost a matrix axis.
+                if len(ranges) == 1 or (len(ranges) == 2 and batch == [ranges[0]]):
+                    if rows_on_x:
+                        m, n = n, m
+                    size = [b for b in batch if b != 1] + [m, n]
+                    tiling = cls.create_tiling(size, [reduction_numel])
+                    if cls.tiling_is_compatible(
+                        node_schedule, numel, reduction_numel, tiling
+                    ):
+                        return tiling, scores
+                return inductor_tiling, scores
+        if dims := natural_tiling(node_schedule, numel, reduction_numel):
             tiling = cls.create_tiling(*dims)
             # More than one pointwise dim beside r0_, of Integer sizes.
             if len(tiling) > 2 and cls.tiling_is_compatible(
@@ -372,10 +406,22 @@ class HelionScheduling(SIMDScheduling):
         *,
         required_post_reduction_index: int | None = None,
     ) -> list[Any]:
-        # Dots first, so that they share one K loop. No dot reads another node
-        # of its kernel, so this keeps every producer before its use.
+        # Keep the dots in one K loop, after their operand producers and
+        # before any epilogue that reads the completed accumulators.
         if required_post_reduction_index is None and any(map(has_dot, nodes)):
-            nodes = sorted(nodes, key=lambda node: not has_dot(node))
+            dots = [n for n in nodes if has_dot(n)]
+            # For s = sum(x*x), y = x*s, y @ w, put *both* s and y
+            # first. Looking only at direct reads computes y before s.
+            inputs = {name for dot in dots for name in dot.ancestors}
+            prologues = []
+            epilogues = []
+            for node in nodes:
+                if not has_dot(node):
+                    if inputs.intersection(node.get_operation_names()):
+                        prologues.append(node)
+                    else:
+                        epilogues.append(node)
+            nodes = [*prologues, *dots, *epilogues]
         return super().generate_node_schedule(
             nodes,
             numel,
@@ -438,10 +484,28 @@ class HelionScheduling(SIMDScheduling):
         the pair's tiling serves both nodes. Two native matmuls whose rows lie
         on different loop vars (a transposed product beside a plain one) never
         fuse: a kernel tiles its dots' rows on one axis
-        (HelionKernel.dot_axes())."""
+        (HelionKernel.dot_axes()). The same holds for two dots that restore
+        different unit axes (dot_layouts())."""
         if not self._fits_fusion_resources(node1, node2):
             return False
-        if len(dot_rows_on_x(node1) | dot_rows_on_x(node2)) > 1:
+        layouts = dot_layouts(node2)
+        if len(dot_layouts(node1) | layouts) > 1:
+            return False
+        # The scalar axis dropped from the producer is restored inside
+        # the dot. Fusing y = relu(a) into y @ b for b [128, 1], while
+        # also returning y, asks for a store over [tile_y, tile_r, tile_x]
+        # for a [tile_y, tile_r] value. Keep a separate producer.
+        if any(shape for _, shape in layouts) and any(
+            sn.is_native_matmul()
+            and sn.used_buffer_names() & node1.get_buffer_names()
+            and not all(
+                node1.scheduler.can_buffer_be_removed_through_fusion(
+                    name, node2.get_operation_names()
+                )
+                for name in node1.get_buffer_names()
+            )
+            for sn in node2.get_nodes()
+        ):
             return False
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)
@@ -633,6 +697,36 @@ class HelionScheduling(SIMDScheduling):
         cache the first one started with, as an rdim's segments do, so that a
         load of a buffer the kernel stores reads its own segment's part."""
         helion_kernel = cast("HelionKernel", kernel)
+        if kernel.mix_order_reduction and helion_config.backend == "cute":
+            # CuTe may interchange the lane loop and the loop over tile_x,
+            # then replay the body to finish the reduction over r. For
+            # y = x + a.cumsum(-1) and y + y.sum(1, keepdim=True) beside
+            # x.sum(0), decide_inplace_update() would reuse the cumsum:
+            #     tmp1 = in_out0[tile_y, tile_x, :]
+            #     tmp2 = tmp0 + tmp1
+            #     tmp3 = torch.sum(tmp2, -1)
+            #     ...
+            #     in_out0[tile_y, tile_x, :] = tmp5
+            # The replay could read tmp5 in place of tmp1 (BackendUnsupported).
+            # Keep inputs of full-tile pointwise stores apart from their
+            # outputs. Reduced epilogues outside the loop may still reuse.
+            protected = V.graph.never_reuse_buffers
+            added = (
+                OrderedSet(
+                    read.name
+                    for node in EnableReduction.filter(node_schedule)
+                    if not node.is_reduction()
+                    for read in node.read_writes.reads
+                    if node.can_inplace(read)
+                )
+                - protected
+            )
+            protected.update(added)
+            try:
+                super()._codegen_node_schedule_body(node_schedule, kernel)
+            finally:
+                protected.difference_update(added)
+            return
         if helion_kernel.axis_segments is None:
             super()._codegen_node_schedule_body(node_schedule, kernel)
             return

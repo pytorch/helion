@@ -143,19 +143,40 @@ def compiler_libdevice_function(name: str) -> str | None:
 
 
 class RingFallback(exc.Base):
-    """The gluon ring cannot lower this kernel: regenerate it without the ring."""
+    """The gluon ring cannot lower ``feature`` of this kernel (the ring itself,
+    "ring", by default): regenerate it without that feature
+    (``gluon_ring.GluonRegeneration``, ``gluon_ring.RING_FEATURES``)."""
+
+    def __init__(self, message: str = "", feature: str = "ring") -> None:
+        super().__init__(message)
+        self.feature = feature
 
     def report(self) -> str:
-        return f"gluon ring fallback: {self}"
+        return f"gluon ring {self.feature} fallback: {self}"
 
 
-class RingFillFallback(exc.Base):
-    """The gluon ring cannot take this kernel's computed dot operands as body
-    fills (``RingLowering._fill``): regenerate it with the ring but no fills,
-    those dots issuing from the body."""
+class AccRingsShort(exc.Base):
+    """The gluon ring's accumulator rings overfill tensor memory: regenerate the
+    kernel with the dots each step issues on a ring each (``groups``: their
+    step groups, ``RingLowering._step_groups``, took more), else with the
+    rings merged as ``plan`` says (``RingLowering._acc_plan``), or without a
+    plan, with its per-step dots issued from the body."""
+
+    def __init__(
+        self, plan: dict[object, tuple[object, str, str]] | None, groups: bool = False
+    ) -> None:
+        super().__init__(
+            "each per-step dot on a ring of its own"
+            if groups
+            else "accumulator rings merged per row class"
+            if plan is not None
+            else "per-step dots issue from the body"
+        )
+        self.plan = plan
+        self.groups = groups
 
     def report(self) -> str:
-        return f"gluon ring fill fallback: {self}"
+        return f"gluon ring: {self}"
 
 
 def _exact_thread_block_dims(
@@ -411,6 +432,9 @@ class SyncRole:
     publication: bool = False
     # A zero-valued wait token feeding task PIDs.
     zero: bool = False
+    # A CTA barrier's own proxy fence (``cta_barrier``): it orders the CTA's own
+    # accesses around the barrier, no dependency on another root's writes.
+    local: bool = False
     # The wait as a one-warp partition runs it, free of the body's tensor
     # layouts (None: as emitted).
     scalar: ast.stmt | None = None
@@ -668,6 +692,9 @@ class DeviceFunction:
         # they pass it through (Triton's ``transposed_dot_loads``:
         # ``memory_ops._dot_operand_load_order``).
         self.load_folded_permutes: set[torch.fx.Node] = set()
+        # Each TMA load site's tensor-descriptor argument and resolved eviction
+        # policy ("" for none), in emission order (``tma_cache_policy_statement``).
+        self.tma_load_sites: list[tuple[str, str]] = []
         # How the megakernel schedule dispatches its tasks (None: barrier phases
         # or no megakernel schedule): static and claimed dispatch run each
         # resident root's tasks as a block of their own on a resident persistent
@@ -706,7 +733,7 @@ class DeviceFunction:
         self.pdl_trigger_placed = False
         self.ring: RingLowering | None = None
         env = CompileEnvironment.current()
-        if env.backend_name == "gluon" and not env.ring_disabled:
+        if env.backend_name == "gluon" and "ring" not in env.ring_off:
             # Gluon requires Triton >= 3.8: import only on the gluon backend.
             from ..autotuner.config_spec import ring_depth
             from .triton.gluon_ring import RingLowering
@@ -1477,6 +1504,38 @@ class DeviceFunction:
     def sync_names(self, *kinds: str) -> set[str]:
         return {name for name, role in self.sync_roles.items() if role.kind in kinds}
 
+    def record_tma_load(self, descriptor: str, eviction_policy: object) -> None:
+        """A TMA load site of ``descriptor`` and its resolved eviction policy (an
+        ``ast.Constant``, a string or None)."""
+        if isinstance(eviction_policy, ast.Constant):
+            eviction_policy = eviction_policy.value
+        policy = eviction_policy if isinstance(eviction_policy, str) else ""
+        self.tma_load_sites.append((descriptor, policy))
+
+    def tma_cache_policy_statement(self, signature: list[str]) -> ast.stmt | None:
+        """A Gluon kernel's TMA cache-policy marker (``tma_cache_policy``) when
+        one of its TMA load sites resolves to an eviction policy, else None:
+        Triton 3.8 drops the policy from a TMA copy, the marker's stage pass
+        restores it.  ``signature``: the kernel's parameter names, in order (its
+        tensor descriptors' order is their tensor-map parameters')."""
+        if CompileEnvironment.current().backend_name != "gluon" or not any(
+            policy for _, policy in self.tma_load_sites
+        ):
+            return None
+        from ..runtime.triton.tma_cache_policy import marker_asm
+
+        tensor_descriptors = {
+            arg.name for arg in self.arguments if isinstance(arg, TensorDescriptorArg)
+        }
+        descriptors = [name for name in signature if name in tensor_descriptors]
+        place = {name: i for i, name in enumerate(descriptors)}
+        sites = [
+            (place.get(name, len(descriptors)), name, policy)
+            for name, policy in self.tma_load_sites
+        ]
+        asm = marker_asm(len(descriptors), sites)
+        return statement_from_string(f"helion_tma_cache_policy.mark({asm!r})")
+
     def prefetch_code_statement(self) -> ast.stmt:
         """An hl.prefetch_code() site's call: each CTA passes its rank in a count
         of the CTAs that selects and numbers the readers, who split the text
@@ -1517,20 +1576,28 @@ class DeviceFunction:
         )
         return [drain]
 
-    def async_load_fence(self) -> list[ast.stmt]:
-        """Order a completed acquire before later TMA global reads or writes."""
+    def async_load_fence(self, local: bool = False) -> list[ast.stmt]:
+        """Order a completed acquire before later TMA global reads or writes
+        (``local``: a CTA barrier's, ``SyncRole.local``)."""
         if not self.uses_async_proxy_global:
             return []
-        return [
-            self._thread_asm("async_load_fence", "fence.proxy.async.global;", "wait")
-        ]
+        fence = self._thread_asm(
+            "async_load_fence", "fence.proxy.async.global;", "wait"
+        )
+        if local:
+            name = cast("ast.Name", cast("ast.Assign", fence).targets[0]).id
+            self.sync_roles[name].local = True
+        return [fence]
 
-    def cta_barrier(self, barrier: str = "tl.debug_barrier()") -> list[ast.stmt]:
-        """A barrier that also orders TMA global accesses across threads."""
+    def cta_barrier(
+        self, barrier: str = "tl.debug_barrier()", local: bool = True
+    ) -> list[ast.stmt]:
+        """A barrier that also orders TMA global accesses across threads; its
+        fence ``local`` but for a grid barrier's (other CTAs' writes)."""
         return [
             *self.async_store_drain(),
             statement_from_string(barrier),
-            *self.async_load_fence(),
+            *self.async_load_fence(local=local),
         ]
 
     def cta_read_barrier(self) -> list[ast.stmt]:
@@ -1538,7 +1605,10 @@ class DeviceFunction:
         loaded or stored with plain accesses: bar.sync completes those, and
         the proxy fence orders them before a later TMA write.  A TMA store
         among them needs ``async_store_drain`` first."""
-        return [statement_from_string("tl.debug_barrier()"), *self.async_load_fence()]
+        return [
+            statement_from_string("tl.debug_barrier()"),
+            *self.async_load_fence(local=True),
+        ]
 
     def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
         """Drop ``fence.proxy.async.global`` from each drain or wait whose
@@ -2298,6 +2368,11 @@ class DeviceFunction:
             kernel_body, body_context
         )
         args.extend(extra_args)
+        # After the body and the signature are final: every TMA load site and
+        # descriptor parameter is known.
+        tma_marker = self.tma_cache_policy_statement([a.arg for a in args])
+        if tma_marker is not None:
+            kernel_body = [tma_marker, *kernel_body]
         definition = ast_rename(
             create(
                 ast.FunctionDef,

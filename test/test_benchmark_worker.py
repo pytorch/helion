@@ -33,6 +33,7 @@ from unittest.mock import Mock
 from unittest.mock import call
 from unittest.mock import patch
 import uuid
+import weakref
 
 import pytest
 import torch
@@ -48,6 +49,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipIfXPU
 from helion._testing import skipUnlessCuteAvailable
 from helion.autotuner import PatternSearch
+from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_worker as benchmark_worker_module
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
@@ -3428,6 +3430,140 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertEqual(job.mutated_arg_indices, (1,))
         self.assertEqual(job.baseline_post_args_path, "/tmp/post_args.pt")
         self.assertTrue(job.check_input_accuracy)
+
+    def test_accuracy_stages_post_args_once_after_oom(self) -> None:
+        # Exercise staging on CPU, including the actual mmap and the view
+        # descriptors passed back to the existing device comparison.
+        device = torch.device("cpu")
+        job = AccuracyCheckJob(
+            cast("SerializedCompiledFunction", object()),
+            "args",
+            "output",
+            atol=0.01,
+            rtol=0,
+            scale_atol=True,
+        )
+        x = torch.arange(39.0).reshape(3, 13)[:, 1::2]
+        y = torch.arange(5, dtype=torch.int32).expand(3, -1)
+        args = (x, x.T, y)
+        attempts = []
+
+        def out_of_memory(path: str) -> None:
+            partial = torch.empty(1)
+            attempts.append(weakref.ref(partial))
+            raise torch.OutOfMemoryError("partial load")
+
+        self.addCleanup(benchmark_job._staged_post_args.cache_clear)
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(benchmark_job, "_load_trusted_baseline_output", out_of_memory),
+        ):
+            path = os.path.join(tmpdir, "post.pt")
+            torch.save(args, path)
+            # Below the RMS-scaled tolerance, above the unscaled one.
+            x[0, 0] += 0.1
+            job._check_post_args(args, path, device)
+            self.assertIsNone(attempts[0]())
+            host = benchmark_job._staged_post_args(path, device)
+            assert host is not None
+            self.assertEqual(host[0].data_ptr(), host[1].data_ptr())
+            for actual, ref in zip(args, host, strict=True):
+                restored = benchmark_job._restore_view(ref, device)
+                self.assertEqual(actual.stride(), restored.stride())
+                self.assertEqual(actual.storage_offset(), restored.storage_offset())
+            y[0, -1] += 1
+            with self.assertRaises(AssertionError):
+                job._check_post_args(args, path, device)
+            self.assertEqual(len(attempts), 1)
+
+    def test_accuracy_staging_keeps_device_and_structure_checks(self) -> None:
+        device = torch.device("cpu")
+        job = AccuracyCheckJob(
+            cast("SerializedCompiledFunction", object()),
+            "args",
+            "output",
+            atol=0,
+            rtol=0,
+        )
+        x = torch.ones(7)
+        self.addCleanup(benchmark_job._staged_post_args.cache_clear)
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(
+                benchmark_job,
+                "_load_trusted_baseline_output",
+                side_effect=torch.OutOfMemoryError("full load"),
+            ),
+        ):
+            path = os.path.join(tmpdir, "post.pt")
+            torch.save((x,), path)
+            with self.assertRaisesRegex(torch.OutOfMemoryError, "full load"):
+                benchmark_job._staged_post_args(path, torch.device("cuda", 0))
+            for args in (
+                [x],
+                (x, x),
+                (x[:-1],),
+                (x.double(),),
+                (x, lambda: x),
+                (x.cfloat(),),
+            ):
+                with self.assertRaisesRegex(torch.OutOfMemoryError, "full load"):
+                    job._check_post_args(args, path, device)
+            job.primary_baseline_path = "different"
+            with self.assertRaisesRegex(torch.OutOfMemoryError, "full load"):
+                job._check_post_args((x,), path, device)
+
+    @pytest.mark.cuda
+    @unittest.skipUnless(DEVICE.type == "cuda", "needs CUDA")
+    def test_accuracy_stages_all_cuda_post_args(self) -> None:
+        x = torch.arange(27, dtype=torch.bfloat16, device=DEVICE).reshape(3, 9)
+        y = torch.ones(7, device=DEVICE)
+        corrupt = -1
+
+        def candidate(a: torch.Tensor, alias: torch.Tensor, b: torch.Tensor) -> None:
+            a.add_(1)
+            self.assertEqual(a.data_ptr(), alias.data_ptr())
+            if corrupt == 0:
+                a.zero_()
+            elif corrupt == 2:
+                b.zero_()
+
+        self.addCleanup(benchmark_job._staged_post_args.cache_clear)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "post.pt")
+            post = x + 1
+            torch.save((post, post.T, y), path)
+            job = AccuracyCheckJob(
+                cast("SerializedCompiledFunction", object()),
+                "args",
+                "output",
+                atol=0,
+                rtol=0,
+                mutated_arg_indices=(0,),
+                baseline_post_args_path=path,
+            )
+
+            def limited_load(name: str) -> None:
+                if name == path:
+                    raise torch.OutOfMemoryError("full load")
+
+            with (
+                patch.object(
+                    benchmark_job, "_load_compiled_fn", return_value=candidate
+                ),
+                patch.object(
+                    benchmark_job, "load_trusted_kernel_args", return_value=(x, x.T, y)
+                ),
+                patch.object(
+                    benchmark_job, "_load_trusted_baseline_output", limited_load
+                ),
+            ):
+                result = job()
+                self.assertTrue(result.ok, result.message)
+                for corrupt in (0, 2):
+                    self.assertFalse(
+                        job().ok, f"missed corruption of argument {corrupt}"
+                    )
 
     def _run_mutating_accuracy_job(
         self,

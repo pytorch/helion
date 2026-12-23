@@ -44,6 +44,7 @@ from helion.autotuner.benchmark_prelude import PreludeStep
 from helion.autotuner.benchmark_prelude import PreludeUnsupported
 from helion.autotuner.benchmark_prelude import active_prelude
 from helion.autotuner.benchmark_prelude import load_prelude
+from helion.autotuner.benchmark_prelude import read_prelude_and_args
 from helion.autotuner.benchmark_prelude import timed_behind
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.local_cache import _hash_search_policy
@@ -362,6 +363,37 @@ def test_a_saved_prelude_runs_alike_where_it_is_loaded(
     assert float(loaded.timed(kernels.total)()) == float(
         (tensors["x"] * 2.0)[1:].sum() + 12.0 + tensors["x"].sum()
     )
+
+
+def test_tuner_binds_returned_views_while_the_worker_replays_the_producer(
+    kernels: types.ModuleType, tmp_path: Path
+) -> None:
+    sequence, tensors = _sequence(kernels)
+    view = tensors["scaled"][1:].T
+    args = ({"view": view, "pair": tensors["pairs"][1]}, tensors["buffer"])
+    prelude = sequence.prelude(args)
+    path = str(tmp_path / "tuner.pt")
+    prelude.save(path, search_args=args)
+    work, binding = read_prelude_and_args(path)
+
+    # Binding the next kernel needs actual tensors, including a non-contiguous
+    # view at an offset. The buffer the caller supplied still aliases its
+    # place in the step that wrote it.
+    inputs, buffer = binding
+    assert isinstance(inputs, dict) and isinstance(buffer, torch.Tensor)
+    torch.testing.assert_close(inputs["view"], view, check_stride=True)
+    assert inputs["view"].storage_offset() == view.storage_offset()
+    torch.testing.assert_close(inputs["pair"], tensors["pairs"][1])
+    assert buffer is work.steps[1].args[0]
+    assert work.mismatch(binding) is None
+    assert work.fingerprint() == prelude.fingerprint()
+
+    # Replaying reads the new output, even if the tuner overwrote its copy.
+    inputs["view"].zero_()
+    replay = work.loaded()
+    replay.run()
+    assert replay.args is not None and isinstance(replay.args[0], dict)
+    torch.testing.assert_close(replay.args[0]["view"], view, check_stride=True)
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)

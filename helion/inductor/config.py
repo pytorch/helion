@@ -15,6 +15,7 @@ from typing import Literal
 from torch._environment import is_fbcode
 from torch.utils._config_module import install_config_module
 
+from .._compiler import inductor_lowering_extra
 from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import list_backends
 from ..runtime.settings import _env_get_literal
@@ -32,7 +33,7 @@ def _default_backend() -> Literal["triton", "cute"]:
 
 
 # Lower matmuls natively (dot reductions) and emit them as Helion. A matmul that
-# HelionChoices declines when lowering (dynamic shapes, dims of size 1, the
+# HelionChoices declines when lowering (dynamic shapes, size 1 on Triton, the
 # strict and deterministic modes, emulate_precision_casts, cpp_wrapper) keeps
 # its extern kernel. One whose
 # kernel Helion cannot emit, which only scheduling shows (a[i] @ b with an i of
@@ -55,7 +56,8 @@ autotune_effort: Literal["none", "quick", "full"] = _env_get_literal(
 )
 # Helion's fast_math: approximate fp32 division and exp (on CuTe also erf and
 # rsqrt; exc.FastMathUnused lists the rest). Off, as in Triton kernels, leaves
-# Helion's default, which HELION_FAST_MATH=1 turns on.
+# Helion's default, which HELION_FAST_MATH=1 turns on. An explicit div_rn
+# in Inductor IR (e.g. addcdiv) stays correctly rounded in either mode.
 fast_math: bool = False
 # Tune each kernel of a graph behind the kernel that runs before it, in the
 # state of L2 it runs in (helion.inductor.kernel_sequence).
@@ -80,9 +82,10 @@ def _source_files() -> list[pathlib.Path]:
 
 
 def _hash_sources() -> str:
-    """The modules of helion.inductor and every registered backend's matmul
-    rules (Backend.inductor_rules_key())."""
+    """The modules of helion.inductor, the shared division lowerings and
+    every registered backend's matmul rules (Backend.inductor_rules_key())."""
     digest = hashlib.sha256(b"".join(path.read_bytes() for path in _source_files()))
+    digest.update(pathlib.Path(inductor_lowering_extra.__file__).read_bytes())
     for name in sorted(list_backends()):
         digest.update(get_backend(name).inductor_rules_key().encode())
     return digest.hexdigest()

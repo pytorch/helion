@@ -55,6 +55,7 @@ from .variable_origin import ScalarArithmeticOrigin
 
 if TYPE_CHECKING:
     from ..runtime.config import Config
+    from .backend import Backend
     from .device_ir import GraphInfo
     from .device_ir import NodeArgsGraphInfo
 
@@ -809,7 +810,7 @@ def wrapped_by_eagers_sub(alpha: object) -> bool:
     return type(alpha) is int and 2**63 < alpha < 2**64
 
 
-def _floor_divide_float(a: object, b: object, cuda: bool) -> TensorBox:
+def _floor_divide_float(a: object, b: object, backend: Backend) -> TensorBox:
     """Eager's floor division of floats: ``c10::div_floor_floating``.
 
     ``floor(a / b)`` on the rounded quotient, Inductor's lowering, is one too
@@ -836,11 +837,10 @@ def _floor_divide_float(a: object, b: object, cuda: bool) -> TensorBox:
       division, a 16-bit result is rounded to once, and a scalar dividend
       stays a float32.
     """
-    from .compile_environment import CompileEnvironment
-
     dtype = get_promoted_dtype(
         a, b, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
+    cuda = backend.float_floor_division is FloorDivision.EAGER_CUDA
     narrow = dtype in (torch.float16, torch.bfloat16)
     work = torch.float32 if narrow else dtype
     by_host_scalar = _is_host_scalar(1)
@@ -860,7 +860,7 @@ def _floor_divide_float(a: object, b: object, cuda: bool) -> TensorBox:
     # ``libdevice.fmod`` reads a subnormal float32 operand as zero and
     # returns zero for a subnormal remainder.
     flushes_subnormals = (
-        CompileEnvironment.current().backend.uses_triton_compiler
+        backend.uses_triton_compiler
         and work == torch.float32
         and (may_be_tiny(a, dividend_dtype) or may_be_tiny(b, divisor_dtype))
     )
@@ -870,8 +870,13 @@ def _floor_divide_float(a: object, b: object, cuda: bool) -> TensorBox:
         rounds."""
         if not (narrow and cuda):
             return value
+        # In helion.inductor the inner cast would otherwise stay in
+        # fp32. Eager rounds the floor before the correction below:
+        # bf16(-2592) // 0.1 gives -25984, not -25856.
         return ops.to_dtype(
-            ops.to_dtype(value, dtype, src_dtype=work), work, src_dtype=dtype
+            ops.to_dtype(value, dtype, src_dtype=work, use_compute_types=False),
+            work,
+            src_dtype=dtype,
         )
 
     def remainder(dividend: object, divisor: object) -> object:
@@ -1006,16 +1011,16 @@ def div_mode(a: object, b: object, rounding_mode: str | None = None) -> TensorBo
     """
     from .compile_environment import CompileEnvironment
 
-    form = CompileEnvironment.current().backend.float_floor_division
+    backend = CompileEnvironment.current().backend
     if (
         rounding_mode != "floor"
         or (is_integer_type(a) and is_integer_type(b))
-        or form is FloorDivision.INDUCTOR
+        or backend.float_floor_division is FloorDivision.INDUCTOR
     ):
         if rounding_mode == "trunc":
             a, b = _truncating_operands_as_eager_reads(a, b)
         return inductor_div_mode(a, b, rounding_mode=rounding_mode)
-    return _floor_divide_float(a, b, cuda=form is FloorDivision.EAGER_CUDA)
+    return _floor_divide_float(a, b, backend)
 
 
 @register_inductor_lowering(

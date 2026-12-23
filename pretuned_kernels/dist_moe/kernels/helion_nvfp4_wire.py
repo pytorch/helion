@@ -243,6 +243,8 @@ def _quant_nv_routes_into_wire(
     routing_TK,
     header_1,
     lane_groups: hl.constexpr = 1,
+    peer_header=None,
+    peer_routing=None,
 ):
     """Publish one token's wire and IDs per CTA; token zero also owns the count.
 
@@ -252,6 +254,11 @@ def _quant_nv_routes_into_wire(
     orders the packet loads only among the lanes of one thread block, so a
     block of rows that outgrows a CTA's threads does not compile, and no
     block size is left to a search.
+
+    Each call has at least one token. Token zero publishes the count.
+    When supplied, peer_header and peer_routing receive a second copy of
+    the token count and IDs in the same layout. The caller synchronizes
+    both ranks before reading the copies.
     """
     for t in hl.tile(x_TGP.size(0), block_size=1):
         _nv_wire_row(x_at, q_TGP, s_TG, inv_T, t, lane_groups)
@@ -262,6 +269,8 @@ def _quant_nv_routes_into_wire(
             k = group + page * width
             valid = ((group < width) & (k < ids_TK.size(1)))[None, :]
             ids = hl.load(ids_TK, [t, k], extra_mask=valid)
+            if peer_routing is not None:
+                hl.store(peer_routing, [t, k], ids.to(torch.int16), extra_mask=valid)
             hl.store(routing_TK, [t, k], ids.to(torch.int16), extra_mask=valid)
         pos = t.index[:, None] * 0 + group[None, :]
         hl.store(
@@ -270,3 +279,10 @@ def _quant_nv_routes_into_wire(
             pos * 0 + ids_TK.size(0),
             extra_mask=(t.index[:, None] == 0) & (pos == 0),
         )
+        if peer_header is not None:
+            hl.store(
+                peer_header,
+                [pos],
+                pos * 0 + ids_TK.size(0),
+                extra_mask=(t.index[:, None] == 0) & (pos == 0),
+            )

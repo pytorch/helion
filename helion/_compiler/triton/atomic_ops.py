@@ -8,6 +8,7 @@ same eager timing as before.
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,9 +20,11 @@ from ...language.atomic_ops import _to_ast_values
 from ...language.atomic_ops import atomic_add
 from ...language.atomic_ops import atomic_and
 from ...language.atomic_ops import atomic_cas
+from ...language.atomic_ops import atomic_extra_mask
 from ...language.atomic_ops import atomic_max
 from ...language.atomic_ops import atomic_min
 from ...language.atomic_ops import atomic_or
+from ...language.atomic_ops import atomic_sem
 from ...language.atomic_ops import atomic_xchg
 from ...language.atomic_ops import atomic_xor
 from .. import loop_dependency_checker
@@ -30,17 +33,16 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..indexing_strategy import SubscriptIndexing
+from ..indexing_strategy import mask_without_leading_ones
 from ..indexing_strategy import operand_without_leading_ones
 from ..loop_dependency_checker import INTRA_LOOP_RAW_BARRIER_META
 
 if TYPE_CHECKING:
-    import ast
-
     from ..inductor_lowering import CodegenState
 
 
 def _sem(state: CodegenState) -> object:
-    return state.proxy_arg(len(state.ast_args) - 1)
+    return atomic_sem(state.proxy_args)
 
 
 def _program_sync_supported() -> bool:
@@ -104,7 +106,7 @@ def _codegen_common(
     """Route any single-value atomic op through the atomic_indexing strategy."""
     target = state.proxy_arg(0)
     index = state.proxy_arg(1)
-    sem = expr_from_string(repr(state.proxy_arg(len(state.ast_args) - 1)))
+    sem = expr_from_string(repr(_sem(state)))
 
     assert isinstance(target, torch.Tensor)
     assert isinstance(index, list)
@@ -141,8 +143,17 @@ def _codegen_common(
             epilogue_subtile_group_id
         ]
     strategy = device_fn.get_atomic_indexing_strategy(indexing_idx)
+    # (The mask as hl.store takes it: without the dims of one element ahead of
+    # the region's.)
+    mask = atomic_extra_mask(state.proxy_args)
+    extra_mask = state.ast_args[-1] if mask is not None else None
+    assert isinstance(extra_mask, (type(None), ast.AST))
+    extra_mask = mask_without_leading_ones(state, extra_mask, mask, target, index)
     return _sync_after_acquire(
-        state, strategy.codegen_atomic(op, state, target, index, value_exprs[0], sem)
+        state,
+        strategy.codegen_atomic(
+            op, state, target, index, value_exprs[0], sem, extra_mask
+        ),
     )
 
 
@@ -194,7 +205,7 @@ def _(state: CodegenState) -> ast.AST:
     val_expr = state.ast_args[3]
     target = state.proxy_arg(0)
     index = state.proxy_arg(1)
-    sem = expr_from_string(repr(state.proxy_arg(len(state.ast_args) - 1)))
+    sem = expr_from_string(repr(_sem(state)))
 
     assert isinstance(target, torch.Tensor)
     assert isinstance(index, list)

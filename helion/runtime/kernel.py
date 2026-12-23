@@ -48,7 +48,6 @@ from torch._inductor.codecache import compiled_fx_graph_hash
 from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
-from torch.utils._pytree import tree_map_only
 from torch.utils.weak import WeakIdKeyDictionary
 
 from .. import exc
@@ -57,6 +56,7 @@ from .._argument_device import _canonicalize_argument_device
 from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
 from .._argument_device import _follows_current_device
+from .._compat import requires_torch_version
 from .._compat import shape_env_size_hint
 from .._compat import supports_torch_compile_fusion
 from .._compat import target_device_capability
@@ -68,6 +68,7 @@ from .._compiler.autotuner_heuristics import compiler_seed_specialization_facts
 from .._compiler.autotuner_heuristics import deferred_seed_heuristics
 from .._compiler.autotuner_heuristics import register_compiler_coverage_groups
 from .._compiler.backend_registry import get_backend
+from .._compiler.backend_registry import get_backend_class
 from .._compiler.backend_registry import registry_generation
 from .._compiler.compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from .._compiler.compile_environment import STORAGE_BASE_ALIGNMENT
@@ -230,7 +231,6 @@ _TPU_COMPILE_CAPTURE = os.environ.get("HELION_TPU_COMPILE_CAPTURE", "0") == "1"
 # Cache for GraphModule hashes
 _graph_module_hash_cache: WeakIdKeyDictionary = WeakIdKeyDictionary()
 
-_INT32_INDEX_LIMIT = torch.iinfo(torch.int32).max
 _CUSTOM_KEY_UNSET = object()
 _OPAQUE_BINDING_CACHE_SIZE = 16
 _FRESH_SELECTION_CACHE_SIZE = 16
@@ -379,6 +379,9 @@ class _FunctionWalk(threading.local):
 
     def __init__(self) -> None:
         self.full: list[tuple[types.FunctionType, bool]] = []
+        # The walk can reenter a kernel through a tensor's size(). Its
+        # arguments are outside the closure being read by the outer key.
+        self.base_depth = 0
         self.fast: list[types.FunctionType] = []
 
 
@@ -659,8 +662,8 @@ def _exact_tensor_metadata(
     argument that the trace takes by that function
     (``CompileEnvironment.to_fake``), or a field of a callable argument of
     a constexpr parameter (``TypeInfo.from_example``), and the key of a
-    dynamic-shape bind does not ask a tensor for its strides
-    (``_dynamic_tensor_key``).  Such a tensor need not answer: a sparse CSR
+    dynamic-shape bind only needs strides for a strided view's index
+    width (``_dynamic_tensor_key``).  Such a tensor need not answer: a sparse CSR
     tensor raises when it is asked for its strides, a nested tensor when it
     is asked for its sizes, and a tensor of the caller's own class raises
     what its class raises.  So this read raises nothing, and a bind that
@@ -799,6 +802,7 @@ def _input_tensor_metadata(
 # ``__dict__`` of the C base class of ``torch.Tensor``.  That class cannot be
 # assigned to, where ``torch.Tensor.stride`` is whatever the caller has
 # assigned to ``torch.Tensor``, also before this module was imported.
+_tensor_dim = torch._C.TensorBase.__dict__["dim"]
 _tensor_size = torch._C.TensorBase.__dict__["size"]
 _tensor_stride = torch._C.TensorBase.__dict__["stride"]
 _tensor_layout = torch._C.TensorBase.__dict__["layout"].__get__
@@ -1977,11 +1981,9 @@ def _make_prepared_arg_guard(
     # (``_input_tensor_aliases``), or both are empty, so they overlap nothing.
     # Checked after the structural checks (``_append_tensor_alias_checks``).
     identity_checks: list[tuple[str, bool]] = []
-    # Tensors whose dtype / device / shape / stride one C++ guard (dynamo's
-    # ``TensorGuards``) checks in front of the Python checks: ~0.1 us per
-    # tensor against ~0.5 us for the four attribute comparisons.  A
-    # ``Parameter`` is one of them: the guard pins each argument's exact
-    # type, and a Parameter reads its metadata as the tensor it wraps does.
+    # Dynamo checks these tensors' dtype, device, shape and stride after
+    # the structural and alias checks. This includes Parameters: the guard
+    # pins the exact type and they read metadata like plain tensors.
     cxx_tensor_paths: list[tuple[str, torch.Tensor]] = []
     # The function arguments whose cells are being guarded, the outermost
     # first (``_FunctionWalk``).
@@ -2204,6 +2206,17 @@ def _make_prepared_arg_guard(
         # Break the recursive closure cycle so its temporary C++ guard inputs
         # are released even when cyclic GC is disabled or traversal raises.
         append_checks = cast("Any", None)
+    if cxx_tensor_paths:
+        # A rotation of shapes tries several prepared calls. Reject a
+        # different element count before storage alias and metadata checks.
+        # Leave the full check in place for equal counts and for modes
+        # that could intercept numel.
+        prefix, first_tensor = cxx_tensor_paths[0]
+        namespace["numel"] = _TENSOR_NUMEL
+        with torch._C.DisableTorchFunction():
+            namespace["first_count"] = _TENSOR_NUMEL(first_tensor)
+        namespace["function_mode"] = torch._C._is_torch_function_mode_enabled
+        checks.append(f"(function_mode() or numel({prefix}) == first_count)")
     _append_tensor_alias_checks(
         kernel, checks, namespace, tensor_paths, identity_checks
     )
@@ -2222,7 +2235,7 @@ def _make_prepared_arg_guard(
             # closure cell exists only once the checks before it have held
             # (a shorter list, a builtin in a function's place), and the
             # chain short-circuits before reading it.
-            checks.append(f"cxx_tensor_check({paths})")
+            checks.append(f"cxx_tensor_check(({paths},))")
         else:
             for prefix, value in cxx_tensor_paths:
                 token = next(counter)
@@ -2260,27 +2273,70 @@ def _make_prepared_arg_guard(
 
 def _prepared_cxx_tensor_check(
     tensors: Sequence[torch.Tensor],
-) -> Callable[..., bool] | None:
-    """One C++ check of every tensor's exact type (``torch.Tensor`` or
-    ``Parameter``), dtype, device, requires_grad, dispatch keys, sizes and
-    strides against these tensors' (dynamo's ``TensorGuards``), or None when
-    the guard is unavailable or does not accept them (the Python checks then
-    stand alone)."""
+) -> Callable[[tuple[torch.Tensor, ...]], bool] | None:
+    """Check all tensors with Dynamo's TensorCheck behind a pybind boundary.
+
+    TensorGuards.check reads sizes and strides without translating C++
+    exceptions. Even an exact Tensor can throw on those reads (nested
+    tensors or custom strides), aborting the process. RootGuardManager
+    propagates the exception to matches(), which falls back to dispatch.
+    _append_tensor_alias_checks already checks argument identity.
+    """
     try:
-        from torch._C._dynamo.guards import TensorGuards
+        from torch._C._dynamo.guards import RootGuardManager
+        from torch._dynamo.guards import GuardManagerType
     except ImportError:  # pragma: no cover - older torch
         return None
+
     try:
-        guards = TensorGuards(
-            *tensors,
-            dynamic_dims_sizes=cast("Any", [list(t.shape) for t in tensors]),
-            dynamic_dims_strides=cast("Any", [list(t.stride()) for t in tensors]),
-        )
-        if not guards.check(*tensors):
+        root = RootGuardManager()
+        takes_user_stack = requires_torch_version("2.11")
+        for i, tensor in enumerate(tensors):
+            name = f"t{i}"
+            item = root.tuple_getitem_manager(
+                i, name, tensor, GuardManagerType.GUARD_MANAGER
+            )
+            # Read the same metadata as the dispatch key, including
+            # overrides. Fall back to Python if the actual layout differs.
+            sizes = list(tensor.shape)
+            strides = list(tensor.stride())
+            # TENSOR_MATCH interprets an empty list as "read the real
+            # metadata". A mode could have reported a scalar for a vector.
+            with torch._C.DisableTorchFunction():
+                ndim = _tensor_dim(tensor)
+            if len(sizes) != ndim or len(strides) != ndim:
+                return None
+            args: list[Any] = [tensor, sizes, strides, name, []]
+            if takes_user_stack:
+                args.append(None)
+            args.extend((type(tensor), _dispatch_keys(tensor)))
+            item.add_tensor_match_guard(*args)
+
+        native_check = root.check
+        restores_state = requires_torch_version("2.17")
+        busy = threading.Lock()
+
+        def check(values: tuple[torch.Tensor, ...]) -> bool:
+            # Reading custom strides can run Python that re-enters this
+            # same guard. Never wait on the manager's nonrecursive mutex.
+            # A concurrent or recursive check can use normal dispatch.
+            if not busy.acquire(False):
+                return False
+            try:
+                if restores_state:
+                    return native_check(values)
+                # Before pytorch/pytorch#198264 an exception in an accessor
+                # could leave torch function disabled.
+                with torch._C.DisableTorchFunction():
+                    return native_check(values)
+            finally:
+                busy.release()
+
+        if not check(tuple(tensors)):
             return None
+        return check
     except Exception:
         return None
-    return guards.check
 
 
 def _holds_nested_tensor(args: Sequence[Any]) -> bool:
@@ -2536,25 +2592,68 @@ def _has_unspecialized_numeric_value(value: object) -> bool:
     return False
 
 
-# Both width helpers are linked by source into standalone AOT files.
-def _tensor_index_class(tensor: torch.Tensor, limit: int) -> int:
-    # Class 2 needs wide storage indexes; class 1 has no elements, but one
+# These width helpers are linked by source into standalone AOT files.
+def _index_tensors(
+    value: object, parents: tuple[object, ...] = ()
+) -> Generator[torch.Tensor, None, None]:
+    # An unregistered dataclass is a pytree leaf. The kernel can read its
+    # fields: for holder.table[rows] with stride 2**29, row 4 needs Int64.
+    for leaf in torch.utils._pytree.tree_leaves(value):
+        if isinstance(leaf, torch.Tensor):
+            yield leaf
+        elif dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+            # Leave a cycle to argument typing, which can name the parameter
+            # in its error. Other fields can still hold a wide tensor.
+            if any(leaf is parent for parent in parents):
+                continue
+            path = (*parents, leaf)
+            for field in dataclasses.fields(leaf):
+                yield from _index_tensors(getattr(leaf, field.name), path)
+
+
+def _tensor_index_class(
+    tensor: torch.Tensor, index_limit: int | None, *, use_strides: bool = True
+) -> int:
+    # Class 2 needs wide storage indexes. Class 1 has no elements, but one
     # dimension can still supply a live independent grid axis.
+    limit = 2**31 - 1 if index_limit is None else index_limit
     numel = tensor.numel()
     if numel > limit:
         return 2
-    return int(numel == 0 and any(s > limit for s in tensor.size()))
+    if numel == 0:
+        return int(any(s > limit for s in tensor.size()))
+    if (
+        index_limit is None
+        and use_strides
+        and tensor.layout is torch.strided
+        and not tensor.is_nested
+        # Checking contiguity can guard each symbolic size against 1,
+        # rejecting e.g. a Metal export at (1, 50) captured at (32, 20).
+        # Compute the offset directly in that case.
+        and (tensor._has_symbolic_sizes_strides or not tensor.is_contiguous())
+    ):
+        # For a (5, 64) view with stride (2**29, 1), Int32(row) * 2**29
+        # wraps at row 4. An explicit dtype keeps its coordinate width,
+        # e.g. for descriptors that widen only the fallback pointer offset.
+        # Offsets start at the view's pointer, which includes storage_offset.
+        last = sum(
+            (size - 1) * stride
+            for size, stride in zip(tensor.size(), tensor.stride(), strict=True)
+        )
+        if last > limit:
+            return 2
+    return 0
 
 
-def _dynamic_tensor_width_key(tensor: torch.Tensor, index_limit: int | None) -> int:
+def _dynamic_tensor_width_key(
+    tensor: torch.Tensor, index_limit: int | None, *, use_strides: bool = True
+) -> int:
     if index_limit is not None and index_limit >= 2**63 - 1:
         return 0  # Every PyTorch dimension and numel fit, including symbolic ones.
     # Automatic indexing uses Int64 for either kind of wide tensor. A fixed
     # dtype distinguishes a wide empty grid from unrepresentable storage.
     try:
-        width_class = _tensor_index_class(
-            tensor, 2**31 - 1 if index_limit is None else index_limit
-        )
+        width_class = _tensor_index_class(tensor, index_limit, use_strides=use_strides)
     except RuntimeError:  # unbacked SymInt
         width_class = 2
     return bool(width_class) if index_limit is None else width_class
@@ -2580,16 +2679,17 @@ def _endless_argument_error(
     back to it does not get here: ``_function_key`` refuses it by name
     (``_FunctionWalk``).
 
-    A read goes through a value level by level and, but for the walk of
-    functions, does not remember the values it is inside: the
-    specialization key, the walks for aliases, for
-    the device and for index widths, in a process group the walk for
-    symmetric-memory tensors, the typing of an argument at the start of the
-    compile, and the hash and the ``==`` of a constexpr, which keys by the
-    value itself, in the lookup of a key.  Such an argument is not compiled
-    for.  ``parameter`` names the argument where the read was of one
-    argument (its key, its typing); it is None where the read takes the
-    arguments together (``Kernel._endless_read``)."""
+    A read can reach the limit in the specialization key, the walks for
+    aliases, the device and index widths, the walk for symmetric-memory
+    tensors in a process group, the typing of an argument at the start of
+    the compile, or a constexpr's hash or ``==`` during key lookup.
+    ``_index_tensors`` tracks dataclasses on its path so typing can report
+    a cycle through one by parameter name. Other containers, e.g. a list
+    that holds itself, can still reach the limit in the index-width walk.
+
+    Such an argument is not compiled for.  ``parameter`` names the
+    argument where the read was of one argument (its key, its typing).
+    It is None where the read takes the arguments together (``Kernel._endless_read``)."""
     if parameter is None:
         which = "arguments"
         what = "one of them holds itself or holds a value that does, or is"
@@ -2618,20 +2718,21 @@ def _resolve_index_widths(
     settings: Settings, args: Sequence[object]
 ) -> tuple[torch.dtype, bool]:
     dtype = settings.index_dtype
-    limit = _INT32_INDEX_LIMIT if dtype is None else torch.iinfo(dtype).max
+    limit = None if dtype is None else torch.iinfo(dtype).max
+    use_strides = get_backend_class(settings.backend).indexes_strided_inputs
     width_class = 0
 
-    def check(tensor: torch.Tensor) -> None:
-        nonlocal width_class
-        if width_class == 2:
-            return
+    for tensor in _index_tensors(args):
         try:
-            width_class = max(width_class, _tensor_index_class(tensor, limit))
+            width_class = max(
+                width_class, _tensor_index_class(tensor, limit, use_strides=use_strides)
+            )
         except RuntimeError:  # unbacked SymInt
             if dtype is None:
                 width_class = 2
+        if width_class == 2:
+            break
 
-    tree_map_only(torch.Tensor, check, args)
     if dtype is None:
         return (torch.int64 if width_class else torch.int32), False
     if width_class == 2:
@@ -3379,23 +3480,12 @@ class Kernel(Generic[_R]):
         element count, so the hint reads it as any tensor.  A call that the
         front refused tries the back only when it holds no nested tensor
         (``_holds_nested_tensor``, which ``__call__`` walks once the bucket
-        of the call's hint is not empty): a prepared guard whose Python
-        checks such a call passes reads its sizes and strides in dynamo's
-        C++ ``TensorGuards``, whose error on the strides ends the process.
-        It goes on to its dispatch, which refuses it with a
-        ``RuntimeError``, as it did when the eight prepared calls of the
-        front were all that a Kernel kept.  (The front's own guards still
-        read it.)  ``torch.vmap`` over a nested tensor passes a batched
-        nested tensor, which can be kept after the transform returns:
-        exactly ``torch.Tensor``, not nested by ``is_nested``, of the count
-        0, and the C++ check's error on its sizes ends the process as well.
-        The walk finds it as a tensor that a functorch transform wraps, and
-        such a call goes on to its dispatch, which raises.  A prepared call
-        is filed by its counts without a walk: building its guard reads in
-        Python the sizes of each tensor that the guard checks, which raises
-        for a nested tensor and a batched one, and the build returns None,
-        so no prepared call of a call that holds one where its guard reads
-        is published."""
+        of the call's hint is not empty). A batched nested tensor has
+        count zero and is identified by its functorch wrapper. The walk
+        avoids trying a whole bucket of calls that cannot accept these
+        tensors. A metadata error in any individual guard propagates to
+        Python through Dynamo's guard manager and counts as a miss, even
+        for calls in the front and direct calls of a bound kernel."""
         positions = self._prepared_hint_positions
         if positions is None:
             return None
@@ -5230,6 +5320,8 @@ class Kernel(Generic[_R]):
                 ("cute_structural_policy", self.cute_structural_policy.identity())
             )
         assert len(args) <= len(self._annotations)
+        outer_depth = _function_walk.base_depth
+        _function_walk.base_depth = len(_function_walk.full)
         try:
             for value, annotation in zip(args, self._annotations, strict=False):
                 if isinstance(value, ConstExpr):
@@ -5246,6 +5338,8 @@ class Kernel(Generic[_R]):
             raise self._endless_argument(
                 len(result) - (self.cute_structural_policy is not None)
             ) from error
+        finally:
+            _function_walk.base_depth = outer_depth
         if (
             tensor_aliases := _input_tensor_aliases(
                 args, by_storage=self._keys_storage_aliases
@@ -5275,6 +5369,14 @@ class Kernel(Generic[_R]):
                     # its error again as it is.
                     setattr(error, _KEY_FUNCTION_ERROR, True)
                     raise
+            # Equal selector indices in different AOT models need not
+            # select the same config, even at equal compute capabilities.
+            from ..autotuner.aot_kernel import HeuristicKeyFunction
+
+            if isinstance(self._key_fn, HeuristicKeyFunction):
+                target = self._key_fn._binding_target(args)
+                if target is not None:
+                    result.append(("aot_target", target))
             return (
                 *result,
                 device_type,
@@ -9135,7 +9237,18 @@ def _dynamic_tensor_key(
         # Tensor dimensions and total storage already fit signed Int64.
         return (obj.dtype, bucketed, static_indices)
     limit = None if dtype is None else torch.iinfo(dtype).max
-    return obj.dtype, bucketed, _dynamic_tensor_width_key(obj, limit), static_indices
+    width = _dynamic_tensor_width_key(
+        obj,
+        limit,
+        # _resolve_index_widths walks argument tensors, not the cells of
+        # a callable argument. Reading a cell's layout here could run the
+        # caller's code and resize an input already keyed (e.g. 16 to 32).
+        use_strides=(
+            len(_function_walk.full) == _function_walk.base_depth
+            and get_backend_class(fn.settings.backend).indexes_strided_inputs
+        ),
+    )
+    return obj.dtype, bucketed, width, static_indices
 
 
 def _sequence_key(fn: Kernel, obj: Sequence) -> Hashable:

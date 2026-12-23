@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import pathlib
 import re
 import tempfile
@@ -26,6 +27,8 @@ from torch.testing._internal.common_utils import parametrize
 import helion
 from helion._compat import gluon_api_available
 from helion._compiler import tile_dependency
+from helion._compiler.cross_loop_timeline import PART_NAMES
+from helion._compiler.device_function import RingFallback
 from helion._testing import TestCase
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfTileIR
@@ -433,6 +436,37 @@ def dot_allreduce_kernel(
     return out
 
 
+@helion.kernel(autotune_effort="none", static_shapes=True, backend="gluon")
+def dot_chain_allreduce_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w2: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``dot_allreduce_kernel`` with a second dot reading the first's tiles
+    from this rank's copy: a gated producer's operand."""
+    peers = remote_views(symm, group_name)
+    mid = torch.empty([x.size(0), w2.size(1)], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(symm)
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = hl.dot(x[tile_m, tile_k], w[tile_k, tile_n], acc=acc)
+        symm[tile_m, tile_n] = acc.to(symm.dtype)
+    for tile_m, tile_n in hl.tile([symm.size(0), w2.size(1)]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(symm.size(1)):
+            acc = hl.dot(symm[tile_m, tile_k], w2[tile_k, tile_n], acc=acc)
+        mid[tile_m, tile_n] = acc
+    for tile_m, tile_n in hl.tile(symm.size()):
+        total = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for peer in peers:
+            total = total + peer[tile_m, tile_n].to(torch.float32)
+        out[tile_m, tile_n] = total.to(out.dtype)
+    return mid, out
+
+
 @helion.kernel(
     autotune_effort="none",
     static_shapes=True,
@@ -621,6 +655,53 @@ class TestInbandCodegen(TestCase):
             (line,) = (line for line in logs.output if "peers/symm " in line)
             self.assertIn(expected, line)
             self.assertEqual("_scatter_cover(" in code, variant == "")
+
+    def test_guard_skipped_scatter_records_across_lanes(self) -> None:
+        """The guard's skipped tasks of a row scatter record their done words a
+        task a lane: one store over the CTA's threads (a worker's skipped tasks
+        are its 148 workers apart), predicated on the root's end, no loop over
+        the tasks; past a task a thread, a loop over chunks of 148 * 128."""
+        group = fake_world(4)
+        for tokens, chunked in ((4, False), (10000, True)):
+            args = (
+                torch.zeros(32, 64, dtype=torch.bfloat16),
+                torch.zeros(tokens, 8, 64, dtype=torch.bfloat16),
+                torch.zeros(tokens, 8, dtype=torch.int32),
+                torch.zeros(1, dtype=torch.int32),
+                group,
+                "",
+            )
+            with self.subTest(tokens=tokens), cuda_metadata_trace():
+                code = cpu_bind(scatter_mask_kernel, args).to_triton_code()
+                self.assertNotIn("for tile_dependency_skipped_task ", code)
+                first = (
+                    "0 + tl.program_id(0) + tl.maximum(tile_dependency_live_tasks - "
+                    "tl.program_id(0) + 147, 0) // 148 * 148"
+                )
+                lanes = "148 * tl.arange(0, 128)"
+                if chunked:
+                    self.assertIn(
+                        f"for tile_dependency_skipped_chunk in range({first}, 20000, "
+                        "18944):",
+                        code,
+                    )
+                    self.assertIn(
+                        f"tile_dependency_skipped_lanes = "
+                        f"tile_dependency_skipped_chunk + {lanes}",
+                        code,
+                    )
+                else:
+                    self.assertNotIn("tile_dependency_skipped_chunk", code)
+                    self.assertIn(
+                        f"tile_dependency_skipped_lanes = {first} + {lanes}", code
+                    )
+                self.assertEqual(
+                    code.count(
+                        "4294967295, tl.uint64), (tile_dependency_skipped_lanes < "
+                        f"{2 * tokens}).to(tl.int32)]"
+                    ),
+                    1,
+                )
 
     def test_bounded_wait(self) -> None:
         """``wait_deadline_s`` bounds each poll's CTA vote loop: a clock read on
@@ -1223,6 +1304,160 @@ class TestInbandCodegen(TestCase):
             patch(f"{__name__}.remote_views", lambda t, _: (t,) * world),
         ):
             compile_ttgir(code, args, pathlib.Path(directory) / "kernel.py")
+
+    @unittest.skipUnless(gluon_api_available(), "native gluon kernels: Triton >= 3.8")
+    def test_keyed_releases_post_to_a_publisher(self) -> None:
+        """A ring kernel's body posts each task's keyed peer release (the
+        counter word) after its drain and CTA barrier, and its end word right
+        after the last (ahead of the next root); a one-warp publisher partition
+        issues them, one system fence a batch (none for the end word's alone).
+        The CTA never grows: the publisher takes its padding warp (beside the
+        1-warp producer), else the gated producer's second warp (producers
+        holding tensors, as Muse's: forced here), else none and the kernel
+        regenerates with its releases inline (``RingFallback`` "releases"), as
+        without a ring.  Checked on the TTGIR compiled on the CPU."""
+        from helion._compiler.triton import gluon_ring
+
+        world, m, k, n = 4, 1024, 64, 128
+        group = fake_world(world)
+        symm = torch.zeros(m, n, dtype=torch.bfloat16)
+        x = torch.zeros(m, k, dtype=torch.bfloat16)
+        w = torch.zeros(k, n, dtype=torch.bfloat16)
+        w2 = torch.zeros(n, n, dtype=torch.bfloat16)
+        ring = {
+            "indexing": "tensor_descriptor",
+            "num_warps": 4,
+            "num_stages": 2,
+            "cross_loop_transport": ["counter"],
+        }
+
+        def workers(code: str) -> list[int]:
+            found = re.search(
+                r"gl\.warp_specialize\(.*\], \[([\d, ]+)\], \[[\d, ]+\]\)", code
+            )
+            assert found is not None
+            return [int(w) for w in found[1].split(", ")]
+
+        def cta_warps(code: str) -> int:
+            return 4 + 4 * -(-sum(workers(code)) // 4)
+
+        def ttgir_warps(code: str, args: tuple[object, ...]) -> list[str]:
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                patch(f"{__name__}.remote_views", lambda t, _: (t,) * world),
+            ):
+                ttgir, _ = compile_ttgir(code, args, pathlib.Path(directory) / "k.py")
+            heads = [p[: p.index("{")] for p in ttgir.split("partition")[1:]]
+            fenced = [
+                p for p in ttgir.split("partition")[1:] if "fence.acq_rel.sys" in p
+            ]
+            self.assertEqual(len(fenced), 1)
+            self.assertIn("num_warps(1)", fenced[0][: fenced[0].index("{")])
+            self.assertRegex(
+                fenced[0],
+                r"scf\.if %\w+ \{\n *%\w+ = tt\.elementwise_inline_asm \"fence",
+            )
+            return sorted(re.findall(r"num_warps\((\d)\)", "".join(heads)))
+
+        args = (symm, x, w, group)
+        with gluon_cpu_codegen(), cuda_metadata_trace():
+            bound = cpu_bind(dot_allreduce_kernel, args)
+            spec = bound.config_spec
+            config = {
+                **spec.default_config().config,
+                "block_sizes": [64, 64, 64, 64, 64],
+                **ring,
+            }
+            # (Without a ring the body releases inline.)
+            inline = bound.to_triton_code(helion.Config(**{**config, "num_stages": 1}))
+            code = bound.to_triton_code(helion.Config(**config))
+            with self.assertRaisesRegex(helion.exc.InvalidConfig, "2 workers"):
+                bound.to_triton_code(helion.Config(**config, worker_registers=[48]))
+            # No free warp: the ring stays, its releases inline.
+            with patch.object(
+                gluon_ring,
+                "_publisher_warp",
+                side_effect=RingFallback("no free warp (forced)", "releases"),
+            ):
+                full = bound.to_triton_code(helion.Config(**config))
+        keyed = "_add_on_every_rank(tile_dependency_peer_keys_ptrs, "
+        self.assertEqual(inline.count(keyed), 1)
+        self.assertNotIn("_publisher(", inline)
+        self.assertNotIn(keyed, code)
+        self.assertEqual(full.count(keyed), 1)
+        self.assertNotIn("_publisher(", full)
+        self.assertNotIn("release_post(", full)
+        self.assertIn("_helion_ring.ring_put(", full)
+        body = code[code.index("_body(") : code.index("_publisher(")]
+        posts = re.findall(
+            r"_helion_ring\.release_post\(.*, tl\.cast\((.*), tl\.uint64\)\)", body
+        )
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[-1], str(1 << 62))
+        self.assertLess(
+            body.index(str(1 << 62)),
+            body.index("tile_dependency_root_1_scheduled_task("),
+        )
+        drain = body.index(
+            "tl.debug_barrier()", body.index("cp.async.bulk.wait_group 0")
+        )
+        self.assertLess(drain, body.index("release_post("))
+        self.assertIn(
+            "_helion_ring.publish_releases(tile_dependency_peer_keys_ptrs, ", code
+        )
+        self.assertEqual((workers(full), workers(code)), ([1], [1, 1]))
+        self.assertEqual(cta_warps(code), cta_warps(full))
+        self.assertEqual(ttgir_warps(code, args), ["1", "1"])
+        # Producers of 2 warps fill a warpgroup: the gated one gives a warp.
+        args = (symm, x, w, w2, group)
+        with (
+            gluon_cpu_codegen(),
+            cuda_metadata_trace(),
+            patch.object(gluon_ring, "_computes_tensors", lambda body: True),
+        ):
+            bound = cpu_bind(dot_chain_allreduce_kernel, args)
+            config = {
+                **bound.config_spec.default_config().config,
+                "block_sizes": [64] * 8,
+                **ring,
+            }
+            code = bound.to_triton_code(helion.Config(**config))
+            self.assertEqual(workers(code), [2, 1, 1])
+            self.assertEqual(cta_warps(code), 8)
+            self.assertEqual(ttgir_warps(code, args), ["1", "1", "2"])
+            # Profiled (megakernel_timeline_steps): each post stamps the task's
+            # released word; the partitions compile.
+            profiled = helion.kernel(
+                dot_chain_allreduce_kernel.fn,
+                autotune_effort="none",
+                static_shapes=True,
+                backend="gluon",
+                megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                megakernel_timeline_steps=2,
+            )
+            stamped = cpu_bind(profiled, args).to_triton_code(helion.Config(**config))
+            self.assertIn("stamp_dot(", stamped)
+            released = (
+                f"tile_dependency_timeline_task + {PART_NAMES.index('released')})"
+            )
+            body = stamped[stamped.index("_body(") : stamped.index("_publisher(")]
+            posts = re.findall(
+                r"= _helion_ring\.release_post\(.*\n(?: *#.*\n)*(.*)", body
+            )
+            self.assertEqual(len(posts), 2)
+            self.assertIn(released, posts[0])
+            self.assertNotIn(released, posts[1])  # (the end word's)
+            self.assertEqual(ttgir_warps(stamped, args), ["1", "1", "2"])
+        # Else none (the releases go inline): a gated producer polling tagged
+        # words, or none.
+        whole = [(2, False), (2, False), (4, True)]
+        roles = ["producer0", "producer1", "mma"]
+        with self.assertRaisesRegex(RingFallback, "polling tagged"):
+            gluon_ring._publisher_warp(whole, roles, [False, True, False])
+        with self.assertRaisesRegex(RingFallback, "no gated producer"):
+            gluon_ring._publisher_warp(
+                whole, ["producer0", "mma", "claimer"], [False] * 3
+            )
 
     def test_done_barrier_needs_full_polls(self) -> None:
         """Every rank's launch ends root 1, through the barrier into root 2, so

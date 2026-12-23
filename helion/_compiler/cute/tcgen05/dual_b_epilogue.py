@@ -176,13 +176,11 @@ def _emit_tcgen05_dual_b_swapped_epilogue(
 ) -> list[ast.AST]:
     """Emit the 1-CTA swapped dual-B epilogue (``C^T = [Wg; Wu] @ X^T``).
 
-    ``acc_frag_base`` holds ``2 * acc_stages`` TMEM slots of shape
-    ``(mma_bm, mma_bn) = (bn_user, bm_user)`` where slot ``2*s`` is ``acc_0^T``
-    and slot ``2*s + 1`` is ``acc_1^T``. In swapped view ``m_index`` is the
-    user N tile offset (MMA row) and ``n_index`` is the user M tile offset
-    (MMA col). Loads both accumulators in registers, evaluates the combined
-    epilogue chain (with optional runtime scalars and broadcast aux loads), and
-    writes directly via coalesced transposed SIMT stores (zero epilogue SMEM).
+    The two TMEM slots per stage hold matching tiles indexed by weight
+    (``m_index``) and token (``n_index``). Load both into registers, evaluate
+    the pointwise chain and store directly without epilogue SMEM. For
+    X @ W.T the coalesced SIMT store transposes those coordinates. For
+    W @ X.T it keeps their order because the output is column-major.
     """
     df = state.device_function
     backend = CompileEnvironment.current().backend
@@ -190,6 +188,8 @@ def _emit_tcgen05_dual_b_swapped_epilogue(
     assert dual_match.combined_chain is not None
     out_tensor = dual_match.combined_tensor
     out_m, out_n = int(out_tensor.shape[0]), int(out_tensor.shape[1])
+    if dual_match.shared_rhs:
+        out_m, out_n = out_n, out_m
     out_arg_name = df.tensor_arg(out_tensor).name
     target_dtype = backend.dtype_str(out_tensor.dtype)
 
@@ -346,22 +346,30 @@ def _emit_tcgen05_dual_b_swapped_epilogue(
     )
     comb_lines = [ln for ln in comb_prelude.splitlines() if ln.strip()]
 
-    full_bounds = out_m % mma_bn == 0 and out_n % mma_bm == 0
-    if full_bounds:
-        store_lines = [
-            f"for _sw_k in cutlass.range_constexpr(cute.size({ttr_rout})):",
-            f"    _sw_rc = {ttr_c_id}[_sw_k]",
-            f"    {out_arg_name}[cutlass.Int32({n_index}) + cutlass.Int32(_sw_rc[1]), cutlass.Int32({m_index}) + cutlass.Int32(_sw_rc[0])] = {ttr_rout}[_sw_k]",
-        ]
+    # The dual-B swap maps MMA coordinates (n, m) to out[m, n].
+    # For A0 @ B, A1 @ B the program already writes the transposed view.
+    def store(row: str, col: str) -> str:
+        if dual_match.shared_rhs:
+            row, col = col, row
+        return f"{out_arg_name}[{row}, {col}] = {ttr_rout}[_sw_k]"
+
+    row_expr = f"cutlass.Int32({n_index}) + cutlass.Int32(_sw_rc[1])"
+    col_expr = f"cutlass.Int32({m_index}) + cutlass.Int32(_sw_rc[0])"
+    store_lines = [
+        f"for _sw_k in cutlass.range_constexpr(cute.size({ttr_rout})):",
+        f"    _sw_rc = {ttr_c_id}[_sw_k]",
+    ]
+    if out_m % mma_bn == 0 and out_n % mma_bm == 0:
+        store_lines.append(f"    {store(row_expr, col_expr)}")
     else:
-        store_lines = [
-            f"for _sw_k in cutlass.range_constexpr(cute.size({ttr_rout})):",
-            f"    _sw_rc = {ttr_c_id}[_sw_k]",
-            f"    _sw_m = cutlass.Int32({n_index}) + cutlass.Int32(_sw_rc[1])",
-            f"    _sw_n = cutlass.Int32({m_index}) + cutlass.Int32(_sw_rc[0])",
-            f"    if _sw_m < cutlass.Int32({out_m}) and _sw_n < cutlass.Int32({out_n}):",
-            f"        {out_arg_name}[_sw_m, _sw_n] = {ttr_rout}[_sw_k]",
-        ]
+        store_lines.extend(
+            [
+                f"    _sw_m = {row_expr}",
+                f"    _sw_n = {col_expr}",
+                f"    if _sw_m < cutlass.Int32({out_m}) and _sw_n < cutlass.Int32({out_n}):",
+                f"        {store('_sw_m', '_sw_n')}",
+            ]
+        )
 
     tile_body_lines.extend(
         [
@@ -493,6 +501,18 @@ def emit_tcgen05_dual_b_epilogue(
             {
                 "kind": "tcgen05_d_tma",
                 "d_name": tensor_name,
+                **(
+                    {
+                        "d_flat_view": {
+                            "rank": 2,
+                            "shape": [int(tensor.shape[1]), int(tensor.shape[0])],
+                            "stride_dims": [1, 0],
+                            "min_sizes": list(tensor.shape),
+                        }
+                    }
+                    if dual_match.shared_rhs
+                    else {}
+                ),
                 "bm": tcgen05_value.bm,
                 "bn": source_bn,
                 "c_stage_count": c_stages,
@@ -1145,7 +1165,7 @@ def emit_tcgen05_dual_b_epilogue(
     # 2. Within a live partial-M CTA on DP=32 layouts (epi_m == 128 or
     #    two_cta_m128), each active thread owns one row (m_row_base + epi_tidx),
     #    so OOB rows skip epilogue math (TMA store clips rows >= M).
-    out_m = int(tensor.shape[0])
+    out_m = int(tensor.shape[1 if dual_match.shared_rhs else 0])
     partial_m_two_cta = is_two_cta and out_m % tcgen05_value.bm != 0
     row_pred_compute = partial_m_two_cta and (epi_m == 128 or two_cta_m128)
     # Partition validated 2-D auxiliary tensors (e.g. cos/sin) once per tile.

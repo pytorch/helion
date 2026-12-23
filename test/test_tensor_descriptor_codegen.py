@@ -451,10 +451,11 @@ def test_half_atomic_extrema_through_a_tiles_own_lanes(sm90_descriptors: None) -
 
 
 @pytest.mark.parametrize("operation", ["load", "store", "atomic_add"])
+@pytest.mark.parametrize("index_dtype", [None, torch.int32])
 def test_descriptor_fallback_widens_before_multiplying_a_large_stride(
-    sm90_descriptors: None, operation: str
+    sm90_descriptors: None, operation: str, index_dtype: torch.dtype | None
 ) -> None:
-    @helion.kernel(backend="triton", static_shapes=True)
+    @helion.kernel(backend="triton", static_shapes=True, index_dtype=index_dtype)
     def shift_box(x, out, shift, op: hl.constexpr):
         for row, col in hl.tile([0, 32], x.size()):
             if op == "load":
@@ -472,8 +473,12 @@ def test_descriptor_fallback_widens_before_multiplying_a_large_stride(
     pair = (wide, dense) if operation == "load" else (dense, wide)
     bound = cpu_bind(shift_box, (*pair, -8, operation))
     config = helion.Config(block_sizes=[8, 32], indexing="pointer")
-    with pytest.raises(helion.exc.IndexOffsetOutOfRangeForInt32):
-        bound.to_code(config)
+    if index_dtype is None:
+        assert bound.env.index_dtype == torch.int64
+        assert ".to(tl.int64)" in bound.to_code(config)
+    else:
+        with pytest.raises(helion.exc.IndexOffsetOutOfRangeForInt32):
+            bound.to_code(config)
     if operation == "atomic_add":
         config = helion.Config(
             block_sizes=[8, 32], indexing="pointer", atomic_indexing="tensor_descriptor"
@@ -484,5 +489,50 @@ def test_descriptor_fallback_widens_before_multiplying_a_large_stride(
             indexing.reverse()
         config = helion.Config(block_sizes=[8, 32], indexing=indexing)
     source = bound.to_code(config)
-    assert f"_desc.{operation}(" in source
+    # An old device-descriptor config keeps the native branch, including
+    # when only the fallback pointer needs 64 bits.
+    assert "make_tensor_descriptor(" in source
+    assert f"_desc.{operation}([tl.cast(offset_0, tl.int32)" in source
     assert "tl.cast(indices_0[:, None], tl.int64) * 536870912" in source
+
+
+def test_device_descriptor_uses_coordinate_width(sm90_descriptors: None) -> None:
+    @helion.kernel(backend="triton", static_shapes=True, index_dtype=None)
+    def copy_box(x, out):
+        for i, j in hl.tile(x.size()):
+            out[i, j] = x[i, j]
+
+    meta = torch.device("meta")
+    config = helion.Config(block_sizes=[8, 32], indexing="tensor_descriptor")
+    # Both need Int64 offsets. Only the second has an extent outside Int32.
+    for shape, descriptor in [((2**20, 2048), True), ((2**31, 64), False)]:
+        args = (torch.empty(shape, device=meta), torch.empty(shape, device=meta))
+        bound = cpu_bind(copy_box, args)
+        assert bound.env.index_dtype == torch.int64
+        source = bound.to_code(config)
+        assert ("_desc.load(" in source) == descriptor
+        assert ("_desc.store(" in source) == descriptor
+
+
+def test_device_descriptor_needs_guarded_extents(
+    sm90_descriptors: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ENABLE_TILE", "1")
+    config = helion.Config(block_sizes=[8, 32], indexing="tensor_descriptor")
+
+    @helion.kernel(
+        backend="tileir", config=config, static_shapes=False, index_dtype=None
+    )
+    def copy_box(x, out):
+        for i, j in hl.tile(x.size()):
+            out[i, j] = x[i, j]
+
+    # Both calls need wide offsets and have the same layout. A device
+    # descriptor chosen on the first may be reused past the Int32 row limit.
+    meta = torch.device("meta")
+    x = torch.empty((2**20, 2048), device=meta)
+    first = copy_box.bind((x, torch.empty_like(x)))
+    source = first.to_code(config)
+    y = torch.empty((2**31, 64), device=meta)
+    second = copy_box.bind((y, torch.empty_like(y)))
+    assert second is not first or "make_tensor_descriptor(" not in source

@@ -1,7 +1,7 @@
 """A configured rdim whose block a lead owns, in a variant of
 ``examples/paged_attention.py``: its query blocks are counted by a root tile
 of ``q_block`` tokens, which tiles no dot, so ``q_block``'s block is a
-lead's as well as the block of the ``num_queries_per_kv * q_block`` rows.
+lead's as well as the block of the ``heads_per_tile * q_block`` rows.
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ _LEAD_BLOCK = (
         "    num_q_blocks = q.size(0) + num_seqs * q_block_size\n",
     ),
     (
-        "[num_q_blocks, num_heads], block_size=[1, num_queries_per_kv]",
-        "[num_q_blocks, num_heads], block_size=[q_block_size, num_queries_per_kv]",
+        "[num_q_blocks, num_heads], block_size=[1, heads_per_tile]",
+        "[num_q_blocks, num_heads], block_size=[q_block_size, heads_per_tile]",
     ),
     ("        gid = q_blk_tile.begin\n", "        gid = q_blk_tile.id\n"),
 )

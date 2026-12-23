@@ -38,12 +38,8 @@ def warp_atomic_candidate(node: Node | None) -> bool:
     so every lane observes a valid serial ordering, including zero increments.
     Stronger memory ordering needs one fence-carrying transaction per lane.
     """
-    if (
-        node is None
-        or node.target is not atomic_ops.atomic_add
-        or len(node.args) != 4
-        or node.args[3] != "relaxed"
-        or not isinstance(node.args[0], Node)
+    if not atomic_ops.plain_relaxed_atomic_add(node) or not isinstance(
+        node.args[0], Node
     ):
         return False
     target = node.args[0].meta.get("val")

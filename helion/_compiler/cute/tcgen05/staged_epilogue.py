@@ -36,7 +36,9 @@ from ..emitters.memory_access import _cute_tile_begin_expr
 from ..math_templates import float_literal
 from ..memory_ops import cute_tensor_base_is_aligned
 from ..state import cute_codegen_state
+from ..strategies import tcgen05_two_cta_m128_epilogue_tile_expr
 from ..tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
+from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
 from .epilogue_dag import stage2_safe_for_vector_s1b
 from .pointwise_epilogue import _TENSORSSA_DTYPE_STR
 from .pointwise_epilogue import LoweredFxDag
@@ -69,6 +71,33 @@ _RED_OP_MAP: dict[str, str] = {
     "amin": "cute.ReductionOp.MIN",
     "sum": "cute.ReductionOp.ADD",
 }
+
+
+def _reduction_result(node: torch.fx.Node, value: str) -> str:
+    # v.sum(1).float() rounds the completed sum to v.dtype first.
+    # Without this, 31 BF16 ones and 1/32 give 31.03125 instead of 31.
+    dtype = node.meta["val"].dtype
+    if dtype == torch.float32:
+        return value
+    return f"cutlass.Float32({_cutlass_dtype(dtype)}({value}))"
+
+
+def _stage1b_dtype(plan: Tcgen05StagedEpilogue, node: torch.fx.Node) -> torch.dtype:
+    dag = plan.stage1b_dag
+    if dag is not None and node in dag.output_specs:
+        return dag.output_specs[node].actual_dtype
+    return torch.float32  # Direct reduction result.
+
+
+def _scalar_store_value(
+    plan: Tcgen05StagedEpilogue, store: EpilogueStore, bound: dict[torch.fx.Node, str]
+) -> str:
+    # Stage 1b can emit s = Float32(BFloat16(sum)) for later FP32 math.
+    # CuTe rejects sums[i, j] = s for BF16 sums. Narrow only the store.
+    value = bound[store.value_node]
+    if _stage1b_dtype(plan, store.value_node) != store.tensor.dtype:
+        return f"{_cutlass_dtype(store.tensor.dtype)}({value})"
+    return value
 
 
 def _terminal_float_cast_bypass(
@@ -591,7 +620,23 @@ def codegen_tcgen05_staged_epilogue(
     is_half_width_store = is_nibble_pack or (
         plan.paired_even_odd and plan.is_subgroup_only and not is_fp4_e2m1
     )
-    if is_fp4_e2m1:
+    if ownership == "warp_pair":
+        if value.has_explicit_epilogue_tile or is_half_width_store:
+            raise exc.BackendUnsupported(
+                "cute", "warp_pair staged epilogue requires the default full-width tile"
+            )
+        # Use the same per-CTA shape and no source C as the permuted
+        # compute_epilogue_tile_shape expression below.
+        _, epi_tile_n = tcgen05_default_epilogue_tile_size(
+            cta_m,
+            bn,
+            elem_width_d=tile_store.tensor.dtype.itemsize * 8
+            if tile_store is not None
+            else 32,
+            elem_width_c=None,
+            is_two_cta=True,
+        )
+    elif is_fp4_e2m1:
         epi_tile_n = (
             64 if (bn % 64 == 0) else min(bn, max(32, plan.subgroup_width or 32))
         )
@@ -617,7 +662,7 @@ def codegen_tcgen05_staged_epilogue(
         epi_tile_n = 64
     else:
         epi_tile_n = min(bn, max(32, plan.subgroup_width or 32))
-    if value.epi_tile:
+    if ownership == "thread" and value.epi_tile:
         parts = value.epi_tile.strip("() ").split(",")
         if len(parts) == 2 and parts[1].strip().isdigit():
             epi_tile_n = int(parts[1].strip())
@@ -625,6 +670,13 @@ def codegen_tcgen05_staged_epilogue(
     store_bn = bn // 2 if is_half_width_store else bn
     store_epi_tile_n = epi_tile_n // 2 if is_half_width_store else epi_tile_n
     store_epi_tile_expr = f"({epi_tile_m}, {store_epi_tile_n})"
+    if ownership == "warp_pair":
+        # A 64-row CTA of a pair has a 2x2 warp grid. A plain (64, 32)
+        # subtile doubles a sum over 128 columns. Match the N-permuted TMEM
+        # tile of a standalone reduction, including the host TMA store.
+        epi_tile_expr = store_epi_tile_expr = tcgen05_two_cta_m128_epilogue_tile_expr(
+            bm, bn, tile_dtype_str, c_layout=_ROW_MAJOR
+        )
     if plan.is_subgroup_only:
         assert plan.subgroup_width is not None
         if epi_tile_n % plan.subgroup_width != 0:
@@ -651,10 +703,15 @@ def codegen_tcgen05_staged_epilogue(
             "c_stage_count": c_stages,
             "output_dtype": tile_dtype_str,
             "kernel_args": [tma_d_atom, tma_d_tensor],
-            "epi_tile_m": epi_tile_m,
-            "epi_tile_n": store_epi_tile_n,
-            "d_store_box_n": store_epi_tile_n,
         }
+        if ownership == "warp_pair":
+            d_plan["epi_tile_raw_expr"] = store_epi_tile_expr
+        else:
+            d_plan.update(
+                epi_tile_m=epi_tile_m,
+                epi_tile_n=store_epi_tile_n,
+                d_store_box_n=store_epi_tile_n,
+            )
         if is_fp4_e2m1:
             d_plan["d_fp4_storage"] = True
         if plan.head_block_id is not None and tile_store.tensor.ndim >= 3:
@@ -1144,7 +1201,7 @@ def codegen_tcgen05_staged_epilogue(
                 grp_lines.append(
                     f"{rv} = {rv} * cutlass.Float32({float_literal(1.0 / g_elem)})"
                 )
-            red_bound[r.node] = rv
+            red_bound[r.node] = _reduction_result(r.node, rv)
         if plan.stage1b_dag is not None:
             s1b_bound = emit_fx_dag(
                 plan.stage1b_dag,
@@ -1157,7 +1214,7 @@ def codegen_tcgen05_staged_epilogue(
             s1b_bound = red_bound
         if sf_store is not None:
             sf_tname = df.tensor_arg(sf_store.tensor).name
-            sf_v = s1b_bound[sf_store.value_node]
+            sf_v = _scalar_store_value(plan, sf_store, s1b_bound)
             if sf_coalesce_pack > 0:
                 sf_local_idx = (
                     "cutlass.Int32(_st_s)"
@@ -1207,15 +1264,7 @@ def codegen_tcgen05_staged_epilogue(
             s1b_scalar_vecs: dict[torch.fx.Node, str] = {}
             for s1b_node, s1b_var in s1b_bound.items():
                 if s1b_node in s2_input_nodes and s1b_node not in s1_bound:
-                    if (
-                        plan.stage1b_dag is not None
-                        and s1b_node in plan.stage1b_dag.output_specs
-                    ):
-                        s1b_dt = _cutlass_dtype(
-                            plan.stage1b_dag.output_specs[s1b_node].actual_dtype
-                        )
-                    else:
-                        s1b_dt = "cutlass.Float32"
+                    s1b_dt = _cutlass_dtype(_stage1b_dtype(plan, s1b_node))
                     v_arr = df.new_var("tcgen05_st_s1b_v")
                     s1b_scalar_vecs[s1b_node] = v_arr
                     sub_lines.append(
@@ -1273,15 +1322,7 @@ def codegen_tcgen05_staged_epilogue(
                 for cand in s1b_only_nodes:
                     if cand not in s2_input_nodes or cand is tile_store.value_node:
                         continue
-                    cand_dt = (
-                        plan.stage1b_dag.output_specs[cand].actual_dtype
-                        if (
-                            plan.stage1b_dag is not None
-                            and cand in plan.stage1b_dag.output_specs
-                        )
-                        else torch.float32
-                    )
-                    if cand_dt is not torch.float32:
+                    if _stage1b_dtype(plan, cand) is not torch.float32:
                         continue
                     div_steps = []
                     only_div_denom = True
@@ -1315,15 +1356,7 @@ def codegen_tcgen05_staged_epilogue(
             s1b_scalar_vecs = {}
             for s1b_node, s1b_var in s1b_bound.items():
                 if s1b_node in s2_input_nodes and s1b_node not in s1_bound:
-                    if (
-                        plan.stage1b_dag is not None
-                        and s1b_node in plan.stage1b_dag.output_specs
-                    ):
-                        s1b_dt = _cutlass_dtype(
-                            plan.stage1b_dag.output_specs[s1b_node].actual_dtype
-                        )
-                    else:
-                        s1b_dt = "cutlass.Float32"
+                    s1b_dt = _cutlass_dtype(_stage1b_dtype(plan, s1b_node))
                     v_arr = df.new_var("tcgen05_st_s1b_v")
                     s1b_scalar_vecs[s1b_node] = v_arr
                     sub_lines.append(
@@ -1496,6 +1529,14 @@ def codegen_tcgen05_staged_epilogue(
             strip_count = bn // logical_full_n
             logical_strip_n = logical_full_n
             df.cute_state.tcgen05.tile_factor_applied = True
+
+        if strip_count > 1 and ownership != "thread":
+            # At BN=256, warp 0 and warp 2 read columns 0 and 128 in
+            # the same subtile. Combining them would mix separate strips.
+            raise exc.BackendUnsupported(
+                "cute",
+                "staged strip reductions require 128-row-per-CTA thread ownership",
+            )
 
         pathb_lines: list[str] = []
         lse_by_sum = {p.sum_reduction_index: p for p in plan.online_lse_pairs}
@@ -1768,6 +1809,8 @@ def codegen_tcgen05_staged_epilogue(
                             ),
                         ]
                     )
+                # Do not let the next tile overwrite an exchange still being read.
+                pathb_lines.append(f"{wp_bar}.arrive_and_wait()")
             store_row_guard = f"{warp} < cutlass.Int32(2) and {store_row_guard}"
 
         # Finalize online-LSE sum for rows where every element was -inf:
@@ -1808,7 +1851,7 @@ def codegen_tcgen05_staged_epilogue(
                     pathb_lines.append(
                         f"{red_vars[i]} = {red_vars[i]} * cutlass.Float32({float_literal(1.0 / mean_w)})"
                     )
-            row_red_bound[r.node] = red_vars[i]
+            row_red_bound[r.node] = _reduction_result(r.node, red_vars[i])
 
         if plan.stage1b_dag is not None:
             s1b_bound = emit_fx_dag(
@@ -1821,11 +1864,17 @@ def codegen_tcgen05_staged_epilogue(
         else:
             s1b_bound = row_red_bound
 
-        # Emit partial_row and top-k stores.
+        # Emit full-row, partial-row and top-k stores.
         for st in plan.stores:
-            if st.kind == "partial_row":
+            if st.kind in ("row", "partial_row"):
                 tname = df.tensor_arg(st.tensor).name
-                val_v = s1b_bound[st.value_node]
+                val_v = _scalar_store_value(plan, st, s1b_bound)
+                if st.kind == "row":
+                    assert strip_count == 1
+                    pathb_lines.append(
+                        f"if {store_row_guard}:\n    {tname}[{row_var}] = {val_v}"
+                    )
+                    continue
                 if strip_count > 1:
                     col_expr = f"({n_off} // cutlass.Int32({logical_strip_n}) + cutlass.Int32(_st_strip))"
                     st_cols = int(st.tensor.shape[1])

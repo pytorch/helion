@@ -329,11 +329,11 @@ def tcgen05_transposes_skinny_product(
     A operand, 64-row slabs whose N-contiguous rows are 128-byte TMA rows,
     and torch M runs on the N side in 16-column tiles:
 
-        for tile_x, tile_y in hl.tile([768, 128]):  # [64, 16, 128]: 12 x 8 CTAs
-            acc = hl.zeros([tile_x, tile_y], dtype=torch.float32)
+        for tile_y, tile_x in hl.tile([768, 128]):  # [64, 16, 128]: 12 x 8 CTAs
+            acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
             for tile_r in hl.tile(1000):
-                tmp0 = in0[tile_x, tile_r]  # b.T: 64 x 128 box, 128-byte rows
-                tmp1 = in1[tile_r, tile_y]  # a.T: 16 x 128 box (K-major)
+                tmp0 = in0[tile_y, tile_r]  # b.T: 64 x 128 box, 128-byte rows
+                tmp1 = in1[tile_r, tile_x]  # a.T: 16 x 128 box (K-major)
 
     GB300, both orientations autotuned at full effort in one process, of
     stock Inductor (cuBLAS): 0.711 -> 0.900 (128x640x1000, 32x1280x1000 the
@@ -570,9 +570,9 @@ def tcgen05_transposes_misaligned_b_rows(
         for tile_y, tile_x in hl.tile([2048, 20008]):  # as written
             ...
             tmp1 = in1[tile_r, tile_x]  # b: half its N tile per CTA
-        for tile_x, tile_y in hl.tile([20008, 2048]):  # transposed: 2x2
+        for tile_y, tile_x in hl.tile([20008, 2048]):  # transposed: 2x2
             ...                                       # clusters of pairs
-            tmp0 = in0[tile_x, tile_r]  # b.T: multicast to both pairs
+            tmp0 = in0[tile_y, tile_r]  # b.T: multicast to both pairs
 
     GB300, of cuBLAS in one process, 256x256 pair tiles: as written /
     transposed in 2x2 clusters (persistent over the 36 co-resident clusters,
@@ -688,9 +688,9 @@ def tcgen05_transposes_n_edge_b_rows(
     clusters leave busy; the two pairs of a cluster share one b.T tile, a
     quarter of each pair tile's operand bytes from L2:
 
-        for tile_x, tile_y in hl.tile([30528, 32768]):  # transposed: 2x2
+        for tile_y, tile_x in hl.tile([30528, 32768]):  # transposed: 2x2
             ...                                       # clusters of pairs
-            tmp0 = in0[tile_x, tile_r]  # b.T: multicast to both pairs
+            tmp0 = in0[tile_y, tile_r]  # b.T: multicast to both pairs
 
     At the power cap the fewer L2 reads run at a higher clock. GB300, each
     alone in CUDA graphs over cold inputs (the blocks metric), of cuBLAS,
@@ -783,9 +783,9 @@ def tcgen05_transposes_misaligned_a_rows(
         for tile_y, tile_x in hl.tile([512, 1280]):  # as written: 40 pairs
             ...                                       # of 128x128
             tmp0 = in0[tile_y, tile_r]  # a: 64 straddling rows per CTA
-        for tile_x, tile_y in hl.tile([1280, 512]):  # transposed: 70 pairs
+        for tile_y, tile_x in hl.tile([1280, 512]):  # transposed: 70 pairs
             ...                                       # of 128x80
-            tmp1 = in1[tile_r, tile_y]  # a.T: 40 straddling rows per CTA
+            tmp1 = in1[tile_r, tile_x]  # a.T: 40 straddling rows per CTA
 
     (``dense_aligned_n.n_major_b_one_wave_pair128_gain`` prices the two grids
     at 1.13.) GB300, cold full-effort autotunes, both orientations forced, of
@@ -1078,9 +1078,9 @@ def tcgen05_transposes_wide_tf32_product(
     contiguous dimension, so the same wave stores runs of 32 tiles (32 KB)
     of each row, and the boxes store 512-byte rows:
 
-        for tile_x, tile_y in hl.tile([32000, 16384]):
+        for tile_y, tile_x in hl.tile([32000, 16384]):
             ...
-            out0[tile_x, tile_y] = acc  # column-major out.T: 512 B per box row
+            out0[tile_y, tile_x] = acc  # column-major out.T: 512 B per box row
 
     GB300, of stock Inductor (cuBLAS) in one process, CUDA graphs over cold
     inputs (blocks metric, mean of two runs), the 256x256x32 x 6 pair as
@@ -1287,7 +1287,7 @@ def tcgen05_transposes_skinny_batched_product(
     transposed product is the as-written ``batch x n x m x k`` one with a
     column-major output:
 
-        for tile_z, tile_x, tile_y in hl.tile([1024, 128, 32]):
+        for tile_z, tile_y, tile_x in hl.tile([1024, 128, 32]):
             ...  # [1, 128, 32, 128] persistent: 9.35 us
             # out0 [1024, 128, 32] N-contiguous: its transpose is the result
 
@@ -1384,7 +1384,7 @@ def tcgen05_transposes_wave_quantized_batched_product(
 
         for tile_z, tile_y, tile_x in hl.tile([32, 4096, 128]):
             ...  # 32 x 16 = 512 tiles of 256x128: 6.74 waves of 76 pairs
-        for tile_z, tile_x, tile_y in hl.tile([32, 128, 4096]):
+        for tile_z, tile_y, tile_x in hl.tile([32, 128, 4096]):
             ...  # transposed: 32 x 26 = 832 tiles of 128x160: 10.95 waves
             # out0 [32, 128, 4096] N-contiguous: its transpose is the result
 
@@ -2196,9 +2196,9 @@ def _plan_cute_tcgen05_search_candidate(
     # is memory-bound, M and K each at least 128. helion.inductor's
     # transposed GEMV (bf16 4x4096x4096 with a K-major b, out.T = b.T @ a.T,
     # N = 4): the 8-column tile
-    #     for tile_x, tile_y in hl.tile([4096, 4]):  # [64, 8, 128]: 64 CTAs
+    #     for tile_y, tile_x in hl.tile([4096, 4]):  # [64, 8, 128]: 64 CTAs
     #         ...
-    #             tmp1 = in1[tile_r, tile_y]  # a.T: an 8 x 128 box, rows 4-7 zero
+    #             tmp1 = in1[tile_r, tile_x]  # a.T: an 8 x 128 box, rows 4-7 zero
     # runs 8.48 us (GB300, 1.06 of cuBLAS's split-K kernel); the scalar
     # fallback's 4-column block ([64, 4, 16]) runs SIMT, 206 us.
     # The search and the default take that tile (``enable_cute_tcgen05_search``
@@ -2612,6 +2612,7 @@ def enable_cute_tcgen05_search(
     member_major: bool = False,
     member_major_offered: bool = False,
     dual_b_count: int = 1,
+    dual_b_shared_rhs: bool = False,
     dual_b_has_preact: bool = False,
     dual_b_preact_dtype_bytes: int = 0,
     dual_b_interleaved_only: bool = False,
@@ -2749,6 +2750,7 @@ def enable_cute_tcgen05_search(
         max_search_m = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
     spec.tcgen05.search_enabled = True
     spec.tcgen05.dual_b_count = dual_b_count
+    spec.tcgen05.dual_b_shared_rhs = dual_b_shared_rhs
     spec.tcgen05.dual_b_has_preact = dual_b_has_preact
     spec.tcgen05.dual_b_preact_dtype_bytes = dual_b_preact_dtype_bytes
     spec.tcgen05.dual_b_interleaved_only = dual_b_interleaved_only
@@ -3480,6 +3482,15 @@ def enable_cute_tcgen05_search(
             surface.cap_m_search(
                 spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size
             )
+            # Staged epilogues cannot fold a single CTA's 64-row tile: its
+            # lanes hold two rows each. Keep it out of defaults and search
+            # without silently resizing an explicit block_sizes=[64, ...].
+            if spec.tcgen05.staged_epilogue and max_size >= TCGEN05_ONE_CTA_MAX_BLOCK_M:
+                with contextlib.suppress(KeyError):
+                    block_spec = spec.block_sizes.block_id_lookup(block_idx)
+                    block_spec.autotuner_min = max(
+                        block_spec.autotuner_min, TCGEN05_ONE_CTA_MAX_BLOCK_M
+                    )
         else:
             env.block_sizes[block_idx].update_max_block(max_size)
         if min_size < floor:

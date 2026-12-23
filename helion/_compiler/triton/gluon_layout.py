@@ -203,6 +203,8 @@ class _Meta:
     # a concrete load's (pointer, mask, other, flags, block, _ORDERS then): re-issued in a
     # wider layout (``_reload_into``)
     reload: tuple | None = None
+    # a kernel's tensor argument: an allocation's base, sector aligned (``_start_div``)
+    base: bool = False
 
     def consume(self) -> None:
         if _JOURNAL is not None:
@@ -901,6 +903,72 @@ class HelionGluonSemantic(GluonSemantic):
         )
         return _vector(shape, order, bits, align, self._warps(), max_bits)  # pyrefly: ignore [bad-return]
 
+    def _warp_run(self, layout: Any, ptr: Any, fast: int, vector: int, run: int) -> int:
+        """The consecutive elements along ``fast`` that one warp's access through
+        ``ptr`` from ``layout`` covers: a vector of its lowest register bases along
+        ``fast`` (at most ``vector`` elements), then its lowest lane bases
+        continuing them; at most ``run`` (the contiguous elements there)."""
+        regs, lanes, _warps, _blocks = self._linear_bases(layout, _shape(ptr))
+        rank = len(_shape(ptr))
+
+        def unit(i: int) -> list[int]:
+            return [1 << i if d == fast else 0 for d in range(rank)]
+
+        n = 0
+        while n < len(regs) and regs[n] == unit(n) and (2 << n) <= vector:
+            n += 1
+        lead = n
+        while n - lead < len(lanes) and lanes[n - lead] == unit(n):
+            n += 1
+        return min(1 << n, run)
+
+    def _start_div(self, ptr: Any, dim: int) -> int:
+        """The bytes dividing ``ptr``'s addresses along ``dim`` from its tensor's
+        base: for a kernel's tensor argument plus offsets (``base + offsets``, a
+        Helion subscript's form), the offsets' divisibility times the element
+        size, an allocation's base being taken as sector aligned (Triton's
+        specialization proves 16 bytes of it, ``_Meta.base``); else ``ptr``'s
+        own divisibility."""
+        m = self.meta.get(ptr.handle.id())
+        recipe = m.recipe if m is not None else None
+        if recipe is not None and recipe[0] == "add":
+            ops = recipe[1][:2]
+            bases = [
+                x
+                for x in ops
+                if isinstance(x, gl.tensor)
+                and not _is_block(x)
+                and (b := self.meta.get(x.handle.id())) is not None
+                and b.base
+            ]
+            offsets = [x for x in ops if _is_block(x) and x.dtype.is_int()]
+            if len(bases) == 1 and len(offsets) == 1:
+                bits = max(ptr.type.element_ty.element_ty.primitive_bitwidth, 8)
+                div = self._ai(offsets[0], _shape(ptr)).div[dim]
+                return _mul_div(div, bits // 8)
+        return self._ai(ptr).div[dim]
+
+    def _writes_sectors(self, layout: Any, ptr: Any, max_bits: int) -> bool:
+        """Whether an access through ``ptr`` from ``layout`` writes whole 32-byte
+        sectors per warp instruction: along the pointers' contiguous dimension,
+        a thread's vector (``_warp_run``: within the access width and the
+        pointers' alignment) then the warp's lanes continuing it run over whole
+        sectors from sector-aligned starts (``_start_div``).  Where no layout
+        does (runs shorter than a sector, a scatter), whether it runs as far as
+        Triton's coalesced layout (``_coalesced``).  Copies in lanes cost a
+        store nothing (one of them stores).  (An ``i1`` element is a byte.)"""
+        shape = _shape(ptr)
+        ai = self._ai(ptr)
+        fast = min(range(len(shape)), key=lambda d: (-ai.contig[d], -d))
+        bits = max(ptr.type.element_ty.element_ty.primitive_bitwidth, 8)
+        run = min(ai.contig[fast], shape[fast])
+        vector = min(max(ai.div[fast] * 8 // bits, 1), run, max(max_bits // bits, 1))
+        have = self._warp_run(layout, ptr, fast, vector, run)
+        if have % (256 // bits) == 0 and self._start_div(ptr, fast) >= 32:
+            return True
+        coalesced = self._coalesced(ptr, max_bits)
+        return have >= self._warp_run(coalesced, ptr, fast, vector, run)
+
     # ---- overrides --------------------------------------------------------------
 
     # Triton-language builtins (``tl.arange`` in a ``@triton.jit`` helper) pass no layout.
@@ -1012,6 +1080,12 @@ class HelionGluonSemantic(GluonSemantic):
         """``x``'s register bases and its lane and warp bases."""
         regs, lanes, warps, _blocks = self._linear_bases(x.type.layout, _shape(x))
         return regs, lanes + warps
+
+    def _copies(self, layout: Any, shape: list[int]) -> bool:
+        """Whether ``layout`` holds an element of ``shape`` in several registers,
+        lanes or warps (a zero basis)."""
+        zero = [0] * len(shape)
+        return any(zero in bases for bases in self._linear_bases(layout, shape)[:3])
 
     def _linear_bases(self, layout: Any, shape: list[int]) -> list[list[list[int]]]:
         """``layout``'s register, lane, warp and block bases over ``shape``."""
@@ -1166,8 +1240,12 @@ class HelionGluonSemantic(GluonSemantic):
         )
 
     def _store_like(
-        self, ptr: Any, val: Any, mask: Any, max_bits: int = 128
+        self, ptr: Any, val: Any, mask: Any, max_bits: int = 128, copies: bool = True
     ) -> tuple[Any, Any, Any]:
+        """An access's pointer, value and mask in one layout (``copies``: whether
+        a layout holding an element in several threads or registers may be
+        kept; an atomic's may not: its result would be broadcast through
+        shared memory, a register held twice would add twice)."""
         if not _is_auto(ptr):
             if (new := self._recoalesce(ptr, max_bits)) is not ptr:
                 lay = new.type.layout
@@ -1180,8 +1258,23 @@ class HelionGluonSemantic(GluonSemantic):
             return ptr, val, mask
         anchored = [x for x in (val, mask) if _is_block(x) and not _is_auto(x)]
         if not anchored or self._anchors(ptr):
-            # An anchor (as Triton's coalesce): the store stays coalesced, its operands convert.
-            ptr = self._adopt(ptr, self._coalesced(ptr, max_bits))
+            # An anchor (as Triton's coalesce): the access stays coalesced, its
+            # operands convert; but an operand whose own layout writes whole
+            # sectors already (``_writes_sectors``) gives the access its layout:
+            # the same sectors, no round trip through shared memory.
+            held = next(
+                (
+                    x.type.layout
+                    for x in anchored
+                    if _shape(x) == _shape(ptr)
+                    and (copies or not self._copies(x.type.layout, _shape(ptr)))
+                    and self._writes_sectors(x.type.layout, ptr, max_bits)
+                ),
+                None,
+            )
+            if held is None:
+                held = self._coalesced(ptr, max_bits)
+            ptr = self._adopt(ptr, held)
             lay = ptr.type.layout
             val, mask = (
                 super(HelionGluonSemantic, self).convert_layout(x, lay)
@@ -1213,7 +1306,9 @@ class HelionGluonSemantic(GluonSemantic):
             ty = ptr.type.scalar.element_ty
             wide = ty.is_floating() and ty.primitive_bitwidth < 64
             bits = 128 if wide else ty.primitive_bitwidth
-            ptr, val, mask = self._store_like(ptr, val, mask, max_bits=bits)
+            ptr, val, mask = self._store_like(
+                ptr, val, mask, max_bits=bits, copies=False
+            )
             held = next(
                 (x for x in (ptr, val) if _is_block(x) and not _is_auto(x)), None
             )
@@ -1723,7 +1818,9 @@ def _note_arguments(
 ) -> None:
     """Axis info of a function's scalar arguments as Triton's analysis seeds it: a
     kernel's specialized divisibility (``tt.divisibility``, else 1), a callee's
-    from its caller's values."""
+    from its caller's values; and which are a kernel's tensor arguments
+    (``_Meta.base``): its pointers specialized 16-byte aligned (one not is no
+    allocation's base), a callee's as its caller's."""
     deserialize = prototype.deserialize
 
     def note(fn: Any) -> Any:
@@ -1734,13 +1831,22 @@ def _note_arguments(
             if isinstance(value, gl.tensor) and not _is_block(value):
                 if caller is not None:
                     sem, args = caller
+                    arg = get_iterable_path(args, path)
+                    given = (
+                        sem.meta.get(arg.handle.id())
+                        if isinstance(arg, gl.tensor)
+                        else None
+                    )
                     _STATE[value.handle.id()] = _Meta(
-                        ai=sem._ai(get_iterable_path(args, path))
+                        ai=sem._ai(arg), base=given is not None and given.base
                     )
                     return
                 specs = dict(prototype.attrs.get(path, []))
                 div = specs.get("tt.divisibility", 1)
-                _STATE[value.handle.id()] = _Meta(ai=_AI((1,), (div,), (1,)))
+                _STATE[value.handle.id()] = _Meta(
+                    ai=_AI((1,), (div,), (1,)),
+                    base=value.dtype.is_ptr() and div >= 16,
+                )
 
         _apply_with_path(prototype.arg_types, one)
         return values

@@ -2291,9 +2291,9 @@ def _tcgen05_grouped_row_span_fits_index_type(
     A grouped store reaches a group's rows at ``tensor.iterator + start *
     tensor.layout.stride[0]``, a product in the type that the kernel
     computes its indices in: the caller passes the rows up to the last row
-    at which a group may start. The bind chooses that type from the element
-    counts of its own tensors (32 bits unless one of them needs more, or
-    the kernel's ``index_dtype`` setting says otherwise), so a launch with
+    at which a group may start. The bind chooses that type from the sizes
+    and strides of its own arguments unless ``index_dtype`` is explicit.
+    A launch with
     another tensor can pass it: a group that starts at row 128 of rows
     2**25 elements apart wraps a 32-bit product to zero. The device adds
     the product to the pointer as a signed number whatever the sign of the

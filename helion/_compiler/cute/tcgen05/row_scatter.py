@@ -127,11 +127,11 @@ def analyze_tcgen05_row_scatter_store(
 ) -> Tcgen05RowScatterSink | None:
     """The row-scatter sink ``store`` is, or ``None``."""
     mode: Literal["add", "store"]
-    if store.op != "call_function" or len(store.args) != 4:
+    if store.op != "call_function":
         return None
     if store.target is atomic_ops.atomic_add:
         # Vector ``red.global.add`` has no return value and relaxed semantics.
-        if store.args[3] != "relaxed" or len(store.users) != 0:
+        if not atomic_ops.plain_relaxed_atomic_add(store) or len(store.users) != 0:
             return None
         mode = "add"
     elif store.target is memory_ops.store:
@@ -226,10 +226,10 @@ def _scatter_candidates(graphs: Sequence[GraphInfo]) -> list[Node]:
     candidates: list[Node] = []
     for graph_info in graphs:
         for node in graph_info.graph.nodes:
-            if node.op != "call_function" or len(node.args) != 4:
+            if node.op != "call_function":
                 continue
             if node.target is atomic_ops.atomic_add:
-                if node.args[3] == "relaxed" and len(node.users) == 0:
+                if atomic_ops.plain_relaxed_atomic_add(node) and len(node.users) == 0:
                     candidates.append(node)
             elif node.target is memory_ops.store and node.args[3] is None:
                 index = node.args[1]

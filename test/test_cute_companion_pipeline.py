@@ -2855,6 +2855,22 @@ def test_an_aot_cache_around_any_search_keeps_the_barrier(
 
 
 @cpu_render
+def test_companion_packets_follow_the_consumers_launch() -> None:
+    bound = _bind(_copy_project, _copy_args())
+    for pdl, policy in (
+        (False, "nc_l2_first"),
+        (True, "nc_l2_first"),
+        (True, ["nc_l2_first"]),
+    ):
+        config = _config(
+            producer=PRODUCER | {"load_eviction_policies": policy},
+            consumer=CONSUMER_MN | {"cute_pdl": pdl},
+        )
+        (source,) = stage_sources(bound.to_code(config))
+        assert ("_cute_load_nc_l2_evict_first" in source) is not pdl
+
+
+@cpu_render
 def test_dependent_consumer_waits_before_the_launch_state() -> None:
     """A worklist launched as a programmatic dependent starts under the kernel
     before it, which may be the previous launch of the same state: the joined

@@ -887,6 +887,111 @@ def test_the_handler_raises_the_refusal_from_the_failure() -> None:
         host_tensor_placeholders.raise_unloaded_host_tensor(first, lambda: module)
 
 
+@pytest.mark.parametrize("device_code_in_strings", [False, True])
+def test_shared_inductor_wrapper_namespaces_diagnostic_records(
+    device_code_in_strings: bool,
+) -> None:
+    # The same host variable can name a different invalid operation in each
+    # template. MSL expressions can carry placeholders inside Python strings.
+    placeholder = "_unloaded_host_tensor_y"
+    body = (
+        f"return {placeholder!r}" if device_code_in_strings else f"return {placeholder}"
+    )
+    namespace: dict[str, object] = {}
+    for suffix, operation in (("first", "store"), ("second", "add")):
+        module = ast.parse(f"def {suffix}():\n    {body}")
+        module.body.append(
+            host_tensor_placeholders.record_statement({placeholder: ("y", operation)})
+        )
+        module.body.extend(
+            ast.parse(
+                f"def host_{suffix}({placeholder}):\n    return {placeholder}"
+            ).body
+        )
+        host_tensor_placeholders.namespace_inductor_record(
+            module, suffix, device_code_in_strings=device_code_in_strings
+        )
+        assert f"return {placeholder}_{suffix}" in ast.unparse(module).replace("'", "")
+        host_body = ast.unparse(module.body[-1])
+        assert host_body.endswith(f"return {placeholder}")
+        exec(
+            compile(ast.fix_missing_locations(module), "<generated>", "exec"), namespace
+        )
+    for suffix, operation in (("first", "store"), ("second", "add")):
+        with pytest.raises(exc.HostTensorDirectUsage, match=f"in op '{operation}'"):
+            host_tensor_placeholders.raise_unloaded_host_tensor(
+                _failure(f"{placeholder}_{suffix}"), lambda: namespace
+            )
+
+
+def _loaded_with_colliding_host_param(
+    _unloaded_host_tensor_y: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    out = torch.zeros_like(_unloaded_host_tensor_y)
+    for tile in hl.tile(_unloaded_host_tensor_y.size(0)):
+        out[tile] = hl.load(_unloaded_host_tensor_y, [tile], extra_mask=y)
+    return out
+
+
+def test_rename_with_placeholders_preserves_two_template_diagnostics() -> None:
+    from helion import _compat
+
+    if not _compat.supports_torch_compile_fusion():
+        pytest.skip("this PyTorch build lacks Helion template fusion entrypoints")
+    from torch._inductor.utils import Placeholder
+
+    from helion._compiler._inductor.template_buffer import HelionTemplateBuffer
+
+    # Drive the real Inductor template renamer on two invalid kernels that both
+    # name host tensor `y` for different operations, with a host parameter that
+    # matches the placeholder spelling.
+    cases = (
+        (stored_by_hl_store, (_vector(), torch.tensor(3.0)), "store"),
+        (_loaded_with_colliding_host_param, (_vector(), torch.tensor(True)), "load"),
+    )
+    sources: list[str] = []
+    for idx, (fn, args, _) in enumerate(cases):
+        kernel = helion.kernel(fn, static_shapes=True, autotune_effort="none")
+        bound = cpu_bind(kernel, args)
+        root = ast.parse(bound.to_code(bound.config_spec.default_config()))
+        template = HelionTemplateBuffer.__new__(HelionTemplateBuffer)
+        template._helion_kernel = kernel
+        template._bound_kernel = bound
+        template._rename_with_placeholders(root)
+        if idx:
+            root.body = [
+                stmt
+                for stmt in root.body
+                if not isinstance(stmt, ast.ImportFrom) or stmt.module != "__future__"
+            ]
+        sources.append(
+            ast.unparse(root).replace(
+                str(Placeholder.KERNEL_NAME), f"generated_kernel_{idx}"
+            )
+        )
+    assert "_unloaded_host_tensor_y_generated_kernel_0" in sources[0]
+    assert "_unloaded_host_tensor_y_generated_kernel_1" in sources[1]
+    combined = ast.parse("\n\n".join(sources))
+    host_fn = next(
+        stmt
+        for stmt in combined.body
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "generated_kernel_1"
+    )
+    host_names = {node.id for node in ast.walk(host_fn) if isinstance(node, ast.Name)}
+    assert "_unloaded_host_tensor_y" in host_names
+    assert "_unloaded_host_tensor_y_generated_kernel_1" not in host_names
+    record_updates = [stmt for stmt in combined.body if isinstance(stmt, ast.Expr)]
+    assert len(record_updates) == 2
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(record_updates, []), "<generated>", "exec"), namespace)
+    for idx, (_, _, op) in enumerate(cases):
+        with pytest.raises(exc.HostTensorDirectUsage, match=f"in op '{op}'"):
+            host_tensor_placeholders.raise_unloaded_host_tensor(
+                _failure(f"_unloaded_host_tensor_y_generated_kernel_{idx}"),
+                lambda: namespace,
+            )
+
+
 class _QuotingError(Exception):
     """An error that quotes source lines beside its diagnostic, as Triton's
     `CompilationError` does (`error_message`)."""

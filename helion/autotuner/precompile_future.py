@@ -946,14 +946,16 @@ def _write_error_result(
         )
 
 
-def _prefetch_code_hook_installed() -> bool:
-    """Whether this process compiles under ``hl.prefetch_code``'s stages hook
-    (``helion.runtime.triton.prefetch_code``, imported by the first kernel that
-    calls it); a spawned child installs it only when told."""
+def _stage_passes() -> tuple[str, ...]:
+    """The Helion compiler stage passes this process compiles under, in install
+    order (``helion.runtime.triton.stage_hooks``: ``hl.prefetch_code``'s, the
+    TMA cache policies' and Gluon's SLP switch, imported by the first kernel
+    that needs one); a spawned child installs them only when told."""
     from triton import knobs
 
-    hook = knobs.runtime.add_stages_inspection_hook
-    return getattr(hook, "prefetch_code_key", None) is not None
+    from ..runtime.triton.stage_hooks import stage_passes
+
+    return stage_passes(knobs.runtime.add_stages_inspection_hook)
 
 
 def _run_kernel_in_subprocess_spawn(
@@ -961,17 +963,18 @@ def _run_kernel_in_subprocess_spawn(
     args_path: str,
     result_path: str,
     decorator: str,
-    prefetch_code_hook: bool = False,
+    stage_passes: tuple[str, ...] = (),
 ) -> None:
     start_isolated_process_group()
     # Exit status 0 only after the "ok" result (see the fork child below).
     status = 1
     _cap: list[str] = [""]
     try:
-        if prefetch_code_hook:
-            # The parent compiles under hl.prefetch_code's stages hook, which
-            # keys every kernel; compile the specialization it will look up.
-            import helion.runtime.triton.prefetch_code  # noqa: F401
+        # The parent compiles under these passes' stages hook, which keys every
+        # kernel; compile the specialization it will look up (in the parent's
+        # order: the key's).
+        for name in stage_passes:
+            importlib.import_module(name)
 
         fn = _load_compiled_fn(fn_spec)
         args = load_trusted_kernel_args(args_path)
@@ -1257,7 +1260,7 @@ class PrecompileFuture:
                         args_path,
                         result_path,
                         decorator,
-                        _prefetch_code_hook_installed(),
+                        _stage_passes(),
                     ),
                 ),
             )

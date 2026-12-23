@@ -47,6 +47,7 @@ import textwrap
 import types
 from typing import TYPE_CHECKING
 from typing import cast
+from typing import overload
 
 import torch
 
@@ -234,16 +235,36 @@ def recording_dispatches() -> Iterator[list[list[object]]]:
         _DISPATCHES.reset(token)
 
 
-def metal_jit(fn: Callable[..., object]) -> _MetalKernel:
-    """Decorator that JIT-compiles a Python function to an MSL Metal kernel."""
-    return _MetalKernel(fn)
+@overload
+def metal_jit(fn: Callable[..., object], /) -> _MetalKernel: ...
+
+
+@overload
+def metal_jit(
+    *, metadata: dict[str, object]
+) -> Callable[[Callable[..., object]], _MetalKernel]: ...
+
+
+def metal_jit(
+    fn: Callable[..., object] | None = None,
+    /,
+    *,
+    metadata: dict[str, object] | None = None,
+) -> _MetalKernel | Callable[[Callable[..., object]], _MetalKernel]:
+    """JIT-compile a Python function to MSL with its own wrapper metadata."""
+    if fn is not None:
+        return _MetalKernel(fn)
+    return functools.partial(_MetalKernel, metadata=metadata)
 
 
 class _MetalKernel:
     """Wrapped Metal kernel that translates Python AST to MSL on first call."""
 
-    def __init__(self, fn: Callable[..., object]) -> None:
+    def __init__(
+        self, fn: Callable[..., object], *, metadata: dict[str, object] | None = None
+    ) -> None:
         self._fn = fn
+        self._metadata = fn.__globals__ if metadata is None else metadata
         self._name = fn.__name__
         self.msl_source: str | None = None
         #: The plan of each launch signature, by its key.
@@ -268,7 +289,7 @@ class _MetalKernel:
 
     @property
     def fn_globals(self) -> dict[str, object]:
-        """The globals of the generated module that defines the kernel."""
+        """The module's globals, including late-bound launcher diagnostics."""
         return self._fn.__globals__
 
     def capture(
@@ -294,10 +315,11 @@ class _MetalKernel:
         params = {p.name: p for p in msl.params}
         # A phased launch's ticket counters are written, through atomics,
         # and their contents read only as the zeros each call starts from.
-        counters = self._fn.__globals__.get(PHASE_STATE_GLOBAL)
+        counters = self._metadata.get(PHASE_STATE_GLOBAL)
         # The phases that read and that store to each of its tensor arguments.
-        access: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = (
-            self._fn.__globals__.get(PHASE_ACCESS_GLOBAL, {})
+        access = cast(
+            "dict[str, tuple[tuple[int, ...], tuple[int, ...]]]",
+            self._metadata.get(PHASE_ACCESS_GLOBAL, {}),
         )
         # A per-tile launch's counters are the kernel's own, kept for its
         # later launches (``metal_launcher.tile_counters``): a capture gets
@@ -442,7 +464,7 @@ class _MetalKernel:
         """The pairs the launch checks (``lane_reduction.record_alias_checks``)."""
         return cast(
             "tuple[tuple[str, str, bool], ...]",
-            self._fn.__globals__.get(f"{ALIAS_CHECKS_PREFIX}{self._name}", ()),
+            self._metadata.get(f"{ALIAS_CHECKS_PREFIX}{self._name}", ()),
         )
 
     def _run_facts(self, args: tuple[object, ...]) -> tuple[object, ...]:
@@ -461,7 +483,7 @@ class _MetalKernel:
         """Whether the shader depends on whether the tensors' spans fit 32
         bits (:func:`_spans_fit`): a kernel indexed in 32 bits whose stepped
         form offsets its views in 32 bits where they do."""
-        return self._fn.__globals__.get(INDEX_32_GLOBAL) is True and _stepped_runs(
+        return self._metadata.get(INDEX_32_GLOBAL) is True and _stepped_runs(
             self._fn_def().body
         )
 
@@ -488,12 +510,12 @@ class _MetalKernel:
             self._keys_lane_relations
             or self._may_replay_visible_max
             or self._has_lane_loops
-            or bool(_read_inside_slices(self._fn.__globals__))
+            or bool(_read_inside_slices(self._metadata))
             # The tile stash keeps a tensor's loads only where the call
             # proves it apart (``tile_stash``); keyed, the masked loads of a
             # buffer that may overlap a written one stay under their masks
             # too (KNOWN_GAPS.md, metal-selected-loads-unproven-storage).
-            or self._fn.__globals__.get(TILE_STASH_GLOBAL) is True
+            or self._metadata.get(TILE_STASH_GLOBAL) is True
         )
 
     @functools.cached_property
@@ -515,7 +537,7 @@ class _MetalKernel:
         # lane checks, including unclassified distinct MTLBuffer handles.
         return (
             self._overlaps_matter()
-            and self._fn.__globals__.get(FAST_MATH_GLOBAL) is not True
+            and self._metadata.get(FAST_MATH_GLOBAL) is not True
             and any(
                 isinstance(node, ast.Call)
                 and ast.unparse(node.func) == f"{REDUCTION_NAMESPACE}.group_max"
@@ -528,7 +550,7 @@ class _MetalKernel:
     def _overlaps_matter(self) -> bool:
         """Whether legacy repeated-update checks use storage-relative overlap."""
         if self._keys_overlaps is None:
-            self._keys_overlaps = REPEATED_READS_GLOBAL in self._fn.__globals__
+            self._keys_overlaps = REPEATED_READS_GLOBAL in self._metadata
         return self._keys_overlaps
 
     def _completes_tiles(self) -> bool:
@@ -536,7 +558,7 @@ class _MetalKernel:
         (``TILE_COMPLETION_GLOBAL``): its shader then depends on whether an
         argument's view overlaps itself too (:func:`_shares_tile_buffers`)."""
         if self._keys_tiles is None:
-            self._keys_tiles = TILE_COMPLETION_GLOBAL in self._fn.__globals__
+            self._keys_tiles = TILE_COMPLETION_GLOBAL in self._metadata
         return self._keys_tiles
 
     def lay_out(self, layout: tuple[int, int, int] | None) -> None:
@@ -711,7 +733,7 @@ class _MetalKernel:
                 body_stmts=self._fn_def().body,
                 param_names=param_names,
                 args=args,
-                fn_globals=self._fn.__globals__,
+                fn_globals=self._metadata,
                 required_threads_per_threadgroup=block_dims,
                 by_value={
                     param_names[i]: _RUNTIME_SCALAR_TYPES[type(args[i])]
@@ -1126,6 +1148,7 @@ def _generate_msl_kernel(
     from .lane_fold import BF16_CAST
     from .lane_fold import round_bf16_scalar_casts
     from .mpp_matmul import BF16_CAST_PREAMBLE
+    from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
     from .mpp_matmul import ROUND
     from .mpp_matmul import ROUND_PREAMBLE
     from .mpp_matmul import elementize
@@ -1158,10 +1181,22 @@ def _generate_msl_kernel(
                     )
                 atomic_targets[target] += 1
     if atomic_targets:
-        if any(_matmul_kinds(body_stmts)):
+        mpp, fragments, registers = _matmul_kinds(body_stmts)
+        if (
+            fragments
+            or registers
+            or (
+                mpp
+                and fn_globals.get(f"{MATERIALIZED_DOTS_PREFIX}{kernel_name}")
+                is not True
+            )
+        ):
             raise exc.BackendUnsupported(
                 "metal", "hl.atomic_add beside a cooperative matmul"
             )
+        # A materialized-dot plan's atomic still runs in Scalar, with the
+        # usual writer election. Its target must not alias any ordinary
+        # access, including a device view named by an MPP run.
         # This lowering does not order ordinary accesses against atomic RMWs.
         # Resolve through real launch storage, not just formal parameter names.
         nodes = ast.walk(ast.Module(body=body_stmts, type_ignores=[]))
@@ -2971,6 +3006,52 @@ def least_threadgroup_buffers(
         (name, dtype, slots if isinstance(slots, int) else 1)
         for name, dtype, slots in declared
     ]
+
+
+def check_materialized_dot_body(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    launch: tuple[int, int, int],
+    tensor_dtypes: Mapping[str, torch.dtype],
+) -> None:
+    """Check the alternate plan before it reaches runtime MSL assembly.
+
+    Scalar staging and atomics can require lane jams which the launch's
+    layout cannot take. Size scratch after that same expansion and sharing,
+    rather than counting the unshared logical tiles (or waiting for launch).
+    """
+    from .fragment_mma import FRAGMENT_LOWERING
+    from .mask_elision import MppHandoffUnavailable
+    from .mpp_matmul import elementize
+    from .mpp_registers import REGISTER_LOWERING
+
+    body = ast.parse(ast.unparse(ast.Module(body=body_stmts, type_ignores=[]))).body
+    buffers = frozenset(
+        target.id[len(TG_BUFFER_GLOBAL_PREFIX) :]
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX)
+    )
+    hints = _DropTritonHints()
+    try:
+        body = elementize(
+            [hints.visit(s) for s in body],
+            tensor_dtypes,
+            buffers,
+            launch,
+            FRAGMENT_LOWERING,
+            REGISTER_LOWERING,
+        )
+    except exc.BackendUnsupported as error:
+        raise MppHandoffUnavailable(str(error)) from error
+    if not assembled_buffers_fit(
+        [ast.fix_missing_locations(stmt) for stmt in body], module_statements, launch, 0
+    ):
+        raise MppHandoffUnavailable(
+            "materialized dot handoff exceeds the Metal threadgroup scratch budget"
+        )
 
 
 def assembled_buffers_fit(

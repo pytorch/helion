@@ -160,6 +160,17 @@ def _root_configs(
         else:
             normalized = dict(root.config_spec.normalized_config(requested).config)
         result.append(normalized)
+    if result[-1].get(LAUNCH_PDL_KEY) is True:
+        # The producer's own PDL is off, but its packets follow the
+        # consumer's wait. A noncoherent load can move before that wait.
+        for producer in result[:-1]:
+            policies = producer.get(LOAD_POLICIES_KEY)
+            if policies == "nc_l2_first":
+                producer[LOAD_POLICIES_KEY] = ""
+            elif isinstance(policies, list):
+                producer[LOAD_POLICIES_KEY] = [
+                    "" if hint == "nc_l2_first" else hint for hint in policies
+                ]
     return result
 
 

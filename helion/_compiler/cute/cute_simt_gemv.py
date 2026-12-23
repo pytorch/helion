@@ -36,6 +36,7 @@ import torch
 
 from ... import exc
 from ..compile_environment import CompileEnvironment
+from .cache_policy_loads import PACKET_LOAD_HELPERS
 from .cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from .cute_warp_mma_gemm import _canonical_block_ids
 from .cute_warp_mma_gemm import _k_loop_candidates
@@ -523,6 +524,23 @@ def _register_module_imports(cg: GenerateAST, imports: list[str]) -> None:
             existing.add(imp)
 
 
+def _weight_load_import(cg: GenerateAST, packet_bytes: int, name: str) -> str:
+    """Keep the L2 eviction hint when a dependent launch needs coherent loads."""
+    from .pdl_ops import pdl_allows_noncoherent_loads
+
+    policy = (
+        "nc_l2_first"
+        if pdl_allows_noncoherent_loads(cg.device_function.config)
+        else "l1_l2_first"
+    )
+    helper = next(
+        row
+        for row in PACKET_LOAD_HELPERS
+        if row.family == policy and row.packet_bytes == packet_bytes
+    )
+    return dataclasses.replace(helper, name=name).import_line
+
+
 def _codegen_simt_gemv_coop_fp32(
     cg: GenerateAST,
     match: CuteSimtGemvMatch,
@@ -542,9 +560,6 @@ def _codegen_simt_gemv_coop_fp32(
     is_bf16 = match.in_dtype is torch.bfloat16
     round_fn = "round_f32x2_to_bf16_f32x2" if is_bf16 else "round_f32x2_to_fp16_f32x2"
     unpack_fn = "bf16x4_to_f32x4" if is_bf16 else "fp16x4_to_f32x4"
-    ld_w_fn = (
-        "load_nc_l2_evict_first_32b" if k_elem == 8 else "load_nc_l2_evict_first_16b"
-    )
     ld_x_fn = (
         "load_v16b_l1_l2_evict_last" if k_elem == 8 else "load_v8b_l1_l2_evict_last"
     )
@@ -554,10 +569,7 @@ def _codegen_simt_gemv_coop_fp32(
         [
             "from cutlass._mlir import ir",
             "from cutlass.utils import SmemAllocator",
-            (
-                "from helion._compiler.cute.readonly_packet_load_helpers import "
-                f"{ld_w_fn} as _cute_simt_gemv_ld_w"
-            ),
+            _weight_load_import(cg, k_elem * 4, "_cute_simt_gemv_ld_w"),
             (
                 "from helion._compiler.cute.l2_policy import "
                 f"{ld_x_fn} as _cute_simt_gemv_ld_x"
@@ -751,10 +763,7 @@ def codegen_simt_gemv(cg: GenerateAST) -> bool:
 
     imports = ["from cutlass._mlir import ir"]
     if use_evict_first:
-        imports.append(
-            "from helion._compiler.cute.readonly_packet_load_helpers import "
-            "load_nc_l2_evict_first_16b as _cute_simt_gemv_ld16_evict_first"
-        )
+        imports.append(_weight_load_import(cg, 16, "_cute_simt_gemv_ld16_evict_first"))
     _register_module_imports(cg, imports)
 
     n_steps = match.k // SIMT_GEMV_K_STEP

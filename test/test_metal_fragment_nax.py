@@ -1,8 +1,8 @@
 """The M5's 16x16 fragment atom (``fragment_mma.FragmentAtom``): fragment
 runs as ``matmul2d`` of 16x16x32 at SIMD-group scope on cooperative tensors
 copied from a lane's registers, which a plan takes on a GPU whose neural
-accelerators run half inputs fast when every group's operands are half or
-bfloat, its tiles whole 16x16 blocks (a SIMD group's share of the rows
+accelerators run half inputs fast when every group's operands are half,
+bfloat, or int8, its tiles whole 16x16 blocks (a SIMD group's share of the rows
 included) and its K tiles whole 32-deep steps (``fragment_mma.nax_refusal``);
 any other plan keeps the 8x8 atom.  Renders on CPU tensors with the atom
 forced (``helion._testing.metal_fragment.fragment_atom``), with no Apple GPU;
@@ -474,9 +474,10 @@ class TestFragmentNax(TestCase):
         each four of a lane's elements, which run along K in a's rows and
         along N in b's, as one vector where all four are live, under a
         guard of the rows' tests (one row for all four) and of the first
-        column's lower and the last column's upper bounds; elsewhere each
-        element loads on its own, masked, as before.  Half and bfloat
-        operands alike."""
+        column's lower and the last column's upper bounds; elsewhere,
+        ``a_packed`` (whose unit-stride K dim is unmasked) zeroes all four
+        directly, while ``b`` (masked along unit-stride N) loads each element
+        masked on its own.  Half and bfloat operands alike."""
         for dtype, storage in ((torch.float16, "half"), (torch.bfloat16, "ushort")):
             with self.subTest(dtype=dtype):
                 args, _ = jagged_args((40, 0, 64, 29), 64, 72, dtype, "cpu")
@@ -504,8 +505,10 @@ class TestFragmentNax(TestCase):
                     "(((_BLOCK_SIZE_1 * offset_4) + (_e_n + 3)) < 72))) {"
                 )
                 self.assertEqual(loop.count(columns), 16)
-                # The elements past a group's end or N load masked.
-                self.assertIn("_helion_masked(a_packed[", loop)
+                # Rows past a group's end have an unmasked unit-stride K dim so
+                # all four elements zero directly; columns past N load masked.
+                self.assertNotIn("_helion_masked(a_packed[", loop)
+                self.assertIn("_frag_a[0] = 0;", loop)
                 self.assertIn("_helion_masked(b[", loop)
 
     def test_packed_read_names_reserved(self) -> None:
@@ -632,14 +635,13 @@ class TestFragmentNax(TestCase):
             self.assertFalse(early(msl, tensor), tensor)
 
     def test_lane_order(self) -> None:
-        """3-, 5- and 6-bit codes beside x, whose bits in natural order the
-        fold leaves to each element, take lane order
+        """3-, 4-, 5- and 6-bit codes beside x take lane order
         (``fragment_mma._lane_order``) on both sides: a lane's codes of each
         of its two weight rows over the K tile's four steps are 32 adjacent
         ones, which one array window of ``bits`` 32-bit words holds, read
-        before the steps, each code at a constant word and shift, with no
-        division, remainder or word load left in the elements.  4-bit codes
-        don't straddle words and keep natural order."""
+        before the steps from narrow words (alignment-safe for any view base),
+        each code at a constant word and shift, with no division, remainder or
+        word load left in the elements."""
         lanes = "16 * _fn + 8 * _fs + 4 * ((_fi >> 3) & 1) + (_fi & 3)"
         for bits in (3, 4, 5, 6):
             with self.subTest(bits=bits):
@@ -647,10 +649,6 @@ class TestFragmentNax(TestCase):
                 msl = _render(affine_mm_f16, args, fragment_config([16, 16, 128]))
                 loop = msl[msl.index("for (int offset_2") :]
                 forms = set(re.findall(r"int _e_k = ([^;]+);", loop))
-                if bits == 4:
-                    self.assertNotIn(lanes, forms)
-                    self.assertNotIn("_mbw", loop)
-                    continue
                 self.assertEqual(forms, {lanes})
                 # Each 32-bit word from its two 16-bit halves.
                 words = re.findall(
@@ -676,6 +674,36 @@ class TestFragmentNax(TestCase):
                     )
                 for absent in ("floor_divide", "remainder", "w["):
                     self.assertNotIn(absent, loop)
+
+    def test_4bit_large_weight_uses_64bit_window_offset(self) -> None:
+        """A >= 256 MiB 4-bit weight (N=131072, K=8192 -> 512 MiB, bit offsets
+        past 2**31) emits 64-bit ``const long`` array-window offsets and
+        alignment-safe narrow-word loads on CPU-only codegen."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def w4_big(x: torch.Tensor, w_u8: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w_u8.size(0)
+            out = torch.empty([m, n], dtype=torch.float16, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k, block_size=128):
+                    byte = w_u8[tile_n, tile_k.index // 2].to(torch.int32)
+                    nib = ((byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF).to(
+                        torch.float16
+                    )
+                    acc = hl.dot(x[tile_m, tile_k], nib.T, acc=acc)
+                out[tile_m, tile_n] = acc.to(torch.float16)
+            return out
+
+        x = torch.empty((8, 8192), dtype=torch.float16)
+        w_u8 = torch.empty((131072, 4096), dtype=torch.uint8)
+        msl = _render(w4_big, (x, w_u8), fragment_config([16, 32], num_warps=4))
+        loop = msl[msl.index("for (int offset_2") :]
+        self.assertIn("const long _mbw0_x = ", loop)
+        self.assertIn("static_cast<long>(offset_1)", loop)
+        self.assertIn("const long _mbw0_w = (_mbw0_x >> 5) * 4;", loop)
+        self.assertNotIn("w_u8[", loop)
 
     def test_padded_eight_by_eight(self) -> None:
         """A plan with row values or a chained operand keeps the 8x8 atom
@@ -721,3 +749,84 @@ class TestFragmentNax(TestCase):
                 msl = _render(kernel, args, config)
                 self.assertIn("simdgroup_multiply_accumulate(", msl)
                 self.assertNotIn("matmul2d", msl)
+
+    def test_int8_nax_codegen_and_refusal(self) -> None:
+        """CPU-only codegen checks for int8 x int8 -> int32 on 16x16 NAX
+        fragments: plain matmul (with K-split via threadgroup int* scratch),
+        exact int32 fold carry, row-reduction epilogue reading ``int _fv``,
+        and clean refusal on a non-NAX K tile."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+                for tile_k in hl.tile(k):
+                    acc = hl.dot(
+                        a[tile_m, tile_k],
+                        b[tile_n, tile_k].T,
+                        acc=acc,
+                        out_dtype=torch.int32,
+                    )
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_int32_fold(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.full([tile_m, tile_n], 16_777_217, dtype=torch.int32)
+                for tile_k in hl.tile(k, block_size=64):
+                    d = hl.dot(
+                        a[tile_m, tile_k], b[tile_n, tile_k].T, out_dtype=torch.int32
+                    )
+                    acc = acc + d * 2
+                out[tile_m, tile_n] = acc
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def i8_row_reduce(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            m, k = a.size()
+            n = b.size(0)
+            out = torch.empty([m], dtype=torch.float32, device=a.device)
+            for tile_m in hl.tile(m):
+                acc = hl.full([tile_m, n], 16_777_217, dtype=torch.int32)
+                for tile_k in hl.tile(k, block_size=64):
+                    acc = hl.dot(
+                        a[tile_m, tile_k],
+                        b[:, tile_k].T,
+                        acc=acc,
+                        out_dtype=torch.int32,
+                    )
+                out[tile_m] = (acc - 16_777_216).to(torch.float32).sum(1)
+            return out
+
+        a = torch.zeros((8, 256), dtype=torch.int8)
+        b = torch.zeros((64, 256), dtype=torch.int8)
+        msl = _render(i8_mm, (a, b), fragment_config([16, 32, 64], num_warps=4))
+        self.assertIn("int8_t, int8_t, int", msl)
+        self.assertIn("packed_char4", msl)
+        self.assertIn("reinterpret_cast<threadgroup int*>(_frag_split)", msl)
+        self.assertEqual(
+            msl.count("threadgroup_barrier(mem_flags::mem_threadgroup);"), 2
+        )
+
+        msl_fold = _render(i8_int32_fold, (a, b), fragment_config([16, 32]))
+        self.assertIn("int acc[16];", msl_fold)
+        self.assertNotIn("float acc[", msl_fold)
+
+        a16 = torch.zeros((16, 256), dtype=torch.int8)
+        msl_red = _render(
+            i8_row_reduce, (a16, b[:16].contiguous()), fragment_config([16])
+        )
+        self.assertIn("int _fv = acc[", msl_red)
+
+        with (
+            fragment_atom(True),
+            self.assertRaisesRegex(helion.exc.BackendUnsupported, "16x16 NAX atom"),
+        ):
+            render_msl(i8_mm, (a, b), fragment_config([16, 16, 16]))

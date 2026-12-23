@@ -978,10 +978,12 @@ determines when to re-benchmark. Options include:
 
 - **`static_shapes=False`:** switch to bucketed dynamic shapes. Helion
   reuses results as long as tensor dtypes and device types stay constant.
-  Shape changes only trigger a re-selection when a dimension size crosses
-  the buckets `{0, 1, ≥2}`. Helion also tracks whether any tensor exceeds the
-  `torch.int32` indexing limit (more than ``2**31 - 1`` elements) and will
-  automatically regenerate code with 64-bit indexing in that case. Use this
+  A change of dimension bucket `{0, 1, ≥2}` triggers a new selection.
+  Helion checks the argument pytree and unregistered dataclass fields.
+  It regenerates code with 64-bit indexing when a tensor's element count,
+  a dimension or the offset from the first to the last element of a strided
+  view exceeds ``2**31 - 1``. Pallas checks sizes
+  alone because its launcher makes inputs contiguous. Use this
   mode when you need one compiled kernel to handle many input sizes, and pin
   ``@helion.kernel(..., index_dtype=torch.int64)`` if large tensors are the norm
   so you avoid an extra specialization boundary.
@@ -1419,15 +1421,30 @@ a kernel's cache key and its config come from one file:
    device or compute capability, so keep it to the hardware it was
    tuned on.
 
-An `aot_kernel` reads its key function once, at its first call, and
-keeps the file it read it from: the bindings it makes later select their
-configs from that file, also when `HELION_AOT_DATA_DIR` or the working
-directory has changed since.  A kernel with a CuTe structural policy
-keeps its key function in the same way, but looks its model file up for
-each binding.
+An `aot_kernel` uses the device of the call's arguments to choose a
+heuristic. It remembers the AOT mode of its first call and reads the key
+function once per hardware ID and compute capability. Two GPUs of the
+same model share the file even if `HELION_AOT_DATA_DIR` or the working
+directory changes between calls. Distinct hardware targets keep separate
+bindings even when their selectors return the same config index.
+A kernel with a CuTe structural policy keeps its key function in the
+same way but looks up its model file for each binding.
+
+Collection and measurement produce a run for the hardware of the first
+visible GPU. Use the same type of GPU for every benchmark and every
+input yielded by `collect_fn` or `measure_fn` in that run. Helion rejects
+inputs targeting other GPU types in these modes. For a mixed CUDA host,
+launch the runner separately for each target, setting
+`CUDA_VISIBLE_DEVICES` before starting the runner. For example, setting
+`CUDA_VISIBLE_DEVICES=1` makes physical GPU 1 the run's visible GPU 0.
 
 If no file is found, the cache falls back to the kernel's default
 config and prints a one-time warning naming the AOT runner.
+
+A hand-written table for a static kernel without a structural policy
+can return `None` for an input it has no entry for. Helion runs the
+default configuration without the missing-file warning. In compile
+mode that input adds no standalone variant.
 
 ### Pretuning a kernel for new hardware
 

@@ -179,6 +179,9 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     a_side_k_reduction_term_count: int = 0
     a_side_k_reduction_post_count: int = 0
     epilogue_erf: bool = False
+    # On a clipped aligned-N tile, can the epilogue use one bounded
+    # TensorMap store for the interior and the edge?
+    epi_tma_can_clip: bool = False
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -700,6 +703,17 @@ def analyze_pipeline_smem_facts(
         output_column_major=candidate.output_column_major,
         exact_aux_itemsizes=tuple(exact_aux_itemsizes),
         ring_aux_itemsizes=tuple(ring_aux_itemsizes),
+        # Mirror tcgen05_partial_output_tma_store on a single output. A
+        # clipped aligned-N tile covers whole M tiles, so both broadcast
+        # axes 1 and 2 are safe. A direct mask or an axis-0 load needs a
+        # separate edge body and must keep its placement choices.
+        epi_tma_can_clip=(
+            len(all_chains) == 1
+            and bool(ring_aux_itemsizes)
+            and len(ring_aux_itemsizes)
+            + sum(axis in (1, 2) for axis, _ in leaf_operands)
+            == len(chain_leaf_pairs)
+        ),
         rank2_bool_ring_aux_count=rank2_bool_ring_aux_count,
         epilogue_transcendental_ops=max(
             cur_chain.transcendental_op_count for cur_chain in all_chains

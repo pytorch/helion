@@ -3014,7 +3014,7 @@ def _tcgen05_tma_aux_tensor_is_legal(
     """Whether a staged auxiliary tile may be bulk-loaded from ``tensor``.
 
     The aux rings (``tcgen05_aux_load_mode`` ``"tma"`` / ``"epi_tma"``) are
-    filled through a row-major TensorMap over the host tensor
+    normally filled through a row-major TensorMap over the host tensor
     (``append_tcgen05_epilogue_tma_wrapper`` with the ROW_MAJOR epilogue
     tile), so the operand's contiguous axis has to be its last one and its
     base and outer strides have to satisfy the TensorMap proof above; a
@@ -3024,6 +3024,16 @@ def _tcgen05_tma_aux_tensor_is_legal(
     return _tcgen05_tma_matrix_major(
         tensor
     ) == "row" and _tcgen05_tma_tensor_is_aligned(env, tensor)
+
+
+def _column_aux_tma_legal(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    """A matrix that the epilogue can stage along its contiguous columns."""
+    return (
+        tensor.ndim == 2
+        and tensor.dtype in (torch.float16, torch.bfloat16)
+        and _tcgen05_tma_matrix_major(tensor) == "col"
+        and _tcgen05_tma_tensor_is_aligned(env, tensor)
+    )
 
 
 def _tcgen05_grouped_rhs_keeps_store_protocol(rhs_info: _MmaOperandInfo) -> bool:
@@ -3334,33 +3344,21 @@ def host_function_cp_async_a_layouts(
     return tuple(layouts) or None
 
 
-def host_function_exact_aux_tma_provable(
-    env: CompileEnvironment, host_function: HostFunction
-) -> bool:
-    """Return False when a staged auxiliary operand fails the aux TMA proof.
-
-    The aux rings of ``tcgen05_aux_load_mode`` ``"tma"`` / ``"epi_tma"`` are
-    filled through a row-major TensorMap over every exact-shape rank-2 or
-    rank-3 auxiliary operand of the analyzed store chains (the descriptors
-    ``epi_tma_aux_tensor_descriptors`` / ``c_input_aux_tensor_descriptors``
-    stage); codegen refuses either mode
-    unless each passes ``_tcgen05_tma_aux_tensor_is_legal``. Evaluated at
-    bind time (``CuteTcgen05ClusterM2FfiHeuristic.register_facts``) under
-    the same proof scope as the operand proof, so the search surface, the
-    seeds and the normalizer never offer the staged modes to a kernel whose
-    residual, gate or seed is an offset, strided or column-major view.
-    """
-
-    provable, _ = host_function_exact_aux_tma_proof_status(env, host_function)
-    return provable
+@dataclass(frozen=True)
+class _AuxTmaProof:
+    row_major: bool
+    failed_only_on_rank2_masks: bool = False
+    column_major_dtype: torch.dtype | None = None
 
 
 def host_function_exact_aux_tma_proof_status(
     env: CompileEnvironment, host_function: HostFunction
-) -> tuple[bool, bool]:
-    """Return ``(provable, failure_is_rank2_bool_only)`` for staged aux TMA.
+) -> _AuxTmaProof:
+    """Return the row-major proof, mask exception and column-major operand dtype.
 
-    ``failure_is_rank2_bool_only`` is True when ``provable`` is False and
+    Only an epilogue-issued load into the matching column-major layout
+    can use the last proof. The producer warp requires the first.
+    ``failed_only_on_rank2_masks`` is True when the row-major proof fails and
     every tensor failing ``_tcgen05_tma_aux_tensor_is_legal`` is a rank-2
     boolean mask, allowing ``fallback_cluster_search_enabled`` to stay on for
     sole-mask kernels regardless of output count (without requiring
@@ -3369,14 +3367,22 @@ def host_function_exact_aux_tma_proof_status(
     from .aux_tensor import host_function_tcgen05_exact_shape_aux_tensors
 
     with _host_function_tma_proof_scope(env, host_function):
+        tensors = host_function_tcgen05_exact_shape_aux_tensors(host_function)
         failed = [
             tensor
-            for tensor in host_function_tcgen05_exact_shape_aux_tensors(host_function)
+            for tensor in tensors
             if not _tcgen05_tma_aux_tensor_is_legal(env, tensor)
         ]
         if not failed:
-            return True, False
-        return False, all(t.ndim == 2 and t.dtype is torch.bool for t in failed)
+            return _AuxTmaProof(row_major=True)
+        if len(tensors) == 1 and _column_aux_tma_legal(env, tensors[0]):
+            return _AuxTmaProof(row_major=False, column_major_dtype=tensors[0].dtype)
+        return _AuxTmaProof(
+            row_major=False,
+            failed_only_on_rank2_masks=all(
+                t.ndim == 2 and t.dtype is torch.bool for t in failed
+            ),
+        )
 
 
 @contextlib.contextmanager
@@ -5886,6 +5892,13 @@ class _MmaOperandAnalysis:
     # Optional simultaneous operand-B ``inplace`` prologue paired with an
     # operand-A ``inplace`` prologue (``prologue_side == "AB"``).
     secondary_prologue: OperandPrologueMatch | None = None
+    # A dual-B pair expressed as A0 @ B, A1 @ B in the program. The pair
+    # analysis puts the shared B on the left, separately from whether the
+    # physical MMA runs the pair swapped.
+    shared_rhs: bool = False
+
+    def shared_rhs_view(self) -> _MmaOperandAnalysis:
+        return replace(self.swapped_view(), swapped=False, shared_rhs=True)
 
     @property
     def all_prologues(self) -> tuple[OperandPrologueMatch, ...]:
@@ -6003,9 +6016,9 @@ class _MmaOperandAnalysis:
     @property
     def grid_block_ids(self) -> tuple[int, ...]:
         """The program's output block ids (its root grid's order): the MMA's
-        output ids, transposed back for a swapped product."""
+        output ids, undoing both shared-RHS canonicalization and swap-AB."""
         ids = self.output_block_ids
-        if not self.swapped:
+        if self.swapped == self.shared_rhs:
             return ids
         return (*ids[:-2], ids[-1], ids[-2])
 
@@ -6070,6 +6083,7 @@ class _MmaOperandAnalysis:
             lhs=_transposed_operand(self.rhs, is_prologue_side=(pro_side == "B")),
             rhs=_transposed_operand(self.lhs, is_prologue_side=(pro_side == "A")),
             swapped=not self.swapped,
+            shared_rhs=self.shared_rhs,
             prologue=swapped_pro,
         )
 
@@ -7747,7 +7761,11 @@ def _analyze_mma_operands(
         ):
             fn_load, fn_source, _fn_perm, fn_k_bid, fn_info = fn_res
             k_size = int(fn_source.size(fn_info.rhs_k_stride_dim))
-            logical_fake = fn_source.reshape(fn_info.total_n, k_size).T
+            logical_fake = (
+                fn_source
+                if fn_info.rhs_k_stride_dim == 0
+                else fn_source.reshape(fn_info.total_n, k_size).T
+            )
             rhs = _MmaOperandInfo(
                 load=fn_load,
                 terminal=rhs_node,
@@ -9526,8 +9544,8 @@ def analyze_cute_mma_node(
     only the register-MMA family lowers such an operand, so the tcgen05
     callers keep the default and never see one.
 
-    ``config`` supplies the active kernel config for the per-config
-    ``tcgen05_swap_ab`` option when ``analyze_cute_mma_node`` runs before
+    ``config`` supplies the active kernel config for row-store ownership and
+    ``tcgen05_swap_ab`` when ``analyze_cute_mma_node`` runs before
     ``DeviceFunction`` enters its context (loop/strategy detection); when
     omitted, the active ``DeviceFunction.current().config`` is consulted if
     present.
@@ -9812,18 +9830,40 @@ def analyze_cute_mma_node(
         member_graphs = (
             list(device_ir.graphs) if device_ir is not None else list(graphs or ())
         )
-        # Shared multi-dot K-loop matcher feeds both dual-B (2 shared-A dots
+        # Shared multi-dot K-loop matcher feeds both dual-B (2 dots
         # with cross-accumulator combined/paired stores) and members loops
         # (disjoint per-accumulator stores).
-        if len(chains) == 2 and _member_shared_operand(chains) == 1:
+        if len(chains) == 2:
             dual_b = match_dual_b_pair(
                 chains[0],
                 chains[1],
                 graphs=member_graphs,
                 env=CompileEnvironment.current(),
             )
-            if dual_b is not None and node is not chains[0]:
-                return None
+            if dual_b is not None:
+                if node is not chains[0]:
+                    return None
+                if dual_b.shared_rhs:
+                    from .cute_mma_dag import MMA_DAG_KEY
+
+                    # Registering tcgen05 hides the MMA DAG search surface,
+                    # including its explicit "off" and "warp" modes. Keep
+                    # that surface when the decorator specifies a mode.
+                    owner = cute_env_state(CompileEnvironment.current()).bound_kernel
+                    bound = owner() if owner is not None else None
+                    if (
+                        operands.prologue is not None
+                        # local_tile uses offset // block_size. At begin=1
+                        # it would overwrite the untouched column zero.
+                        or _active_noncanonical_block_ids(device_ir)
+                        or not get_cute_mma_support().tcgen05_f16bf16
+                        or (
+                            bound is not None
+                            and any(MMA_DAG_KEY in c.config for c in bound.configs)
+                        )
+                    ):
+                        return None
+                    operands = operands.shared_rhs_view()
         if (
             dual_b is None
             and len(chains) == 2
@@ -10071,8 +10111,19 @@ def analyze_cute_mma_node(
         grouped_dual_b_chains=grouped_dual_b_chains,
         side_k_reduction=side_k_reduction,
     )
-    tcgen05 = CompileEnvironment.current().config_spec.tcgen05
+    env = CompileEnvironment.current()
+    tcgen05 = env.config_spec.tcgen05
     graph_list = list(device_ir.graphs) if device_ir is not None else list(graphs or ())
+    if (
+        dual_b is not None
+        and dual_b.shared_rhs
+        and isinstance(operands.lhs.matrix_rows, int)
+        and operands.lhs.matrix_rows <= TCGEN05_SWAP_AB_MAX_M
+        and not tcgen05_swap_ab_preferred(candidate, node, graph_list)
+    ):
+        # For small shared inputs only use dual-B when it can run as a
+        # swapped pair: A0 @ B, A1 @ B, with no transpose at all.
+        return None
     if node.name in tcgen05.swap_ab_nodes and _tcgen05_swap_ab_admissible(
         candidate,
         node,
@@ -10082,7 +10133,10 @@ def analyze_cute_mma_node(
         ),
     ):
         return _tcgen05_swapped_candidate(candidate)
-    if node.name == tcgen05.swap_ab_option_node:
+    full_row_store = staged_epilogue is not None and any(
+        s.kind == "row" for s in staged_epilogue.stores
+    )
+    if full_row_store or node.name == tcgen05.swap_ab_option_node:
         active_config = config
         if active_config is None:
             from ..device_function import DeviceFunction
@@ -10092,7 +10146,20 @@ def analyze_cute_mma_node(
                 active_config = DeviceFunction.current().config
             except NoCurrentFunction:
                 active_config = None
-        if active_config is not None and active_config.get(SWAP_AB_KEY) is True:
+        if full_row_store and active_config is not None:
+            # Keep sums[i] = sum(acc, 1) with the scalar dot when a 64-row
+            # CTA needs lane ownership or either operand needs scalar loads.
+            # Otherwise the staged reduction crosses the scalar lane loop.
+            tiles = facts._matmul_config_tiles(
+                tcgen05, cast("dict[str, object]", active_config)
+            )
+            if (
+                (tiles is not None and tiles[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M)
+                or not _tcgen05_tma_operand_is_aligned(env, operands.lhs)
+                or not _tcgen05_tma_operand_is_aligned(env, operands.rhs)
+            ):
+                return None
+        elif active_config is not None and active_config.get(SWAP_AB_KEY) is True:
             if not (
                 _tcgen05_swap_ab_pair_admissible(candidate, node, graph_list)
                 or (
@@ -10137,7 +10204,8 @@ def _tcgen05_dual_b_swap_ab_admissible(
     """Whether a dual-B pair may run swapped (``C^T = [Wg; Wu] @ X^T``) on
     1-CTA tcgen05: unbatched rank-2 combined-output dual-B with K-major
     weights (``[N, K]``) and K-major input (``[M, K]``), broadcast-only aux
-    loads (if any), and K a multiple of one 128B swizzle atom."""
+    loads (if any), and K a multiple of one 128B swizzle atom. The output
+    in this frame is the program's ``out.mT`` for a shared-right pair."""
     dual_b = candidate.dual_b
     operands = candidate.operands
     if (
@@ -10166,6 +10234,8 @@ def _tcgen05_dual_b_swap_ab_admissible(
     if rhs2.ndim != 2 or _tcgen05_tma_matrix_major(rhs2) != "row":
         return False
     out = dual_b.combined_tensor
+    if dual_b.shared_rhs:
+        out = out.mT
     extents = (operands.lhs.matrix_rows, operands.rhs.matrix_cols)
     if (
         out.ndim != 2
@@ -10916,12 +10986,11 @@ def _index_reach_limit(env: CompileEnvironment) -> int | None:
 
     Except for a guarded compressed-split exchange, which widens the
     physical strides to Int64, the ordinary scalar lowering addresses an
-    element by products in the row indices' type (``_cute_scalar_pointer_expr``), and the
-    index type is chosen from the elements each argument has
-    (``_resolve_index_widths``): not from how far apart they lie (a view of
-    few elements in a large storage is addressed outside it), and not from a
-    tensor the kernel allocates, which can have more elements than any
-    argument. The reach is the signed range of that type's width, for
+    element by products in the row indices' type (``_cute_scalar_pointer_expr``).
+    Automatic indexing accounts for the sizes and strides of arguments.
+    Explicitly narrow row indices may still miss a view's last element,
+    and either choice may miss a larger tensor the kernel allocates.
+    The reach is the signed range of that type's width, for
     unsigned row indices too: the DSL adds an offset to a pointer as a signed
     number (under uint32 row indices the PTX extends the product by
     ``cvt.s64.s32``, as under int32). KNOWN_GAPS.md records the three under
@@ -14479,22 +14548,28 @@ def _late_grouped_tma_policy(
     return ""
 
 
-def _grouped_tma_cache_keywords(
+def _tma_cache_keywords(
     df: DeviceFunction, plan: Tcgen05PipelinePlan
 ) -> tuple[str, str, str]:
-    """TMA cache keywords for the persistent grouped plan's physical A, B and second B."""
+    """Cache hints for the TMA copies of A and B, including a second grouped B."""
     policies = df.config.get("load_eviction_policies", [])
-    if (
-        not policies
-        or not plan.tcgen05_grouped_static_persistent
-        or not plan.rhs_operand.rhs_is_grouped
-    ):
+    if not policies:
+        return "", "", ""
+    grouped = plan.tcgen05_grouped_static_persistent and plan.rhs_operand.rhs_is_grouped
+    batched = (
+        not plan.rhs_operand.rhs_is_grouped
+        and plan.lhs_operand.is_leading_passthrough
+        and plan.rhs_operand.is_leading_passthrough
+    )
+    if not grouped and not batched:
         return "", "", ""
 
     def keyword(operand: _MmaOperandInfo) -> str:
         if operand.grouped_a_prologue_root is not None:
             return ""
         slot = df.cute_state.load_eviction_slots.get(operand.load)
+        if batched and slot is None:
+            return ""
         if isinstance(policies, str):
             if slot is None and _grouped_tma_policy_slot(operand) is None:
                 return ""
@@ -33469,6 +33544,13 @@ def _emit_mma_pipeline(
             epi_tma_reason: str | None = None
             if not plan.tcgen05_use_tma_store_epilogue:
                 epi_tma_reason = "requires the TMA-store epilogue"
+            elif plan.output_column_major:
+                if len(epi_tma_descriptors) != 1 or not _column_aux_tma_legal(
+                    env, epi_tma_descriptors[0].host_tensor_val
+                ):
+                    epi_tma_reason = (
+                        "requires one aligned column-major auxiliary matrix"
+                    )
             elif not all(
                 _tcgen05_tma_aux_tensor_is_legal(env, desc.host_tensor_val)
                 for desc in epi_tma_descriptors
@@ -33543,6 +33625,9 @@ def _emit_mma_pipeline(
                         "bm": plan.bm,
                         "bn": plan.bn,
                         **(
+                            {"c_column_major": True} if plan.output_column_major else {}
+                        ),
+                        **(
                             {"c_leading_passthrough": True}
                             if ring.has_leading_passthrough
                             else {}
@@ -33577,6 +33662,7 @@ def _emit_mma_pipeline(
                     epi_tma_plan,
                     descriptor_dtype_strs=epi_tma_dtype_strs,
                     tile_shape_expr=plan.tcgen05_plan.epi_tile,
+                    column_major=plan.output_column_major,
                     # TMA producer: the SIMT thread count is unused.
                     c_input_warp_thread_count=0,
                     epi_warp_count=tcgen05_matmul_plan.epi_warp_count,
@@ -34645,7 +34731,7 @@ def _emit_mma_pipeline(
     dec_a_pipeline = ""
     gcoop_a_full_mbar = ""
     gcoop_a_empty_mbar = ""
-    tma_cache_keywords = _grouped_tma_cache_keywords(df, plan)
+    tma_cache_keywords = _tma_cache_keywords(df, plan)
     if plan.mma_impl == "tcgen05":
         assert plan.tcgen05_plan is not None
         # ``tcgen05_matmul_plan`` is initialized in the same
@@ -42368,13 +42454,14 @@ def _emit_tcgen05_aux_pipeline_setup(
     c_input_warp_thread_count: int,
     epi_warp_count: int,
     defer_sync: bool,
+    column_major: bool = False,
 ) -> list[ast.AST]:
     """Emit the prefix statements that construct the aux SMEM rings
     + ``c_pipeline_aux`` ``PipelineAsync`` for cycle 2 of the
     producer-body split (``cute_plan.md`` §7.5.3.2).
 
     Per descriptor, allocates a SMEM ring sized by
-    ``make_smem_layout_epi(<aux_dtype>, ROW_MAJOR, epi_tile,
+    ``make_smem_layout_epi(<aux_dtype>, layout, epi_tile,
     plan.stage_count)`` — each ring stage holds ONE subtile
     (``epi_tile``-shaped slice) of the per-output-tile aux region,
     not the full ``(bm, bn)`` tile. Per-subtile staging keeps the
@@ -42414,6 +42501,7 @@ def _emit_tcgen05_aux_pipeline_setup(
     """
     extra_args = ", defer_sync=True" if defer_sync else ""
     stage_count = plan.stage_count
+    layout = "COL_MAJOR" if column_major else "ROW_MAJOR"
     lines: list[ast.AST] = []
     for ring, dtype_str in zip(plan.rings, descriptor_dtype_strs, strict=True):
         lines.extend(
@@ -42421,7 +42509,7 @@ def _emit_tcgen05_aux_pipeline_setup(
                 statement_from_string(
                     f"{ring.smem_layout} = "
                     f"cutlass.utils.blackwell_helpers.make_smem_layout_epi("
-                    f"{dtype_str}, cutlass.utils.layout.LayoutEnum.ROW_MAJOR, "
+                    f"{dtype_str}, cutlass.utils.layout.LayoutEnum.{layout}, "
                     f"{tile_shape_expr}, {stage_count})"
                 ),
                 statement_from_string(

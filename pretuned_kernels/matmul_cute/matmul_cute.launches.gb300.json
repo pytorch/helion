@@ -1,0 +1,18 @@
+{
+  "kernel": "matmul_cute",
+  "hardware": "gb300",
+  "files": {"examples/matmul.py": "9fcf75657af67f1442e75dccdcc71b3d677f52b732ae732e3b0bffb24f013d4d", "pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_example_kernel.py": "0347e28e1c64f4d68dd0831d44ab7ffa1b7b4ce6e75c6f6d672f09cde85ae3c7", "pretuned_kernels/_matrix_bench.py": "d3bfc6ead8cfd2b37cf1bdfe378bc9c097d2faa75f75e79c69ae7ed09e0b2d84", "pretuned_kernels/matmul_cute/_helion_aot_matmul_cute_cuda_sm103.py": "39b869f78b9d4f5385ef77faa2b1a8e33e671bd1c19232065716d9fd3f6d9038", "pretuned_kernels/matmul_cute/matmul_cute.py": "e20f115cafd8a56aef31e4e8e817f2309cae1a106a7f1d2d4d04b5c59fb6fa89"},
+  "configs": [
+    {"block_sizes": [256, 512, 64], "cute_compiler_pipeline": "opt2", "indexing": ["pointer", "pointer", "pointer"], "l2_groupings": [4], "pid_type": "persistent_interleaved", "range_num_stages": [0, 0], "range_unroll_factors": [0, 0], "tcgen05_ab_stages": 4, "tcgen05_c_stages": 4, "tcgen05_swap_ab": true, "tcgen05_tile_n": 224},
+    {"block_sizes": [512, 256, 64], "cute_compiler_pipeline": "opt2", "indexing": ["tensor_descriptor", "tensor_descriptor", "tensor_descriptor"], "l2_groupings": [16], "loop_orders": [[0, 1]], "pid_type": "persistent_interleaved", "range_num_stages": [0, 0], "range_unroll_factors": [0, 0], "tcgen05_ab_stages": 4, "tcgen05_c_stages": 4, "tcgen05_cluster_m": 2, "tcgen05_cluster_n": 2, "tcgen05_fallback_cluster": true},
+    {"block_sizes": [256, 512, 64], "cute_compiler_pipeline": "default", "indexing": ["pointer", "tensor_descriptor", "tensor_descriptor"], "l2_groupings": [8], "pid_type": "persistent_interleaved", "range_num_stages": [0, 0], "range_unroll_factors": [0, 0], "tcgen05_ab_stages": 4, "tcgen05_c_stages": 4, "tcgen05_swap_ab": true, "tcgen05_tile_n": 224},
+    {"block_sizes": [256, 512, 64], "cute_compiler_pipeline": "default", "indexing": ["pointer", "pointer", "pointer"], "pid_type": "persistent_interleaved", "range_num_stages": [0, 0], "range_unroll_factors": [0, 0], "tcgen05_ab_stages": 4, "tcgen05_cluster_m": 4, "tcgen05_swap_ab": true, "tcgen05_tile_n": 240}
+  ],
+  "launches": [
+    {"args": [{"dtype": "bfloat16", "shape": [4096, 4096]}, {"dtype": "bfloat16", "shape": [4096, 4096]}], "backend": "cute", "config": 0, "cpu_matches_device": true, "device_source": "550d9d1fb2c28d80", "function": ["pretuned_kernels/matmul_cute/matmul_cute.py", "matmul_cute"], "module": "_helion_pretuned_run_matmul_cute"},
+    {"args": [{"dtype": "bfloat16", "shape": [2048, 4096]}, {"dtype": "bfloat16", "shape": [4096, 14336], "stride": [1, 4096]}], "backend": "cute", "config": 1, "cpu_matches_device": true, "device_source": "d8fca899860ccd20", "function": ["pretuned_kernels/matmul_cute/matmul_cute.py", "matmul_cute"], "module": "_helion_pretuned_run_matmul_cute"},
+    {"args": [{"dtype": "bfloat16", "shape": [8192, 4096]}, {"dtype": "bfloat16", "shape": [4096, 1024]}], "backend": "cute", "config": 2, "cpu_matches_device": true, "device_source": "e4e462008eb51990", "function": ["pretuned_kernels/matmul_cute/matmul_cute.py", "matmul_cute"], "module": "_helion_pretuned_run_matmul_cute"},
+    {"args": [{"dtype": "bfloat16", "shape": [2048, 14336]}, {"dtype": "bfloat16", "shape": [14336, 4096]}], "backend": "cute", "config": 3, "cpu_matches_device": true, "device_source": "1db0692e56d25a23", "function": ["pretuned_kernels/matmul_cute/matmul_cute.py", "matmul_cute"], "module": "_helion_pretuned_run_matmul_cute"}
+  ],
+  "skipped": []
+}

@@ -73,6 +73,7 @@ from .benchmark_job import KernelTimerProbeJob
 from .benchmark_job import ShapeMatchedBaselineJob
 from .benchmark_job import ShapeMatchedBaselineResult
 from .benchmark_job import _cuda_device_of
+from .benchmark_job import _load_uncached_baseline_output
 from .benchmark_job import merge_shape_matched_baseline
 from .benchmark_job import (
     release_phase_benchmark_cache as _worker_release_phase_benchmark_cache,
@@ -3125,6 +3126,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 error = self._save_kernel_args(self._baseline_post_args, post_args_path)
                 if error is None:
                     self._precompile_baseline_post_args_path = post_args_path
+                    # For kernel(x, y, out) -> None the snapshot holds all
+                    # three tensors, including the inputs (a wrong write
+                    # to one must fail the check). The worker reads its
+                    # own copy from the file. Return this one's storage
+                    # to the device before the worker loads the arguments.
+                    # Shape-matched baselines share this tree. Keep custom
+                    # objects too: a local check may need their originals.
+                    if (
+                        self.kernel.env.device.type == "cuda"
+                        and not self._output_shape_block_indices
+                        and not self._baseline_args_may_cycle
+                    ):
+                        self._baseline_post_args = None
+                        torch.cuda.empty_cache()
                 else:
                     self._benchmark_in_process(error)
         if self._benchmark_prelude is not None:
@@ -3509,23 +3524,32 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         _visit_stmts(hf.body)
         return tuple(sorted(matched))
 
-    def _output_shape_key(self, config: Config) -> tuple[int, ...] | None:
-        """Normalized tuple of output-shape-determining block sizes, or
-        ``None`` if any entry is missing or not an integer."""
+    def _output_shape_config(
+        self, config: Config
+    ) -> tuple[Config, tuple[int, ...], dict[str, object]] | None:
+        """The normalized config, physical widths that size its outputs and
+        the settings projecting search blocks onto those widths."""
         try:
             norm = self.config_spec.normalized_config(config)
         except Exception:
             norm = config
+        indices = self._output_shape_block_indices
         bs = norm.block_sizes
-        key: list[int] = []
-        for i in self._output_shape_block_indices:
-            if i >= len(bs):
+        for i in indices:
+            if i >= len(bs) or not isinstance(bs[i], int) or isinstance(bs[i], bool):
                 return None
-            val = bs[i]
-            if not isinstance(val, int) or isinstance(val, bool):
-                return None
-            key.append(val)
-        return tuple(key)
+        try:
+            physical, settings = self.config_spec.backend.output_block_sizes(
+                self.config_spec, norm, indices
+            )
+        except exc.InvalidConfig:
+            return None
+        return norm, tuple(physical[i] for i in indices), settings
+
+    def _output_shape_key(self, config: Config) -> tuple[int, ...] | None:
+        """Physical widths sizing returned tensors, or None for unresolved blocks."""
+        shape = self._output_shape_config(config)
+        return shape[1] if shape is not None else None
 
     def _config_with_output_block_sizes(
         self, base: Config, target: Config
@@ -3533,21 +3557,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """Clone ``base`` with ``target``'s output-shape-determining block sizes
         substituted and normalized, returning ``None`` if normalization cannot
         preserve those block sizes."""
-        target_key = self._output_shape_key(target)
-        if target_key is None:
+        target_shape = self._output_shape_config(target)
+        base_shape = self._output_shape_config(base)
+        if target_shape is None or base_shape is None:
             return None
-        try:
-            base_norm = self.config_spec.normalized_config(base)
-        except Exception:
-            base_norm = base
+        target_norm, target_key, settings = target_shape
+        base_norm, _, old_settings = base_shape
         cfg_dict: dict[str, Any] = {
-            k: _copy_config_structure(v) for k, v in base_norm.config.items()
+            k: _copy_config_structure(v)
+            for k, v in base_norm.config.items()
+            if k not in old_settings
         }
+        # Normalization takes search blocks, not the projected widths in
+        # target_key. Substitute both the carriers and their projection.
+        cfg_dict.update(settings)
         bs = list(base_norm.block_sizes)
-        if any(i >= len(bs) for i in self._output_shape_block_indices):
-            return None
-        for i, val in zip(self._output_shape_block_indices, target_key, strict=True):
-            bs[i] = val
+        for i in self._output_shape_block_indices:
+            bs[i] = target_norm.block_sizes[i]
         cfg_dict["block_sizes"] = bs
         try:
             self.config_spec.normalize(cfg_dict, _fix_invalid=True)
@@ -3561,11 +3587,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _shape_matched_baseline_templates(self, config: Config) -> list[Config]:
         """Deduplicated, normalized baseline templates for ``config``'s output
         shape, preferring the primary baseline's template (preserving promoted
-        execution-default arithmetic) over ``autotune_reference_config()``."""
+        execution-default arithmetic) over ``autotune_reference_config()``.
+        If neither can take the requested widths, let the backend release
+        the reference's tile constraints before retrying it."""
         raw_templates: list[Config] = []
         if self._last_baseline_config is not None:
             raw_templates.append(self._last_baseline_config)
-        raw_templates.append(self.config_spec.autotune_reference_config())
+        reference = self.config_spec.autotune_reference_config()
+        raw_templates.append(reference)
 
         candidates: list[Config] = []
         seen_cfg_keys: set[object] = set()
@@ -3578,6 +3607,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 continue
             seen_cfg_keys.add(cfg_key)
             candidates.append(ref_cfg)
+        if not candidates:
+            template = self.config_spec.backend.unpin_reference_tiles(
+                self.config_spec, reference
+            )
+            if template is not None:
+                ref_cfg = self._config_with_output_block_sizes(template, config)
+                if ref_cfg is not None:
+                    candidates.append(ref_cfg)
         return candidates
 
     def _record_shape_matched_baseline_failure(
@@ -3976,7 +4013,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         # For distributed kernel, group_name may also be a argument.
                         # torch.testing.assert_close does not handle str argument.
                         # Filter needed.
-                        assert baseline_post_args is not None
+                        if baseline_post_args is None:
+                            # A wrapper that cannot run in the worker falls
+                            # back here. Restore once, owned by this provider:
+                            # a process-wide cache outlives cleanup().
+                            path = self._precompile_baseline_post_args_path
+                            assert path is not None
+                            baseline_post_args = cast(
+                                "Sequence[object]", _load_uncached_baseline_output(path)
+                            )
+                            self._baseline_post_args = baseline_post_args
                         _assert_close(
                             args,
                             baseline_post_args,

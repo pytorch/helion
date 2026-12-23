@@ -2987,10 +2987,9 @@ def test_element_offsets_are_formed_in_the_index_type_where_it_holds_them() -> N
 
 
 def test_elements_past_the_index_type_are_addressed_in_64_bits() -> None:
-    """A bind chooses its index type from the element counts of its tensors,
-    so a destination whose rows lie far apart keeps 32-bit indices: 1,024
-    rows that are 2**22 elements apart, whose row 512 lies 2**31 elements
-    in.  Formed in 32 bits, the offset of an element of that row is
+    """With explicit int32 indices, a destination of 1,024 rows that are
+    2**22 elements apart has row 512 at element offset 2**31.
+    Formed in 32 bits, the offset of an element of that row is
     negative and the store lands ahead of the tensor; the lanes form the
     offsets of such a tensor in 64 bits, as a packet's address always is.
     With the rows 2**21 apart the last element lies below 2**31 and the

@@ -14,6 +14,7 @@ from contextlib import suppress
 import ctypes
 import os
 from pathlib import Path
+import select
 import selectors
 import signal
 import struct
@@ -51,6 +52,10 @@ class CleanupError(ProcessError):
 _CHILD_TERM_GRACE_SECONDS = 2.0
 _CHILD_CLEANUP_TIMEOUT_SECONDS = 5.0
 _CHILD_REAP_GRACE_SECONDS = 0.5
+# A finished command can leave a whole pool exiting in the kernel at
+# once. SIGKILL cannot make those processes immediately waitable. Keep
+# ownership while they drain, without extending any cancellation budget.
+_COMPLETED_COMMAND_CLEANUP_SECONDS = 30.0
 _SUPERVISOR_CLEANUP_MARGIN_SECONDS = 1.0
 _SUPERVISOR_CLEANUP_TIMEOUT_SECONDS = (
     _CHILD_CLEANUP_TIMEOUT_SECONDS + _SUPERVISOR_CLEANUP_MARGIN_SECONDS
@@ -289,58 +294,129 @@ def _adopt_orphans() -> None:
         raise OSError(error, os.strerror(error))
 
 
-def _reap_children() -> bool:
-    deadline = time.monotonic() + _CHILD_CLEANUP_TIMEOUT_SECONDS
-    reap_deadline = deadline + _CHILD_REAP_GRACE_SECONDS
-    term_deadlines: dict[int, float] = {}
+def _child_candidates() -> Iterator[Path]:
+    """The supervisor must remain single-threaded: this list includes only
+    children created by or adopted by the thread that reads it.
+    """
+    proc = Path("/proc")
+    try:
+        children = (proc / "thread-self/children").read_bytes()
+    except (FileNotFoundError, PermissionError):
+        # Some hosts build without CONFIG_CHECKPOINT_RESTORE.
+        yield from proc.iterdir()
+    else:
+        for pid in children.split():
+            yield proc / str(int(pid))
+
+
+def _child_groups() -> Iterator[tuple[int, int]]:
+    """Check direct parentage even for PIDs from the per-thread snapshot."""
+    parent = os.getpid()
+    for path in _child_candidates():
+        if not path.name.isdecimal():
+            continue
+        try:
+            fields = (path / "stat").read_bytes().rpartition(b") ")[2].split()
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if len(fields) >= 3 and int(fields[1]) == parent:
+            yield int(path.name), int(fields[2])
+
+
+def _reap_children(*, completion_fd: int | None = None) -> bool:
+    """Drain adopted children. Only normal completion can wait out slow exits."""
+    parent = None
+    if completion_fd is not None:
+        # The parent closes its writer on cancellation. A request received
+        # after the command exited must still end the extra wait.
+        parent = select.poll()
+        parent.register(completion_fd, select.POLLIN)
+    start = time.monotonic()
+    deadline = start + _CHILD_CLEANUP_TIMEOUT_SECONDS
+    stop_deadline = deadline + _CHILD_REAP_GRACE_SECONDS
+    reap_deadline = (
+        stop_deadline if parent is None else start + _COMPLETED_COMMAND_CLEANUP_SECONDS
+    )
+    # None after KILL: the PID is still ours until reaped, but there is
+    # no signal left to send or deadline to reserve time for.
+    term_deadlines: dict[int, float | None] = {}
+
+    def drain() -> bool:
+        # ECHILD is the only completion proof. A /proc walk can miss a
+        # child adopted mid-walk or a stat file hidden by permissions.
+        reaped = False
+        while True:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if not pid:
+                return reaped
+            term_deadlines.pop(pid, None)
+            reaped = True
+
+    try:
+        drain()
+    except ChildProcessError:
+        return True
+
+    next_scan = start
+    scan_cost = 0.0
     while True:
-        children = []
-        # The per-task children file depends on CONFIG_CHECKPOINT_RESTORE,
-        # which is disabled on some devserver kernels. stat's parent PID is
-        # available independently of that kernel option.
-        for path in Path("/proc").iterdir():
-            if not path.name.isdecimal():
-                continue
-            try:
-                fields = (path / "stat").read_bytes().rpartition(b") ")[2].split()
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                continue
-            if len(fields) >= 3 and int(fields[1]) == os.getpid():
-                children.append((int(path.name), int(fields[2])))
-        if not children:
-            return True
-        # This single-threaded supervisor has not reaped these direct children,
-        # so their PIDs cannot be reused between this read and the signals.
-        for pid, group in children:
-            now = time.monotonic()
-            if pid not in term_deadlines:
-                # The supervisor already sent TERM/CONT to its own group.
-                # Do not interrupt those handlers a second time. Detached
-                # children only become ours when their parent exits; signal
-                # each once while its unreaped identity is still reserved.
+        now = time.monotonic()
+        # A stop can arrive during the previous walk. Restore the short
+        # budget before deciding whether there is time for another one.
+        if parent is not None and parent.poll(0):
+            reap_deadline = stop_deadline
+            parent = None
+        # An orphan can arrive without a waitpid event if the parent
+        # that exited was itself a grandchild. Look periodically, but
+        # leave time for the next signal or the final reap. An empty
+        # table with live children always needs discovery.
+        next_signal = min(
+            (at for at in term_deadlines.values() if at is not None),
+            default=stop_deadline if now < stop_deadline else reap_deadline,
+        )
+        if now < reap_deadline and (
+            not term_deadlines or (now >= next_scan and now + scan_cost < next_signal)
+        ):
+            for pid, group in _child_groups():
+                if pid in term_deadlines:
+                    continue
+                # The group's TERM/CONT came just before cleanup began. A
+                # detached child gets its own grace from its first TERM.
+                sent = start
                 if group != os.getpgrp():
                     with suppress(ProcessLookupError):
                         os.kill(pid, signal.SIGTERM)
                         os.kill(pid, signal.SIGCONT)
-                term_deadlines[pid] = min(deadline, now + _CHILD_TERM_GRACE_SECONDS)
-            if now >= term_deadlines[pid]:
+                    sent = time.monotonic()
+                term_deadlines[pid] = min(deadline, sent + _CHILD_TERM_GRACE_SECONDS)
+            finished = time.monotonic()
+            scan_cost = finished - now
+            # Spend at least as long servicing children as discovering
+            # them. Even a cheap walk need not run on every 10 ms tick.
+            next_scan = finished + max(0.1, scan_cost)
+
+        # We are the sole reaper. Each observed PID stays reserved until
+        # waitpid returns it, when drain immediately removes the entry.
+        now = time.monotonic()
+        for pid, kill_at in term_deadlines.items():
+            if kill_at is not None and now >= kill_at:
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
-        while True:
-            try:
-                pid, status = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                # The last reap can finish at the deadline. Do not reject it
-                # using the pre-reap /proc snapshot below.
-                return True
-            if pid == 0:
-                break
-            term_deadlines.pop(pid, None)
-        # Killing a child can adopt another generation, including detached
-        # processes. Keep draining until all children have been reaped.
+                term_deadlines[pid] = None
+        try:
+            if drain():
+                # An exit can transfer another generation to this subreaper.
+                next_scan = now
+        except ChildProcessError:
+            return True
         if time.monotonic() >= reap_deadline:
+            remaining = (
+                str(list(term_deadlines))
+                if term_deadlines
+                else "unidentified live child"
+            )
             print(
-                f"process supervisor could not reap children: {children}",
+                f"process supervisor could not reap children: {remaining}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -444,7 +520,12 @@ def _supervise_command(
                 # adoption. Let group members finish handlers before the final
                 # group KILL; do not infer their lifetime from a reaped command.
                 time.sleep(_CHILD_TERM_GRACE_SECONDS)
-            cleaned = not adopt_orphans or _reap_children()
+            completed = (
+                returncode is not None and not stopping and interrupt_deadline is None
+            )
+            cleaned = not adopt_orphans or _reap_children(
+                completion_fd=lifeline_fd if completed else None
+            )
             if cleaned:
                 if supervisor_errno is not None:
                     kind, value = _STATUS_INTERNAL_ERROR_CLEANED, supervisor_errno

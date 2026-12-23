@@ -7522,6 +7522,19 @@ def cute_flat_fields(
                     policies[slot] = policy
                 policy_choices.append(policies)
             fields["load_eviction_policies"] = EnumFragment(tuple(policy_choices))
+        elif _searches_batched_tma_policies(config_spec):
+            # A batch can reuse either operand across its output tiles.
+            # Let either load stream without displacing the other from L2.
+            batched = (
+                [],
+                ["streaming", ""],
+                ["", "streaming"],
+                ["streaming", "streaming"],
+            )
+            # A proposal can repeat the normalized default. Sample it once.
+            fields["load_eviction_policies"] = EnumFragment(
+                (*batched, ["", ""]), search_choices=batched
+            )
         if config_spec.tcgen05.grouped_warp_mma_search_supported:
             # A grouped worklist search also measures flat warp alternatives.
             # Preserve their physical thread layout across flatten/unflatten;
@@ -8810,6 +8823,25 @@ def seed_configs(config_spec: ConfigSpec) -> list[Config]:
     return seed_configs
 
 
+def _searches_batched_tma_policies(spec: ConfigSpec) -> bool:
+    # Use the batch raster's structural condition. A zero batch stride
+    # removes the dense cost model, but must not split autotune_multi.
+    return (
+        spec.tcgen05.search_enabled
+        and spec.tcgen05.matmul_has_leading_passthrough
+        and not spec.tcgen05.matmul_rhs_is_grouped
+        and not spec.cute_topk_search_enabled
+        # A shared rank-2 input bypasses the batched TMA hint path.
+        and spec.load_eviction_policies.length == 2
+        and sum(
+            op.ndim == 3 and op.eviction_index is not None
+            for op in spec.memory_op_facts
+        )
+        == 2
+        and spec.supports_config_key("load_eviction_policies")
+    )
+
+
 def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
     """The grouped operand coordinates this binding offers to a search."""
     state = spec.tcgen05
@@ -8835,15 +8867,14 @@ def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
     )
 
 
-def _prepare_grouped_tma_policies(
-    state: CuteTcgen05Config, config: dict[str, object]
-) -> None:
+def _prepare_tma_policies(state: CuteTcgen05Config, config: dict[str, object]) -> None:
     """Project searched cache priorities onto the copies this schedule can issue."""
     sites = state.grouped_tma_policy_sites
-    if not sites or TCGEN05_GROUPED_MODE_CONFIG_KEY not in config:
-        return
-    if config[TCGEN05_GROUPED_MODE_CONFIG_KEY] != TCGEN05_GROUPED_MODE_WORKLIST_NM:
-        config.pop("load_eviction_policies", None)
+    if sites and TCGEN05_GROUPED_MODE_CONFIG_KEY in config:
+        if config[TCGEN05_GROUPED_MODE_CONFIG_KEY] != TCGEN05_GROUPED_MODE_WORKLIST_NM:
+            config.pop("load_eviction_policies", None)
+            return
+    elif not _searches_batched_tma_policies(state.config_spec):
         return
     policies = config.get("load_eviction_policies")
     if isinstance(policies, (list, tuple)) and all(policy == "" for policy in policies):
@@ -8869,7 +8900,7 @@ def _prepare_grouped_tma_policies(
             )
         return STAGED_LOAD_L2_HINTS.get(value) if isinstance(value, str) else None
 
-    # Like _grouped_tma_cache_keywords, the two-CTA plan selects its weight
+    # Like _tma_cache_keywords, the two-CTA plan selects its weight
     # descriptor with one encoded copy.
     # Different effective priorities render the same code as no hint on either.
     first, second = sites[1:]
@@ -8884,25 +8915,23 @@ def _prepare_grouped_tma_policies(
             config.pop("load_eviction_policies")
 
 
-def _repair_grouped_tma_search_policies(
+def _repair_tma_search_policies(
     spec: ConfigSpec, config: dict[str, object], overrides: Mapping[str, object]
 ) -> tuple[str, ...]:
     """Give sparse and overridden proposals the cache policy fields of the flat search."""
     key = "load_eviction_policies"
     keys = (key, *_CUTE_SEARCHED_LOAD_HINT_FORMS)
-    if not spec.tcgen05.grouped_tma_policy_sites or not any(
-        k in config or k in overrides for k in keys
-    ):
+    if not any(k in config or k in overrides for k in keys):
         return ()
     # A sparse proposal drops its None group mode during normalization.
     # Use the same structural sites that expose the enum; an ordinary SIMT
     # surface keeps its independent load choices.
-    if not _searched_grouped_tma_slots(spec):
+    if not (_searches_batched_tma_policies(spec) or _searched_grouped_tma_slots(spec)):
         return ()
     effective = config | dict(overrides)
     effective.setdefault(TCGEN05_GROUPED_MODE_CONFIG_KEY, None)
     if key not in overrides:
-        _prepare_grouped_tma_policies(spec.tcgen05, effective)
+        _prepare_tma_policies(spec.tcgen05, effective)
     reopen_load_hint_forms(effective, overrides, policies_changed=True)
     changed = tuple(
         k for k in keys if k not in overrides and effective.get(k) != config.get(k)
@@ -8919,7 +8948,7 @@ def prepare_flat_config(
     config_spec: ConfigSpec,
     config: dict[str, object],
 ) -> None:
-    _prepare_grouped_tma_policies(config_spec.tcgen05, config)
+    _prepare_tma_policies(config_spec.tcgen05, config)
     # None is the flat representation of these absent grouped overrides.
     # Preserve that absence before strict validation, which intentionally
     # rejects an explicitly supplied None for either option.
@@ -9334,21 +9363,7 @@ class CuteSearchSurface(BackendSearchSurface):
         legacy = self.default_target_device_capability
         if getattr(legacy, "__func__", None) is not _BUILTIN_CURRENT_CAPABILITY:
             return legacy()
-        try:
-            return _compat.target_device_capability(device)
-        except AssertionError as error:
-            # Torch's get_device_properties rejects a missing visible ordinal
-            # with this assertion. A real driver/initialization error must
-            # still reach the caller. Successful (cached) queries do no extra
-            # device discovery, and the failed query cannot populate the cache.
-            if (
-                device.type == "cuda"
-                and device.index is not None
-                and error.args == ("Invalid device id",)
-                and device.index >= torch.cuda.device_count()
-            ):
-                return None
-            raise
+        return _compat.config_device_capability(device)
 
     def fields(
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None
@@ -9462,7 +9477,7 @@ class CuteSearchSurface(BackendSearchSurface):
         returned = surface.repair_search_proposal(
             config_spec.tcgen05, config, overrides
         )
-        returned += _repair_grouped_tma_search_policies(config_spec, config, overrides)
+        returned += _repair_tma_search_policies(config_spec, config, overrides)
         return (
             returned
             + surface.mark_scalar_offset_pair(
@@ -9499,7 +9514,7 @@ class CuteSearchSurface(BackendSearchSurface):
                 f"a search of this scalar-keyed worklist requires {GROUPED_SPECIALIZED_INT}=True"
             )
         surface.mark_scalar_offset_pair(config_spec.tcgen05, config)
-        _repair_grouped_tma_search_policies(config_spec, config, overrides)
+        _repair_tma_search_policies(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
         reopen_pointer_packets(config_spec, config, overrides)
         reopen_asm_packets(config_spec, config, overrides)

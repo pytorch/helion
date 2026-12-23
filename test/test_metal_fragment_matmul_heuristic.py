@@ -241,6 +241,42 @@ class TestFragmentMatmulSeeds(unittest.TestCase):
         self.assertEqual(len(set(kernel_facts(bound.config_spec).fragment_blocks)), 2)
         self.assertEqual(heuristic_seeds(MetalFragmentMatmulHeuristic, bound), [])
 
+    def test_fixed_k_grouped_fold_seeds(self) -> None:
+        """A few-row grouped-quant kernel with a fixed K block (e.g.
+        block_size=128) and additive fold over per-K-tile products receives
+        [16, 16] and [16, 32] fragment seeds with 4 and 8 K-split warps."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def grouped_f16(
+            x: torch.Tensor,
+            w: torch.Tensor,
+            sc: torch.Tensor,
+        ) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=torch.float16, device=x.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k, block_size=128):
+                    d = hl.dot(
+                        x[tile_m, tile_k], w[tile_n, tile_k].T, out_dtype=torch.float32
+                    )
+                    acc = (
+                        acc
+                        + d * sc[tile_k.begin // 128, tile_n].to(torch.float32)[None, :]
+                    )
+                out[tile_m, tile_n] = acc.to(torch.float16)
+            return out
+
+        x = torch.zeros((8, 1024), dtype=torch.float16)
+        w = torch.zeros((256, 1024), dtype=torch.float16)
+        sc = torch.ones((8, 256), dtype=torch.float16)
+        bound = grouped_f16.bind((x, w, sc))
+        self.assertEqual(
+            _seeds(bound),
+            [([16, 16], 4), ([16, 16], 8), ([16, 32], 4), ([16, 32], 8)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

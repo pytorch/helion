@@ -209,6 +209,16 @@ def pallas_matmul_broadcast_bias(
 
 
 @helion.kernel(backend="pallas", static_shapes=True)
+def pallas_matmul_non_pow2_n(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    m = x.size(0)
+    n = y.size(0)
+    out = torch.empty([n, m], device=x.device, dtype=torch.float32)
+    for tile_m, tile_n in hl.tile([m, n]):
+        out[tile_n, tile_m] = (x[tile_m, :] @ y[tile_n, :].T).T
+    return out
+
+
+@helion.kernel(backend="pallas", static_shapes=True)
 def pallas_matmul_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """bf16 matmul kernel mirroring the perf harness's helion variant.
 
@@ -1641,6 +1651,24 @@ class TestPallas(TestCase):
         self.assertIn("lax.rsqrt", code)
         self.assertNotIn("jnp.sqrt", code)
 
+    def test_constant_powers_keep_the_tile_shape(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**0
+                out[1, tile] = 1**v
+                out[2, tile] = (v**0).sum()
+            return out
+
+        for dtype in (torch.float32, torch.int32):
+            with self.subTest(dtype=dtype):
+                x = torch.arange(128, dtype=dtype, device=DEVICE)
+                _code, result = code_and_output(powers, (x,), block_sizes=[128])
+                expected = torch.stack((x**0, 1**x, torch.full_like(x, 128)))
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def test_scalar_exponent_powers_follow_eagers_table(self) -> None:
         """Eager picks a kernel by a scalar exponent: rsqrt for -0.5 and
         ``1 / (x * x)`` for -2, which are not ``pow`` of that exponent at a
@@ -1769,8 +1797,7 @@ class TestPallas(TestCase):
             _code, result = code_and_output(beyond_fp32, (x,), block_sizes=[128])
             check(result, [0.0, 0.0, inf, inf, nan, inf, 0.0, inf], 0)
         # A literal that the dtype rounds to zero is eager's pow(x, 0.0): one
-        # for every x, computed from the tile (a power by the literal 0 is a
-        # fill with ones, which this backend does not run).  0.5 is the root
+        # for every x, computed from the tile. 0.5 is the root
         # at fp32, and eager's CPU pow at fp16: +0.0 and +inf at -0.0 and
         # -inf.
         with self.subTest(kernel="zero_and_half"):
@@ -1866,8 +1893,7 @@ class TestPallas(TestCase):
         dtype does, and for a negative exponent 1, -1 or 0 by the base.  An
         argument of the kernel as the exponent has eager's errors, raised by
         the host function.  A base that the dtype wraps to 1, and ``True``,
-        give ones in the shape of their tile: a constant stored there would
-        fail (KNOWN_GAPS.md, pallas-power-that-is-a-fill-with-ones)."""
+        give ones in the shape of their tile."""
 
         @helion.kernel(backend="pallas", static_shapes=True)
         def powers(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -5880,6 +5906,22 @@ class TestPallas(TestCase):
         torch.testing.assert_close(result, expected, rtol=1e-2, atol=1e-2)
         # The bias block_spec_info must have None for dim 0 (not a grid index).
         self.assertIn("(None, 1)", code)
+
+    @parametrize("n,expected_min", [(20, 32), (100, 128)])
+    def test_dot_extent_below_min_dot_size_runs(
+        self, n: int, expected_min: int
+    ) -> None:
+        """A non-power-of-two N matches eager at its rounded-up block-size floor."""
+        torch.manual_seed(0)
+        x = torch.randint(-4, 5, (16, 16), device=DEVICE).float()
+        y = torch.randint(-4, 5, (n, 16), device=DEVICE).float()
+        expected = (x @ y.T).T
+        spec = pallas_matmul_non_pow2_n.bind((x, y)).config_spec
+        self.assertEqual(spec.block_sizes[1].min_size, expected_min)
+        _, at_min = code_and_output(
+            pallas_matmul_non_pow2_n, (x, y), block_sizes=[16, expected_min]
+        )
+        torch.testing.assert_close(at_min, expected, atol=0, rtol=0)
 
     def test_pallas_launcher_fast_path_hits_on_repeat_invocations(self) -> None:
         """Repeat calls on a cached static-shape kernel take the launcher fast path.

@@ -13075,9 +13075,14 @@ class TestMetalFreeArange(unittest.TestCase):
         self.assertIn("_block_dims=(8, 16, 1)", code)
         torch.testing.assert_close(out, x + 1)
 
+    def test_active_tile_arange(self) -> None:
+        x = torch.randn(1000, device=DEVICE)
+        out, _ = self._run(tile_bound, (x,))
+        expected = x + torch.arange(1000, device=DEVICE, dtype=torch.float32)
+        torch.testing.assert_close(out, expected)
+
     def test_other_lengths_reject(self) -> None:
         message = "Metal lowers only a range over a block size that no loop owns"
-        self._assert_rejected(tile_bound, (torch.randn(1000, device=DEVICE),), message)
         self._assert_rejected(literal_len, (torch.randn(64, device=DEVICE),), message)
 
 
