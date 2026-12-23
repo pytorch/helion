@@ -993,14 +993,16 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             matmul_ids = t5.matmul_block_ids if t5 is not None else None
             if (
                 t5 is not None
-                and t5.staged_epilogue
-                and t5.matmul_fixed_block_sizes[1] is not None
+                and (
+                    (t5.staged_epilogue and t5.matmul_fixed_block_sizes[1] is not None)
+                    or (t5.dual_b_shared_rhs and not t5.swap_ab)
+                )
                 and matmul_ids is not None
                 and len(self.pid_info) == 2
                 and matmul_ids[0] == self.pid_info[1].block_id
                 and matmul_ids[1] == self.pid_info[0].block_id
             ):
-                # Outer grid ordered (N, M) for fixed-N staged epilogues
+                # Outer grid ordered (N, M) for shared-RHS pairs and fixed-N staged epilogues
                 # (e.g. ``hl.tile([h, m])``): map M onto scheduler dim 0 (CTA
                 # pair) and N onto dim 1 (A multicast).
                 return (1, 0)

@@ -5886,6 +5886,13 @@ class _MmaOperandAnalysis:
     # Optional simultaneous operand-B ``inplace`` prologue paired with an
     # operand-A ``inplace`` prologue (``prologue_side == "AB"``).
     secondary_prologue: OperandPrologueMatch | None = None
+    # A dual-B pair expressed as A0 @ B, A1 @ B in the program. The pair
+    # analysis puts the shared B on the left, separately from whether the
+    # physical MMA runs the pair swapped.
+    shared_rhs: bool = False
+
+    def shared_rhs_view(self) -> _MmaOperandAnalysis:
+        return replace(self.swapped_view(), swapped=False, shared_rhs=True)
 
     @property
     def all_prologues(self) -> tuple[OperandPrologueMatch, ...]:
@@ -6003,9 +6010,9 @@ class _MmaOperandAnalysis:
     @property
     def grid_block_ids(self) -> tuple[int, ...]:
         """The program's output block ids (its root grid's order): the MMA's
-        output ids, transposed back for a swapped product."""
+        output ids, undoing both shared-RHS canonicalization and swap-AB."""
         ids = self.output_block_ids
-        if not self.swapped:
+        if self.swapped == self.shared_rhs:
             return ids
         return (*ids[:-2], ids[-1], ids[-2])
 
@@ -6070,6 +6077,7 @@ class _MmaOperandAnalysis:
             lhs=_transposed_operand(self.rhs, is_prologue_side=(pro_side == "B")),
             rhs=_transposed_operand(self.lhs, is_prologue_side=(pro_side == "A")),
             swapped=not self.swapped,
+            shared_rhs=self.shared_rhs,
             prologue=swapped_pro,
         )
 
@@ -9816,18 +9824,40 @@ def analyze_cute_mma_node(
         member_graphs = (
             list(device_ir.graphs) if device_ir is not None else list(graphs or ())
         )
-        # Shared multi-dot K-loop matcher feeds both dual-B (2 shared-A dots
+        # Shared multi-dot K-loop matcher feeds both dual-B (2 dots
         # with cross-accumulator combined/paired stores) and members loops
         # (disjoint per-accumulator stores).
-        if len(chains) == 2 and _member_shared_operand(chains) == 1:
+        if len(chains) == 2:
             dual_b = match_dual_b_pair(
                 chains[0],
                 chains[1],
                 graphs=member_graphs,
                 env=CompileEnvironment.current(),
             )
-            if dual_b is not None and node is not chains[0]:
-                return None
+            if dual_b is not None:
+                if node is not chains[0]:
+                    return None
+                if dual_b.shared_rhs:
+                    from .cute_mma_dag import MMA_DAG_KEY
+
+                    # Registering tcgen05 hides the MMA DAG search surface,
+                    # including its explicit "off" and "warp" modes. Keep
+                    # that surface when the decorator specifies a mode.
+                    owner = cute_env_state(CompileEnvironment.current()).bound_kernel
+                    bound = owner() if owner is not None else None
+                    if (
+                        operands.prologue is not None
+                        # local_tile uses offset // block_size. At begin=1
+                        # it would overwrite the untouched column zero.
+                        or _active_noncanonical_block_ids(device_ir)
+                        or not get_cute_mma_support().tcgen05_f16bf16
+                        or (
+                            bound is not None
+                            and any(MMA_DAG_KEY in c.config for c in bound.configs)
+                        )
+                    ):
+                        return None
+                    operands = operands.shared_rhs_view()
         if (
             dual_b is None
             and len(chains) == 2

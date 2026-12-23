@@ -13,6 +13,10 @@ shared multi-dot K-loop matcher ``cute_mma._mma_member_chains``):
   head-batched rank-4 ``[H, 2, J, K]`` / ``[H, J, 2, K]``, e.g. split-half RoPE
   ``x[tile_m, tile_k] @ w4[tile_h.begin, tile_j, 0|1, tile_k].T``).
 
+For a shared right operand, match the equivalent transposed products
+``B.T @ A0.T`` and ``B.T @ A1.T`` with one column-major pointwise result.
+The FX inputs and outputs keep their original shapes.
+
 Admitted epilogues lower arbitrary cross-accumulator pointwise ops via
 ``pointwise_epilogue.py`` into a 2-D ``[M, I]`` output (with optional
 interleaved ``[M, I, 2]`` or chunk ``[M, 2, I]`` pre-activation pair store), or
@@ -49,6 +53,7 @@ import torch.fx
 from ....language import _tracing_ops
 from ....language import memory_ops as lang_memory_ops
 from ...indexing_strategy import subscript_tile_info
+from ...runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..cute_epilogue import Tcgen05UnaryEpilogueChain
 from ..cute_epilogue import analyze_tcgen05_dual_acc_epilogue_chain
 from ..cute_fx_walk import walk_carrier_to_tcgen05_matmul
@@ -92,6 +97,7 @@ class DualBMatch:
     rhs_slot_axis: int | None = None
     rhs_slot_rank: int = 0
     batch_block_id: int | None = None
+    shared_rhs: bool = False
 
     @property
     def has_preact(self) -> bool:
@@ -294,8 +300,10 @@ def _is_plain_2d_store(
     m_block_id: int,
     n_block_id: int,
     expected_mn: tuple[int, int],
+    shared_rhs: bool,
 ) -> torch.Tensor | None:
-    """Match ``out[tile_m, tile_n] = val`` to a row-major 2-D ``[M, I]`` tensor."""
+    """The destination is row-major in the common-input frame."""
+    m_dim, n_dim = (1, 0) if shared_rhs else (0, 1)
     base = _match_dual_b_store_base(
         store_node,
         env=env,
@@ -303,11 +311,18 @@ def _is_plain_2d_store(
         n_block_id=n_block_id,
         expected_mn=expected_mn,
         expected_ndim=2,
+        m_dim=m_dim,
+        n_dim=n_dim,
     )
     if base is None:
         return None
     tensor, _subscript = base
-    if tensor.stride(1) != 1 or (tensor.stride(0) * tensor.element_size()) % 16 != 0:
+    if (
+        tensor.stride(n_dim) != 1
+        or (tensor.stride(m_dim) * tensor.element_size()) % 16 != 0
+    ):
+        return None
+    if shared_rhs and tensor.stride(m_dim) < expected_mn[1]:
         return None
     return tensor
 
@@ -430,9 +445,10 @@ def match_dual_b_pair(
     graphs: Sequence[GraphInfo] | None,
     env: CompileEnvironment,
 ) -> DualBMatch | None:
-    """Validate a shared-A two-dot K-loop pair (from ``cute_mma._mma_member_chains``)
+    """Validate a shared-input two-dot K-loop pair (from ``cute_mma._mma_member_chains``)
     and its fused cross-accumulator epilogue stores. Returns ``None`` unless
     every consumer of both accumulators is covered by the dual-B epilogue."""
+    from ..cute_mma import TCGEN05_SWAP_AB_MAX_M
     from ..cute_mma import _analyze_mma_operands
     from ..cute_mma import _is_zero_init_acc_node
     from ..cute_mma import _member_dot_operands
@@ -455,7 +471,8 @@ def match_dual_b_pair(
         return None
     acc0_node, lhs_node, rhs0_node = ops0
     acc1_node, lhs1_node, rhs1_node = ops1
-    if lhs_node is not lhs1_node or not (
+    shared_rhs = lhs_node is not lhs1_node
+    if (shared_rhs and rhs0_node is not rhs1_node) or not (
         _is_zero_init_acc_node(acc0_node, graphs=graphs)
         and _is_zero_init_acc_node(acc1_node, graphs=graphs)
     ):
@@ -471,9 +488,30 @@ def match_dual_b_pair(
         return None
 
     op0 = _analyze_mma_operands(lhs_node, rhs0_node, env, allow_slot_slice_rhs=True)
-    op1 = _analyze_mma_operands(lhs_node, rhs1_node, env, allow_slot_slice_rhs=True)
+    op1 = _analyze_mma_operands(lhs1_node, rhs1_node, env, allow_slot_slice_rhs=True)
     if op0 is None or op1 is None:
         return None
+    if shared_rhs:
+        # A0 @ B and A1 @ B become B.T @ A0.T and B.T @ A1.T.
+        # The shared frame is a view. Keep the original FX inputs for
+        # fallback, the storage proofs and the two underlying TMA maps.
+        if any(
+            op.has_leading_passthrough
+            or op.requires_pure_tma_tcgen05
+            or op.prologue is not None
+            or op.lhs.matrix_major != "row"
+            or op.rhs.matrix_major != "col"
+            or op.lhs.mma_dtype not in (torch.float16, torch.bfloat16)
+            or op.rhs.rhs_fixed_n is not None
+            or op.lhs.cast_dtype is not None
+            or op.rhs.cast_dtype is not None
+            or op.lhs.source_fake.ndim != 2
+            or op.rhs.source_fake.ndim != 2
+            for op in (op0, op1)
+        ):
+            return None
+        op0, op1 = op0.shared_rhs_view(), op1.shared_rhs_view()
+        rhs1_node = lhs1_node
     for dot_n, acc_n, op in ((dot0, acc0_node, op0), (dot1, acc1_node, op1)):
         if dot_n.target is torch.ops.aten.addmm.default:
             continue
@@ -590,6 +628,8 @@ def match_dual_b_pair(
     n_extent = op0.rhs.matrix_cols
     if type(m_extent) is not int or type(n_extent) is not int:
         return None
+    if shared_rhs and m_extent <= TCGEN05_SWAP_AB_MAX_M:
+        return None
     expected_mn = (m_extent, n_extent)
 
     # Locate the K-loop graph id and the enclosing root graph.
@@ -673,6 +713,7 @@ def match_dual_b_pair(
                 m_block_id=op0.m_block_id,
                 n_block_id=op0.n_block_id,
                 expected_mn=expected_mn,
+                shared_rhs=shared_rhs,
             )
             if plain_out is not None:
                 if combined_store is not None:
@@ -697,10 +738,22 @@ def match_dual_b_pair(
                     )
                 ):
                     return None
+                if shared_rhs and (
+                    chain.auxiliary_tensor_loads
+                    or not all(
+                        tensors_have_proven_disjoint_storage(
+                            env, plain_out, source, allow_unbound=True
+                        )
+                        for source in (lhs_fake, rhs0_fake, rhs1_fake)
+                    )
+                ):
+                    return None
                 combined_store = st
                 combined_tensor = plain_out
                 combined_chain = chain
                 continue
+        if shared_rhs:
+            return None
         inter = _is_interleaved_pair_store(
             st,
             env=env,
@@ -878,6 +931,7 @@ def match_dual_b_pair(
         return None
 
     return DualBMatch(
+        shared_rhs=shared_rhs,
         primary_dot=dot0,
         secondary_dot=dot1,
         rhs2_node=rhs1_node,
