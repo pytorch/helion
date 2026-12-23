@@ -397,6 +397,8 @@ def _operands_of(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.
         .to(dtype)
         for scale in (8.0, 20.0, 20.0)
     )
+    # Triton's libdevice.mul_rn flushed the fp32 product to zero.
+    x[0], y[0], z[0] = 0, 1e-20, 1e-20
     return x, y, z
 
 

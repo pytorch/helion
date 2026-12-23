@@ -889,7 +889,8 @@ def test_the_product_of_a_scaled_product_is_an_fp32_product() -> None:
     product = {
         "cute": rf"\w+ = _cute_inline_asm_elementwise\(\(cutlass\.Float32\({y}\), "
         rf"cutlass\.Float32\({z}\)\), asm='mul\.rn\.f32 \$0, \$1, \$2;'.*",
-        "triton": rf"\w+ = libdevice\.mul_rn\({y}, {z}\)",
+        "triton": rf"\w+ = tl\.inline_asm_elementwise\('mul\.rn\.f32 .*"
+        rf"\[tl\.cast\({y}, tl\.float32\), tl\.cast\({z}, tl\.float32\)\].*",
     }[_backend()]
     if helion.Settings().backend == "tileir":
         product = rf"\w+ = {y} \* {z}"
