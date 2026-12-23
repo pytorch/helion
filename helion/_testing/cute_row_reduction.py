@@ -14,6 +14,8 @@ folds over the N tiles (``reference_partials`` computes them in torch).
 ``staged_rounded_row_sum`` stores a rounded sum and uses it in the matrix output.
 ``staged_pair_config`` exercises the reduction across paired CTAs. ``full_width_store``
 writes the complete sum to a vector with an optional matrix output.
+``bmm_xy_partials`` stores the rounded matrix and reduces the same tile
+in both directions, testing a mask shared by the two reductions.
 """
 
 from __future__ import annotations
@@ -256,3 +258,31 @@ def full_width_store(
     if out is not None:
         return out, sums
     return sums
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bmm_xy_partials(
+    a: torch.Tensor, w: torch.Tensor, post: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    b, m, k = a.shape
+    n = w.size(2)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    x = torch.empty((b, m, helion.cdiv(n, bn)), dtype=torch.float32, device=a.device)
+    y = torch.empty((b, helion.cdiv(m, bm), n), dtype=torch.float32, device=a.device)
+    out = torch.empty((b, m, n), dtype=a.dtype, device=a.device)
+    for z, i, j in hl.tile([b, m, n], block_size=[1, bm, bn]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, i, r], w[z.begin, r, j])
+        low = acc.to(a.dtype)
+        out[z.begin, i, j] = low
+        v = low.float()
+        if post == "max":
+            x[z.begin, i, j.id] = v.amax(1)
+            y[z.begin, i.id, j] = v.amax(0)
+        else:
+            x[z.begin, i, j.id] = v.sum(1)
+            s = v.sum(0)
+            y[z.begin, i.id, j] = s.relu() if post == "relu" else s
+    return out, x, y
