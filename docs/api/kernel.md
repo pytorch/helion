@@ -251,7 +251,10 @@ result = bound_static(torch.randn(100, 50))  # Must be exactly [100, 50]
 
 ```{warning}
 Helion shape-specializes kernels by default (`static_shapes=True`) for the best performance. Bound kernels and caches require tensors with the exact same shapes and strides as the examples you compile against. Set `static_shapes=False` if you need the same compiled kernel to serve many shapes.
-With dynamic shapes (`static_shapes=False`), Helion also specializes on if a tensor shape is 0 or 1 and whether a tensor needs 64-bit indexing (more than ``2**31 - 1`` elements).
+With dynamic shapes (`static_shapes=False`), Helion also specializes on whether a dimension is 0 or 1 and whether a tensor needs 64-bit indexing.
+Automatic indexing uses 64 bits if an input has more than ``2**31 - 1`` elements, a dimension larger than that, or a strided view whose last element is more than ``2**31 - 1`` elements from its first.
+Pallas uses the size of the contiguous copy that its launcher passes.
+This check walks the argument pytree and the fields of unregistered dataclasses. Use explicit 64-bit indexing for large tensors in closure cells.
 This 64-bit indexing specialization can be avoided by setting `index_dtype=torch.int64`.
 ```
 

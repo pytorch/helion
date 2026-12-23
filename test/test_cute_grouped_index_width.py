@@ -9,8 +9,8 @@ cast for a device layout (offsets, split sizes): of int64 under int32 row
 indices and, under four conditions, of int32 under int64 row indices. It
 takes no other cast, and none for a host worklist
 (``cute_mma.worklist_schedule_reads_layout`` is the rule). A kernel has
-64-bit row indices by its ``index_dtype``, or because one of its inputs has
-more than ``2**31 - 1`` elements. A kernel whose layout the schedule does not
+64-bit row indices by its ``index_dtype`` or when its input sizes or strides
+require them. A kernel whose layout the schedule does not
 read is planned as a worklist all the same, unless it writes the storage of
 its worklist's records (``cute_mma._kernel_writes_tensor``: no worklist is
 planned for such a kernel): its seeds are worklists, its

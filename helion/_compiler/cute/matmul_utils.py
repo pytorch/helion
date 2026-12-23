@@ -1967,9 +1967,9 @@ def emit_cute_synthetic_lane_fold_mm(
 
     env = CompileEnvironment.current()
     backend = env.backend
-    # The kernel's index type: Int64 once an input passes 2**31 elements.  The
-    # base pointers (``_cute_scalar_pointer_expr``) and the K steps use it
-    # alike, so a K stride past Int32 cannot wrap in the fold.
+    # The base pointers (``_cute_scalar_pointer_expr``) and K steps use
+    # the same type. Automatic indexing widens both to Int64 when an
+    # input's K stride takes the last element past the Int32 limit.
     index_type = env.index_type()
     reduction_dtype = (
         cute_scalar_reduction_dtype(lhs_dtype, rhs_dtype, acc_dtype or out_dtype)

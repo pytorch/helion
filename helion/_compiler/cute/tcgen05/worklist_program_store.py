@@ -325,10 +325,9 @@ def _element_offsets_fit(
     each dimension's last offset.
 
     The lanes form the offset of a single element as ``row * stride[0] +
-    column * stride[1]`` in the kernel's index type.  The bind chooses that
-    type from the element counts of its tensors, so a tensor whose rows or
-    columns lie far apart passes it: 1,024 rows 2**22 elements apart keep
-    32-bit indices, and the product for row 512 wraps to a negative offset.
+    column * stride[1]`` in the kernel's index type. With explicit int32
+    indices, 1,024 rows 2**22 elements apart pass the bind's element count
+    check, yet the product for row 512 wraps to a negative offset.
     A tensor that does not fit has its elements' offsets formed in 64 bits
     (``_Rows.element``); one that fits keeps the arithmetic of the index
     type.  A size or a stride that is no number is not proved to fit."""

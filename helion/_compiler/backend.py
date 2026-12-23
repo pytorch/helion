@@ -1234,6 +1234,10 @@ class Backend(abc.ABC):
         """
         ...
 
+    # Automatic index width accounts for the strides seen by device code.
+    # A launcher that always materializes contiguous inputs can opt out.
+    indexes_strided_inputs: bool = True
+
     def tile_index_dtype(
         self, index_dtype: torch.dtype, *, serial_device_lane: bool = False
     ) -> torch.dtype:

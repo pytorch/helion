@@ -1311,7 +1311,7 @@ def test_a_placement_into_padded_storage_is_no_candidate(padded: int) -> None:
 )
 def test_row_indices_of_64_bits_keep_the_form_and_decline_a_gate(form: str) -> None:
     """Under 64-bit row indices (``index_dtype=torch.int64``, which Helion
-    also picks for an input of more than 2**31 - 1 elements) the whole
+    also picks when input sizes or strides require it) the whole
     product, the row placement, a K prefix and a flat destination keep the
     native default and the compiler seeds they have under 32-bit ones, and
     the default renders their plan; the K prefix is then compared in 64

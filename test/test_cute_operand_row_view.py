@@ -1425,7 +1425,7 @@ def _off_boundary(*shape: int) -> torch.Tensor:
 
 # (the row indices' type, the layout's) of the pairs a worklist's schedule
 # does not read its layout in.  A kernel has 64-bit row indices by its
-# ``index_dtype`` (or because an input has more than 2**31 - 1 elements), and
+# ``index_dtype`` (or when input sizes or strides require them), and
 # unsigned ones by its ``index_dtype``.
 _UNREAD_INDEX_TYPES = {
     "64-bit rows over int32 offsets": (torch.int64, torch.int32),

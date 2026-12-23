@@ -1627,6 +1627,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 kernel_name=kernel_name,
                 index_limit=index_limit,
                 expected_width=expected_width,
+                use_strides=env.backend.indexes_strided_inputs,
                 specialized_input_facts=specialized_input_facts,
                 triton_codes=triton_codes,
                 _key_source=key_source,

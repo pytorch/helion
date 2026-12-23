@@ -1027,7 +1027,7 @@ def test_a_placement_into_padded_storage_is_not_offered(padded: int) -> None:
 @pytest.mark.parametrize("form", ["plain", "placed", "glu8"])
 def test_row_indices_of_64_bits_keep_the_batch_and_decline_a_gate(form: str) -> None:
     """Under 64-bit row indices (``index_dtype=torch.int64``, which Helion
-    also picks for an input of more than 2**31 - 1 elements) the batch and
+    also picks when input sizes or strides require it) the batch and
     the row placement keep the compiler seeds they have under 32-bit ones,
     their batched starts among them, and the tests' config renders their
     plan. A gate does not: its columns are matched as the 32-bit

@@ -295,6 +295,10 @@ def _slice_addressing(
 class PallasBackend(Backend):
     """Pallas (JAX) code generation backend for TPU."""
 
+    # The launcher passes contiguous tensors to JAX. A large source stride
+    # must not turn a dynamic size into an unsupported int64 scalar tensor.
+    indexes_strided_inputs = False
+
     @property
     def name(self) -> str:
         return "pallas"

@@ -4068,10 +4068,18 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         descriptor_block_shape: list[int | torch.SymInt] = []
         sizes = fake_tensor.size()
         strides = fake_tensor.stride()
-        if env.index_dtype == torch.int64 and not env.backend.host_tensor_descriptors(
-            config
+        if (
+            env.index_dtype == torch.int64
+            and not env.backend.host_tensor_descriptors(config)
+            and (
+                env.settings.index_dtype is not None
+                or not env.backend.uses_triton_compiler
+            )
         ):
-            # Preserve the established fallback for device-created descriptors.
+            # Keep pointers for an explicit int64 request and where the
+            # layout guard does not key extents (td_layout_extractor).
+            # Otherwise a binding for (2**20, 2048) can reuse a descriptor
+            # with tl.cast(offset_0, tl.int32) for (2**31, 64).
             return False
         # Both host and device descriptors take signed Int32 tile coordinates.
         # Direct inputs key this width class in their descriptor layout guard.
