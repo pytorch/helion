@@ -112,6 +112,7 @@ from ..aten_lowering import mm_lowering
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..host_function import HostFunction
+from ..indexing_strategy import scalar_index_may_be_negative
 from ..inductor_lowering import APIFuncLowering
 from ..inductor_lowering import CodegenState
 from ..variable_origin import BlockSizeOrigin
@@ -548,9 +549,11 @@ class _Operand:
     tile: str | None = None
     #: A bfloat operand staged into a float32 tile (:func:`_stage_in_float`).
     float_tile: bool = False
-    #: An rhs staged K-major, ``[N][K]``, and read transposed: a
-    #: ``torch.stack`` merged into its K (:func:`_k_major`), whose threads
-    #: each hold a run of K elements, so their writes are adjacent.
+    #: An operand staged transposed (``[cols][rows]``) and read with a
+    #: transposed descriptor: either a K-major rhs from a ``torch.stack``
+    #: merged into its K (:func:`_k_major`), or a transposed materialized-dot
+    #: operand sharing one staging tile with its untransposed peer
+    #: (:func:`_share_transposed_staged_operands`).
     k_major: bool = False
     #: The group from whose element loop the operand is staged
     #: (:func:`_link_element_staging`); None to stage it from the Scalar layout.
@@ -605,6 +608,8 @@ class MppGroup:
     k_block: int
     lhs: _Operand
     rhs: _Operand
+    #: A no-acc op over its own root grid's K tile, not a K-loop product.
+    grid_product: bool = False
     #: Stores of the cooperative value; each becomes an element loop.
     stores: list[Node] = dataclasses.field(default_factory=list)
     #: K's length is ``k_factor`` x its block's: a K held as per-thread parts.
@@ -729,8 +734,13 @@ class MppLink:
     rhs: _Operand
 
 
+MATERIALIZED_DOTS_PREFIX = "_helion_mpp_materialized_dots_"
+
+
 @dataclasses.dataclass
 class MppPlan:
+    #: Use the bounded Scalar-layout handoff for locally connected dots.
+    materialized_dots: bool = False
     by_matmul: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     #: Each chained matmul (``MppGroup.links``) to its group and its index
     #: among the group's links.
@@ -1407,6 +1417,18 @@ def _operand(
     return _Operand(view.tensor.dtype, view)
 
 
+def _nonnegative_outer(x: object) -> bool:
+    """Whether a view's outer index is an int literal (which ``view_args``
+    normalizes when negative) or a provably non-negative ``SymInt`` (so the
+    MPP view's ``0 <= idx < size`` guard matches Scalar Metal's indexing)."""
+    if isinstance(x, int):
+        return True
+    if not isinstance(x, Node):
+        return False
+    val = x.meta.get("val")
+    return isinstance(val, torch.SymInt) and not scalar_index_may_be_negative(val)
+
+
 def _invariant_view(
     node: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
@@ -1415,11 +1437,12 @@ def _invariant_view(
 ) -> View | None:
     """The device view of a value its K loop takes from before the loop, a
     load there indexed by tiles and ``:`` alone, which reads at the op what
-    the load read: every index is a tile's offset or a literal, the same in
-    every iteration.  A pass reads it so (:func:`_operand`'s
+    the load read: every index is a provably non-negative tile offset or a
+    literal, the same in every iteration.  A pass reads it so (:func:`_operand`'s
     ``invariant_views``) when staging it before the loop would leave too
-    little threadgroup memory (``MetalBackend.finalize_kernel_def``), and an
-    MPP op in a loop that runs at most one trip (:func:`_once_views`); a
+    little threadgroup memory (``MetalBackend.finalize_kernel_def``), for an
+    MPP op in a loop that runs at most one trip (:func:`_once_views`), and in
+    materialized multi-dot plans whose writes are all fresh allocations; a
     view of a tensor the kernel writes is staged again
     (:func:`_order_memory`)."""
     origin = graphs.origin(node)
@@ -1430,7 +1453,7 @@ def _invariant_view(
         view = _view(origin, dims, batch, graphs)
     except (_NotAView, exc.BackendUnsupported):
         return None
-    if any(not isinstance(x, int) for _, x in view.outer) or any(
+    if any(not _nonnegative_outer(x) for _, x in view.outer) or any(
         d.iota is not None or d.base is not None or d.bound is not None or d.factor != 1
         for d in view.dims
     ):
@@ -1975,6 +1998,8 @@ def plan_mpp_matmuls(
     lines: MppLines | None = None,
     once_k: Callable[[int], bool] | None = None,
     centered_nibbles: bool = False,
+    *,
+    allow_materialized_dots: bool = True,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -2026,10 +2051,36 @@ def plan_mpp_matmuls(
     # thread checks and lane splitting, so one hl.dot the planner can't take
     # keeps every other one on the scalar contraction (matmul_ops).
     dot_ks = scalar_contraction_blocks(graphs)
-    take_dots = (
-        bool(dots)
-        and all(_dot_admissible(m, dot_ks) for m in dots)
-        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k, centered_nibbles)
+    admissible = bool(dots) and all(_dot_admissible(m, dot_ks) for m in dots)
+    take_dots = admissible and _takes_dots(
+        graphs, threaded, fragment, widen_k, nibble_k, centered_nibbles
+    )
+    ir = HostFunction.current().device_ir
+    materialized_dots = (
+        allow_materialized_dots
+        and admissible
+        and not take_dots
+        and fragment is None
+        and len(ir.root_ids) == len(ir.phases) == 1
+        and not any(_node(m.args[0]).meta["val"].dtype == torch.int8 for m in dots)
+        and all(
+            m.target is dot and not _factored_dot(m)
+            for g in live_graphs(graphs)
+            for m in g.graph.nodes
+            if m.target in _MATMULS
+        )
+        and any(_local_dot_fan_in(m) for m in dots)
+        and _takes_dots(
+            graphs,
+            threaded,
+            None,
+            widen_k,
+            nibble_k,
+            centered_nibbles,
+            invariant_views=invariant_views,
+            once_k=once_k,
+            materialized=True,
+        )
     )
     # Only the kept plan's operands: _takes_dots's trial plans record none.
     runtime_strides: dict[str, tuple[int, ...]] = {}
@@ -2037,15 +2088,16 @@ def plan_mpp_matmuls(
     try:
         plan = _plan_matmuls(
             graphs,
-            take_dots,
+            take_dots or materialized_dots,
             fragment,
             widen_k,
-            registers,
+            None if materialized_dots else registers,
             invariant_views,
             nibble_k,
-            lines,
+            None if materialized_dots else lines,
             once_k,
             centered_nibbles,
+            materialized=materialized_dots,
         )
     finally:
         _RUNTIME_STRIDE_OPERANDS.reset(token)
@@ -2106,10 +2158,14 @@ def _plan_matmuls(
     lines: MppLines | None = None,
     once_k: Callable[[int], bool] | None = None,
     centered_nibbles: bool = False,
+    *,
+    materialized: bool = False,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
-    plan = MppPlan(fragment=fragment, registers=registers)
+    plan = MppPlan(
+        materialized_dots=materialized, fragment=fragment, registers=registers
+    )
     if fragment is not None:
         lines = None
     taken: set[Node] = set()
@@ -2117,6 +2173,7 @@ def _plan_matmuls(
     live = live_graphs(graphs)
     known = Graphs(graphs)
     plan.graphs = known
+    derived = _derived_dot_sides(live, known) if materialized else set()
     plan.written = {
         storage_key(n) for gi in live for n in gi.graph.nodes if n.target in WRITES
     }
@@ -2162,7 +2219,7 @@ def _plan_matmuls(
                     f"an hl.dot over per-thread parts with out_dtype={matmul.args[3]}"
                 )
         k_block = _full_k(matmul)
-        tile_product = False
+        tile_product = grid_product = False
         if k_block is None and matmul_operands(matmul)[0] is None:
             # Over a tiled K, a matmul without an acc argument gives each K
             # tile's product alone: one op over the tile, at the top level of
@@ -2170,7 +2227,13 @@ def _plan_matmuls(
             # loop, K tiled with another block or by the grid) an aten one
             # lowers on the scalar contraction; an hl.dot there is refused
             # here, so that _takes_dots keeps every dot of the kernel there.
+            # The local handoff also admits a grid-owned K tile. This is
+            # one product, not a K loop to fold or split.
             k_block = _tile_product_k(g, matmul)
+            tile_product = k_block is not None
+            if k_block is None and materialized and matmul.target is dot:
+                k_block = _grid_product_k(matmul, known)
+                grid_product = k_block is not None
             if k_block is None:
                 if matmul.target is dot:
                     raise metal_unsupported(
@@ -2178,7 +2241,6 @@ def _plan_matmuls(
                         "top level of a loop over its K alone"
                     )
                 continue
-            tile_product = True
         loop_k = k_block is None
         if loop_k:
             if not isinstance(g, ForLoopGraphInfo) or len(g.block_ids) != 1:
@@ -2196,12 +2258,16 @@ def _plan_matmuls(
         # matmul over a ``:`` K): at most one trip each time it is entered,
         # the op reads an operand loaded before it once either way
         # (:func:`_once_views`).
-        views = invariant_views or (
-            once_k is not None
-            and once_views
-            and isinstance(g, ForLoopGraphInfo)
-            and len(g.block_ids) == 1
-            and once_k(g.block_ids[0])
+        views = (
+            invariant_views
+            or (materialized and once_views)
+            or (
+                once_k is not None
+                and once_views
+                and isinstance(g, ForLoopGraphInfo)
+                and len(g.block_ids) == 1
+                and once_k(g.block_ids[0])
+            )
         )
         if loop_k:
             group = _plan_group(
@@ -2216,6 +2282,7 @@ def _plan_matmuls(
                 take_links=fragment is None and matmul.target in ATEN_MATMULS,
                 narrow=fragment is not None and fragment.narrow,
                 centered_nibbles=centered_nibbles,
+                sibling_seeds=plan.by_seed if materialized else None,
             )
         else:
             group = _plan_full_k(
@@ -2229,6 +2296,7 @@ def _plan_matmuls(
                 narrow=fragment is not None and fragment.narrow,
                 centered_nibbles=centered_nibbles,
             )
+        group.grid_product = grid_product
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
         storage = group.old | group.cur
@@ -2268,6 +2336,10 @@ def _plan_matmuls(
             # (``fragment_mma.transposed``).
             fragment.share_operands(plan)
     if plan.by_matmul:
+        if materialized:
+            # Set shared transpose flags before ``_classify_partner_uses``
+            # groups dots by descriptor orientation.
+            _share_transposed_staged_operands(plan)
         if fragment is None:
             if lines is not None:
                 # Row values over the ops' rows (``mpp_lines``), before the
@@ -2322,6 +2394,8 @@ def _plan_matmuls(
                 _plan_tile_stores(group, plan, known)
             if registers is not None:
                 registers.check_group(group, plan, known)
+    if materialized:
+        _check_dot_handoffs(plan, derived, known)
     return plan
 
 
@@ -2481,6 +2555,150 @@ def _factored_dot(matmul: Node) -> bool:
     return factored_size(_node(matmul.args[0]).meta["val"].size(-1)) is not None
 
 
+def _derived_dot_sides(
+    live: Sequence[GraphInfo], graphs: Graphs
+) -> set[tuple[Node, int]]:
+    return {
+        (m, side)
+        for g in live
+        for m in g.graph.find_nodes(op="call_function", target=dot)
+        for side in (0, 1)
+        if _matmul_derived(_node(m.args[side]), graphs)
+    }
+
+
+def _handoff_op(node: Node) -> bool:
+    """Ops a local handoff may run in Scalar at the same block coordinate."""
+    return (
+        _pointwise(node)
+        or _moves_elements(node)
+        or node.target in (_tracing_ops._new_var, _tracing_ops._mask_to, _mpp_round)
+        or _matrix_transpose(node)
+    )
+
+
+def _matrix_transpose(node: Node) -> bool:
+    return node.target is torch.ops.aten.permute.default and tuple(
+        _seq(node.args[1])
+    ) == (1, 0)
+
+
+def _local_dot_fan_in(matmul: Node) -> bool:
+    """Cheap trigger for trying the bounded handoff, not its legality proof."""
+    for operand in matmul_operands(matmul)[1:]:
+        sources: set[Node] = set()
+        work = [operand]
+        seen: set[Node] = set()
+        while work:
+            n = work.pop()
+            if n in seen or n.graph is not matmul.graph:
+                continue
+            seen.add(n)
+            if n.target is dot:
+                sources.add(n)
+                if len(sources) == 2:
+                    return True
+            elif _handoff_op(n):
+                work += n.all_input_nodes
+    return False
+
+
+def _check_dot_handoffs(
+    plan: MppPlan, derived: set[tuple[Node, int]], graphs: Graphs
+) -> None:
+    """Prove each new operand edge on the final, rewritten plan."""
+    groups = plan.by_matmul
+    joined = False
+    for matmul, side in derived:
+        group = groups[matmul]
+        operand, blocks, _ = group_sides(group)[side]
+        if operand.elements is not None:
+            continue
+        if (
+            not operand.staged
+            or operand.hoist is not None
+            or group.k_factor != 1
+            or group.batch_block is not None
+            or blocks[0] == blocks[1]
+        ):
+            raise metal_unsupported("a dot handoff outside plain Scalar tile staging")
+        value = _node(matmul_operands(matmul)[1 + side])
+        work = [value]
+        seen: set[Node] = set()
+        sources: set[int] = set()
+        while work:
+            n = work.pop()
+            if n in seen:
+                continue
+            seen.add(n)
+            source = plan.by_mat.get(n)
+            if source is not None:
+                if (
+                    n.graph is not matmul.graph
+                    or n.args[0] is not source.matmul
+                    or source.seed is not None
+                    or source.fold is not None
+                    or source.batch_block is not None
+                    or source.k_factor != 1
+                    or {source.m_block, source.n_block} != set(blocks)
+                ):
+                    raise metal_unsupported(
+                        "a dot handoff from a different tile or scope"
+                    )
+                sources.add(source.gid)
+            elif n.graph is matmul.graph and _handoff_op(n):
+                work += n.all_input_nodes
+            elif _matmul_derived(n, graphs):
+                raise metal_unsupported(
+                    "a dot handoff through a nonlocal or non-elementwise value"
+                )
+        if not sources:
+            raise metal_unsupported("a dot handoff without a materialized source")
+        joined |= len(sources) > 1
+    if not joined:
+        raise metal_unsupported(
+            "a materialized dot plan without a local multi-producer handoff"
+        )
+
+
+def _stage_value_key(node: Node) -> object:
+    """Canonical SSA identity of a staged operand (merging per-matmul RNE copies)."""
+    if node.target is _mpp_round and len(node.args) == 1:
+        return (_mpp_round, node.args[0])
+    return node
+
+
+def _share_transposed_staged_operands(plan: MppPlan) -> None:
+    """When two materialized dots in the same graph stage the same 2-D value
+    both directly and transposed (``aten.permute(x, [1, 0])``), mark the
+    transposed side ``k_major`` so both share one threadgroup staging tile and
+    MPP performs the transpose in its descriptor.
+
+    Runs before ``_classify_partner_uses`` (so partner descriptor classes see
+    the final ``k_major`` flags), before ``hoist``, ``elements``, or
+    ``float_tile`` are set."""
+    direct: set[tuple[Graph, object, torch.dtype]] = set()
+    transposed: list[tuple[Graph, object, torch.dtype, _Operand]] = []
+    for matmul, group in plan.by_matmul.items():
+        if group.k_factor != 1 or group.batch_block is not None:
+            continue
+        for side, (operand, _, _) in enumerate(group_sides(group)):
+            if not operand.staged or operand.k_major:
+                continue
+            fx_value = _node(matmul_operands(matmul)[1 + side])
+            dtype = operand.dtype
+            if _matrix_transpose(fx_value):
+                base = _node(fx_value.args[0])
+                transposed.append(
+                    (matmul.graph, _stage_value_key(base), dtype, operand)
+                )
+            else:
+                direct.add((matmul.graph, _stage_value_key(fx_value), dtype))
+    for graph, base_key, dtype, operand in transposed:
+        if (graph, base_key, dtype) in direct:
+            operand.k_major = True
+
+
 def _takes_dots(
     graphs: list[GraphInfo],
     threaded: set[int],
@@ -2488,40 +2706,47 @@ def _takes_dots(
     widen_k: Callable[[int], bool] | None = None,
     nibble_k: Callable[[int], bool] | None = None,
     centered_nibbles: bool = False,
+    *,
+    invariant_views: bool = False,
+    once_k: Callable[[int], bool] | None = None,
+    materialized: bool = False,
 ) -> bool:
     """Whether the planner takes the kernel's ``hl.dot`` calls: it
     plans a copy of the graphs with them, with ``fragment``'s lowering when
     given, without a rejection, no operand MPP stages lies over an M or N
     tile that every config makes 1, which codegen rejects, and each operand
     computed from a matmul's result is staged from that matmul's element
-    loop.  Such a kernel keeps the scalar contraction at a config whose
+    loop, or, for the alternate trial, a proved materialized handoff.  Such a
+    kernel keeps the scalar contraction at a config whose
     threads codegen rejects around one of its ops (:func:`_foreign_threads`).
     Planning rewrites the graphs it plans, so it runs on copies, as each
     codegen does (``build_codegen_graphs``)."""
     copies = [g.copy() for g in graphs]
     known = Graphs(copies)
-    derived = {
-        (m, side)
-        for g in live_graphs(copies)
-        for m in g.graph.find_nodes(op="call_function", target=dot)
-        for side in (0, 1)
-        if _matmul_derived(_node(m.args[side]), known)
-    }
+    derived = _derived_dot_sides(live_graphs(copies), known)
     try:
         plan = _plan_matmuls(
             copies,
             take_dots=True,
             fragment=fragment,
             widen_k=widen_k,
+            invariant_views=invariant_views,
             nibble_k=nibble_k,
+            once_k=once_k,
             centered_nibbles=centered_nibbles,
+            materialized=materialized,
         )
     except exc.BackendUnsupported:
         return False
     if any(
         (operand.staged and fragment is None and _static_tile(block) == 1)
-        # A matmul's result reaches another op only from its element loop.
-        or (operand.elements is None and (group.matmul, side) in derived)
+        # The legacy plan requires source-element staging. The alternate
+        # trial checked its concrete materializations in _plan_matmuls.
+        or (
+            not materialized
+            and operand.elements is None
+            and (group.matmul, side) in derived
+        )
         for group in plan.by_matmul.values()
         if group.matmul.target is dot
         for side, (operand, block) in enumerate(
@@ -2669,6 +2894,7 @@ def _plan_group(
     take_links: bool = False,
     narrow: bool = False,
     centered_nibbles: bool = False,
+    sibling_seeds: Mapping[Node, MppGroup] | None = None,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``take_links``: whether the matmuls chained ahead of it on
@@ -2713,8 +2939,8 @@ def _plan_group(
     assert isinstance(slot, int)
     if _seq(output.args[0])[slot] is not matmul:
         raise metal_unsupported("a matmul whose result is not its K loop's carry")
-    levels = _levels(placeholder, loop, carry, matmul, graphs)
     m, n, kdim, batch = _mnk(matmul, k_loop_block)
+    levels = _levels(placeholder, loop, carry, matmul, graphs, sibling_seeds)
     outer = levels[-1]
     seed = graphs.origin(outer.arg)
     fill = seed.args[1] if seed.target is full else None
@@ -3108,6 +3334,17 @@ def _tile_product_k(graph: GraphInfo, matmul: Node) -> int | None:
     block = block_id_of(lhs.meta["val"].size(-1))
     if isinstance(graph, ForLoopGraphInfo) and graph.block_ids == [block]:
         return block
+    return None
+
+
+def _grid_product_k(matmul: Node, graphs: Graphs) -> int | None:
+    """K of a no-acc product held by the grid of this dot's own root."""
+    _, lhs, _ = matmul_operands(matmul)
+    block = block_id_of(lhs.meta["val"].size(-1))
+    ir = HostFunction.current().device_ir
+    for root, ids in zip(ir.root_ids, ir.grid_block_ids, strict=True):
+        if block in ids and graphs.within(matmul.graph, graphs.info(root).graph):
+            return block
     return None
 
 
@@ -3729,7 +3966,14 @@ def _round_conversions(matmul: Node, node: Node, plan: MppPlan, graphs: Graphs) 
                         "the loop, in the matmul's own block"
                     )
                 converts.append(n)
-            elif n.target not in _BF16_MOVES and not _broadcast_view(n):
+            elif (
+                n.target not in _BF16_MOVES
+                and not _broadcast_view(n)
+                # A proved local handoff may transpose exactly the same
+                # Scalar element. Its float-stage RNE still follows and
+                # rewrites the conversion below this relabeling.
+                and not (plan.materialized_dots and _matrix_transpose(n))
+            ):
                 raise metal_unsupported(
                     "a bfloat MPP operand staged inside a loop from a bfloat value "
                     f"computed by {_op_name(n)} that the loop does not reload, which "
@@ -3867,7 +4111,12 @@ def _updates_carry(acc: Node, graphs: Graphs) -> bool:
 
 
 def _levels(
-    placeholder: Node, loop: Node, carry: Node, matmul: Node, graphs: Graphs
+    placeholder: Node,
+    loop: Node,
+    carry: Node,
+    matmul: Node,
+    graphs: Graphs,
+    sibling_seeds: Mapping[Node, MppGroup] | None = None,
 ) -> list[_Level]:
     """The control-flow levels from the K loop out to the seed's graph.
 
@@ -3895,7 +4144,44 @@ def _levels(
                 "an MPP accumulator passed into a loop or an if that doesn't give "
                 "it back as the same variable"
             )
+        if sibling_seeds and _sibling_carry_boundary(
+            owner, exit_, levels[-1], sibling_seeds
+        ):
+            # Keep the enclosing loop in Scalar layout. The sibling's seed
+            # reads a snapshot of this loop's result, not its storage; each
+            # group remains the sole in-place owner of its cooperative carry.
+            return levels
         levels.append(_level(owner, node, exit_, inner, graphs))
+
+
+def _sibling_carry_boundary(
+    owner: Node, exit_: Node, current: _Level, seeds: Mapping[Node, MppGroup]
+) -> bool:
+    """A later sibling already has a private seed of this loop's exit.
+
+    The outer carry returns that sibling's updated value, not this group's.
+    Only cut a direct SSA chain of two sibling for loops, with no other use
+    of this phi, so even zero-trip loops preserve the Scalar carry.
+    """
+    if not _tracing_ops.is_for_loop_target(owner.target):
+        return False
+    (output,) = current.phi.graph.find_nodes(op="output")
+    updated = _seq(output.args[0])[cast("int", exit_.args[1])]
+    if not isinstance(updated, Node) or updated.target is not _tracing_ops._phi:
+        return False
+    seed = _node(updated.args[0])
+    sibling = seeds.get(seed)
+    if sibling is None or seed.target is not _mpp_coop or not sibling.levels:
+        return False
+    following = sibling.levels[-1]
+    return (
+        following.phi is updated
+        and _tracing_ops.is_for_loop_target(following.owner.target)
+        and following.owner.graph is current.owner.graph
+        and _seq(following.owner.args[3]).count(seed) == 1
+        and list(current.phi.users) == [seed]
+        and seed.args == (current.phi,)
+    )
 
 
 def _level(
@@ -4921,7 +5207,7 @@ def is_tile_product(group: MppGroup) -> bool:
     """Whether ``group`` is a per-K-tile product: an op over one K tile of
     its loop, from zeros, as :func:`_tile_product_k` plans it (a whole-K op
     has a ``:`` K, an accumulator's op levels)."""
-    return not group.levels and _full_k(group.matmul) is None
+    return not group.levels and not group.grid_product and _full_k(group.matmul) is None
 
 
 def check_uniform(
@@ -5137,15 +5423,16 @@ def _stacked_from_slice(stack: Node) -> bool:
 
 
 def _k_major_tile(group: MppGroup, k_pos: int) -> bool:
-    """Whether the staged tile whose K is at ``k_pos`` is the group's
-    K-major rhs: K is a staged tile's dim 0 only on the rhs."""
-    return k_pos == 0 and group.rhs.k_major
+    """Whether the staged tile whose K is at ``k_pos`` is stored transposed
+    (``[cols][rows]``) and read with a transposed descriptor."""
+    operand = group.lhs if k_pos == 1 else group.rhs
+    return operand.k_major
 
 
 def _transposed(operand: _Operand) -> bool:
     """Whether MPP reads an operand transposed: a view whose rows aren't
-    contiguous, or a K-major staged rhs (``_Operand.k_major``); any other
-    staged tile is written row-major."""
+    contiguous, or a staged tile marked ``k_major``; any other staged tile is
+    written row-major."""
     if operand.view is None:
         return operand.k_major
     return transposed_view(operand.view)
@@ -6223,8 +6510,8 @@ def _stage_writes(
     k_major_rows: int | None = None,
 ) -> None:
     """Write the elements this thread holds into the row-major tile ``buf``
-    (column-major, ``[cols][k_major_rows]``, with ``k_major_rows``: a K-major
-    rhs) over one or two blocks at its index within the tile (with
+    (column-major, ``[cols][k_major_rows]``, with ``k_major_rows``: a
+    transposed staged operand) over one or two blocks at its index within the tile (with
     ``factor`` parts, part ``r`` at ``factor * k + r`` along the tile dim
     ``part_pos``, whose block ``k`` indexes).  A thread whose index on a block may lie
     past the block (:func:`_in_tile`) writes only inside it, and of the
@@ -6406,19 +6693,43 @@ def _shared_stage_key(
     k_pos: int,
     owner: bool,
 ) -> tuple[object, ...] | None:
-    """What makes the staged tiles of one value that two ops of a chain
-    (``MppGroup.links``) read the same tile: the group, the value's node,
-    its staged dtype, the op's blocks, tile shape and K side, and whether
-    owners write it.  A chain's ops run in turn in one K tile, after the
-    nodes they read.  None (each op stages its own) outside a chain, and for
-    a group's cooperative value (``old``, ``cur``, ``derived``): one its op
-    updates in place, or an element loop computes from one, which a node
-    names at more than one point."""
-    if not group.links or any(
-        fx_value in g.old | g.cur | g.derived for g in current_plan().groups()
-    ):
+    """What makes the staged tiles of one value that two ops share the same
+    tile: either two ops of a chain (``MppGroup.links``), or two dots in the
+    same graph of a materialized-dot plan staging the same 2-D value directly
+    and/or transposed (``k_major``).  Returns None for a group's cooperative
+    value (``old``, ``cur``, ``derived``), which an op updates in place or an
+    element loop computes, so a node names more than one value."""
+    plan = current_plan()
+    if any(fx_value in g.old | g.cur | g.derived for g in plan.groups()):
         return None
-    return (group.gid, fx_value, dtype, blocks, tuple(tile), k_pos, owner)
+    if group.links:
+        return (group.gid, fx_value, dtype, blocks, tuple(tile), k_pos, owner)
+    if (
+        plan.materialized_dots
+        and group.k_factor == 1
+        and group.batch_block is None
+        and owner
+    ):
+        k_major = _k_major_tile(group, k_pos)
+        if k_major and _matrix_transpose(fx_value):
+            base = _node(fx_value.args[0])
+            base_blocks = (blocks[1], blocks[0])
+            base_tile = (tile[1], tile[0])
+        elif not k_major:
+            base = fx_value
+            base_blocks = blocks
+            base_tile = (tile[0], tile[1])
+        else:
+            return None
+        return (
+            "mat_dot",
+            group.matmul.graph,
+            _stage_value_key(base),
+            dtype,
+            base_blocks,
+            base_tile,
+        )
+    return None
 
 
 def _staged_args(
@@ -6437,7 +6748,7 @@ def _staged_args(
         f"{group.k_factor} * ({info.end_var_name} - {cg.offset_var(group.k_block)})"
     )
     if _k_major_tile(group, k_pos):
-        # K-major (``_Operand.k_major``): K, the rows, at unit stride.
+        # Transposed staged tile (``_Operand.k_major``): dim 0 at unit stride.
         return [
             buf,
             "0",
@@ -6513,8 +6824,23 @@ def _codegen_matmul(
             outers.append([])
         elif operand.float_tile:
             assert isinstance(value, ast.AST)
-            rounded = expr_from_string(f"{ROUND}({{value}})", value=value)
-            op_parts = _stage(cg, group, torch.float32, rounded, blocks, tile, k_pos)
+            plan = current_plan()
+            key = (
+                _shared_stage_key(
+                    group, fx_value, torch.float32, blocks, tile, k_pos, True
+                )
+                if plan.materialized_dots
+                else None
+            )
+            by_value = plan.staged_by_value
+            if (buf := None if key is None else by_value.get(key)) is None:
+                rounded = expr_from_string(f"{ROUND}({{value}})", value=value)
+                buf = _stage_tile(
+                    cg, group, torch.float32, rounded, blocks, tile, k_pos
+                )
+                if key is not None:
+                    by_value[key] = buf
+            op_parts = _staged_args(cg, group, buf, tile, k_pos)
             tile_dims += ["1", "1"]
             outers.append([])
         elif view is None:
@@ -8775,13 +9101,15 @@ _PURE_CALL_PREFIXES = ("metal.", "c10.metal.")
 
 def _repeatable(value: ast.expr, never_stored: set[str]) -> bool:
     """Whether a lane loop may evaluate ``value`` again where it is needed:
-    its calls are pure (``PURE_CALLS``, Metal's and c10's math functions)
-    or load a tensor nothing in the loop stores (``never_stored``), which
-    reads the same value at any point of the loop."""
+    its calls are pure (``PURE_CALLS``, ``ROUND``, ``BF16_CAST``, Metal's and
+    c10's math functions) or load a tensor nothing in the loop stores
+    (``never_stored``), which reads the same value at any point of the loop."""
     for x in ast.walk(value):
         if not isinstance(x, ast.Call):
             continue
-        if isinstance(x.func, ast.Name) and x.func.id in PURE_CALLS:
+        if isinstance(x.func, ast.Name) and (
+            x.func.id in PURE_CALLS or x.func.id in (ROUND, BF16_CAST)
+        ):
             continue
         func = ast.unparse(x.func)
         if func.startswith(_PURE_CALL_PREFIXES):
@@ -9819,10 +10147,14 @@ def _run_lane_loops_once(
 
     split: list[ast.For] = []
     replicas = _Replicas(stmts, tg_size, tg_buffers)
+    folded = folded_lanes(stmts)
 
     def deal(loop: ast.For) -> tuple[ast.For, ast.For | None]:
         """*loop* dealt over the threads (``_Replicas.spread_nest``), and its
-        loop dealt in blocks, if any.  It is dealt in blocks only where that
+        loop dealt in blocks, if any.  A loop whose target names a lane in
+        ``folded`` (``unroll_lane_folds`` unrolls every such loop across the
+        whole shader and requires a constant ``range(N)`` extent) is left
+        undealt.  It is dealt in blocks only where that
         loop is the outermost one dealt, or the one loop of the runs of a
         block, and its loads then go first (:func:`_loads_first_fits`): in
         blocks alone, its loads still wait behind its staging writes, at
@@ -9834,6 +10166,13 @@ def _run_lane_loops_once(
         run at a time; else the lanes are dealt round robin.  Runs that end
         up where ``_loads_first_all`` can't rewrite them are dealt round robin
         there."""
+        if any(
+            isinstance(n, ast.For)
+            and is_lane_loop(n)
+            and cast("ast.Name", n.target).id in folded
+            for n in ast.walk(loop)
+        ):
+            return loop, None
         for run in (None, _RUN_LANES) if _lane_loads(loop) > 1 else (None,):
             before = set(replicas.blocked)
             names = set(replicas.seen)

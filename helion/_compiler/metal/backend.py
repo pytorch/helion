@@ -1021,6 +1021,8 @@ class MetalBackend(Backend):
         #: layout (``MetalRetry``, set after a pass whose ops' layouts keep
         #: none in registers: ``mpp_lines.publish_lines``).
         self.mpp_lines_off = False
+        #: Retry without the local handoff if its lane schedule or scratch fails.
+        self.materialized_dots_off = False
         self._tid_axes: set[int] = set()
         # Set by ``pre_codegen`` (see ``allows_elided_tile_mask``), and
         # cleared by ``create_loop_strategy`` because strategies of the next
@@ -1194,6 +1196,7 @@ class MetalBackend(Backend):
         renamed_globals: Mapping[str, str],
     ) -> None:
         from .lane_reduction import ALIAS_CHECKS_PREFIX
+        from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
 
         # The MSL translator reads the device body as data. Keep its symbols
         # and the compiler metadata in the same namespace, even when the
@@ -1203,11 +1206,11 @@ class MetalBackend(Backend):
             for node in ast.walk(stmt):
                 if isinstance(node, ast.Name) and node.id in original:
                     node.id = original[node.id]
-        alias_key = f"{ALIAS_CHECKS_PREFIX}{original_name}"
-        metadata = {
-            f"{ALIAS_CHECKS_PREFIX}{fn.name}" if k == alias_key else k: v
-            for k, v in renamed_globals.items()
+        remapped = {
+            f"{ALIAS_CHECKS_PREFIX}{original_name}": f"{ALIAS_CHECKS_PREFIX}{fn.name}",
+            f"{MATERIALIZED_DOTS_PREFIX}{original_name}": f"{MATERIALIZED_DOTS_PREFIX}{fn.name}",
         }
+        metadata = {remapped.get(k, k): v for k, v in renamed_globals.items()}
         metadata_dict = ast.Dict(
             keys=[ast.Constant(key) for key in metadata],
             values=[ast.Name(id=name, ctx=ast.Load()) for name in metadata.values()],
@@ -2065,11 +2068,14 @@ class MetalBackend(Backend):
         shares its storage with a tensor the kernel writes.  The operands the
         plan staged for their run-time strides go to ``metal_jit`` too
         (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
+        from ..device_function import TensorArg
         from .lane_reduction import record_alias_checks
         from .metal_jit import assembled_buffers_fit
+        from .metal_jit import check_materialized_dot_body
         from .metal_jit import fragment_tile_bytes
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
+        from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
         from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
         from .mpp_matmul import metal_unsupported
         from .repeated_loop import register_repeated_stores
@@ -2099,6 +2105,20 @@ class MetalBackend(Backend):
                         f"{INVARIANT_VIEWS_GLOBAL} = {tuple(names)!r}"
                     )
                 )
+        if plan.materialized_dots:
+            check_materialized_dot_body(
+                fn_def.body,
+                statements,
+                self._launch_dims(),
+                {
+                    a.name: a.fake_value.dtype
+                    for a in ctx.sorted_arguments
+                    if isinstance(a, TensorArg)
+                },
+            )
+            statements.append(
+                statement_from_string(f"{MATERIALIZED_DOTS_PREFIX}{fn_def.name} = True")
+            )
         tiles = set() if self.invariant_views else plan.invariant_tiles()
         # The line reductions' exchanges, which MSL emission declares, count
         # too (``mpp_lines.publish_lines``).
@@ -2244,6 +2264,7 @@ class MetalBackend(Backend):
                     metal_matmul(config) == "mpp"
                     and metal_mpp_stage_nibbles(config) in (1, 3)
                 ),
+                allow_materialized_dots=not self.materialized_dots_off,
             )
             self.mpp_plan_refused = False
             self.mpp_plan_views = self.mpp_plan_narrow and reads_narrowed_views(
