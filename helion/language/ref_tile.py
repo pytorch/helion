@@ -222,8 +222,8 @@ class RefTile(TileInterface, torch.Tensor):
         int32 = torch.iinfo(torch.int32)
         if stop <= start or (int32.min <= start and stop - 1 <= int32.max):
             # The kernel's index dtype, as in compiled code, when it is int64.
-            # Any other one is int32 here: PyTorch indexes with int32 and int64
-            # tensors only, and the reference implementations index with this one.
+            # Keep narrower coordinates in int32 for arithmetic with a
+            # loaded tile (reference-mode-tile-index-narrow-index-dtype).
             dtype = torch.int64 if env.index_dtype == torch.int64 else torch.int32
             return torch.arange(start, stop, dtype=dtype, device=env.device)
         # Counted from the start: the stop itself may not fit Int64 (2**63).
