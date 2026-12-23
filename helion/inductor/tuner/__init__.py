@@ -31,7 +31,7 @@ search there goes:
 3. there, in that environment, the kernel is loaded from its module, bound
    to the arguments and searched as BoundKernel.autotune searches it here:
    by ``default_autotuner_fn``'s autotuner, behind the prelude
-   (``read_prelude``) and under the mark. The mark is read by the final
+   (``read_prelude_and_args``) and under the mark. The mark is read by the final
    verification of a search that ends in it (``final_rebenchmark_best``:
    LFBOTreeSearch and the other searches whose tail is ``_finalize``), and
    by no step of HeuristicSearch. On CuTe at "quick" effort it therefore
@@ -92,7 +92,7 @@ from ...autotuner.benchmark_prelude import PreludeUnsupported
 from ...autotuner.benchmark_prelude import active_prelude
 from ...autotuner.benchmark_prelude import followed_in_sequence
 from ...autotuner.benchmark_prelude import is_followed_in_sequence
-from ...autotuner.benchmark_prelude import read_prelude
+from ...autotuner.benchmark_prelude import read_prelude_and_args
 from ...autotuner.benchmark_prelude import timed_behind
 from ...autotuner.benchmark_worker import _set_pdeathsig
 from ...autotuner.precompile_future import _unload_compiled_fn
@@ -379,7 +379,7 @@ class _TunerProcess:
         try:
             job = os.path.join(directory, "job.pt")
             try:
-                prelude.save(job)
+                prelude.save(job, search_args=args)
             except PreludeUnsupported as error:
                 raise _CannotSend(str(error)) from error
             fn = bound_kernel.kernel.fn
@@ -598,8 +598,7 @@ def _search(search: _Search) -> _Found | _Declined:
     for name, value in search.settings.items():
         if getattr(settings, name) != value:
             setattr(settings, name, value)
-    prelude = read_prelude(search.job)
-    args = prelude.args
+    prelude, args = read_prelude_and_args(search.job)
     log.debug(
         "Searching %s on cuda:%d (the GPU at %s), behind %d kernel call(s), in pid %d",
         search.name,
