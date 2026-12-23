@@ -5153,7 +5153,7 @@ def _triton_reduction_eligible(env: CompileEnvironment, device_ir: DeviceIR) -> 
     seeds). Admits both tracks (standard rollable, user-tiled), including a multi-reduction kernel.
     A reduction with no sized member (only GRID_TILE / DECLINED) declines.
 
-    Keyed purely on the Stage-1 kernel fact. ``build_reduction_kernel_fact`` runs on every live
+    Keyed purely on the Stage-1 kernel fact. ``ReductionAnalysis`` runs on every live
     compile, so the fact is absent only for a bare-spec unit test or a kernel with genuinely no
     reduction; both correctly decline.
     """

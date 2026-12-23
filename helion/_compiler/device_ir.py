@@ -69,6 +69,7 @@ from ..language._decorators import is_api_func
 from ..language._tracing_ops import _new_var
 from ..language.tile_proxy import Tile
 from ..language.tile_proxy import _CheckForIndexCalls
+from .analysis import AnalysisManager
 from .ast_extension import ExtendedAST
 from .ast_extension import LoopType
 from .ast_extension import NodeVisitor
@@ -164,7 +165,6 @@ if TYPE_CHECKING:
 
     from torch._guards import Source
 
-    from ..autotuner.config_spec import AccumulatorFact
     from ..autotuner.config_spec import MemoryOpFact
     from .backend import Backend
     from .compile_environment import BlockSizeInfo
@@ -1558,6 +1558,34 @@ class DeviceIR:
         # Root ``for`` statements in source order (captured in ``lower_to_device_ir``).
         self.root_nodes: list[ast.For] = []
         self._has_atomic_ops: bool | None = None
+        # The config-independent analyses of this IR and their cached facts.
+        self.analyses = AnalysisManager(self)
+
+    def __copy__(self) -> DeviceIR:
+        # A copy may hold other graphs or roots, of which this IR's facts are
+        # not true: it gets an analysis manager of its own.
+        clone = self.__class__.__new__(self.__class__)
+        clone.__dict__.update(self.__dict__)
+        clone.analyses = AnalysisManager(clone)
+        # The copy is made at the same point of lowering as this IR.
+        clone.analyses.stage = self.analyses.stage
+        return clone
+
+    def enter_stage(
+        self,
+        stage: DeviceIRStage,
+        func: HostFunction | None,
+        analysis: DeviceIRAnalysis | None = None,
+    ) -> None:
+        """Enter lowering stage ``stage``: tell the analysis manager, then run
+        the backend's device-IR passes for it (``Backend.rewrite_device_ir``),
+        after which the manager drops the facts those passes may have made
+        untrue."""
+        self.analyses.advance(stage)
+        CompileEnvironment.current().backend.rewrite_device_ir(
+            stage, func, self, analysis
+        )
+        self.analyses.drop_unstable()
 
     def has_atomic_ops(self) -> bool:
         """True when any FX graph contains an ``hl.atomic_*`` call.
@@ -1749,16 +1777,12 @@ class DeviceIR:
         the roller refuses are dropped.
         """
         env = CompileEnvironment.current()
-        env.backend.rewrite_device_ir(
-            DeviceIRStage.REDUCTION_ROLLING_BEGIN, self.host_function, self
-        )
+        self.enter_stage(DeviceIRStage.REDUCTION_ROLLING_BEGIN, self.host_function)
         rdims = [bs for bs in env.block_sizes if bs.reduction]
-        env.backend.rewrite_device_ir(
-            DeviceIRStage.REDUCTION_DIMS_COLLECTED, self.host_function, self
-        )
+        self.enter_stage(DeviceIRStage.REDUCTION_DIMS_COLLECTED, self.host_function)
         env.config_spec.reduction_block_ids.update(rdim.block_id for rdim in rdims)
-        env.backend.rewrite_device_ir(
-            DeviceIRStage.REDUCTION_BLOCK_IDS_REGISTERED, self.host_function, self
+        self.enter_stage(
+            DeviceIRStage.REDUCTION_BLOCK_IDS_REGISTERED, self.host_function
         )
         if not rdims:
             return
@@ -1889,9 +1913,7 @@ class DeviceIR:
                 )
             )
 
-        env.backend.rewrite_device_ir(
-            DeviceIRStage.REDUCTION_ROLLING_ANALYZED, self.host_function, self
-        )
+        self.enter_stage(DeviceIRStage.REDUCTION_ROLLING_ANALYZED, self.host_function)
 
         # Second pass: register reduction loop specs, ensuring that each
         # original graph is only rolled for one reduction dim at a time.
@@ -1933,9 +1955,7 @@ class DeviceIR:
                 env.settings.autotune_config_overrides or {}
             )
 
-        env.backend.rewrite_device_ir(
-            DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self
-        )
+        self.enter_stage(DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function)
 
     def _legacy_loop_graphs(self, block_id: int, num_original_graphs: int) -> set[int]:
         """The original graphs of the loop an older version offered the
@@ -2209,12 +2229,13 @@ class DeviceIR:
             )
         return ReductionCategory.FULL_SLICE
 
-    def build_reduction_kernel_fact(
+    def reduction_kernel_fact(
         self,
         memory_op_facts: list[MemoryOpFact],
         analysis: DeviceIRAnalysis,
-    ) -> None:
-        """Build reduction descriptors, loop/grid axes, and complete liveness facts.
+    ) -> ReductionKernelFact:
+        """Reduction descriptors, loop/grid axes, and complete liveness facts
+        (``analysis.core.ReductionAnalysis``).
 
         The reduction seed resolves every candidate against the full live-step timeline.
         """
@@ -2293,7 +2314,7 @@ class DeviceIR:
                     # otherwise missing identity without guessing by extent.
                     coalescing_sensitive.add(fed_reduction_ids[0])
 
-        spec.reduction_kernel_fact = ReductionKernelFact(
+        return ReductionKernelFact(
             reductions=tuple(descriptors),
             non_reduction_loop_block_ids=tuple(sorted(non_reduction_loops)),
             grid_axis_block_ids=grid_axis_block_ids,
@@ -2357,16 +2378,10 @@ class DeviceIR:
             "input_load_itemsize": input_load_itemsize,
         }
 
-    def build_kernel_matmul_fact(self, analysis: DeviceIRAnalysis) -> None:
-        """Install the contraction fact derived by the analysis layer."""
-        env = CompileEnvironment.current()
-        env.config_spec.kernel_matmul_fact = analysis.kernel_matmul_fact(
-            env,
-            env.config_spec,
-        )
-
-    def build_matmul_reduction_epilogue_facts(self) -> None:
-        """Phase 4: compose a ``MatmulWithReductionEpilogueFact`` for a fused matmul +
+    def matmul_reduction_epilogue_facts(
+        self, reduction_fact: ReductionKernelFact
+    ) -> list[MatmulWithReductionEpilogueFact]:
+        """A ``MatmulWithReductionEpilogueFact`` for a fused matmul +
         reduction-over-output-axis epilogue. Fires iff exactly one ``MatmulFact`` AND exactly
         one sized full-extent reduction descriptor in its original graph (the epilogue
         reduction over specialized output N); holds the matmul fact plus the
@@ -2381,39 +2396,23 @@ class DeviceIR:
         spec = env.config_spec
 
         if len(spec.matmul_facts) != 1:
-            return
-        kf = spec.reduction_kernel_fact
-        if kf is None:
-            return
+            return []
+        kf = reduction_fact
         sized = [d for d in kf.reductions if d.category in SIZED_REDUCTION_CATEGORIES]
         if len(sized) != 1 or sized[0].category not in FULL_EXTENT_CATEGORIES:
-            return
+            return []
         if sum(d.graph_id == sized[0].graph_id for d in kf.reductions) != 1:
-            return
+            return []
         matmul = spec.matmul_facts[0]
         # N-extent = the epilogue reduction's extent (the specialized, hl.specialize'd output N).
-        spec.matmul_reduction_epilogue_facts.append(
+        return [
             MatmulWithReductionEpilogueFact(
                 matmul=matmul,
                 n_extent=sized[0].size_hint,
                 m_block_id=matmul.m_block_id,
                 k_block_id=matmul.k_block_id,
             )
-        )
-
-    def build_pointwise_facts(self, analysis: DeviceIRAnalysis) -> None:
-        """Install the pure-elementwise fact derived by the analysis layer."""
-        spec = CompileEnvironment.current().config_spec
-        fact = analysis.pointwise_fact(spec)
-        if fact is not None:
-            spec.pointwise_facts.append(fact)
-
-    def build_accumulator_facts(
-        self,
-        analysis: DeviceIRAnalysis,
-    ) -> list[AccumulatorFact]:
-        """Return loop-carried accumulator facts derived by the analysis layer."""
-        return analysis.accumulator_facts(CompileEnvironment.current())
+        ]
 
     def _is_fully_resident_grid_axis(self, block_id: int) -> bool:
         """True iff a grid axis is tiled at its FULL extent (``block_size == extent`` =>
@@ -5658,14 +5657,14 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             resolve_reduction_sizes(graph.graph, extents)
         merged_rdims = merge_reduction_dims(device_ir.graphs)
         backend = CompileEnvironment.current().backend
-        backend.rewrite_device_ir(DeviceIRStage.BEFORE_RANDOM_OPS, func, device_ir)
+        device_ir.enter_stage(DeviceIRStage.BEFORE_RANDOM_OPS, func)
         for graph in device_ir.graphs:
             rewrite_implicit_random_ops(
                 graph.graph,
                 native_words=not isinstance(graph, HelperFunctionGraphInfo),
             )
         fast_math_ops = fast_math_unused_ops(device_ir)
-        backend.rewrite_device_ir(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func, device_ir)
+        device_ir.enter_stage(DeviceIRStage.BEFORE_GRAPH_LOWERINGS, func)
         # After the backend's rewrites: a native plan they prove may ignore the setting.
         warn_fast_math_unused(fast_math_ops)
         # The placeholders of a nested graph stand for its arguments one for
@@ -5696,7 +5695,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             for graph in device_ir.graphs:
                 prepare_graph_lowerings(graph.graph)
         settle_host_scalar_checks(device_ir)
-        backend.rewrite_device_ir(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func, device_ir)
+        device_ir.enter_stage(DeviceIRStage.AFTER_GRAPH_LOWERINGS, func)
         pin_unflattened_loops(device_ir)
         is_pallas = CompileEnvironment.current().backend.name == "pallas"
         if is_pallas:
@@ -5743,9 +5742,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 if reread_block_ids.intersection(spec.block_ids):
                     spec.pinned = True
 
-        backend.rewrite_device_ir(
-            DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING, func, device_ir
-        )
+        device_ir.enter_stage(DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING, func)
 
         # TODO(hinriksnaer): extract into a separate step? everything below
         # is post-processing computed from the completed DeviceIR.
@@ -5758,9 +5755,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         config_spec.epilogue_subtile_candidate_enabled = has_epilogue_subtile_candidate
         config_spec.epilogue_subtile_k_hint = 0
         config_spec.epilogue_subtile_autotune_choices = None
-        backend.rewrite_device_ir(
-            DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION, func, device_ir
-        )
+        device_ir.enter_stage(DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION, func)
         # Phase 1: roll + register the reduction_loops spec. The ReductionKernelFact is built
         # in Phase 3 (after analysis derives memory_op_facts) so it can read the enriched
         # load/store facts.
@@ -5796,32 +5791,29 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                 reason="multiple root loops share program IDs; xyz grids are not "
                 "supported with shared program IDs",
             )
-        backend.rewrite_device_ir(
-            DeviceIRStage.AFTER_MULTI_ROOT_PID_RESTRICTION, func, device_ir
-        )
+        device_ir.enter_stage(DeviceIRStage.AFTER_MULTI_ROOT_PID_RESTRICTION, func)
 
         # Build structural and liveness observations once, after reduction rolling has
         # finalized the graph set. Specialized fact passes consume this shared analysis.
-        from .device_ir_analysis import DeviceIRAnalysis
+        from .analysis import core
         from .device_ir_analysis import check_pre_wait_loops
 
         env = CompileEnvironment.current()
-        analysis = DeviceIRAnalysis.build(device_ir, env)
+        analyses = device_ir.analyses
+        analysis = analyses.get(core.StructureAnalysis)
         config_spec.kernel_grid_fact = analysis.kernel_grid_fact
         # After the grid topology is recorded: the floors budget each root
         # grid separately, so this must see ``kernel_grid_fact``.
         grid_policy = config_spec.backend.autotune_grid_policy(config_spec)
         if grid_policy.raise_independent_axis_block_size_minimums:
             config_spec.raise_grid_block_minimums()
-        backend.rewrite_device_ir(
-            DeviceIRStage.AFTER_ANALYSIS, func, device_ir, analysis=analysis
-        )
+        device_ir.enter_stage(DeviceIRStage.AFTER_ANALYSIS, func, analysis=analysis)
 
         # Collect per-load/store metadata so heuristics can map each Config.indexing
         # slot to its graph op.
-        memory_op_facts = analysis.memory_op_facts(device_ir, env, func)
+        memory_op_facts = analyses.get(core.MemoryOpAnalysis)
         check_pre_wait_loops(device_ir, env, func)
-        tile_accesses = analysis.tile_accesses(device_ir, env, func)
+        tile_accesses = analyses.get(core.TileAccessAnalysis)
         config_spec.memory_op_facts = memory_op_facts
         from .. import _dist_utils
         from .tile_dependency import build_tile_dependency_graph
@@ -5986,28 +5978,29 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         # Accumulator facts are a standalone, reduction-agnostic fact layer (any heuristic
         # may read them), so build them independently of the reduction facts. Must run
         # after the rolling (it walks the rolled loop subgraphs).
-        config_spec.accumulator_facts = device_ir.build_accumulator_facts(analysis)
+        config_spec.accumulator_facts = analyses.get(core.AccumulatorAnalysis)
         # Build the reduction descriptors and candidate-resolved liveness facts.
-        device_ir.build_reduction_kernel_fact(
-            memory_op_facts,
-            analysis,
-        )
+        config_spec.reduction_kernel_fact = analyses.get(core.ReductionAnalysis)
         # Phase 3b: compose the whole-kernel contraction fact for ANY kernel with a matmul,
         # so both matmul front ends read one description of the workload (axis roles, knob
         # competition, per-dot placement/work, peak liveness).
-        device_ir.build_kernel_matmul_fact(analysis)
-        backend.rewrite_device_ir(
-            DeviceIRStage.AFTER_KERNEL_MATMUL_FACT, func, device_ir, analysis=analysis
+        config_spec.kernel_matmul_fact = analyses.get(core.MatmulAnalysis)
+        device_ir.enter_stage(
+            DeviceIRStage.AFTER_KERNEL_MATMUL_FACT, func, analysis=analysis
         )
         # Phase 4: compose a matmul + reduction-over-output epilogue fact when a matmul AND a
         # register-resident epilogue reduction co-occur (matmul_rms_norm etc.).
-        device_ir.build_matmul_reduction_epilogue_facts()
+        config_spec.matmul_reduction_epilogue_facts.extend(
+            analyses.get(core.MatmulEpilogueAnalysis)
+        )
         # Phase 5: record a PointwiseElementwiseFact for a PURE elementwise kernel (no
         # reduction/matmul/accumulator fact) so the pointwise seed can size a BW-saturating
         # tile instead of the starved block_size=32 default.
-        device_ir.build_pointwise_facts(analysis)
-        backend.rewrite_device_ir(
-            DeviceIRStage.AFTER_POINTWISE_FACTS, func, device_ir, analysis=analysis
+        pointwise_fact = analyses.get(core.PointwiseAnalysis)
+        if pointwise_fact is not None:
+            config_spec.pointwise_facts.append(pointwise_fact)
+        device_ir.enter_stage(
+            DeviceIRStage.AFTER_POINTWISE_FACTS, func, analysis=analysis
         )
 
         return device_ir

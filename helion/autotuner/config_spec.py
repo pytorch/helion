@@ -583,7 +583,7 @@ class ReductionKernelFact(NamedTuple):
     contiguous memory access makes them coalescing-sensitive, and each reduction node's
     input and output tiles.
 
-    Built by ``build_reduction_kernel_fact``. ``reductions`` holds every occurrence, GRID_TILE
+    Built by ``analysis.core.ReductionAnalysis``. ``reductions`` holds every occurrence, GRID_TILE
     and DECLINED ones included, so it is empty only for a kernel without reductions; the
     reduction seed declines when no member is sized (``SIZED_REDUCTION_CATEGORIES``).
     """
