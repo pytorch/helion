@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.tcgen05_config import repair
 from helion._testing import DEVICE
 from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import staged_pair_config
@@ -50,6 +51,27 @@ def test_full_width_sum_paired_ctas(side: bool, n_major: bool) -> None:
         out, got = got
         torch.testing.assert_close(out, torch.relu(y), atol=0, rtol=0)
     torch.testing.assert_close(got, y.sum(1), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("pid_type", ["flat", "persistent_interleaved"])
+def test_full_width_sum_repaired_tile(pid_type: str) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (8192, 4096), device=DEVICE).bfloat16()
+    b = torch.randint(-3, 4, (4096, 128), device=DEVICE).bfloat16()
+    args = (x, b, True)
+    bound = full_width_store.bind(args)
+    sample: dict[str, object] = {
+        "block_sizes": [512, 64],
+        "pid_type": pid_type,
+        "tcgen05_cluster_m": 1,
+    }
+    repair.fix_search_config(bound.config_spec.tcgen05, sample)
+    assert sample["block_sizes"] == [128, 64]
+    fn = bound.compile_config(helion.Config.from_dict(sample))
+    out, sums = fn(*args)
+    y = (x.float() @ b.float()).bfloat16()
+    torch.testing.assert_close(out, torch.relu(y), atol=0, rtol=0)
+    torch.testing.assert_close(sums, y.float().sum(1).bfloat16(), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("side", [False, True])

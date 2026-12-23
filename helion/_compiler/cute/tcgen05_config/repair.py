@@ -2603,7 +2603,11 @@ def _block_admits(state: CuteTcgen05Config, axis: int, size: int) -> bool:
     indices = facts._matmul_block_indices(state)
     if indices is None:
         return True
-    spec = state.config_spec.block_sizes[indices[axis]]
+    return _block_index_admits(state, indices[axis], size)
+
+
+def _block_index_admits(state: CuteTcgen05Config, index: int, size: int) -> bool:
+    spec = state.config_spec.block_sizes[index]
     fragment = spec._fragment(state.config_spec)
     return spec.min_size <= size and fragment.low <= size <= fragment.high
 
@@ -9747,6 +9751,25 @@ def _is_validated_cluster_m2_full_tile_search_candidate(
     return cluster_m2_bk_is_valid(bk, constraints)
 
 
+def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -> None:
+    # With b[t, :], N is fixed and the full (M, N, K) view is read-only.
+    # M can still be tuned. A one-CTA [512, 64] sample takes a scalar
+    # dot_product_0 loop over K instead of the [128, 64] tile's cute.gemm.
+    if not state.staged_epilogue or state.cp_async_a_provable:
+        return
+    specs = facts._matmul_axis_specs(state)
+    blocks = config.get("block_sizes")
+    if specs is None or not isinstance(blocks, list):
+        return
+    mi = specs[0][0]
+    if mi is None or mi >= len(blocks):
+        return
+    bm = blocks[mi]
+    limit = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    if type(bm) is int and bm > limit and _block_index_admits(state, mi, limit):
+        blocks[mi] = limit
+
+
 def _fix_cluster_m1_persistent_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -9761,6 +9784,7 @@ def _fix_cluster_m1_persistent_search_config(
         return
     config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
+        _fix_staged_one_cta_m(state, config)
         return
     block_sizes, m_index, n_index, k_index = config_view
     if (
@@ -9982,6 +10006,7 @@ def _fix_cluster_m1_flat_block_m_search_config(
         return
     view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
+        _fix_staged_one_cta_m(state, config)
         return
     block_sizes, m_index, _n_index, _k_index = view
     bm = block_sizes[m_index]
