@@ -34,6 +34,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
 from torch._inductor.scheduler import FusedSchedulerNode
 from torch._inductor.scheduler import MixOrderReduction
+from torch._inductor.scheduler import OutputNode
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.scheduler import refresh_group_node_dependencies
 from torch._inductor.sizevars import join_dimensions
@@ -889,6 +890,86 @@ def projected_operand(node: BaseSchedulerNode) -> bool:
         and node in _UNFUSED_REINDEX
         and isinstance(node.node, ComputedBuffer)
         and node.group[1][0] != node.node.get_numel()
+    )
+
+
+def reduce_matmul_side_output(
+    scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: BaseSchedulerNode
+) -> bool:
+    """Whether to break a fusion tie in favor of the row reduction.
+
+    For h = a @ b + r, return h, h.float().square().mean(-1), either pair
+    shares a full matrix. When the output does not tile by 128, staging r
+    in the dot requires smaller tiles or SIMT loads. Keep the plain store
+    and load r when computing the row statistics:
+
+        out0[tile_y, tile_x] = acc.to(torch.bfloat16)
+        ...
+        tmp0 = in0[tile_x, :].to(torch.float32)
+        tmp1 = in_out0[tile_x, :].to(torch.float32)
+        tmp2 = tmp0 + tmp1
+        in_out0[tile_x, :] = tmp2.to(torch.bfloat16)
+        tmp3 = tmp2 * tmp2
+        tmp4 = torch.sum(tmp3, -1)
+
+    At M=1008, N=1024 with K=2048 this took 7.1 us vs 13.4 us on GB300
+    sustained. At M=1152, N=1024 the dot epilogue won (7.1 us vs 7.4).
+    A broadcast bias needs no full-matrix load. Leave it with the dot.
+
+    Limit this to implicit bfloat16 arithmetic. As in Inductor, tmp3
+    reads the float32 sum, skipping a bfloat16 rounding step. For fp16,
+    tmp2 = 65504 + 32 would store inf but square to a finite value.
+    Keep explicit cast boundaries and unequal memory scores unchanged.
+    """
+    if not (
+        inductor_config.cuda_backend == "helion"
+        and config.backend == "cute"
+        and isinstance(pointwise, SchedulerNode)
+        and isinstance(pointwise.node, ComputedBuffer)
+        and pointwise.node.get_dtype() == torch.bfloat16
+        and not pointwise._body.op_counts["to_dtype"]
+        and not pointwise.is_reduction()
+        and (device := pointwise.get_device()) is not None
+        and device.type == "cuda"
+        and isinstance(reduction, SchedulerNode)
+        and reduction.is_reduction()
+        and isinstance(reduction.node, ComputedBuffer)
+        and not reduction.is_native_matmul()
+        and len(pointwise.read_writes.writes) == 1
+        and pointwise.read_writes.writes == reduction.read_writes.reads
+    ):
+        return False
+    rows, width = reduction.group[1]
+    if not (
+        isinstance(rows, sympy.Integer)
+        and isinstance(width, sympy.Integer)
+        and min(rows, width) >= 128
+        and (rows % 128 or width % 128)
+        and MixOrderReduction.is_contiguous_node(reduction)
+    ):
+        return False
+    (write,) = pointwise.read_writes.writes
+    (output,) = pointwise.get_outputs()
+    if (
+        not isinstance(write, MemoryDep)
+        or len(output.users) != 2
+        or not any(isinstance(user.node, OutputNode) for user in output.users)
+    ):
+        return False
+    dense = {
+        read.name
+        for read in pointwise.read_writes.reads
+        if isinstance(read, MemoryDep) and read.index == write.index
+    }
+    return len(dense) >= 2 and any(
+        dep.name in dense
+        and isinstance(
+            producer := scheduler.name_to_buf[dep.name].defining_op, SchedulerNode
+        )
+        and isinstance(producer.node, ComputedBuffer)
+        and producer.is_native_matmul()
+        and tuple(producer.get_ranges()[0]) == (rows, width)
+        for dep in pointwise.unmet_dependencies
     )
 
 
@@ -2886,7 +2967,9 @@ class HelionChoices(InductorChoices):
         score_fusion_memory() gives such a pair 0: it only breaks ties of the
         memory score. When a matrix has both a pointwise reader and a
         terminal sum or maximum, prefer the dot and pointwise pair on a
-        tie so both readers can use the dot tile."""
+        tie so both readers can use the dot tile. For a returned matmul
+        epilogue read by a row reduction, break ties with the proximity
+        score only (reduce_matmul_side_output())."""
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
@@ -2917,6 +3000,10 @@ class HelionChoices(InductorChoices):
                 node_type_score=1,
                 memory_score=MixOrderReduction.get_fusion_score(node1, node2),
             )
+        if reduce_matmul_side_output(scheduler, node1, node2):
+            # Rank adjacent to the consumer, keeping Inductor's node-type,
+            # memory and buffer-overlap preferences ahead of this tie break.
+            return dataclasses.replace(score, proximity_score=0)
         return score
 
     def reduction_split_factor(

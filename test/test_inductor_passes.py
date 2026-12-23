@@ -2488,6 +2488,50 @@ class TestMatmulReduction(TestCase):
 
 @skipUnlessBackends(["cute"])
 class TestMatmulFusion(TestCase):
+    def test_returned_row_reduction_input(self):
+        # Put h = a @ b + r beside the statistics when a full-matrix r
+        # would constrain the dot's tile. A broadcast vector stays cheap.
+        def fn(a, b, r):
+            h = a @ b + r
+            return h, h.float().square().mean(-1)
+
+        for rows, width, bias, backend, with_row in (
+            (1000, 1024, False, "cute", True),
+            (1024, 992, False, "cute", True),
+            (1152, 1024, False, "cute", False),
+            (16, 1024, False, "cute", False),
+            (1000, 1024, True, "cute", False),
+            (1000, 1024, False, "triton", False),
+        ):
+            with self.subTest(rows=rows, width=width, bias=bias, backend=backend):
+                a = cuda_tensor(rows, 2048, dtype=torch.bfloat16)
+                b = cuda_tensor(width, 2048, dtype=torch.bfloat16)
+                residual = (width,) if bias else (rows, width)
+                r = cuda_tensor(*residual, dtype=torch.bfloat16)
+                dot, row = helion_sources(fn, a, b.mT, r, backend=backend)
+                self.assertIn("torch.addmm(", dot)
+                self.assertIn("torch.sum(", row)
+                self.assertEqual("in2[" in dot, not with_row)
+                self.assertEqual(" + " in row, with_row)
+
+    def test_keep_side_output_rounding(self):
+        def fp16(a, b, r):
+            h = a @ b + r
+            return h, h.float().square().mean(-1)
+
+        def explicit_cast(a, b, r):
+            h = ((a @ b).float() + r.float()).bfloat16()
+            return h, h.float().square().mean(-1)
+
+        for fn, dtype in ((fp16, torch.float16), (explicit_cast, torch.bfloat16)):
+            a = cuda_tensor(1008, 2048, dtype=dtype)
+            b = cuda_tensor(1024, 2048, dtype=dtype)
+            r = cuda_tensor(1008, 1024, dtype=dtype)
+            dot, row = helion_sources(fn, a, b.mT, r)
+            self.assertIn(" + ", dot)
+            self.assertIn("in0[tile_x, :].to(torch.float32)", row)
+            self.assertNotIn(" + ", row)
+
     def test_product_rounding_before_epilogue(self):
         def fn(base, wide, a, b, c):
             y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
