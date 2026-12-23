@@ -1072,8 +1072,8 @@ def _mixed_per_cta_and_ordinary_col_sink_kernel(
 
 def test_per_cta_128_col_sink_2cta_codegen_and_mixed_refusal() -> None:
     """A 128-row per-CTA column sink writes row ``2 * m_tile_id + (rank & 1)``
-    on a 2-CTA BM=256 tile without DSMEM cross-CTA combine, and refuses mixing
-    per-CTA and ordinary column sinks on a 2-CTA tile."""
+    on a 2-CTA BM=256 tile without DSMEM cross-CTA combine. It requires one
+    warp group and refuses mixing per-CTA and ordinary column sinks."""
     with gb300_target(), forbid_cuda_work():
         a = torch.empty((4096, 256), dtype=torch.bfloat16)
         b = torch.empty((256, 4096), dtype=torch.bfloat16)
@@ -1095,6 +1095,14 @@ def test_per_cta_128_col_sink_2cta_codegen_and_mixed_refusal() -> None:
             "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) & cutlass.Int32(1)"
             in code
         )
+
+        two_groups = dict(cfg_2cta.config, tcgen05_epi_warp_groups=2)
+        spec = bk.config_spec
+        with pytest.raises(exc.InvalidConfig, match="one group of four warps"):
+            spec.normalize(dict(two_groups), _fix_invalid=False)
+        spec.normalize(two_groups, _fix_invalid=True)
+        assert two_groups["tcgen05_epi_warp_groups"] == 1
+        assert bk.to_code(helion.Config.from_dict(two_groups)) == code
 
         c2 = torch.empty((16, 4096), dtype=torch.float32)
         bk_mix = _mixed_per_cta_and_ordinary_col_sink_kernel._bind_isolated(

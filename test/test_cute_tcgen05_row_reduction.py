@@ -830,17 +830,22 @@ def test_atomic_row_reduction_sinks_ride_two_cta_persistent_epilogue() -> None:
 
     bound_rms = _rms_gemm1_atomic._bind_isolated((x, wo.T, res))
     assert not bound_rms.config_spec.tcgen05.kernel_has_atomics
-    code_rms = _code(
-        bound_rms,
-        block_sizes=[256, 256, 128],
-        pid_type="persistent_interleaved",
-        tcgen05_persistence_model="static_persistent",
-        tcgen05_cluster_m=2,
-        tcgen05_cluster_n=1,
-        tcgen05_ab_stages=3,
-    )
+    rms_config: dict[str, object] = {
+        "block_sizes": [256, 256, 128],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 3,
+    }
+    code_rms = _code(bound_rms, **rms_config)
     assert "tcgen05_tma_store_atom" in code_rms
     assert code_rms.count("cute.arch.atomic_add(") == 1
+
+    # An atomic row sum needs one group even without a dense GEMM proof.
+    sample = configured(bound_rms, {**rms_config, "tcgen05_epi_warp_groups": 2})
+    bound_rms.config_spec.normalize(sample.config, _fix_invalid=True)
+    assert sample.config["tcgen05_epi_warp_groups"] == 1
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
