@@ -3666,7 +3666,9 @@ def _row_gather(
             and env.known_equal(columns.size(0), 1)
         ):
             return "a [rows, 1] index takes a [1, columns] index"
-        columns = columns[0]
+        # (``select``: ``columns[0]`` on a fake CUDA tensor initializes CUDA,
+        # which a forked render worker cannot)
+        columns = columns.select(0, 0)
     elif rows.ndim != 1:
         return "the row index is not 1-D"
     count = _resolve_configured_extent(rows.size(0), config)
