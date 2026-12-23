@@ -38,7 +38,7 @@ from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
 from ..support import UPCAST_TO_FP32
-from ..support import dot_rows_on_x
+from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import mix_order_split
 from ..support import numerics_modes
@@ -312,15 +312,18 @@ class HelionScheduling(SIMDScheduling):
         tiles. Helion lowers the // and % of a reshaped index with sign
         corrections (it no longer knows the index is non-negative), and the
         backend does not see that consecutive tile_x are consecutive addresses,
-        so its loads do not vectorize. A schedule with a matmul keeps Inductor's tiling,
-        which follows the dot's dims."""
+        so its loads do not vectorize. A schedule with a matmul keeps
+        Inductor's tiling except to restore unit matrix axes (dot_layouts())."""
         inductor_tiling, scores = super().get_tiling_and_scores(
             node_schedule, numel, reduction_numel, coalesce_analysis
         )
-        if not any(
-            isinstance(node, BaseSchedulerNode) and has_dot(node)
-            for node in node_schedule
-        ) and (dims := natural_tiling(node_schedule, numel, reduction_numel)):
+        for node in node_schedule:
+            if isinstance(node, BaseSchedulerNode) and (layouts := dot_layouts(node)):
+                ((_, shape),) = layouts
+                if shape:
+                    return cls.create_tiling(shape, [reduction_numel]), scores
+                return inductor_tiling, scores
+        if dims := natural_tiling(node_schedule, numel, reduction_numel):
             tiling = cls.create_tiling(*dims)
             # More than one pointwise dim beside r0_, of Integer sizes.
             if len(tiling) > 2 and cls.tiling_is_compatible(
@@ -439,10 +442,27 @@ class HelionScheduling(SIMDScheduling):
         the pair's tiling serves both nodes. Two native matmuls whose rows lie
         on different loop vars (a transposed product beside a plain one) never
         fuse: a kernel tiles its dots' rows on one axis
-        (HelionKernel.dot_axes())."""
+        (HelionKernel.dot_axes()). The same holds for two dots that restore
+        different unit axes (dot_layouts())."""
         if not self._fits_fusion_resources(node1, node2):
             return False
-        if len(dot_rows_on_x(node1) | dot_rows_on_x(node2)) > 1:
+        layouts = dot_layouts(node2)
+        if len(dot_layouts(node1) | layouts) > 1:
+            return False
+        # A unit axis lets a materialized operand match the dot's iteration
+        # space. Returning both y = a.relu() and y @ b with b [128, 1]
+        # gives generate_node_schedule() a dot it would put before its
+        # producer, reading y (in0) before writing it (out1):
+        #     tmp0 = in0[tile_y, :]
+        #     ...
+        #     tmp2 = torch.mm(tmp0, tmp1)
+        #     tmp4 = torch.relu(tmp3)
+        #     out1[tile_y, :, tile_x] = tmp4.to(torch.bfloat16)
+        # Keep the producer in an earlier kernel.
+        if any(shape for _, shape in layouts) and any(
+            sn.is_native_matmul() and sn.used_buffer_names() & node1.get_buffer_names()
+            for sn in node2.get_nodes()
+        ):
             return False
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)

@@ -19,6 +19,7 @@ from torch._inductor.lowering import user_lowerings
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops
 
+from .. import config as helion_config
 from ..choices import HelionChoices
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
@@ -191,6 +192,58 @@ def _computed_in_kernel(node: ir.IRNode) -> bool:
     return isinstance(storage.data, ir.ComputedBuffer)
 
 
+def _rounded_to_dtype(value: ir.IRNode) -> Any:  # noqa: ANN401
+    dtype = value.get_dtype()
+    return make_pointwise(
+        lambda x: ops.to_dtype(ops.to_dtype(x, dtype, use_compute_types=False), dtype)
+    )(value)
+
+
+def _register_product(
+    packet: torch._ops.OpOverloadPacket,
+    lower_default: Callable[..., Any],
+) -> None:
+    """Keep the output rounding of mm and bmm when K=1. Inductor drops
+    the reduction, so a consumer may inline the FP32 multiply. With FP16
+    inputs of 400, torch.isinf(a @ b) needs
+
+        tmp = (x * y).to(torch.float16).to(torch.float32)
+        out = torch.isinf(tmp)
+
+    since torch.isinf(x * y) sees the finite FP32 product 160000. Ask
+    the lowering for the result dtype, including explicit out_dtype.
+    """
+
+    def wrap(
+        op: torch._ops.OpOverload, previous: Callable[..., Any] | None
+    ) -> Callable[..., Any]:
+        def lower(mat1: ir.IRNode, mat2: ir.IRNode, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            if previous is not None:
+                result = previous(mat1, mat2, *args, **kwargs)
+                if result is not None:
+                    return result
+            if (
+                isinstance(V.choices, HelionChoices)
+                and inductor_config.cuda_backend == "helion"
+                and mat1.get_device_or_error().type == "cuda"
+                and helion_config.backend == "cute"
+                and mat1.get_size()[-1] == 1
+                and mat1.get_dtype() in (torch.float16, torch.bfloat16)
+                and V.choices.use_native_matmul(mat1, mat2)
+            ):
+                product = lowerings[op](mat1, mat2, *args, **kwargs)
+                if product.get_dtype() == mat1.get_dtype():
+                    return _rounded_to_dtype(product)
+                return product
+            return None
+
+        lower._helion_matmul = True  # pyrefly: ignore [missing-attribute]
+        return lower
+
+    user_lowerings[packet.default] = wrap(packet.default, lower_default)
+    user_lowerings[packet.dtype] = wrap(packet.dtype, user_lowerings.get(packet.dtype))
+
+
 def _pad_of_product(other: ir.IRNode, operand: int, size: list[Any]) -> Any:  # noqa: ANN401
     """What eager's padded product holds in each pad column (operand 1, other =
     mat1 [M, K]) or row (operand 0, other = mat2 [K, N]), broadcast to the
@@ -199,12 +252,7 @@ def _pad_of_product(other: ir.IRNode, operand: int, size: list[Any]) -> Any:  # 
     order gives -0. `other` is read as the dot reads it, rounded to its dtype,
     where the kernel may compute it in fp32 (_computed_in_kernel())."""
     if _computed_in_kernel(other):
-        dtype = other.get_dtype()
-        other = make_pointwise(
-            lambda x: ops.to_dtype(
-                ops.to_dtype(x, dtype, use_compute_types=False), dtype
-            )
-        )(other)
+        other = _rounded_to_dtype(other)
     zeros = lowerings[aten.mul](lowerings[aten.abs](other), 0)
     # K is mat1's dim 1 and mat2's dim 0
     return lowerings[aten.expand](lowerings[aten.sum](zeros, [operand], True), size)
@@ -223,7 +271,7 @@ def register_mm() -> None:
         return (reinterpret_tensor(buf0, (16384, 1024), (1024, 1), 0), )
     """
     previous: Callable[..., Any] | None = user_lowerings.get(aten.mm.default)
-    if getattr(previous, "_helion_transposed_mm", False):
+    if getattr(previous, "_helion_matmul", False):
         return  # registered already
 
     def lower_as_given(mat1: ir.IRNode, mat2: ir.IRNode) -> Any:  # noqa: ANN401
@@ -295,8 +343,7 @@ def register_mm() -> None:
             return lower_as_given(mat1, mat2)
         return None if previous is None else previous(mat1, mat2)
 
-    lower_mm._helion_transposed_mm = True  # pyrefly: ignore [missing-attribute]
-    user_lowerings[aten.mm.default] = lower_mm
+    _register_product(aten.mm, lower_mm)
 
 
 def register_bmm() -> None:
@@ -304,7 +351,7 @@ def register_bmm() -> None:
     HelionChoices.transpose_bmm() says so, into an N-contiguous inner buffer as
     register_mm() does, else as before."""
     previous: Callable[..., Any] | None = user_lowerings.get(aten.bmm.default)
-    if getattr(previous, "_helion_transposed_bmm", False):
+    if getattr(previous, "_helion_matmul", False):
         return  # registered already
 
     def lower_bmm(mat1: ir.IRNode, mat2: ir.IRNode) -> Any:  # noqa: ANN401
@@ -319,5 +366,4 @@ def register_bmm() -> None:
             return permute(product, [0, 2, 1])
         return None if previous is None else previous(mat1, mat2)
 
-    lower_bmm._helion_transposed_bmm = True  # pyrefly: ignore [missing-attribute]
-    user_lowerings[aten.bmm.default] = lower_bmm
+    _register_product(aten.bmm, lower_bmm)

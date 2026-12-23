@@ -1721,9 +1721,10 @@ class HelionChoices(InductorChoices):
             and mat1.get_dtype() in MATMUL_DTYPES
             and static_layout(mat1)
             and static_layout(mat2)
-            # InductorChoices' default declines dims of size 1 too: Inductor's
-            # native matmul does not take them yet. The sizes are static here.
-            and min(int(n) for n in (*mat1.get_size()[-2:], mat2.get_size()[-1])) > 1
+            # The CuTe path restores the matrix axes Inductor drops for a
+            # single row or column (dot_layouts), including a decode GEMV.
+            and min(int(n) for n in (*mat1.get_size()[-2:], mat2.get_size()[-1]))
+            >= (1 if config.backend == "cute" else 2)
         )
         if native and config.backend == "cute":
             # A pad is computed by its own kernel, and the dot reads its buffer
@@ -1766,11 +1767,16 @@ class HelionChoices(InductorChoices):
         sizes: dict[str, Any] = {}
         if mat2 is not None:
             *batch, m, k = (int(size) for size in mat1.get_size())
+            n = int(mat2.get_size()[-1])
+            # Static layout permits symbolic strides on singleton dimensions.
+            # GEMV and outer products need none of the dense-GEMM rewrites.
+            if 1 in (m, n, k):
+                return MatmulPlan()
             sizes.update(
                 rank=2 + len(batch),
                 batch=batch[0] if batch else None,
                 m=m,
-                n=int(mat2.get_size()[-1]),
+                n=n,
                 k=k,
             )
             for operand in operands:
