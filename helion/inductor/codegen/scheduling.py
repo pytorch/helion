@@ -376,10 +376,22 @@ class HelionScheduling(SIMDScheduling):
         *,
         required_post_reduction_index: int | None = None,
     ) -> list[Any]:
-        # Dots first, so that they share one K loop. No dot reads another node
-        # of its kernel, so this keeps every producer before its use.
+        # Keep the dots in one K loop, after their operand producers and
+        # before any epilogue that reads the completed accumulators.
         if required_post_reduction_index is None and any(map(has_dot, nodes)):
-            nodes = sorted(nodes, key=lambda node: not has_dot(node))
+            dots = [n for n in nodes if has_dot(n)]
+            # For s = sum(x*x), y = x*s, y @ w, put *both* s and y
+            # first. Looking only at direct reads computes y before s.
+            inputs = {name for dot in dots for name in dot.ancestors}
+            prologues = []
+            epilogues = []
+            for node in nodes:
+                if not has_dot(node):
+                    if inputs.intersection(node.get_operation_names()):
+                        prologues.append(node)
+                    else:
+                        epilogues.append(node)
+            nodes = [*prologues, *dots, *epilogues]
         return super().generate_node_schedule(
             nodes,
             numel,
@@ -449,18 +461,19 @@ class HelionScheduling(SIMDScheduling):
         layouts = dot_layouts(node2)
         if len(dot_layouts(node1) | layouts) > 1:
             return False
-        # A unit axis lets a materialized operand match the dot's iteration
-        # space. Returning both y = a.relu() and y @ b with b [128, 1]
-        # gives generate_node_schedule() a dot it would put before its
-        # producer, reading y (in0) before writing it (out1):
-        #     tmp0 = in0[tile_y, :]
-        #     ...
-        #     tmp2 = torch.mm(tmp0, tmp1)
-        #     tmp4 = torch.relu(tmp3)
-        #     out1[tile_y, :, tile_x] = tmp4.to(torch.bfloat16)
-        # Keep the producer in an earlier kernel.
+        # The scalar axis dropped from the producer is restored inside
+        # the dot. Fusing y = relu(a) into y @ b for b [128, 1], while
+        # also returning y, asks for a store over [tile_y, tile_r, tile_x]
+        # for a [tile_y, tile_r] value. Keep a separate producer.
         if any(shape for _, shape in layouts) and any(
-            sn.is_native_matmul() and sn.used_buffer_names() & node1.get_buffer_names()
+            sn.is_native_matmul()
+            and sn.used_buffer_names() & node1.get_buffer_names()
+            and not all(
+                node1.scheduler.can_buffer_be_removed_through_fusion(
+                    name, node2.get_operation_names()
+                )
+                for name in node1.get_buffer_names()
+            )
             for sn in node2.get_nodes()
         ):
             return False
