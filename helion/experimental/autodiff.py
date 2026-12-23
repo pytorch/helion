@@ -5128,11 +5128,6 @@ class FXToHelionConverter:
 
             for grad_name, var_name in normal_outputs:
                 out_tensor = self._grad_target(grad_name)
-                if self._is_extra_axis_whole_input(out_tensor, iter_ndim):
-                    raise exc.AutodiffNotSupported(
-                        f"the gradient of {out_tensor!r}, which the forward "
-                        "loads whole, needs a sum across tiles"
-                    )
                 out_ndim = len(self.tensor_shapes.get(out_tensor, ()))
                 if n_tiled == 0:
                     # A single program owns every element, including
@@ -5210,12 +5205,6 @@ class FXToHelionConverter:
                 body.append(parse_stmt(f"({dim_vars[0]},) = {iter_var}.shape"))
 
             for p in input_params:
-                if self._is_extra_axis_whole_input(p, iter_ndim):
-                    raise exc.AutodiffNotSupported(
-                        f"{p!r}, which the forward loads whole, would be "
-                        "tile-indexed along a tiled dimension in this "
-                        f"{iter_ndim}-D tile loop"
-                    )
                 indices = self._nonreduction_load_indices(p, iter_shape, tile_vars)
                 load_expr = f"{p}[{', '.join(indices)}]"
                 loop_body.append(parse_stmt(f"{p}_tile = {load_expr}"))
@@ -5227,11 +5216,6 @@ class FXToHelionConverter:
             # for every output regardless of its rank.
             for grad_name, var_name in output_assignments:
                 out_tensor = self._grad_target(grad_name)
-                if self._is_extra_axis_whole_input(out_tensor, iter_ndim):
-                    raise exc.AutodiffNotSupported(
-                        f"the gradient of {out_tensor!r}, which the forward "
-                        "loads whole, needs a sum across tiles"
-                    )
                 out_shape = self.tensor_shapes.get(out_tensor, ())
                 out_ndim = len(out_shape)
                 if out_ndim >= iter_ndim:

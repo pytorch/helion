@@ -2130,10 +2130,9 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             return out
 
         # Each count spans all of t, also when t is exactly as long as x, and
-        # the loop follows x even when the forward loads t first. x_first
-        # covers both n values; t_first only needs the n == len(x) edge
-        # case, since the ordering effect doesn't depend on n.
-        for kernel, ns in ((x_first, (5, 64)), (t_first, (64,))):
+        # the loop follows x even when the forward loads t first, which shows
+        # only when t has another length.
+        for kernel, ns in ((x_first, (5, 64)), (t_first, (5, 64))):
             for n in ns:
                 with self.subTest(kernel=kernel.fn.__name__, n=n):
                     torch.manual_seed(0)
@@ -2226,17 +2225,26 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * mask[:]
             return out
 
+        # The subscript is as long as the loop's rank: still an iteration axis.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_none(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[None, :]
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(16, 32, device=DEVICE)
         w = torch.randn(32, device=DEVICE)
         grad_out = torch.randn_like(x)
-        mul_weight(x, w)
-        grad_x, grad_w = helion.experimental.backward(mul_weight, grad_out, x, w)
-        x_ref = x.clone().requires_grad_(True)
-        w_ref = w.clone().requires_grad_(True)
-        (x_ref * w_ref).backward(grad_out)
-        torch.testing.assert_close(grad_x, x_ref.grad)
-        torch.testing.assert_close(grad_w, w_ref.grad)
+        for kernel in (mul_weight, mul_weight_none):
+            kernel(x, w)
+            grad_x, grad_w = helion.experimental.backward(kernel, grad_out, x, w)
+            x_ref = x.clone().requires_grad_(True)
+            w_ref = w.clone().requires_grad_(True)
+            (x_ref * w_ref).backward(grad_out)
+            torch.testing.assert_close(grad_x, x_ref.grad)
+            torch.testing.assert_close(grad_w, w_ref.grad)
 
         mask = torch.randint(0, 2, (32,), dtype=torch.int32, device=DEVICE)
         mul_mask(x, mask)
@@ -2259,11 +2267,15 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         y = torch.randn(64, device=DEVICE)
         grad_out = torch.randn_like(x)
         kernel(x, y)
-        grad_x, grad_y = helion.experimental.backward(kernel, grad_out, x, y)
+        (grad_x, grad_y), code, _ = helion.experimental.backward(
+            kernel, grad_out, x, y, return_code=True
+        )
         x_ref = x.clone().requires_grad_(True)
         ((x_ref > y) * x_ref).backward(grad_out)
         torch.testing.assert_close(grad_x, x_ref.grad)
         torch.testing.assert_close(grad_y, torch.zeros_like(y))
+        # Fresh memory is often zero, so the values alone pass without the fix.
+        self.assertIn("grad_y = torch.zeros_like(y)", code)
 
     def test_softmax_3d_last_dim(self):
         @helion.kernel(autotune_effort="none")
