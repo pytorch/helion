@@ -5328,6 +5328,51 @@ class TestExamples(RefEagerTestBase, TestCase):
             rtol=0.1,
         )
 
+    def test_mamba2_chunk_state_partial_chunk(self):
+        batch, nheads, ngroups, chunk_size, headdim, dstate = 2, 8, 1, 64, 32, 16
+        mod = import_path(EXAMPLES_DIR / "mamba2_chunk_state.py")
+        for seqlen in (100, 65, 128):
+            with self.subTest(seqlen=seqlen):
+                torch.manual_seed(0)
+                nchunks = (seqlen + chunk_size - 1) // chunk_size
+                pad_seq = nchunks * chunk_size
+                B_buf = torch.full(
+                    (batch, pad_seq, ngroups, dstate),
+                    50.0,
+                    dtype=HALF_DTYPE,
+                    device=DEVICE,
+                )
+                x_buf = torch.full(
+                    (batch, pad_seq, nheads, headdim),
+                    50.0,
+                    dtype=HALF_DTYPE,
+                    device=DEVICE,
+                )
+                B_buf[:, :seqlen] = torch.rand(
+                    batch, seqlen, ngroups, dstate, dtype=HALF_DTYPE, device=DEVICE
+                )
+                x_buf[:, :seqlen] = torch.rand(
+                    batch, seqlen, nheads, headdim, dtype=HALF_DTYPE, device=DEVICE
+                )
+                B = B_buf[:, :seqlen]
+                x = x_buf[:, :seqlen]
+                dt = torch.rand(
+                    batch, nheads, nchunks, chunk_size, dtype=HALF_DTYPE, device=DEVICE
+                )
+                dA_cumsum = torch.rand(
+                    batch, nheads, nchunks, chunk_size, dtype=HALF_DTYPE, device=DEVICE
+                )
+                args = (B, x, dt, dA_cumsum)
+                expected = mod.ref_chunk_state(*args)
+                check_example(
+                    "mamba2_chunk_state",
+                    args,
+                    expected,
+                    fn_name="helion_mamba2_chunk_state_kernel",
+                    atol=0.1,
+                    rtol=0.1,
+                )
+
     @xfailIfPallasTpu("BlockSpec tiling failure")
     def test_mamba2_chunk_scan(self):
         batch, nheads, ngroups, seqlen, chunk_size, headdim, dstate = (
@@ -5383,6 +5428,179 @@ class TestExamples(RefEagerTestBase, TestCase):
             atol=0.1,
             rtol=0.1,
         )
+
+    @xfailIfPallasTpu("BlockSpec tiling failure")
+    def test_mamba2_chunk_scan_partial_chunk(self):
+        batch, nheads, ngroups, chunk_size, headdim, dstate = 2, 8, 1, 64, 32, 16
+        mod = import_path(EXAMPLES_DIR / "mamba2_chunk_scan.py")
+        for seqlen in (100, 65, 128):
+            with self.subTest(seqlen=seqlen):
+                torch.manual_seed(0)
+                nchunks = (seqlen + chunk_size - 1) // chunk_size
+                pad_seq = nchunks * chunk_size
+                cb = (
+                    torch.rand(
+                        batch,
+                        nchunks,
+                        ngroups,
+                        chunk_size,
+                        chunk_size,
+                        dtype=HALF_DTYPE,
+                        device=DEVICE,
+                    )
+                    * 0.1
+                )
+                x_buf = torch.full(
+                    (batch, pad_seq, nheads, headdim),
+                    50.0,
+                    dtype=HALF_DTYPE,
+                    device=DEVICE,
+                )
+                C_buf = torch.full(
+                    (batch, pad_seq, ngroups, dstate),
+                    50.0,
+                    dtype=HALF_DTYPE,
+                    device=DEVICE,
+                )
+                x_buf[:, :seqlen] = (
+                    torch.randn(
+                        batch, seqlen, nheads, headdim, dtype=HALF_DTYPE, device=DEVICE
+                    )
+                    * 0.25
+                )
+                C_buf[:, :seqlen] = (
+                    torch.randn(
+                        batch, seqlen, ngroups, dstate, dtype=HALF_DTYPE, device=DEVICE
+                    )
+                    * 0.25
+                )
+                x = x_buf[:, :seqlen]
+                C = C_buf[:, :seqlen]
+                dt = (
+                    torch.rand(
+                        batch,
+                        nheads,
+                        nchunks,
+                        chunk_size,
+                        dtype=HALF_DTYPE,
+                        device=DEVICE,
+                    )
+                    * 0.25
+                )
+                dA_cumsum = (
+                    -torch.rand(
+                        batch,
+                        nheads,
+                        nchunks,
+                        chunk_size,
+                        dtype=HALF_DTYPE,
+                        device=DEVICE,
+                    )
+                    * 0.25
+                )
+                prev_states = (
+                    torch.randn(
+                        batch,
+                        nchunks,
+                        nheads,
+                        headdim,
+                        dstate,
+                        dtype=HALF_DTYPE,
+                        device=DEVICE,
+                    )
+                    * 0.25
+                )
+                D_param = torch.randn(nheads, dtype=HALF_DTYPE, device=DEVICE) * 0.5
+                args = (cb, x, dt, dA_cumsum, C, prev_states, D_param)
+                expected = mod.ref_chunk_scan(*args)
+                check_example(
+                    "mamba2_chunk_scan",
+                    args,
+                    expected,
+                    fn_name="helion_mamba2_chunk_scan_kernel",
+                    atol=0.1,
+                    rtol=0.1,
+                )
+
+    @xfailIfPallasTpu("BlockSpec tiling failure")
+    def test_mamba2_chunk_scan_non_divisible_chunk_size(self):
+        batch, nheads, ngroups, seqlen, chunk_size, headdim, dstate = (
+            2,
+            8,
+            1,
+            125,
+            80,
+            32,
+            16,
+        )
+        torch.manual_seed(0)
+        nchunks = (seqlen + chunk_size - 1) // chunk_size
+        cb = (
+            torch.rand(
+                batch,
+                nchunks,
+                ngroups,
+                chunk_size,
+                chunk_size,
+                dtype=HALF_DTYPE,
+                device=DEVICE,
+            )
+            * 0.1
+        )
+        x = (
+            torch.randn(batch, seqlen, nheads, headdim, dtype=HALF_DTYPE, device=DEVICE)
+            * 0.25
+        )
+        dt = (
+            torch.rand(
+                batch, nheads, nchunks, chunk_size, dtype=HALF_DTYPE, device=DEVICE
+            )
+            * 0.25
+        )
+        dA_cumsum = (
+            -torch.rand(
+                batch, nheads, nchunks, chunk_size, dtype=HALF_DTYPE, device=DEVICE
+            )
+            * 0.25
+        )
+        C = (
+            torch.randn(batch, seqlen, ngroups, dstate, dtype=HALF_DTYPE, device=DEVICE)
+            * 0.25
+        )
+        prev_states = (
+            torch.randn(
+                batch,
+                nchunks,
+                nheads,
+                headdim,
+                dstate,
+                dtype=HALF_DTYPE,
+                device=DEVICE,
+            )
+            * 0.25
+        )
+        D_param = torch.randn(nheads, dtype=HALF_DTYPE, device=DEVICE) * 0.5
+        args = (cb, x, dt, dA_cumsum, C, prev_states, D_param)
+
+        mod = import_path(EXAMPLES_DIR / "mamba2_chunk_scan.py")
+        expected = mod.ref_chunk_scan(*args)
+        extra_kwargs: dict[str, object] = (
+            {"block_sizes": [32, 32, 64]}
+            if _get_backend() in ("triton", "tileir")
+            else {}
+        )
+        code = check_example(
+            "mamba2_chunk_scan",
+            args,
+            expected,
+            fn_name="helion_mamba2_chunk_scan_kernel",
+            atol=0.1,
+            rtol=0.1,
+            **extra_kwargs,
+        )
+        if _get_backend() in ("triton", "tileir") and not in_ref_eager_mode():
+            self.assertIn("tile_end = tl.minimum(", code)
+            self.assertIn(", 80)", code)
 
     @skipIfA10G("failure on a10g")
     @skipIfCudaCapabilityLessThan((9, 0), reason="se_block CUDA path requires H100+")
