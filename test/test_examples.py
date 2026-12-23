@@ -4880,6 +4880,104 @@ class TestExamples(RefEagerTestBase, TestCase):
             block_sizes=[4, 16, 16],
         )
 
+    @xfailIfPallas("InductorLoweringError")
+    def test_grpo_loss_kl_free(self):
+        """Test helion_grpo_loss forward and backward with beta=0 and ref_logp=None."""
+        B, L, V = 2, 64, 128
+        temperature = 0.9
+        eps_low = 0.2
+        eps_high = 0.4
+
+        torch.manual_seed(42)
+        base_logits = torch.randn([B, L + 1, V], device=DEVICE, dtype=torch.bfloat16)
+        completion_ids = torch.randint(0, V, (B, L), device=DEVICE, dtype=torch.int64)
+        _examples_grpo_loss = import_example("grpo_loss")
+        # Use detached current-policy log probs with mixed-sign advantages so
+        # the ratio is inside the unclipped region and produces nonzero grads.
+        old_logp = _examples_grpo_loss.get_log_probs(
+            base_logits[:, :-1].float() / temperature, completion_ids
+        ).detach()
+        ref_logp_tensor = torch.randn(B, L, device=DEVICE, dtype=torch.float32)
+        advantages = torch.tensor([1.5, -1.5], device=DEVICE, dtype=torch.float32)
+        completion_mask = (torch.rand(B, L, device=DEVICE) > 0.2).float()
+        grad_output = torch.randn(B, L, device=DEVICE, dtype=torch.float32)
+
+        for kernel in (
+            _examples_grpo_loss.grpo_loss_forward,
+            _examples_grpo_loss.grpo_loss_backward,
+        ):
+            original_effort = kernel.settings.autotune_effort
+            self.addCleanup(
+                setattr, kernel.settings, "autotune_effort", original_effort
+            )
+            kernel.settings.autotune_effort = "none"
+
+        with self.assertRaisesRegex(ValueError, "ref_logp is required"):
+            _examples_grpo_loss.helion_grpo_loss(
+                base_logits,
+                old_logp,
+                None,
+                completion_ids,
+                advantages,
+                completion_mask,
+                temperature,
+                0.04,
+                eps_low,
+                eps_high,
+            )
+
+        for beta, ref_logp in (
+            (0.0, None),
+            (0.0, ref_logp_tensor),
+            (0.04, ref_logp_tensor),
+        ):
+            with self.subTest(beta=beta, has_ref_logp=ref_logp is not None):
+                logits_h = base_logits.clone().detach().requires_grad_(True)
+                logits_t = base_logits.clone().detach().float().requires_grad_(True)
+
+                loss_h, kl_h, clipped_h = _examples_grpo_loss.helion_grpo_loss(
+                    logits_h,
+                    old_logp,
+                    ref_logp,
+                    completion_ids,
+                    advantages,
+                    completion_mask,
+                    temperature,
+                    beta,
+                    eps_low,
+                    eps_high,
+                )
+                loss_h.backward(grad_output)
+
+                loss_t, kl_t, clipped_t = _examples_grpo_loss.torch_grpo_loss(
+                    logits_t,
+                    old_logp,
+                    ref_logp,
+                    completion_ids,
+                    advantages,
+                    completion_mask,
+                    temperature,
+                    beta,
+                    eps_low,
+                    eps_high,
+                )
+                loss_t.backward(grad_output)
+
+                torch.testing.assert_close(loss_h, loss_t, rtol=1e-2, atol=1e-1)
+                torch.testing.assert_close(clipped_h, clipped_t, rtol=0.0, atol=0.0)
+                if kl_t is None:
+                    torch.testing.assert_close(
+                        kl_h, torch.zeros_like(kl_h), rtol=0.0, atol=0.0
+                    )
+                else:
+                    torch.testing.assert_close(kl_h, kl_t, rtol=1e-2, atol=1e-1)
+                assert logits_h.grad is not None
+                assert logits_t.grad is not None
+                self.assertGreater(logits_t.grad.count_nonzero().item(), 0)
+                torch.testing.assert_close(
+                    logits_h.grad.float(), logits_t.grad, rtol=1e-2, atol=1e-1
+                )
+
     @skipIfSharedMemoryLessThan(
         131072, reason="block sizes exceed device shared memory limit"
     )
