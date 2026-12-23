@@ -3408,6 +3408,7 @@ class CuteBackend(Backend):
         from .gdn_recurrence import mark_gdn_recurrence_exponentials
         from .gdn_recurrence import plan_gdn_recurrence
         from .literal_dims import annotate_literal_dims
+        from .pdl_ops import has_explicit_pdl
         from .register_region import plan_register_region
         from .selection.radix_selection import plan_radix_selection_root
         from .selection.topk import plan_topk_root
@@ -3514,18 +3515,18 @@ class CuteBackend(Backend):
             if mma_plan.attention is not None and mma_plan.attention.paired_items:
                 device_function.cute_state.lanes.attention_item_group = 2
             return
-        plan_single_token_rank1_recurrence(graphs, tile_strategy)
-        if (
-            DeviceFunction.current().cute_state.root_plans.single_token_rank1_plan
-            is not None
-        ):
-            return
-        split_t1_plan = plan_split_single_token_rank1_recurrence(graphs, tile_strategy)
-        DeviceFunction.current().cute_state.root_plans.split_single_token_rank1_plan = (
-            split_t1_plan
-        )
-        if split_t1_plan is not None:
-            return
+        # The single-token schedules use ld.global.nc. An explicit wait
+        # requires a schedule whose input loads stay behind it.
+        if not has_explicit_pdl():
+            plans = device_function.cute_state.root_plans
+            plan_single_token_rank1_recurrence(graphs, tile_strategy)
+            if plans.single_token_rank1_plan is not None:
+                return
+            plans.split_single_token_rank1_plan = (
+                plan_split_single_token_rank1_recurrence(graphs, tile_strategy)
+            )
+            if plans.split_single_token_rank1_plan is not None:
+                return
 
         plan_fixed_token_rank1_recurrence(graphs, tile_strategy)
         if device_function.cute_state.root_plans.fixed_token_rank1_plan is not None:
