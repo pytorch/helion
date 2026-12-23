@@ -536,6 +536,20 @@ class HelionCSEProxy(CSEProxy):
             )
         return kernel.dot(kernel.as_tensor(x), kernel.as_tensor(y), rounded)
 
+    def div_rn(self, x0: CSEVariable, x1: CSEVariable) -> CSEVariable:
+        # Even with compute upcasting off, addcdiv needs the fp32 quotient:
+        # -1 + x / y for fp16 x = y = 33 gives -5.96e-8 on Triton. Widen
+        # before CSE so it types tmp4 as fp32 and keeps the cast in
+        #     tmp4 = hl._div_rn(tmp2, tmp3)
+        #     tmp5 = tmp4.to(torch.float16)
+        # Without it 2144 / 65 truncates to 32 instead of 33.
+        def widen(arg: CSEVariable) -> CSEVariable:
+            if arg.dtype in (torch.float16, torch.bfloat16):
+                return self.to_dtype(arg, torch.float32)
+            return arg
+
+        return self._default("div_rn", (widen(x0), widen(x1)), {})
+
     def to_dtype(
         self,
         x: CSEVariable,

@@ -22,6 +22,7 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
 from torch._inductor.codegen.simd import SIMDKernel
@@ -44,15 +45,18 @@ from torch.utils import _pytree as pytree
 
 from helion._compat import requires_torch_version
 from helion._compiler import backend_registry
+from helion._compiler import inductor_lowering_extra
 from helion._compiler.cute import inductor_plan
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
+from helion._testing import cpu_render_target
 from helion._testing import in_ref_eager_mode
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -89,6 +93,8 @@ from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
+from helion.inductor.lowering.division_modes import DIV_MODES
+from helion.inductor.lowering.division_modes import lowering_of_division_modes
 from helion.inductor.lowering.max_pool_gradient import SCATTER_ADD
 from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
 from helion.inductor.lowering.max_pool_gradient import pool_of
@@ -178,6 +184,20 @@ class TestSourceHash(TestCase):
             "lowering/reduction_order.py",
         }
         self.assertLessEqual(expected, hashed)
+
+    def test_covers_shared_division_lowering(self):
+        # The FX graph cache must miss when a change to the shared floor
+        # algorithm changes the generated kernel, e.g. the cast before floor.
+        shared = pathlib.Path(inductor_lowering_extra.__file__)
+        read_bytes = pathlib.Path.read_bytes
+
+        def changed(path):
+            return read_bytes(path) + (b"# changed" if path == shared else b"")
+
+        with patch.object(pathlib.Path, "read_bytes", changed):
+            self.assertNotEqual(
+                helion_config._hash_sources(), helion_config._source_hash
+            )
 
     def test_covers_backend_rules(self):
         # So does a change to any registered backend's matmul rules
@@ -529,7 +549,7 @@ class TestReductionOrder(TestCase):
         # helion.inductor._register() runs again in tests: a second wrapper
         # would apply a lowering twice, and permute a reduction's input twice,
         # which undoes a swap of two dims.
-        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV]
+        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV, *DIV_MODES]
         before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         register_lowerings()
         after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
@@ -930,6 +950,48 @@ class TestPaddedSoftmax(TestCase):
             with self.subTest(fn.__name__):
                 sources = self.sources(fn, (4, 6, 8), (6, 8))
                 self.assertNotIn("extra_mask", "\n".join(sources))
+
+
+class TestInductorDivisionModes(TestCase):
+    def test_float_floor_takes_out_the_remainder(self):
+        def fn(x, y):
+            return x // y, torch.div(x, 0.1, rounding_mode="floor")
+
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend):
+                x = cuda_tensor(3, 17, dtype=torch.bfloat16).t()
+                y = cuda_tensor(3, dtype=torch.float32)
+                (source,) = helion_sources(fn, x, y, backend=backend)
+                self.assertIn("torch.fmod(", source)
+                self.assertIn("hl._div_rn(", source)
+                self.assertIn("hl._mul_rn(", source)
+
+    def test_tensor_quotient_rounds_before_truncation(self):
+        def fn(x, y):
+            return torch.div(x, y, rounding_mode="trunc")
+
+        x = cuda_tensor(3, 17, dtype=torch.float16).t()
+        y = cuda_tensor(3, dtype=torch.float16)
+        (source,) = helion_sources(fn, x, y)
+        self.assertRegex(
+            source, r"(?s)hl\._div_rn\(.*\.to\(torch\.float16\).*torch\.trunc\("
+        )
+
+    def test_symbolic_operand_declines(self):
+        for fn in (lambda x: x // x.shape[1], lambda x: x.shape[1] // x):
+            mode, size = symbolic_size(4)
+            x = cuda_tensor(8, size, mode=mode)
+            with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+                helion_sources(fn, x, backend="triton")
+
+    def test_other_divisions_go_to_the_replaced_lowering(self):
+        def replaced(a, b, *, rounding_mode):
+            return a, b, rounding_mode
+
+        lowering = lowering_of_division_modes(replaced)
+        for backend, mode in (("triton", "floor"), ("helion", None)):
+            with config.patch(cuda_backend=backend):
+                self.assertEqual(lowering(1, 2, rounding_mode=mode), (1, 2, mode))
 
 
 class TestSoftmaxDivision(TestCase):
@@ -2879,6 +2941,53 @@ class TestInductorRoundedProduct(TestCase):
                 self.assertEqual(source.count("hl._mul_rn("), 1)
                 self.assertRegex(source, r"= tmp\d+ \* tmp\d+")
         self.assertNotIn("mul_rn", backend_ops("metal"))
+
+
+class TestInductorRoundedDivision(TestCase):
+    @staticmethod
+    def addcdiv(x, y):
+        return torch.addcdiv(x, x, y)
+
+    def test_quotient_dtype(self):
+        for backend in ("cute", "triton"):
+            for dtype in (torch.bfloat16, torch.float64):
+                with self.subTest(backend=backend, dtype=dtype):
+                    x = cuda_tensor(3, 17, dtype=dtype).t()
+                    y = cuda_tensor(3, dtype=dtype)
+                    (source,) = helion_sources(self.addcdiv, x, y, backend=backend)
+                    if dtype == torch.bfloat16:
+                        self.assertIn(".to(torch.float32)", source)
+                        self.assertIn(" = hl._div_rn(", source)
+                    else:
+                        self.assertNotIn("div_rn", source)
+                        self.assertIn(" / ", source)
+
+    def test_rounding_is_local_to_the_op(self):
+        def fn(x, y):
+            return torch.addcdiv(x, x, y), x / y
+
+        args = cuda_tensor(37), cuda_tensor(37)
+        (source,) = helion_sources(fn, *args)
+        self.assertIn(" = hl._div_rn(", source)
+        self.assertIn(" / ", source)
+        self.assertNotIn("div_rn", backend_ops("metal"))
+
+    def test_rounding_survives_fast_math(self):
+        for backend, instruction in (
+            ("triton", "tl.div_rn("),
+            ("cute", "rounding=cute.math.RoundingMode.NEAREST_EVEN"),
+        ):
+            with self.subTest(backend=backend), helion_config.patch(fast_math=True):
+                (source,) = helion_sources(
+                    self.addcdiv, cuda_tensor(37), cuda_tensor(37), backend=backend
+                )
+                with cpu_render_target():
+                    bound = cpu_bind(
+                        PyCodeCache.load(source).kernel,
+                        tuple(torch.ones(37) for _ in range(3)),
+                    )
+                    code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn(instruction, code)
 
 
 class TestEmulatePrecisionCasts(TestCase):
