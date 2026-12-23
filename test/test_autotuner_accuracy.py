@@ -52,6 +52,7 @@ from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_provider
 from helion.autotuner.accuracy import ACCURACY_POISON_BYTE
+from helion.autotuner.accuracy import _compute_rms
 from helion.autotuner.accuracy import _free_block_sizes
 from helion.autotuner.accuracy import accuracy_poison_value
 from helion.autotuner.accuracy import poison_cached_device_memory
@@ -3518,6 +3519,36 @@ class TestAccuracyCheck(unittest.TestCase):
         small = torch.tensor([0.1, 0.0])
         check(small + torch.tensor([0.0, 0.0099]), small)
 
+    def test_rms_scale_when_a_finite_square_overflows(self) -> None:
+        # The finite RMS is 1e200 / sqrt(2), even with masked positions.
+        check = AccuracyCheck(atol=0.01, rtol=0.0, atol_scale="rms")
+        expected = torch.tensor([0.0, -1e200, math.inf, math.nan], dtype=torch.float64)
+        actual = expected.clone()
+        actual[0] = 7e197
+        check(actual, expected)
+        actual[0] = 7.1e197
+        with self.assertRaises(AssertionError):
+            check(actual, expected)
+        actual[0] = 0.0
+        actual[2] = 0.0
+        with self.assertRaises(AssertionError):
+            check(actual, expected)
+
+    def test_rms_when_only_the_sum_overflows(self) -> None:
+        # Each square fits. The sum can overflow within or across chunks.
+        values = torch.tensor([1e154, -1e154], dtype=torch.float64)
+        for chunk_size in (1, 2):
+            self.assertEqual(_compute_rms(values, chunk_size), 1e154)
+
+    def test_rms_at_float64_limits(self) -> None:
+        peak = torch.finfo(torch.float64).max
+        values = torch.tensor(
+            [peak, -peak, math.inf, -math.inf, math.nan], dtype=torch.float64
+        )
+        self.assertEqual(_compute_rms(values, 2), peak)
+        self.assertEqual(_compute_rms(values[2:], 2), 0.0)
+        self.assertEqual(_compute_rms(torch.zeros_like(values), 2), 0.0)
+
     def test_fp8_dtypes_must_match(self) -> None:
         # e5m2 0.5 and e4m3fn 1.0 share the byte 0x38.
         expected = torch.tensor([1.0]).to(torch.float8_e4m3fn)
@@ -3709,7 +3740,7 @@ class TestAccuracyCheck(unittest.TestCase):
             base.cache_policy(),
             {
                 "check": "accuracy_check",
-                "version": 4,
+                "version": 5,
                 "atol": 0.02,
                 "rtol": 0.0,
                 "atol_scale": "peak",
