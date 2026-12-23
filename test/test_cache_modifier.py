@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
 import unittest
 from unittest import mock
 
@@ -15,6 +17,22 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+@contextmanager
+def _cdna_target() -> Iterator[None]:
+    with (
+        mock.patch(
+            "helion.autotuner.config_spec.amd_tunable_arch", return_value="gfx942"
+        ),
+        mock.patch(
+            "helion.autotuner.config_spec.supports_amd_cdna_tunables", return_value=True
+        ),
+    ):
+        yield
 
 
 @onlyBackends(["triton", "cute"])
@@ -40,10 +58,7 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         x = torch.randn([128], device=DEVICE, dtype=torch.float32)
         y = torch.randn([128], device=DEVICE, dtype=torch.float32)
 
-        with mock.patch(
-            "helion.autotuner.config_spec.supports_amd_cdna_tunables",
-            return_value=True,
-        ):
+        with _cdna_target():
             bound_kernel = kernel_with_loads_and_store.bind((x, y))
 
         fragment = bound_kernel.config_spec.load_cache_modifiers
@@ -66,10 +81,7 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         x = torch.randn([128], device=DEVICE, dtype=torch.float32)
         y = torch.randn([128], device=DEVICE, dtype=torch.float32)
 
-        with mock.patch(
-            "helion.autotuner.config_spec.supports_amd_cdna_tunables",
-            return_value=True,
-        ):
+        with _cdna_target():
             bound_kernel = kernel_with_stores.bind((x, y))
 
         fragment = bound_kernel.config_spec.store_cache_modifiers
@@ -117,10 +129,7 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         x = torch.randn([128], device=DEVICE, dtype=torch.float32)
         y = torch.randn([128], device=DEVICE, dtype=torch.float32)
 
-        with mock.patch(
-            "helion.autotuner.config_spec.supports_amd_cdna_tunables",
-            return_value=True,
-        ):
+        with _cdna_target():
             code, result = code_and_output(kernel_with_configured_modifier, (x, y))
 
         torch.testing.assert_close(result, x + y)
@@ -147,10 +156,7 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
 
         x = torch.randn([128], device=DEVICE, dtype=torch.float32)
 
-        with mock.patch(
-            "helion.autotuner.config_spec.supports_amd_cdna_tunables",
-            return_value=True,
-        ):
+        with _cdna_target():
             code, result = code_and_output(kernel_with_configured_store_modifier, (x,))
 
         torch.testing.assert_close(result, x + x)
@@ -174,10 +180,7 @@ class TestCacheModifier(RefEagerTestBase, TestCase):
         x = torch.randn([128], device=DEVICE, dtype=torch.float32)
         y = torch.randn([128], device=DEVICE, dtype=torch.float32)
 
-        with mock.patch(
-            "helion.autotuner.config_spec.supports_amd_cdna_tunables",
-            return_value=True,
-        ):
+        with _cdna_target():
             code, result = code_and_output(kernel_with_default_modifiers, (x, y))
 
         torch.testing.assert_close(result, x + y)

@@ -8143,11 +8143,10 @@ class TestSmallMReductionGrid(TestCase):
         super().setUp()
         # Binding raises grid floors from the live device's SM count; pin it so
         # the unpacked seeds below do not depend on the GPU running the test.
-        patcher = patch(
-            "helion.autotuner.config_spec.num_compute_units", return_value=132
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for probe in ("num_compute_units", "device_num_sm"):
+            patcher = patch(f"helion.autotuner.config_spec.{probe}", return_value=132)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     @staticmethod
     def _bind(body: Callable[..., torch.Tensor], *args: object) -> BoundKernel:

@@ -105,6 +105,9 @@ class TestAMDCDNA(TestCase):
 
         with (
             patch(
+                "helion.autotuner.config_spec.amd_tunable_arch", return_value="gfx1100"
+            ),
+            patch(
                 "helion._compat.is_hip",
                 return_value=True,
             ),
@@ -127,15 +130,16 @@ class TestAMDCDNA(TestCase):
             config = helion.Config(waves_per_eu=2)
             env.config_spec.normalize(config)
 
-            # matrix_instr_nonkdim should still raise on RDNA (CDNA-only)
+            # An old winner can carry a CDNA value even on RDNA.
             config = helion.Config(matrix_instr_nonkdim=16)
-            with self.assertRaisesRegex(
-                helion.exc.InvalidConfig,
-                rf"Unsupported config keys for backend '{env.backend_name}': \['matrix_instr_nonkdim'\]",
-            ):
+            with self.assertLogs(
+                "helion.autotuner.config_spec", level="WARNING"
+            ) as log:
                 env.config_spec.normalize(config)
+            self.assertNotIn("matrix_instr_nonkdim", config)
+            self.assertIn("matrix_instr_nonkdim", log.output[0])
 
-            # So should flatten_dot_stores, which asks the compile device.
+            # flatten_dot_stores has always checked the compile device.
             config = helion.Config(flatten_dot_stores=True)
             with self.assertRaisesRegex(
                 helion.exc.InvalidConfig,
@@ -149,6 +153,9 @@ class TestAMDCDNA(TestCase):
         settings = helion.Settings(backend="triton")
 
         with (
+            patch(
+                "helion.autotuner.config_spec.amd_tunable_arch", return_value="gfx1100"
+            ),
             patch(
                 "helion._compat.is_hip",
                 return_value=True,
@@ -488,8 +495,6 @@ class TestFlattenDotStores(TestCase):
     codegen is checked on CPU in ``test_flatten_dot_stores.py``)."""
 
     @skipIfRefEager("checks generated Triton code")
-    # The option's own gate, which leaves out the GCN 5 APUs that
-    # skipUnlessAMDCDNA admits (KNOWN_GAPS.md, amd-cdna-gate-counts-gcn5-apus).
     @skipIfFn(
         lambda: not _compat.is_amd_cdna_device(DEVICE),
         "Requires an AMD CDNA GPU (flatten_dot_stores)",
@@ -519,8 +524,6 @@ class TestFlattenDotStores(TestCase):
         )
 
     @skipIfRefEager("checks generated Triton code")
-    # The option's own gate, which leaves out the GCN 5 APUs that
-    # skipUnlessAMDCDNA admits (KNOWN_GAPS.md, amd-cdna-gate-counts-gcn5-apus).
     @skipIfFn(
         lambda: not _compat.is_amd_cdna_device(DEVICE),
         "Requires an AMD CDNA GPU (flatten_dot_stores)",

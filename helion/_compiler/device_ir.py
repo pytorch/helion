@@ -5102,13 +5102,12 @@ def _register_load_store_tunables(
 
     from ..autotuner.config_fragment import EnumFragment
     from ..autotuner.config_fragment import ListOf
-    from ..autotuner.config_spec import get_valid_eviction_policies
-    from ..autotuner.config_spec import get_valid_load_cache_modifiers
-    from ..autotuner.config_spec import get_valid_store_cache_modifiers
 
     # Register eviction policies only for loads without explicit eviction_policy
     if loads_without_eviction_policy > 0:
-        choices = get_valid_eviction_policies(env.backend)
+        eviction = env.config_spec.load_eviction_policies.inner
+        assert isinstance(eviction, EnumFragment)
+        choices = cast("tuple[str, ...]", eviction.choices)
         search_choices = (
             env.backend.config_spec_extension().eviction_policy_search_choices(
                 env.config_spec, choices
@@ -5121,21 +5120,14 @@ def _register_load_store_tunables(
 
     # Register cache modifiers only for loads and only when the backend has
     # a non-trivial search space.
-    load_cache_modifier_choices = get_valid_load_cache_modifiers(env.backend_name)
-    if loads_without_cache_modifier > 0 and len(load_cache_modifier_choices) > 1:
-        env.config_spec.load_cache_modifiers = ListOf(
-            EnumFragment(choices=load_cache_modifier_choices),
-            length=loads_without_cache_modifier,
-        )
-
-    # Register cache modifiers for stores when the backend has a non-trivial
-    # search space.
-    store_cache_modifier_choices = get_valid_store_cache_modifiers(env.backend_name)
-    if stores_without_cache_modifier > 0 and len(store_cache_modifier_choices) > 1:
-        env.config_spec.store_cache_modifiers = ListOf(
-            EnumFragment(choices=store_cache_modifier_choices),
-            length=stores_without_cache_modifier,
-        )
+    loads = env.config_spec.load_cache_modifiers
+    stores = env.config_spec.store_cache_modifiers
+    assert isinstance(loads.inner, EnumFragment)
+    assert isinstance(stores.inner, EnumFragment)
+    if loads_without_cache_modifier > 0 and len(loads.inner.choices) > 1:
+        loads.length = loads_without_cache_modifier
+    if stores_without_cache_modifier > 0 and len(stores.inner.choices) > 1:
+        stores.length = stores_without_cache_modifier
 
     # Indexing applies to ALL loads and stores
     total_count = total_load_count + store_count
