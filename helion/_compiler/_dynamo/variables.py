@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from functools import partial
+import math
 import operator
 import types
 from typing import TYPE_CHECKING
@@ -28,7 +29,6 @@ from torch.fx.experimental.symbolic_shapes import guard_int
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 import torch.utils._pytree as pytree
 from torch.utils._sympy.interp import sympy_interp
-from torch.utils._sympy.reference import PythonReferenceAnalysis
 
 import helion
 from helion._compat import shape_env_size_hint
@@ -41,6 +41,7 @@ from helion._compiler.ast_extension import ExtendedAST
 from helion._compiler.ast_read_writes import _TENSOR_METADATA_ATTRIBUTES
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.backend_registry import get_backend
+from helion._compiler.host_function import _ScalarReferenceAnalysis
 from helion._compiler.source_location import SourceLocation
 from helion._compiler.type_info import CallableType
 from helion._compiler.type_info import DictType
@@ -1653,23 +1654,18 @@ def infer_output_spec(
     sym_remap: dict[Any, Any] = {}
     for orig_val, fake_val in zip(args, bound.fake_args, strict=True):
         if isinstance(orig_val, torch.Tensor) and isinstance(fake_val, torch.Tensor):
-            for orig_s, fake_s in zip(orig_val.shape, fake_val.shape, strict=True):
-                if (
-                    isinstance(fake_s, torch.SymInt)
-                    and fake_s.node.shape_env is helion_shape_env
-                ):
-                    sym_remap[fake_s.node.expr] = orig_s
-            for orig_s, fake_s in zip(
-                orig_val.stride(), fake_val.stride(), strict=True
+            original = orig_val.shape + orig_val.stride()
+            internal = fake_val.shape + fake_val.stride()
+        else:
+            original, internal = (orig_val,), (fake_val,)
+        for orig, fake in zip(original, internal, strict=True):
+            if (
+                isinstance(fake, _SYM_SCALAR_TYPES)
+                and fake.node.shape_env is helion_shape_env
             ):
-                if (
-                    isinstance(fake_s, torch.SymInt)
-                    and fake_s.node.shape_env is helion_shape_env
-                ):
-                    sym_remap[fake_s.node.expr] = orig_s
-        elif isinstance(fake_val, _SYM_SCALAR_TYPES):
-            if fake_val.node.shape_env is helion_shape_env:
-                sym_remap[fake_val.node.expr] = orig_val
+                sym_remap[fake.node.expr] = orig
+
+    bound.env.add_mirrored_symbols(sym_remap)
 
     unrepresented_alias_dimension = False
 
@@ -1693,7 +1689,7 @@ def infer_output_spec(
                     op_desc=f"`{ast.unparse(return_value)}`"
                 )
             if expr.free_symbols and expr.free_symbols.issubset(sym_remap.keys()):
-                return sympy_interp(PythonReferenceAnalysis, sym_remap, expr)
+                return sympy_interp(_ScalarReferenceAnalysis, sym_remap, expr)
             if bound.host_function.stable_alias_sources and expr.free_symbols:
                 unrepresented_alias_dimension = True
             return shape_env_size_hint(helion_shape_env, expr)
@@ -1840,6 +1836,30 @@ def _replace_direct_aliases(
     return walk(result)
 
 
+class _ProxyReferenceAnalysis(_ScalarReferenceAnalysis):
+    # Older FX proxies lack rounding methods, so emit the calls directly. Drop this
+    # subclass once all supported PyTorch versions include pytorch/pytorch#210947.
+    if not hasattr(torch.fx.Proxy, "__round__"):
+
+        @staticmethod
+        def round_to_int(a: torch.fx.Proxy, dtype: torch.dtype) -> torch.fx.Proxy:
+            return a.tracer.create_proxy("call_function", round, (a,), {})
+
+        @staticmethod
+        def round_decimal(a: torch.fx.Proxy, b: int) -> torch.fx.Proxy:
+            return a.tracer.create_proxy("call_function", round, (a, b), {})
+
+    if not hasattr(torch.fx.Proxy, "__floor__"):
+
+        @staticmethod
+        def floor_to_int(x: torch.fx.Proxy, dtype: torch.dtype) -> torch.fx.Proxy:
+            return x.tracer.create_proxy("call_function", math.floor, (x,), {})
+
+        @staticmethod
+        def ceil_to_int(x: torch.fx.Proxy, dtype: torch.dtype) -> torch.fx.Proxy:
+            return x.tracer.create_proxy("call_function", math.ceil, (x,), {})
+
+
 class HelionKernelVariable(VariableTracker):
     """Variable tracker for Helion kernel objects."""
 
@@ -1932,6 +1952,21 @@ class HelionKernelVariable(VariableTracker):
             if _KEYWORD_WRITES in output_spec
             else _DEVICE_HOST_ALIAS_MUTATION
         )
+
+        def proxy_expr(value: torch.SymInt | torch.SymFloat) -> object:
+            # Resolve lazy input proxies and emit the arithmetic in Dynamo:
+            # older make_fx cannot rebuild e.g. a three-factor stride.
+            tracer = tx.output.current_tracer
+            # lookup_unbound_symbols only reads node.expr, also for SymFloat.
+            if tracer.lookup_unbound_symbols(cast("torch.SymInt", value)):
+                return value
+            expr = cast("sympy.Expr", value.node.expr)
+            return sympy_interp(_ProxyReferenceAnalysis, tracer.bound_symbols, expr)
+
+        leaf_specs = pytree.tree_map_only(
+            _SYM_SCALAR_TYPES, proxy_expr, output_spec["leaf_specs"]
+        )
+        output_spec["leaf_specs"] = leaf_specs
         hop_kwargs = {
             "kernel_idx": self._kernel_idx,
             "constant_args": constant_args,
@@ -1957,14 +1992,18 @@ class HelionKernelVariable(VariableTracker):
             return variables.ConstantVariable.create(None)
 
         tree_spec = pytree.treespec_loads(tree_spec_str)
-        leaf_specs = cast("list[dict[str, object]]", output_spec["leaf_specs"])
         masks = [s["type"] == "scalar" for s in leaf_specs]
+        # Dynamo's sourceless builder only wraps bare symbols, not expressions.
+        const_values = []
+        for spec in leaf_specs:
+            value = spec.get("scalar_value")
+            if isinstance(value, torch.fx.Proxy):
+                value = variables.SymNodeVariable.create(tx, value)
+            const_values.append(value)
         ret_spec = _HopOutputSpec(
             treespec=tree_spec,
             masks_to_filter_const_values=masks if any(masks) else None,
-            const_values=[s.get("scalar_value") for s in leaf_specs]
-            if any(masks)
-            else None,
+            const_values=const_values if any(masks) else None,
         )
         result = _call_function_and_unflatten_output(
             cast("Any", tx),
