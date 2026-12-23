@@ -1,0 +1,14 @@
+{
+  "kernel": "l2_normalize_cute",
+  "hardware": "gb300",
+  "files": {"pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_row_bench.py": "c08e0e94ed7f889931c4020d39f9d461e29b15e236b6ca42bae05d7867627f0d", "pretuned_kernels/l2_normalize_cute/_helion_aot_l2_normalize_cute_cuda_sm103.py": "206fb434871279e22de4ad26a5f28546c40dc09f63c6840adce4aace39c87cbc", "pretuned_kernels/l2_normalize_cute/l2_normalize_cute.py": "407437336b5677abdc499352008fb8057f539da03a9d08676a5db1b0be31ac34"},
+  "configs": [
+    {"atomic_indexing": [], "block_sizes": [32], "host_tensor_descriptors": false, "indexing": ["pointer", "pointer", "pointer", "pointer", "pointer", "tensor_descriptor"], "load_eviction_policies": ["first", "", ""], "num_stages": 3, "num_warps": 4, "pid_type": "flat", "range_flattens": [null], "range_multi_buffers": [null], "range_num_stages": [0], "range_unroll_factors": [0], "range_warp_specializes": [null], "reduction_loops": [null]},
+    {"block_sizes": [128], "cute_cluster_n": 16, "cute_cluster_warp_online": false, "cute_compiler_pipeline": "opt2", "cute_grid_lane_jam": false, "cute_independent_reduction": false, "cute_lane_layouts": ["blocked", "blocked"], "cute_lane_unroll": 1, "cute_min_blocks_per_mp": 2, "cute_pair_lane_math": true, "cute_pdl": false, "cute_pdl_spread": true, "cute_reduction_reloads": ["register_prefetch"], "cute_register_row": false, "cute_register_row_tensor_copy": false, "cute_register_tile_cooperative_fold": false, "cute_register_tile_store_first": false, "cute_register_tile_warp_fold": false, "cute_replicated_reduction": false, "cute_scalar_epilogue": false, "cute_scalar_epilogue_keep_inputs": false, "cute_scalar_epilogue_owner_fold": false, "cute_scratch_forwarding": false, "cute_store_policy": "l2_evict_last", "cute_uniform_lane_compares": true, "cute_unpadded_rows": false, "cute_vector_packet_unroll": false, "cute_vector_widths": [4, 4], "cute_vloop_sink": false, "cute_warp_fp32_redux": false, "load_eviction_policies": ["streaming", "", ""], "num_threads": [0, 8], "reduction_loops": [128]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "bfloat16", "shape": [262144, 128]}, 1e-06], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "69f2816e40fae25a", "function": ["pretuned_kernels/l2_normalize_cute/l2_normalize_cute.py", "_triton_kernel"], "module": "_helion_pretuned_run_l2_normalize_cute"},
+    {"args": [{"dtype": "bfloat16", "shape": [262144, 128]}, 1e-06], "backend": "cute", "config": 1, "cpu_matches_device": true, "device_source": "4de31edb55ef860d", "function": ["pretuned_kernels/l2_normalize_cute/l2_normalize_cute.py", "l2_normalize_cute"], "module": "_helion_pretuned_run_l2_normalize_cute"}
+  ],
+  "skipped": []
+}
