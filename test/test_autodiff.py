@@ -212,16 +212,19 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[r, :] = torch.cumsum(values, dim=1).squeeze(-1)
             return out
 
+        # Both gradients broadcast the same suffix sums. Eager accumulates
+        # them in different orders for the two layouts, so use a double
+        # reference for the generated hl.cumsum(..., reverse=True) in both.
         self._check_backward(
             after,
-            lambda t: t.sum(1).cumsum(1),
+            lambda t: t.double().sum(1).cumsum(1),
             1,
             shape=(8, 4, 513),
             grad_shape=(8, 513),
         )
         self._check_backward(
             kernel,
-            lambda t: t.cumsum(1).sum(2),
+            lambda t: t.double().cumsum(1).sum(2),
             1,
             shape=(8, 513, 4),
             grad_shape=(8, 513),
