@@ -1315,6 +1315,10 @@ def dense_aligned_n_plan(
         facts.capacity_bytes,
         rows=effective_rows,
         output_column_major=facts.output_column_major,
+        has_col_exchange=smem_facts is not None and smem_facts.has_col_exchange,
+        col_reduction_sink_count=(
+            smem_facts.col_reduction_sink_count if smem_facts is not None else 0
+        ),
         exchange_bytes=facts.exchange_bytes,
         ring_aux_itemsizes=(
             smem_facts.ring_aux_itemsizes
@@ -1739,6 +1743,10 @@ def one_cta_aligned_n_plan(
         facts.capacity_bytes - row_stage_bytes,
         rows=effective_rows,
         output_column_major=facts.output_column_major,
+        has_col_exchange=smem_facts is not None and smem_facts.has_col_exchange,
+        col_reduction_sink_count=(
+            smem_facts.col_reduction_sink_count if smem_facts is not None else 0
+        ),
         hoisted_rowvec_expr_count=effective_hoisted_count,
         hoisted_rowvec_remaining_rows=effective_hoisted_remaining,
         output_count=facts.output_count,
