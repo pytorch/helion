@@ -21,6 +21,7 @@ from torch._inductor.ir import InputBuffer
 from torch._inductor.ir import MutableBox
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
+from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.loop_body import MemoryUsageType
@@ -785,20 +786,48 @@ def storage_offset(node: IRNode) -> int:
     return offset
 
 
-def is_pad(node: IRNode) -> bool:
-    """Whether operand node is itself a pad not yet computed: a
-    TensorBox(StorageBox(Pointwise)) that reads one buffer through ops.masked, as
-    constant_pad_nd lowers to (e.g. the pad that Inductor's pad_mm adds to align a
-    matmul's dim). A pad behind a view, as the view that folds a padded 3-D
-    activation into a Linear's mm, is not recognized and stays inlined."""
-    if not (isinstance(node, TensorBox) and isinstance(node.data, StorageBox)):
-        return False
-    pointwise = node.data.data
-    return (
-        isinstance(pointwise, Pointwise)
-        and "masked" in pointwise.inner_fn_opcount().used_ops
-        and len(pointwise.get_read_names()) == 1
-    )
+def dot_operand_reductions(pw: Pointwise) -> set[str | None]:
+    """The reductions feeding a computed operand. None denotes a pointwise input."""
+    return {
+        buf.get_reduction_type()
+        for name in pw.get_read_names()
+        if isinstance(buf := V.graph.try_get_buffer(name), ComputedBuffer)
+    }
+
+
+def realize_dot_operand(operand: IRNode, *, singleton: bool) -> None:
+    """Expose a pointwise operand to fusion, also under a reshape or transpose.
+
+    For gelu(a @ b) @ c this gives the scheduler a chance to attach gelu to
+    the first dot, where it runs once per element. Inlined into the second
+    dot, it would run once per output column tile.
+
+    Keep a multi-input masked read such as cat([a, b]) inline: the dot
+    can load each part directly along K. Keep the existing separate kernel
+    for a direct pad, and the inline path for singleton matmuls, where the
+    scheduler has dropped a matrix axis.
+    """
+    if not isinstance(operand, TensorBox):
+        return
+    storage = operand.data
+    while isinstance(storage, BaseView):
+        storage = storage.data
+    if not isinstance(storage, StorageBox) or not isinstance(storage.data, Pointwise):
+        return
+    pw = storage.data
+    ops = pw.inner_fn_opcount().used_ops
+    if "masked" in ops:
+        if storage is operand.data and len(pw.get_read_names()) == 1:
+            storage.realize()
+        return
+    if singleton:
+        return
+    # A cheap input expression has no competing placement. Leave
+    # x.t().contiguous() @ w and (x * rstd) @ w as indexed loads.
+    # Realizing them could add an M*K copy or normalization kernel.
+    inputs = dot_operand_reductions(pw)
+    if "dot" in inputs:
+        storage.realize()
 
 
 def masked_loads(sn: BaseSchedulerNode) -> int:
@@ -1705,8 +1734,7 @@ class HelionChoices(InductorChoices):
         that Helion does not emit, as in a @ b + torch.tensor(2.0) with the
         scalar on the CPU.
 
-        With the CuTe backend, it also gives a pad operand (is_pad()) a kernel of
-        its own."""
+        CuTe exposes computed operands to the scheduler for fusion."""
         device = mat1.get_device_or_error()
         if not (device.type == "cuda" and inductor_config.cuda_backend == "helion"):
             return super().use_native_matmul(mat1, mat2)
@@ -1727,6 +1755,7 @@ class HelionChoices(InductorChoices):
             >= (1 if config.backend == "cute" else 2)
         )
         if native and config.backend == "cute":
+            # Expose competing placements to fusion (realize_dot_operand).
             # A pad is computed by its own kernel, and the dot reads its buffer
             # as tiles. For a @ b with b [512, 197951] column-major, whose N
             # pad_mm pads to 197952:
@@ -1748,9 +1777,9 @@ class HelionChoices(InductorChoices):
             # keeps the pad in the dot, where it costs the mask arithmetic of
             # loads the dot makes anyway: 125 us, against 486 us for both
             # kernels, whose pad reads and writes all of b.
+            singleton = 1 in (*mat1.get_size()[-2:], mat2.get_size()[-1])
             for operand in (mat1, mat2):
-                if is_pad(operand):
-                    operand.realize()
+                realize_dot_operand(operand, singleton=singleton)
         return native
 
     @staticmethod
@@ -1781,6 +1810,13 @@ class HelionChoices(InductorChoices):
             )
             for operand in operands:
                 mat = (mat1, mat2)[operand]
+                # BaseView.get_layout() returns its source layout. After
+                # exposing a pointwise operand, e.g. (x * scale).flatten(0, 1),
+                # that can have four strides for a three-axis bmm. Only a
+                # ReinterpretView carries strides for the view itself.
+                view = mat.data if isinstance(mat, TensorBox) else mat
+                if isinstance(view, BaseView) and not isinstance(view, ReinterpretView):
+                    return MatmulPlan()
                 name = "ab"[operand]
                 strides = tuple(int(stride) for stride in mat.get_layout().stride)
                 sizes[f"{name}_strides"] = strides
@@ -1791,7 +1827,7 @@ class HelionChoices(InductorChoices):
     def transpose_matmul(self, mat1: IRNode, mat2: IRNode) -> bool:
         """Whether helion.inductor lowers mat1 @ mat2 as its transposed product
         (lowering/mm.py, MatmulPlan.transpose). Asks use_native_matmul() first,
-        which may realize a pad operand. Inert outside cuda_backend "helion",
+        which may realize a computed operand. Inert outside cuda_backend "helion",
         as are the other matmul questions below."""
         if not (
             mat1.get_device_or_error().type == "cuda"
@@ -1838,8 +1874,8 @@ class HelionChoices(InductorChoices):
         )
 
     def _rewritable(self, mat1: IRNode, mat2: IRNode) -> bool:
-        """may_rewrite(), then use_native_matmul(), which may realize a pad
-        operand."""
+        """may_rewrite(), then use_native_matmul(), which may realize a
+        computed operand."""
         return self.may_rewrite(mat1) and self.use_native_matmul(mat1, mat2)
 
     def stage_matmul_operand(

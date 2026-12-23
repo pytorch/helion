@@ -3464,8 +3464,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if not node_reads[node].isdisjoint(derived_buffers):
                 depends_on_names.add(node)
                 derived_buffers.update(node_writes[node])
-        rounded_nodes: OrderedSet[SchedulerNode] = OrderedSet(
-            node for node in later if reads_discontinuously(node, names, dtype)
+        # The epilogue can now feed a second dot. For a bf16 product
+        # of 257, (a @ b).float() - 256 must read 256 and return zero.
+        # Subtracting from the fp32 accumulator directly returns one.
+        # Keep the cast of the materialized product before its first use:
+        #     tmp2 = acc.to(torch.bfloat16).to(torch.float32)
+        #     tmp3 = tmp2 - 256.0
+        rounded_nodes: OrderedSet[SchedulerNode] = (
+            depends_on_names.copy()
+            if value in self.dot_results
+            and any(
+                isinstance(user.node, SchedulerNode)
+                and isinstance(user.node.node, ComputedBuffer)
+                and user.node.is_native_matmul()
+                for node in depends_on_names
+                for output in node.get_outputs()
+                for user in output.users
+            )
+            else OrderedSet(
+                node for node in later if reads_discontinuously(node, names, dtype)
+            )
         )
         if not rounded_nodes:
             return
