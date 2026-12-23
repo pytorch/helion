@@ -21,6 +21,7 @@ import torch.nn.functional as F
 import helion
 from helion import exc
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+from helion._compiler.cute.tcgen05_config import repair
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import full_width_store
@@ -298,6 +299,30 @@ def test_full_width_store_paired_ctas() -> None:
         bk = full_width_store._bind_isolated((x, wt, False))
         code = bk.to_code(staged_pair_config())
         assert code.count("tcgen05_st_wp_bar.arrive_and_wait()") == 2
+
+
+@pytest.mark.parametrize("pid_type", ["flat", "persistent_interleaved"])
+def test_full_width_store_one_cta_search(pid_type: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((8192, 4096), dtype=torch.bfloat16)
+        b = torch.empty((4096, 128), dtype=x.dtype)
+        bk = full_width_store._bind_isolated((x, b, True))
+        spec = bk.config_spec.tcgen05
+        sample: dict[str, object] = {
+            "block_sizes": [512, 64],
+            "pid_type": pid_type,
+            "tcgen05_cluster_m": 1,
+        }
+        repair.fix_search_config(spec, sample)
+        assert sample["block_sizes"] == [128, 64]
+        code = bk.to_code(helion.Config.from_dict(sample))
+        assert "tcgen05_st_row" in code
+        assert "dot_product_0 = " not in code
+        pair = dict(staged_pair_config())
+        pair["block_sizes"] = [256, 64]
+        repair.fix_search_config(spec, pair)
+        assert pair["block_sizes"] == [256, 64]
+        assert pair["tcgen05_cluster_m"] == 2
 
 
 @pytest.mark.parametrize("side", [False, True])
