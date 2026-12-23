@@ -1,0 +1,12 @@
+{
+  "kernel": "instance_norm_cute",
+  "hardware": "gb300",
+  "files": {"pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_torch_bench.py": "18ea1203466349c8f37101c4e1f09ab673eb2d91c436b3dc1fda4e037a4a16cc", "pretuned_kernels/instance_norm_cute/_helion_aot_instance_norm_cute_cuda_sm103.py": "311a48e0eb66c663c807193dadb29ffdb62fab29b12ce92f7975a49d35e427df", "pretuned_kernels/instance_norm_cute/instance_norm_cute.py": "6db551e2cb3d5f67188aee4a61d9620882eedb063ba463626186a52978435dd3"},
+  "configs": [
+    {"block_sizes": [2], "cute_cluster_n": 1, "cute_cluster_warp_online": false, "cute_compiler_pipeline": "opt2", "cute_grid_lane_jam": false, "cute_guarded_lanes": true, "cute_independent_reduction": true, "cute_lane_layouts": ["blocked", "blocked"], "cute_lane_unroll": 1, "cute_min_blocks_per_mp": 3, "cute_pair_lane_math": true, "cute_pdl": true, "cute_pdl_release": "auto", "cute_pdl_spread": true, "cute_reduction_reloads": ["register"], "cute_register_row": false, "cute_register_row_tensor_copy": false, "cute_register_tile_cooperative_fold": false, "cute_register_tile_store_first": false, "cute_register_tile_warp_fold": false, "cute_replicated_reduction": false, "cute_scalar_epilogue": false, "cute_scalar_epilogue_keep_inputs": false, "cute_scalar_epilogue_owner_fold": false, "cute_scratch_forwarding": false, "cute_store_policy": "default", "cute_uniform_lane_compares": true, "cute_unpadded_rows": false, "cute_vector_packet_unroll": false, "cute_vector_widths": [4, 2], "cute_vloop_sink": false, "cute_warp_fp32_redux": false, "load_eviction_policies": ["l1_l2_last", "", "", "", "", ""], "num_threads": [0, 32], "reduction_loops": [256]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "bfloat16", "shape": [16, 16, 1024]}, {"dtype": "bfloat16", "shape": [16]}, {"dtype": "bfloat16", "shape": [16]}, 1e-05], "backend": "cute", "config": 0, "cpu_matches_device": true, "device_source": "5753f069de74dfb3", "function": ["pretuned_kernels/instance_norm_cute/instance_norm_cute.py", "instance_norm_cute"], "module": "_helion_pretuned_run_instance_norm_cute"}
+  ],
+  "skipped": []
+}
