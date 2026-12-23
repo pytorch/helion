@@ -8924,6 +8924,21 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 deep_seed_config["tcgen05_c_stages"] = 2
                 deep_clc_seed = Config(**deep_seed_config)
                 seeds.append(deep_clc_seed)
+                dense = state.dense_gemm_facts
+                if (
+                    dense is not None
+                    and dense.row_reduction_partials
+                    and dense.shape[0]
+                    > TCGEN05_TWO_CTA_SEED_L2_GROUPING * TCGEN05_TWO_CTA_BLOCK_M
+                    and dense.input_dtype in (torch.float16, torch.bfloat16)
+                ):
+                    # Group more M tiles to reuse each B tile. On
+                    # GB300, bf16 8192x32768x4096 with a row maximum and
+                    # its fold takes 1287 us sustained at 16 vs 1360 at 4.
+                    # Keep 4 too: the wider grouping can lose at deep K.
+                    seeds.append(
+                        Config.from_dict({**deep_seed_config, "l2_groupings": [16]})
+                    )
     plain_cluster_n2_seed = _plain_cluster_n2_seed_config(state)
     if plain_cluster_n2_seed is not None:
         seeds.append(plain_cluster_n2_seed)
