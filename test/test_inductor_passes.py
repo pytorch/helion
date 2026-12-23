@@ -2982,11 +2982,14 @@ class TestInductorRoundedDivision(TestCase):
                     self.addcdiv, cuda_tensor(37), cuda_tensor(37), backend=backend
                 )
                 with cpu_render_target():
-                    bound = cpu_bind(
-                        PyCodeCache.load(source).kernel,
-                        tuple(torch.ones(37) for _ in range(3)),
-                    )
-                    code = bound.to_code(bound.config_spec.default_config())
+                    kernel = PyCodeCache.load(source).kernel
+                    # HELION_INTERPRET=1 skips code generation at bind time.
+                    # Render this kernel even in the reference-mode test lane.
+                    with patch.object(kernel.settings, "ref_mode", RefMode.OFF):
+                        bound = cpu_bind(
+                            kernel, tuple(torch.ones(37) for _ in range(3))
+                        )
+                        code = bound.to_code(bound.config_spec.default_config())
                 self.assertIn(instruction, code)
 
 
