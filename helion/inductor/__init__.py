@@ -72,6 +72,9 @@ from .codegen.overrides import HelionOverrides
 from .codegen.overrides import HelionPrinter
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
+from .decision_hook import DecisionEvent
+from .decision_hook import DecisionPolicy
+from .decision_hook import decision_context
 from .dynamo import dynamo_backend
 from .fx_passes.post_grad import HelionPostGradPass
 from .fx_passes.post_grad import HelionPostGradPrePass
@@ -81,6 +84,8 @@ from .lowering import register_lowerings
 from .lowering import register_mm
 
 __all__ = [
+    "DecisionEvent",
+    "DecisionPolicy",
     "HelionChoices",
     "HelionKernel",
     "HelionOverrides",
@@ -90,6 +95,7 @@ __all__ = [
     "HelionScheduling",
     "Unsupported",
     "config",
+    "decision_context",
     "dynamo_backend",
 ]
 

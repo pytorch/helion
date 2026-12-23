@@ -432,8 +432,11 @@ class HelionScheduling(SIMDScheduling):
     def codegen_node_schedule(
         self, kernel_features: SIMDKernelFeatures
     ) -> SIMDKernel[Any] | MultiKernel:
-        check_supported(kernel_features.scheduler_nodes())
-        return super().codegen_node_schedule(kernel_features)
+        nodes = list(kernel_features.scheduler_nodes())
+        chosen = HelionChoices.select_kernel_backend(nodes)
+        with helion_config.patch(backend=chosen):
+            check_supported(nodes)
+            return super().codegen_node_schedule(kernel_features)
 
     @staticmethod
     def _fits_fusion_resources(
