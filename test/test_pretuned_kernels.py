@@ -512,6 +512,49 @@ def test_sum_cute_selects_only_measured_inputs() -> None:
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+@pytest.mark.parametrize("name", ["addmm_cute", "baddbmm_cute"])
+def test_residual_matrix_presets_match_measured_layouts(name: str) -> None:
+    runner = _import_pretuned_runner()
+    assert runner.KERNELS.count(name) == 1
+    assert runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+
+    def sample(shape: tuple[int, ...], columns: bool = False) -> SimpleNamespace:
+        return SimpleNamespace(
+            device=torch.device("cuda"),
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            ndim=len(shape),
+            shape=shape,
+            size=lambda dim: shape[dim],
+            data_ptr=lambda: 4096,
+            is_contiguous=lambda: not columns,
+            mT=SimpleNamespace(is_contiguous=lambda: columns),
+        )
+
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        if name == "addmm_cute":
+            select = table.autotune_addmm_kernel
+            x = sample((4096, 4096))
+            column = sample(x.shape, True)
+            assert select(column, column, column) == table._CONFIGS["NN"]
+            assert select(x, x, column) == table._CONFIGS["NT"]
+            assert select(x, x, x) is None
+            args = (x, x, column)
+        else:
+            select = table.autotune_baddbmm_cute
+            for size in (1024, 2048):
+                x = sample((16, size, size))
+                assert select(x, x, x) == table._CONFIGS[size]
+                assert select(x, x, sample(x.shape, True)) is None
+            args = (x, x, x)
+        assert select(sample((3,)), *args[1:]) is None
+        x.data_ptr = lambda: 4098
+        assert select(*args) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 @pytest.mark.parametrize("name", ["bmm_cute", "matmul_cute"])
 def test_matrix_presets_select_only_the_measured_layouts(name: str) -> None:
     module = _import_pretuned_kernel_module(name)
@@ -3298,6 +3341,36 @@ class TestPretunedCuteCodegen(TestCase):
 
     def test_matmul_cute(self) -> None:
         self._check_matrix_presets("matmul_cute", remaining=False)
+
+    def test_residual_matrix_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+
+        def matrix(*size: int) -> torch.Tensor:
+            return torch.randint(-2, 3, size, device=DEVICE, dtype=torch.bfloat16)
+
+        for name in ("addmm_cute", "baddbmm_cute"):
+            module = _import_pretuned_kernel_module(name)
+            table = _import_pretuned_heuristic(name, "sm103")
+            for shape, layout in module.CASES:
+                *batch, m, n, k = shape
+
+                residual, a = matrix(*batch, m, n), matrix(*batch, m, k)
+                b = matrix(*batch, k, n) if layout == "NN" else matrix(*batch, n, k).mT
+                if batch:
+                    out = module.baddbmm_cute(residual, a, b)
+                    bound = module.baddbmm_cute.bind((residual, a, b))
+                    saved = table._CONFIGS[m]
+                else:
+                    out = module.addmm_cute(residual, a, b)
+                    args = (
+                        (residual.T, b.T, a.T) if layout == "NN" else (residual, a, b)
+                    )
+                    bound = module.addmm_kernel.bind(args)
+                    saved = table._CONFIGS[layout]
+                self.assertEqual(bound._config, helion.Config.from_dict(saved))
+                self.assertTrue(out.is_contiguous())
+                expected = (a.float() @ b.float() + residual.float()).to(out.dtype)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     @pytest.mark.slow
     def test_remaining_matrix_presets(self) -> None:
