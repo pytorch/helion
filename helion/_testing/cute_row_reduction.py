@@ -12,7 +12,8 @@ that stored value (its auxiliary loads ride along). Each partial is
 ``part[tile_m, tile_n.id]``: one value per row and N tile, which the caller
 folds over the N tiles (``reference_partials`` computes them in torch).
 ``staged_rounded_row_sum`` stores a rounded sum and uses it in the matrix output.
-``staged_pair_config`` exercises the reduction across paired CTAs.
+``staged_pair_config`` exercises the reduction across paired CTAs. ``full_width_store``
+writes the complete sum to a vector with an optional matrix output.
 """
 
 from __future__ import annotations
@@ -234,3 +235,24 @@ def staged_pair_config() -> helion.Config:
         tcgen05_ab_stages=4,
         tcgen05_c_stages=2,
     )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def full_width_store(
+    x: torch.Tensor, wt: torch.Tensor, side: hl.constexpr
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = wt.size(1)
+    sums = torch.empty([m], dtype=x.dtype, device=x.device)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device) if side else None
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], wt[t, :])
+        v = acc.to(x.dtype).float()
+        if out is not None:
+            out[i, :] = torch.relu(v).to(x.dtype)
+        sums[i] = torch.sum(v, 1).to(x.dtype)
+    if out is not None:
+        return out, sums
+    return sums

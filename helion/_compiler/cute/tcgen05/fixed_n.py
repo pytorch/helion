@@ -5,7 +5,8 @@ whole (``:``) rather than tiled by a block variable, optionally walked across
 an outer unit-step tile axis ``tile_h`` (``FixedBlockSizeSource(1)`` of static
 extent ``H``):
 
-1. ``w[:, tile_k].T``: ``H = 1``, ``2 <= D <= 256``, ``logical_n = D``,
+1. ``w[:, tile_k].T`` or, for ``addmm``, its K-major view ``b[tile_k, :]``:
+   ``H = 1``, ``2 <= D <= 256``, ``logical_n = D``,
    ``bn = 8`` for ``D <= 8`` (TMA zero-filled when ``D < 8``) or
    ``ceil(D / 16) * 16`` for ``D > 8`` (e.g. MoE routers / small-N projections
    with ``hl.zeros([tile_m, E])``).
@@ -286,23 +287,35 @@ def analyze_fixed_n_rhs(
         return None
 
     ndim = source_fake.ndim
+    if ndim < 2:
+        return None
     # Fixed-N RHS layouts are only lowered through a TMA flat-2D view; require
-    # the outer N row pitch (stride(-2)) to be a 16-byte multiple.
-    s_n = _static_int(source_fake.stride(-2)) if ndim >= 2 else None
+    # the N row pitch to be a 16-byte multiple. For the same K-major
+    # storage a caller may pass w and read w[:, t].T or pass b = w.T
+    # and read b[t, :]. Retain the source axes for the runtime TMA view.
+    n_dim = 1 if ndim == 2 and perm is None else ndim - 2
+    s_n = _static_int(source_fake.stride(n_dim))
     if s_n is None or (s_n * source_fake.element_size()) % 16 != 0:
         return None
 
-    # Case 1: Rank-2 [D, K].T (K-major, H = 1, no tile_h).
-    # Non-transposed rank-2 [K, D] (``b[tile_k, :]``) full-slice contractions
-    # stay with ``cute_mma_dag`` which owns 1-D-root ``[K, N]`` MMA DAG kernels.
+    # Case 1: Rank-2 [D, K].T or [K, D] (K-major, H = 1, no tile_h).
     # For H = 1, any static 2 <= D <= 256 is admitted: D <= 8 runs a native
     # 8-column tcgen05 tile (zero-filled by TMA when D < 8), and D > 8 pads
     # ``bn`` up to the next multiple of 16 while keeping ``logical_n = D``.
     if ndim == 2:
-        if perm == (1, 0) and _is_full_slice(sub[0]):
-            d = _static_int(source_fake.size(0))
-            k_bid = _extract_k_block_id(sub[1], env, source_fake.size(1))
-            s_k = _static_int(source_fake.stride(1))
+        # Only addmm(acc, a, b) passes b at args[2] to the staged
+        # epilogue's full-row store check. Claiming hl.dot(a, b, acc)
+        # here would hide its warp and tcgen05 MMA-DAG configurations.
+        if perm is None and (
+            anchor_addmm is None
+            or anchor_addmm.target is not torch.ops.aten.addmm.default
+        ):
+            return None
+        k_dim = 1 - n_dim
+        if _is_full_slice(sub[n_dim]):
+            d = _static_int(source_fake.size(n_dim))
+            k_bid = _extract_k_block_id(sub[k_dim], env, source_fake.size(k_dim))
+            s_k = _static_int(source_fake.stride(k_dim))
             if (
                 d is not None
                 and k_bid is not None
@@ -320,8 +333,8 @@ def analyze_fixed_n_rhs(
                         heads=1,
                         head_block_id=None,
                         rhs_source_fake=source_fake,
-                        rhs_n_stride_dim=0,
-                        rhs_k_stride_dim=1,
+                        rhs_n_stride_dim=n_dim,
+                        rhs_k_stride_dim=k_dim,
                         rhs_contig_checks=(),
                         logical_n=d,
                     ),

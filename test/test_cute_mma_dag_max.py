@@ -102,10 +102,17 @@ def _render(
 
 
 @pytest.mark.parametrize("mode", ["warp", "tcgen05"])
-@pytest.mark.parametrize(("axis", "scalar"), [(0, False), (1, False), (1, True)])
-def test_fragment_and_vector_maxima(mode: str, axis: int, scalar: bool) -> None:
+@pytest.mark.parametrize(
+    ("axis", "scalar", "k_major"),
+    [(0, False, False), (1, False, False), (1, True, False), (1, False, True)],
+)
+def test_fragment_and_vector_maxima(
+    mode: str, axis: int, scalar: bool, k_major: bool
+) -> None:
     a = torch.empty((64, 64), dtype=torch.bfloat16)
     b = torch.empty((64, 64), dtype=torch.bfloat16)
+    if k_major:
+        b = b.T
     program, source = _render(
         _maxima, (a, b, hl.constexpr(axis), hl.constexpr(scalar)), mode, [64, 32]
     )

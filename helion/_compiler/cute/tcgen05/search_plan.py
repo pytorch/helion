@@ -3480,6 +3480,15 @@ def enable_cute_tcgen05_search(
             surface.cap_m_search(
                 spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size
             )
+            # Staged epilogues cannot fold a single CTA's 64-row tile: its
+            # lanes hold two rows each. Keep it out of defaults and search
+            # without silently resizing an explicit block_sizes=[64, ...].
+            if spec.tcgen05.staged_epilogue and max_size >= TCGEN05_ONE_CTA_MAX_BLOCK_M:
+                with contextlib.suppress(KeyError):
+                    block_spec = spec.block_sizes.block_id_lookup(block_idx)
+                    block_spec.autotuner_min = max(
+                        block_spec.autotuner_min, TCGEN05_ONE_CTA_MAX_BLOCK_M
+                    )
         else:
             env.block_sizes[block_idx].update_max_block(max_size)
         if min_size < floor:

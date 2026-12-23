@@ -200,6 +200,7 @@ class EpilogueStore:
         "tile_tma_nibble_pack",
         "paired_tile_tma",
         "partial_row",
+        "row",
         "sf_plain",
         "topk_values",
         "topk_indices",
@@ -1000,6 +1001,14 @@ def detect_online_lse_pairs(
             or not isinstance(sub_node.args[1], Node)
         ):
             continue
+        # The online update computes exp(x - running_max) in FP32. In
+        # exp(v - v.amax(1)[:, None]).sum(1, dtype=torch.float32) with
+        # BF16 v, both the subtraction and exp must round before the sum.
+        if any(
+            getattr(op.meta.get("val"), "dtype", None) != torch.float32
+            for op in (sub_node, exp_node)
+        ):
+            continue
         x_node = _unwrap_views(sub_node.args[0])
         m_node = _unwrap_views(sub_node.args[1])
         max_idx = max_by_input.get(x_node)
@@ -1188,8 +1197,8 @@ def analyze_tcgen05_staged_epilogue(
     """Analyze a tcgen05 matmul anchor's post-K-loop FX graph into a unified
     :class:`Tcgen05StagedEpilogue` plan backed strictly by ``PointwiseLowering``.
 
-    Returns ``None`` if the epilogue has no multi-stage / sub-group / top-k
-    reductions (plain single-pass stores and simple reduction sinks stay on
+    Returns ``None`` if the epilogue has no multi-stage / sub-group / top-k /
+    full-width reductions (simple tiled stores and partial reduction sinks stay on
     ``store_epilogue.py`` + ``row_reduction_epilogue.py``) or contains an
     unsupported op/layout.
     """
@@ -1244,6 +1253,7 @@ def analyze_tcgen05_staged_epilogue(
     paired_even_odd = False
     partner_anchor: Node | None = None
     partner_acc_root: Node | None = None
+    fn_res = None
     if (
         CompileEnvironment.has_current()
         and len(anchor.args) >= 3
@@ -1457,7 +1467,15 @@ def analyze_tcgen05_staged_epilogue(
             return None
         inp = raw_inp
         inp_val = inp.meta.get("val")
-        if not isinstance(inp_val, torch.Tensor):
+        result = rnode.meta.get("val")
+        # The staged accumulator is FP32. A reduction with a different
+        # narrow dtype may require converting the input before the fold.
+        if (
+            not isinstance(inp_val, torch.Tensor)
+            or not isinstance(result, torch.Tensor)
+            or inp_val.dtype not in _FLOAT_AUX_DTYPES
+            or result.dtype not in (inp_val.dtype, torch.float32)
+        ):
             return None
         # Sub-group reduction on 3-D ``[BM, nb, G]`` along dim -1 / 2.
         if inp_val.ndim == 3 and dim in (-1, 2):
@@ -1484,6 +1502,16 @@ def analyze_tcgen05_staged_epilogue(
             continue
         # Full-row (or narrow fixed-subgroup) reduction on 2-D ``[BM, BN]`` along dim 1 / -1.
         if inp_val.ndim == 2 and dim in (-1, 1):
+            # v.reshape(1, -1).expand(tile_m, -1).sum(1) has the same
+            # row count as v.sum(1), but spans the entire tile. Check
+            # both logical dimensions before treating views as transparent.
+            if not CompileEnvironment.has_current() or not all(
+                CompileEnvironment.current().known_equal(
+                    inp_val.size(axis), acc_val.size(axis)
+                )
+                for axis in (0, 1)
+            ):
+                return None
             if fixed_n_subgroup is not None:
                 subgroup_widths_seen.add(fixed_n_subgroup)
                 reductions.append(
@@ -1841,7 +1869,28 @@ def analyze_tcgen05_staged_epilogue(
                 )
                 (stage2_roots if uses_red else stage1_roots).append(val_node)
         elif val_fake.ndim == 1 and dst_val.dtype in _SF_DTYPES:
-            if (
+            # For a full-width dot, sums[tile_m] has one writer per row.
+            # For a tiled N, retain the required sums[tile_m, tile_n.id].
+            # Require at least one full 16-column group. The narrower
+            # 8-column stage needs a 64-byte K-major pitch, which a
+            # BF16 block_k=16 does not provide.
+            whole_row = (
+                uses_red
+                and fn_res is not None
+                and n_size >= 16
+                and n_block_id is None
+                and head_block_id is None
+                and subgroup_width is None
+                and not paired_even_odd
+                and dst_val.ndim == 1
+                and isinstance(dst_val.shape[0], int)
+                and dst_val.shape[0] == m_size
+                and len(st_indices) == 1
+                and isinstance(st_indices[0], Node)
+                and "tile_with_offset" not in st_indices[0].meta
+                and _sym_block_id(st_indices[0]) == m_block_id
+            )
+            if not whole_row and (
                 dst_val.ndim != 2
                 or len(st_indices) != 2
                 or _sym_block_id(st_indices[0]) != m_block_id
@@ -1875,7 +1924,7 @@ def analyze_tcgen05_staged_epilogue(
                 stores.append(
                     EpilogueStore(
                         store_node=st,
-                        kind="partial_row",
+                        kind="row" if whole_row else "partial_row",
                         value_node=val_node,
                         tensor=dst_val,
                         stage_index=1,
@@ -1885,6 +1934,17 @@ def analyze_tcgen05_staged_epilogue(
                     stage1b_roots.append(val_node)
         else:
             return None
+
+    # b[tile_k, :] also occurs in kernels with only a tile store,
+    # e.g. out[i, :] = v + v.sum(1)[:, None]. Keep the existing MMA
+    # lowering there. Selecting the staged path for that output alone
+    # would reject a 64-row CTA, which needs lane ownership.
+    if (
+        fn_res is not None
+        and fn_res[4].rhs_k_stride_dim == 0
+        and not any(store.kind == "row" for store in stores)
+    ):
+        return None
 
     # Validate tile store cardinality: paired_even_odd requires an exact Pass-2
     # paired (slot 0 + slot 1) store into one tensor; otherwise allow <= 1
@@ -2118,7 +2178,7 @@ def analyze_tcgen05_staged_epilogue(
             continue
         red_leaves[r.node] = PointwiseInputSpec(
             name=r.node.name,
-            fx_dtype=torch.float32,
+            fx_dtype=r.node.meta["val"].dtype,
             actual_dtype=torch.float32,
             is_tensor=False,
             operand_index=0,
@@ -2294,15 +2354,16 @@ def analyze_tcgen05_staged_epilogue(
     if stage2_roots and stage2_dag is None:
         return None
 
-    # Only claim epilogues that require staged/sub-group/top-k/online-LSE
-    # execution; single-stage row/col sinks stay on ``row_reduction_epilogue.py``.
-    has_dependent_stage = (
+    # A full-width dot has no N tile ID for the partial-row emitter.
+    # Leave ordinary tiled single-stage sinks to row_reduction_epilogue.
+    needs_staged_epilogue = (
         subgroup_width is not None
         or bool(online_lse_pairs)
         or any(r.op == "topk" for r in reductions)
         or any(s.stage_index == 2 for s in stores)
+        or any(s.kind == "row" for s in stores)
     )
-    if not has_dependent_stage:
+    if not needs_staged_epilogue:
         return None
 
     store_node_set = {s.store_node for s in stores}
