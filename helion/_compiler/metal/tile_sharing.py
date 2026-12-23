@@ -26,26 +26,72 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import itertools
 
 from .mpp_matmul import ACC
 from .mpp_matmul import ACC_SEED
 from .mpp_matmul import BARRIER
 from .mpp_matmul import MAT
+from .mpp_matmul import MAT_TILE
 from .mpp_matmul import RUN
 from .mpp_matmul import STAGE
 
 _WRITE, _READ, _OTHER = "write", "read", "other"
+# Cross-block sharing is restricted to MPP tile/materialization/seed scratch
+# (not ``_mpp_vec`` row vectors, which ``least_threadgroup_buffers`` sees inside
+# ``_helion_mpp_elements`` before ``elementize``, or nibble staging tiles).
+_CROSS_BLOCK_PREFIXES = ("_mpp_tile", MAT_TILE, "_mpp_seed")
 
 _Path = list[tuple[list[ast.stmt], int]]
 
 
 @dataclasses.dataclass
 class _Live:
-    """Where a tile is live: statements ``first..last`` of the list ``home``."""
+    """Where a tile is live: statements ``first..last`` of the list ``home``,
+    reached from the root body along ``prefix`` (ending at ``(home, first)``)."""
 
     home: list[ast.stmt]
     first: int
     last: int
+    prefix: _Path
+
+
+def _span_at(tile: _Live, depth: int) -> tuple[int, int]:
+    if depth == len(tile.prefix) - 1:
+        return tile.first, tile.last
+    idx = tile.prefix[depth][1]
+    return idx, idx
+
+
+def _pair_lca(a: _Live, b: _Live) -> tuple[list[ast.stmt], tuple[int, int]] | None:
+    """Deepest common statement list of ``a`` and ``b`` where both are
+    unconditionally reached and disjoint, plus ``b``'s span there, or None."""
+    depth = 0
+    while (
+        depth + 1 < len(a.prefix)
+        and depth + 1 < len(b.prefix)
+        and a.prefix[depth + 1][0] is b.prefix[depth + 1][0]
+    ):
+        depth += 1
+    lca = a.prefix[depth][0]
+    if lca is not a.home and _guarded_below(a.prefix, depth):
+        return None
+    if lca is not b.home and _guarded_below(b.prefix, depth):
+        return None
+    if lca is not a.home or lca is not b.home:
+        # Cross-block sharing places barriers in ``lca``, so every threadgroup
+        # thread must enter ``lca`` uniformly (no enclosing if/while/orelse).
+        if _guarded_below(a.prefix[: depth + 1], 0):
+            return None
+    sa = _span_at(a, depth)
+    sb = _span_at(b, depth)
+    if sa[1] < sb[0] or sb[1] < sa[0]:
+        return lca, sb
+    return None
+
+
+def _order_key(tile: _Live) -> tuple[int, ...]:
+    return tuple(idx for _, idx in tile.prefix)
 
 
 def share_tiles(
@@ -56,8 +102,8 @@ def share_tiles(
     first.  ``body`` is edited in place, merged tiles renamed to their
     storage and barriers inserted; return it and the remaining ``(name,
     dtype, slots)`` declarations.  Two tiles can share when both may share,
-    have one home and one element type, and their ranges in the home don't
-    overlap."""
+    have one element type, and their ranges at their lowest common uniform
+    statement list don't overlap."""
     decl = {n: (d, s) for n, d, s in buffers if isinstance(s, int)}
     live = _live_ranges(body, set(decl))
     groups = [[n] for n in sorted(live)]
@@ -67,15 +113,20 @@ def share_tiles(
         return max(int(decl[n][1]) for n in group)
 
     def disjoint(a: list[str], b: list[str]) -> bool:
-        return (
-            live[a[0]].home is live[b[0]].home
-            and decl[a[0]][0] == decl[b[0]][0]
-            and all(
-                live[m].last < live[n].first or live[n].last < live[m].first
-                for m in a
-                for n in b
-            )
-        )
+        if decl[a[0]][0] != decl[b[0]][0]:
+            return False
+        for m in a:
+            for n in b:
+                info = _pair_lca(live[m], live[n])
+                if info is None:
+                    return False
+                lca, _ = info
+                if (lca is not live[m].home or lca is not live[n].home) and not (
+                    m.startswith(_CROSS_BLOCK_PREFIXES)
+                    and n.startswith(_CROSS_BLOCK_PREFIXES)
+                ):
+                    return False
+        return True
 
     while merges := [
         (min(size(a), size(b)), -i, -j)
@@ -85,7 +136,7 @@ def share_tiles(
     ]:
         _, neg_i, neg_j = max(merges)
         merged = groups[-neg_i] + groups.pop(-neg_j)
-        groups[-neg_i] = sorted(merged, key=lambda n: live[n].first)
+        groups[-neg_i] = sorted(merged, key=lambda n: _order_key(live[n]))
 
     rename: dict[str, str] = {}
     slots: dict[str, int] = {}
@@ -93,14 +144,26 @@ def share_tiles(
     for group in groups:
         if len(group) == 1:
             continue
-        storage, home = group[0], live[group[0]].home
+        storage = group[0]
         slots[storage] = size(group)
-        _, at = fences.setdefault(id(home), (home, set()))
         for name in group[1:]:
             rename[name] = storage
-            at.add(live[name].first)
-        if _in_loop(body, home):
-            at.add(live[group[-1]].last + 1)
+        # Insert a barrier at the LCA between every consecutive pair of tiles,
+        # and a trailing barrier in any looped LCA that hosts multiple tiles of
+        # this merged storage so back-edge iterations don't race.
+        lca_last: dict[int, tuple[list[ast.stmt], int]] = {}
+        for prev, curr in itertools.pairwise(group):
+            info = _pair_lca(live[prev], live[curr])
+            assert info is not None
+            lca, sb = info
+            _, at = fences.setdefault(id(lca), (lca, set()))
+            at.add(sb[0])
+            prev_last = lca_last.get(id(lca), (lca, -1))[1]
+            lca_last[id(lca)] = (lca, max(prev_last, sb[1]))
+        for lca, last_idx in lca_last.values():
+            if _in_loop(body, lca):
+                _, at = fences.setdefault(id(lca), (lca, set()))
+                at.add(last_idx + 1)
     for home, at in fences.values():
         for index in sorted(at, reverse=True):
             home.insert(
@@ -155,7 +218,9 @@ def _live_ranges(body: list[ast.stmt], names: set[str]) -> dict[str, _Live]:
             continue
         if home is body or _fenced(home):
             indices = [p[depth][1] for p in paths]
-            out[name] = _Live(home, min(indices), max(indices))
+            first = min(indices)
+            prefix = [*paths[0][:depth], (home, first)]
+            out[name] = _Live(home, first, max(indices), prefix)
     return out
 
 

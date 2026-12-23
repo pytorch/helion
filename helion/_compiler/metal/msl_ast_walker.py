@@ -363,7 +363,18 @@ class EmitState:
         return root
 
     def barrier(self, parts: list[str], pad: str) -> None:
-        """Emit a threadgroup barrier at this point of the body."""
+        """Emit a threadgroup barrier at this point of the body, skipping an
+        immediately redundant barrier when no memory or control flow intervened."""
+        for prev in reversed(parts):
+            stripped = prev.strip()
+            if not stripped:
+                continue
+            if stripped == "threadgroup_barrier(mem_flags::mem_threadgroup);":
+                self.tg_written = set()
+                return
+            if stripped.startswith("thread auto& ") and " = _mpp_" in stripped:
+                continue
+            break
         parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
         self.tg_written = set()
 

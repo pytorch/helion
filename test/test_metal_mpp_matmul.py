@@ -19571,7 +19571,7 @@ class TestMppTileSharing(unittest.TestCase):
                 self.assertRegex(
                     msl,
                     r"_mpp_op_1\.run\([^\n]*\n\s*\}\n\s*\}\n"
-                    r"(\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);\n){2}"
+                    r"\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);\n"
                     r"\s*m_i = ",
                 )
 
