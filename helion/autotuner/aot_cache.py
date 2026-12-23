@@ -408,6 +408,13 @@ def _configs_text(configs: Sequence[Mapping[str, object]]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class _StaticVariant:
+    config_fingerprint: str
+    code: str
+    tensor_descriptor_guards: bool
+
+
 class AOTAutotuneCache(AutotuneCacheBase):
     """
     Cache implementation for AOT autotuning workflows.
@@ -440,7 +447,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
     # Held while the module of a plain heuristic is executed for its path
     _heuristic_import_lock: ClassVar[Any] = threading.RLock()
     # Tracks which kernels have shown the "no heuristic" warning (to avoid spam)
-    _no_heuristic_warned: ClassVar[set[str]] = set()
+    _no_heuristic_warned: ClassVar[set[tuple[str, str]]] = set()
     # Tracks which kernels have already been compiled in compile mode
     _compiled_kernels: ClassVar[set[str | tuple[str, ...]]] = set()
     # Static-shape compile mode accumulates one source variant per normalized
@@ -448,7 +455,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
     _compiled_kernel_variants: ClassVar[
         dict[
             tuple[str | bool, ...],
-            dict[tuple[object, ...], tuple[str, str]],
+            dict[tuple[object, ...], _StaticVariant],
         ]
     ] = {}
     _compiled_kernel_variants_lock: ClassVar[Any] = threading.RLock()
@@ -843,25 +850,28 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 if config is not None:
                     config = self._bundle_config(config)
                 self._maybe_run_compile(snapshot=snapshot, selected_config=config)
+            else:
+                self._warn_missing_heuristic()
         else:
             config = self._get_heuristic_config(self.args)
         if config is not None:
             return self._usable_or_default(config)
-
-        # No heuristic available - use default config with warning (once per kernel)
-        kernel_name = self.kernel.kernel.name
-        from .. import exc
-
-        if kernel_name not in AOTAutotuneCache._no_heuristic_warned:
-            AOTAutotuneCache._no_heuristic_warned.add(kernel_name)
-            if exc.NoAOTHeuristicWarning not in self.autotuner.settings.ignore_warnings:
-                print(
-                    f"[AOT] Warning: No heuristic found for '{kernel_name}'. "
-                    f"Using default config. "
-                    f"Use `python -m helion.autotuner.aot_runner` to generate tuned configs.",
-                    file=sys.stderr,
-                )
         return self.autotuner.config_spec.default_config()
+
+    def _warn_missing_heuristic(self) -> None:
+        if exc.NoAOTHeuristicWarning in self.autotuner.settings.ignore_warnings:
+            return
+        kernel = self.kernel.kernel
+        key = (kernel.__code__.co_filename, kernel.name)
+        if key in self._no_heuristic_warned:
+            return
+        self._no_heuristic_warned.add(key)
+        print(
+            f"[AOT] Warning: No heuristic found for '{kernel.name}'. "
+            f"Using default config. "
+            f"Use `python -m helion.autotuner.aot_runner` to generate tuned configs.",
+            file=sys.stderr,
+        )
 
     def _usable_or_default(self, config: Config) -> Config:
         # The compile mode keeps a slot's config whether or not it binds: an
@@ -1190,7 +1200,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         """
         Use the heuristic to select a config.
 
-        Looks for autotune_<kernel>(*args) function in the heuristic file.
+        Looks for autotune_<kernel>(*args) in the heuristic file. A selector
+        without a structural policy may return None to decline this input.
 
         Args:
             args: Optional arguments to use. If None, uses self.args.
@@ -1207,6 +1218,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self._find_heuristic_file() if snapshot is None else snapshot[0]
         )
         if heuristic_file is None:
+            self._warn_missing_heuristic()
             return None
 
         if args is None:
@@ -1247,9 +1259,14 @@ class AOTAutotuneCache(AutotuneCacheBase):
                     require_same_structural_policy(
                         None, policy, context="Unversioned AOT heuristic"
                     )
+                    # An exact-match table can decline a shape it hasn't tuned.
+                    if config_dict is None:
+                        return None
                     # The selector can return the very dict in CONFIGS.
                     # A caller mutating block_sizes must not edit the model.
                     config = Config(**_copy_config_structure(dict(config_dict)))
+            else:
+                self._warn_missing_heuristic()
 
             return config
         except StructuralPolicyError:
@@ -1359,33 +1376,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
         held = self.kernel._unsearched_overrides_identity()
 
         if self.kernel.settings.static_shapes:
-            # Static dispatch already keys exact shape and stride. Enable the two
-            # remaining descriptor predicates consistently for the whole file if
-            # any heuristic-selected config can use descriptor indexing.
-            # Structural-policy (CuTe) files have no Triton descriptor predicates.
-            # Under held overrides the backend's hook may change any config,
-            # and it answers by the binding, while the predicates are one
-            # flag for the file and part of its entry. They are enabled for
-            # every call then: predicates read off what the hook made of the
-            # configs for one binding would set the calls of a kernel apart,
-            # each in an entry that writes the file without the other's
-            # variants. Without held overrides the hook is not asked, and
-            # the stored configs are what the kernel compiles.
-            tensor_descriptor_guards = policy is None and (
-                configs_list is None
-                or held is not None
-                or any(
-                    _config_uses_tensor_descriptor(
-                        # pyrefly: ignore [bad-argument-type]
-                        self.kernel._normalized_config_copy(Config(**config_dict))
-                    )
-                    for config_dict in configs_list
-                )
-            )
             self._compile_current_static_shape(
                 heuristic_file,
                 kernel_name,
-                tensor_descriptor_guards=tensor_descriptor_guards,
+                configs=configs_list,
                 model_source=model_source,
                 selected_config=selected_config,
             )
@@ -1879,12 +1873,31 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self._dynamic_export_contracts[output_path] = (index_limit, key_source)
         print(f"[AOT] Standalone: {out_path}", file=sys.stderr)
 
+    def _static_descriptor_guards(
+        self, configs: Sequence[dict[str, object]] | None
+    ) -> bool:
+        # Keep the alignment predicates for every entry of a mixed table.
+        # Even pointer indexing can lower to TMA. A binding can drop an
+        # unused prefetch option, or lack a slot that another rank needs.
+        if configs is None:
+            return True
+        for entry in configs:
+            try:
+                config = self.kernel._normalized_config_copy(Config.from_dict(entry))
+            except exc.InvalidConfig:
+                # This binding used to fail export. Require its observed
+                # alignment when we cannot prove the whole table is plain.
+                return True
+            if _config_uses_tensor_descriptor(config):
+                return True
+        return False
+
     def _compile_current_static_shape(
         self,
         heuristic_file: Path,
         kernel_name: str,
         *,
-        tensor_descriptor_guards: bool = False,
+        configs: Sequence[dict[str, object]] | None = None,
         model_source: bytes | None = None,
         selected_config: Config | types.EllipsisType | None = ...,
     ) -> None:
@@ -1942,7 +1955,6 @@ class AOTAutotuneCache(AutotuneCacheBase):
             self.hardware_id,
             hashlib.sha256(model_source).hexdigest(),
             source_digest,
-            tensor_descriptor_guards,
             held,
         )
         if policy is not None:
@@ -2009,6 +2021,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 "Standalone inputs no longer match the static bound input metadata"
             )
         export_options: dict[str, Any] = {}
+        tensor_descriptor_guards = False
         if policy is not None:
             from .aot_structural_export import _export_call_key
             from .aot_structural_export import export_runtime_guards
@@ -2021,9 +2034,14 @@ class AOTAutotuneCache(AutotuneCacheBase):
             from .aot_structural_export import export_specialized_input_facts
 
             export_specialized_input_facts(self.kernel, normalized_args)
+            # Held overrides can introduce descriptors on any binding.
+            tensor_descriptor_guards = bool(held) or self._static_descriptor_guards(
+                configs
+            )
             call_key = _standalone_call_key(
                 normalized_args, tensor_descriptor_guards=tensor_descriptor_guards
             )
+        variant = _StaticVariant(config_fingerprint, code, tensor_descriptor_guards)
 
         # The compile workflow runs in one process. Serialize concurrent calls
         # in that process so two newly observed signatures cannot each rewrite
@@ -2034,8 +2052,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 Path(output_identity),
                 variants_key,
                 lambda owner: (
-                    self._compiled_kernel_variants[owner].get(call_key)
-                    == (config_fingerprint, code)
+                    self._compiled_kernel_variants[owner].get(call_key) == variant
                 ),
             ):
                 return
@@ -2044,7 +2061,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             )
             existing = variants.get(call_key)
             if existing is not None:
-                if existing != (config_fingerprint, code):
+                if existing != variant:
                     raise RuntimeError(
                         f"static standalone call-key collision for {kernel_name}: "
                         "the normalized arguments do not distinguish all generated "
@@ -2057,7 +2074,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 ):
                     return
 
-            updated = {**variants, call_key: (config_fingerprint, code)}
+            updated = {**variants, call_key: variant}
             ordered = sorted(updated.items(), key=lambda item: repr(item[0]))
             if policy is not None:
                 export_options["runtime_guard_plans"] = tuple(
@@ -2065,15 +2082,17 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 )
             out_path = generate_standalone_file(
                 kernel_name=kernel_name,
-                triton_codes=[variant[1][1] for variant in ordered],
+                triton_codes=[child.code for _, child in ordered],
                 heuristic_code=model_source.decode(),
                 output_dir=self.data_dir,
                 kernel_source_file=kernel_source_file,
-                dispatch_keys=[variant[0] for variant in ordered],
-                tensor_descriptor_guards=tensor_descriptor_guards,
+                dispatch_keys=[key for key, _ in ordered],
+                tensor_descriptor_guards=any(
+                    child.tensor_descriptor_guards for child in updated.values()
+                ),
                 **export_options,
             )
-            variants[call_key] = (config_fingerprint, code)
+            variants[call_key] = variant
             self._standalone_export_owners[Path(output_identity)] = variants_key
             if policy is None:
                 # The static table just replaced this ordinary dynamic file.

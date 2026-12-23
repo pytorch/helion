@@ -801,8 +801,8 @@ def generate_standalone_file(
         output_dir: Fallback directory when *kernel_source_file* is ``None``.
         kernel_source_file: When set, writes next to the source file.
         dispatch_keys: Optional static call keys parallel to *triton_codes*.
-        tensor_descriptor_guards: Include tensor-descriptor runtime predicates in
-            static dispatch keys.
+        tensor_descriptor_guards: At least one static variant uses tensor-descriptor
+            runtime predicates. Try its more specific key before any plain key.
         use_strides: Include argument strides in an ordinary dynamic width
             guard when the device uses the input layout as given.
         expected_width: Bound index width class for a dynamic artifact with one
@@ -1086,16 +1086,24 @@ def generate_standalone_file(
                 f"\ndef {kernel_name}(*args, **kwargs):",
                 "    bound = _STANDALONE_SIGNATURE.bind(*args, **kwargs)",
                 "    bound.apply_defaults()",
-                "    key = _standalone_call_key(",
-                "        tuple(bound.arguments[name] for name in _STANDALONE_PARAMETER_NAMES),",
-                f"        tensor_descriptor_guards={tensor_descriptor_guards!r},",
-                "    )",
-                "    try:",
-                "        fn = _STANDALONE_VARIANTS[key]",
-                "    except KeyError:",
-                "        raise ValueError(",
-                '            f"No standalone variant for call signature {key!r}"',
-                "        ) from None",
+                "    values = tuple(bound.arguments[name] for name in _STANDALONE_PARAMETER_NAMES)",
+                f"    key = _standalone_call_key(values, tensor_descriptor_guards={tensor_descriptor_guards!r})",
+                "    fn = _STANDALONE_VARIANTS.get(key)",
+            ]
+        )
+        if tensor_descriptor_guards:
+            # A binding that needs no descriptor predicates can share this
+            # file. Report the original alignment in case both lookups miss.
+            parts.extend(
+                [
+                    "    if fn is None:",
+                    "        fn = _STANDALONE_VARIANTS.get(_standalone_call_key(values))",
+                ]
+            )
+        parts.extend(
+            [
+                "    if fn is None:",
+                '        raise ValueError(f"No standalone variant for call signature {key!r}")',
                 "    return fn(*args, **kwargs)",
                 "",
             ]
