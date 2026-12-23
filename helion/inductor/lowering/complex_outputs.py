@@ -1,4 +1,9 @@
-"""A real value converted to complex, stored by the kernel that computes it.
+"""Lower prims.convert_element_type for explicit downcasts and complex outputs.
+
+A downcast marked by ExplicitCasts rounds before the next use. For
+x = 1.001, x.bfloat16().float() * 256 must multiply the rounded 1.0.
+
+A real value converted to complex is stored by the kernel that computes it.
 
 GoogleFnet's layers return a LayerNorm's output as it is and converted to
 complex64 for the next FFT:
@@ -48,10 +53,12 @@ from typing import Any
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
+from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops
 
 from ..codegen.kernel import REAL_OF_COMPLEX
+from ..fx_passes.explicit_casts import ROUNDING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -108,11 +115,11 @@ def real_to_complex(x: object, dtype: torch.dtype) -> object:
     return ir.ExternKernel.require_contiguous(out)
 
 
-def lowering_of_complex_conversion(
+def lowering_of_conversion(
     replaced: Callable[..., Any] | None,
 ) -> Callable[..., Any]:
-    """The user lowering of prims.convert_element_type: real_to_complex(),
-    else the replaced entry (a user's lowering, or None for Inductor's)."""
+    """Try complex outputs, then the user's lowering. An explicit
+    downcast that neither handles rounds in the storage dtype."""
 
     def lowering(
         x: object, dtype: torch.dtype, *args: object, **kwargs: object
@@ -120,6 +127,26 @@ def lowering_of_complex_conversion(
         out = real_to_complex(x, dtype)
         if out is None and replaced is not None:
             out = replaced(x, dtype, *args, **kwargs)
+        if (
+            out is None
+            and inductor_config.cuda_backend == "helion"
+            and not inductor_config.emulate_precision_casts
+            and isinstance(x, ir.TensorBox)
+            and (node := V.graph.current_node) is not None
+            and node.meta.get(ROUNDING)
+        ):
+            # As in Inductor's _convert_element_type under emulation.
+            # This rounds once. Leaving the pointwise barrier in place
+            # adds two casts in the IR and splits the sum from the
+            # gather in test_max_pool_gradient.
+            barrier = node.meta.pop(ROUNDING, None)
+            try:
+                return inductor_lowering.to_dtype(
+                    x, dtype, copy=True, use_compute_types=False
+                )
+            finally:
+                if barrier:
+                    node.meta[ROUNDING] = barrier
         return out
 
     return lowering

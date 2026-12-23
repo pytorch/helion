@@ -39,6 +39,10 @@ from typing import cast
 import torch
 from torch.utils import _pytree as pytree
 
+from .explicit_casts import EXPLICIT_COPY
+from .explicit_casts import falls_back
+from .explicit_casts import is_explicit_copy
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Container
@@ -165,6 +169,7 @@ def pointwise(node: torch.fx.Node) -> bool:
     target = node.target
     return node.op == "call_function" and (
         target is torch.ops.prims.convert_element_type.default
+        or is_explicit_copy(node)
         or (
             isinstance(target, torch._ops.OpOverload)
             and torch.Tag.pointwise in target.tags
@@ -265,6 +270,7 @@ class CatRegion:
         value = node.meta.get("val")
         if (
             not pointwise(node)
+            or falls_back(node)
             or not isinstance(value, torch.Tensor)
             or value.dim() != self.rank
             or value.shape[self.dim] != self.total
@@ -431,6 +437,8 @@ class CatRegion:
             if barrier:
                 for copy in parts[node]:
                     copy.meta["low_precision_pointwise_barrier"] = barrier
+                    if node.meta.get(EXPLICIT_COPY):
+                        copy.meta[EXPLICIT_COPY] = True
         for node in self.exits:
             source = parts[node.args[0]]  # pyrefly: ignore [bad-index]
             if node.target is aten.slice.Tensor:

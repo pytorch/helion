@@ -62,6 +62,7 @@ from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops
 
+from ..fx_passes.explicit_casts import falls_back
 from .softmax_division import divides_by_softmax_sum
 from .softmax_division import normalize
 from .softmax_division import reciprocal_applies
@@ -137,7 +138,7 @@ class PaddedSoftmax:
             node.target in VIEWS or node.target in (CONVERT, EXPAND)
         ):
             parent = node.args[0]
-            if node.kwargs or not _only_user(node, user):
+            if node.kwargs or falls_back(node) or not _only_user(node, user):
                 return None
             before = cast("torch.fx.Node", parent).meta["val"].shape
             after = node.meta["val"].shape
@@ -340,7 +341,10 @@ def padded_softmax(x: object) -> object:
     else:
         probs = lowerings[region.div.target](exps, total)
     for convert in region.converts:
-        probs = lowerings[CONVERT](probs, *convert.args[1:])
+        # Replay each conversion with its own rounding and user
+        # lowering, just as GraphLowering did before padding.
+        with V.graph.set_current_node(convert), V.set_current_node(convert):
+            probs = V.graph.call_function(CONVERT, (probs, *convert.args[1:]), {})
     return _select_inside(probs, pairs, float(cast("float", value)))
 
 

@@ -38,8 +38,8 @@ Inductor of torch 2.16 (nightly), and for matmuls
 InductorChoices.use_native_matmul (pytorch/pytorch#204025).
 
 The package follows Inductor's stages: dynamo.py hands Dynamo's graphs to
-Inductor, fx_passes/ rewrites the post-grad FX graph (HelionPostGradPrePass,
-HelionPostGradPass), lowering/ holds the lowerings it adds to user_lowerings,
+Inductor, fx_passes/ rewrites the joint and post-grad FX graphs,
+lowering/ holds the lowerings it adds to user_lowerings,
 choices.py holds the heuristics Inductor asks while lowering, fusing and
 generating code (HelionChoices), and codegen/ turns the fused nodes into Helion
 kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
@@ -73,6 +73,7 @@ from .codegen.overrides import HelionPrinter
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
 from .dynamo import dynamo_backend
+from .fx_passes.explicit_casts import register_explicit_casts
 from .fx_passes.post_grad import HelionPostGradPass
 from .fx_passes.post_grad import HelionPostGradPrePass
 from .fx_passes.post_grad import register_pre_pass
@@ -104,6 +105,7 @@ def _register() -> None:
     CUDA registration maps the others to their schedulings, and has no entry for
     this one. Also registers HelionChoices, helion.inductor.config as the
     options' "helion." namespace, which puts it in the FX graph cache key,
+    ExplicitCasts as a joint-graph pre-pass after any set before it,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
     before it, HelionPostGradPrePass as a post-grad custom pre-pass, after any
     set before it, and the user lowerings of helion.inductor.lowering (inert
@@ -115,6 +117,7 @@ def _register() -> None:
     register_bmm()
     register_lowerings()
     register_pre_pass()
+    register_explicit_casts()
     common.custom_backend_codegen_configs["helion"] = cast("ConfigModule", config)
     common.init_backend_registration()
     default = common.device_codegens["cuda"]

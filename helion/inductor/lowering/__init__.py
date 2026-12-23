@@ -15,7 +15,7 @@ import functools
 from torch._inductor import lowering as inductor_lowering
 
 from .complex_outputs import CONVERT
-from .complex_outputs import lowering_of_complex_conversion
+from .complex_outputs import lowering_of_conversion
 from .division_modes import DIV_MODES
 from .division_modes import lowering_of_division_modes
 from .max_pool_gradient import SCATTER_ADD
@@ -52,7 +52,7 @@ def register_lowerings() -> None:
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
-        (CONVERT, lowering_of_complex_conversion),
+        (CONVERT, lowering_of_conversion),
         (ONLINE, record_softmax_scores),
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),
