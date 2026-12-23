@@ -85,6 +85,7 @@ from .mpp_matmul import _carry
 from .mpp_matmul import _classify_uses
 from .mpp_matmul import _insert
 from .mpp_matmul import _pointwise
+from .mpp_matmul import _static_tile
 from .mpp_matmul import block_id_of
 from .mpp_matmul import current_plan
 from .mpp_matmul import metal_unsupported
@@ -194,10 +195,23 @@ class _Rows:
             return False
         return self.over_block(value.size())
 
+    def _blocks(self, shape: Sequence[object]) -> set[int | None]:
+        """The block ids (None for a non-block dim) of ``shape``'s
+        non-singleton dims, treating fixed size-1 tiles (other than
+        ``self.block`` itself) as size-1 dims."""
+        return {
+            b
+            for s in shape
+            if s != 1
+            and (
+                (b := block_id_of(s)) is None or b == self.block or _static_tile(b) != 1
+            )
+        }
+
     def over_block(self, shape: Sequence[object]) -> bool:
         """Whether ``shape`` lies over the block (and batch and size-1
         dims): one element per row, which a line holds."""
-        dims = {block_id_of(s) for s in shape if s != 1}
+        dims = self._blocks(shape)
         return self.block in dims and dims <= {self.block, *self.batch}
 
     def recomputed(self, node: Node) -> bool:
@@ -207,7 +221,7 @@ class _Rows:
         val = node.meta.get("val")
         if not isinstance(val, torch.Tensor) or val.ndim == 0:
             return self.groups[0].recomputable(node)
-        dims = {block_id_of(s) for s in val.size() if s != 1}
+        dims = self._blocks(val.size())
         return (
             dims <= {self.block, *self.batch}
             and self.groups[0].recomputable(node)

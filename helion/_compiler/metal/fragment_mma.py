@@ -3206,6 +3206,10 @@ class _VectorDim:
     #: another K offset (:func:`prefetch_loads`).
     offset_ast: ast.expr
     guard: str | None = None
+    #: Whether a false ``guard`` masks all four elements to zero (``masks[d]``
+    #: is ``_UNMASKED``, so every test in ``guard`` is constant across the four
+    #: elements along ``d`` and no partial-vector element can be live).
+    zero_else: bool = False
 
 
 @dataclasses.dataclass
@@ -3256,8 +3260,10 @@ def vector_view(
     along that its extent masks or clamps, the other or an outer index
     masked: a jagged GEMM's rows bounded by their group's end) reads a run
     as one vector where its four elements are all live (``guard``), the
-    four positions taken unclamped, and each element on its own, masked as
-    before, elsewhere (at a dim's last tile, a group's last rows)."""
+    four positions taken unclamped; elsewhere, a false guard zeroes all
+    four directly when the unit-stride dim is unmasked (``zero_else``),
+    and loads each element masked on its own when the unit-stride dim is
+    masked, clamped or signed."""
     view = _side_view(loop)
     if view is None or element not in ("half", "bfloat") or len(loop.body) != 1:
         return None
@@ -3305,7 +3311,16 @@ def vector_view(
         if tests:
             guard = expr(parse_expr(" and ".join(dict.fromkeys(tests))))
         offset_ast = parse_expr(" + ".join(offset) or "0")
-        found.append(_VectorDim(pos, index[1 - d], expr(offset_ast), offset_ast, guard))
+        found.append(
+            _VectorDim(
+                pos,
+                index[1 - d],
+                expr(offset_ast),
+                offset_ast,
+                guard,
+                zero_else=masks[d] == _UNMASKED,
+            )
+        )
     if not found:
         return None
     # Both dims may qualify; the positions (:func:`_runs_along`) pick the one
@@ -3402,9 +3417,11 @@ def _vector_reads(
 
     Where the view's loads are masked (the dim's ``guard``), the four load
     so under the guard, in the pointer's own address space (MLX binds a
-    short input in ``constant`` memory: :data:`PACKED_READ`), and else each
-    element as ``fallback(i, indent)`` writes it.  An unguarded load reads
-    through a device pointer (``MSLKernel.device_views``)."""
+    short input in ``constant`` memory: :data:`PACKED_READ`), and else either
+    zero directly (``dim.zero_else``: the unit-stride dim is unmasked, so a
+    false guard masks all four elements) or each element as
+    ``fallback(i, indent)`` writes it.  An unguarded load reads through a
+    device pointer (``MSLKernel.device_views``)."""
     if (end - first) % VECTOR or first % VECTOR:
         return None
     vec = f"{vector.storage}4"
@@ -3437,17 +3454,25 @@ def _vector_reads(
         read = vector.convert(
             f"{PACKED_READ}<{vector.packed()}>({vector.tensor} + ({dim.offset}))"
         )
+        else_lines = (
+            [
+                f"{pad}        {atom.element(array, str(g + c))} = 0;"
+                for c in range(VECTOR)
+            ]
+            if dim.zero_else
+            else [
+                line
+                for c in range(VECTOR)
+                for line in fallback(g + c, pad + "        ")
+            ]
+        )
         lines += [
             *head,
             f"{pad}    if ({dim.guard}) {{",
             f"{pad}        const {vec} _fv = {read};",
             *(f"{pad}        {put}" for put in puts),
             f"{pad}    }} else {{",
-            *(
-                line
-                for c in range(VECTOR)
-                for line in fallback(g + c, pad + "        ")
-            ),
+            *else_lines,
             f"{pad}    }}",
             f"{pad}}}",
         ]

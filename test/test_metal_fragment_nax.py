@@ -474,9 +474,10 @@ class TestFragmentNax(TestCase):
         each four of a lane's elements, which run along K in a's rows and
         along N in b's, as one vector where all four are live, under a
         guard of the rows' tests (one row for all four) and of the first
-        column's lower and the last column's upper bounds; elsewhere each
-        element loads on its own, masked, as before.  Half and bfloat
-        operands alike."""
+        column's lower and the last column's upper bounds; elsewhere,
+        ``a_packed`` (whose unit-stride K dim is unmasked) zeroes all four
+        directly, while ``b`` (masked along unit-stride N) loads each element
+        masked on its own.  Half and bfloat operands alike."""
         for dtype, storage in ((torch.float16, "half"), (torch.bfloat16, "ushort")):
             with self.subTest(dtype=dtype):
                 args, _ = jagged_args((40, 0, 64, 29), 64, 72, dtype, "cpu")
@@ -504,8 +505,10 @@ class TestFragmentNax(TestCase):
                     "(((_BLOCK_SIZE_1 * offset_4) + (_e_n + 3)) < 72))) {"
                 )
                 self.assertEqual(loop.count(columns), 16)
-                # The elements past a group's end or N load masked.
-                self.assertIn("_helion_masked(a_packed[", loop)
+                # Rows past a group's end have an unmasked unit-stride K dim so
+                # all four elements zero directly; columns past N load masked.
+                self.assertNotIn("_helion_masked(a_packed[", loop)
+                self.assertIn("_frag_a[0] = 0;", loop)
                 self.assertIn("_helion_masked(b[", loop)
 
     def test_packed_read_names_reserved(self) -> None:
