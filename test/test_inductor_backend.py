@@ -2561,11 +2561,11 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         if not transposes(8192, 1024, 4096):
             self.assertIn("for tile_y, tile_x in hl.tile([8192, 1024]):", source)
         else:
-            # The dot's rows (tile_x, b's 1024 columns) are tiled first.
-            self.assertIn("for tile_x, tile_y in hl.tile([1024, 8192]):", source)
-            self.assertIn("tmp0 = in0[tile_x, tile_r]", source)
-            self.assertIn("tmp1 = in1[tile_r, tile_y]", source)
-            self.assertIn("out0[tile_x, tile_y] = acc.to(torch.bfloat16)", source)
+            # The dot's rows (tile_y, b's 1024 columns) are tiled first.
+            self.assertIn("for tile_y, tile_x in hl.tile([1024, 8192]):", source)
+            self.assertIn("tmp0 = in0[tile_y, tile_r]", source)
+            self.assertIn("tmp1 = in1[tile_r, tile_x]", source)
+            self.assertIn("out0[tile_y, tile_x] = acc.to(torch.bfloat16)", source)
             self.assertIn(
                 "empty_strided_cuda((1024, 8192), (1, 1024), torch.bfloat16)",
                 self.code,
@@ -2584,7 +2584,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(512, 1280), randn(1000, 1280).t(), tol=1e-2, backend="cute"
         )
         if transposes(512, 1000, 1280):
-            self.assertIn("for tile_x, tile_y in hl.tile([1000, 512]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1000, 512]):", source)
         else:
             self.assertIn("for tile_y, tile_x in hl.tile([512, 1000]):", source)
         # So does one whose N an aligned 128-row pair tiles finer transposed.
@@ -2592,7 +2592,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(1000, 2048), randn(1024, 2048).t(), tol=1e-2, backend="cute"
         )
         if transposes(1000, 1024, 2048):
-            self.assertIn("for tile_x, tile_y in hl.tile([1024, 1000]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1024, 1000]):", source)
         else:
             self.assertIn("for tile_y, tile_x in hl.tile([1000, 1024]):", source)
         # So does a square-ish product of a row-major b, though not of a column-major
@@ -2601,8 +2601,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(2048, 2560), randn(2560, 2560), tol=1e-2, backend="cute"
         )
         if transposes(2048, 2560, 2560, b_n_major=True):
-            self.assertIn("for tile_x, tile_y in hl.tile([2560, 2048]):", source)
-            self.assertIn("tmp0 = in0[tile_x, tile_r]", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([2560, 2048]):", source)
+            self.assertIn("tmp0 = in0[tile_y, tile_r]", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (2560, 2560), (1, 2560), 0)", self.code
             )
@@ -2629,8 +2629,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(128, 1000), randn(1000, 768), tol=1e-2, backend="cute"
         )
         if skinny_transposes(128, 768, 1000, b_n_major=True):
-            self.assertIn("for tile_x, tile_y in hl.tile([768, 128]):", source)
-            self.assertIn("tmp0 = in0[tile_x, tile_r]", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([768, 128]):", source)
+            self.assertIn("tmp0 = in0[tile_y, tile_r]", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (768, 1000), (1, 768), 0)", self.code
             )
@@ -2642,7 +2642,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(2048, 768), randn(768, 20008), tol=1e-2, backend="cute"
         )
         if misaligned_transposes(2048, 20008, 768):
-            self.assertIn("for tile_x, tile_y in hl.tile([20008, 2048]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([20008, 2048]):", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (20008, 768), (1, 20008), 0)", self.code
             )
@@ -2658,7 +2658,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             backend="cute",
         )
         if epilogue_bound_transposes(2048, 19712, 512):
-            self.assertIn("for tile_x, tile_y in hl.tile([19712, 2048]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([19712, 2048]):", source)
             self.assertIn(
                 "empty_strided_cuda((19712, 2048), (1, 19712), torch.bfloat16)",
                 self.code,
@@ -2676,7 +2676,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(512, 1000), randn(1000, 1280), tol=1e-2, backend="cute"
         )
         if misaligned_a_transposes(512, 1280, 1000):
-            self.assertIn("for tile_x, tile_y in hl.tile([1280, 512]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1280, 512]):", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (1280, 1000), (1, 1280), 0)", self.code
             )
@@ -2688,7 +2688,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             torch.mm, randn(2048, 512), randn(512, 20000), tol=1e-2, backend="cute"
         )
         if n_edge_transposes(2048, 20000, 512):
-            self.assertIn("for tile_x, tile_y in hl.tile([20000, 2048]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([20000, 2048]):", source)
             self.assertIn(
                 "reinterpret_tensor(arg1_1, (20000, 512), (1, 20000), 0)", self.code
             )
@@ -2707,9 +2707,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         if skinny_batched_transposes(1024, 64, 128, 128):
             self.assertIn(
-                "for tile_z, tile_x, tile_y in hl.tile([1024, 128, 64]):", source
+                "for tile_z, tile_y, tile_x in hl.tile([1024, 128, 64]):", source
             )
-            self.assertIn("tmp0 = in0[tile_z, tile_x, tile_r]", source)
+            self.assertIn("tmp0 = in0[tile_z, tile_y, tile_r]", source)
             self.assertIn(
                 "empty_strided_cuda((1024, 128, 64), (8192, 1, 128), torch.bfloat16)",
                 self.code,
@@ -2752,7 +2752,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             )
             self.assertIn('dot_precision="tf32"', source)
             if wide_tf32_transposes(8192, 9216, 256):
-                self.assertIn("for tile_x, tile_y in hl.tile([9216, 8192]):", source)
+                self.assertIn("for tile_y, tile_x in hl.tile([9216, 8192]):", source)
                 self.assertIn(
                     "empty_strided_cuda((9216, 8192), (1, 9216), torch.float32)",
                     self.code,
@@ -2796,19 +2796,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             tol=1e-2,
             backend="cute",
         )
-        if not misaligned_bmm_transposes(64, 1000, 1000, 64):
+        self.assertIn(
+            "for tile_z, tile_y, tile_x in hl.tile([64, 1000, 1000]):", source
+        )
+        if misaligned_bmm_transposes(64, 1000, 1000, 64):
+            self.assertIn("tmp0 = in0[tile_z, tile_y, tile_r]", source)
+            self.assertIn("tmp1 = in1[tile_z, tile_r, tile_x]", source)
             self.assertIn(
-                "for tile_z, tile_y, tile_x in hl.tile([64, 1000, 1000]):", source
-            )
-        else:
-            # The dot's rows (tile_x, b's 1000 columns) follow the batch.
-            self.assertIn(
-                "for tile_z, tile_x, tile_y in hl.tile([64, 1000, 1000]):", source
-            )
-            self.assertIn("tmp0 = in0[tile_z, tile_x, tile_r]", source)
-            self.assertIn("tmp1 = in1[tile_z, tile_r, tile_y]", source)
-            self.assertIn(
-                "out0[tile_z, tile_x, tile_y] = acc.to(torch.bfloat16)", source
+                "out0[tile_z, tile_y, tile_x] = acc.to(torch.bfloat16)", source
             )
             self.assertIn(
                 "empty_strided_cuda((64, 1000, 1000), (1000000, 1, 1000), "
@@ -2850,14 +2845,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         self.assertIn("for tile_y, tile_x in hl.tile([256, 384]):", source)
         # The transposed product with a fused epilogue (an MLP's
-        # relu(x @ w.t())) keeps its rows on tile_x and the epilogue in it.
+        # relu(x @ w.t())) keeps its rows on tile_y and the epilogue in it.
         a, b = randn(4096, 1024), randn(1024, 1024).t()
         transposed = transposes(4096, 1024, 1024)
         (source,) = self.compile(
             lambda a, b: torch.relu(a @ b), a, b, tol=1e-2, backend="cute"
         )
         if transposed:
-            self.assertIn("for tile_x, tile_y in hl.tile([1024, 4096]):", source)
+            self.assertIn("for tile_y, tile_x in hl.tile([1024, 4096]):", source)
         # a @ b + a @ c with c row-major transposes a @ b only, so the two dots stay in
         # kernels of their own (HelionScheduling.can_fuse()).
         # (small integers keep each bf16 product, and their sum, exact)
@@ -2873,7 +2868,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             self.assertEqual(len(sources), 2)
             self.assertTrue(
                 any(
-                    "for tile_x, tile_y in hl.tile([1024, 4096]):" in s for s in sources
+                    "for tile_y, tile_x in hl.tile([1024, 4096]):" in s for s in sources
                 )
             )
             self.assertTrue(

@@ -1582,7 +1582,7 @@ class TestIndependentMatmul(TestCase):
         lhs = re.findall(r"torch\.addmm\(\w+, (\w+),", source)
         self.assertEqual(len(lhs), 3)
         self.assertEqual(len(set(lhs)), 1)
-        self.assertIn("out2[tile_x, tile_y]", source)
+        self.assertIn("out2[tile_y, tile_x]", source)
 
     def test_shared_input_keeps_decode_orientation(self):
         def fn(x, w, u):
@@ -1758,6 +1758,23 @@ class TestTransposeMatmul(TestCase):
             ),
         ):
             return HelionChoices().transpose_matmul(a, b)
+
+    @skipUnlessBackends(["cute"])
+    def test_transposed_dot_and_row_sum(self):
+        def fn(x, w):
+            y = x @ w.T
+            return y, y.float().sum(-1)
+
+        x = cuda_tensor(8192, 1024, dtype=torch.bfloat16)
+        w = cuda_tensor(1024, 1024, dtype=torch.bfloat16)
+        with patch.object(HelionChoices, "transpose_matmul", return_value=True):
+            dot, row = helion_sources(fn, x, w)
+        self.assertIn("for tile_y, tile_x in hl.tile([1024, 8192]):", dot)
+        self.assertIn("in0[tile_y, tile_r]", dot)
+        self.assertIn("in1[tile_r, tile_x]", dot)
+        self.assertIn("out0[tile_y, tile_x]", dot)
+        self.assertIn("for tile_x in hl.tile(8192):", row)
+        self.assertIn("in0[tile_x, :]", row)
 
     def test_skinny_rule_reads_the_offsets(self):
         # b sliced from a graph input: a ReinterpretView at the slice's offset
