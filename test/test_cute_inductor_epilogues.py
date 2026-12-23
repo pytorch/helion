@@ -20,6 +20,7 @@ from test.cute_population_contracts import checked_initial_population
 
 import helion
 from helion import exc
+from helion._compiler.cute import cute_epilogue
 from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
     CuteTcgen05DefaultTileHeuristic,
 )
@@ -61,6 +62,31 @@ def _cpu_codegen() -> Iterator[None]:
 
 # The transcendental forms over an exact-shape operand: the ring's depth.
 _RING_PREFETCH = {"gelu_grad": 2, "gelu_tanh_grad": 1, "selu_grad": 1}
+
+
+@pytest.mark.parametrize(
+    "source, shape, axis",
+    [
+        ((16,), (16, 1), 0),
+        ((16,), (1, -1), 1),
+        ((16,), (4, 4), None),
+        ((16,), (1, 4, 4), None),
+        ((4, 4), (16, 1), None),
+        ((1, 16), (16, 1), None),
+    ],
+)
+def test_vector_broadcast_view(
+    source: tuple[int, ...], shape: tuple[int, ...], axis: int | None
+) -> None:
+    """Only the singleton inserted into a vector can be ignored."""
+    graph = torch.fx.Graph()
+    vector = graph.placeholder("bias")
+    vector.meta["val"] = torch.empty(source)
+    for op in (torch.ops.aten.reshape.default, torch.ops.aten.view.default):
+        view = graph.call_function(op, (vector, shape))
+        for dim in (0, 1):
+            base = cute_epilogue._mask_base_from_broadcast(view, data_axis=dim)
+            assert base is (vector if dim == axis else None)
 
 
 # One axis, one case per epilogue form.

@@ -24,6 +24,25 @@ import helion.language as hl
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def vector_bias_mm_into(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    y: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_y, tile_x in hl.tile((m, n)):
+        acc = hl.zeros((tile_y, tile_x), dtype=torch.float32)
+        for tile_r in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_y, tile_r], b[tile_r, tile_x])
+        bias_y = y[tile_y].to(torch.float32).reshape([tile_y.block_size, 1])
+        bias_x = x[tile_x].to(torch.float32).view([1, tile_x.block_size])
+        out[tile_y, tile_x] = (acc + bias_y + bias_x).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def half_bias_mm_into(
     a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
 ) -> None:
@@ -448,9 +467,9 @@ class InductorEpilogue:
     name: str
     kernel: helion.Kernel
     # Auxiliary inputs after ``a`` and ``b``, in kernel order: ``"row"`` an
-    # ``(n,)`` BF16 bias, ``"tile"`` an ``(m, n)`` BF16 tensor, ``"mask"`` an
-    # ``(m, n)`` boolean mask, ``"scalar"`` a rank-0 FP32 tensor, ``"row32"``
-    # an ``(n,)`` FP32 row.
+    # ``(n,)`` BF16 bias, ``"column"`` an ``(m,)`` BF16 bias, ``"tile"`` an
+    # ``(m, n)`` BF16 tensor, ``"mask"`` an ``(m, n)`` boolean mask, ``"scalar"``
+    # a rank-0 FP32 tensor, ``"row32"`` an ``(n,)`` FP32 row.
     aux: tuple[str, ...]
     # ``reference(acc, *aux)``: the FP32 result from the FP32 accumulator.
     reference: Callable[..., torch.Tensor]
@@ -468,6 +487,13 @@ class InductorEpilogue:
 
 
 INDUCTOR_EPILOGUES: tuple[InductorEpilogue, ...] = (
+    InductorEpilogue(
+        "vector_bias",
+        vector_bias_mm_into,
+        ("column", "row"),
+        lambda acc, y, x: acc + y.float()[:, None] + x.float()[None, :],
+        r"= tcgen05_chain_step(?:_\d+)* \+ ",
+    ),
     InductorEpilogue(
         "half_bias",
         half_bias_mm_into,
@@ -692,6 +718,7 @@ def inductor_epilogue_args(
         return torch.randn(shape, generator=generator, device=device).to(dtype)
 
     aux_shapes = {
+        "column": ((m,), torch.bfloat16),
         "row": ((n,), torch.bfloat16),
         "tile": ((m, n), torch.bfloat16),
         "mask": ((m, n), torch.bool),

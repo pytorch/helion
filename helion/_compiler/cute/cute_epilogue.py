@@ -4496,6 +4496,27 @@ def _mask_base_from_broadcast(
         ):
             return base
         return None
+    if condition.target in (
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+    ):
+        # Inductor emits bias[tile_y].float().reshape([tile_y, 1]).
+        # A vector with a single inserted axis is the same broadcast as
+        # bias[tile_y].float()[:, None]. A split or flattened tile is not.
+        if len(condition.args) != 2:
+            return None
+        base, shape = condition.args
+        if (
+            isinstance(base, torch.fx.Node)
+            and isinstance(shape, (list, tuple))
+            and len(shape) == 2
+            and type(shape[1 - data_axis]) is int
+            and shape[1 - data_axis] == 1
+            and isinstance(value := base.meta.get("val"), torch.Tensor)
+            and value.ndim == 1
+        ):
+            return base
+        return None
     if condition.target is torch.ops.aten.unsqueeze.default:
         if len(condition.args) != 2:
             return None
