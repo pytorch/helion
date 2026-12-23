@@ -593,9 +593,9 @@ def transposed_pair_tile_orientation(
         for tile_y, tile_x in hl.tile([2048, 2560]):  # 8 x 14 = 112 tiles of
             ...                                       # 256x192: two waves
             tmp1 = in1[tile_r, tile_x]  # b: 96-column half rows per CTA
-        for tile_x, tile_y in hl.tile([2560, 2048]):  # transposed: 10 x 15 =
+        for tile_y, tile_x in hl.tile([2560, 2048]):  # transposed: 10 x 15 =
             ...                                       # 150 tiles of 256x144
-            tmp0 = in0[tile_x, tile_r]  # b.T: 128-row slabs, 256-byte rows
+            tmp0 = in0[tile_y, tile_r]  # b.T: 128-row slabs, 256-byte rows
 
     two waves of 3/4 the work: 1.12. GB300, of cuBLAS in one process: 0.85
     as written (256x192), 1.02 transposed (256x144). A half row of 64-byte
