@@ -18107,45 +18107,6 @@ these labelled lines.
 - Pinned by: none. `test_trial_faults_share_aliases_without_retaining_callables`
   in `test/test_autotuner_rebenchmark.py` checks the weak-reference case.
 
-## torch-compile-freezes-compound-output-hints
-
-- Area: `infer_output_spec` in `helion/_compiler/_dynamo/variables.py`
-  with dynamic inputs on every backend that captures the Helion
-  higher-order operator, including `backend="eager"`. The container
-  path now guards a compound result before
-  using its hint. Calls without a tensor-bearing container still use
-  the old fallback.
-- What is wrong: compile `lambda x: call(x)` with
-  `torch.compile(dynamic=True, fullgraph=True)`, where `call` runs
-  this kernel as `out, count = rows(x, [8])` and returns `out + count`.
-
-  ```python
-  @helion.kernel(static_shapes=False, autotune_effort="none")
-  def rows(x, dims):
-      assert x.size(1) == dims[0]
-      out = torch.empty_like(x)
-      for t in hl.tile(x.size()):
-          out[t] = x[t] + 1
-      return out, x.size(0) + 1
-  ```
-
-  On a B200 with Triton and PyTorch 2.17, a call with a 3-by-8
-  tensor followed by a 4-by-8 tensor of consecutive floats starting
-  at 0 returns 5 at the first element twice with both the eager
-  graph backend and Inductor. The second call should
-  return 6. Capture maps exact input dimensions back to the caller,
-  but keeps the first hint of a compound expression.
-- Since: reproduced at `3e1c3deaf`.
-- Why deferred: adding guards on every such dimension across the
-  non-container path can specialize previously dynamic graphs on each
-  batch size. Keeping these results symbolic requires constructing
-  traceable expressions for the scalar return as well as symbolic
-  tensor strides and sizes across the supported PyTorch versions.
-  See the compatibility findings on PR #5639.
-- Pinned by: none for the non-container form. The container equivalent
-  is in `test_container_and_separate_constant_with_compound_result`
-  in `test/test_torch_compile.py`.
-
 ## torch-compile-loses-the-leaves-of-container-arguments
 
 - Area: `torch.compile` under `aot_eager` or Inductor on backends that

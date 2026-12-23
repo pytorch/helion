@@ -77,7 +77,7 @@ class _ScalarReferenceAnalysis(PythonReferenceAnalysis):
     def trunc_to_int(x: float, dtype: torch.dtype) -> int:
         # The inherited implementation returns a SymPy integer even for a
         # concrete selection; code generation requires a Python scalar.
-        return int(x)
+        return torch.sym_int(x)
 
 
 class GlobalImport(NamedTuple):

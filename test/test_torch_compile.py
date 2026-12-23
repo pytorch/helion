@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import Tensor
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config as inductor_config
 from torch._inductor.codecache import FxGraphCache
 from torch._inductor.codecache import PyCodeCache
@@ -3452,34 +3453,54 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                     )
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
-    @parametrize("ndim", (2, 3))
-    def test_dynamic_shapes_compound_output_exprs(self, ndim):
-        """Compound output sizes and strides must stay symbolic."""
-        if ndim == 3 and not requires_torch_version("2.16"):
-            self.skipTest("make_fx needs pytorch/pytorch#202428 for stride 2*m*n")
+    def test_dynamic_shapes_compound_output_exprs(self):
+        """Compound sizes, strides and scalar results must stay symbolic."""
 
         @helion.kernel(autotune_effort="none", static_shapes=False)
-        def double_2d(x: torch.Tensor) -> torch.Tensor:
-            m, n = x.shape
-            out = x.new_empty((m, 2 * n))
-            for i, j in hl.tile(out.shape):
-                out[i, j] = x[i, j.index % n]
-            return out
-
-        @helion.kernel(autotune_effort="none", static_shapes=False)
-        def double_3d(x: torch.Tensor) -> torch.Tensor:
+        def resize(
+            x: torch.Tensor,
+        ) -> tuple[torch.Tensor, int, float, int, int, int, int]:
             b, m, n = x.shape
-            out = x.new_empty((b, m, 2 * n))
+            out = x.new_empty((b, m // 2, 2 * n))
             for k, i, j in hl.tile(out.shape):
                 out[k, i, j] = x[k, i, j.index % n]
-            return out
+            return (
+                out,
+                (b - n) % 3 + 1,
+                round(b / 3, 1),
+                round(n / 3),
+                math.floor(n / 3),
+                math.ceil(n / 3),
+                math.trunc(-n / 3),
+            )
 
         torch._dynamo.reset()
-        kernel = double_2d if ndim == 2 else double_3d
-        fn = torch.compile(lambda x: kernel(x) + 1.0, fullgraph=True, dynamic=True)
-        for shape in ((4, 8, 12), (6, 10, 16)):
-            x = torch.randn(shape[-ndim:], device=DEVICE)
-            torch.testing.assert_close(fn(x), torch.cat([x, x], dim=-1) + 1.0)
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            fn = torch.compile(
+                lambda x: resize(x[:, 1:, :] * 2),
+                backend=counter,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for b, m, n in ((3, 7, 13), (5, 9, 17)):
+                x = torch.randn((b, m + 1, n), device=DEVICE)
+                rows = x[:, 1 : 1 + m // 2, :] * 2
+                expected = torch.cat([rows, rows], dim=-1)
+                torch.testing.assert_close(
+                    fn(x),
+                    (
+                        expected,
+                        (b - n) % 3 + 1,
+                        round(b / 3, 1),
+                        round(n / 3),
+                        n // 3,
+                        (n + 2) // 3,
+                        -(n // 3),
+                    ),
+                    check_stride=True,
+                )
+        self.assertEqual(counter.frame_count, 1)
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_specialize(self):
@@ -5269,10 +5290,12 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
             result, count = rows(([x[1:]],))
             return result + count
 
-        compiled = torch.compile(call, fullgraph=True, dynamic=True, backend="eager")
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(call, fullgraph=True, dynamic=True, backend=counter)
         for n in (8, 9):
             x = torch.randn(n, device=DEVICE)
             torch.testing.assert_close(compiled(x), x[1:] + 1 + n)
+        self.assertEqual(counter.frame_count, 1)
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_nested_container_tracks_explicit_stride(self):
