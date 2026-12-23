@@ -60,6 +60,7 @@ from .._compat import requires_torch_version
 from .._compat import shape_env_size_hint
 from .._compat import supports_torch_compile_fusion
 from .._compat import target_device_capability
+from .._compat import xpu_model
 from .._compile_time import measure
 from .._compiler.ast_extension import unparse
 from .._compiler.autotuner_heuristics import compiler_promotion_specialization_key
@@ -2851,10 +2852,9 @@ def _device_specialization_key(
 
     `_find_device` intentionally searches tensors and bare `torch.device`
     objects inside supported containers to match binding device selection.
-    Capability splits mixed-sm cache entries. Exact hardware identity is added
-    only when an active compiler heuristic uses it to gate default promotion.
-    Device index remains excluded so otherwise-compatible devices share bound
-    kernels, matching prior behavior.
+    CUDA capability and targets used by compiler promotion heuristics
+    split entries. On XPU the model also sets the minimum dot tile even
+    with heuristics disabled. Compatible devices can share a binding.
     """
     try:
         device = _canonicalize_argument_device(_find_device(tuple(args)))
@@ -2865,7 +2865,14 @@ def _device_specialization_key(
         if compiler_heuristics_enabled
         else ()
     )
-    return device.type, target_device_capability(device), promotion_key
+    device_type = device.type
+    if device_type == "xpu":
+        # The Intel backend selects its minimum dot tile from the device
+        # properties. The fast key already includes the resolved ordinal,
+        # but a new ordinal can still hit an old binding on the slow path.
+        model, product = xpu_model(device)
+        promotion_key = (("xpu_model", model), ("xpu_product", product), *promotion_key)
+    return device_type, target_device_capability(device), promotion_key
 
 
 @dataclasses.dataclass
@@ -4835,8 +4842,9 @@ class Kernel(Generic[_R]):
         it reads: every per-argument component of ``_base_specialization_key``
         derives from the exact metadata/values the prefix records, and the
         alias partition, custom key and ``is_distributed`` are in it.  Its
-        device component comes from the first device-bearing argument, which
-        the prefix pins for flat arguments, except an index-less accelerator
+        device component comes from the first device-bearing argument
+        and each XPU tensor's model. The prefix pins the devices of flat
+        arguments, except an index-less accelerator
         ``torch.device`` resolving against the *current* device (such calls
         never get here).  The prefix sorts dict entries, so with container
         arguments a miss memoizes only when every reachable device is one
@@ -9201,6 +9209,35 @@ def _hashable_dims(dims: Sequence[int | torch.SymInt]) -> tuple[Hashable, ...]:
     return tuple(_hashable_dim(s) for s in dims)
 
 
+_native_device = torch._C.TensorBase.__dict__["device"].__get__
+
+
+def _with_xpu_model(tensor: torch.Tensor, key: Hashable) -> Hashable:
+    """A dot reads its operand's model even if a CPU tensor provides the
+    shape or a callable supplies the operand from its closure. Add that
+    fact only where we already key a tensor. In particular, don't visit
+    a constexpr payload or invoke a device override on a captured tensor.
+    """
+    if type(tensor) is FakeTensor:
+        device = tensor.fake_device
+    elif torch.version.xpu is not None:
+        with torch._C.DisableTorchFunction():
+            if _dispatch_keys(tensor).has(_PYTHON_DISPATCH_KEY):
+                # A subclass can route even the native device getter
+                # through __torch_dispatch__. Its storage has a physical
+                # device even when it is a wrapper with no data pointer.
+                if not torch._C._has_storage(tensor):
+                    return key
+                device = _untyped_storage(tensor).device
+            else:
+                device = _native_device(tensor)
+    else:
+        return key
+    if device.type == "xpu":
+        return key, ("xpu_model", xpu_model(device))
+    return key
+
+
 def _concrete_tensor_key(fn: Kernel, obj: torch.Tensor) -> Hashable:
     # Fast extractor for plain ``torch.Tensor`` / ``torch.nn.Parameter``:
     # exact-type dispatch guarantees concrete int sizes/strides, so
@@ -9211,7 +9248,9 @@ def _concrete_tensor_key(fn: Kernel, obj: torch.Tensor) -> Hashable:
     si = getattr(obj, "_dynamo_static_indices", None)
     static_indices = frozenset(si) if si is not None else _EMPTY_FROZENSET
     if fn.settings.static_shapes:
-        return (obj.dtype, obj.size(), obj.stride(), static_indices)
+        return _with_xpu_model(
+            obj, (obj.dtype, obj.size(), obj.stride(), static_indices)
+        )
     return _dynamic_tensor_key(fn, obj, static_indices)
 
 
@@ -9219,11 +9258,14 @@ def _tensor_key(fn: Kernel, obj: torch.Tensor) -> Hashable:
     si = getattr(obj, "_dynamo_static_indices", None)
     static_indices = frozenset(si) if si is not None else _EMPTY_FROZENSET
     if fn.settings.static_shapes:
-        return (
-            obj.dtype,
-            _hashable_dims(obj.size()),
-            _hashable_dims(obj.stride()),
-            static_indices,
+        return _with_xpu_model(
+            obj,
+            (
+                obj.dtype,
+                _hashable_dims(obj.size()),
+                _hashable_dims(obj.stride()),
+                static_indices,
+            ),
         )
     return _dynamic_tensor_key(fn, obj, static_indices)
 
@@ -9235,7 +9277,7 @@ def _dynamic_tensor_key(
     bucketed = _bucketed_size(obj)
     if dtype is torch.int64:
         # Tensor dimensions and total storage already fit signed Int64.
-        return (obj.dtype, bucketed, static_indices)
+        return _with_xpu_model(obj, (obj.dtype, bucketed, static_indices))
     limit = None if dtype is None else torch.iinfo(dtype).max
     width = _dynamic_tensor_width_key(
         obj,
@@ -9248,7 +9290,7 @@ def _dynamic_tensor_key(
             and get_backend_class(fn.settings.backend).indexes_strided_inputs
         ),
     )
-    return obj.dtype, bucketed, width, static_indices
+    return _with_xpu_model(obj, (obj.dtype, bucketed, width, static_indices))
 
 
 def _sequence_key(fn: Kernel, obj: Sequence) -> Hashable:

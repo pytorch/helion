@@ -17723,37 +17723,38 @@ these labelled lines.
 
 ## xpu-bound-kernel-reuses-another-models-dot-minimum
 
-- Area: the in-memory bound-kernel cache on XPU.
-  `_device_specialization_key` in `helion/runtime/kernel.py` keys
-  `device.type`, CUDA capability, and the promotion key. Capability is
-  `None` for every non-CUDA device, and the device index is not in the
-  key.
-- What is wrong: the second bind of one kernel on a different XPU model
-  reuses the first bind, including the `min_dot_size` taken from the
-  first device's properties. Identical models have the same properties,
-  so the minimum matches. A floor that is too small allows a tile the
-  other model's `min_dot_size` rejects. Stock Triton's frontend asserts
-  at compile time that a dot's extents are at least that minimum, so
-  an undersized tile should fail the compile rather than return a wrong
-  value. That was read from the stock frontend; the Intel Triton fork
-  was not installed, and it was not run on an XPU. A floor that is too
-  large raises a smaller tile to that floor
-  (`BlockSizeSpec.update_min`), so that model never runs the smaller
-  tile. Before "[compiler] Pass the device to
-  torch.xpu.get_device_properties in _min_dot_size", `_min_dot_size`
-  read the current XPU's properties. With cold caches, two models whose
-  minima differ, and `xpu:1` current, binding a static-shape matmul on
-  `xpu:0` and then on `xpu:1` with the same shapes, strides and dtypes
-  made the second bind right: the first bind stored `xpu:1`'s
-  properties and the reuse handed them back. With `xpu:0` current for
-  the first bind, the second bind on `xpu:1` is wrong on main as well.
-- Since: on main when the entry was added. The properties read is what
-  "[compiler] Pass the device to torch.xpu.get_device_properties in
-  _min_dot_size" corrects.
-- Why deferred: the fix covers the in-memory bound-kernel key, the fast
-  dispatch key, and the per-model extractor schemas, as in "[compiler]
-  Key the in-memory bound-kernel cache on the XPU hardware name".
-- Pinned by: none.
+- Area: input tensor subclasses whose reported XPU differs from their
+  native or storage device, behind another device-bearing argument.
+  Ordinary XPU tensors and fake tensors key the model per operand.
+- What is wrong: with a leading CPU shape tensor, the base signature of
+  a static matmul can still be the same for two wrapper tensors with CPU
+  storage that report different XPU devices. The trace reads
+  `tensor.device` to build each fake input. The key avoids running a
+  custom device getter, so the second call can reuse the first model's
+  minimum dot tile.
+
+  Reproduced on CPU with the simulated Intel compiler from
+  `test_xpu_binding_keeps_dot_minimum_by_model`. Use the same matmul
+  with a leading `torch.empty(256)` and two (256, 256) float16
+  `torch.Tensor._make_wrapper_subclass` operands on CPU. Define a
+  `device` property returning `torch.device("xpu", index)` and a
+  `__torch_dispatch__` that also returns this device for
+  `torch.ops.prim.device.default`. Bind with both operands reporting
+  index 0, then index 1. The second binding still takes an 8-row
+  minimum while a fresh binding takes 16. This is a binding result,
+  with no kernel launched. A wrapper using only `dispatch_device=True`
+  without the property hit a fake tensor assertion on PyTorch 2.17.
+- Since: the same 8 versus 16 result reproduced on `648e44022`.
+- Why deferred: reading the reported device when constructing a key can
+  run arbitrary code, including on an unused closure cell. Even the
+  native getter can invoke Python dispatch. Correct reuse requires
+  recording which device reads the trace actually made and replaying
+  them with the same controls on caller code as the binding. Disabling
+  reuse for every wrapped operand would also affect tensor subclasses
+  that report their native device and compile successfully today.
+- Pinned by: none for a wrapper reporting a different device.
+  `test_xpu_tensor_subclass_keys_do_not_invoke_device_overrides`
+  covers the physical device and the no-callback requirement.
 
 ## tileir-scan-of-a-matrix-product
 
