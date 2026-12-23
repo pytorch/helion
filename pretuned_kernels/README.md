@@ -72,6 +72,8 @@ pretuned_kernels/
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── matmul_cute/                      # GB300 BF16 matrix multiplication from examples/matmul.py
 ├── bmm_cute/                         # GB300 BF16 batch matrix multiplication from examples/bmm.py
+├── addmm_cute/                       # GB300 BF16 matrix multiplication with a residual
+├── baddbmm_cute/                     # GB300 BF16 batched matrix multiplication with a residual
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -150,6 +152,8 @@ discovery files.
 | `bf16_kv_prefill_attention_cute` | Prefill chunks of 4096 rows of one sequence over a BF16 KV pool in the batched-sequence layout (32 q / 2 kv heads, D 128): a sliding layer (window 2048 over a 6143-row ring) at kv_end 4096 and 8192, a global layer (a 16384-row history) at kv_end 4096, 8192 and 16384 (RTX 50-series CuTe only) | PyTorch SDPA (flash or memory-efficient with the bottom-right causal mask where the mask is causal only, memory-efficient with a boolean mask built once where the window cuts keys) + compiled flex attention, over the visible keys gathered once outside the timed region, each checked against the fp32 reference |
 | `matmul_cute` | Four [GB300 BF16 dense products](matmul_cute/matmul_cute.py), including a transposed right input | PyTorch, Inductor and Quack when installed |
 | `bmm_cute` | Four [GB300 BF16 batched products](bmm_cute/bmm_cute.py), including both 16-way layouts | PyTorch, Inductor and Quack when installed |
+| `addmm_cute` | [GB300 BF16 addmm](addmm_cute/addmm_cute.py) at 4096 × 4096 × 4096 with a full residual, contiguous or transposed right input | PyTorch, Inductor and Quack when installed |
+| `baddbmm_cute` | [GB300 batched addmm](baddbmm_cute/baddbmm_cute.py) with 16 BF16 products at widths 1024 and 2048, rounding once after the residual | PyTorch, Inductor and Quack when installed |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |

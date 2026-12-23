@@ -55,6 +55,8 @@ KERNELS = [
     "softmax",
     "bmm_cute",
     "matmul_cute",
+    "addmm_cute",
+    "baddbmm_cute",
     "scaled_mm",
     "scale_mm_cute",
     "nvfp4_gemv",
