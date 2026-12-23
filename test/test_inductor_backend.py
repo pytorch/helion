@@ -2301,21 +2301,30 @@ class TestInductorCute(InductorBackendTestCase):
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.skipTest("requires Blackwell matrix reduction scheduling")
 
-        def fn(a, b):
-            y = a @ b
-            return y, y.float().sum(-1)
-
         # Exact integer products. Changing the reduction order preserves
         # the sum, and a missing partial or a transposed store changes it.
-        for m, n in ((4096, 1024), (8192, 512)):
-            with self.subTest(m=m, n=n):
+        def check(m, n, dim, op, keepdim):
+            with self.subTest(m=m, n=n, dim=dim, op=op, keepdim=keepdim):
+
+                def fn(a, b):
+                    y = a @ b
+                    return y, op(y.float(), dim, keepdim=keepdim)
+
                 a = torch.randint(-1, 2, (m, 64), dtype=torch.bfloat16, device=DEVICE)
                 b = torch.randint(-1, 2, (64, n), dtype=a.dtype, device=DEVICE)
                 sources = self.compile(
                     fn, a, b, backend="cute", expected=fn(a, b), tol=0
                 )
-                self.assertIn("torch.sum(", sources[0])
+                self.assertIn(f"torch.{op.__name__}(", sources[0])
                 self.assertEqual(len(sources), 2)
+
+        check(4096, 1024, 1, torch.sum, False)
+        check(4096, 1024, 0, torch.sum, False)
+        check(4160, 1024, 0, torch.sum, True)
+        check(8064, 1024, 0, torch.sum, False)
+        check(8192, 512, 1, torch.sum, False)
+        check(256, 16384, 0, torch.amax, True)
+        check(4096, 1024, 1, torch.sum, True)
 
     @pytest.mark.slow
     @needs_native_matmul

@@ -369,6 +369,7 @@ class MatmulReduction:
 
     source: str
     output: ComputedBuffer
+    axis: str
 
     @property
     def partials(self) -> str:
@@ -379,6 +380,15 @@ class MatmulReduction:
         kind = self.output.get_reduction_type()
         assert kind is not None
         return REDUCTION_FUNCTIONS[kind]
+
+    @property
+    def per_cta(self) -> bool:
+        # With two CTAs on M, write two sums of 128 rows instead of
+        # exchanging the accumulator to write one sum of 256. Each group
+        # needs 128 valid rows, even at the end of the matrix.
+        assert isinstance(self.output.data, Reduction)
+        rows = math.prod(int(d) for d in self.output.data.reduction_ranges)
+        return self.axis == "y" and self.function == "sum" and rows % 128 == 0
 
 
 @dataclass(frozen=True)
@@ -1126,9 +1136,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # and the autotuner must find lanes and vectors along a dim that is not.
         matmul = self.is_native_matmul
         outer = (
-            self.fold is None
-            and self.inside_reduction
-            and self.reads_strided_rdim(self.features)
+            self.fold.axis == "y"
+            if self.fold is not None
+            else self.inside_reduction and self.reads_strided_rdim(self.features)
         )
         self.swap_dot_inputs = False
         order = (
@@ -1145,7 +1155,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #         ...
             #         out0[tile_y, tile_x] = acc.to(torch.bfloat16)
             row, col = self.dot_axes()
-            self.swap_dot_inputs = self.transpose_shared_rhs(col)
+            # Keep the matrix in output order for both sums. A sum
+            # along M reads the tile as a column reduction. Inductor
+            # places the reduced range on x, so its other range y
+            # becomes the columns for a column sum. In that case a dot
+            # whose rows run on y needs its operands exchanged.
+            self.swap_dot_inputs = (
+                row == self.epilogue.axis
+                if self.epilogue is not None
+                else self.transpose_shared_rhs(col)
+            )
             if self.swap_dot_inputs:
                 row, col = col, row
             roots["y"], roots["x"] = roots[row], roots[col]
@@ -2870,9 +2889,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # Register both tunable block sizes in loop
             # order so that block_sizes still reads [M, N, K].
             m, n = (self.extents[axis] for axis in self.outer_axes)
-            code.writeline(f"block_y = hl.register_block_size({m})")
+            # The last tile of 8064 rows has only one group of 128.
+            # Allowing block_y=256 would write ws[63] past its 63 rows.
+            # The tuner uses powers of two, so bound it by the largest
+            # power of two dividing M when the store indexes groups.
+            y_range = f"128, {int(m) & -int(m)}" if self.epilogue.per_cta else str(m)
+            group = "128" if self.epilogue.per_cta else "block_y"
+            code.writeline(f"block_y = hl.register_block_size({y_range})")
             code.writeline(f"block_x = hl.register_block_size({n})")
-            workspace_shape = f"{m}, helion.cdiv({n}, block_x)"
+            workspace_shape = (
+                f"helion.cdiv({m}, {group}), {n}"
+                if self.epilogue.axis == "y"
+                else f"{m}, helion.cdiv({n}, block_x)"
+            )
             code.writeline(
                 f"ws = torch.empty([{workspace_shape}], "
                 "dtype=torch.float32, device=in0.device)"
@@ -3260,11 +3289,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         buffer = V.graph.get_buffer(name)
         if self.fold is not None and self.fold.source == name:
             arg = self.tensor_arg(buffer)
+            subscript = ":, tile_x" if self.fold.axis == "y" else "tile_x, :"
             return self.cse.generate(
                 self.loads,
-                f"{arg.ref}[tile_x, :]",
+                f"{arg.ref}[{subscript}]",
                 dtype=torch.float32,
-                shape=self.value_shape(["x", "r0_"]),
+                shape=self.value_shape(
+                    ["r0_", "x"] if self.fold.axis == "y" else ["x", "r0_"]
+                ),
             )
         index = self.tile_index(index)
         axes = self.index_axes(index)
@@ -3510,13 +3542,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         rounded: CSEVariable,
         dtype: torch.dtype,
     ) -> None:
+        if epilogue.per_cta:
+            code.writeline("parts = tile_y.block_size // 128")
+            code.writeline(
+                "ws[tile_y.begin // 128 + hl.arange(0, parts), tile_x] = "
+                f"torch.{epilogue.function}({rounded}.view(parts, 128, tile_x), 1)"
+            )
+            return
         total = reduce_call(
             epilogue.function,
             rounded,
-            TILE_NAMES["x"],
+            TILE_NAMES[epilogue.axis],
             upcast_compute_type(dtype),
         )
-        code.writeline(f"ws[tile_y, tile_x.id] = {total}")
+        indices = "tile_y.id, tile_x" if epilogue.axis == "y" else "tile_y, tile_x.id"
+        code.writeline(f"ws[{indices}] = {total}")
 
     def rounded_store_value(
         self, buffer: IndentedBuffer, value: CSEVariable, dtype: torch.dtype
