@@ -210,10 +210,10 @@ def plan_reduced_tile_axes(
     (``masked`` when the stride is not a power of two).
     """
     from ..cute.execution_plans import CuTeGridExecutionPlan
-    from ..cute.loop_nesting import tile_loop_paths
     from ..device_ir import RootGraphInfo
     from ..host_function import HostFunction
     from ..inductor_lowering import ReductionLowering
+    from ..loop_nesting import tile_loop_paths
     from ..reduction_strategy import ReductionStrategy
 
     device_ir = HostFunction.current().device_ir

@@ -13,9 +13,11 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.metal.thread_counts import launch_threads
 from helion._compiler.metal.thread_counts import serialize_auto_threads
 from helion._compiler.metal.thread_counts import shrink_tile_threads
+from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal_codegen import launch_dims
 import helion.language as hl
@@ -132,7 +134,8 @@ class TestThreadCounts(unittest.TestCase):
     def test_launch_matches_codegen(self) -> None:
         """``launch_threads`` over the kernel's loops (the grid's M and N,
         then K) gives the threadgroup codegen plans, for explicit and auto
-        counts, nested counts kept as given, and counts past their block."""
+        counts, nested counts that fit 1024 threads, and counts past their
+        block."""
         x = torch.randn(256, 128, dtype=torch.float16)
         y = torch.randn(128, 256, dtype=torch.float16)
         bound = matmul.bind((x, y))
@@ -277,6 +280,123 @@ class TestThreadCounts(unittest.TestCase):
                     )
                 )
                 self.assertEqual(launch_dims(code), (64, 2, 1))
+
+    def test_nested_explicit_counts_fit_enclosing_loops(self) -> None:
+        """A nested loop's explicit counts shrink to what the loops around it
+        leave of 1024 threads, and stay when they fit."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def three_loops(x: torch.Tensor) -> torch.Tensor:
+            a, b, c = x.size()
+            out = torch.empty_like(x)
+            for tile_a in hl.tile(a):
+                for tile_b in hl.tile(b):
+                    for tile_c in hl.tile(c):
+                        out[tile_a, tile_b, tile_c] = x[tile_a, tile_b, tile_c] + 1
+            return out
+
+        softmax = helion.kernel(
+            import_example("softmax").softmax_two_pass.fn,
+            backend="metal",
+            static_shapes=True,
+        ).bind((torch.randn(4096, 256, dtype=torch.float16),))
+        nest = three_loops.bind((torch.randn(64, 64, 64),))
+        for bound, blocks, threads, warps, launch in (
+            (softmax, [256, 32], [512, 256], 4, (8, 128, 1)),
+            (softmax, [256, 32], [512, 8], 4, (8, 128, 1)),
+            # The innermost loop is planned before the one around it.
+            (nest, [16, 16, 16], [16, 16, 16], 32, (16, 16, 4)),
+            (nest, [64, 16, 2], [0, 16, 2], 4, (64, 16, 1)),
+            (nest, [8, 8, 8], [8, 8, 8], 32, (8, 8, 8)),
+        ):
+            with self.subTest(blocks=blocks, threads=threads):
+                config = helion.Config(
+                    block_sizes=blocks, num_threads=threads, num_warps=warps
+                )
+                self.assertEqual(launch_dims(bound.to_code(config)), launch)
+
+    def test_nests_sharing_blocks_in_opposite_orders(self) -> None:
+        """Two nests over the same registered block sizes, each loop around the
+        other, are planned and fit the threadgroup together."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def swapped_nests(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            m, n = x.size()
+            out1, out2 = torch.empty_like(x), torch.empty_like(x)
+            block_m = hl.register_block_size(m)
+            block_n = hl.register_block_size(n)
+            for _ in hl.grid(1):
+                for tile_m in hl.tile(m, block_size=block_m):
+                    for tile_n in hl.tile(n, block_size=block_n):
+                        out1[tile_m, tile_n] = x[tile_m, tile_n] + 1
+                for tile_n in hl.tile(n, block_size=block_n):
+                    for tile_m in hl.tile(m, block_size=block_m):
+                        out2[tile_m, tile_n] = x[tile_m, tile_n] * 2
+            return out1, out2
+
+        # The launch takes each axis's widest: 16 of 16 x 8 and 8 x 16.  Of
+        # 32 x 64, the second loop planned shrinks to 32 beside the first.
+        bound = swapped_nests.bind((torch.randn(128, 64),))
+        for blocks, launch in (([16, 8], (16, 16, 1)), ([32, 64], (32, 32, 1))):
+            with self.subTest(blocks=blocks):
+                config = helion.Config(
+                    block_sizes=blocks, num_threads=blocks, num_warps=32
+                )
+                self.assertEqual(launch_dims(bound.to_code(config)), launch)
+
+    def test_nested_counts_read_from_planned_threads(self) -> None:
+        """A loop is fitted to the threads the plan launches, not the counts
+        the config asks for: a literal tile the planner caps and a grid axis
+        no statement reads leave a launch that fits as it is."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def literal_tile(x: torch.Tensor) -> torch.Tensor:
+            m, k, n = x.size()
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                for tile_k, tile_n in hl.tile([k, n], block_size=[64, None]):
+                    out[tile_m, tile_k, tile_n] = x[tile_m, tile_k, tile_n] + 1
+            return out
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def unread_axis(x: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            for tile_m, _ in hl.tile([m, 64]):
+                for tile_n in hl.tile(n):
+                    out[tile_m, tile_n] = x[tile_m, tile_n] + 1
+            return out
+
+        code = literal_tile.bind((torch.randn(128, 128, 64),)).to_code(
+            helion.Config(block_sizes=[64, 16], num_threads=[64, 16], num_warps=32)
+        )
+        self.assertEqual(launch_dims(code), (64, 16, 1))
+        code = unread_axis.bind((torch.randn(128, 64),)).to_code(
+            helion.Config(
+                block_sizes=[16, 64, 32], num_threads=[16, 64, 32], num_warps=32
+            )
+        )
+        self.assertEqual(launch_dims(code), (16, 32, 1))
+
+    def test_sibling_loops_over_threadgroup_refused(self) -> None:
+        """Sibling loops of 32 x 16 and 16 x 64 threads each fit, but share a
+        32 x 64 launch: refused at codegen, not when Metal launches it."""
+
+        @helion.kernel(backend="metal", static_shapes=True)
+        def siblings(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            m, a, b = x.shape
+            out1, out2 = torch.empty_like(x), torch.empty_like(x)
+            for tile_m in hl.tile(m, block_size=1):
+                for tile_a, tile_b in hl.tile([a, b]):
+                    out1[tile_m, tile_a, tile_b] = x[tile_m, tile_a, tile_b] + 1
+                for tile_a, tile_b in hl.tile([a, b]):
+                    out2[tile_m, tile_a, tile_b] = x[tile_m, tile_a, tile_b] * 2
+            return out1, out2
+
+        blocks = [32, 16, 16, 64]
+        config = helion.Config(block_sizes=blocks, num_threads=blocks, num_warps=32)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "more than 1024 threads"):
+            siblings.bind((torch.randn(1, 32, 64),)).to_code(config)
 
 
 if __name__ == "__main__":
