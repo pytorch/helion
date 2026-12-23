@@ -1792,6 +1792,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     or candidate.operands.lhs.matrix_major == "col"
                 )
             )
+            config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)
             config_spec.tcgen05.row_reduction_aux_rides_required = any(
                 bool(sink.chain.auxiliary_tensor_loads) for sink in col_sinks_for_mma
             )

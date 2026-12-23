@@ -347,6 +347,29 @@ def mm_rowsum_into_its_own_partials(
     return out, part
 
 
+@pytest.mark.parametrize("n,k,tile_n", [(4096, 1024, 0), (2112, 7168, 240)])
+def test_row_partials_exclude_paired_m_subtiles(n: int, k: int, tile_n: int) -> None:
+    x = torch.empty(4096, k, dtype=torch.bfloat16)
+    wt = torch.empty(n, k, dtype=torch.bfloat16)
+    bound = mm_rowsum_into_its_own_partials._bind_isolated((x, wt.T))
+    spec = bound.config_spec
+    # The kernel registers the N block first, so block_sizes is [N, M, K].
+    seeds = spec.compiler_seed_configs
+    assert all(seed["block_sizes"][1] != 512 for seed in seeds)
+    config = next(
+        dict(seed.config)
+        for seed in seeds
+        if seed["block_sizes"] == [256, 256, 64]
+        and seed.get("tcgen05_tile_n", 0) == tile_n
+        and (tile_n != 0 or seed.get("tcgen05_persistence_model") == "clc_persistent")
+    )
+    config["block_sizes"] = [256, 512, 64]
+    spec.normalize(config, _fix_invalid=True)
+    assert config["block_sizes"] == [256, 256, 64]
+    assert config.get("tcgen05_tile_n", 0) == tile_n
+    assert "tcgen05_red_" in bound.to_code(helion.Config(**config))
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def mm_rowsum_into_power_of_two_partials(
     x: torch.Tensor, w: torch.Tensor
