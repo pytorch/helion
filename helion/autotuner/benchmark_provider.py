@@ -732,6 +732,60 @@ def _first_line(error: BaseException, limit: int = 240) -> str:
     return first if len(first) <= limit else first[: limit - 3] + "..."
 
 
+def _concise_failure_reason(
+    error: BaseException | str | None, limit: int = 160
+) -> str | None:
+    if error is None:
+        return None
+    if isinstance(error, BaseException):
+        exc_name: str | None = type(error).__name__
+        text = runtime_error_message(error).strip()
+    else:
+        exc_name = None
+        text = error.strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        summary = ""
+    elif lines[0].startswith(("Traceback (most recent call last):", "at ")):
+        summary = lines[-1]
+    else:
+        summary = lines[0]
+        for line in lines[1:]:
+            if len(summary) >= 80 or line.startswith(("Traceback ", "File ", "at ")):
+                break
+            summary = f"{summary} {line}"
+    if exc_name is not None:
+        if not summary:
+            summary = exc_name
+        elif summary != exc_name and not summary.startswith(f"{exc_name}: "):
+            summary = f"{exc_name}: {summary}"
+    if not summary:
+        return None
+    return summary if len(summary) <= limit else summary[: limit - 3] + "..."
+
+
+def _first_failure_reason(
+    row: Sequence[BenchmarkResult],
+    status: Literal["ok", "error", "timeout"],
+) -> str | None:
+    if status == "ok":
+        return None
+    if status == "timeout":
+        for result in row:
+            if result.status == "timeout" and result.failure_reason is not None:
+                return result.failure_reason
+    for result in row:
+        if result.status == "accuracy_error" and result.failure_reason is not None:
+            return result.failure_reason
+    for result in row:
+        if (
+            result.status not in ("ok", "skipped", "filtered", "deduplicated")
+            and result.failure_reason is not None
+        ):
+            return result.failure_reason
+    return None
+
+
 def _unmeasured_config_values(
     measured: set[tuple[str, object]],
     failures: Mapping[tuple[str, object], tuple[int, str]],
@@ -773,6 +827,7 @@ class BenchmarkResult(NamedTuple):
     # Per-result evidence survives later measurements of normalized aliases.
     per_shape: tuple[float, ...] = ()
     per_shape_statuses: tuple[str, ...] = ()
+    failure_reason: str | None = None
 
 
 # Private per-finalist argument copies are only taken when they leave most of
@@ -1409,6 +1464,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # ``worker_kernel_timer_available``'s answer, once asked.
         self._worker_kernel_timer: bool | None = None
         self._last_benchmark_failure_status: Literal["error", "timeout"] | None = None
+        self._last_benchmark_failure_error: BaseException | str | None = None
         self._no_viable_config_error: Exception | None = None
         # Configs of the batch in progress whose compile has started; read by
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
@@ -1495,9 +1551,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         or ``"bitwise"`` when explicit zero tolerances ask for exact bytes."""
         return effective_fp8_accuracy(self.settings)
 
-    def _record_accuracy_failure(self, config: Config) -> None:
+    def _record_accuracy_failure(
+        self, config: Config, message: str | None = None
+    ) -> None:
         self._autotune_metrics.num_accuracy_failures += 1
         self._accuracy_failure_config_ids.append(id(config))
+        if message is not None:
+            self._last_benchmark_failure_error = message
 
     def has_measured_source_hash(self, source_hash: str) -> bool:
         result = self._effective_source_results.get(source_hash)
@@ -1717,6 +1777,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._compile_failure_config_ids.append(id(config))
         if error is None:
             return
+        self._last_benchmark_failure_error = error
         pairs = _categorical_config_values(config)
         if not pairs:
             return
@@ -1766,8 +1827,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self,
         config: Config,
         status: Literal["error", "timeout"],
+        error: BaseException | str | None = None,
     ) -> None:
         self._last_benchmark_failure_status = status
+        if error is not None:
+            self._last_benchmark_failure_error = error
         self._autotune_metrics.num_worker_failures += 1
         self._worker_failure_config_ids.append(id(config))
 
@@ -4032,6 +4096,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             fp8_accuracy=self._fp8_accuracy,
                         )
         except AssertionError as e:
+            self._last_benchmark_failure_error = e
             if not self.settings.autotune_ignore_errors:
                 self.log.warning(
                     f"Skipping config with accuracy mismatch: {config!r}\n{e!s}\nUse HELION_AUTOTUNE_ACCURACY_CHECK=0 to disable this check.\n"
@@ -4601,7 +4666,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         # user tunable on a backend that renders it in the
                         # parent (a compiled config does not fail here).
                         self._render_fork_only_failures = 0
-                    results[i] = results[i]._replace(completed_at=time.perf_counter())
+                    results[i] = results[i]._replace(
+                        completed_at=time.perf_counter(),
+                        failure_reason=_concise_failure_reason(e),
+                    )
                     no_viable_config = (
                         not compiled
                         and i == len(all_configs) - 1
@@ -4832,6 +4900,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 status: Literal["error", "timeout", "peer_compilation_fail"] = (
                     "timeout" if reason == "timeout" else "error"
                 )
+                failure_reason: str | None = None
                 if is_working:
                     status = "peer_compilation_fail"
                 elif futures is not None:
@@ -4839,7 +4908,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     # again here; count it as the benchmark path counts the
                     # configs it cannot compile or run, a compile past the
                     # deadline included (``_record_compile_timeout``).
-                    self._record_compile_failure(config, futures[index].failure_error())
+                    failure_error = futures[index].failure_error()
+                    self._record_compile_failure(config, failure_error)
+                    failure_reason = _concise_failure_reason(failure_error)
                 results[result_index] = BenchmarkResult(
                     config=config,
                     fn=fns[index],
@@ -4847,6 +4918,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     status=status,
                     compile_time=compile_time,
                     completed_at=time.perf_counter(),
+                    failure_reason=failure_reason,
                 )
                 record_final_result(result_index, config_id, compile_time)
                 if source_hash is not None:
@@ -4921,6 +4993,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     continue
                 record_started_result(result_index, config_id, compile_time)
                 self._last_benchmark_failure_status = None
+                self._last_benchmark_failure_error = None
                 accuracy_failure_count = len(self._accuracy_failure_config_ids)
                 compiler_seed_source = self._is_compiler_seed_config(config) or (
                     source_hash is not None
@@ -4987,6 +5060,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     status=status,
                     compile_time=compile_time,
                     completed_at=time.perf_counter(),
+                    failure_reason=(
+                        None
+                        if status == "ok"
+                        else _concise_failure_reason(self._last_benchmark_failure_error)
+                    ),
                 )
                 # Keep the actual terminal outcome even when a later source
                 # alias repairs this candidate. The repair is logged as a
@@ -5197,7 +5275,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "it, and this search reads its candidates from the CUDA "
                 "activity trace"
             )
-            self._record_worker_failure(config, "error")
+            self._record_worker_failure(
+                config,
+                "error",
+                "benchmark worker cannot time config for CUDA activity trace",
+            )
             return inf
 
         if self._benchmark_prelude is not None:
@@ -5208,7 +5290,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"No reading of {config!r}: the benchmark worker cannot time "
                 "it, and this search times its candidates behind a prelude"
             )
-            self._record_worker_failure(config, "error")
+            self._record_worker_failure(
+                config,
+                "error",
+                "benchmark worker cannot time config behind prelude",
+            )
             self._prelude_failures += 1
             return inf
 
@@ -5484,7 +5570,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self.log.warning(
                 f"Input-bank memory budget exceeded for {config!r}: {error}"
             )
-            self._record_worker_failure(config, "error")
+            self._record_worker_failure(config, "error", error)
             return inf
         except InputBankError:
             raise
@@ -5503,6 +5589,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self._record_worker_failure(
                 config,
                 "timeout" if isinstance(e, BenchmarkTimeout) else "error",
+                e,
             )
             return inf
         except KernelTraceUnreadable as e:
@@ -5511,13 +5598,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # job failed in the worker (an event reading would sit on
             # another scale than the readings it is compared with).
             self.log.warning(f"No reading of {config!r}: {runtime_error_message(e)}")
-            self._record_worker_failure(config, "error")
+            self._record_worker_failure(config, "error", e)
             return inf
         except PreludeFailed as e:
             # The prelude's failure, not the candidate's: no reading, and
             # no compile failure charged to the config's values.
             self.log.warning(f"No reading of {config!r}: {runtime_error_message(e)}")
-            self._record_worker_failure(config, "error")
+            self._record_worker_failure(config, "error", e)
             self._prelude_failures += 1
             return inf
         except Exception as e:
@@ -5545,6 +5632,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._record_worker_failure(
                     config,
                     "timeout" if isinstance(e, BenchmarkTimeout) else "error",
+                    e,
                 )
                 return inf
             except Exception as e:
@@ -5558,7 +5646,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             f"{accuracy_result.message}\n"
                             "Use HELION_AUTOTUNE_ACCURACY_CHECK=0 to disable this check.\n"
                         )
-                    self._record_accuracy_failure(config)
+                    self._record_accuracy_failure(config, accuracy_result.message)
                     return inf
                 return float(latency)
 
@@ -6649,7 +6737,8 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 )
             except exc.InvalidConfig as error:
                 results[config_index] = results[config_index]._replace(
-                    completed_at=time.perf_counter()
+                    completed_at=time.perf_counter(),
+                    failure_reason=_concise_failure_reason(error),
                 )
                 self.log.debug(
                     f"Skipping config that is invalid for the anchor shape: {error}"
@@ -6826,6 +6915,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 ),
                 per_shape=timing_tuple,
                 per_shape_statuses=statuses,
+                failure_reason=_first_failure_reason(row, status),
             )
             results[config_index] = result
             if self._collect_effective_source_repairs and not math.isfinite(perf):
@@ -6926,9 +7016,16 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 "Skipping all configs for "
                 f"arg_sets[{case_index}] after {type(error).__name__}: {error}"
             )
+            failure_reason = _concise_failure_reason(error)
             return [
                 BenchmarkResult(
-                    config, _unset_fn, inf, "error", None, time.perf_counter()
+                    config,
+                    _unset_fn,
+                    inf,
+                    "error",
+                    None,
+                    time.perf_counter(),
+                    failure_reason=failure_reason,
                 )
                 for config in configs
             ]
