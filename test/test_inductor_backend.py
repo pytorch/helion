@@ -3050,6 +3050,16 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertEqual([bool(DOT_RE.search(s)) for s in sources], [False, True])
         self.assertIn("tmp0 = in0[tile_y, tile_r]", sources[1])
 
+    @needs_native_matmul
+    def test_transposed_epilogue_not_fused_into_dot(self):
+        # A transposed contiguous copy after a dot uses FloorDiv/ModularIndexing
+        # on the store; keep it in its own kernel so CuTe keeps the tensor-core dot.
+        def fn(a, b):
+            return (a @ b).view(4, 16, 128).transpose(1, 2).contiguous()
+
+        sources = self.compile(fn, randn(64, 64), randn(64, 128), backend="cute")
+        self.assertEqual([bool(DOT_RE.search(s)) for s in sources], [True, False])
+
     def test_split_reduction_takes_its_producer(self):
         # The SiLU backward that a split's first kernel takes
         # (reindex_onto_reduction()), compiled and run by the CuTe backend:

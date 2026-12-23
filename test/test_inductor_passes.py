@@ -11,7 +11,9 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Any
 import unittest
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
@@ -31,10 +33,13 @@ from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import StarDep
 from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import make_pointwise
+from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops as inductor_ops
@@ -42,6 +47,8 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 import torch.nn.functional as F
 from torch.utils import _pytree as pytree
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import ModularIndexing
 
 from helion._compat import requires_torch_version
 from helion._compiler import backend_registry
@@ -87,6 +94,7 @@ from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.scheduling import Unsupported
 from helion.inductor.codegen.scheduling import backend_ops
+from helion.inductor.codegen.scheduling import has_non_affine_store
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -4043,6 +4051,29 @@ class TestBatchNormBackwardStaysWhole(TestCase):
         (source,) = helion_sources(with_sibling, *args)
         self.assertEqual(source.count("for tile_r in hl.tile(32768):"), 2)
         self.assertEqual(source.count("torch.sum("), 3)
+
+
+class TestCuteNonAffineStoreGuard(TestCase):
+    def test_non_affine_store_detection(self) -> None:
+        y, x = sympy.symbols("y x", integer=True, positive=True)
+        fdiv: Any = FloorDiv(y, 64)
+        mod: Any = ModularIndexing(y, 1, 64)
+        for write, expected in (
+            (MemoryDep("out", 64 * x + 24576 * fdiv + mod, (), ()), True),
+            (MemoryDep("out", 384 * y + x, (), ()), False),
+            (StarDep("out"), False),
+        ):
+            snode = MagicMock(spec=SchedulerNode)
+            snode._body = object()
+            snode.read_writes = SimpleNamespace(writes=[write])
+            snode.get_nodes.return_value = [snode]
+            self.assertEqual(has_non_affine_store(snode), expected)
+
+        snode_none = MagicMock(spec=SchedulerNode)
+        snode_none._body = object()
+        snode_none.read_writes = None
+        snode_none.get_nodes.return_value = [snode_none]
+        self.assertFalse(has_non_affine_store(snode_none))
 
 
 if __name__ == "__main__":
