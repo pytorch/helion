@@ -532,11 +532,19 @@ class HelionScheduling(SIMDScheduling):
         dot, row = nodes[0], nodes[-1]
         (product,) = row.read_writes.reads
         assert isinstance(row.node, ComputedBuffer)
-        outer = HelionChoices.reduces_matrix_rows(dot)
-        return MatmulReduction(product.name, row.node, "y" if outer else "x")
+        (_, width), _ = dot.get_ranges()
+        persistent = HelionChoices.full_reduction_width(int(width))
+        # For a short axis, transpose the product if needed to turn that
+        # axis into a full row. Partial tiles keep the output orientation.
+        outer = not persistent and HelionChoices.reduces_matrix_rows(dot)
+        return MatmulReduction(
+            product.name, row.node, "y" if outer else "x", persistent
+        )
 
     def _codegen_native_matmul_row_epilogue(self, nodes: list[SchedulerNode]) -> Any:  # noqa: ANN401
         epilogue = self.describe_matmul_reduction(nodes)
+        if epilogue.persistent:
+            return super()._codegen_native_matmul_row_epilogue(nodes)
         # Reuse the original reduction's codegen over the partials. Build
         # the fold before finalizing the dot as that can remove its input
         # from the scheduler's live buffers.

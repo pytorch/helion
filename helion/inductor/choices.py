@@ -2311,16 +2311,48 @@ class HelionChoices(InductorChoices):
         return rows_on_x != dot.node.get_layout().is_transposed()
 
     @staticmethod
+    def full_reduction_width(n: int) -> bool:
+        # Keep the last axis in one accumulator for
+        #   acc = torch.addmm(acc, a[tile_x, tile_r], b[tile_r, :])
+        return 32 <= n <= 128 and next_power_of_2(n) == n
+
+    @staticmethod
+    def full_row_pointwise(body: LoopBody) -> bool:
+        # z = (a @ b) + arange(M)[:, None] needs tile_y.index,
+        # which has no loop in a full row. Index-based epilogues
+        # also lose the tensor-core path. Allow ordinary views,
+        # including a broadcast bias, but no computed indices.
+        if body.memory_usage[MemoryUsageType.INDEX_EXPR]:
+            return False
+        for index in body.indexing_exprs.values():
+            rest = sympy.expand(index)
+            for axis in body.iter_vars:
+                stride = rest.coeff(axis)
+                if not isinstance(stride, sympy.Integer) or stride < 0:
+                    return False
+                rest -= axis * stride
+            if not isinstance(rest, sympy.Integer) or rest < 0:
+                return False
+        return True
+
+    @staticmethod
     def matmul_reduction_pays(free: int, r: int, k: int, device: torch.device) -> bool:
-        """Apply the same profitability test when deferring a split at
-        lowering and when the scheduler sees the actual producer.
+        """The fold needs enough work for a second launch. A full row
+        needs enough independent work to compensate for losing split K.
         """
         props = DeviceProperties.create(device)
-        if props.major != 10 or free < 128 or free % 64 or r < 256 or k % 16:
+        if props.major != 10 or free < 128 or free % 64 or k % 16:
             return False
+        if HelionChoices.full_reduction_width(r):
+            # At K=1024 and 512 free rows on GB300, full BF16 row
+            # sums over 64 columns took 2.81 us versus 3.50 us apart.
+            # With 128 columns they took 3.72 us versus 3.63 us.
+            if k > 1024:
+                return free >= 2 * k
+            return k <= 512 or free >= k or (r <= 64 and 2 * free >= k)
         # The fold costs another launch. Look for enough useful work
         # to keep all SMs busy with roughly one 128 x 128 dot per SM.
-        return free * r >= props.multi_processor_count * 128 * 128
+        return r >= 256 and free * r >= props.multi_processor_count * 128 * 128
 
     @staticmethod
     def defer_matmul_reduction_split(r: int, free: int, device: torch.device) -> bool:
@@ -2329,7 +2361,8 @@ class HelionChoices(InductorChoices):
         # reduction visible if the dot can produce the partials itself.
         node = V.graph.current_node
         if (
-            node is None
+            r < 256
+            or node is None
             or node.target != torch.ops.aten.sum.dim_IntList
             or any(user.op != "output" for user in node.users)
         ):
@@ -2489,7 +2522,9 @@ class HelionChoices(InductorChoices):
         return order is not None and order == axes(node.all_input_nodes[0])
 
     @staticmethod
-    def matrix_operands(dot: ComputedBuffer, body: LoopBody) -> bool:
+    def matrix_operands(
+        dot: ComputedBuffer, body: LoopBody, *, transpose: bool = False
+    ) -> bool:
         # The dot needs dense operands to use tensor cores.
         # An expanded operand or a cast in the dot
         # can turn it into a scalar reduction. Check both input alignment
@@ -2522,7 +2557,10 @@ class HelionChoices(InductorChoices):
                 or read.buffer_name in V.graph.unaligned_buffers
                 or V.graph.get_dtype(read.buffer_name) != dot.get_dtype()
                 or len(axes) != 1
-                or memory_order(index, [*axes, r], body.var_ranges) is None
+                or (order := memory_order(index, [*axes, r], body.var_ranges)) is None
+                # In b.T[tile_x, tile_r] @ a.T[tile_r, :], the slice of
+                # a.T must be K-contiguous for a full-width MMA.
+                or (transpose and axes[0] == body.iter_vars[-1] and order[-1] != r)
             ):
                 return False
         return True
@@ -2563,6 +2601,7 @@ class HelionChoices(InductorChoices):
         ):
             return False
         m, n = sizes
+        persistent = HelionChoices.full_reduction_width(int(n))
         if not HelionChoices.matmul_reduction_pays(
             int(m), int(n), int(reduction[0]), dot.node.get_device_or_error()
         ):
@@ -2579,7 +2618,17 @@ class HelionChoices(InductorChoices):
         )
         if columns and siblings and not chained:
             return False
-        if not HelionChoices.matrix_operands(dot.node, dot._body):
+        # A full-column sum transposes the product. Keep the original
+        # output layout when the product or its epilogue is returned.
+        if (
+            columns
+            and persistent
+            and (siblings or dot.node.get_name() in V.graph.get_output_names())
+        ):
+            return False
+        if not HelionChoices.matrix_operands(
+            dot.node, dot._body, transpose=columns and persistent
+        ):
             return False
         if (
             tuple(map(tuple, row.get_ranges())) != ((m,), (n,))
@@ -2609,6 +2658,7 @@ class HelionChoices(InductorChoices):
             # A pad or cat may split the axis into separate loops whose
             # tile_x.id each start at 0, overwriting the same partials.
             and not masked_loads(sn)
+            and (not persistent or HelionChoices.full_row_pointwise(sn._body))
             and tuple(sn.get_ranges()[0]) == tuple(sizes)
             and (
                 sn.read_writes.reads == dot.read_writes.writes
@@ -2736,8 +2786,8 @@ class HelionChoices(InductorChoices):
         may take a private operand broadcast over one output axis
         (project_dot_prologue).
         The projected producer may only fuse into its consumer. A terminal
-        matrix reduction finishes its group: the fold uses just its
-        partials and has no other outputs."""
+        matrix reduction finishes its group. A full row writes the
+        result directly, a fold uses just its partials."""
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
             and HelionChoices.matmul_reduction(group.get_nodes())
