@@ -403,7 +403,9 @@ def emit_tl_dot_with_padding(
     expected_out_dtype = out_dtype or (
         acc_dtype if fuse_acc else _compute_out_dtype(lhs_dtype, rhs_dtype)
     )
-    if expected_out_dtype == torch.float32:
+    if common_dtype == torch.float64:
+        dot_out_dtype = torch.float64
+    elif expected_out_dtype == torch.float32:
         dot_out_dtype = torch.float32
     elif expected_out_dtype == torch.float16:
         dot_out_dtype = (
@@ -418,6 +420,8 @@ def emit_tl_dot_with_padding(
         dot_out_dtype = torch.float32
 
     if acc_for_dot is not None:
+        if acc_dtype != dot_out_dtype:
+            acc_for_dot = cast_ast(acc_for_dot, dot_out_dtype)
         # ``tl.dot`` adds an accumulator of its result's shape.  PyTorch also takes one
         # row or one matrix for all: a size is 1 or missing there.
         assert acc_shape_list is not None
