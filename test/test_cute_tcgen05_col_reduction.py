@@ -1175,3 +1175,83 @@ def test_aligned_n_prices_both_column_sums(bm: int, width: int, c_stages: int) -
         assert "num_stages=7" in code
         with pytest.raises(exc.InvalidConfig, match="SMEM budget"):
             spec.normalize(dict(config, tcgen05_ab_stages=8), _fix_invalid=False)
+
+
+@helion.kernel(backend="cute", static_shapes=True, ignore_warnings=[exc.FastMathUnused])
+def _aux_col_sum(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    out: torch.Tensor,
+    heavy: hl.constexpr,
+) -> torch.Tensor:
+    m, k = a.size()
+    n = b.size(1)
+    bm = hl.register_block_size(128, m)
+    bn = hl.register_block_size(n)
+    sums = torch.empty([helion.cdiv(m, 128), n], device=a.device, dtype=torch.float32)
+    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        t = c[tm, tn].float()
+        if heavy:
+            t = torch.exp(t * -0.25) + torch.erf(t)
+        y = (acc * t).to(a.dtype)
+        out[tm, tn] = y
+        parts = tm.block_size // 128
+        sums[tm.begin // 128 + hl.arange(0, parts), tn] = torch.sum(
+            y.float().view(parts, 128, tn), 1
+        )
+    return sums
+
+
+@pytest.mark.parametrize(
+    "m,n,heavy",
+    [
+        (8192, 4608, True),
+        (8192, 4608, False),
+        (8192, 4096, True),
+        (1024, 4608, True),
+        (8192, 576, True),
+    ],
+)
+def test_aligned_n_narrow_store_col_sum_seed(m: int, n: int, heavy: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(m, 1024, dtype=torch.bfloat16)
+        b = torch.empty(1024, n, dtype=a.dtype)
+        c = torch.empty(m, n, dtype=a.dtype)
+        bound = _aux_col_sum._bind_isolated((a, b, c, torch.empty_like(c), heavy))
+        spec = bound.config_spec
+        # N=576 has no 128- or 256-wide two-CTA seed. In particular
+        # the 192-wide search candidate must not become the default.
+        default = spec.default_config().config
+        assert default.get("tcgen05_tile_n") != 192
+        staged = [
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("tcgen05_tile_n")
+            and seed.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        ]
+        narrow = [
+            seed
+            for seed in staged
+            if seed.config.get("tcgen05_epi_subtile_n") == 32
+            and seed.config.get("tcgen05_aux_load_placement") == "pre_acc_wait"
+        ]
+        if not heavy or n % 192 or m == 1024:
+            assert not narrow
+            return
+        assert any(s.config["tcgen05_ab_stages"] == 5 for s in staged)
+        (seed,) = narrow
+        spec.normalize(dict(seed.config), _fix_invalid=False)
+        assert seed.config["pid_type"] == "persistent_interleaved"
+        assert seed.config["l2_groupings"] == [4]
+        assert seed.config["tcgen05_ab_stages"] == 6
+        code = bound.to_code(seed)
+        assert "_BLOCK_SIZE_1 = 192" in code
+        assert "make_tma_umma_pipeline(num_stages=6" in code
+        assert "tcgen05_col_exchange" in code
+        assert code.index("_cute_exp_exact_f32x2(") < code.index(
+            "tcgen05_acc_pipeline.consumer_wait("
+        )
