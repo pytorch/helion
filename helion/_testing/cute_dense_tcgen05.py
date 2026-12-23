@@ -914,3 +914,32 @@ def require_blackwell_tcgen05_runtime() -> None:
         )
     if not get_cute_mma_support().tcgen05_f16bf16:
         pytest.skip("tcgen05 F16/BF16 MMA is not supported on this machine")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def masked_gemm_columns(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    mask: torch.Tensor,
+    zero_on_true: hl.constexpr,
+    reduce_fp32: hl.constexpr,
+    fill: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    part = torch.empty((helion.cdiv(m, 128), n), device=a.device, dtype=torch.float32)
+    for tm, tn in hl.tile([m, n], block_size=[128, None]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        if zero_on_true:
+            x = torch.where(mask[tm, tn], fill, acc)
+        else:
+            x = torch.where(mask[tm, tn], acc, fill)
+        out[tm, tn] = x.to(a.dtype)
+        if reduce_fp32:
+            part[tm.id, tn] = x.sum(0)
+        else:
+            part[tm.id, tn] = x.to(a.dtype).float().sum(0)
+    return out, part

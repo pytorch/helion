@@ -2089,6 +2089,31 @@ class Tcgen05UnaryEpilogueChain:
         )
 
     @property
+    def zero_mask_polarity(self) -> bool | None:
+        """True for where(mask, +0., acc), False for its inverse, else None."""
+        if len(self.steps) != 1 or not isinstance(
+            expr := self.steps[0].expr, _SelectTensorExpr
+        ):
+            return None
+        if (
+            not isinstance(expr.condition, _AuxiliaryTensorLoadExpr)
+            or expr.condition.template != "{aux}"
+        ):
+            return None
+        for literal, carrier, polarity in (
+            (expr.on_true, expr.on_false, True),
+            (expr.on_false, expr.on_true, False),
+        ):
+            if (
+                isinstance(carrier, _CurrentTensorExpr)
+                and isinstance(literal, float)
+                and literal == 0.0
+                and math.copysign(1.0, literal) > 0
+            ):
+                return polarity
+        return None
+
+    @property
     def transcendental_op_count(self) -> int:
         """The distinct transcendental ops the chain applies per element
         (``exp``, ``erf``, ``tanh``, ...; both fast-path ``_UnaryOp`` steps and
