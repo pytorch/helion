@@ -416,19 +416,14 @@ def entirely_nan(t: torch.Tensor, chunk_size: int = 2**22) -> bool:
     """Whether ``t`` is a non-empty floating-point tensor of NaNs only.
 
     A tensor whose first element is a number returns at once.  Otherwise
-    this checks chunks of ``chunk_size`` elements of the flattened tensor (a
-    copy of a non-contiguous one, as in ``_chunked_rms``: an expanded row
-    costs its logical size) and stops at the first one holding a number.
+    this checks chunks of ``chunk_size`` elements in logical order and stops
+    at the first one holding a number.
     """
     if not (t.is_floating_point() or t.is_complex()) or t.numel() == 0:
         return False
     if not bool(torch.isnan(t[(0,) * t.dim()])):
         return False
-    flat = t.reshape(-1)
-    return all(
-        bool(torch.isnan(flat[start : start + chunk_size]).all())
-        for start in range(0, flat.numel(), chunk_size)
-    )
+    return all(bool(torch.isnan(chunk).all()) for chunk in _flat_chunks(t, chunk_size))
 
 
 def fp4_bytes(t: torch.Tensor) -> torch.Tensor:
@@ -489,7 +484,8 @@ def assert_close(
     to the global output scale, not to the element's own magnitude, so a fixed
     elementwise atol falsely rejects every config that restructures the
     reduction (e.g. all split_k > 1 matmul configs). The scaling never
-    tightens the check.
+    tightens the check. On MPS and TPU, an overflow in the float32 sum
+    of squares leaves the original atol in effect.
 
     With ``atol_scale="peak"`` the floor is instead
     ``atol * max(|expected|)`` over the finite elements of each floating-point
@@ -716,7 +712,7 @@ def _flat_chunks(t: torch.Tensor, chunk_size: int) -> Iterator[torch.Tensor]:
     """Yield the slices of t.reshape(-1), copying at most one chunk at a time.
 
     Flattening x[:, 1:] or x.T before slicing can exhaust device memory
-    before the first comparison. Keep the same flat intervals even when
+    before the scan begins. Keep the same flat intervals even when
     their boundaries fall inside multiple dimensions.
     """
     if (
@@ -1042,13 +1038,12 @@ def _chunked_rms(t: torch.Tensor, chunk_size: int) -> float:
 
 
 def _compute_rms(t: torch.Tensor, chunk_size: int) -> float:
-    flat = t.reshape(-1)
-    if flat.numel() == 0:
+    if t.numel() == 0:
         return 0.0
     if t.device.type == "tpu":
         # XLA fuses the conversion, mask, square, and reduction. Keeping the
         # whole reduction on device avoids one host synchronization per chunk.
-        total, count = _finite_sum_of_squares(flat.to(torch.float32))
+        total, count = _finite_sum_of_squares(t.reshape(-1).to(torch.float32))
         return math.sqrt(total / count) if count else 0.0
     chunk_size = _accuracy_chunk_size(t, chunk_size)
     # Accumulate in float64 to avoid overflow for float32 and narrower
@@ -1056,10 +1051,8 @@ def _compute_rms(t: torch.Tensor, chunk_size: int) -> float:
     acc_dtype = torch.float32 if t.device.type in ("mps", "tpu") else torch.float64
     total = 0.0
     count = 0
-    for start in range(0, flat.numel(), chunk_size):
-        chunk_total, chunk_count = _finite_sum_of_squares(
-            flat[start : start + chunk_size].to(acc_dtype)
-        )
+    for chunk in _flat_chunks(t, chunk_size):
+        chunk_total, chunk_count = _finite_sum_of_squares(chunk.to(acc_dtype))
         total += chunk_total
         count += chunk_count
     if math.isinf(total) and t.dtype == torch.float64:
@@ -1067,13 +1060,11 @@ def _compute_rms(t: torch.Tensor, chunk_size: int) -> float:
         # only on overflow so finite sums keep their original rounding.
         # Map the peak into [2, 4) with a power of two. Even for the largest
         # float64 the multiplier is then normal (2**-1022).
-        peak = _compute_peak(flat, chunk_size)
+        peak = _compute_peak(t, chunk_size)
         scale = math.ldexp(1.0, 2 - math.frexp(peak)[1])
         total = 0.0
-        for start in range(0, flat.numel(), chunk_size):
-            chunk_total, _ = _finite_sum_of_squares(
-                flat[start : start + chunk_size] * scale
-            )
+        for chunk in _flat_chunks(t, chunk_size):
+            chunk_total, _ = _finite_sum_of_squares(chunk * scale)
             total += chunk_total
         # Rounding must not push the result past the largest finite value.
         return min(peak, math.sqrt(total / count) / scale)
@@ -1087,11 +1078,9 @@ def _chunked_peak(t: torch.Tensor, chunk_size: int) -> float:
 
 
 def _compute_peak(t: torch.Tensor, chunk_size: int) -> float:
-    flat = t.reshape(-1)
     chunk_size = _accuracy_chunk_size(t, chunk_size)
     peak = 0.0
-    for start in range(0, flat.numel(), chunk_size):
-        chunk = flat[start : start + chunk_size]
+    for chunk in _flat_chunks(t, chunk_size):
         if chunk.dtype != torch.float64:
             chunk = chunk.to(torch.float32)
         magnitude = torch.where(

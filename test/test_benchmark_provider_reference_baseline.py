@@ -3496,10 +3496,12 @@ class TestNanAccuracy(unittest.TestCase):
             )
 
     def test_entirely_nan_reads_a_number_first_without_a_copy(self) -> None:
-        # An expanded row flattens to a copy of its logical size.
-        row = torch.randn(1, 4096).expand(4096, 4096)
-        with patch.object(torch.Tensor, "reshape", side_effect=AssertionError):
-            self.assertFalse(entirely_nan(row))
+        # A finite first element should spare even the first chunk.
+        expanded = torch.ones(1, 4096).expand(4096, 4096)
+        with patch(
+            "helion.autotuner.accuracy._flat_chunks", side_effect=AssertionError
+        ):
+            self.assertFalse(entirely_nan(expanded))
         self.assertTrue(entirely_nan(torch.full((1, 4), math.nan).expand(4, 4)))
 
     def test_same_values_compares_fp4_by_its_bytes(self) -> None:

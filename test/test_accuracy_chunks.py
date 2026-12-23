@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
@@ -77,3 +78,39 @@ def test_strided_complex_nan_parts_keep_flat_indices() -> None:
     actual[-1, -1] = complex(float("nan"), 2)
     with pytest.raises(AssertionError, match="flat index 34"):
         accuracy._assert_complex_nan_parts_close(actual, expected, 0, 0, chunk_size=8)
+
+
+@pytest.mark.parametrize(
+    ("scale", "last"), [("rms", 1000.0), ("rms", 1e200), ("peak", 1000.0)]
+)
+def test_scale_keeps_global_reduction_over_flat_chunks(
+    scale: Literal["rms", "peak"], last: float
+) -> None:
+    expected = torch.arange(45, dtype=torch.float64).reshape(9, 5).T
+    expected[1, 2] = float("nan")
+    expected[2, 3] = float("inf")
+    # A square that overflows exercises the peak and scaled RMS retry too.
+    expected[-1, -1] = last
+    actual = expected.contiguous()
+    compute = accuracy._chunked_rms if scale == "rms" else accuracy._chunked_peak
+    ref = compute(actual, 7)
+    # The original reshape copies the entire transposed reference.
+    with patch.object(expected, "reshape", side_effect=AssertionError):
+        assert compute(expected, 7) == ref
+        # The large value in the final chunk sets the scale for the first.
+        actual[0, 0] = 0.009 * ref
+        accuracy._chunked_assert_close(actual, expected, 0.01, 0, 7, scale)
+        actual[0, 0] = 0.011 * ref
+        with pytest.raises(AssertionError, match="Mismatched elements"):
+            accuracy._chunked_assert_close(actual, expected, 0.01, 0, 7, scale)
+        expected[-1, -1] = 0
+        assert compute(expected, 7) < ref
+
+
+def test_all_nan_scans_an_expansion_in_chunks() -> None:
+    base = torch.full((1, 17), float("nan"))
+    expanded = base.expand(5, -1)
+    with patch.object(expanded, "reshape", side_effect=AssertionError):
+        assert accuracy.entirely_nan(expanded, chunk_size=11)
+        base[0, -1] = 0
+        assert not accuracy.entirely_nan(expanded, chunk_size=11)
