@@ -82,6 +82,7 @@ from helion.inductor.choices import sums_16bit_reads
 from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.scheduling import Unsupported
+from helion.inductor.codegen.scheduling import backend_ops
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -2861,6 +2862,23 @@ class TestLayoutSplit(TestCase):
             ]
             with self.subTest(fn.__name__):
                 self.assertEqual(reads_masked_parts(node), expected)
+
+
+class TestInductorRoundedProduct(TestCase):
+    def test_product_rounds_only_where_requested(self):
+        def fn(x, y):
+            # Inductor can use a single FMA for scales 1 and -1.
+            # A general scale asks for mul_rn before that FMA.
+            return torch.addcmul(x, x, y, value=-2), x * y
+
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend):
+                x = cuda_tensor(3, 17, dtype=torch.float16).t()
+                y = cuda_tensor(3, dtype=torch.float16)
+                (source,) = helion_sources(fn, x, y, backend=backend)
+                self.assertEqual(source.count("hl._mul_rn("), 1)
+                self.assertRegex(source, r"= tmp\d+ \* tmp\d+")
+        self.assertNotIn("mul_rn", backend_ops("metal"))
 
 
 class TestEmulatePrecisionCasts(TestCase):

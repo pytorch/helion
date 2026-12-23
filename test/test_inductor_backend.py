@@ -834,6 +834,17 @@ class InductorBackendTestCase(TestCase):
             (source,) = self.compile(torch.pow, u, v, tol=tol, backend=backend)
             self.assertIn("torch.pow(", source)
 
+    def check_rounded_product(self, backend):
+        def fn(x, y):
+            return torch.addcmul(torch.full_like(x, 2), x, y, value=-2)
+
+        # The first product rounds to 1 in fp32 before scaling by -2.
+        for dtype in (torch.float32, torch.float64):
+            x = torch.tensor([1.0001, 1.00000001, 0.9999], device=DEVICE, dtype=dtype)
+            y = torch.tensor([0.9999, 0.99999999, 1.0001], device=DEVICE, dtype=dtype)
+            x = x[:, None].repeat(1, 17).t()
+            self.compile(fn, x, y, expected=fn(x, y), tol=0, backend=backend)
+
     def check_softmax_reciprocal(self, backend):
         """A softmax divides its exps by their sum, which lies in [1, rdim]
         or is NaN, so helion.inductor.lowering.softmax_division multiplies
@@ -3146,6 +3157,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_partials_sum(self):
         self.check_partials_sum("cute")
 
+    def test_rounded_product(self):
+        self.check_rounded_product("cute")
+
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by
         # the CuTe backend.
@@ -5072,6 +5086,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
         self.check_partials_sum("triton")
+
+    def test_rounded_product(self):
+        self.check_rounded_product("triton")
 
     def test_softmax_reciprocal(self):
         # A softmax normalized by its sum's reciprocal, compiled and run by

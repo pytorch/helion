@@ -10,6 +10,7 @@ import sympy
 from torch._inductor import config
 from torch._inductor import metrics
 from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import OpOverrides
 from torch._inductor.codegen.common import WorkspaceZeroMode
 from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
@@ -139,9 +140,13 @@ def backend_ops(backend: str) -> OrderedSet[str]:
         and name
         not in ("index_expr", "value_expr", "masked", "rand", "randn", "randint64")
     )
-    return HELION_OPS - OrderedSet(
+    missing = OrderedSet(
         name for name in torch_calls if getattr(cls, name) is getattr(OpsHandler, name)
     )
+    # Metal inherits a plain multiply, which can fuse with the next add.
+    if cls.mul_rn is OpOverrides.mul_rn:
+        missing.add("mul_rn")
+    return HELION_OPS - missing
 
 
 def has_dot(node: BaseSchedulerNode) -> bool:

@@ -220,6 +220,11 @@ class HelionOverrides(OpOverrides):
 
     @staticmethod
     # pyrefly: ignore [bad-override]
+    def mul_rn(x: str, y: str) -> str:
+        return f"hl._mul_rn({x}, {y})"
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
     def truncdiv(a: str, b: str) -> str:
         return f'torch.div({a}, {b}, rounding_mode="trunc")'
 
