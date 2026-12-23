@@ -5,19 +5,23 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from torch._inductor.utils import device_supports_fp64
 
 import helion
 from helion import Config
 from helion import _compat
+from helion._compiler import matmul_utils
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import import_path
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBlockPtr
 from helion._testing import skipUnlessTensorDescriptor
 import helion.language as hl
@@ -582,6 +586,117 @@ class TestMatmul(RefEagerTestBase, TestCase):
         torch.testing.assert_close(
             result, torch.matmul(a.float(), b.float()), rtol=1e-2, atol=1e-2
         )
+
+    @skipIfNotTriton("FP64 tl.dot accumulation is checked on Triton")
+    def test_addmm_float64_accumulator(self):
+        """torch.addmm with float64 inputs and accumulator preserves FP64 precision."""
+        if not device_supports_fp64(torch.device(DEVICE)):
+            self.skipTest("Device does not support float64")
+
+        @helion.kernel(static_shapes=True, config=Config(block_sizes=[16, 16, 16]))
+        def addmm_fp64(
+            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = a.shape
+            _, n = b.shape
+            out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = c[tile_m, tile_n]
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                out[tile_m, tile_n] = acc
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn(32, 64, device=DEVICE, dtype=torch.float64)
+        b = torch.randn(64, 32, device=DEVICE, dtype=torch.float64)
+        # Non-zero accumulator whose magnitude exceeds FP32 ULP resolution.
+        c = (
+            torch.full((32, 32), float(2**30), device=DEVICE, dtype=torch.float64)
+            + torch.randn(32, 32, device=DEVICE, dtype=torch.float64) * 1e-3
+        )
+        code, result = code_and_output(addmm_fp64, (a, b, c))
+        expected = torch.addmm(c, a, b)
+        torch.testing.assert_close(result, expected, atol=1e-9, rtol=1e-11)
+        if not in_ref_eager_mode():
+            self.assertIn("out_dtype=tl.float64", code)
+            self.assertIn("acc=", code)
+
+    def test_addmm_bfloat16_accumulator(self):
+        """torch.addmm with bfloat16 operands and accumulator widens acc to fp32."""
+
+        @helion.kernel(static_shapes=True, config=Config(block_sizes=[16, 16, 16]))
+        def addmm_bf16(
+            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = a.shape
+            _, n = b.shape
+            out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+            for tile_m, tile_n in hl.tile([m, n]):
+                acc = c[tile_m, tile_n]
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+                out[tile_m, tile_n] = acc
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn(32, 64, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(64, 32, device=DEVICE, dtype=torch.bfloat16)
+        c = torch.randn(32, 32, device=DEVICE, dtype=torch.bfloat16)
+        code, result = code_and_output(addmm_bf16, (a, b, c))
+        expected = torch.addmm(c, a, b)
+        torch.testing.assert_close(result, expected, atol=2e-1, rtol=5e-2)
+        if _get_backend() in ("triton", "tileir") and not in_ref_eager_mode():
+            self.assertIn("out_dtype=tl.float32", code)
+            self.assertIn("acc=tl.cast(", code)
+            self.assertIn("tl.cast(tl.dot(", code)
+
+    @skipIfNotTriton("Padding codegen path is Triton-specific")
+    def test_addmm_bfloat16_accumulator_padded(self):
+        """Widening fused bfloat16 acc runs before min-dot-size padding."""
+
+        @helion.kernel(static_shapes=True, config=Config(block_sizes=[16]))
+        def addmm_bf16_padded(
+            a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+        ) -> torch.Tensor:
+            m, k = a.shape
+            _, n = b.shape
+            out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+            for _ in hl.tile(1, block_size=1):
+                acc = c[:, :]
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[:, tile_k], b[tile_k, :])
+                out[:, :] = acc
+            return out
+
+        torch.manual_seed(0)
+        a = torch.randn(4, 48, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(48, 16, device=DEVICE, dtype=torch.bfloat16)
+        c = torch.randn(4, 16, device=DEVICE, dtype=torch.bfloat16)
+        with patch.object(matmul_utils, "min_dot_size", return_value=(16, 16, 16)):
+            code, result = code_and_output(addmm_bf16_padded, (a, b, c))
+        expected = torch.addmm(c, a, b)
+        torch.testing.assert_close(result, expected, atol=2e-1, rtol=5e-2)
+        if not in_ref_eager_mode():
+            self.assertIn("out_dtype=tl.float32", code)
+            self.assertIn("tl.join(", code)
+
+    @skipIfXPU("Split-K barrier not supported on XPU backend")
+    def test_split_k_barrier_bfloat16(self):
+        """Smoke check split_k_barrier with bfloat16 operands and accumulator."""
+        split_k_matmul = import_path(examples_dir / "split_k_barrier.py").split_k_matmul
+        torch.manual_seed(0)
+        a = torch.randn(64, 512, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(512, 64, device=DEVICE, dtype=torch.bfloat16)
+        _code, result = code_and_output(
+            split_k_matmul,
+            (a, b),
+            block_sizes=[16, 8, 16, 16, 16],
+            pid_type="persistent_blocked",
+            split_k=64,
+        )
+        expected = torch.matmul(a, b)
+        torch.testing.assert_close(result, expected, atol=1.0, rtol=5e-2)
 
 
 if __name__ == "__main__":
