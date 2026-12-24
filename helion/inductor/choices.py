@@ -54,6 +54,7 @@ from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
+from .block_reduction import BlockReduction
 from .codegen.kernel import MATMUL_WELFORD
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
@@ -71,7 +72,9 @@ from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .online_reduction import OnlineReduction
 from .online_reduction import online_reduction
+from .row_fusion import contiguous_product
 from .row_fusion import fuse_group
+from .row_fusion import private_buffers
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_REDUCTION
 from .support import addmm_product
@@ -3435,6 +3438,89 @@ class HelionChoices(InductorChoices):
         )
 
     @staticmethod
+    def matmul_block_reduction(
+        producer: BaseSchedulerNode, consumer: BaseSchedulerNode
+    ) -> BlockReduction | None:
+        """One pass over independent column groups, with local broadcast.
+
+        For q = a @ b.T, v = q.view(-1, D), the write N*i+j and
+        the read D*g+r have different MemoryDeps. Wait until the
+        pointwise consumer has fused with the reduction so its other
+        reads of q can be checked on the same [row, group, lane] tile.
+        """
+        if not (
+            is_native_matmul(producer)
+            and isinstance(consumer, FusedSchedulerNode)
+            and len(consumer.get_nodes()) in (2, 3)
+            and isinstance(producer.node, ComputedBuffer)
+            and producer.node.get_dtype() == torch.bfloat16
+            and (device := producer.get_device()) is not None
+            and device.type == "cuda"
+            and len(producer._body.iter_vars) == 2
+            and len(producer._body.reduce_vars) == 1
+        ):
+            return None
+        members = [producer, *consumer.get_nodes()]
+        if any(
+            not isinstance(sn, SchedulerNode) or sn.has_aliasing_or_mutation()
+            for sn in members
+        ):
+            return None
+        nodes = cast("list[SchedulerNode]", members)
+        dot, row, *points = nodes
+        if (
+            not isinstance(row.node, ComputedBuffer)
+            or not isinstance(points[-1].node, ComputedBuffer)
+            or row.node.get_reduction_type() != "sum"
+            or row.node.get_dtype() != torch.float32
+            or len(row._body.reduce_vars) != 1
+            or any(p.is_reduction() for p in points)
+            or any(
+                not isinstance(p.node, ComputedBuffer)
+                or p.node.get_dtype() != torch.float32
+                for p in points[:-1]
+            )
+            or points[-1].node.get_dtype() != producer.node.get_dtype()
+            or not (dot.get_buffer_names() & points[0].read_writes.buffer_names())
+            or not (row.get_buffer_names() & points[0].read_writes.buffer_names())
+            or not (dot.get_buffer_names() & row.read_writes.buffer_names())
+        ):
+            return None
+        dims = (*dot.get_ranges()[0], *dot.get_ranges()[1], *row.get_ranges()[1])
+        if not all(isinstance(n, sympy.Integer) for n in dims):
+            return None
+        m, n, k, d = map(int, dims)
+        # A 256-column MMA serves one 256-wide group or two 128-wide
+        # groups. Give up split K only for roughly one tile per SM.
+        if (
+            d not in (128, 256)
+            or n <= d
+            or n % 256
+            # Keep the fixed-width dot on an aligned K path. For example,
+            # K=528 crosses a 64-wide tile at the end. The staged
+            # reduction cannot use the plain dot's partial-tile fallback.
+            or k % 64
+            or not HelionChoices.matmul_reduction_pays(m, n, k, device)
+            or m % 128
+            or not HelionChoices.matrix_operands(producer.node, dot._body)
+        ):
+            return None
+        operands = contiguous_product(dot, n, k)
+        if operands is None or not private_buffers(nodes, nodes[:-1]):
+            return None
+        lhs, rhs = operands
+        (product,) = dot.get_buffer_names()
+        lanes = BlockReduction.interleave(product, points)
+        # Two column streams need separate reductions and a second set
+        # of pointwise operations. For 4096x4096, keeping them in the dot
+        # took 40.8 vs 38.6 us apart at K=1024, and 44.9 vs 48.7 us at
+        # K=1536. A single stream already paid at K=64 (12.7 vs 14.3).
+        if lanes is None or (lanes > 1 and k < 1536):
+            return None
+        plan = BlockReduction(lhs, rhs, m, n, k, d, lanes, producer.node.get_dtype())
+        return plan if plan.matches(nodes) else None
+
+    @staticmethod
     def matmul_mixed_sums(
         producer: BaseSchedulerNode, pair: FusedMixOrderReductions
     ) -> tuple[dict[str, tuple[str, str]], list[SchedulerNode]] | None:
@@ -4230,12 +4316,17 @@ class HelionChoices(InductorChoices):
 
 
 class FuseMatmulReductions(CustomSchedulerPass):
-    """Fuse a dot with a FusedMixOrderReductions of its rows and columns.
+    """Fuse a dot with a reduction group that can_fuse() cannot give it.
 
-    Inductor closes that pair to further fusion before asking can_fuse().
-    A split column sum also has its last stage outside the pair:
+    Inductor closes a FusedMixOrderReductions to further fusion before
+    asking can_fuse(). A split column sum also has its last stage outside
+    the pair:
 
         y.sum(1), y.sum(0)  ->  [dot], [rows, column partials], [columns]
+
+    A reduction over groups of D columns reads D*g+r, never the address
+    N*i+j the dot writes. All its other consumers have to be in its group
+    before the group's reads can be checked on one tile.
     """
 
     def uuid(self) -> str:
@@ -4264,12 +4355,16 @@ class FuseMatmulReductions(CustomSchedulerPass):
         following: Sequence[BaseSchedulerNode],
     ) -> tuple[FusedSchedulerNode, int] | None:
         """The fused group and how many nodes after `reader` it takes."""
-        if (
-            not isinstance(reader, FusedMixOrderReductions)
-            or (plan := HelionChoices.matmul_mixed_sums(producer, reader)) is None
-        ):
+        sums: dict[str, tuple[str, str]] = {}
+        ends: list[SchedulerNode] = []
+        block = None
+        if isinstance(reader, FusedMixOrderReductions):
+            plan = HelionChoices.matmul_mixed_sums(producer, reader)
+            if plan is None:
+                return None
+            sums, ends = plan
+        elif (block := HelionChoices.matmul_block_reduction(producer, reader)) is None:
             return None
-        sums, ends = plan
         scheduler = producer.scheduler
         if set(following[: len(ends)]) != set(ends) or any(
             scheduler._fusion_blocked_by_placement(producer, n) for n in [reader, *ends]
@@ -4280,5 +4375,8 @@ class FuseMatmulReductions(CustomSchedulerPass):
         backend = scheduler.get_backend(producer.get_device())
         assert isinstance(backend, HelionScheduling)
         nodes = [*producer.get_nodes(), *reader.get_nodes(), *ends]
-        backend.matmul_sums[nodes[0]] = sums
+        if block is not None:
+            backend.block_reductions[nodes[0]] = block
+        else:
+            backend.matmul_sums[nodes[0]] = sums
         return fuse_group(producer, nodes), len(ends)
