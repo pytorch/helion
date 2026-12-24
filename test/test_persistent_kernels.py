@@ -18,7 +18,6 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessTensorDescriptor
 import helion.language as hl
 from helion.runtime.settings import _get_backend
@@ -292,7 +291,6 @@ class TestPersistentKernels(RefEagerTestBase, TestCase):
         # Should produce identical results
         torch.testing.assert_close(result_flat, result_persistent)
 
-    @skipIfXPU("worker crash on XPU")
     def test_xyz_vs_persistent_interleaved_equivalence(self):
         """Test that xyz and persistent_interleaved produce same results."""
 
