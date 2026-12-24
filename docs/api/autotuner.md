@@ -389,8 +389,11 @@ events reads what the other timers read plus the cost of the launch) and does no
 check. Of the searches that
 change timers, only two kinds have such readings: one that times its candidates in
 its own process, which moves to graph replays below 1,024 us, and one that is timed
-behind the kernels before its own in a sequence, which moves to the trace at any
-reading. A search that is timed alone in the benchmark worker moves to the trace
+behind a flushed prelude in a sequence, which moves to the trace at any
+reading. A search behind a prelude with `autotune_prelude_regime="cycle"`
+keeps the cycle timer for every reading, including final selection. It uses
+the fixed improvement threshold and the same contest slack as event timings.
+A search that is timed alone in the benchmark worker moves to the trace
 below 64 us, and a kernel with the flash search surface keeps the events.
 
 The single-pass final verification of `LFBOTreeSearch` also lets the backend's

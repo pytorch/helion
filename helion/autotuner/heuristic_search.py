@@ -2034,8 +2034,8 @@ class HeuristicSearch(PopulationBasedSearch):
         read none of its first configs, or its worker cannot trace):
         between two events a config that closes the gap reads as the one
         that leaves it, and a trial of it is a trial lost. Nor does it in
-        the ``cycle`` regime, whichever timer the search settled on: there
-        the worker reads every window from CUDA-graph replays of
+        the ``cycle`` regime, where the worker reads every window from
+        CUDA-graph replays of
         back-to-back cycles of the work and the candidate
         (``benchmark_prelude.time_sequence_cycles``), not from the trace,
         and the gap is that of launches made call by call. Nor does it in

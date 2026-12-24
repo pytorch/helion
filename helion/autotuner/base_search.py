@@ -4083,6 +4083,14 @@ class PopulationBasedSearch(BaseSearch):
         self._settle_candidate_timer(members, visited)
         return members
 
+    def _times_prelude_cycles(self) -> bool:
+        """BenchmarkJob times every window in cycles before checking whether
+        the candidate or final selection asked for the activity trace."""
+        return (
+            self._benchmark_prelude is not None
+            and self.settings.autotune_prelude_regime == "cycle"
+        )
+
     def _settle_candidate_timer(
         self,
         members: list[PopulationMember],
@@ -4091,8 +4099,12 @@ class PopulationBasedSearch(BaseSearch):
         """Choose, once per search, the timer that reads its candidates,
         after the initial population ``members`` was benchmarked.
 
-        The initial population is timed with CUDA events, as every search's
-        was: one event pair around each flushed launch, which reads the
+        A search timed behind a prelude in the cycle regime keeps the
+        timer of its initial population. BenchmarkJob reads the difference
+        between two timed batches of CUDA graph replays throughout.
+
+        Otherwise the initial population is timed with CUDA events,
+        one event pair around each flushed launch, which reads the
         kernel plus the launch latency in the event clock's steps. When the
         backend names a bound (``Backend.autotune_short_kernel_below_us``)
         and the best of those readings is below it, the kernel's configs
@@ -4106,8 +4118,8 @@ class PopulationBasedSearch(BaseSearch):
         launch near the bound that picked its timer by its own reading read
         on two scales from call to call (59 or 64 us for one config). A
         search stays on one timer for all its candidates, short or long.
-        Where the backend names a bound, a search behind a benchmark prelude
-        (``benchmark_prelude``) moves to the trace whatever its best reading:
+        Where the backend names a bound, a search behind a flushed prelude
+        moves to the trace whatever its best reading:
         behind work that the device finishes before the host has queued the
         candidate, an event-timed sample also holds the candidate's launch
         on the host (``do_bench``), which the trace leaves out.
@@ -4169,6 +4181,10 @@ class PopulationBasedSearch(BaseSearch):
         ):
             return
         self._candidate_timer_settled = True
+        if self._times_prelude_cycles():
+            # Probing the profiler would leave it attached and re-read
+            # the initial population on the same timer.
+            return
         provider = self.benchmark_provider
         # A search without a benchmark worker times in this process, where
         # an event sample holds the launch's host time: its bound is a
@@ -4184,7 +4200,7 @@ class PopulationBasedSearch(BaseSearch):
         )
         if (
             self.performance_unit != "ms"
-            # (behind a prelude a kernel of any length moves to the trace:
+            # (behind a flushed prelude any length moves to the trace:
             # an event-timed sample there can hold the launch's host time,
             # ``do_bench``)
             or not (
@@ -6097,6 +6113,10 @@ class PopulationBasedSearch(BaseSearch):
         (``_kernel_timer_usable``): a selection labelled ``kernel`` must not
         time with CUDA events unseen. Said once per process."""
         global _kernel_timer_fallback_warned
+        if regime == "kernel" and self._times_prelude_cycles():
+            # The worker uses the same cycle timer for "call" and "kernel".
+            # Do not probe the trace or compare those windows twice.
+            return "call"
         if regime != "kernel" or self._kernel_timer_usable():
             return regime
         if not _kernel_timer_fallback_warned:

@@ -1905,6 +1905,35 @@ class TestCandidateTimer(TestCase):
                 self.assertEqual(provider.trace_search_candidates, not custom)
 
     @pytest.mark.cpu_only
+    def test_cycle_prelude_keeps_the_first_readings(self) -> None:
+        # BenchmarkJob measures cycles before looking at the trace flag.
+        # A trace probe would leave the profiler attached and make us read
+        # these same candidates again on the same timer.
+        for best_ms in (0.01, 0.2):
+            with self.subTest(best_ms=best_ms):
+                search = self._search()
+                search.settings.autotune_prelude_regime = "cycle"
+                step = PreludeStep(len, ((),))
+                search._benchmark_prelude = BenchmarkPrelude((step,), ())
+                population = self._measured(search, best_ms)
+                search._kernel_timer_usable = Mock(return_value=True)
+                search._settle_candidate_timer(population)
+                self.assertEqual(search._traceable("kernel"), "call")
+                search._kernel_timer_usable.assert_not_called()
+                self.assertFalse(search.reads_kernel_durations)
+                self.assertEqual(population[0].perfs, [best_ms])
+
+    @pytest.mark.cpu_only
+    def test_cycle_setting_without_a_prelude_can_still_trace(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HELION_AUTOTUNE_L2_FLUSH", None)
+            search = self._search()
+            search.settings.autotune_prelude_regime = "cycle"
+            search._settle_candidate_timer(self._measured(search, 0.01))
+            self.assertTrue(search.traces_candidates)
+            self.assertEqual(search._traceable("kernel"), "kernel")
+
+    @pytest.mark.cpu_only
     def test_a_search_behind_a_prelude_moves_to_the_trace_at_any_length(self) -> None:
         """Behind a benchmark prelude an event-timed sample can hold the
         candidate's launch on the host (the device may have finished the
