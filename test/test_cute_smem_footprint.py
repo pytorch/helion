@@ -24,6 +24,7 @@ from pathlib import Path
 import textwrap
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -47,7 +48,12 @@ from helion._compiler.program_id import PersistentPhase
 from helion._testing import cpu_render_target
 from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import mock_cuda_unavailable
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
 
@@ -1237,9 +1243,10 @@ def test_a_kernel_past_the_per_block_maximum_is_rejected_at_codegen() -> None:
     # The 16 threads along each chunk's 64 rows combine them with an
     # interleaved shared-memory reduce (pre=64, group_span=1024: 4352
     # bytes), traced once per unrolled lane of cute_vector_widths
-    # [16, V, 1], 16 * V copies.
+    # [16, V, 1], 16 * V copies.  The reduce is priced with the modelled
+    # capacity, as every shared-memory allocation of the kernel is.
     x = torch.empty(256, 512, 128, dtype=torch.bfloat16)
-    with cpu_render_target(reduction_smem_budget_bytes=232448):
+    with cpu_render_target():
         bound = cpu_bind(chunked_sum, (x,))
         # 32 copies, 139264 bytes: within the modelled B200's 232448.
         code = bound.to_code(_config(2))
@@ -1284,9 +1291,7 @@ def test_a_kernel_past_the_per_block_maximum_is_rejected_at_codegen() -> None:
             code = cpu_bind(two_chunked_sums, args).to_code(_config(2, roots=2))
             assert code.count(f"{TWO_STAGE}(") == 2, shapes
     # The maximum is the target's: a 99 KiB part declines the 32 copies.
-    with cpu_render_target(
-        smem_capacity_bytes=101376, reduction_smem_budget_bytes=101376
-    ):
+    with cpu_render_target(smem_capacity_bytes=101376):
         bound = cpu_bind(chunked_sum, (x,))
         with pytest.raises(
             helion.exc.BackendUnsupported,
@@ -1295,11 +1300,7 @@ def test_a_kernel_past_the_per_block_maximum_is_rejected_at_codegen() -> None:
             bound.to_code(_config(2))
     # Below sm_90 libNVVM compiles 48 KiB of static allocations, under an
     # A100's 166912-byte opt-in maximum: its 16 copies, 69632 bytes, fail.
-    with cpu_render_target(
-        capability=(8, 0),
-        smem_capacity_bytes=166912,
-        reduction_smem_budget_bytes=166912,
-    ):
+    with cpu_render_target(capability=(8, 0), smem_capacity_bytes=166912):
         bound = cpu_bind(chunked_sum, (x,), capability=(8, 0))
         with pytest.raises(
             helion.exc.BackendUnsupported,
@@ -1473,11 +1474,63 @@ def test_an_unqueried_device_takes_its_capabilitys_maximum() -> None:
         assert target_facts.max_smem_per_block(device, (8, 0)) == 48 * 1024
 
 
+@contextlib.contextmanager
+def _host_gpu(optin: int) -> Iterator[None]:
+    """``torch.cuda`` of a host with one GPU of ``optin`` bytes of opt-in
+    shared memory, whatever ``torch.cuda.is_available`` answers: the device
+    is counted, current and queried, as ``mock_cuda_unavailable`` leaves a
+    real one."""
+    properties = SimpleNamespace(
+        shared_memory_per_block=49152, shared_memory_per_block_optin=optin
+    )
+    with (
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(torch.cuda, "get_device_properties", return_value=properties),
+    ):
+        yield
+
+
+def test_the_reduction_budget_of_a_cpu_bind_is_the_modelled_capacity() -> None:
+    # A CPU bind under a device model prices its shared-memory reduces with
+    # the model's capacity, as the tcgen05 planners and the per-block check
+    # do.  The budget asked the current CUDA device, which ``cpu_target``
+    # forbids initializing and a process without CUDA does not have.  The
+    # renders of ``test_a_kernel_past_the_per_block_maximum_is_rejected_at_codegen``
+    # price their reduces this way (they ended in ``InductorLoweringError:
+    # ... GPU forbidden``).
+    cpu = torch.device("cpu")
+    with cpu_target():
+        assert thread_budget.shared_memory_budget_bytes(cpu) == 232448
+    # Another model's capacity is its budget, on a host with a GPU of another
+    # capacity as well.  Without a model and without a GPU the budget is 0,
+    # the capacity of a device that is not a CUDA one.
+    with mock_cuda_unavailable():
+        with patch_target_facts(smem_capacity_bytes=101376):
+            assert thread_budget.shared_memory_budget_bytes(cpu) == 101376
+            with _host_gpu(optin=232448):
+                assert thread_budget.shared_memory_budget_bytes(cpu) == 101376
+        with patch.object(torch.cuda, "device_count", return_value=0):
+            assert thread_budget.shared_memory_budget_bytes(cpu) == 0
+
+
+def test_a_cpu_bind_without_a_model_reads_the_hosts_gpu() -> None:
+    # Without a device model, a CPU bind on a host with a GPU prices its
+    # reduces with that GPU's budget, as it did before the models answered
+    # it: under ``mock_cuda_unavailable`` too, which makes
+    # ``torch.cuda.is_available`` false and leaves the GPU counted (the binds
+    # of ``test_cute_lane_invariant_atomics.py``, which run on GPU hosts, are
+    # such binds).
+    with mock_cuda_unavailable(), _host_gpu(optin=101376):
+        assert thread_budget.shared_memory_budget_bytes(torch.device("cpu")) == 101376
+
+
 def test_the_reduction_budget_is_that_of_the_kernels_device() -> None:
     # The reduction strategies price a block's shared memory for the device
     # its blocks run on: the device of the kernel being compiled, whatever
     # the current device is (an sm_120 part beside a B200 here).  A kernel
-    # bound on CPU names no such device and reads the current one.
+    # bound on CPU names no such device and, without a device model, reads
+    # the current one.
     optin = {0: 101376, 1: 232448}
 
     def properties(device: torch.device | int) -> SimpleNamespace:
@@ -1493,11 +1546,18 @@ def test_the_reduction_budget_is_that_of_the_kernels_device() -> None:
 
     kernels = torch.device("cuda:1")
     with (
+        patch.object(torch.cuda, "device_count", return_value=2),
         patch.object(torch.cuda, "current_device", return_value=0),
         patch.object(torch.cuda, "get_device_properties", side_effect=properties),
     ):
         assert thread_budget.shared_memory_budget_bytes(kernels) == 232448
         assert thread_budget.shared_memory_budget_bytes(torch.device("cpu")) == 101376
+        # A device model of another capacity answers for the CPU bind; the
+        # kernel on a CUDA device keeps its device's budget.
+        with patch_target_facts(smem_capacity_bytes=166912):
+            assert thread_budget.shared_memory_budget_bytes(kernels) == 232448
+            cpu = torch.device("cpu")
+            assert thread_budget.shared_memory_budget_bytes(cpu) == 166912
         for device, expected in ((kernels, 232448), (torch.device("cpu"), 101376)):
             with patch.object(
                 CompileEnvironment,

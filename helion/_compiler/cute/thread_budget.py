@@ -23,6 +23,7 @@ import torch
 from ... import exc
 from ..per_thread_planning import MAX_THREADS_PER_BLOCK
 from ..per_thread_planning import check_thread_limit
+from . import target_facts
 from .simplify_proven_bounds import _axis_index
 from .state import cute_codegen_state
 from .state import cute_env_state
@@ -293,13 +294,28 @@ def record_root_read_axes(
 def shared_memory_budget_bytes(device: torch.device | None = None) -> int:
     """The per-block shared memory budget (opt-in when larger) of ``device``:
     by default the device of the kernel being compiled, which is the one its
-    blocks run on, and the current CUDA device when the kernel's tensors are
-    on none (a CPU bind).  Read through this module at call time: tests patch
-    it here."""
+    blocks run on.  Read through this module at call time: tests patch it
+    here.
+
+    A kernel whose tensors are on no CUDA device (a CPU bind) takes the
+    nonzero capacity that a device model gives that device: the per-CTA
+    capacity of ``target_facts``, read through that module, which only a
+    model sets to more than 0 for a device that is not a CUDA one
+    (``patch_target_facts``, which ``cute_codegen.cpu_target`` installs).
+    Without a model, or under one of capacity 0 (the probe's unpatched
+    answer for such a device, which the budget cannot tell from none), it
+    takes the current CUDA device's budget, and 0 when the process has no
+    CUDA device.  Whether it has one is asked of ``torch.cuda.device_count``,
+    as ``torch.cuda.is_available`` is what the CPU-bind fixtures mock false
+    (``cute_codegen.mock_cuda_unavailable``), on hosts with a GPU too."""
     if device is None:
         from ..compile_environment import CompileEnvironment
 
         device = CompileEnvironment.current().device
+    if device.type != "cuda":
+        modelled = target_facts.per_cta_smem_capacity_bytes(device)
+        if modelled or torch.cuda.device_count() == 0:
+            return modelled
     props = torch.cuda.get_device_properties(
         device if device.type == "cuda" else torch.cuda.current_device()
     )
