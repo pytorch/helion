@@ -888,6 +888,169 @@ def _layout_of(bound: Any, seed: helion.Config) -> tuple[object, ...]:
     )
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _select_rows(values: torch.Tensor, enabled: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(values)
+    for row in hl.tile(values.size(0)):
+        out[row, :] = torch.where(enabled[row][:, None], values[row, :], -1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _assign_rows(values: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for row in hl.tile(values.size(0)):
+        out[row, :] = values[row, :]
+    return out
+
+
+def test_short_pointwise_rows_use_only_the_live_packets() -> None:
+    args = (torch.empty(257, 10, dtype=torch.int64), torch.empty(257, dtype=torch.bool))
+    bound = cpu_bind(_select_rows, args)
+    (seed,) = _family_seeds(bound)
+    code = bound.to_code(seed)
+    # Five pairs cover ten values. No reduction needs a power-of-two subgroup.
+    assert "block=(5, 16, 1)" in code
+    assert "_cute_store_u64_vec" in code
+    # A user-supplied destination keeps scalar stores, even when aligned.
+    output = cpu_bind(_assign_rows, (args[0], torch.empty_like(args[0])))
+    assert "_cute_store_u64_vec" not in output.to_code(seed)
+
+
+def test_an_odd_row_keeps_the_last_scalar() -> None:
+    args = (torch.empty(127, 7, dtype=torch.int64), torch.empty(127, dtype=torch.bool))
+    bound = cpu_bind(_select_rows, args)
+    code = bound.to_code(_normalized(bound, _config(4, 2)))
+    assert "_cute_store_u64_vec" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scale_rows(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(values)
+    for row in hl.tile(values.size(0)):
+        out[row, :] = values[row, :] * scales[row][:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scale_view(storage: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    width = (storage.size(0) - 5) // 256
+    values = storage.as_strided((256, width), (width, 1), 5)
+    out = torch.empty_like(values)
+    for row in hl.tile(values.size(0)):
+        out[row, :] = values[row, :] * scales[row][:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _conditional_scale_view(
+    storage: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    values = storage.as_strided((256, 12), (12, 1), 5)
+    out = torch.zeros_like(values)
+    for row in hl.tile(values.size(0)):
+        if row.block_size > 8:
+            out[row, :] = values[row, :] * scales[row][:, None]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scale_by_scalar_view(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    scale = scales.view(())
+    out = torch.empty_like(values)
+    for row in hl.tile(values.size(0)):
+        out[row, :] = values[row, :] * scale[()]
+    return out
+
+
+def test_short_row_seed_checks_scalar_views_with_a_host_function() -> None:
+    bound = cpu_bind(_scale_by_scalar_view, (torch.empty(256, 12), torch.empty(1)))
+    assert not _family_seeds(bound)
+
+
+@pytest.mark.parametrize("width", [10, 12])
+def test_pointwise_packets_need_a_direct_runtime_base(width: int) -> None:
+    # Ten columns group pairs of rows. Twelve uses a subwarp per row.
+    matrix = torch.empty(256, width)
+    scale = torch.empty(256)
+    bound = cpu_bind(_scale_rows, (matrix, scale))
+    (seed,) = _family_seeds(bound)
+    marker = "packet_base" if width == 10 else "_cute_load_v16b_if("
+    assert marker in bound.to_code(seed)
+    bound.config_spec.unversioned_aot_owner = True
+    assert bound.config_spec.unversioned_aot_code
+    assert marker not in bound.to_code(seed)
+    assert not _family_seeds(bound)
+    # The argument starts three elements into its allocation. The absolute
+    # offset is five, not eight, so the wrapper's view is four bytes off.
+    offset_input = torch.empty(256 * width + 8)[3:]
+    other = cpu_bind(_scale_view, (offset_input, scale))
+    assert marker not in other.to_code(seed)
+    assert not _family_seeds(other)
+    if width == 12:
+        nested = cpu_bind(_conditional_scale_view, (offset_input, scale))
+        explicit = helion.Config(
+            block_sizes=[32], num_threads=[32, 4], cute_vector_widths=[4, 1]
+        )
+        assert marker not in nested.to_code(explicit)
+        assert not _family_seeds(nested)
+
+
+def test_broadcast_row_packets_require_a_complete_contiguous_tile() -> None:
+    matrix = torch.empty(256, 10)
+    side = torch.empty(256)
+    bound = cpu_bind(_scale_rows, (matrix, side))
+    (seed,) = _family_seeds(bound)
+    code = bound.to_code(seed)
+    assert "packet_base" in code
+    assert "_cute_store_u32" in code
+    flags = cpu_bind(_select_rows, (matrix, torch.empty(256, dtype=torch.bool)))
+    assert "packet_base" in flags.to_code(seed)
+    # Grouping several rows into one vector walk must not copy a gap, assume
+    # a hidden view's alignment, or round the last tile up into another row.
+    for value in (
+        torch.empty(256, 20)[:, ::2],
+        torch.empty(256 * 10 + 1)[1:].view(256, 10),
+        matrix[:-1],
+    ):
+        other = cpu_bind(_scale_rows, (value, side[: value.size(0)]))
+        assert "packet_base" not in other.to_code(seed)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_cross_row_packets_use_each_lanes_own_row() -> None:
+    values = torch.arange(256 * 10, device=DEVICE, dtype=torch.float32).view(256, 10)
+    values[::2, 9] = -0.0
+    side = torch.arange(256, device=DEVICE, dtype=torch.float32)
+    enabled = side % 2 == 0
+    for kernel, vector, expected in (
+        (_select_rows, enabled, torch.where(enabled[:, None], values, -1)),
+        (_scale_rows, side, values * side[:, None]),
+    ):
+        bound = kernel.bind((values, vector))
+        (seed,) = _family_seeds(bound)
+        bound.set_config(seed)
+        result = bound(values, vector)
+        assert torch.equal(result.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+@pytest.mark.parametrize("width", [8, 10])
+def test_short_pointwise_rows_preserve_high_bits_and_the_last_row(width: int) -> None:
+    values = torch.arange(257 * width, device=DEVICE, dtype=torch.int64).view(
+        257, width
+    )
+    values += 2**45
+    enabled = torch.arange(257, device=DEVICE) % 3 != 0
+    bound = _select_rows.bind((values, enabled))
+    (seed,) = _family_seeds(bound)
+    bound.set_config(seed)
+    assert torch.equal(
+        bound(values, enabled), torch.where(enabled[:, None], values, -1)
+    )
+
+
 def test_a_wide_padded_row_gets_the_unrolled_seeds_after_the_others() -> None:
     # 256 threads at a packet, half a packet and scalar lanes, persistent,
     # with register reloads (the running mean is written back in place);

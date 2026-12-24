@@ -1,4 +1,8 @@
-"""Seeds of the unrolled masked row (``unrolled_masked_row_lanes``).
+"""Seeds for masked reductions and short pointwise rows.
+
+Pointwise full slices have the same configuration axes as reductions.
+They can pack a row into fewer than one warp (``_short_store_seeds``).
+Try these layouts only after the existing pointwise choices.
 
 A padded persistent row whose whole-warp threads hold its lanes in registers,
 chunks of V elements ``threads * V`` apart, loaded as predicated packets
@@ -51,6 +55,9 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+import torch
+
+from ....._utils import next_power_of_2
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
@@ -252,10 +259,102 @@ def row_seed(
         return None
 
 
+def _short_store_seeds(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    block: int,
+    extent: int,
+    configs: Sequence[Config],
+) -> list[Config]:
+    """Try 16-byte stores on short pointwise rows.
+
+    The thread count for one row is a power of two. For FP32 rows that end
+    halfway through a packet, try pairs of rows per tile thread instead.
+    This leaves contiguous packets crossing rows to the dense lowering.
+    """
+    from ...pointwise_row_packets import direct_row_io
+
+    spec = env.config_spec
+    if (
+        not spec.pointwise_facts
+        or len(spec.grid_block_ids) != 1
+        or block not in spec.cute_vector_widths.valid_block_ids()
+        or not spec.supports_config_key("cute_store_policy")
+        or device_ir.host_function is None
+    ):
+        return []
+    stores = {
+        op.dtype
+        for op in spec.memory_op_facts
+        if op.kind == "store" and op.indexed_block_ids[-1:] == (block,)
+    }
+    if torch.int64 in stores:
+        width = PACKET_BYTES // torch.int64.itemsize
+    elif torch.float32 in stores:
+        width = PACKET_BYTES // torch.float32.itemsize
+    else:
+        return []
+    # Seed ranking runs outside codegen. Resolving a wrapper tensor on a
+    # cache miss needs the host function's argument bindings.
+    with device_ir.host_function:
+        accesses = direct_row_io(env, device_ir)
+    if accesses is None:
+        return []
+    if extent % width == 0:
+        threads = next_power_of_2(extent) // width
+        if not 1 <= threads < WARP_THREADS:
+            return []
+        rows = row_threads = SHORT_ROW_WARPS * WARP_THREADS // threads
+    elif width == 4 and extent % 4 == 2 and 2 < extent <= 16:
+        inputs, outputs = accesses
+        if (
+            not env.settings.static_shapes
+            or len(outputs) != 1
+            or sorted(t.ndim for t in inputs) != [1, 2]
+            or outputs[0].ndim != 2
+        ):
+            return []
+        # Two rows of at most sixteen elements take at most eight packets.
+        threads = 1
+        row_threads = 2 * WARP_THREADS
+        rows = 2 * row_threads
+    else:
+        return []
+    tile = short_row_block(spec, rows)
+    if tile is None:
+        return []
+    result = row_seed(
+        spec,
+        block,
+        threads,
+        width,
+        {tile: rows},
+        None,
+        None,
+        num_threads=_seq_config_list(
+            spec.num_threads, {block: threads, tile: row_threads}
+        ),
+        cute_store_policy="l2_evict_last"
+        if spec.cute_l2_evict_last_store_policy_supported
+        else "default",
+    )
+    if result is None:
+        return []
+    seed, normalized = result
+    if (
+        spec.num_threads.config_get(normalized.num_threads, block, 0) != threads
+        or seed in configs
+    ):
+        return []
+    return [seed]
+
+
 def unrolled_masked_row_seed_configs(
     env: CompileEnvironment, device_ir: DeviceIR, configs: Sequence[Config]
 ) -> list[Config]:
-    """The unrolled masked row's seeds of the kernel's sole padded
+    """Append short pointwise store choices after the existing masked row seeds.
+
+    The unrolled masked row's seeds of the kernel's sole padded
     persistent row (``_layouts``), none where a seed of ``configs`` already
     holds the row unpadded (``_unpadded_row_seeded``), each kept when its
     normalized config keeps the row persistent in that layout, on the seed's
@@ -265,12 +364,15 @@ def unrolled_masked_row_seed_configs(
     (``short_row_block``), or else runs one row per CTA."""
     spec = env.config_spec
     row = sole_row(spec)
-    if row is None or row[1] & (row[1] - 1) == 0:
+    if row is None:
         return []
     block_id, extent = row
+    stores = _short_store_seeds(env, device_ir, block_id, extent, configs)
+    if extent & (extent - 1) == 0:
+        return stores
     packet = _packet_width(env, device_ir, block_id)
     if _unpadded_row_seeded(spec, block_id, extent, packet, configs):
-        return []
+        return stores
     choices = spec.cute_vector_widths.block_id_lookup(block_id)._fragment(spec).choices
     looped = block_id in spec.reduction_loops.valid_block_ids()
     seeds: list[Config] = []
@@ -318,4 +420,4 @@ def unrolled_masked_row_seed_configs(
         ) != (threads, vec) or seed in configs:
             continue
         seeds.append(seed)
-    return seeds
+    return seeds + [seed for seed in stores if seed not in seeds]
