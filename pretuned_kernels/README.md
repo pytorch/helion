@@ -66,6 +66,7 @@ pretuned_kernels/
 ├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── row_amax_cute/                    # GB300 CuTe maximum of each FP32 row
 ├── mask_padded_routes_cute/          # GB300 CuTe route masking and score gradient
+├── shared_expert_gate_cute/          # GB300 CuTe shared expert gate
 ├── pointwise_cute/                   # GB300 CuTe pointwise transforms
 ├── vector_norm_cute/                 # GB300 CuTe Euclidean norm of each FP32 row
 ├── l2_normalize_cute/                # GB300 CuTe BF16 row normalization with the inverse L2 norm saved in FP32
@@ -129,6 +130,7 @@ discovery files.
 | `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
 | `row_amax_cute` | Maximum of each FP32 row at 16384 × 3072 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `mask_padded_routes_cute` | Padding mask for expert IDs, FP32 scores and the score gradient at 262144 tokens and 6, 8, 10 or 16 routes per token (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
+| `shared_expert_gate_cute` | BF16 forward gate on 16,384 tokens at widths 2048, 2560, 3072, 4096 and 8192 (GB300) | Eager PyTorch and [TorchTitan's Triton kernel](https://github.com/SherlockNoMad/torchtitan_kernels/tree/d2e40da01c980a82b92371dbfd8122a6963aaba3) when installed |
 | `pointwise_cute` | Threshold, hardsigmoid, heaviside and addcdiv on 67,108,864 FP32 or 33,554,432 BF16 values (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
 | `vector_norm_cute` | Euclidean norm of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `l2_normalize_cute` | BF16 row normalization with the inverse L2 norm saved in FP32 at 262144 × 128 (GB300) | PyTorch, tuned Inductor and Helion Triton |

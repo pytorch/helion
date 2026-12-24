@@ -434,6 +434,46 @@ def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+def test_shared_expert_gate_table() -> None:
+    name = "shared_expert_gate_cute"
+    entry = _import_pretuned_kernel_module(name)
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    select = _import_pretuned_heuristic(name, "sm103").autotune_shared_expert_gate_cute
+
+    def tensor(width: int) -> SimpleNamespace:
+        shape = (entry.TOKENS, width)
+        return SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_cuda=True,
+            shape=shape,
+            device=torch.device("cuda:0"),
+            ndim=2,
+            size=shape.__getitem__,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 4096,
+        )
+
+    gate = tensor(1)
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        for width in entry.WIDTHS:
+            assert select(gate, tensor(width))
+        assert select(gate, tensor(513)) is None
+        assert select(tensor(2), tensor(2048)) is None
+        for change in (
+            {"dtype": torch.float16},
+            {"device": torch.device("cuda:1")},
+            {"data_ptr": lambda: 4112},
+            {"is_contiguous": lambda: False},
+        ):
+            other = SimpleNamespace(**(vars(tensor(2048)) | change))
+            assert select(gate, other) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert select(gate, tensor(2048)) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 def test_pointwise_tables() -> None:
     name = "pointwise_cute"
     runner = _import_pretuned_runner()
@@ -3696,6 +3736,29 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_shared_expert_gate_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        name = "shared_expert_gate_cute"
+        entry = _import_pretuned_kernel_module(name)
+        table = _import_pretuned_heuristic(name, "sm103")
+        kernel = entry.shared_expert_gate_cute
+        for width in entry.WIDTHS:
+            with self.subTest(width=width):
+                args = entry.inputs(width)
+                actual = kernel(*args)
+                expected = entry.reference(*args)
+                self.assertTrue(
+                    torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+                )
+                saved = table.autotune_shared_expert_gate_cute(*args)
+                self.assertIsNotNone(saved)
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(helion.Config.from_dict(saved)),
+                )
 
     @onlyBackends(["cute"])
     def test_pointwise_presets(self) -> None:
