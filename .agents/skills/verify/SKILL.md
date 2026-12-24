@@ -85,12 +85,22 @@ starting a new one: the run ends by naming its session, and
 findings you dispute"` runs the next round in the same reviewer sessions,
 which re-read only what changed (AGENTS.md, Continuing a review). When it passes,
 add the `autoreview passed: ...` line it prints as the last line of each commit
-it covered (above any `stack-info:` line; AGENTS.md, Recording the review). If the review
-itself fails, stop and report it; do not substitute your own review. The one
-failure to answer yourself is a round that the run calls half done (one
-reviewer finished, the other failed): run the `--resume` command it prints
-once, without changing the code, and report it if that fails too. The
-reviewers read the change and run nothing: the lanes above are its testing,
+it covered (above any `stack-info:` line, per AGENTS.md, Recording the review).
+
+If review fails or the combined result is incomplete, retry once on
+unchanged work as described in AGENTS.md, Code Review. If a reviewer’s
+session expired, there is no saved session or the script directs you to
+start over, start a new review without `--resume`. Otherwise use the
+printed `scripts/autoreview.py --resume <id>` for a half-done round or
+repeat the failed autoreview command for an unchanged saved session.
+The interactive Claude command cannot complete the review.
+
+Report a persistent failure and continue local fixes, tests and commits.
+Check partial findings and review the updated work. Resume when possible.
+Start a new review if there is no saved session or the script directs
+you to. Keep review pending until it passes.
+
+The reviewers read the change and run nothing: the lanes above are its testing,
 and a finding that reading could not settle names a command for you to run
 (AGENTS.md, Code Review). If it
 warns that only one reviewer (Claude or Codex) is installed, say so to the
