@@ -2120,12 +2120,15 @@ def _m_pair_block_m_is_valid(state: CuteTcgen05Config) -> bool:
     and N may end in a partial last tile too (``_m_pair_n_edge_is_valid``).
     16-bit fused epilogues (SIMT, rowvec/colvec, ``epi_tma``, shared fanout)
     are admitted without a dedicated c_input producer warp. Batched kernels,
-    D-less row-scatter sinks (``m_subtile_count == 1``), a single partial M
-    tile (M < 512), M tails <= 256 rows, and M-edge + K-tail shapes keep
+    reduction sinks, D-less row-scatter sinks, a single partial M tile
+    (M < 512), M tails <= 256 rows, and M-edge + K-tail shapes keep
     block_m=256.
     """
     if (
         state.matmul_has_leading_passthrough
+        # Reduction sinks need one M subtile per epilogue walk, even with
+        # only one tile store (e.g. out = v, part = v.sum(1)).
+        or state.has_reduction_sink
         or (
             state.pipeline_smem_facts is not None
             and state.pipeline_smem_facts.no_output_ring

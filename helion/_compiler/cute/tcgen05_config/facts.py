@@ -1638,6 +1638,7 @@ def _dense_aligned_n_m_pair_envelope(state: CuteTcgen05Config) -> bool:
     return (
         facts is not None
         and not state.matmul_has_leading_passthrough
+        and not state.has_reduction_sink
         and facts.shape[0] % (2 * TCGEN05_TWO_CTA_BLOCK_M) == 0
     )
 
