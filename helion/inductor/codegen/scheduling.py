@@ -16,6 +16,7 @@ from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.codegen.triton import TritonScheduling
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import Reduction
 from torch._inductor.ops_handler import OpsHandler
@@ -26,6 +27,8 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import get_fused_kernel_name
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.functions import Where
 
 from ..._compiler._inductor.template_buffer import HelionTemplateBuffer
@@ -158,6 +161,26 @@ def has_dot(node: BaseSchedulerNode) -> bool:
     """Whether `node` holds a native matmul, which only HelionChoices lowers with
     cuda_backend "helion"."""
     return any(snode.is_native_matmul() for snode in node.get_nodes())
+
+
+def has_non_affine_store(node: BaseSchedulerNode) -> bool:
+    """Whether any write in `node` indexes through FloorDiv or ModularIndexing,
+    as a transposed contiguous copy does. CuTe's tensor-core store emitter
+    rejects non-affine epilogue store indices, so declining fusion keeps the
+    dot on tensor cores and runs the transpose in its own kernel."""
+    for snode in node.get_nodes():
+        if (
+            not isinstance(snode, SchedulerNode)
+            or snode._body is None
+            or snode.read_writes is None
+        ):
+            continue
+        for write in snode.read_writes.writes:
+            if isinstance(write, MemoryDep) and write.index.has(
+                FloorDiv, ModularIndexing
+            ):
+                return True
+    return False
 
 
 class Unsupported(RuntimeError):
@@ -507,6 +530,12 @@ class HelionScheduling(SIMDScheduling):
             for sn in node2.get_nodes()
         ):
             return False
+        if helion_config.backend == "cute":
+            dot1, dot2 = has_dot(node1), has_dot(node2)
+            if dot1 and not dot2 and has_non_affine_store(node2):
+                return False
+            if dot2 and not dot1 and has_non_affine_store(node1):
+                return False
         with config.patch({"triton.tiling_prevents_pointwise_fusion": False}):
             return super().can_fuse(node1, node2)
 
