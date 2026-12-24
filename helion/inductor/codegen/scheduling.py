@@ -529,10 +529,11 @@ class HelionScheduling(SIMDScheduling):
 
     @staticmethod
     def describe_matmul_reduction(nodes: Sequence[SchedulerNode]) -> MatmulReduction:
-        row = nodes[-1]
+        dot, row = nodes[0], nodes[-1]
         (product,) = row.read_writes.reads
         assert isinstance(row.node, ComputedBuffer)
-        return MatmulReduction(product.name, row.node)
+        outer = HelionChoices.reduces_matrix_rows(dot)
+        return MatmulReduction(product.name, row.node, "y" if outer else "x")
 
     def _codegen_native_matmul_row_epilogue(self, nodes: list[SchedulerNode]) -> Any:  # noqa: ANN401
         epilogue = self.describe_matmul_reduction(nodes)

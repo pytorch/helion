@@ -1768,13 +1768,22 @@ class TestTransposeMatmul(TestCase):
         x = cuda_tensor(8192, 1024, dtype=torch.bfloat16)
         w = cuda_tensor(1024, 1024, dtype=torch.bfloat16)
         with patch.object(HelionChoices, "transpose_matmul", return_value=True):
-            dot, row = helion_sources(fn, x, w)
+            dot, row = helion_sources(fn, x, w, backend="triton")
+            fused, fold = helion_sources(fn, x, w, backend="cute")
         self.assertIn("for tile_y, tile_x in hl.tile([1024, 8192]):", dot)
         self.assertIn("in0[tile_y, tile_r]", dot)
         self.assertIn("in1[tile_r, tile_x]", dot)
         self.assertIn("out0[tile_y, tile_x]", dot)
         self.assertIn("for tile_x in hl.tile(8192):", row)
         self.assertIn("in0[tile_x, :]", row)
+        # CuTe restores the output orientation so adjacent columns
+        # contribute to the same row sum without transposing the store.
+        self.assertIn("hl.tile([8192, 1024], block_size=[block_y, block_x])", fused)
+        self.assertIn("in0[tile_r, tile_x]", fused)
+        self.assertIn("in1[tile_y, tile_r]", fused)
+        self.assertIn("out0[tile_y, tile_x]", fused)
+        self.assertIn("ws[tile_y, tile_x.id] = torch.sum(", fused)
+        self.assertIn("in0[tile_x, :]", fold)
 
     def test_skinny_rule_reads_the_offsets(self):
         # b sliced from a graph input: a ReinterpretView at the slice's offset
@@ -2192,6 +2201,35 @@ class TestMatmulReduction(TestCase):
         self.assertIn("ws[tile_y, tile_x.id] = torch.amax(", dot)
         self.assertIn("torch.amax(", fold)
 
+    def test_column_partials(self):
+        def fn(a, b):
+            y = a @ b
+            return y, y.float().sum(0)
+
+        dot, fold = helion_sources(fn, *self.matrices())
+        self.assertIn("hl.register_block_size(128, 4096)", dot)
+        self.assertIn("parts = tile_y.block_size // 128", dot)
+        self.assertIn(".view(parts, 128, tile_x), 1)", dot)
+        self.assertIn("in0[:, tile_x]", fold)
+        self.assertIn("torch.sum(", fold)
+
+    def test_column_partial_tiles(self):
+        def check(m, n, reduce):
+            with self.subTest(m=m, reduce=reduce):
+
+                def fn(a, b):
+                    y = a @ b
+                    return y, reduce(y.float(), 0)
+
+                dot, fold = helion_sources(fn, *self.matrices(m=m, n=n))
+                self.assertIn(f"helion.cdiv({m}, block_y)", dot)
+                self.assertIn(f"ws[tile_y.id, tile_x] = torch.{reduce.__name__}(", dot)
+                self.assertIn("in0[:, tile_x]", fold)
+                self.assertIn(f"torch.{reduce.__name__}(", fold)
+
+        check(4160, 1024, torch.sum)
+        check(256, 16384, torch.amax)
+
     def test_reduction_of_returned_epilogue(self):
         def fn(a, b):
             y = (a @ b).relu()
@@ -2229,6 +2267,106 @@ class TestMatmulReduction(TestCase):
                 if "_partials = helion_fused_" in line
             ),
         )
+
+    def test_column_transposed_product(self):
+        def fn(x, w):
+            y = x @ w.T
+            return y, y.float().sum(0)
+
+        x, w = self.matrices(m=8192, k=1024)
+        with patch.object(HelionChoices, "transpose_matmul", return_value=True):
+            dot, fold = helion_sources(fn, x, w)
+        self.assertIn("in1[tile_y, tile_r]", dot)
+        self.assertIn("in0[tile_r, tile_x]", dot)
+        self.assertIn("ws[tile_y.begin // 128", dot)
+        self.assertIn("in0[:, tile_x]", fold)
+
+    def test_last_column_group(self):
+        def fn(a, b):
+            y = a @ b
+            return y, y.float().sum(0)
+
+        dot, _ = helion_sources(fn, *self.matrices(m=8064, k=64))
+        self.assertIn("hl.register_block_size(128, 128)", dot)
+        self.assertIn("helion.cdiv(8064, 128)", dot)
+
+    def test_column_sum_split_with_another_reader(self):
+        # A returned view alone can still use the dot's partials.
+        def check(read, *, partials=False):
+            code = helion_output_code(lambda a, b: read(a @ b), *self.matrices())
+            self.assertEqual("return ws" in code, partials)
+            # Otherwise keep Inductor's split and fold. One sum over
+            # in0[:, tile_x] leaves the full height to each output tile.
+            self.assertEqual(code.count("torch.sum("), 2)
+
+        def shared_cast(y):
+            g = y.float()
+            return g * 2, g.T.sum(1)
+
+        check(shared_cast)
+        check(lambda y: (y.T, y.float().sum(0)), partials=True)
+        check(lambda y: (y.relu(), y.float().sum(0)))
+        check(lambda y: (y.sum(0), y.T.relu()))
+        check(lambda y: (y.T.float().sum(-1), y.relu()))
+
+    def test_column_sum_of_returned_epilogue(self):
+        def shared(a, b):
+            y = a @ b
+            z = y.relu()
+            return z, z.sum(0), y * 2
+
+        def biased(a, b, bias):
+            z = (a @ b).float() + bias
+            return z, z.sum(0)
+
+        def chain(a, b):
+            z = (a @ b).relu()
+            w = z * 2
+            return z, w, w.sum(0)
+
+        def through_view(a, b):
+            y = (a @ b).T
+            z = y.relu()
+            return z, z.sum(1), y * 2
+
+        def reshape(a, b):
+            z = (a @ b).reshape(1024, 4096).relu()
+            return z, z.sum(0)
+
+        def relu(a, b):
+            z = (a @ b).relu()
+            return z, z.sum(0)
+
+        def scaled(a, b, scale):
+            z = ((a @ b).float() * scale).to(a.dtype)
+            return z, z.sum(0, dtype=torch.float32)
+
+        args = self.matrices()
+        bias = cuda_tensor(1024, dtype=torch.float32)
+        with patch.object(HelionChoices, "transpose_matmul", return_value=True):
+            for code in (
+                helion_output_code(shared, *args),
+                helion_output_code(biased, *args, bias),
+                helion_output_code(chain, *args),
+                helion_output_code(through_view, *args),
+                helion_output_code(reshape, *args),
+            ):
+                self.assertNotIn("return ws", code)
+                self.assertEqual(code.count("torch.sum("), 2)
+            self.assertIn("return ws", helion_output_code(relu, *args))
+            self.assertIn("return ws", helion_output_code(scaled, *args, bias))
+
+    def test_column_sum_split_without_dense_fusion(self):
+        # Each sum has one user, but the scheduler cannot fold it into a
+        # dot with broadcast loads, a lossy cast or reinterpreted axes.
+        for fn in (
+            lambda a, b: (a[:1].expand_as(a) @ b).float().sum(0),
+            lambda a, b: (a @ b).half().float().sum(0),
+            lambda a, b: (a @ b).reshape(1024, 4096).float().sum(0),
+        ):
+            code = helion_output_code(fn, *self.matrices())
+            self.assertNotIn("return ws", code)
+            self.assertEqual(code.count("torch.sum("), 2)
 
     def test_both_orders_of_pointwise_sibling(self):
         def check(read):
