@@ -6381,7 +6381,51 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
-def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+def _narrow_col_reduction_seeds(
+    state: CuteTcgen05Config, m: int, n: int
+) -> list[Config]:
+    """Try narrower TMA stores on tall, unbatched GEMMs with a column sum.
+
+    For BF16 8192x4608x1024 with one auxiliary matrix, a 192-wide tile
+    can store six groups of 32 columns with six A/B stages. The original
+    seed stores three groups of 64 and fits five stages. With exp and erf
+    on the auxiliary matrix before the accumulator wait, the new seed
+    ran in 98.60 us on GB300 vs 222.22 us for the original TMA seed.
+    Keep both in the search. Use the interleaved four-tile L2 grouping
+    only on a grid with at least eight row tiles and multiple column tiles.
+    """
+    pipeline = state.pipeline_smem_facts
+    block_m = TCGEN05_TWO_CTA_BLOCK_M
+    if m < 8 * block_m or pipeline is None or pipeline.epilogue_transcendental_ops < 2:
+        return []
+    found = []
+    for width in ALIGNED_N_CHOICES:
+        if width % 32 or n <= width or n % width:
+            continue
+        for values, plan in facts._dense_aligned_n_proved_plans(
+            state, width, block_m=block_m
+        ):
+            if (
+                values.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+                != TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            ):
+                continue
+            narrow = values | {
+                TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: 32,
+                TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT,
+                "pid_type": "persistent_interleaved",
+                "l2_groupings": [4],
+            }
+            deep = facts._dense_aligned_n_plan(state, narrow)
+            if deep is not None and deep.max_ab_stages > plan.max_ab_stages:
+                narrow["tcgen05_ab_stages"] = deep.max_ab_stages
+                found.append(Config.from_dict(narrow))
+    return found
+
+
+def _col_reduction_seed_configs(
+    state: CuteTcgen05Config, *, search: bool = False
+) -> list[Config]:
     """Deep-AB persistent tcgen05 seeds for kernels with column-reduction sinks.
 
     Column-reduction sinks lower on 128-row-per-CTA tiles with ``cluster_n=1``:
@@ -6696,7 +6740,10 @@ def _col_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if prefer_two_cta:
         _emit_family(2, TCGEN05_TWO_CTA_BLOCK_M, (256, 128))
         if state.dense_gemm_facts is not None:
-            for aligned_seed in dense_aligned_n_search_seed_configs(state):
+            aligned = dense_aligned_n_search_seed_configs(state)
+            if search and state.dense_gemm_facts.batch is None:
+                aligned.extend(_narrow_col_reduction_seeds(state, m, n))
+            for aligned_seed in aligned:
                 try:
                     state.config_spec.normalize(
                         dict(aligned_seed.config), _fix_invalid=False
@@ -8827,7 +8874,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     tf_seeds = _tile_factor_seed_configs(state) if state.tile_factor is not None else []
     staged_seeds = _staged_epilogue_seed_configs(state) if state.staged_epilogue else []
     if state.has_col_reduction_sink:
-        return [*tf_seeds, *_col_reduction_seed_configs(state)]
+        return [*tf_seeds, *_col_reduction_seed_configs(state, search=True)]
     if state.prologue_active:
         return [*prologue_seed_configs(state), *_simt_gemv_seed_configs(state)]
     if state.dual_b_count > 1:
