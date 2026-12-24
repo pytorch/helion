@@ -366,7 +366,11 @@ def _inductors_rounding(
     # API: checked with PyTorch 2.13.0 (Triton 3.7.1), 2.14.1 (3.8.0) and
     # 2.16 (3.9.0).  A PyTorch that moves or renames them breaks this helper.
     symbol = sympy.Symbol("rounded_operand", integer=True if integer else None)
-    with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int64")):
+    # (Newer Inductor reads ``index_dtype_or_placeholder``; older, ``index_dtype``.)
+    kernel = SimpleNamespace(
+        index_dtype="tl.int64", index_dtype_or_placeholder="tl.int64"
+    )
+    with V.set_kernel_handler(kernel):
         return texpr(rounding(symbol)).replace("rounded_operand", operand)
 
 
