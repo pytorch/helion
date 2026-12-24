@@ -56,6 +56,7 @@ from .._argument_device import _canonicalize_argument_device
 from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
 from .._argument_device import _follows_current_device
+from .._compat import _amd_base_arch_for_index
 from .._compat import requires_torch_version
 from .._compat import shape_env_size_hint
 from .._compat import supports_torch_compile_fusion
@@ -2828,8 +2829,8 @@ def _resolved_argument_device(args: Sequence[object]) -> torch.device | None:
     (``torch.device("cuda")`` ahead of every tensor) resolved against the
     device that is current at the call (``_canonicalize_argument_device``).
 
-    The base signature holds the compute capability and the named target of
-    that device, and the compiler facts its SM count
+    The base signature holds the hardware key of the target (including
+    ROCm architecture and CU count), and the compiler facts its SM count
     (``_device_specialization_key``, ``_CompilerSeedSpecializationExtractor``).
     The values of the arguments do not fix it where it follows the current
     device, or where a dict's insertion order decides which of several
@@ -2852,9 +2853,10 @@ def _device_specialization_key(
 
     `_find_device` intentionally searches tensors and bare `torch.device`
     objects inside supported containers to match binding device selection.
-    CUDA capability and targets used by compiler promotion heuristics
-    split entries. On XPU the model also sets the minimum dot tile even
-    with heuristics disabled. Compatible devices can share a binding.
+    CUDA capability, ROCm architecture and CU count, and targets used by
+    compiler promotion heuristics split entries. On XPU the model also
+    sets the minimum dot tile even with heuristics disabled. Compatible
+    devices can share a binding.
     """
     try:
         device = _canonicalize_argument_device(_find_device(tuple(args)))
@@ -2872,6 +2874,16 @@ def _device_specialization_key(
         # but a new ordinal can still hit an old binding on the slow path.
         model, product = xpu_model(device)
         promotion_key = (("xpu_model", model), ("xpu_product", product), *promotion_key)
+    elif (
+        torch.version.hip is not None
+        and device_type == "cuda"
+        and device.index is not None
+        and (arch := _amd_base_arch_for_index(device.index)) is not None
+    ):
+        # ROCm can report the same major/minor pair for architectures
+        # with different tuning domains, including GFX9 APUs without MFMA.
+        count = torch.cuda.get_device_properties(device.index).multi_processor_count
+        promotion_key = (("amd_arch", arch), ("amd_cus", str(count)), *promotion_key)
     return device_type, target_device_capability(device), promotion_key
 
 

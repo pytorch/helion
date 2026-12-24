@@ -15,6 +15,8 @@ from typing import Callable
 from typing import Literal
 from typing import cast
 
+import torch
+
 from .._compat import warps_to_threads
 from ..exc import AutotuneError
 from ..exc import InvalidConfig
@@ -810,7 +812,12 @@ class ConfigGeneration:
     ) -> None:
         """Halve the block sizes until their product fits ``num_warps`` warps
         of ``max_elements_per_thread`` elements each."""
-        num_threads = warps_to_threads(cast("int", flat_config[self.num_warps_index]))
+        num_warps = cast("int", flat_config[self.num_warps_index])
+        num_threads = (
+            warps_to_threads(num_warps, self.config_spec.device)
+            if torch.version.hip is not None
+            else warps_to_threads(num_warps)
+        )
         # Respect the backend's per-tile element ceiling (Triton: 2**20;
         # Pallas: None, since the real bound is VMEM bytes). Unit-test
         # callers may invoke shrink_config without an active environment;

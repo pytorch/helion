@@ -911,6 +911,7 @@ class TestConfigAPI(TestCase):
         self.assertIs(helion.Config, runtime.Config)
         self.assertIs(helion.Config, helion.runtime.Config)
 
+    @patch("helion.runtime.kernel._amd_base_arch_for_index", lambda index: None)
     def test_cuda_device_capability_specializes_bound_kernel_cache_key(self) -> None:
         @helion.kernel()
         def device_key_kernel(device: hl.constexpr) -> None:
@@ -2957,6 +2958,7 @@ class TestHardwareConfigSpecRanges(TestCase):
     are used based on the GPU architecture.
     """
 
+    @patch("helion.autotuner.config_spec.amd_tunable_arch", lambda device: None)
     def test_flat_config_uses_nvidia_ranges_when_not_amd(self) -> None:
         """Test that flat_config uses NVIDIA ranges (1-32, 1-8) when not on AMD."""
         from helion._compiler.triton.backend import TritonBackend

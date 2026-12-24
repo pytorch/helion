@@ -24,8 +24,11 @@ import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 import torch.distributed as dist
 
+from .._compat import GCN5_APUS
 from .._compat import _regs_per_block
 from .._compat import amd_base_arch
+from .._compat import amd_tunable_arch
+from .._compat import amd_tunable_scope
 from .._compat import config_device_capability
 from .._compat import device_num_sm
 from .._compat import get_triton_version
@@ -1372,7 +1375,21 @@ class ConfigSpec:
         # fields, normalization phases, seeds); stateless, so one object per
         # backend serves every spec.
         self.search_surface: BackendSearchSurface = backend.config_spec_extension()
+        # Resolve an indexless ROCm target before recording any of its
+        # tuning facts. A current-device change after binding must not
+        # change the MFMA guard, XCD count or wave size used for search.
+        if (
+            torch.version.hip is not None
+            and (device is None or (device.type == "cuda" and device.index is None))
+            and torch.cuda.is_available()
+        ):
+            device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
+        self._cdna_tunables = supports_amd_cdna_tunables(device)
+        self._amd_tunable_arch = (
+            amd_tunable_arch(device) if self.backend_name == "triton" else None
+        )
+        self._legacy_gcn5 = self._amd_tunable_arch in GCN5_APUS
         # ``VALID_KEYS`` split into (supported, unsupported), keyed on the
         # backend and target it was computed for; see ``_config_key_support``.
         self._config_key_support_cache: (
@@ -1827,18 +1844,21 @@ class ConfigSpec:
         self.persistent_reduction_numel_constraints: dict[
             int, list[TensorNumelConstraint]
         ] = {}
-        self.load_eviction_policies = ListOf(
-            EnumFragment(choices=get_valid_eviction_policies(backend)),
-            length=0,
-        )
-        self.load_cache_modifiers = ListOf(
-            EnumFragment(choices=get_valid_load_cache_modifiers(self.backend_name)),
-            length=0,
-        )
-        self.store_cache_modifiers = ListOf(
-            EnumFragment(choices=get_valid_store_cache_modifiers(self.backend_name)),
-            length=0,
-        )
+        with amd_tunable_scope(self._cdna_tunables):
+            self.load_eviction_policies = ListOf(
+                EnumFragment(choices=get_valid_eviction_policies(backend)),
+                length=0,
+            )
+            self.load_cache_modifiers = ListOf(
+                EnumFragment(choices=get_valid_load_cache_modifiers(self.backend_name)),
+                length=0,
+            )
+            self.store_cache_modifiers = ListOf(
+                EnumFragment(
+                    choices=get_valid_store_cache_modifiers(self.backend_name)
+                ),
+                length=0,
+            )
         self.indexing = ListOf(
             EnumFragment(choices=self.valid_indexing_types()),
             length=0,
@@ -2449,7 +2469,8 @@ class ConfigSpec:
         # with ``per_element``): a flattened tile decodes each of their
         # indices from the flat offset.
         self.cute_tile_index_block_ids: set[int] = set()
-        self.backend_tunable_fragments = self.backend.tunable_fragments()
+        with amd_tunable_scope(self._cdna_tunables):
+            self.backend_tunable_fragments = self.backend.tunable_fragments()
         # A backend may give a fragment to any of its own surface's keys
         # (built-in or plugin) except Helion's gated generic ones;
         # _surface_key_fragments adds those to the search.
@@ -2465,7 +2486,7 @@ class ConfigSpec:
         unsupported = sorted(
             key
             for key in self._surface_key_fragments()
-            if not self.backend.supports_config_key(key)
+            if not self.supports_config_key(key)
         )
         if unsupported:
             raise RuntimeError(
@@ -2815,14 +2836,16 @@ class ConfigSpec:
             self.backend_name,
             self.device,
             self.target_device_capability,
+            self._cdna_tunables,
             registry_generation(),
         )
         cached = self._config_key_support_cache
         if cached is None or cached[0] != state:
             keys = valid_keys()
-            supported = frozenset(
-                key for key in keys if self._supports_config_key_uncached(key)
-            )
+            with amd_tunable_scope(self._cdna_tunables):
+                supported = frozenset(
+                    key for key in keys if self._supports_config_key_uncached(key)
+                )
             cached = (state, supported, keys - supported)
             self._config_key_support_cache = cached
         return cached[1], cached[2]
@@ -2852,9 +2875,6 @@ class ConfigSpec:
                 and self.backend.supports_config_key(key)
             )
         if key == "flatten_dot_stores":
-            # By the compile device, not the GPU ``supports_amd_cdna_tunables``
-            # read first (KNOWN_GAPS.md,
-            # amd-cdna-tunables-follow-the-first-current-gpu).
             return self.backend.supports_config_key(key) and (
                 is_amd_cdna_device(self.device)
             )
@@ -2930,7 +2950,7 @@ class ConfigSpec:
             return EnumFragment(
                 choices=(default, *(s for s in range(11) if s != default))
             )
-        if supports_amd_cdna_tunables():
+        if self._cdna_tunables:
             return IntegerFragment(1, 4, self._default_num_stages())
         if self.backend_name == "metal":
             return IntegerFragment(1, 1, 1)
@@ -3383,6 +3403,23 @@ class ConfigSpec:
 
         surface.normalize_family_gates(self, config, fix_invalid=_fix_invalid)
 
+        if self._amd_tunable_arch is not None and not self._cdna_tunables:
+            # A process that queried CDNA first searched the whole CDNA
+            # menu even on RDNA. Saved winners and explicit settings look
+            # alike. Drop the retired keys before backend validation.
+            for name in (
+                "matrix_instr_nonkdim",
+                "xcd_remap",
+                "load_cache_modifiers",
+                "store_cache_modifiers",
+            ):
+                if name in config:
+                    log.warning(
+                        "Ignoring legacy CDNA option %s on %s",
+                        name,
+                        self._amd_tunable_arch,
+                    )
+                    config.pop(name)
         if unsupported := self.unsupported_config_keys(config):
             # Separate backend-specific keys (e.g. AMD tunables, TileIR tunables)
             # from common keys (e.g. num_warps, num_stages, indexing).
@@ -4248,7 +4285,8 @@ class ConfigSpec:
         Very small block sizes produce enormous grids that the autotuner
         wastes time exploring.  This heuristic floors each root grid so its
         program count (the product of its dimensions' block counts) stays
-        within a budget derived from ``num_compute_units``.
+        within a budget derived from the target's CU count on visible
+        ROCm devices or from ``num_compute_units`` otherwise.
 
         The budget is shared across the dimensions of one grid by water
         filling: a dimension that cannot use its even share of the budget
@@ -4266,7 +4304,19 @@ class ConfigSpec:
         if not self.grid_block_ids:
             return
 
-        budget = num_compute_units() * GRID_PROGRAMS_PER_COMPUTE_UNIT
+        # The ROCm binding key includes the unreserved CU count for the
+        # device being compiled. Do not use a different device's floor.
+        if (
+            torch.version.hip is not None
+            and self.device is not None
+            and self.device.type == "cuda"
+            and self.device.index is not None
+            and self.device.index < torch.cuda.device_count()
+        ):
+            units = device_num_sm(self.device)
+        else:
+            units = num_compute_units()
+        budget = units * GRID_PROGRAMS_PER_COMPUTE_UNIT
         for grid in self._grid_floor_groups():
             specs: list[BlockSizeSpec] = []
             for grid_bid in grid:
@@ -4923,7 +4973,8 @@ class ConfigSpec:
             num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(
                 1, TILEIR_MAX_NUM_WARPS, DEFAULT_NUM_WARPS
             )
-        elif supports_amd_cdna_tunables():
+        elif self._cdna_tunables or self._legacy_gcn5:
+            # These GFX9 APUs lack MFMA but still use 64-thread waves.
             num_warps_fragment = NumWarpsFragment(1, 16, DEFAULT_NUM_WARPS)
         else:
             num_warps_fragment = NumWarpsFragment(1, 32, DEFAULT_NUM_WARPS)
