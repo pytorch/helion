@@ -175,6 +175,10 @@ class _AuxStepRecord:
     aux_colvec_stride: int | str | None = None
 
     @property
+    def trs_rc(self) -> str:
+        return f"{self.aux_tile}_tRS_rC"
+
+    @property
     def is_boolean_mask(self) -> bool:
         return self.aux_dtype == "cutlass.Boolean"
 
@@ -193,6 +197,73 @@ class _AuxStepRecord:
     def edge_rmem_value(self) -> str:
         """The value of the element-wise filled fragment ``aux_rmem``."""
         return self.mask_value(f"{self.aux_rmem}.load()")
+
+
+def _rounded_zero_mask_polarity(
+    chain: Tcgen05UnaryEpilogueChain,
+    dtype: torch.dtype,
+    records: list[_AuxStepRecord],
+    riders: Tcgen05RowReductionRiders | None,
+) -> bool | None:
+    """Keep the fp32 select when a reduction reads before the store cast."""
+    # Rounding after a select between +0.0 and the accumulator gives
+    # the same 16-bit values as selecting after rounding.
+    if (
+        dtype not in (torch.float16, torch.bfloat16)
+        or len(records) != 1
+        or not records[0].is_boolean_mask
+        or records[0].broadcast_axis is not None
+        or (
+            riders is not None
+            and any(
+                r.from_pre_cast
+                and (r.post_store_dag is not None or r.suffix[:1] != (dtype,))
+                for r in riders.rides
+            )
+        )
+    ):
+        return None
+    return chain.zero_mask_polarity
+
+
+def _packed_zero_mask(
+    carrier: str,
+    mask: str,
+    target_dtype: str,
+    zero_on_true: bool,
+    indent: str,
+) -> tuple[str, str]:
+    """Apply eight boolean bytes to four register words of a rounded fragment."""
+    op = (
+        "_cute_mask_bool_zero_true_u4_b16"
+        if zero_on_true
+        else "_cute_mask_bool_zero_false_u4_b16"
+    )
+    # Both fragments have the same layout. Group consecutive physical
+    # registers, since recasting a retiled (2, 4):(4, 1) layout directly
+    # visits data words in order 0, 2, 1, 3 but mask words in order 0, 1.
+    body = f"""_tcgen05_masked.store({carrier}.load().to({target_dtype}))
+_tcgen05_flat = cute.make_layout(cute.size({mask}))
+_tcgen05_mask_bits = cute.recast_tensor(cute.make_tensor({mask}.iterator, _tcgen05_flat), cutlass.Uint32)
+_tcgen05_data_bits = cute.recast_tensor(cute.make_tensor(_tcgen05_masked.iterator, _tcgen05_flat), cutlass.Uint32)
+for _tcgen05_block in cutlass.range_constexpr(cute.size(_tcgen05_masked) // 8):
+    _tcgen05_d = cutlass.const_expr(_tcgen05_block * 4)
+    _tcgen05_m = cutlass.const_expr(_tcgen05_block * 2)
+    _tcgen05_selected = {op}(
+        _tcgen05_data_bits[_tcgen05_d], _tcgen05_data_bits[_tcgen05_d + 1],
+        _tcgen05_data_bits[_tcgen05_d + 2], _tcgen05_data_bits[_tcgen05_d + 3],
+        _tcgen05_mask_bits[_tcgen05_m], _tcgen05_mask_bits[_tcgen05_m + 1])
+    for _tcgen05_j in cutlass.range_constexpr(4):
+        _tcgen05_data_bits[_tcgen05_d + _tcgen05_j] = _tcgen05_selected[_tcgen05_j]
+"""
+    arms = f"0.0, {carrier}.load()" if zero_on_true else f"{carrier}.load(), 0.0"
+    src = (
+        f"_tcgen05_masked = cute.make_rmem_tensor({mask}.layout, {target_dtype})\n"
+        f"if cutlass.const_expr(cute.size({mask}) % 8 == 0 and cute.cosize({mask}.layout) == cute.size({mask})):\n"
+        + textwrap.indent(body, "    ")
+        + f"else:\n    _tcgen05_masked.store(cute.where({mask}.load() != 0, {arms}).to({target_dtype}))\n"
+    )
+    return textwrap.indent(src, indent), "_tcgen05_masked.load()"
 
 
 def _exact_shape_aux_fragment_hoisted(
@@ -3906,7 +3977,7 @@ def _codegen_cute_store_tcgen05_tile(
                 tiled_copy_s2r_var = f"{rec.aux_tile}_tiled_copy_s2r"
                 thr_copy_s2r_var = f"{rec.aux_tile}_thr_copy_s2r"
                 tsr_sc_var = f"{rec.aux_tile}_tSR_sC"
-                trs_rc_var = f"{rec.aux_tile}_tRS_rC"
+                trs_rc_var = rec.trs_rc
                 tsr_rc_var = f"{rec.aux_tile}_tSR_rC"
                 rmem_shape_expr = (
                     f"{trs_rd}.layout" if retile_for_r2s else f"{ttr_racc}.shape"
@@ -4504,7 +4575,7 @@ def _codegen_cute_store_tcgen05_tile(
                 )
                 tiled_copy_s2r_var = f"{rec.aux_tile}_tiled_copy_s2r"
                 tsr_sc_var = f"{rec.aux_tile}_tSR_sC"
-                trs_rc_var = f"{rec.aux_tile}_tRS_rC"
+                trs_rc_var = rec.trs_rc
                 tsr_rc_var = f"{rec.aux_tile}_tSR_rC"
                 load_rhs = (
                     f"{trs_rc_var}.load() != 0"
@@ -5005,6 +5076,31 @@ def _codegen_cute_store_tcgen05_tile(
             safe_direct_aux_with_full_tile=safe_direct_aux_with_full_tile,
             unconditional_full_tile=unconditional_full_tile,
         )
+        if (
+            coord_layout == "trs"
+            and use_aux_smem_source
+            and not force_simt_edge_aux
+            and fanout_plan is None
+            and (
+                polarity := _rounded_zero_mask_polarity(
+                    epilogue_chain, tensor.dtype, aux_step_records, row_riders
+                )
+            )
+            is not None
+            and aux_ring_smem_names[0] is not None
+        ):
+            masked_prelude, masked_rhs = _packed_zero_mask(
+                carrier_name,
+                aux_step_records[0].trs_rc,
+                target_dtype,
+                polarity,
+                prelude_indent,
+            )
+            if rider_pre_cast_var is not None:
+                masked_prelude += (
+                    f"{prelude_indent}{rider_pre_cast_var} = {masked_rhs}\n"
+                )
+            return early_aux_prelude, masked_prelude, masked_rhs
         chain_aux_set = frozenset(epilogue_chain.auxiliary_tensor_loads)
         aux_locals_by_expr: _LeafBindings = {
             rec.expr: (

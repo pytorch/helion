@@ -18,6 +18,7 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import tcgen05_col_reduction_exchange_bytes
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import masked_gemm_columns
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -1101,3 +1102,36 @@ def test_per_cta_128_col_sink_2cta_codegen_and_mixed_refusal() -> None:
         )
         with pytest.raises((exc.BackendUnsupported, exc.InvalidConfig)):
             bk_mix.to_code(cfg_2cta)
+
+
+@pytest.mark.parametrize(
+    ("zero_on_true", "fp32_sum", "fill", "op"),
+    [
+        (True, False, 0.0, "true"),
+        (False, False, 0.0, "false"),
+        (True, True, 0.0, None),
+        (True, False, -0.0, None),
+        (True, False, 1.0, None),
+    ],
+)
+def test_zero_mask_requires_rounded_readers_and_positive_zero(
+    zero_on_true: bool, fp32_sum: bool, fill: float, op: str | None
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((256, 128), dtype=torch.bfloat16)
+        b = torch.empty((128, 128), dtype=torch.bfloat16)
+        mask = torch.empty_like(a, dtype=torch.bool)
+        bound = masked_gemm_columns._bind_isolated(
+            (a, b, mask, zero_on_true, fp32_sum, hl.constexpr(fill))
+        )
+        seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        )
+        code = bound.to_code(seed)
+        if op is not None:
+            assert f"_cute_mask_bool_zero_{op}_u4_b16(" in code
+        else:
+            assert "_cute_mask_bool_zero_" not in code
+            assert "cute.where(" in code

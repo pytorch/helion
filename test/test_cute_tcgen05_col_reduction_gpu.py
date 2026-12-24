@@ -8,6 +8,7 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_dense_tcgen05 import masked_gemm_columns
 import helion.language as hl
 
 pytestmark = [
@@ -696,3 +697,46 @@ def test_masked_rounded_col_sum(dtype: torch.dtype, ragged: bool) -> None:
     expected = torch.ones_like(mask[-1]) if ragged else ~mask[-1]
     assert torch.equal(poisoned[-1].isnan(), expected)
     assert not poisoned[0].isnan().any()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "zero_on_true"), [(torch.bfloat16, True), (torch.float16, False)]
+)
+def test_zero_mask_rounding_and_noncanonical_bytes(
+    dtype: torch.dtype, zero_on_true: bool
+) -> None:
+    m, n, k = 256, 128, 128
+    a = torch.zeros((m, k), dtype=dtype, device=DEVICE)
+    b = torch.zeros((k, n), dtype=dtype, device=DEVICE)
+    a[:, :2] = 1
+    b[0] = torch.arange(n, device=DEVICE) % 31 + 1
+    b[1] = torch.finfo(dtype).eps / 4
+    pattern = torch.tensor(
+        [0, 1, 2, 0, 128, 255, 0, 0], dtype=torch.uint8, device=DEVICE
+    )
+    row = torch.arange(m, device=DEVICE)[:, None]
+    col = torch.arange(n, device=DEVICE)
+    bits = pattern[(row + col) % 8]
+    args = (a, b, bits.view(torch.bool), zero_on_true, False, hl.constexpr(0.0))
+    bound = masked_gemm_columns._bind_isolated(args)
+    seed = next(
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.config.get("tcgen05_aux_load_mode") == "epi_tma"
+    )
+    # Check eligibility. The final fragment layout guard runs in CuTe.
+    op = "true" if zero_on_true else "false"
+    assert f"_cute_mask_bool_zero_{op}_u4_b16(" in bound.to_code(seed)
+    fn = bound.compile_config(seed, allow_print=False)
+    out, part = fn(*args)
+    zero = bits != 0 if zero_on_true else bits == 0
+    ref = b[0].expand(m, n).masked_fill(zero, 0)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    torch.testing.assert_close(part, ref.float().view(2, 128, n).sum(1), atol=0, rtol=0)
+
+    # Arithmetic masking of a NaN or infinity would contaminate these zeros.
+    a[0, 0], a[1, 0] = float("nan"), float("inf")
+    out, _ = fn(*args)
+    assert torch.equal(out[0].isnan(), ~zero[0])
+    assert torch.equal(out[1].isinf(), ~zero[1])
+    assert (out[:2][zero[:2]] == 0).all()
