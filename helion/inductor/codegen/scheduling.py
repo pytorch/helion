@@ -38,6 +38,8 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
+from ..selection import Selection
+from ..selection import is_selection
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
@@ -56,6 +58,7 @@ from .kernel import MatmulReduction
 from .kernel import masked_parts
 from .kernel import partials_sum_source
 from .overrides import HelionOverrides
+from .selection import SelectionKernel
 from .sequence import module_key
 from .sequence import note_definition
 from .sequence import predecessor
@@ -157,6 +160,11 @@ def backend_ops(backend: str) -> OrderedSet[str]:
     missing = OrderedSet(
         name for name in torch_calls if getattr(cls, name) is getattr(OpsHandler, name)
     )
+    # The generated t.view(torch.int32) reinterprets a float32 tile
+    # through aten.view.dtype. CuTe lowers this op directly, without
+    # calling its Inductor handler for to_dtype_bitcast.
+    if backend == "cute":
+        missing.discard("to_dtype_bitcast")
     # Metal inherits a plain multiply, which can fuse with the next add.
     if cls.mul_rn is OpOverrides.mul_rn:
         missing.add("mul_rn")
@@ -181,7 +189,7 @@ class Unsupported(RuntimeError):
 @functools.cache
 def supported(backend: str) -> OrderedSet[str]:
     """The op and reduction names HelionKernel emits on Helion's `backend`."""
-    return backend_ops(backend) | OrderedSet([*REDUCTIONS, "dot"])
+    return backend_ops(backend) | OrderedSet([*REDUCTIONS, "dot", "topk", "topk_index"])
 
 
 def unsupported(node: SchedulerNode) -> list[str]:
@@ -733,6 +741,8 @@ class HelionScheduling(SIMDScheduling):
         self, node: FusedSchedulerNode | SchedulerNode
     ) -> SIMDKernel[Any] | MultiKernel | None:
         group = node.get_nodes()
+        if (pick := next((sn for sn in group if is_selection(sn)), None)) is not None:
+            return self.codegen_selection(group, pick)
         if (block := self.block_reductions.get(group[0])) is not None:
             return self.codegen_block_reduction(group, block)
         if (sums := self.matmul_sums.get(group[0])) is not None:
@@ -741,6 +751,22 @@ class HelionScheduling(SIMDScheduling):
         # walks its own loops again (reindex_onto_reduction()).
         restore_unfused_reindex(node)
         return super().codegen_node(node)
+
+    def codegen_selection(
+        self, group: Sequence[BaseSchedulerNode], pick: SchedulerNode
+    ) -> None:
+        assert isinstance(pick.node, ComputedBuffer)
+        assert isinstance(pick.node.data, Selection)
+        check_supported(group)
+        kernel = SelectionKernel(
+            self.create_tiling(*pick.get_ranges()),
+            features=self._kernel_features_from_nodes([pick]),
+            override_persistent_reduction=True,
+            override_cooperative_reduction=False,
+        )
+        with kernel:
+            kernel.emit(group, pick.node.data)
+        self._finalize_nested_reduction_kernels([kernel], group, group)
 
     def codegen_block_reduction(
         self, group: Sequence[BaseSchedulerNode], block: BlockReduction

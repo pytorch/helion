@@ -29,6 +29,7 @@ from .padded_softmax import lowering_of_padded_softmax
 from .padded_softmax import record_softmax_scores
 from .reduction_order import REDUCTIONS
 from .reduction_order import reduce_in_memory_order
+from .selection import register_selection
 from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
 from .transposed_pads import PAD
@@ -51,6 +52,7 @@ def register_lowerings() -> None:
     it; a division by an online softmax's sum multiplies by its
     reciprocal. Float floor division takes out the remainder first and
     truncating tensor division rounds the quotient before truncation."""
+    register_selection()
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),

@@ -2307,6 +2307,48 @@ class TestInductorCute(InductorBackendTestCase):
         self.compile(stats, x, x.clone(), backend="cute", tol=0)
 
     @needs_native_matmul
+    def test_matmul_selection(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def project(x, w):
+            y = torch.mm(x, w.mT, out_dtype=torch.float32)
+            v, i = y.softmax(-1).topk(4)
+            return v / v.sum(-1, True), i.int()
+
+        def dependent(x, w):
+            y = torch.mm(x, w.mT, out_dtype=torch.float32)
+            return (y.sum(-1, True) - y).topk(4)
+
+        # With K=16 the 8-column B tile needs zero fill, both for an
+        # exact row and a 13-column row spanning two tiles. A full warp
+        # can still select from the accumulator. A wider row cannot.
+        for n, k, fused in (
+            (8, 16, True),
+            (13, 16, False),
+            (32, 512, True),
+            (64, 512, False),
+        ):
+            x = torch.zeros(1024, k, device=DEVICE, dtype=torch.bfloat16)
+            x[:, -1] = 1
+            w = x.new_zeros(n, k)
+            w[:, -1] = torch.arange(n, device=DEVICE) / 16
+            programs = (project, dependent) if n == 32 else (project,)
+            for fn in programs:
+                with self.subTest(n=n, k=k, fn=fn.__name__):
+                    emitted = self.compile(
+                        fn,
+                        x,
+                        w,
+                        expected=fn(x, w),
+                        backend="cute",
+                        tol=2e-6 if fn is project else 0,
+                    )
+                    self.assertEqual(sum(s.count("torch.topk(") for s in emitted), 1)
+                    if fn is project:
+                        self.assertEqual(len(emitted), 1 if fused else 2)
+
+    @needs_native_matmul
     @skipIfRefEager("requires a CuTe kernel with 32 reduction threads")
     def test_matmul_row_constant(self):
         # Here the row kernel adds the residual. A sum in a chain of
