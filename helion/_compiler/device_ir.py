@@ -869,11 +869,21 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
             state.codegen._cute_active_graph_info = previous_active_graph_info
 
 
+# The targets that call child graphs: ``_control_flow_graph_entries`` gives
+# entries to these alone, and ``control_flow_calls`` finds their nodes.
+_CONTROL_FLOW_TARGETS = (
+    _tracing_ops._for_loop,
+    _tracing_ops._for_loop_step,
+    _tracing_ops._if,
+    _tracing_ops._while_loop,
+)
+
+
 def _control_flow_graph_entries(
     node: torch.fx.Node,
 ) -> tuple[tuple[int, int | None], ...]:
     """Child IDs and direct capture slots, excluding mutable while state."""
-    if node.op != "call_function":
+    if node.op != "call_function" or node.target not in _CONTROL_FLOW_TARGETS:
         return ()
     if _tracing_ops.is_for_loop_target(node.target):
         if len(node.args) >= 4 and isinstance(node.args[0], int):
@@ -899,6 +909,28 @@ def _control_flow_graph_entries(
 
 def control_flow_child_graph_ids(node: torch.fx.Node) -> tuple[int, ...]:
     return tuple(graph_id for graph_id, _slot in _control_flow_graph_entries(node))
+
+
+def find_calls(
+    graph: torch.fx.Graph, targets: Iterable[Callable[..., object]]
+) -> list[torch.fx.Node]:
+    """The calls of ``graph`` to any of ``targets``, in graph order.
+
+    They come from FX's index of a graph's nodes by target, which every
+    insertion, removal and change of target keeps current, so a query costs
+    the calls it finds, not a walk of the whole graph: per-load proofs of a
+    large kernel ask for them once per load."""
+    return sorted(
+        node
+        for target in targets
+        for node in graph.find_nodes(op="call_function", target=target, sort=False)
+    )
+
+
+def control_flow_calls(graph: torch.fx.Graph) -> list[torch.fx.Node]:
+    """The nodes of ``graph`` that can call child graphs, in graph order
+    (``find_calls``)."""
+    return find_calls(graph, _CONTROL_FLOW_TARGETS)
 
 
 def codegen_node_order(
@@ -1073,7 +1105,7 @@ def control_flow_parent_entries(
     return {
         child_id: (node, slot)
         for info in graphs
-        for node in info.graph.nodes
+        for node in control_flow_calls(info.graph)
         for child_id, slot in _control_flow_graph_entries(node)
         if slot is not None
     }

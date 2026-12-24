@@ -16,6 +16,8 @@ from helion._compiler.device_ir import NodeArgsGraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import WhileConditionGraphInfo
 from helion._compiler.device_ir import WhileLoopGraphInfo
+from helion._compiler.device_ir import control_flow_calls
+from helion._compiler.device_ir import control_flow_child_graph_ids
 from helion._compiler.device_ir import control_flow_parent_entries
 from helion.language import _tracing_ops
 
@@ -159,3 +161,28 @@ def test_codegen_captures_and_branch_links_belong_to_the_copy(
             assert tuple(info.node_args) == original_args[info.graph_id]
         if isinstance(info, IfGraphInfo):
             assert info.else_branch == 3
+
+
+def test_control_flow_calls_are_the_nodes_with_child_graphs():
+    ir = _nested_graphs()
+    for info in ir.graphs:
+        assert control_flow_calls(info.graph) == [
+            node for node in info.graph.nodes if control_flow_child_graph_ids(node)
+        ]
+    # The index holds the four tracing ops that call child graphs and no other,
+    # and a node whose target changes after it is made moves with it.
+    graph = Graph()
+    callers = set()
+    for name, target in vars(_tracing_ops).items():
+        if callable(target):
+            node = graph.call_function(target, (1, 2, 3, [], []))
+            assert bool(control_flow_child_graph_ids(node)) == (
+                node in control_flow_calls(graph)
+            ), name
+            if node in control_flow_calls(graph):
+                callers.add(name)
+    assert callers == {"_for_loop", "_for_loop_step", "_if", "_while_loop"}
+    node = graph.call_function(operator.add, (1, 2, 3, [], []))
+    assert node not in control_flow_calls(graph)
+    node.target = _tracing_ops._for_loop
+    assert control_flow_calls(graph)[-1] is node

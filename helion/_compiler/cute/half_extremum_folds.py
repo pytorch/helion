@@ -50,6 +50,9 @@ from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_written
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from collections.abc import Sequence
+
     from ..device_ir import DeviceIR
 
 HELPER = "_cute_half_packet_extremum_f32"
@@ -109,57 +112,64 @@ def loads_packet(value: ast.expr) -> bool:
     )
 
 
-def loaded_packets(body: list[ast.stmt]) -> frozenset[str]:
+def loaded_packets(
+    body: list[ast.stmt],
+    walked: Sequence[ast.AST] | None = None,
+    parents: Mapping[int, ast.AST] | None = None,
+) -> frozenset[str]:
     """The names every binding of which in ``body`` assigns a loaded packet
     (``loads_packet``), a plain alias of another such name, or an element of
     a list that holds only such names (the loads-first lane unroll stashes
     its packets in one): SSA values, whose lanes no store can change.  Such
     a list is bound only to list displays and otherwise only appended to or
     indexed by element; any other use (a call it is passed to, an alias, a
-    slice) may put anything into it."""
-    parents = {
-        id(child): parent
-        for statement in body
-        for parent in ast.walk(statement)
-        for child in ast.iter_child_nodes(parent)
-    }
+    slice) may put anything into it.  ``walked`` and ``parents`` are every
+    node of ``body`` in ``ast.walk`` order, statement after statement, and
+    each one's parent, where the caller has them."""
+    if walked is None:
+        walked = [node for statement in body for node in ast.walk(statement)]
+    if parents is None:
+        parents = {
+            id(child): parent
+            for parent in walked
+            for child in ast.iter_child_nodes(parent)
+        }
     values: dict[str, list[ast.expr | None]] = {}
     elements: dict[str, list[ast.expr]] = {}
     other_uses: set[str] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if not isinstance(node, ast.Name):
-                continue
-            parent = parents.get(id(node))
-            if isinstance(node.ctx, ast.Store):
-                if isinstance(parent, ast.Assign) and parent.targets == [node]:
-                    values.setdefault(node.id, []).append(parent.value)
-                    if isinstance(parent.value, ast.List):
-                        elements.setdefault(node.id, []).extend(parent.value.elts)
-                else:
-                    # A loop variable, or an augmented or unpacked target.
-                    values.setdefault(node.id, []).append(None)
-            elif (
-                isinstance(parent, ast.Subscript)
-                and parent.value is node
-                and not isinstance(parent.slice, ast.Slice)
-            ):
-                if isinstance(parent.ctx, ast.Store):
-                    assign = parents.get(id(parent))
-                    if isinstance(assign, ast.Assign) and assign.targets == [parent]:
-                        elements.setdefault(node.id, []).append(assign.value)
-                    else:
-                        other_uses.add(node.id)
-            elif (
-                isinstance(parent, ast.Attribute)
-                and parent.attr == "append"
-                and isinstance(call := parents.get(id(parent)), ast.Call)
-                and call.func is parent
-                and len(call.args) == 1
-            ):
-                elements.setdefault(node.id, []).append(call.args[0])
+    for node in walked:
+        if not isinstance(node, ast.Name):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(node.ctx, ast.Store):
+            if isinstance(parent, ast.Assign) and parent.targets == [node]:
+                values.setdefault(node.id, []).append(parent.value)
+                if isinstance(parent.value, ast.List):
+                    elements.setdefault(node.id, []).extend(parent.value.elts)
             else:
-                other_uses.add(node.id)
+                # A loop variable, or an augmented or unpacked target.
+                values.setdefault(node.id, []).append(None)
+        elif (
+            isinstance(parent, ast.Subscript)
+            and parent.value is node
+            and not isinstance(parent.slice, ast.Slice)
+        ):
+            if isinstance(parent.ctx, ast.Store):
+                assign = parents.get(id(parent))
+                if isinstance(assign, ast.Assign) and assign.targets == [parent]:
+                    elements.setdefault(node.id, []).append(assign.value)
+                else:
+                    other_uses.add(node.id)
+        elif (
+            isinstance(parent, ast.Attribute)
+            and parent.attr == "append"
+            and isinstance(call := parents.get(id(parent)), ast.Call)
+            and call.func is parent
+            and len(call.args) == 1
+        ):
+            elements.setdefault(node.id, []).append(call.args[0])
+        else:
+            other_uses.add(node.id)
     # A resident load gives a register fragment, which a store can change:
     # it counts only while the body does nothing with it but read elements.
     loaded = {

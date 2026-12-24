@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import ast
 import textwrap
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute import one_trip_packets
 from helion._compiler.cute.one_trip_packets import _trips
 from helion._compiler.cute.one_trip_packets import issue_packets_first
 from helion._testing import cpu_render_target
@@ -222,6 +224,41 @@ def test_scalar_load_a_loop_repeats_moves_above_the_loops() -> None:
     # Not when an earlier write may reach it.
     out = _run(text, ALL_DISJOINT - {frozenset(("y", "out"))})
     assert out.splitlines()[1].startswith("for t1")
+
+
+def test_scalar_loads_walk_the_body_once() -> None:
+    # What every scalar load asks of the body (the names it never assigns,
+    # the statements that always run, the first read of a name) is found by
+    # one walk: a kernel with hundreds of loads re-walked its body per load.
+    loads = 64
+    lines = "".join(
+        f"    w{i} = (y.iterator + pid + {i}).load()\n    acc = acc + w{i}\n"
+        for i in range(loads)
+    )
+    text = (
+        "pid = cutlass.Int32(cute.arch.block_idx()[0])\n"
+        "for t1 in range(cutlass.Int32(0), cutlass.Int32(96), cutlass.Int32(64)):\n"
+        f"{lines}"
+        "(m.iterator + pid).store(acc)\n"
+    )
+    statements = 2 * loads + 3
+    with (
+        patch.object(
+            one_trip_packets, "own_nodes", wraps=one_trip_packets.own_nodes
+        ) as own_nodes,
+        patch.object(
+            one_trip_packets, "_globals", wraps=one_trip_packets._globals
+        ) as globals_,
+    ):
+        out = _run(text, ALL_DISJOINT)
+    # Every load moves above the loop it repeats in.
+    assert out.splitlines()[1 : loads + 1] == [
+        f"w{i} = (y.iterator + pid + {i}).load()" for i in range(loads)
+    ]
+    # Once in each part, and a few walks of each statement's own nodes (the
+    # writes of each part, the first reads), not one per load.
+    assert globals_.call_count == 2
+    assert own_nodes.call_count <= 4 * statements
 
 
 def test_straight_line_scalar_load_after_a_block_reduction_moves() -> None:

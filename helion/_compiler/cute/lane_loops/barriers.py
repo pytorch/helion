@@ -841,6 +841,25 @@ def add_thread_barriers(
             for statement in everything
         )
     )
+    # The accesses of each statement and packet map (``_access_addresses``),
+    # which the guards, the outside accesses, the terms and the packets ask
+    # for again: nothing changes the statements until the barriers go in at
+    # the end.  An entry holds its node and its packet map, so their ids
+    # stay theirs.
+    addresses: dict[
+        tuple[int, int],
+        tuple[ast.AST, Mapping[int, tuple[str, str]], dict[str, list[_Access]]],
+    ] = {}
+
+    def access_addresses(
+        node: ast.AST, packets: Mapping[int, tuple[str, str]] | None = None
+    ) -> dict[str, list[_Access]]:
+        packets = packets or {}
+        key = (id(node), id(packets) if packets else 0)
+        if key not in addresses:
+            addresses[key] = (node, packets, _access_addresses(node, packets))
+        return addresses[key][2]
+
     # Per statement and tensor, the names read by each term of each address,
     # and the terms themselves over the thread coordinates, the loop
     # variables and the uniform values (``AddressMaps``).
@@ -913,7 +932,7 @@ def add_thread_barriers(
             return None if values[index] is None else values
 
         result: dict[str, list[list[sympy.Expr | None]] | None] = {}
-        for tensor, accesses in _access_addresses(node, packets).items():
+        for tensor, accesses in access_addresses(node, packets).items():
             values = [terms_of(tensor, access) for access in accesses]
             result[canonical(tensor)] = (
                 None
@@ -942,10 +961,10 @@ def add_thread_barriers(
         packets = packets_inside[id(statement)]
         counted: collections.Counter[str] = collections.Counter()
         for inner, _guards in _guarded_statements(statement.node):
-            for tensor, accesses in _access_addresses(inner, packets).items():
+            for tensor, accesses in access_addresses(inner, packets).items():
                 counted[canonical(tensor)] += len(accesses)
         total: collections.Counter[str] = collections.Counter()
-        for tensor, accesses in _access_addresses(statement.node, packets).items():
+        for tensor, accesses in access_addresses(statement.node, packets).items():
             total[canonical(tensor)] += len(accesses)
         return {name for name, count in total.items() if count != counted[name]}
 
@@ -964,12 +983,12 @@ def add_thread_barriers(
         common: dict[str, frozenset[str]] = {}
         counted: collections.Counter[str] = collections.Counter()
         for inner, guards in _guarded_statements(statement.node):
-            for tensor, accesses in _access_addresses(inner, packets).items():
+            for tensor, accesses in access_addresses(inner, packets).items():
                 name = canonical(tensor)
                 counted[name] += len(accesses)
                 common[name] = common[name] & guards if name in common else guards
         total: collections.Counter[str] = collections.Counter()
-        for tensor, accesses in _access_addresses(statement.node, packets).items():
+        for tensor, accesses in access_addresses(statement.node, packets).items():
             total[canonical(tensor)] += len(accesses)
         return {
             name: common[name] if counted[name] == count else frozenset()
@@ -994,7 +1013,7 @@ def add_thread_barriers(
     for leaf in leaves:
         statement = leaf.statement
         per_tensor = address_terms[id(statement)] = {}
-        for tensor, accesses in _access_addresses(statement.node).items():
+        for tensor, accesses in access_addresses(statement.node).items():
             name = canonical(tensor)
             per_tensor[name] = [
                 [
@@ -1514,7 +1533,7 @@ def add_thread_barriers(
         )
         bounds[id(statement)] = {
             canonical(tensor): maps.bounds(statement.node, ())
-            for tensor in _access_addresses(statement.node, packet_calls or {})
+            for tensor in access_addresses(statement.node, packet_calls)
         }
 
     def candidates(

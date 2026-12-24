@@ -275,6 +275,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
     from ..device_ir import DeviceIR
 
@@ -471,12 +472,11 @@ def pair_lane_math(
     known_parameters = parameters or frozenset()
     if not _kernel_forms(body, known_parameters):
         return body
-    occupied = {
-        node.id
-        for statement in body
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Name)
-    }
+    # The analyses below share one walk of the body and one map of each
+    # node's parent: none of them changes the body.
+    walked = _walked(body)
+    parents = _parents(body, walked)
+    occupied = {node.id for node in walked if isinstance(node, ast.Name)}
     # The module's constants whose values are known to be ints: a name the
     # kernel merely reads is not taken for one, and no parameter is.
     integers = _integer_names(
@@ -487,8 +487,9 @@ def pair_lane_math(
             if type(value) is int and name not in known_parameters
         ),
         known_parameters,
+        walked,
     )
-    values = _definitions(body, integers)
+    values = _definitions(body, integers, walked)
     for name, value in (constants or {}).items():
         # (no parameter: ``constants`` may hold a host literal of the same
         # name, which need not be the value the launch passes)
@@ -504,7 +505,7 @@ def pair_lane_math(
         value
         # (and what it stores through an address that may point anywhere)
         for holder in (
-            *sorted(_parameter_holders(body, frozenset(tensors)) - tensors),
+            *sorted(_parameter_holders(body, frozenset(tensors), walked) - tensors),
             _ANY_TENSOR,
         )
         for value in values.get(_stored_key(holder), ())
@@ -521,21 +522,26 @@ def pair_lane_math(
         # until then)
         unknown = (occupied - values.keys() - parameters) | constexpr_parameters
     escaped, shared, taken = _escaped_containers(
-        body, loaded_packets(body), known_parameters, integers
+        body,
+        loaded_packets(body, walked, parents),
+        known_parameters,
+        integers,
+        walked,
+        parents,
     )
     definitions = _Definitions(
         values,
         dict(tensor_dtypes or {}),
         escaped,
         shared,
-        (_constexpr_indices(body, values) - known_parameters) | unknown,
+        (_constexpr_indices(body, values, walked) - known_parameters) | unknown,
         taken,
         integers,
-        unpacked=_unpacked(body),
+        unpacked=_unpacked(body, walked),
     )
     # Every container outside the input's forms counts as escaped.
     followed, storage, accounted = _followed_containers(
-        body, known_parameters, definitions
+        body, known_parameters, definitions, walked, parents
     )
     definitions = dataclasses.replace(
         definitions,
@@ -548,19 +554,30 @@ def pair_lane_math(
     return _rewrite_block(body, set(), occupied, definitions)
 
 
-def _unpacked(body: list[ast.stmt]) -> dict[str, list[ast.expr]]:
+def _walked(body: list[ast.stmt]) -> list[ast.AST]:
+    """Every node of ``body``, statement after statement, each in
+    ``ast.walk`` order: what the whole-body analyses below iterate over
+    (``walked``), so that ``pair_lane_math`` walks the body once for all of
+    them."""
+    return [node for statement in body for node in ast.walk(statement)]
+
+
+def _unpacked(
+    body: list[ast.stmt], walked: Sequence[ast.AST] | None = None
+) -> dict[str, list[ast.expr]]:
     """Each name ``body`` binds by an unpacking or a loop -> the values it
     is unpacked from and the iterators it runs over."""
+    if walked is None:
+        walked = _walked(body)
     result: dict[str, list[ast.expr]] = {}
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Assign) and isinstance(
-                target := node.targets[0], ast.Tuple
-            ):
-                for item in target.elts:
-                    result.setdefault(cast("ast.Name", item).id, []).append(node.value)
-            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-                result.setdefault(node.target.id, []).append(node.iter)
+    for node in walked:
+        if isinstance(node, ast.Assign) and isinstance(
+            target := node.targets[0], ast.Tuple
+        ):
+            for item in target.elts:
+                result.setdefault(cast("ast.Name", item).id, []).append(node.value)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            result.setdefault(node.target.id, []).append(node.iter)
     return result
 
 
@@ -575,14 +592,17 @@ def _is_range(iterator: ast.expr) -> bool:
 
 
 def _constexpr_indices(
-    body: list[ast.stmt], values: dict[str, list[ast.expr]]
+    body: list[ast.stmt],
+    values: dict[str, list[ast.expr]],
+    walked: Sequence[ast.AST] | None = None,
 ) -> frozenset[str]:
     """The targets of the ``cutlass.range_constexpr`` loops in ``body`` that
     nothing else assigns: Python ints when the kernel is traced."""
+    if walked is None:
+        walked = _walked(body)
     targets = {
         node.target.id
-        for statement in body
-        for node in ast.walk(statement)
+        for node in walked
         if is_constexpr_range(node)
         and isinstance(node, ast.For)
         and isinstance(node.target, ast.Name)
@@ -811,7 +831,11 @@ def _kernel_forms(body: list[ast.stmt], parameters: frozenset[str]) -> bool:
 
 
 def _followed_containers(
-    body: list[ast.stmt], parameters: frozenset[str], definitions: _Definitions
+    body: list[ast.stmt],
+    parameters: frozenset[str],
+    definitions: _Definitions,
+    walked: Sequence[ast.AST] | None = None,
+    parents: dict[int, ast.AST] | None = None,
 ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """The containers the pass follows (module docstring, "The containers":
     register fragments, packets and lists, each decided by every occurrence
@@ -819,9 +843,14 @@ def _followed_containers(
     that may hold storage (module docstring, "What moves"), and the
     containers whose elements are accounted for (module docstring, "Device
     values"): the followed ones, and those that are read in place but hold
-    what the kernel stores under their own names and nothing else."""
+    what the kernel stores under their own names and nothing else.
+    ``walked`` and ``parents`` are ``body``'s nodes (``_walked``) and their
+    parents (``_parents``) where the caller has them."""
     integers = definitions.integers
-    parents = _parents(body)
+    if walked is None:
+        walked = _walked(body)
+    if parents is None:
+        parents = _parents(body, walked)
     bindings: dict[str, list[ast.expr]] = {}
     # The names bound another way, each with the value or iterator it is
     # bound from.
@@ -830,36 +859,34 @@ def _followed_containers(
     # The names a lambda reads, where a parameter of the lambda may stand
     # for the name or for its index.
     closed: set[str] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Assign):
-                target = node.targets[0]
-                if isinstance(target, ast.Name):
-                    bindings.setdefault(target.id, []).append(node.value)
-                    targets.add(id(target))
-                elif isinstance(target, ast.Tuple):
-                    others.extend(
-                        (cast("ast.Name", item).id, node.value) for item in target.elts
-                    )
-                    targets.update(id(item) for item in target.elts)
-            elif isinstance(node, ast.For):
-                assert isinstance(node.target, ast.Name)
-                others.append((node.target.id, node.iter))
-                targets.add(id(node.target))
-            elif isinstance(node, ast.Lambda):
-                closed.update(
-                    inner.id for inner in ast.walk(node) if isinstance(inner, ast.Name)
+    for node in walked:
+        if isinstance(node, ast.Assign):
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                bindings.setdefault(target.id, []).append(node.value)
+                targets.add(id(target))
+            elif isinstance(target, ast.Tuple):
+                others.extend(
+                    (cast("ast.Name", item).id, node.value) for item in target.elts
                 )
+                targets.update(id(item) for item in target.elts)
+        elif isinstance(node, ast.For):
+            assert isinstance(node.target, ast.Name)
+            others.append((node.target.id, node.iter))
+            targets.add(id(node.target))
+        elif isinstance(node, ast.Lambda):
+            closed.update(
+                inner.id for inner in ast.walk(node) if isinstance(inner, ast.Name)
+            )
     # No container of the three kinds: a parameter, a name bound by anything
     # but ``name = value``, and one a lambda reads.
     rebound = bindings.keys() | {name for name, _ in others}
     excluded = parameters | closed | {name for name, _ in others}
     bound = parameters | rebound
     uses: dict[str, list[ast.Name]] = {}
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Name) and id(node) not in targets:
-                uses.setdefault(node.id, []).append(node)
+    for node in walked:
+        if isinstance(node, ast.Name) and id(node) not in targets:
+            uses.setdefault(node.id, []).append(node)
 
     def element(use: ast.Name) -> ast.Subscript | None:
         """``use[i]`` for an integer ``i``, itself not indexed."""
@@ -1091,22 +1118,21 @@ def _followed_containers(
         )
     )
     storage = used & bound
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Assign) and isinstance(
-                target := node.targets[0], ast.Subscript
-            ):
-                storage.add(cast("ast.Name", target.value).id)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "append"
-            ):
-                storage.update(
-                    inner.id
-                    for inner in ast.walk(node.func.value)
-                    if isinstance(inner, ast.Name)
-                )
+    for node in walked:
+        if isinstance(node, ast.Assign) and isinstance(
+            target := node.targets[0], ast.Subscript
+        ):
+            storage.add(cast("ast.Name", target.value).id)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "append"
+        ):
+            storage.update(
+                inner.id
+                for inner in ast.walk(node.func.value)
+                if isinstance(inner, ast.Name)
+            )
     storage -= packets
 
     def sources(value: ast.expr) -> Iterator[str]:
@@ -1215,36 +1241,35 @@ def _followed_containers(
     put_into: list[tuple[str, set[str]]] = []
     # The containers whose elements may be written under another name.
     opened: set[str] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Assign) and isinstance(
-                target := node.targets[0], ast.Subscript
-            ):
-                container = cast("ast.Name", target.value).id
-                if not holds_values(container):
-                    put_into.append((container, reached(node.value)))
-            elif isinstance(node, ast.Call):
-                func = node.func
-                if isinstance(func, ast.Attribute) and func.attr == "append":
-                    receivers = {
-                        inner.id
-                        for inner in ast.walk(func.value)
-                        if isinstance(inner, ast.Name)
-                    }
-                    if not isinstance(func.value, ast.Name):
-                        opened |= receivers
-                    put_into.extend(
-                        (container, reached(value))
-                        for container in receivers
-                        if not holds_values(container)
-                        for value in node.args
-                    )
-                else:
-                    opened.update(
-                        value.id
-                        for value in (*node.args, *(k.value for k in node.keywords))
-                        if isinstance(value, ast.Name)
-                    )
+    for node in walked:
+        if isinstance(node, ast.Assign) and isinstance(
+            target := node.targets[0], ast.Subscript
+        ):
+            container = cast("ast.Name", target.value).id
+            if not holds_values(container):
+                put_into.append((container, reached(node.value)))
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "append":
+                receivers = {
+                    inner.id
+                    for inner in ast.walk(func.value)
+                    if isinstance(inner, ast.Name)
+                }
+                if not isinstance(func.value, ast.Name):
+                    opened |= receivers
+                put_into.extend(
+                    (container, reached(value))
+                    for container in receivers
+                    if not holds_values(container)
+                    for value in node.args
+                )
+            else:
+                opened.update(
+                    value.id
+                    for value in (*node.args, *(k.value for k in node.keywords))
+                    if isinstance(value, ast.Name)
+                )
     changed = True
     while changed:
         changed = False
@@ -1963,6 +1988,7 @@ def _integer_names(
     body: list[ast.stmt],
     known: frozenset[str],
     parameters: frozenset[str] = frozenset(),
+    walked: Sequence[ast.AST] | None = None,
 ) -> frozenset[str]:
     """The names that hold an integer wherever the kernel reads them:
     those of ``known`` the kernel does not bind (the module's constants
@@ -1972,30 +1998,30 @@ def _integer_names(
     one of the kernel's ``parameters``, which has the caller's value until
     the kernel assigns it: a coordinate that takes a view, for all the
     kernel shows."""
+    if walked is None:
+        walked = _walked(body)
     values: dict[str, list[ast.expr]] = {}
     plain: set[int] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                values.setdefault(node.targets[0].id, []).append(node.value)
-                plain.add(id(node.targets[0]))
-            elif (
-                isinstance(node, ast.For)
-                and isinstance(node.target, ast.Name)
-                and isinstance(node.iter, ast.Call)
-                and call_path_str(node.iter.func)
-                in ("range", "cutlass.range", "cutlass.range_constexpr")
-            ):
-                values.setdefault(node.target.id, [])
-                plain.add(id(node.target))
+    for node in walked:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            values.setdefault(node.targets[0].id, []).append(node.value)
+            plain.add(id(node.targets[0]))
+        elif (
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.iter, ast.Call)
+            and call_path_str(node.iter.func)
+            in ("range", "cutlass.range", "cutlass.range_constexpr")
+        ):
+            values.setdefault(node.target.id, [])
+            plain.add(id(node.target))
     other = {
         node.id
-        for statement in body
-        for node in ast.walk(statement)
+        for node in walked
         if isinstance(node, ast.Name)
         and not isinstance(node.ctx, ast.Load)
         and id(node) not in plain
@@ -2135,7 +2161,9 @@ _PY_INT = "int"
 
 
 def _definitions(
-    body: list[ast.stmt], integers: frozenset[str] = frozenset()
+    body: list[ast.stmt],
+    integers: frozenset[str] = frozenset(),
+    walked: Sequence[ast.AST] | None = None,
 ) -> dict[str, list[ast.expr]]:
     """Each name the kernel assigns -> the values it assigns, a name bound
     any other way (a loop variable, an augmented or unpacked name, a walrus
@@ -2152,8 +2180,10 @@ def _definitions(
     over a count that is not plain, may hold what the summed fragment
     holds: an element of that one stands for its sums
     (``_copied_fragment``)."""
+    if walked is None:
+        walked = _walked(body)
     definitions: dict[str, list[ast.expr]] = {}
-    pointers = _pointer_names(body)
+    pointers = _pointer_names(body, walked)
     # The targets of the plain assignments recorded below.
     plain: set[int] = set()
 
@@ -2249,16 +2279,15 @@ def _definitions(
     # Any other binding (a walrus, a ``with`` or ``except`` target, a
     # ``del``, an assignment in a block not visited above) gives its name a
     # value not seen here: the name stands for itself.
-    for statement in body:
-        for node in ast.walk(statement):
-            if (
-                isinstance(node, ast.Name)
-                and not isinstance(node.ctx, ast.Load)
-                and id(node) not in plain
-            ):
-                definitions.setdefault(node.id, []).append(
-                    ast.Name(id=node.id, ctx=ast.Load())
-                )
+    for node in walked:
+        if (
+            isinstance(node, ast.Name)
+            and not isinstance(node.ctx, ast.Load)
+            and id(node) not in plain
+        ):
+            definitions.setdefault(node.id, []).append(
+                ast.Name(id=node.id, ctx=ast.Load())
+            )
     return definitions
 
 
@@ -2332,18 +2361,21 @@ def _pointed(pointer: ast.expr, pointers: dict[str, set[str]]) -> set[str] | Non
     return None
 
 
-def _pointer_names(body: list[ast.stmt]) -> dict[str, set[str]]:
+def _pointer_names(
+    body: list[ast.stmt], walked: Sequence[ast.AST] | None = None
+) -> dict[str, set[str]]:
     """Each name the kernel assigns an address into a tensor (``p =
     t.iterator + i``, ``_pointed``) -> the tensors it may point into;
     ``_ANY_TENSOR`` is among them where another value of the name is no
     such address."""
+    if walked is None:
+        walked = _walked(body)
     values: dict[str, list[ast.expr]] = {}
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Assign) and isinstance(
-                target := node.targets[0], ast.Name
-            ):
-                values.setdefault(target.id, []).append(node.value)
+    for node in walked:
+        if isinstance(node, ast.Assign) and isinstance(
+            target := node.targets[0], ast.Name
+        ):
+            values.setdefault(target.id, []).append(node.value)
     pointers: dict[str, set[str]] = {}
     changed = True
     while changed:
@@ -2398,6 +2430,8 @@ def _escaped_containers(
     loaded: frozenset[str],
     parameters: frozenset[str] = frozenset(),
     integers: frozenset[str] = frozenset(),
+    walked: Sequence[ast.AST] | None = None,
+    parents: dict[int, ast.AST] | None = None,
 ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     """The names the kernel uses other than as containers whose elements
     ``_definitions`` sees, the names whose storage another name writes, and
@@ -2416,23 +2450,26 @@ def _escaped_containers(
     chain (``c[i][j] = v``) writes its root.  The kernel's ``parameters``
     are among the second, with every name that may hold the storage of one
     (``_parameter_holders``): two of them may be one tensor, so a store
-    into one may write what a name holding the other reads."""
-    parents = _parents(body)
+    into one may write what a name holding the other reads.  ``walked`` and
+    ``parents`` are ``body``'s nodes (``_walked``) and their parents
+    (``_parents``) where the caller has them."""
+    if walked is None:
+        walked = _walked(body)
+    if parents is None:
+        parents = _parents(body, walked)
     # The names indexed somewhere: storage, where a scalar value is not.
     containers = {name for statement in body for name in _subscripted(statement)}
     # The names bound to a list display or appended to.
     lists = {
         target.id
-        for statement in body
-        for node in ast.walk(statement)
+        for node in walked
         if isinstance(node, ast.Assign)
         and isinstance(node.value, (ast.List, ast.Tuple))
         for target in node.targets
         if isinstance(target, ast.Name)
     } | {
         node.func.value.id
-        for statement in body
-        for node in ast.walk(statement)
+        for node in walked
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "append"
@@ -2442,141 +2479,140 @@ def _escaped_containers(
     aliases: list[tuple[str, str]] = []
     written: set[str] = set()
     taken: set[str] = set()
-    for statement in body:
-        for node in ast.walk(statement):
-            if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
-                continue
-            parent = parents.get(id(node))
-            if isinstance(parent, ast.Subscript) and parent.value is node:
-                chain = [parent]
-                while (
-                    isinstance(outer := parents.get(id(chain[-1])), ast.Subscript)
-                    and outer.value is chain[-1]
-                ):
-                    chain.append(outer)
-                if not isinstance(chain[-1].ctx, ast.Load):
-                    written.add(node.id)
-                    target = parents.get(id(chain[-1]))
-                    if not (
-                        len(chain) == 1
-                        and (
-                            (
-                                isinstance(target, ast.Assign)
-                                and target.targets == [chain[0]]
-                            )
-                            or (
-                                isinstance(target, ast.AugAssign)
-                                and target.target is chain[0]
-                            )
-                        )
-                    ):
-                        # A store ``_definitions`` does not record (through
-                        # an index chain, an unpacking, a loop target, a
-                        # ``del``): what the container holds is not known.
-                        escaped.add(node.id)
-                elif any(
-                    _is_view(index) or not _integer_index(index.slice, integers)
-                    for index in chain
-                ):
-                    # A view: by its index, or by one not known to be an
-                    # integer (``c[coord]`` with ``coord = None``).
-                    assign = parents.get(id(chain[-1]))
-                    if (
-                        isinstance(assign, ast.Assign)
-                        and assign.value is chain[-1]
-                        and len(assign.targets) == 1
-                        and isinstance(assign.targets[0], ast.Name)
-                    ):
-                        aliases.append((assign.targets[0].id, node.id))
-                    else:
-                        escaped.add(node.id)
-                elif not _scalar_use(chain[-1], parents):
-                    # ``slot = table[0]``: where the element is storage,
-                    # what is written through ``slot`` is written into
-                    # ``table`` (``_storage_followed``).
-                    taken.add(node.id)
-                continue
-            if (
-                isinstance(parent, ast.Attribute)
-                and parent.attr == "append"
-                and isinstance(call := parents.get(id(parent)), ast.Call)
-                and call.func is parent
+    for node in walked:
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            chain = [parent]
+            while (
+                isinstance(outer := parents.get(id(chain[-1])), ast.Subscript)
+                and outer.value is chain[-1]
             ):
+                chain.append(outer)
+            if not isinstance(chain[-1].ctx, ast.Load):
                 written.add(node.id)
-                statement = parents.get(id(call))
+                target = parents.get(id(chain[-1]))
                 if not (
-                    isinstance(statement, ast.Expr) and _appended(statement) is not None
+                    len(chain) == 1
+                    and (
+                        (
+                            isinstance(target, ast.Assign)
+                            and target.targets == [chain[0]]
+                        )
+                        or (
+                            isinstance(target, ast.AugAssign)
+                            and target.target is chain[0]
+                        )
+                    )
                 ):
-                    # An append inside an expression (``r = c.append(v)``):
-                    # ``_definitions`` records the statements only.
+                    # A store ``_definitions`` does not record (through
+                    # an index chain, an unpacking, a loop target, a
+                    # ``del``): what the container holds is not known.
                     escaped.add(node.id)
-                continue
-            if isinstance(parent, ast.Assign) and parent.value is node:
-                if len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
-                    aliases.append((parent.targets[0].id, node.id))
-                    continue
-            if (
-                isinstance(parent, (ast.List, ast.Tuple))
-                and isinstance(display_parent := parents.get(id(parent)), ast.Subscript)
-                and display_parent.value is parent
+            elif any(
+                _is_view(index) or not _integer_index(index.slice, integers)
+                for index in chain
             ):
-                # An element of a name the display indexes (``(v0, v1)[i]``),
-                # read or, through a store, written.
-                chain = [display_parent]
-                while (
-                    isinstance(outer := parents.get(id(chain[-1])), ast.Subscript)
-                    and outer.value is chain[-1]
-                ):
-                    chain.append(outer)
-                if not isinstance(chain[-1].ctx, ast.Load):
-                    written.add(node.id)
-                    if node.id in lists:
-                        # A store into a list that ``_definitions`` does not
-                        # record: what the list holds is not known.
-                        escaped.add(node.id)
-                elif any(
-                    _is_view(index) or not _integer_index(index.slice, integers)
-                    for index in chain
-                ):
-                    escaped.add(node.id)
-                elif len(chain) == 1 and not _scalar_use(chain[0], parents):
-                    # ``alias = (items,)[0]``: the element is ``items``.
-                    assign = parents.get(id(chain[0]))
-                    if (
-                        isinstance(assign, ast.Assign)
-                        and assign.value is chain[0]
-                        and len(assign.targets) == 1
-                        and isinstance(assign.targets[0], ast.Name)
-                    ):
-                        aliases.append((assign.targets[0].id, node.id))
-                    else:
-                        escaped.add(node.id)
-                continue
-            if (
-                isinstance(parent, (ast.List, ast.Tuple))
-                and isinstance(assign := parents.get(id(parent)), ast.Assign)
-                and assign.value is parent
-                and len(assign.targets) == 1
-                and isinstance(assign.targets[0], ast.Name)
-            ):
-                # A container listed shares its storage with the list
-                # (``frags = [frag]``), unless a loaded packet.
-                if node.id in containers and node.id not in loaded:
-                    aliases.append((assign.targets[0].id, node.id))
-                continue
-            if isinstance(parent, ast.Call) and node in parent.args:
-                if call_path_str(parent.func) == HALF_FOLD_HELPER:
-                    continue
+                # A view: by its index, or by one not known to be an
+                # integer (``c[coord]`` with ``coord = None``).
+                assign = parents.get(id(chain[-1]))
                 if (
-                    isinstance(parent.func, ast.Attribute)
-                    and parent.func.attr == "append"
-                    and isinstance(parent.func.value, ast.Name)
+                    isinstance(assign, ast.Assign)
+                    and assign.value is chain[-1]
+                    and len(assign.targets) == 1
+                    and isinstance(assign.targets[0], ast.Name)
                 ):
-                    # So does a container appended to one.
-                    if node.id in containers and node.id not in loaded:
-                        aliases.append((parent.func.value.id, node.id))
-                    continue
-            escaped.add(node.id)
+                    aliases.append((assign.targets[0].id, node.id))
+                else:
+                    escaped.add(node.id)
+            elif not _scalar_use(chain[-1], parents):
+                # ``slot = table[0]``: where the element is storage,
+                # what is written through ``slot`` is written into
+                # ``table`` (``_storage_followed``).
+                taken.add(node.id)
+            continue
+        if (
+            isinstance(parent, ast.Attribute)
+            and parent.attr == "append"
+            and isinstance(call := parents.get(id(parent)), ast.Call)
+            and call.func is parent
+        ):
+            written.add(node.id)
+            statement = parents.get(id(call))
+            if not (
+                isinstance(statement, ast.Expr) and _appended(statement) is not None
+            ):
+                # An append inside an expression (``r = c.append(v)``):
+                # ``_definitions`` records the statements only.
+                escaped.add(node.id)
+            continue
+        if isinstance(parent, ast.Assign) and parent.value is node:
+            if len(parent.targets) == 1 and isinstance(parent.targets[0], ast.Name):
+                aliases.append((parent.targets[0].id, node.id))
+                continue
+        if (
+            isinstance(parent, (ast.List, ast.Tuple))
+            and isinstance(display_parent := parents.get(id(parent)), ast.Subscript)
+            and display_parent.value is parent
+        ):
+            # An element of a name the display indexes (``(v0, v1)[i]``),
+            # read or, through a store, written.
+            chain = [display_parent]
+            while (
+                isinstance(outer := parents.get(id(chain[-1])), ast.Subscript)
+                and outer.value is chain[-1]
+            ):
+                chain.append(outer)
+            if not isinstance(chain[-1].ctx, ast.Load):
+                written.add(node.id)
+                if node.id in lists:
+                    # A store into a list that ``_definitions`` does not
+                    # record: what the list holds is not known.
+                    escaped.add(node.id)
+            elif any(
+                _is_view(index) or not _integer_index(index.slice, integers)
+                for index in chain
+            ):
+                escaped.add(node.id)
+            elif len(chain) == 1 and not _scalar_use(chain[0], parents):
+                # ``alias = (items,)[0]``: the element is ``items``.
+                assign = parents.get(id(chain[0]))
+                if (
+                    isinstance(assign, ast.Assign)
+                    and assign.value is chain[0]
+                    and len(assign.targets) == 1
+                    and isinstance(assign.targets[0], ast.Name)
+                ):
+                    aliases.append((assign.targets[0].id, node.id))
+                else:
+                    escaped.add(node.id)
+            continue
+        if (
+            isinstance(parent, (ast.List, ast.Tuple))
+            and isinstance(assign := parents.get(id(parent)), ast.Assign)
+            and assign.value is parent
+            and len(assign.targets) == 1
+            and isinstance(assign.targets[0], ast.Name)
+        ):
+            # A container listed shares its storage with the list
+            # (``frags = [frag]``), unless a loaded packet.
+            if node.id in containers and node.id not in loaded:
+                aliases.append((assign.targets[0].id, node.id))
+            continue
+        if isinstance(parent, ast.Call) and node in parent.args:
+            if call_path_str(parent.func) == HALF_FOLD_HELPER:
+                continue
+            if (
+                isinstance(parent.func, ast.Attribute)
+                and parent.func.attr == "append"
+                and isinstance(parent.func.value, ast.Name)
+            ):
+                # So does a container appended to one.
+                if node.id in containers and node.id not in loaded:
+                    aliases.append((parent.func.value.id, node.id))
+                continue
+        escaped.add(node.id)
     changed = True
     while changed:
         changed = False
@@ -2589,7 +2625,7 @@ def _escaped_containers(
         group = groups.get(alias, {alias}) | groups.get(original, {original})
         for name in group:
             groups[name] = group
-    holders = _parameter_holders(body, parameters)
+    holders = _parameter_holders(body, parameters, walked)
     shared = {
         name for name, group in groups.items() if group & (written | escaped | holders)
     }
@@ -2662,7 +2698,11 @@ def _held_names(value: ast.expr) -> Iterator[str]:
         yield from _held_names(container)
 
 
-def _parameter_holders(body: list[ast.stmt], parameters: frozenset[str]) -> set[str]:
+def _parameter_holders(
+    body: list[ast.stmt],
+    parameters: frozenset[str],
+    walked: Sequence[ast.AST] | None = None,
+) -> set[str]:
     """``parameters`` and the names that may hold the storage of one: a name
     assigned one (``_held_names``: an alias, a view, a display with one in
     it at any depth), a container one is stored into or appended to, and so
@@ -2671,30 +2711,31 @@ def _parameter_holders(body: list[ast.stmt], parameters: frozenset[str]) -> set[
     holders = set(parameters)
     if not parameters:
         return holders
+    if walked is None:
+        walked = _walked(body)
     holds: list[set[str]] = []
-    for statement in body:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Assign):
-                targets = {
-                    name
-                    for target in node.targets
-                    for item in (
-                        target.elts
-                        if isinstance(target, (ast.List, ast.Tuple))
-                        else [target]
-                    )
-                    for name in _held_names(item)
-                }
-                holds.append(targets | set(_held_names(node.value)))
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "append"
-            ):
-                holds.append(
-                    set(_held_names(node.func.value))
-                    | {name for item in node.args for name in _held_names(item)}
+    for node in walked:
+        if isinstance(node, ast.Assign):
+            targets = {
+                name
+                for target in node.targets
+                for item in (
+                    target.elts
+                    if isinstance(target, (ast.List, ast.Tuple))
+                    else [target]
                 )
+                for name in _held_names(item)
+            }
+            holds.append(targets | set(_held_names(node.value)))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "append"
+        ):
+            holds.append(
+                set(_held_names(node.func.value))
+                | {name for item in node.args for name in _held_names(item)}
+            )
     changed = True
     while changed:
         changed = False
@@ -3938,12 +3979,13 @@ def _iterator_tensor(pointer: ast.expr) -> str | None:
     return next(iter(tensors)) if len(tensors) == 1 else None
 
 
-def _parents(statements: list[ast.stmt]) -> dict[int, ast.AST]:
+def _parents(
+    statements: list[ast.stmt], walked: Sequence[ast.AST] | None = None
+) -> dict[int, ast.AST]:
     parents: dict[int, ast.AST] = {}
-    for statement in statements:
-        for parent in ast.walk(statement):
-            for child in ast.iter_child_nodes(parent):
-                parents[id(child)] = parent
+    for parent in _walked(statements) if walked is None else walked:
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
     return parents
 
 

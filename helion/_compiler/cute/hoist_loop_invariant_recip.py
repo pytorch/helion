@@ -134,6 +134,7 @@ from .scalar_recipe_rounding import _kind
 from .scaled_sub_fusion import SCALED_SUBTRACTION_ATTR
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
@@ -549,22 +550,25 @@ def _hoist_in_body(body: list[ast.stmt]) -> list[ast.stmt]:
 
 
 class _NameReplacer(ast.NodeTransformer):
-    """Replace every Load reference to ``old_name`` with ``new_name``.
+    """Replace every Load reference to a name of ``new_names`` with the name
+    it maps to.  No new name may be one of those replaced, so that one visit
+    replaces what a visit per name would.
 
     Does NOT rewrite Store / Del contexts (we only care about read sites),
     nor inside a ``lambda``: a lambda that the alias step sees loads only its
     own parameters and names the body does not bind
-    (``_holds_unmodeled_constructs``), so a name there that spells
-    ``old_name`` is a parameter's.
+    (``_holds_unmodeled_constructs``), so a name there that spells a
+    replaced one is a parameter's.
     """
 
-    def __init__(self, old_name: str, new_name: str) -> None:
-        self.old_name = old_name
-        self.new_name = new_name
+    def __init__(self, new_names: dict[str, str]) -> None:
+        self.new_names = new_names
 
     def visit_Name(self, node: ast.Name) -> ast.Name:
-        if isinstance(node.ctx, ast.Load) and node.id == self.old_name:
-            return ast.copy_location(ast.Name(id=self.new_name, ctx=ast.Load()), node)
+        if isinstance(node.ctx, ast.Load) and node.id in self.new_names:
+            return ast.copy_location(
+                ast.Name(id=self.new_names[node.id], ctx=ast.Load()), node
+            )
         return node
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.Lambda:
@@ -583,17 +587,39 @@ def _with_item_exprs(stmt: ast.With) -> list[ast.expr]:
     return exprs
 
 
-def _reads_before_rebinding(stmts: list[ast.stmt], name: str) -> bool | None:
+class _NamesReadOnce:
+    """``names_read`` of each node it is asked about, found once: for the
+    questions about one tree that nothing changes while they are asked
+    (``_read_after_its_body`` for every alias of a body, each of which would
+    walk the statements after that body again)."""
+
+    def __init__(self) -> None:
+        # By id; each entry holds its node, so the id stays its own.
+        self._found: dict[int, tuple[ast.AST, set[str]]] = {}
+
+    def __call__(self, node: ast.AST) -> set[str]:
+        entry = self._found.get(id(node))
+        if entry is None:
+            entry = self._found[id(node)] = (node, names_read(node))
+        return entry[1]
+
+
+def _reads_before_rebinding(
+    stmts: list[ast.stmt],
+    name: str,
+    reads: Callable[[ast.AST], set[str]] = names_read,
+) -> bool | None:
     """Whether ``stmts``, run in order, read ``name`` before they rebind it:
     True for a read first, False for a rebinding first (a plain ``name =``
     at this level, which every later statement sees), None for neither.  A
     rebinding nested in a loop, branch or ``with`` covers only the reads
     after it in its own block: the block may not run (a loop of no trips, a
-    branch not taken)."""
+    branch not taken).  ``reads`` gives the names a node reads
+    (``names_read``)."""
     for stmt in stmts:
         if isinstance(stmt, ast.Assign):
-            if name in names_read(stmt.value) or any(
-                not isinstance(target, ast.Name) and name in names_read(target)
+            if name in reads(stmt.value) or any(
+                not isinstance(target, ast.Name) and name in reads(target)
                 for target in stmt.targets
             ):
                 return True
@@ -614,16 +640,16 @@ def _reads_before_rebinding(stmts: list[ast.stmt], name: str) -> bool | None:
         else:
             # A name an AugAssign rebinds it reads first; any other statement
             # only reads.
-            if name in names_read(stmt) or (
+            if name in reads(stmt) or (
                 isinstance(stmt, ast.AugAssign)
                 and isinstance(stmt.target, ast.Name)
                 and stmt.target.id == name
             ):
                 return True
             continue
-        if any(name in names_read(header) for header in headers):
+        if any(name in reads(header) for header in headers):
             return True
-        if any(_reads_before_rebinding(block, name) for block in blocks):
+        if any(_reads_before_rebinding(block, name, reads) for block in blocks):
             return True
     return None
 
@@ -649,40 +675,55 @@ def _blocks(stmt: ast.stmt) -> list[list[ast.stmt]]:
     return []
 
 
-def _read_after_its_body(name: str, scopes: _Scopes) -> bool:
+def _read_after_its_body(
+    name: str,
+    scopes: _Scopes,
+    reads: Callable[[ast.AST], set[str]] = names_read,
+) -> bool:
     """Whether a read outside the body that binds ``name`` can see that
     binding.  At each enclosing level, innermost first, such a read is one
     that runs after the body and before a rebinding hides it:
 
     * in the holding statement itself: a loop's ``else`` block after its
       body, a ``while`` test after each pass of its body;
-    * where the level is a loop's body, so that the holding statement runs
-      again: its iterable or test, and its other blocks;
+    * where the level is a loop's body or lies inside one, so that the
+      holding statement runs again in the next iteration: its iterable or
+      test, and its other blocks;
     * in the statements after the holding statement, or, where the level is
-      a loop's body, before it in the next iteration.
+      a loop's body or lies inside one, before it in the next iteration.
 
     A plain rebinding at a level (``_reads_before_rebinding``) hides the
-    binding from every later read."""
-    for body, index, loop_body, block in scopes:
+    binding from every later read.  ``reads`` gives the names a node reads
+    (``names_read``)."""
+    # Whether each level is a loop's body or lies inside one: the next
+    # iteration runs all of it again, the branches off the path to the
+    # binding's body included.
+    repeats: list[bool] = []
+    looped = False
+    for _, _, loop_body, _ in reversed(scopes):
+        looped = looped or loop_body
+        repeats.append(looped)
+    repeats.reverse()
+    for (body, index, _, block), repeated in zip(scopes, repeats, strict=True):
         holder = body[index]
         if isinstance(holder, (ast.For, ast.While)) and block is holder.body:
-            if _reads_before_rebinding(holder.orelse, name):
+            if _reads_before_rebinding(holder.orelse, name, reads):
                 return True
-        if isinstance(holder, ast.While) and name in names_read(holder.test):
+        if isinstance(holder, ast.While) and name in reads(holder.test):
             return True
-        if loop_body:
-            if any(name in names_read(header) for header in _headers(holder)):
+        if repeated:
+            if any(name in reads(header) for header in _headers(holder)):
                 return True
             if any(
-                _reads_before_rebinding(other, name)
+                _reads_before_rebinding(other, name, reads)
                 for other in _blocks(holder)
                 if other is not block
             ):
                 return True
-        after = _reads_before_rebinding(body[index + 1 :], name)
+        after = _reads_before_rebinding(body[index + 1 :], name, reads)
         if after is not None:
             return after
-        if loop_body and _reads_before_rebinding(body[:index], name):
+        if repeated and _reads_before_rebinding(body[:index], name, reads):
             return True
     return False
 
@@ -970,16 +1011,22 @@ def _inline_invariant_aliases_in_body(
 
     # Rule 4, last, so that it looks outside the body only for the aliases
     # the rewrite would drop: keep every one a read outside the body sees.
+    # (The names each node reads, found once for every alias: the enclosing
+    # bodies do not change until the rewrite below.)
+    reads = _NamesReadOnce()
     safe_aliases = {
         alias: root
         for alias, root in safe_aliases.items()
-        if not _read_after_its_body(alias, scopes)
+        if not _read_after_its_body(alias, scopes, reads)
     }
     if not safe_aliases:
         return
 
     # Pass 5: rewrite the body in place — drop the dead alias defs and
     # rewrite the Load references at this level to point at the chain root.
+    # (A root is no alias, ``_resolve``: one visit of a statement replaces
+    # every alias.)
+    replacer = _NameReplacer(safe_aliases)
     new_stmts: list[ast.stmt] = []
     for stmt in body:
         if (
@@ -990,9 +1037,8 @@ def _inline_invariant_aliases_in_body(
             and isinstance(stmt.value, ast.Name)
         ):
             continue
-        for alias, root in safe_aliases.items():
-            stmt = _NameReplacer(alias, root).visit(stmt)
-            ast.fix_missing_locations(stmt)
+        stmt = replacer.visit(stmt)
+        ast.fix_missing_locations(stmt)
         new_stmts.append(stmt)
     body[:] = new_stmts
 
@@ -1974,6 +2020,20 @@ def _dce_pure_assigns(body: list[ast.stmt]) -> list[ast.stmt]:
 
     body[:] = _walk(body)
     return body
+
+
+def _fill_emptied_bodies(body: list[ast.stmt]) -> None:
+    """``pass`` into each body of a statement the steps recurse into that
+    they left empty: the alias inlining drops dead snapshots and
+    ``_dce_pure_assigns`` dead assignments, which may be all that a body
+    held.  A body may not be empty; an ``else`` block may."""
+    for stmt in body:
+        if isinstance(stmt, (ast.For, ast.While, ast.If, ast.With, ast.FunctionDef)):
+            _fill_emptied_bodies(stmt.body)
+            if not stmt.body:
+                stmt.body.append(ast.copy_location(ast.Pass(), stmt))
+        if isinstance(stmt, (ast.For, ast.While, ast.If)):
+            _fill_emptied_bodies(stmt.orelse)
 
 
 # --------------------------------------------------------------------------
@@ -3396,6 +3456,7 @@ def hoist_loop_invariant_recips(
         #    (e.g. ``v_10 = v_9 - mi`` now unused because the Mult was
         #    rewritten to read ``v_9`` directly).
         body = _dce_pure_assigns(body)
+        _fill_emptied_bodies(body)
     finally:
         _USE_CANONICAL_INVARIANCE[0] = False
         _RENAME_GROUPS = prev_renames

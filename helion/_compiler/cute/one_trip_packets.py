@@ -89,6 +89,7 @@ import ast
 from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field
+from functools import cache
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -387,26 +388,26 @@ def _scalar_load(statement: ast.stmt) -> str | None:
     return assignment[0]
 
 
-def _always_runs(text: str, block: list[ast.stmt], trips: dict[int, int]) -> bool:
-    """Whether a statement spelled ``text`` runs whenever ``block`` does: it
-    is in ``block``, in both arms of an ``if`` of it, or in the body of a
-    loop of it that runs at least once (``trips``)."""
+def _always_running(block: list[ast.stmt], trips: dict[int, int]) -> set[str]:
+    """The spellings of the statements that run whenever ``block`` does:
+    those in ``block``, those in both arms of an ``if`` of it, and those in
+    the body of a loop of it that runs at least once (``trips``).  Built once
+    for a block, so that each scalar load asks a set instead of spelling the
+    block again."""
+    found = set()
     for statement in block:
-        if ast.unparse(statement) == text:
-            return True
+        found.add(ast.unparse(statement))
         if isinstance(statement, ast.If) and statement.orelse:
-            if _always_runs(text, statement.body, trips) and _always_runs(
-                text, statement.orelse, trips
-            ):
-                return True
+            found |= _always_running(statement.body, trips) & _always_running(
+                statement.orelse, trips
+            )
         if (
             isinstance(statement, ast.For)
             and trips.get(id(statement), 0) >= 1
             and not _cuts_loop(statement)
         ):
-            if _always_runs(text, statement.body, trips):
-                return True
-    return False
+            found |= _always_running(statement.body, trips)
+    return found
 
 
 def _hoist_tile_scalars(
@@ -427,7 +428,7 @@ def _hoist_tile_scalars(
     CTA (a block or cluster reduction, a barrier: ``_synchronizes_cta``)
     runs between those definitions and its first place; when every
     statement assigning its name is that load, it runs whenever the kernel
-    does (``_always_runs``), and no write before its last place, nor any
+    does (``_always_running``), and no write before its last place, nor any
     write in a loop around one of its places, may touch its tensor (a write
     of another tensor proven disjoint may).  Moving a load
     earlier then reads what it read: no write of this or another thread
@@ -467,6 +468,44 @@ def _hoist_tile_scalars(
         found = _scalar_load(statement)
         if found is not None:
             loads.setdefault(found, []).append(cast("ast.Assign", statement))
+
+    # The facts of ``body`` every load asks about, each found by one walk the
+    # first time a load needs it (the loop below changes nothing in ``body``),
+    # instead of a walk per load: a kernel of a hundred scalar loads spent
+    # about 40 percent of its render re-walking the body here.
+    @cache
+    def readable() -> set[str]:
+        return prefix | tensors | _globals(body, stored)
+
+    @cache
+    def always_running() -> set[str]:
+        return _always_running(body[prefix_end:], trips)
+
+    @cache
+    def first_synchronization() -> int | None:
+        return min(
+            (
+                order[id(s)]
+                for s in iter_statements(body[prefix_end:])
+                if _synchronizes_cta(s)
+            ),
+            default=None,
+        )
+
+    @cache
+    def first_reads() -> dict[str, int]:
+        found: dict[str, int] = {}
+        for s in iter_statements(body):
+            at = order[id(s)]
+            for n in own_nodes(s):
+                if (
+                    isinstance(n, ast.Name)
+                    and isinstance(n.ctx, ast.Load)
+                    and at < found.get(n.id, at + 1)
+                ):
+                    found[n.id] = at
+        return found
+
     moved: list[ast.stmt] = []
     taken: set[int] = set()
     for name, places in loads.items():
@@ -483,9 +522,9 @@ def _hoist_tile_scalars(
             or any(ast.unparse(p.value) != text for p in places)
             or roots is None
             or len(roots) != 1
-            or not _names(pointer.pointer) <= prefix | tensors | _globals(body, stored)
+            or not _names(pointer.pointer) <= readable()
             or not _reads_no_memory(pointer.pointer)
-            or not _always_runs(ast.unparse(places[0]), body[prefix_end:], trips)
+            or ast.unparse(places[0]) not in always_running()
         ):
             continue
         first = min(order[id(p)] for p in places)
@@ -504,9 +543,9 @@ def _hoist_tile_scalars(
             for p in places
             for outer in enclosing[id(p)]
         )
-        if not repeated and not any(
-            order[id(s)] < first and _synchronizes_cta(s)
-            for s in iter_statements(body[prefix_end:])
+        if not repeated and not (
+            (synchronized := first_synchronization()) is not None
+            and synchronized < first
         ):
             continue
         (tensor,) = roots
@@ -527,12 +566,7 @@ def _hoist_tile_scalars(
         ):
             continue
         # Read before its first place: the name would change meaning.
-        if any(
-            isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)
-            for s in iter_statements(body)
-            if order[id(s)] < first
-            for n in own_nodes(s)
-        ):
+        if first_reads().get(name, first) < first:
             continue
         moved.append(deep_clone(places[0]))
         taken.update(id(p) for p in places)

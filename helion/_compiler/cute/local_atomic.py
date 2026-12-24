@@ -20,6 +20,7 @@ from ..device_ir import ElseGraphInfo
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import IfGraphInfo
 from ..device_ir import RootGraphInfo
+from ..device_ir import control_flow_calls
 from ..device_ir import control_flow_child_graph_ids
 from ..device_ir import control_flow_parent_entries
 from ..inductor_lowering import PointwiseLowering
@@ -42,7 +43,7 @@ def _reachable_graphs(graphs: list[GraphInfo]) -> list[GraphInfo]:
         if info.graph_id in result:
             continue
         result[info.graph_id] = info
-        for node in info.graph.nodes:
+        for node in control_flow_calls(info.graph):
             pending.extend(
                 by_id[graph_id] for graph_id in control_flow_child_graph_ids(node)
             )
@@ -93,8 +94,9 @@ def atomic_target_origins(graphs: list[GraphInfo]) -> dict[Node, Node]:
     return {
         node: origin(cast("Node", node.args[0]))
         for info in graphs
-        for node in info.graph.nodes
-        if node.target is atomic_ops.atomic_add
+        for node in info.graph.find_nodes(
+            op="call_function", target=atomic_ops.atomic_add
+        )
     }
 
 
