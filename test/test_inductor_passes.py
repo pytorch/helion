@@ -2911,6 +2911,93 @@ class TestWelfordMerges(TestCase):
 
 
 class TestLayoutSplit(TestCase):
+    @skipUnlessBackends(["cute"])
+    def test_matmul_welford_columns(self):
+        def columns(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y.float(), dim=0, correction=0)
+
+        def permuted(a, b):
+            y = a @ b
+            v = y.view(8, -1, y.size(1)).transpose(1, 2)
+            return y, *torch.var_mean(v.float(), dim=(0, 2), correction=1)
+
+        a = cuda_tensor(65536, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(64, 256, dtype=torch.bfloat16)
+        for fn in (columns, permuted):
+            with self.subTest(fn=fn):
+                _, parts, fold = helion_sources(fn, a, b, backend="cute")
+                self.assertIn("hl.tile([256, 256])", parts)
+                self.assertIn("torch.isinf(", parts)
+                self.assertNotIn("for tile_r", parts + fold)
+
+        # An unrelated var_mean on the same layout keeps its loop, as
+        # does the matmul when persistent reductions are disabled.
+        def stats(y):
+            return torch.var_mean(y.float(), dim=0, correction=0)
+
+        y = cuda_tensor(65536, 256, dtype=torch.bfloat16)
+        plain = helion_sources(stats, y, backend="cute")
+        self.assertIn("for tile_r", plain[0])
+        sources = helion_sources(
+            columns, a, b, backend="cute", **{"triton.persistent_reductions": False}
+        )
+        self.assertIn("for tile_r", sources[1])
+
+    @skipUnlessBackends(["cute"])
+    def test_widened_matmul_welford(self):
+        def columns(a, b):
+            h = (a @ b).float()
+            return h, *torch.var_mean(h, dim=0, correction=0)
+
+        # Storing acc directly can leave more than 8 significand bits.
+        # A column of (1.9921875 * 2**50)**2 gives variance inf on
+        # summing 1024 such values serially without correcting its mean.
+        a = cuda_tensor(262144, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(64, 128, dtype=torch.bfloat16)
+        product, parts, _ = helion_sources(columns, a, b, backend="cute")
+        self.assertIn("out0[tile_y, tile_x] = acc\n", product)
+        self.assertNotIn("for tile_r", parts)
+        # Correct the mean by the average residual, sum(h - mean) / n.
+        residual = re.search(r"(tmp\d+) = tmp\d+ - tmp\d+", parts)
+        assert residual is not None
+        self.assertIn(f"torch.sum({residual.group(1)}, -2)", parts)
+
+    @skipUnlessBackends(["cute"])
+    def test_matmul_welford_keeps_fp32_loops(self):
+        def columns(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y, dim=0, correction=0)
+
+        # A constant fp32 column can acquire a nonzero variance if its
+        # group mean rounds. Keep the loop for fp32 matmul outputs.
+        a, b = cuda_tensor(65536, 64), cuda_tensor(64, 256)
+        sources = helion_sources(columns, a, b, backend="cute")
+        self.assertIn("for tile_r", sources[1])
+
+        # A dtype view can also produce arbitrary fp32 significands.
+        def bitcast(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y.view(torch.float32), dim=0, correction=0)
+
+        a = cuda_tensor(65536, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(64, 512, dtype=torch.bfloat16)
+        sources = helion_sources(bitcast, a, b, backend="cute")
+        self.assertIn("for tile_r", sources[1])
+
+        def twice(a, b, z):
+            y = a @ b
+            var, mean = torch.var_mean(y.float(), dim=0, correction=0)
+            return y, mean, *torch.var_mean(z * var[:, None], dim=0, correction=0)
+
+        # The last reduction inlines the variance and has exactly the
+        # shape of the first stage, but reduces an unrelated fp32 tensor.
+        b = cuda_tensor(64, 256, dtype=torch.bfloat16)
+        z = cuda_tensor(256, 65536)
+        _, parts, fold, last = helion_sources(twice, a, b, z, backend="cute")
+        self.assertNotIn("for tile_r", parts + fold)
+        self.assertIn("for tile_r", last)
+
     def test_split_runs(self):
         # The chunks of a layout split of runs contiguous runs where
         # Inductor's split asks for split chunks (HelionChoices.split_runs()).

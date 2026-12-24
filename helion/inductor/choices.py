@@ -53,6 +53,7 @@ from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
+from .codegen.kernel import MATMUL_WELFORD
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
 from .codegen.kernel import RDIM_SEGMENT_MIN
@@ -62,6 +63,7 @@ from .codegen.kernel import UNROLL_RUNS_MAX
 from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
 from .codegen.kernel import kept_whole
+from .codegen.kernel import matmul_welford_stage
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
@@ -298,14 +300,15 @@ RUN_REDUCTIONS = OrderedSet(
 MAX_SPLIT_RUNS_OVERSHOOT = 16
 
 
-def contiguous_run(value: torch.Tensor, dims: Sequence[int]) -> int:
+def contiguous_run(value: torch.Tensor, dims: Sequence[int], *, stride: int = 1) -> int:
     """The number of values in `value`'s last reduced `dims`, by dim index,
     that are one contiguous run of memory: H and W, 3136 values, of an NCHW
     [32, 256, 56, 56] reduced over N, H and W; 1 when the last reduced dim
     is not the innermost of memory, as NHWC's C, or of a permuted layout
     whose dims are not in memory order (x.transpose(2, 3)), which then keeps
-    Inductor's split. Dims of size 1 do not count."""
-    run = 1
+    Inductor's split. Dims of size 1 do not count. For a column reduction,
+    start with the contiguous row of `stride` values kept by the reduction."""
+    run = stride
     for dim in sorted({d % value.dim() for d in dims}, reverse=True):
         if value.shape[dim] == 1:
             continue
@@ -313,6 +316,79 @@ def contiguous_run(value: torch.Tensor, dims: Sequence[int]) -> int:
             break
         run *= value.shape[dim]
     return run
+
+
+# Keep the ordinary split for small matrices. On GB300, grouping
+# 256 rows at a time took 7.71 vs 6.71 us for a [4096, 512] output.
+# At [8192, 1024] it took 11.01 vs 11.25 us and at [4096, 2048]
+# it took 9.70 vs 10.33 us (BF16, quick tuning).
+MIN_MATMUL_WELFORD_ROWS = 4096
+MIN_MATMUL_WELFORD_COLUMNS = 128
+MIN_MATMUL_WELFORD_VALUES = 2**22
+# Aim for 256 independent row groups without cutting below 256 rows
+# for parallelism alone. On [65536, 256], 256 rows per group took
+# 21.06 us end to end, 1024 took 26.15 us. On [25088, 384], 256
+# rows took 11.46 us and 128 took 12.67 us. Use a smaller group to
+# fit a whole number of groups, as for 6272 rows (49 groups of 128).
+MATMUL_WELFORD_TARGET = 256
+MAX_MATMUL_WELFORD_RDIM = 1024
+
+
+def matmul_welford_parts(
+    x: torch.fx.Node, value: torch.Tensor, dims: Sequence[int], rows: int, columns: int
+) -> int | None:
+    """Split a tall matmul's column statistics into two persistent reductions.
+
+    For [65536, 256] the first reads in0[tile_y, :, tile_x] over 256
+    rows and the second in0[:, tile_x] over 256 partials. Inductor's
+    recursive split takes three kernels over 128, 128 and 4 rows.
+    """
+    if (
+        rows < MIN_MATMUL_WELFORD_ROWS
+        or columns < MIN_MATMUL_WELFORD_COLUMNS
+        or rows * columns < MIN_MATMUL_WELFORD_VALUES
+        or value.dtype != torch.float32
+        or len(dims) + 1 != value.ndim
+        or (columns, 1) not in zip(value.shape, value.stride(), strict=True)
+        or contiguous_run(value, dims, stride=columns) != value.numel()
+    ):
+        return None
+    # Views and casts of the matmul may feed the reduction. Codegen
+    # keeps the casts and the guarded mean of a layout split.
+    while isinstance(x.target, torch._ops.OpOverload) and (
+        x.target.is_view or x.target in CONVERSIONS
+    ):
+        source = x.all_input_nodes[0]
+        # A bitcast can reinterpret pairs of BF16 values as full FP32.
+        if x.target.is_view:
+            before, after = source.meta.get("val"), x.meta.get("val")
+            if (
+                not isinstance(before, torch.Tensor)
+                or not isinstance(after, torch.Tensor)
+                or before.dtype != after.dtype
+            ):
+                return None
+        x = source
+    if x.target not in (
+        torch.ops.aten.mm.default,
+        torch.ops.aten.bmm.default,
+        torch.ops.aten.addmm.default,
+    ):
+        return None
+    if not isinstance(product := x.meta.get("val"), torch.Tensor):
+        return None
+    # A constant column must sum exactly. Otherwise subtracting its
+    # rounded mean can give a nonzero (even infinite) variance.
+    target = max(MATMUL_WELFORD_TARGET, rows // MATMUL_WELFORD_TARGET)
+    for group in (MAX_MATMUL_WELFORD_RDIM, 512, 256, 128):
+        if group <= target and rows % group == 0:
+            parts = rows // group
+            if parts <= MAX_MATMUL_WELFORD_RDIM and binade_sums_exact(
+                product.dtype, group
+            ):
+                return parts
+            return None
+    return None
 
 
 def _backend() -> Backend | None:
@@ -2273,11 +2349,13 @@ class HelionChoices(InductorChoices):
         online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM, and a Welford rdim
         of up to PERSISTENT_WELFORD_RDIM, is one block all the same in a kernel
         that reads each rdim again after it (rereads_rdim()), which the
-        autotuner can keep in registers across those passes; a kernel that only
-        reduces the rdim, as cross-entropy's, keeps the loop, which reads it
-        once. With the Metal backend, a kernel of sums, maxes and the like over
-        an rdim one threadgroup reads in one pass is one block where it reads
-        the rdim again after the reduction (rereads_one_pass_rdim()). Other
+        autotuner can keep in registers across those passes. Both kernels of
+        a matmul's column Welford split (matmul_welford_stage()) also use
+        one block. Otherwise a kernel that only reduces the rdim keeps the
+        loop, which reads it once. With the Metal backend, a kernel of sums,
+        maxes and the like over an rdim one threadgroup reads in one pass is
+        one block where it reads the rdim again after the reduction
+        (rereads_one_pass_rdim()). Other
         devices and backends keep Triton's rule, and
         config.triton.persistent_reductions off still asks for loops. The kernel
         keeps an rdim it cannot write as one block in a loop, whatever this says:
@@ -2313,8 +2391,14 @@ class HelionChoices(InductorChoices):
             if not any(
                 isinstance(node.node, ComputedBuffer)
                 and (
-                    node.node.get_reduction_type() in looped
-                    or node.node._split_size is not None
+                    node.node._split_size is not None
+                    or (
+                        node.node.get_reduction_type() in looped
+                        and not (
+                            config.backend == "cute"
+                            and matmul_welford_stage(node.node, features)
+                        )
+                    )
                 )
                 for node in features.scheduler_nodes()
             ):
@@ -3038,8 +3122,14 @@ class HelionChoices(InductorChoices):
             )
         ):
             return 1
-        layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint, split)
         node = V.graph.current_node
+        # Inductor asks again when reducing the partial statistics.
+        if node is not None and node.meta.get(MATMUL_WELFORD) == (
+            numel_hint,
+            reduction_numel_hint,
+        ):
+            return 1
+        layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint, split)
         if layout is not None and (
             split > 1
             or (
@@ -3052,8 +3142,8 @@ class HelionChoices(InductorChoices):
                 )
             )
         ):
-            # The split's first kernel reduces runs of the input, where stock
-            # Inductor reduces the whole rdim or its own chunks of it: where it
+            # The split's first kernel reduces runs or row groups of the input.
+            # Stock Inductor reduces the whole rdim or its own chunks. Where it
             # is persistent, its Welford takes the loop's scaled mean where the
             # sum of a run overflows (HelionKernel.welford()). layout_split()
             # read the node. The mark is that kernel's shape, its numel and
@@ -3232,12 +3322,14 @@ class HelionChoices(InductorChoices):
 
     @staticmethod
     def layout_split(reduction_numel: int, numel: int, split: int) -> int | None:
-        """The split of the reduction V.graph.current_node lowers into chunks
-        of one contiguous run of its input each (contiguous_run()), as
-        Inductor asks whether to split it: sum, var_mean and the like over N,
-        H and W of an NCHW [32, 256, 56, 56] in 32 chunks of H * W. Inductor's
-        split then reduces each run of 3136 values first, a tile of a view of
-        the input, and the 32 partials of each channel after, with its own
+        """The split of the reduction V.graph.current_node lowers. A CuTe
+        column Welford that Inductor splits may reduce whole groups of a
+        matmul's rows (matmul_welford_parts()). Otherwise each chunk is
+        one contiguous run of the input (contiguous_run()): sum, var_mean
+        and the like over N, H and W of an NCHW [32, 256, 56, 56] in 32
+        chunks of H * W. Inductor's split then reduces each run of 3136 values
+        first, a tile of a view of the input, and the 32 partials of each
+        channel after, with its own
         math (create_multilayer(), split Welford), where its split of the flat
         reduction index runs its chunks across N. The first kernel reads the
         runs as the 8192 rdims of a view (N and C, whose strides join):
@@ -3255,8 +3347,8 @@ class HelionChoices(InductorChoices):
         BatchNorm in training that keeps its one kernel,
         batch_norm_stays_whole()), but not of the second reduction, over the
         partials, nor of another reduction than the node's own: None then,
-        and when the run is the whole reduction (a contiguous rdim), shorter
-        than MIN_SPLIT_RUN, or the input's layout is not static.
+        and when the layout is not static. For the contiguous run split,
+        the run must be at least MIN_SPLIT_RUN and shorter than the rdim.
 
         Where Inductor's `split` asks for more chunks than there are runs,
         each run is cut into equal pieces (split_runs()): the first kernel
@@ -3285,12 +3377,21 @@ class HelionChoices(InductorChoices):
         ):
             return None
         rnumel = math.prod(value.shape[d % value.dim()] for d in set(dims))
-        run = contiguous_run(value, dims)
+        if rnumel != reduction_numel or value.numel() != rnumel * numel:
+            return None
         if (
-            rnumel != reduction_numel
-            or value.numel() != rnumel * numel
-            or not MIN_SPLIT_RUN <= run < rnumel
+            split > 1
+            and config.backend == "cute"
+            and inductor_config.triton.persistent_reductions
+            and node.target
+            in (torch.ops.aten.var_mean.correction, torch.ops.aten.var.correction)
         ):
+            parts = matmul_welford_parts(x, value, dims, rnumel, numel)
+            if parts is not None:
+                node.meta[MATMUL_WELFORD] = (numel, parts)
+                return parts
+        run = contiguous_run(value, dims)
+        if not MIN_SPLIT_RUN <= run < rnumel:
             return None
         return HelionChoices.split_runs(rnumel // run, run, split)
 

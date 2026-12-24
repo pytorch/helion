@@ -713,6 +713,27 @@ def binade_sums_exact(dtype: torch.dtype, rdim: int) -> bool:
     ).bit_length() <= significand_bits(torch.float32)
 
 
+def first_origins(origins: Iterable[torch.fx.Node]) -> Iterable[torch.fx.Node]:
+    """Inductor puts the node it lowers before any inputs it inlines.
+    There can be an enclosing graph's node first in a subgraph."""
+    first: dict[torch.fx.Graph, torch.fx.Node] = {}
+    for origin in origins:
+        first.setdefault(origin.graph, origin)
+    return first.values()
+
+
+def matmul_welford_stage(op: ComputedBuffer, features: SIMDKernelFeatures) -> bool:
+    """Whether this reduction reads a row group or combines their statistics."""
+    if op.get_reduction_type() not in ("welford_reduce", "welford_combine"):
+        return False
+    shape = (features.numel, features.reduction_numel)
+    return any(
+        MATMUL_WELFORD in origin.meta
+        and shape in (origin.meta.get(SPLIT_LAYOUT), origin.meta[MATMUL_WELFORD])
+        for origin in first_origins(op.get_origins())
+    )
+
+
 def kept_whole(node: SchedulerNode) -> bool:
     """Whether scheduler node `node` lowers a BatchNorm over a cat of channels
     that HelionChoices.parts_stay_persistent() kept as one kernel: an FX node
@@ -759,10 +780,12 @@ SPAN_ALIGNMENT = 16
 # The key of the FX node meta that marks a reduction that
 # HelionChoices.reduction_split_factor() splits by its layout (layout_split())
 # with the shape of the split's first kernel, its numel and rdim: that kernel
-# reduces runs of the input, a kernel stock Inductor does not build, and where
+# reduces runs or row groups that stock Inductor does not build. Where
 # it is persistent, its Welford takes the loop's scaled mean where the sum of a
 # run overflows (welford(), first_kernel_of_layout_split()).
 SPLIT_LAYOUT = "helion_split_layout"
+# The shape of the second Welford kernel. SPLIT_LAYOUT holds the first.
+MATMUL_WELFORD = "helion_matmul_welford"
 # The FX node meta key of a BatchNorm over a cat of channels that
 # HelionChoices.parts_stay_persistent() kept as one kernel on the condition
 # that its rdim is one block (HelionKernel.parts_kept_whole()).
@@ -4901,16 +4924,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # constant channels still get the variance 0, and float32 inputs
             # keep the correction, which their blocks of a large mean and a
             # small spread need to stay within stock's errors.
+            # A returned h = (a @ b).float() may store the FP32 accumulator
+            # directly. Check the actual load even for a BF16 matmul.
+            matmul_columns = (
+                self.persistent_reduction
+                and self.current_node is not None
+                and isinstance(self.current_node.node, ComputedBuffer)
+                and matmul_welford_stage(self.current_node.node, self.features)
+            )
             corrected = not self.mix_order_reduction and (
-                (
+                (matmul_columns and not self.exact_binade_sums(value))
+                or (
                     self.flat_runs
                     and not self.persistent_reduction
                     and not self.exact_binade_sums(value)
                 )
                 or (self.persistent_reduction and not self.stock_persistent())
             )
-            # The first kernel of a layout split (SPLIT_LAYOUT) reduces runs of
-            # the input, a kernel stock does not build: stock reduces the whole
+            # The first kernel of a layout split (SPLIT_LAYOUT) reduces runs
+            # or row groups of the input. Stock instead reduces the whole
             # rdim, or its own chunks of it, which past its persistent bound it
             # loops over with Welford's updates. Persistent, it keeps the plain
             # two-pass where the sum of a run is finite and takes the scaled
@@ -5272,7 +5304,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         operation = None if node is None else node.node
         if operation is None:
             return False
-        origins = list(operation.get_origins())
         hint = V.graph.sizevars.optimization_hint
         numel = sympy_product(
             size
@@ -5280,10 +5311,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if not prefix_is_reduction(prefix)
         )
         shape = (hint(numel), hint(self.numels["r0_"]))
-        first: dict[torch.fx.Graph, torch.fx.Node] = {}
-        for origin in origins:
-            first.setdefault(origin.graph, origin)
         return any(
-            first[origin.graph] is origin and origin.meta.get(SPLIT_LAYOUT) == shape
-            for origin in origins
+            origin.meta.get(SPLIT_LAYOUT) == shape
+            for origin in first_origins(operation.get_origins())
         )
