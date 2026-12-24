@@ -69,7 +69,7 @@ from .support import MIX_ORDER_REDUCTION
 from .support import dot_layouts
 from .support import factory_names_rdim
 from .support import mix_order_split
-from .support import numerics_modes
+from .support import native_matmul_enabled
 from .support import python_wrapper
 
 if TYPE_CHECKING:
@@ -2044,13 +2044,8 @@ class HelionChoices(InductorChoices):
         if not (device.type == "cuda" and inductor_config.cuda_backend == "helion"):
             return super().use_native_matmul(mat1, mat2)
         native = (
-            config.native_matmul
+            native_matmul_enabled()
             and python_wrapper()
-            and not numerics_modes()
-            # Under emulate_precision_casts the product is cuBLAS's (eager's
-            # own mm), as with stock Inductor, whose native matmul is off:
-            # a dot would sum K in another order.
-            and not inductor_config.emulate_precision_casts
             and mat1.get_dtype() in MATMUL_DTYPES
             and static_layout(mat1)
             and static_layout(mat2)

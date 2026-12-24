@@ -2532,6 +2532,91 @@ class TestMatmulFusion(TestCase):
             self.assertIn("in0[tile_x, :].to(torch.float32)", row)
             self.assertNotIn(" + ", row)
 
+    def test_transposed_epilogue_output_and_reduction(self):
+        def fn(a, b, c):
+            h = (a @ b).mT + c.mT
+            return h.mT, h.float().square().mean(-2)
+
+        for batch in ((), (3,)):
+            with self.subTest(batch=batch):
+                a = cuda_tensor(*batch, 1000, 512, dtype=torch.bfloat16)
+                b = cuda_tensor(*batch, 512, 1024, dtype=torch.bfloat16)
+                c = cuda_tensor(*batch, 1000, 1024, dtype=torch.bfloat16)
+                code = helion_output_code(fn, a, b, c)
+                self.assertIn("torch.baddbmm(" if batch else "torch.addmm(", code)
+                # One matrix for both uses. With contiguous h, the first
+                # kernel writes h and a contiguous copy of h.mT.
+                self.assertIn("torch.sum(", code)
+                self.assertNotRegex(code, r"out1\[(?:tile_z, )?tile_y, tile_x\]")
+                self.assertNotIn(f"empty_strided_cuda({(*batch, 1024, 1000)}, (", code)
+
+    def test_squeezed_epilogue_output_and_reduction(self):
+        def fn(a, b, bias, residual):
+            y = torch.baddbmm(bias, a.unsqueeze(0), b.unsqueeze(0))
+            h = y + residual
+            var, mean = torch.var_mean(h.float(), -1, correction=0, keepdim=True)
+            return h.squeeze(0), var.squeeze(0), mean.squeeze(0)
+
+        a = cuda_tensor(4096, 1536, dtype=torch.bfloat16)
+        b = cuda_tensor(1536, 1536, dtype=torch.bfloat16)
+        bias = cuda_tensor(1536, dtype=torch.bfloat16)
+        r = cuda_tensor(4096, 1536, dtype=torch.bfloat16)
+        dot, row = helion_sources(fn, a, b.mT, bias, r)
+        # Store h in the dot, so the statistics kernel only reads h.
+        self.assertIn("torch.addmm(", dot)
+        self.assertIn("in3[tile_y, tile_x]", dot)
+        self.assertNotIn("in1[", row)
+
+    def test_output_view_stride_hint(self):
+        def fn(wide, a, b, c):
+            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
+            h = y.mT + c.mT
+            return h.mT, h.sum(-2)
+
+        a = cuda_tensor(64, 128, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 256, dtype=torch.bfloat16)
+        c = cuda_tensor(64, 256)
+        for wide in (False, True):
+            with self.subTest(wide=wide), a.fake_mode:
+                gm = make_fx(functools.partial(fn, wide))(a, b, c)
+                post_grad.preserve_matmul_output_strides(gm.graph)
+                self.assertEqual(
+                    [
+                        n.target
+                        for n in gm.graph.nodes
+                        if n.meta.get("inductor_realize_to_strides")
+                    ],
+                    [torch.ops.aten.add.Tensor],
+                )
+
+    def test_sliced_epilogue_has_no_stride_hint(self):
+        def fn(a, b, c):
+            h = (a @ b).mT + c.mT
+            return h[:1], h.sum(-2)
+
+        a = cuda_tensor(64, 128)
+        b = cuda_tensor(128, 256)
+        c = cuda_tensor(64, 256)
+        with a.fake_mode:
+            gm = make_fx(fn)(a, b, c)
+        post_grad.preserve_matmul_output_strides(gm.graph)
+        self.assertFalse(
+            any(n.meta.get("inductor_realize_to_strides") for n in gm.graph.nodes)
+        )
+
+    def test_transposed_pointwise_without_product(self):
+        def fn(x, y):
+            z = x.mT + y.mT
+            return z.mT, z.sum(-2)
+
+        x = cuda_tensor(512, 1024)
+        with x.fake_mode:
+            gm = make_fx(fn)(x, x)
+        post_grad.preserve_matmul_output_strides(gm.graph)
+        self.assertFalse(
+            any(n.meta.get("inductor_realize_to_strides") for n in gm.graph.nodes)
+        )
+
     def test_product_rounding_before_epilogue(self):
         def fn(base, wide, a, b, c):
             y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b

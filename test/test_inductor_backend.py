@@ -2393,6 +2393,35 @@ class TestInductorCute(InductorBackendTestCase):
         self.compile(fn, a, b, expected=fn(a, b), expect_helion=False, backend="cute")
 
     @needs_native_matmul
+    def test_epilogue_output_views(self):
+        def transpose(a, b, c):
+            h = (a @ b).mT + c.mT
+            return h.mT, h.float().square().mean(-2)
+
+        def squeeze(a, b, bias, r):
+            h = torch.baddbmm(bias, a.unsqueeze(0), b.unsqueeze(0)) + r
+            var, mean = torch.var_mean(h.float(), -1, correction=0, keepdim=True)
+            return h.squeeze(0), var.squeeze(0), mean.squeeze(0)
+
+        # Small integers make every dot and add exact in BF16. A view
+        # addressing the wrong buffer is visible in either returned value.
+        def values(*shape):
+            return torch.randint(-1, 2, shape, device=DEVICE, dtype=torch.bfloat16)
+
+        for batch in ((), (3,)):
+            with self.subTest(batch=batch):
+                args = (
+                    values(*batch, 1000, 64),
+                    values(*batch, 64, 256),
+                    values(*batch, 1000, 256),
+                )
+                self.compile(
+                    transpose, *args, expected=transpose(*args), backend="cute", tol=0
+                )
+        args = (values(256, 64), values(256, 64).mT, values(256), values(256, 256))
+        self.compile(squeeze, *args, expected=squeeze(*args), backend="cute", tol=1e-4)
+
+    @needs_native_matmul
     def test_product_rounding_before_epilogue(self):
         def fn(base, wide, a, b, c):
             y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
