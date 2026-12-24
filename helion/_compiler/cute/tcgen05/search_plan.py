@@ -1627,9 +1627,9 @@ def batched_pair128_matrix(
 
 
 def _one_cta_heights_miss_m(static_m: int) -> bool:
-    """Whether no one-CTA tile height (64 or 128 rows) divides M: no
-    persistent one-CTA schedule runs it, only the CtaGroup.TWO pairs, whose
-    TMA store clips the partial last M tile."""
+    """Whether no one-CTA tile height (64 or 128 rows) divides M.
+    Such a tile needs a masked store or a CTA pair to clip the last rows.
+    """
     return static_m % (TCGEN05_ONE_CTA_MAX_BLOCK_M // 2) != 0
 
 
@@ -3363,6 +3363,14 @@ def enable_cute_tcgen05_search(
         and static_m is not None
         and _one_cta_heights_miss_m(static_m)
         and not allow_cluster_m2_search
+        # A plain batched store or a reduction can use one CTA for 128 rows.
+        # Its masked store handles the last rows even when the grid
+        # is too small for pairs. For example, a batch of eight 272x240
+        # matrices can then issue 128x128 tiles instead of flat 128x16.
+        and not (
+            plan.batched_pair_matrix
+            and (spec.tcgen05.has_reduction_sink or plain_epilogue)
+        )
         # (the 128-row pairs reach a ragged M through the paired pipeline:
         # ``batched_pair128_matrix``, ``unbatched_pair128_m_edge``)
         and not batched_pair128

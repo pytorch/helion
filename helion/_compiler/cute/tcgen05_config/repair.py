@@ -3879,6 +3879,17 @@ def _fix_cluster_m2_search_config(
             block_sizes[n_index] = 128
         if block_sizes[k_index] not in (64, 128, 256):
             block_sizes[k_index] = 64
+        broadcast_width = surface.broadcast_edge_pair128_width(state)
+        if broadcast_width is not None:
+            # Keep the seed's highest occupancy in one wave. At 512x1000
+            # this gives 64 pairs of 128x64 instead of 32 of 128x128.
+            # Only whole 64- or 128-deep k-blocks use this pipeline.
+            block_sizes[m_index] = 128
+            block_sizes[n_index] = broadcast_width
+            extents = state.matmul_compile_time_static_extents
+            assert extents is not None and extents[2] is not None
+            if block_sizes[k_index] != 128 or extents[2] % 128:
+                block_sizes[k_index] = 64
         whole_n = batched_pair128_whole_n_tile(state)
         if whole_n is not None and block_sizes[m_index] == 128:
             # A batched matrix's N runs on one pair tile, over k-blocks of
@@ -8257,16 +8268,14 @@ def _normalize_epilogue_groups(
 def _fix_c_ring_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
-    """Shallow the rings of a sample with several C rings (outputs or
-    epilogue warp groups) to the whole static arena."""
+    """Fit the sampled rings and any column exchange in shared memory."""
     _normalize_c_rings(state, config, fix_invalid=True)
 
 
 def _normalize_c_rings(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    """Judge the rings of a config with several C rings against the whole
-    static arena.
+    """Price multiple C rings and column exchanges in the whole static arena.
 
     The single-output gates above calibrate AB + one C ring; a kernel
     with several output stores allocates one C ring per output when fanout is
@@ -8289,7 +8298,15 @@ def _normalize_c_rings(
         not state.search_enabled
         or state.ab_stages_three_search_constraints is None
         or rowvec_facts is None
-        or (rowvec_facts.output_count < 2 and groups < 2)
+        # Even one output ring can overflow beside a column exchange.
+        # With a 256x256x64 BF16 pair and two column sums, six AB stages,
+        # two FP32 store stages and col_exchange[2048] occupy 192 + 32 +
+        # 8 KiB before barriers, over Blackwell's 227 KiB per CTA.
+        or (
+            rowvec_facts.output_count < 2
+            and groups < 2
+            and not state.has_col_reduction_sink
+        )
     ):
         return
     if (
@@ -8351,10 +8368,15 @@ def _normalize_c_rings(
             else f"one per output store and epilogue warp group: "
             f"{rowvec_facts.output_count} x {groups}"
         )
+        detail = (
+            "the C ring and column exchange"
+            if ring_outputs * groups == 1 and state.has_col_reduction_sink
+            else f"{ring_outputs * groups} C rings ({ring_desc})"
+        )
         raise InvalidConfig(
             f"tcgen05_ab_stages={ab_stages} with tcgen05_c_stages={c_stages} "
             f"overflows the per-CTA SMEM budget at a {bm}x{bn}x{bk} tile beside "
-            f"{ring_outputs * groups} C rings ({ring_desc})"
+            f"{detail}"
         )
     for c in dict.fromkeys((cast("int", c_stages), 2)):
         for ab in range(cast("int", ab_stages), 0, -1):

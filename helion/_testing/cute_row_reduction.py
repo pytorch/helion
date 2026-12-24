@@ -261,6 +261,25 @@ def full_width_store(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def batched_row_partials(
+    a: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None
+) -> torch.Tensor:
+    b, m, k = a.shape
+    n = w.size(2)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    rows = torch.empty((b, m, helion.cdiv(n, bn)), dtype=torch.float32, device=a.device)
+    for z, i, j in hl.tile([b, m, n], block_size=[1, bm, bn]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, i, r], w[z.begin, r, j])
+        if out is not None:
+            out[z.begin, i, j] = acc.to(out.dtype)
+        rows[z.begin, i, j.id] = acc.sum(1)
+    return rows
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def bmm_xy_partials(
     a: torch.Tensor, w: torch.Tensor, post: hl.constexpr
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

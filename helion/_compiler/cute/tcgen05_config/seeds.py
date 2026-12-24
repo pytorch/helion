@@ -3784,10 +3784,10 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if dtype_bytes != 2 or not bk_fragment.low <= 64 <= bk_fragment.high:
             return []
         bk = 64
-    k_blocks = -(-k // bk)
     rowvec_aux_only = (
         state.aux_kernel_detected and not state.exact_shape_aux_kernel_detected
     )
+    broadcast_width = surface.broadcast_edge_pair128_width(state)
     seeds: list[Config] = []
 
     def emit(
@@ -3797,8 +3797,9 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         cluster_n: int,
         cta_group: str = "auto",
         ab_load_warps: int = 1,
+        block_k: int = bk,
     ) -> None:
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=block_k)
         assert block_sizes is not None
         seed_config: dict[str, Any] = {
             "block_sizes": block_sizes,
@@ -3820,23 +3821,27 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             seed_config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = ab_load_warps
         fit = (
             smem.pair_ab_stage_fit(
-                state, seed_config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+                state, seed_config, bm=bm, bn=bn, bk=block_k, cluster_m=cluster_m
             )
             if cta_group == "two"
             else smem.max_ab_stages_that_fit(
-                state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+                state, bm=bm, bn=bn, bk=block_k, cluster_m=cluster_m
             )
         )
-        stages = max(1, min(k_blocks, fit if fit > 0 else 2))
+        stages = max(1, min(-(-k // block_k), fit if fit > 0 else 2))
         seed_config["tcgen05_ab_stages"] = stages
-        if rowvec_aux_only and smem.rowvec_aux_stage_fits(
-            state,
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            cluster_m=cluster_m,
-            ab_stages=stages,
-            c_stages=2,
+        if (
+            rowvec_aux_only
+            and not (cta_group == "two" and broadcast_width is not None)
+            and smem.rowvec_aux_stage_fits(
+                state,
+                bm=bm,
+                bn=bn,
+                bk=block_k,
+                cluster_m=cluster_m,
+                ab_stages=stages,
+                c_stages=2,
+            )
         ):
             seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
                 TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
@@ -3866,6 +3871,15 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 one_cta = (key, bm, bn)
     if one_cta is not None:
         emit(one_cta[1], one_cta[2], 1, 1)
+    if broadcast_width is not None:
+        # On an N edge, post_acc_wait allows a predicated cp.async row
+        # prefetch and a TMA store. With pre_acc_wait the generated kernel
+        # uses a stride-zero view and a SIMT edge store. BF16 512x1000x1280
+        # with bias at 128x64x128, eight stages on GB300: 3.45 vs 3.61 us
+        # (4.65 us on one CTA).
+        emit(128, broadcast_width, 2, 1, cta_group="two")
+        if broadcast_width == 64 and k % 128 == 0 and in_range(bk_fragment, 128):
+            emit(128, broadcast_width, 2, 1, cta_group="two", block_k=128)
     constraints = state.cluster_m2_search_constraints
     if (
         constraints is not None
@@ -6429,10 +6443,29 @@ def _narrow_col_reduction_seeds(
     return found
 
 
-def _col_reduction_seed_configs(
+def _batched_matrix_edge(state: CuteTcgen05Config) -> bool:
+    extents = state.matmul_compile_time_static_extents
+    m = extents[0] if extents is not None else None
+    if not state.matmul_has_leading_passthrough or m is None:
+        return False
+    if state.has_reduction_sink:
+        # partial[z, y, x.id] needs a 128-row tile, even for the
+        # last 112 rows of a [2, 1008, 528] product.
+        return m % TCGEN05_ONE_CTA_MAX_BLOCK_M != 0
+    # out[z, y, x] can also use a pair or a full 64-row tile.
+    # At [4, 192, 224] with K=64 the flat 64-row tile took
+    # 2.59 us on GB300 vs 3.16 us with a partial 128-row tile.
+    return (
+        m % TCGEN05_ONE_CTA_MIN_BLOCK_M != 0
+        and state.cluster_m_search_choices == (1,)
+        and state.matmul_output_matches_extents
+    )
+
+
+def _matrix_reduction_seed_configs(
     state: CuteTcgen05Config, *, search: bool = False
 ) -> list[Config]:
-    """Deep-AB persistent tcgen05 seeds for kernels with column-reduction sinks.
+    """Deep-AB persistent tcgen05 seeds for column sinks and ragged batched matrices.
 
     Column-reduction sinks lower on 128-row-per-CTA tiles with ``cluster_n=1``:
     ``cluster_m=1, bm=128`` or, for whole-pair full-tile shapes when two-CTA
@@ -6445,7 +6478,6 @@ def _col_reduction_seed_configs(
     dtype = state.matmul_input_dtype
     if (
         not state.search_enabled
-        or not state.has_col_reduction_sink
         or state.kernel_has_atomics
         or extents is None
         or fragments is None
@@ -6474,6 +6506,16 @@ def _col_reduction_seed_configs(
         l2_group: int = 1,
         l2_swizzle: int = 1,
     ) -> None:
+        if (
+            cluster_m == 1
+            and state.matmul_has_leading_passthrough
+            and state.has_col_reduction_sink
+            and bk == 64
+            and k % bk
+        ):
+            # With K=80, keep a wide output tile and the same staged
+            # auxiliary loads by using five 16-deep K tiles.
+            bk = 32 if k % 32 == 0 else 16
         if k < bk or k % bk or not (bk_fragment.low <= bk <= bk_fragment.high):
             return
         if cluster_n == 2 and (
@@ -8880,7 +8922,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     tf_seeds = _tile_factor_seed_configs(state) if state.tile_factor is not None else []
     staged_seeds = _staged_epilogue_seed_configs(state) if state.staged_epilogue else []
     if state.has_col_reduction_sink:
-        return [*tf_seeds, *_col_reduction_seed_configs(state, search=True)]
+        return [*tf_seeds, *_matrix_reduction_seed_configs(state, search=True)]
     if state.prologue_active:
         return [*prologue_seed_configs(state), *_simt_gemv_seed_configs(state)]
     if state.dual_b_count > 1:
@@ -8893,6 +8935,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     seeds: list[Config] = [
         *tf_seeds,
         *staged_seeds,
+        *(_matrix_reduction_seed_configs(state) if _batched_matrix_edge(state) else []),
         *_batched_aux_clc_seed_configs(state),
         *_batched_epi_tma_seed_configs(state),
     ]
