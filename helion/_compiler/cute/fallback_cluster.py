@@ -37,6 +37,8 @@ copies of a 6-stage 256x256 ring would not fit: libNVVM fails).
 from __future__ import annotations
 
 import ast
+import contextlib
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from ... import exc
@@ -44,10 +46,28 @@ from ..ast_extension import create
 from ..ast_extension import create_arg
 from ..ast_extension import create_arguments
 from ..ast_extension import expr_from_string
+from ..compile_environment import CompileEnvironment
+from . import cutedsl_compat
 from .tcgen05_prologue import masked_cluster_rank_expr
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from ..device_function import DeviceFunction
+
+_DEFER_DYNAMIC_SMEM_REWRITE: ContextVar[bool] = ContextVar(
+    "_DEFER_DYNAMIC_SMEM_REWRITE", default=False
+)
+
+
+@contextlib.contextmanager
+def defer_dynamic_smem_rewrite() -> Iterator[None]:
+    """Defer dynamic ``SmemAllocator`` rewriting during intermediate renders."""
+    token = _DEFER_DYNAMIC_SMEM_REWRITE.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_DYNAMIC_SMEM_REWRITE.reset(token)
 
 
 def enable_fallback_cluster(
@@ -105,6 +125,17 @@ class _MergeableSmemAllocations(ast.NodeTransformer):
     """``cute.arch.alloc_smem(T, n[, alignment])`` ->
     ``cutlass.utils.SmemAllocator().allocate_array(T, n[, byte_alignment=])``."""
 
+    def __init__(
+        self,
+        *,
+        reason: str = (
+            "tcgen05_fallback_cluster shares the two cluster bodies' shared "
+            "memory, which needs every allocation in allocator form"
+        ),
+    ) -> None:
+        super().__init__()
+        self._reason = reason
+
     def visit_Call(self, node: ast.Call) -> ast.AST:
         self.generic_visit(node)
         func = node.func
@@ -121,8 +152,7 @@ class _MergeableSmemAllocations(ast.NodeTransformer):
         if len(args) != 2 or set(keywords) - {"alignment"}:
             raise exc.BackendUnsupported(
                 "cute",
-                "tcgen05_fallback_cluster shares the two cluster bodies' shared "
-                f"memory, which needs every allocation in allocator form: {ast.unparse(node)}",
+                f"{self._reason}: {ast.unparse(node)}",
             )
         call = expr_from_string(
             "cutlass.utils.SmemAllocator().allocate_array({dtype}, {count})",
@@ -135,6 +165,47 @@ class _MergeableSmemAllocations(ast.NodeTransformer):
                 create(ast.keyword, arg="byte_alignment", value=keywords["alignment"])
             )
         return ast.copy_location(call, node)
+
+
+def _dynamic_smem_rewriter() -> _MergeableSmemAllocations | None:
+    if _DEFER_DYNAMIC_SMEM_REWRITE.get():
+        return None
+    device = CompileEnvironment.current().device
+    if not cutedsl_compat.requires_dynamic_tcgen05_smem(device):
+        return None
+    return _MergeableSmemAllocations(
+        reason=(
+            "tcgen05 dynamic shared memory requires every allocation in allocator form"
+        )
+    )
+
+
+def rewrite_dynamic_smem_allocations(
+    fn: DeviceFunction,
+    fn_def: ast.FunctionDef,
+) -> None:
+    """Rewrite ``cute.arch.alloc_smem`` calls in a tcgen05 kernel body to
+    ``cutlass.utils.SmemAllocator().allocate_array(...)`` when the target
+    driver rejects static shared-memory arrays above 48 KiB (``0xc000``)."""
+    state = fn.cute_state.tcgen05
+    if state.matmul_plan is None and not state.matmul_fx_nodes:
+        return
+    allocations = _dynamic_smem_rewriter()
+    if allocations is None:
+        return
+    fn_def.body = [allocations.visit(stmt) for stmt in fn_def.body]
+
+
+def rewrite_dynamic_smem_allocations_in_module(module: ast.Module) -> None:
+    """Rewrite ``cute.arch.alloc_smem`` calls in functions of a finalized
+    tcgen05 module when the target driver rejects static shared-memory arrays
+    above 48 KiB (``0xc000``)."""
+    allocations = _dynamic_smem_rewriter()
+    if allocations is None:
+        return
+    for node in module.body:
+        if isinstance(node, ast.FunctionDef):
+            node.body = [allocations.visit(stmt) for stmt in node.body]
 
 
 def outline_fallback_cluster_bodies(

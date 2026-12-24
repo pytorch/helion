@@ -13,6 +13,7 @@ from test.test_cute_shared_rhs_grouped import _target as _cpu_codegen_target
 
 import helion
 from helion._compat import requires_cuda_version
+from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute import target_facts
 from helion._compiler.cute.cute_mma import _TCGEN05_INSTR_DESC_N_FIELD_SHIFT
 from helion._compiler.cute.cute_mma import _TCGEN05_INSTR_DESC_N_LOW_BITS
@@ -1019,9 +1020,13 @@ def test_grouped_worklist_nm_can_retain_scheduler_mailbox() -> None:
         "tcgen05_grouped_selected_source_n_tiles"
     ) in code
     assert TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT == 9
+    alloc_fn = (
+        "cutlass.utils.SmemAllocator().allocate_array"
+        if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+        else "cute.arch.alloc_smem"
+    )
     assert (
-        "cute.arch.alloc_smem(cutlass.Int32, "
-        f"{TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT},"
+        f"{alloc_fn}(cutlass.Int32, {TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT},"
     ) in code
     consumer_fields, producer_fields = _literal_mailbox_access_fields(
         ast.parse(code), "tcgen05_work_tile_smem"
@@ -1324,9 +1329,13 @@ def test_grouped_worklist_nm_fixed_full_allocation_tensormaps_codegen(
     )
     assert consumer_fields == producer_fields == {0, 1, 2, 3, 4, 8}
     assert _scheduler_mailbox_publish_fields(code) == ({0, 1, 2, 3, 4, 8}, {2})
+    alloc_fn = (
+        "cutlass.utils.SmemAllocator().allocate_array"
+        if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+        else "cute.arch.alloc_smem"
+    )
     assert (
-        "cute.arch.alloc_smem(cutlass.Int32, "
-        f"{TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT},"
+        f"{alloc_fn}(cutlass.Int32, {TCGEN05_GROUPED_WORKLIST_MAILBOX_FIELD_COUNT},"
     ) in code
 
     plans = _wrapper_plans(code)

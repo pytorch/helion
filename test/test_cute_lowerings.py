@@ -35,6 +35,7 @@ from helion._compiler.aten_lowering import _triton_argreduce
 from helion._compiler.backend import _loop_contains_matmul
 from helion._compiler.compile_environment import AutoSize
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute.argreduce import _should_use_cute_argreduce_lowering
 from helion._compiler.cute.argreduce import codegen_cute_tile_argreduce
 from helion._compiler.cute.aten_lowering import codegen_iota_cute
@@ -5125,10 +5126,22 @@ class TestCuteLowerings(unittest.TestCase):
             "num_stages=2,",
             mcast_code,
         )
-        self.assertIn("cutlass.Uint128, cutlass.Int32(2), alignment=16", mcast_code)
+        use_dynamic = cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
         self.assertIn(
-            "tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem("
-            "cutlass.Int32, cutlass.Int32(8), alignment=16)",
+            "cutlass.Uint128, 2, byte_alignment=16"
+            if use_dynamic
+            else "cutlass.Uint128, cutlass.Int32(2), alignment=16",
+            mcast_code,
+        )
+        self.assertIn(
+            "tcgen05_work_tile_smem_ptr = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array("
+                "cutlass.Int32, 8, byte_alignment=16)"
+                if use_dynamic
+                else "cute.arch.alloc_smem("
+                "cutlass.Int32, cutlass.Int32(8), alignment=16)"
+            ),
             code,
         )
         self.assertIn("cute.make_layout((4, 2), stride=(1, 4))", code)
@@ -18690,8 +18703,12 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         )
         # mbarrier alloc sizes stage_count * 2 = 4.
         self.assertIn(
-            "tcgen05_aux_pipeline_mbars = cute.arch.alloc_smem("
-            "cutlass.Int64, cutlass.Int32(4))",
+            "tcgen05_aux_pipeline_mbars = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array(cutlass.Int64, 4)"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "cute.arch.alloc_smem(cutlass.Int64, cutlass.Int32(4))"
+            ),
             code,
         )
         # PipelineUserType.Producer / Consumer state init passes
@@ -18739,8 +18756,12 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         )
         # mbarrier alloc grows to stage_count * 2 = 6 entries.
         self.assertIn(
-            "tcgen05_aux_pipeline_mbars = cute.arch.alloc_smem("
-            "cutlass.Int64, cutlass.Int32(6))",
+            "tcgen05_aux_pipeline_mbars = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array(cutlass.Int64, 6)"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "cute.arch.alloc_smem(cutlass.Int64, cutlass.Int32(6))"
+            ),
             code,
         )
         # PipelineUserType.Producer / Consumer state init reads the
@@ -18761,8 +18782,12 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         # config so a future leak that double-allocates lands
         # intentionally.
         self.assertNotIn(
-            "tcgen05_aux_pipeline_mbars = cute.arch.alloc_smem("
-            "cutlass.Int64, cutlass.Int32(4))",
+            "tcgen05_aux_pipeline_mbars = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array(cutlass.Int64, 4)"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "cute.arch.alloc_smem(cutlass.Int64, cutlass.Int32(4))"
+            ),
             code,
         )
 
@@ -18833,8 +18858,12 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         self.assertNotIn("'stage_count': 3", code)
         # mbarrier alloc sizes stage_count * 2 = 4.
         self.assertIn(
-            "tcgen05_aux_pipeline_mbars = cute.arch.alloc_smem("
-            "cutlass.Int64, cutlass.Int32(4))",
+            "tcgen05_aux_pipeline_mbars = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array(cutlass.Int64, 4)"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "cute.arch.alloc_smem(cutlass.Int64, cutlass.Int32(4))"
+            ),
             code,
         )
         self.assertIn(
@@ -18891,8 +18920,12 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         self.assertNotIn("'stage_count': 2", code)
         # mbarrier alloc grows to stage_count * 2 = 6 entries.
         self.assertIn(
-            "tcgen05_aux_pipeline_mbars = cute.arch.alloc_smem("
-            "cutlass.Int64, cutlass.Int32(6))",
+            "tcgen05_aux_pipeline_mbars = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array(cutlass.Int64, 6)"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "cute.arch.alloc_smem(cutlass.Int64, cutlass.Int32(6))"
+            ),
             code,
         )
         self.assertIn(
@@ -18910,8 +18943,12 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
         # 2-stage mbarrier alloc must not also appear so a future
         # double-alloc leak lands intentionally.
         self.assertNotIn(
-            "tcgen05_aux_pipeline_mbars = cute.arch.alloc_smem("
-            "cutlass.Int64, cutlass.Int32(4))",
+            "tcgen05_aux_pipeline_mbars = "
+            + (
+                "cutlass.utils.SmemAllocator().allocate_array(cutlass.Int64, 4)"
+                if cutedsl_compat.requires_dynamic_tcgen05_smem(torch.device(DEVICE))
+                else "cute.arch.alloc_smem(cutlass.Int64, cutlass.Int32(4))"
+            ),
             code,
         )
 

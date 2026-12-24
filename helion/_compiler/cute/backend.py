@@ -3578,6 +3578,7 @@ class CuteBackend(Backend):
         from .autotune.config_keys import SELECTION_HANDOFF_KEY
         from .autotune.config_keys import SPARE_ROW_PREFETCH_KEY
         from .fallback_cluster import outline_fallback_cluster_bodies
+        from .fallback_cluster import rewrite_dynamic_smem_allocations
         from .host_partial_sums import check_kernel_keeps_partial_sums
         from .passes import launch_attributes
         from .passes import pdl
@@ -3637,6 +3638,9 @@ class CuteBackend(Backend):
             from .spare_row_prefetch import install as install_spare_row_prefetch
 
             install_spare_row_prefetch(fn, fn_def)
+        # Run after all passes that emit or inspect static ``alloc_smem`` calls
+        # (including ``selection_handoff`` and ``check_smem_budget``).
+        rewrite_dynamic_smem_allocations(fn, fn_def)
         if (staged_block := fn.cute_state.staged_indexed_block) is not None:
             from .thread_block_projection import literal_launch_block
 

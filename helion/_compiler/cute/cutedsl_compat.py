@@ -14,14 +14,19 @@ every kernel's disk-cache key, not its render.
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
 import importlib.metadata
 import logging
 import subprocess
+from typing import TYPE_CHECKING
 
 from packaging.version import InvalidVersion
 from packaging.version import Version
+
+if TYPE_CHECKING:
+    import torch
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +43,47 @@ CUTE_VALIDATED_VERSION = Version("4.8.1")
 CUTE_MIN_VERSION = CUTE_VALIDATED_VERSION
 CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION = CUTE_VALIDATED_VERSION
 L2_EVICT_LAST_STORE_ABI_VERSION = 1
+# Minimum CUDA driver whose PTX JIT accepts static ``.shared`` arrays > 48 KiB.
+CUTE_DYNAMIC_SMEM_MIN_STATIC_DRIVER_VERSION = (13, 3)
+
+
+@lru_cache(maxsize=1)
+def cuda_driver_version() -> tuple[int, int] | None:
+    """Return the installed CUDA driver ``(major, minor)`` via
+    ``cuDriverGetVersion`` without creating a CUDA context, or ``None``."""
+    for lib_name in ("libcuda.so.1", "libcuda.so", "nvcuda.dll"):
+        try:
+            libcuda = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            get_version = libcuda.cuDriverGetVersion
+        except AttributeError:
+            continue
+        get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        get_version.restype = ctypes.c_int
+        version = ctypes.c_int(0)
+        rc = get_version(ctypes.byref(version))
+        if rc == 0 and version.value > 0:
+            return (version.value // 1000, (version.value % 1000) // 10)
+    return None
+
+
+def requires_dynamic_tcgen05_smem(device: torch.device) -> bool:
+    """Whether tcgen05 shared-memory allocations must use ``SmemAllocator``.
+
+    Static ``cute.arch.alloc_smem`` allocations exceeding 48 KiB (``0xc000``)
+    fail PTX JIT on CUDA <= 13.2 drivers even on SM100 targets with 227 KiB
+    opt-in dynamic shared memory. Returns ``False`` for non-CUDA targets (such
+    as offline CPU codegen) and for drivers >= 13.3.
+    """
+    if device.type != "cuda":
+        return False
+    driver_version = cuda_driver_version()
+    return (
+        driver_version is not None
+        and driver_version < CUTE_DYNAMIC_SMEM_MIN_STATIC_DRIVER_VERSION
+    )
 
 
 def cp_async_supported(
