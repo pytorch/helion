@@ -451,6 +451,24 @@ def supports_block_ptr() -> bool:
     return _supports_block_ptr()
 
 
+@functools.cache
+def _xpu_model(index: int) -> tuple[str, str]:
+    properties = torch.xpu.get_device_properties(torch.device("xpu", index))
+    return properties.name, str(properties.device_id)
+
+
+# The caller resolves the ordinal first. Its hardware identity is fixed
+# for the process. Query it at capture time so fullgraph Dynamo does not
+# trace device_count() or the device properties as tensor operations.
+@torch.compiler.assume_constant_result
+def xpu_model(device: torch.device) -> tuple[str | None, str]:
+    """Share visible XPU models by product and name. Keep missing ordinals separate."""
+    if device.index is not None and device.index < torch.xpu.device_count():
+        return _xpu_model(device.index)
+    # An off-device metadata bind can name an unavailable ordinal.
+    return None, str(device.index)
+
+
 def target_device_capability(
     device: torch.device | None = None,
 ) -> tuple[int, int] | None:
