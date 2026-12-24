@@ -455,14 +455,14 @@ class Config(Mapping[str, object]):
                 with a row term, a load the proofs do not cover and an image
                 past the target's per-block shared memory keep the knob-off
                 code.
-            cute_pair_lane_math: Run the exps, exact divisions and fp32
-                products, sums, differences and fmas of adjacent vector
+            cute_pair_lane_math: Run the exps, log1ps, exact divisions and
+                fp32 products, sums, differences and fmas of adjacent vector
                 lanes together as Blackwell's packed fp32 instructions
                 (sm_100): fewer instructions per element, at the cost of
                 the registers the second lane holds early. The results are
                 bitwise unchanged. It also folds the maxima and minima of
                 bf16 and f16 vector lanes as packed half2 words. It applies
-                to kernels with fp32 exps, sigmoids, divisions or
+                to kernels with fp32 exps, sigmoids, log1ps, divisions or
                 arithmetic, or bf16/f16 max or min reductions, without
                 ``fast_math`` or a matmul, and is on by default where it is
                 part of the kernel's autotune search space; a kernel whose

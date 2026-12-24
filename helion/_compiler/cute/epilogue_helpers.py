@@ -478,7 +478,6 @@ def _log1p_libdevice_chunk(
         for k, poly in zip(ks, polys, strict=True)
     ]
 
-    neg_zero = Float32(-0.0)
     zero = Float32(0.0)
     u_inf = Uint32(2139095040)
     i_neg_one = Int32(-1082130432)
@@ -492,7 +491,9 @@ def _log1p_libdevice_chunk(
         s_gt = xb > i_neg_one
         sp = _log1p_special_f32(xv, loc=loc, ip=ip)
         t1 = _select_f32(s_gt, sp, rv, loc=loc, ip=ip)
-        t2 = _select_f32(xv == zero, neg_zero, t1, loc=loc, ip=ip)
+        # Only -0.0 gets here equal to zero.  ``xv`` stands for its constant,
+        # which the DSL's cache of constants does not tell from 0.0.
+        t2 = _select_f32(xv == zero, xv, t1, loc=loc, ip=ip)
         return _select_f32(u_lt, rv, t2, loc=loc, ip=ip)
 
     return [
@@ -952,6 +953,19 @@ def silu_exact_f32x2(
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def log1p_f32x2(
+    a: Float32,
+    b: Float32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> _F32Pair:
+    """``cute.math.log1p`` of two fp32 scalars, bit for bit, with the packed
+    polynomial of :func:`log1p_exact_f32x2`."""
+    return _log1p_libdevice_chunk([(a, b)], loc=loc, ip=ip)[0]
 
 
 @dsl_user_op

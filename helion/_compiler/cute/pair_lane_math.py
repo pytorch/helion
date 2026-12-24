@@ -1,5 +1,5 @@
-"""Pair the exponentials, exact divisions and fp32 arithmetic of adjacent
-V-lanes into Blackwell's packed fp32 instructions, bit for bit.
+"""Pair the exponentials, ``log1p`` calls, exact divisions and fp32 arithmetic
+of adjacent V-lanes into Blackwell's packed fp32 instructions, bit for bit.
 
 A vectorized lane loop (``for v in cutlass.range_constexpr(V)``) computes
 every element of its packet with the same statements.  Blackwell issues two
@@ -17,6 +17,10 @@ Every lane's result stays bit for bit what the scalar code computes:
   factor ``s``.  The product ``p * s`` stays a plain multiply in the lane's
   code, so the compiler contracts it into a following add (a running sum's
   ``FFMA``) exactly as it contracts the product inside the scalar exp.
+- ``cute.math.log1p(x)`` of an fp32 value lowers to libdevice's
+  ``__nv_log1pf``; ``_cute_log1p_f32x2`` (``epilogue_helpers``) runs that
+  sequence on both lanes with its polynomial packed.  It ends in an fma and
+  selects, so neither form leaves a product for a following add to contract.
 - ``_cute_exact_div_fast_f32(a, b, y)`` (``exact_division``) becomes
   ``_cute_exact_div_fast_f32x2`` when ``b`` and ``y`` are loop invariants.
 - An fp32 product, sum or difference and an explicit ``cute.math.fma``
@@ -280,9 +284,11 @@ if TYPE_CHECKING:
     from ..device_ir import DeviceIR
 
 EXP_PAIR_HELPER = "_cute_exp_f32x2_parts"
+LOG1P_PAIR_HELPER = "_cute_log1p_f32x2"
 _RESIDENT_LOAD = "_cute_resident_load_vector"
 DIV_PAIR_HELPER = "_cute_exact_div_fast_f32x2"
 _EXP_CALL = "cute.math.exp"
+_LOG1P_CALL = "cute.math.log1p"
 _FMA_CALL = "cute.math.fma"
 _FP32_CTOR = "cutlass.Float32"
 _FP64_CTOR = "cutlass.Float64"
@@ -297,7 +303,8 @@ _PACKED_ARITHMETIC = {
 # The calls that this pass and ``pack_half_extremum_folds`` put into a lane
 # loop in place of code the relocation proofs take for pure
 # (``_is_proven_relocatable_call``): an fp32 ``*``, ``+`` or ``-``,
-# ``cute.math.fma``, ``cute.math.exp`` and ``cute.arch.fmax`` / ``fmin``.
+# ``cute.math.fma``, ``cute.math.exp``, ``cute.math.log1p`` and
+# ``cute.arch.fmax`` / ``fmin``.
 # Each computes register values from register values, with no memory
 # access, barrier or collective, whichever lowering emits it (the packed
 # fp32 operations are not this pass's alone); the half fold's helper does
@@ -309,15 +316,26 @@ _PACKED_ARITHMETIC = {
 # lanes stages with paired ones.  ``DIV_PAIR_HELPER`` is left out: those
 # proofs decline the scalar helper it replaces as well.
 PACKED_LANE_CALLS = frozenset(
-    {*_PACKED_ARITHMETIC.values(), EXP_PAIR_HELPER, HALF_FOLD_HELPER}
+    {
+        *_PACKED_ARITHMETIC.values(),
+        EXP_PAIR_HELPER,
+        LOG1P_PAIR_HELPER,
+        HALF_FOLD_HELPER,
+    }
 )
 _ARITHMETIC_KINDS: tuple[tuple[type[ast.operator], str], ...] = (
     (ast.Mult, "mul"),
     (ast.Add, "add"),
     (ast.Sub, "sub"),
 )
-# The calls whose exps the pairs take (``has_pairable_exps_or_divisions``).
-_TRACED_EXPS = frozenset({torch.ops.aten.exp.default, torch.ops.aten.sigmoid.default})
+# The calls whose exp or log1p the pairs take (``has_pairable_calls``).
+_TRACED_CALLS = frozenset(
+    {
+        torch.ops.aten.exp.default,
+        torch.ops.aten.sigmoid.default,
+        torch.ops.aten.log1p.default,
+    }
+)
 # The traced operations the generated code computes as fp32 products, sums,
 # differences or fmas.
 _TRACED_ARITHMETIC = frozenset(
@@ -399,11 +417,9 @@ _INTEGER_OPERATORS = (
 _INLINE_LIMIT = 64
 
 
-def has_pairable_exps_or_divisions(
-    device_ir: DeviceIR, *, exact_division: bool
-) -> bool:
-    """Whether the kernel traces an exp or a sigmoid (which lowers through
-    one) below float64, or, with ``exact_division``
+def has_pairable_calls(device_ir: DeviceIR, *, exact_division: bool) -> bool:
+    """Whether the kernel traces an exp, a sigmoid (which lowers through one)
+    or a log1p below float64, or, with ``exact_division``
     (``Settings.cute_exact_division``), a true division: with its fp32
     arithmetic, what offers ``cute_pair_lane_math`` to the autotuner.  The
     pass pairs a division only as the exact division's fast path, which the
@@ -419,7 +435,7 @@ def has_pairable_exps_or_divisions(
                 and isinstance(value, torch.Tensor)
                 and value.dtype.is_floating_point
                 and (
-                    (node.target in _TRACED_EXPS and value.dtype != torch.float64)
+                    (node.target in _TRACED_CALLS and value.dtype != torch.float64)
                     or (exact_division and _is_plain_true_division(node))
                 )
             ):
@@ -452,7 +468,7 @@ def pair_lane_math(
     parameters: frozenset[str] | None = None,
     constexpr_parameters: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
-    """Pair the exps, exact divisions and fp32 arithmetic of the V-loops in
+    """Pair the exps, log1ps, exact divisions and fp32 arithmetic of the V-loops in
     ``body``; ``tensor_dtypes`` maps tensor arguments to their element types
     (``cutlass.Float32``), the types of their scalar loads
     (``(t.iterator + ...).load()``).  ``constants`` gives the values of the
@@ -753,6 +769,7 @@ _MODULE_NAMES = frozenset(
         "min",
         "range",
         EXP_PAIR_HELPER,
+        LOG1P_PAIR_HELPER,
         DIV_PAIR_HELPER,
         EXACT_DIV_FAST_HELPER,
         HALF_FOLD_HELPER,
@@ -1365,9 +1382,9 @@ def _rewrite_block(
 
 @dataclasses.dataclass
 class _Pair:
-    """A pairable statement: ``kind`` ``"exp"`` (operands: the exp argument),
-    ``"div"`` (the dividend, divisor and reciprocal) or a ``_PACKED_ARITHMETIC``
-    kind (its operands) assigning ``target``."""
+    """A pairable statement: ``kind`` ``"exp"`` or ``"log1p"`` (operands: the
+    argument), ``"div"`` (the dividend, divisor and reciprocal) or a
+    ``_PACKED_ARITHMETIC`` kind (its operands) assigning ``target``."""
 
     kind: str
     target: str
@@ -2095,6 +2112,7 @@ _FP32_RESULT_CALLS = frozenset(
         "cute.math.exp2",
         _FMA_CALL,
         "cute.math.log",
+        _LOG1P_CALL,
         "cute.math.log2",
         "cute.math.rsqrt",
         "cute.math.sin",
@@ -4071,8 +4089,9 @@ def _arithmetic_pairs(
     carried: set[str],
     definitions: _Definitions,
 ) -> dict[int, str]:
-    """The ``_PACKED_ARITHMETIC`` kind of each statement of ``body`` that
-    pairs (module docstring: fp32, and nothing to contract), by index."""
+    """The kind of each statement of ``body`` that pairs (module docstring:
+    fp32, and nothing to contract), by index: one of ``_PACKED_ARITHMETIC``,
+    or ``"log1p"``."""
     local = {
         statement.targets[0].id: statement.value
         for statement in body
@@ -4103,6 +4122,9 @@ def _arithmetic_pairs(
         name = statement.targets[0].id
         value = statement.value
         if name in carried or kinds.kind(value) != _F32:
+            continue
+        if _is_call(value, _LOG1P_CALL, 1):
+            result[index] = "log1p"
             continue
         if _is_call(value, _FMA_CALL, 3):
             # Unless LLVM may fold it into a sum or a product, which NVVM
@@ -4144,7 +4166,7 @@ def _match_arithmetic(statement: ast.stmt, kind: str) -> _Pair:
     target = statement.targets[0]
     value = statement.value
     assert isinstance(target, ast.Name)
-    if kind == "fma":
+    if kind in ("fma", "log1p"):
         assert isinstance(value, ast.Call)
         return _Pair(kind, target.id, list(value.args))
     assert isinstance(value, ast.BinOp)
@@ -4194,7 +4216,7 @@ def _pair_lanes(
     occupied: set[str],
     definitions: _Definitions,
 ) -> ast.For | None:
-    """``loop`` with its exps, exact divisions and fp32 arithmetic paired
+    """``loop`` with its exps, log1ps, exact divisions and fp32 arithmetic paired
     over adjacent lanes, or None when nothing pairs."""
     extent = loop_extent(loop, kinds=("constexpr",), minimum=2)
     if extent is None or extent % 2:
@@ -4209,6 +4231,7 @@ def _pair_lanes(
         return None
     if not any(
         _is_pairable_call(node)
+        or _is_call(node, _LOG1P_CALL, 1)
         or isinstance(node, ast.BinOp)
         or _is_call(node, _FMA_CALL, 3)
         for statement in loop.body
@@ -4333,6 +4356,16 @@ def _pair_lanes(
                 pair_b.target,
                 _at(lane_b[index], f"{pair_b.target} = {parts[1]} * {parts[3]}"),
             )
+        elif pair.kind == "log1p":
+            result.append(
+                _call_statement(
+                    lane_a[index],
+                    [pair.target, pair_b.target],
+                    LOG1P_PAIR_HELPER,
+                    [_as_fp32(pair.operands[0]), _as_fp32(pair_b.operands[0])],
+                )
+            )
+            done_b.add(index)
         elif pair.kind == "div":
             dividend, divisor, reciprocal = pair.operands
             result.append(

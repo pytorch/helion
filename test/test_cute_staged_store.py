@@ -441,6 +441,7 @@ _PAIRS = {
         f"value, value_b = cute.arch.fma_packed_f32x2({_LANES}, {_LANES}, {_LANES})"
     ),
     "exp": f"value, value_b, scale, scale_b = _cute_exp_f32x2_parts{_LANES}",
+    "log1p": f"value, value_b = _cute_log1p_f32x2{_LANES}",
     "half_extremum": (
         "value = cute.arch.fmax(value, _cute_half_packet_extremum_f32("
         "packet, 2, cutlass.BFloat16, 'max'), nan=True)"
@@ -464,13 +465,14 @@ def _paired_rows(pair: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "pair", ["product", "sum", "difference", "fma", "exp", "half_extremum"]
+    "pair", ["product", "sum", "difference", "fma", "exp", "log1p", "half_extremum"]
 )
 def test_the_proof_takes_the_packed_calls_of_paired_lanes(pair: str) -> None:
     # What ``pair_lane_math`` and ``pack_half_extremum_folds`` put into a
     # lane loop for arithmetic the proof takes (``*``, ``+``, ``-``,
-    # ``cute.math.fma``, ``cute.math.exp``, ``cute.arch.fmax``): register
-    # arithmetic as well, so the body stages as ``_ROWS`` does.
+    # ``cute.math.fma``, ``cute.math.exp``, ``cute.math.log1p``,
+    # ``cute.arch.fmax``): register arithmetic as well, so the body stages as
+    # ``_ROWS`` does.
     staged, code = _stage(_paired_rows(pair))
     assert staged
     assert "alloc_smem(cutlass.BFloat16, 8, alignment=16)" in code

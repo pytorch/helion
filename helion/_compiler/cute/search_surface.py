@@ -482,7 +482,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
     from .materialized_fission_codegen import is_single_consumer_row_stats_fission
     from .pair_lane_math import has_fp32_arithmetic
-    from .pair_lane_math import has_pairable_exps_or_divisions
+    from .pair_lane_math import has_pairable_calls
     from .pipeline_inner_loads import has_row_packet_pairs
     from .predicated_element_loads import has_masked_gather_sites
     from .predicated_element_loads import has_window_taps
@@ -554,7 +554,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     config_spec.cute_pipeline_row_packet_sites = bool(
         config_spec.reduction_loops
     ) and has_row_packet_pairs(device_ir)
-    # Exps (sigmoids lower through one), exact divisions or fp32 products,
+    # Exps (sigmoids lower through one), log1ps, exact divisions or fp32 products,
     # sums and differences to pair over vector lanes in Blackwell's packed
     # fp32 instructions, or half-precision maxima to fold as half2 words;
     # not in a kernel with a matmul (its facts are recorded by now).
@@ -564,7 +564,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         and not env.settings.fast_math
         and not config_spec.matmul_facts
         and (
-            has_pairable_exps_or_divisions(
+            has_pairable_calls(
                 device_ir, exact_division=env.settings.cute_exact_division
             )
             or has_fp32_arithmetic(device_ir)
