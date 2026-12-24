@@ -2295,6 +2295,68 @@ def check_max_pool_gradient_written_indices(
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
+    @skipIfRefEager("ref mode does not trace Helion template kernels")
+    def test_template_before_row_variance(self):
+        # A fused template can supply the full matrix too. Its SchedulerNode
+        # has no ComputedBuffer to ask for a reduction type.
+        def stats(x, y):
+            h = add_kernel(x, y).relu() * 2
+            return torch.var_mean(h, -1, correction=0)
+
+        x = torch.ones(512, 1536, device=DEVICE)
+        self.compile(stats, x, x.clone(), backend="cute", tol=0)
+
+    @needs_native_matmul
+    @skipIfRefEager("requires a CuTe kernel with 32 reduction threads")
+    def test_matmul_row_constant(self):
+        # Here the row kernel adds the residual. A sum in a chain of
+        # 128 float32 values per lane can leave enough error in the
+        # mean to overflow the squared deviation of a constant row.
+        def stats(a, b, residual):
+            h = a @ b + residual
+            return h, *torch.var_mean(h, -1, correction=0)
+
+        a = torch.zeros(512, 128, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(4096, 128, dtype=torch.bfloat16, device=DEVICE)
+        r = torch.full((512, 4096), 0.55 * 2**100, dtype=torch.float32, device=DEVICE)
+        _, row = self.compile(stats, a, b.mT, r, backend="cute", tol=0)
+        self.assertNotIn("for tile_r in", row)
+        self.assertIn("in1[tile_x, :]", row)
+        kernel = PyCodeCache.load(row).kernel
+        h = torch.empty_like(r)
+        mean = torch.empty(512, device=DEVICE)
+        var = torch.empty_like(mean)
+        args = (a.new_zeros(r.shape), r, h, mean, var)
+        config = helion.Config(
+            block_sizes=[1],
+            num_threads=[1, 32],
+            cute_vector_widths=[1, 1],
+            reduction_loops=[None],
+        )
+        kernel.bind(args).compile_config(config)(*args)
+        self.assertEqual(var, torch.zeros_like(var), atol=0, rtol=0)
+        self.assertEqual(mean, r[:, 0], atol=0, rtol=0)
+
+    @needs_native_matmul
+    def test_matmul_row_mean_overflow(self):
+        # The dot is zero. Each row is constant and its variance is zero.
+        def stats(a, b, residual):
+            h = a @ b + residual
+            return h, *torch.var_mean(h.float(), -1, correction=0)
+
+        a = torch.zeros(512, 128, dtype=torch.bfloat16, device=DEVICE)
+        for width in (1536, 4095):
+            with self.subTest(width=width):
+                b = a.new_zeros((width, 128))
+                # The first half overflows the unscaled sum. The second
+                # half has a finite sum. For 4095 terms, div.full.f32 can
+                # miss either mean by an ulp and the variance becomes inf.
+                r = a.new_full((512, width), 1e37)
+                r[256:] = 0.55 * 2**100
+                _, row = self.compile(stats, a, b.mT, r, backend="cute", tol=0)
+                self.assertNotIn("for tile_r in", row)
+                self.assertIn("torch.isinf(", row)
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_reduction(self):
