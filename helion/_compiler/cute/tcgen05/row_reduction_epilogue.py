@@ -171,16 +171,17 @@ def _refusal(
 
 
 def _scalar_partial(
-    value: CuteTcgen05StoreValue, sink: Tcgen05RowReductionSink
+    value: CuteTcgen05StoreValue, ride: Tcgen05RowReductionRide
 ) -> bool:
     """Whether a rider folds the sink into one scalar, where each thread
     holds one row: a pairwise tree reduces each subtile's values in a
     transient fragment (a maximum of a widened 16-bit value reduces the
     stored values instead). A fragment-wide partial would stay live in registers
-    through the store's whole loop: bf16 16384x768x3072 with LayerNorm
-    statistics on the 256x256 CTA pair (GB300) ran 73.9 us with fragments,
-    63.4 with scalars and 60.9 without the statistics."""
-    return _ownership(value) != "lanes"
+    through the store's whole loop. Multiple sinks multiply that cost. A bf16
+    16384x768x3072 GEMM with LayerNorm statistics on the 256x256 CTA pair
+    (GB300) ran 73.9 us with fragments, 63.4 with scalars and 60.9 without
+    the statistics."""
+    return not ride.vector_partial and _ownership(value) != "lanes"
 
 
 def _combine(reduction_type: str, partial: str, value: str) -> str:
@@ -811,7 +812,7 @@ class Tcgen05RowReductionRiders:
             *([f"{coords} = {retile}.retile({coords})"] if retile is not None else []),
             f"{coords} = cute.group_modes({coords}, 3, cute.rank({coords}))",
         ]
-        scalar = [_scalar_partial(value, sink) for sink in row_sinks]
+        scalar = [_scalar_partial(value, self.rides[i]) for i in row_indices]
         tree = df.new_var("tcgen05_red_tree")
         if any(scalar) or col_indices or tile_indices:
             setup.append(

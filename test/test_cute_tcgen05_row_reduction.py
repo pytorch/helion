@@ -41,6 +41,7 @@ from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
 from helion._testing.cute_row_reduction import mm_acc_stats
+from helion._testing.cute_row_reduction import mm_independent_rounded_sum
 from helion._testing.cute_row_reduction import mm_res_ln_stats
 from helion._testing.cute_row_reduction import mm_row_stats
 from helion._testing.cute_row_reduction import mm_rowsum
@@ -279,6 +280,32 @@ def test_one_walk_stores_every_sink(ownership: str) -> None:
     assert "acc_pipeline.consumer_release" not in tile_store.split("@cute.kernel")[-1]
     assert ("tcgen05_red_exchange" in walk) == (ownership == "warp_pair")
     assert ("shuffle_sync_bfly" in walk) == (ownership == "lanes")
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_rounded_sum_shares_the_store_load(dtype: torch.dtype) -> None:
+    x = torch.empty(1024, 512, dtype=dtype)
+    w = torch.empty(1000, 512, dtype=dtype).T
+    bound = mm_independent_rounded_sum._bind_isolated((x, w, torch.empty(1024, 8)))
+    code = _code(
+        bound,
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+    )
+    assert "tcgen05_red_tAcc = " not in code
+    rounded = (
+        r"_cute_bf16_roundtrip_f32x2\(tcgen05_red_acc_\d+\)"
+        if dtype == torch.bfloat16
+        else r"tcgen05_red_acc_\d+\.to\(cutlass.Float16\)\.to\(cutlass.Float32\)"
+    )
+    match = re.search(rf"(tcgen05_chain_step_\d+) = {rounded}", code)
+    assert match is not None
+    assert re.search(
+        rf"cute.where\(tcgen05_red_col_ok_\d+.load\(\), {match[1]}, 0.0\)", code
+    )
+    assert "tcgen05_red_tree" not in code
+    assert "tcgen05_red_row_value" in code
 
 
 def test_a_sink_before_the_tile_store_waits_for_the_accumulator() -> None:
