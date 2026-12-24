@@ -48,6 +48,7 @@ from ..support import is_native_matmul
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
+from .block_reduction import BlockKernel
 from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
 from .kernel import HelionKernel
@@ -73,6 +74,8 @@ if TYPE_CHECKING:
     from torch._inductor.scheduler import FusedSchedulerNode
     from torch._inductor.scheduler import Scheduler
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
+
+    from ..block_reduction import BlockReduction
 
 
 # On PyTorch 2.16 builds predating the row epilogue hook,
@@ -279,6 +282,7 @@ class HelionScheduling(SIMDScheduling):
         self._template_scheduling = TritonScheduling(scheduler)
         # The dot is common to the fused group and the kernel schedule.
         # Keep the chosen reduction axes and outputs local to this graph.
+        self.block_reductions: dict[BaseSchedulerNode, BlockReduction] = {}
         self.matmul_sums: dict[BaseSchedulerNode, dict[str, tuple[str, str]]] = {}
 
     @classmethod
@@ -729,12 +733,30 @@ class HelionScheduling(SIMDScheduling):
         self, node: FusedSchedulerNode | SchedulerNode
     ) -> SIMDKernel[Any] | MultiKernel | None:
         group = node.get_nodes()
+        if (block := self.block_reductions.get(group[0])) is not None:
+            return self.codegen_block_reduction(group, block)
         if (sums := self.matmul_sums.get(group[0])) is not None:
             self.read_product_in_place(group, sums)
         # A pointwise node reindexed onto a reduction that did not take it
         # walks its own loops again (reindex_onto_reduction()).
         restore_unfused_reindex(node)
         return super().codegen_node(node)
+
+    def codegen_block_reduction(
+        self, group: Sequence[BaseSchedulerNode], block: BlockReduction
+    ) -> None:
+        nodes = cast("Sequence[SchedulerNode]", group)
+        check_supported(nodes)
+        dot = nodes[0]
+        kernel = BlockKernel(
+            self.create_tiling(*dot.get_ranges()),
+            features=self._kernel_features_from_nodes([dot]),
+            override_persistent_reduction=False,
+            override_cooperative_reduction=False,
+        )
+        with kernel:
+            kernel.codegen_blocks(block, nodes)
+        self._finalize_nested_reduction_kernels([kernel], nodes, nodes)
 
     def read_product_in_place(
         self, group: Sequence[BaseSchedulerNode], sums: dict[str, tuple[str, str]]

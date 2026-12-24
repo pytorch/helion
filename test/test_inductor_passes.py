@@ -2221,6 +2221,137 @@ class TestMatmulReduction(TestCase):
         b = cuda_tensor(n, k, dtype=torch.bfloat16)
         return a, b.mT
 
+    def test_matmul_local_reduction(self):
+        def two_lanes(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            y = x.sum(-1, keepdim=True)
+            even = x[:, ::2] * y
+            odd = x[:, 1::2] * y
+            return torch.stack((even - odd, odd + even), -1).bfloat16()
+
+        def flatten(a, b):
+            x = (a @ b).reshape(-1, 128).float()
+            return (x - x.sum(-1, keepdim=True)).bfloat16()
+
+        def separate_dims(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 256))
+            return (x + (x * x).sum(2, keepdim=True)).bfloat16()
+
+        args = self.aligned_matrices(4096, 4096, 1536)
+        for fn, lanes in ((flatten, 1), (separate_dims, 1), (two_lanes, 2)):
+            for emulate in (False, True):
+                with self.subTest(fn=fn, emulate=emulate):
+                    (body,) = helion_sources(fn, *args, emulate_precision_casts=emulate)
+                    if emulate:
+                        self.assertNotIn("acc0 = hl.zeros", body)
+                        continue
+                    self.assertEqual(body.count("torch.addmm("), lanes)
+                    self.assertEqual(body.count("torch.sum("), lanes)
+                    for i in range(lanes):
+                        self.assertIn(
+                            f"acc{i}.to(torch.bfloat16).to(torch.float32)", body
+                        )
+
+        small_k = self.aligned_matrices(4096, 4096, 1024)
+        self.assertNotIn("acc0 = hl.zeros", helion_output_code(two_lanes, *small_k))
+        self.assertIn("acc0 = hl.zeros", helion_output_code(flatten, *small_k))
+
+    def test_matmul_local_reduction_broadcasts(self):
+        def fn(a, b, v, w):
+            x = (a @ b).float().unflatten(-1, (-1, 128))
+            total = x.sum(-1, keepdim=True)
+            even = x[..., ::2] * total + v
+            odd = x[..., 1::2] * total + w[1::2]
+            return torch.stack((even - odd, odd + even), -1).bfloat16()
+
+        v = cuda_tensor(4096, 1, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(128)
+        (body,) = helion_sources(fn, *self.aligned_matrices(4096, 4096, 1536), v, w)
+        self.assertIn("in2[tile_x, :].to(torch.float32)", body)
+        self.assertIn("in3[:, 1]", body)
+        self.assertNotIn("torch.where(", body)
+        self.assertNotIn("reshape([tile_r, tile_x])", body)
+        even, odd = re.findall(r"(tmp\d+) = torch\.sum\(", body)
+        self.assertIn(f" = {even} + {odd}", body)
+
+    def test_matmul_local_reduction_boundaries(self):
+        def fn(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            return (x + x.sum(-1, keepdim=True)).bfloat16()
+
+        for m, n, k in (
+            (1008, 4096, 1024),
+            (4096, 3968, 1024),
+            (4096, 512, 1024),
+            (16, 4096, 1024),
+            (4096, 4096, 528),
+        ):
+            with self.subTest(m=m, n=n, k=k):
+                code = helion_output_code(fn, *self.aligned_matrices(m, n, k))
+                self.assertNotIn("acc0 = hl.zeros", code)
+        code = helion_output_code(fn, *self.matrices(4096, 4096, 1024))
+        self.assertNotIn("acc0 = hl.zeros", code)
+
+    def test_matmul_local_reduction_safety(self):
+        def intermediate(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            y = (x + 1).bfloat16().float()
+            return (y + x.sum(-1, keepdim=True)).bfloat16()
+
+        def precision(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            return x + x.sum(-1, keepdim=True)
+
+        def dot_output(a, b):
+            x = torch.mm(a, b, out_dtype=torch.float32).reshape(-1, 128)
+            return (x + x.sum(-1, keepdim=True)).bfloat16()
+
+        def short(a, b):
+            x = (a @ b).float().reshape(-1, 64)
+            return (x + x.sum(-1, keepdim=True)).bfloat16()
+
+        def exposed(a, b):
+            q = a @ b
+            x = q.float().reshape(-1, 128)
+            return q, (x + x.sum(-1, keepdim=True)).bfloat16()
+
+        def cross_group(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            return (x + x.sum(-1, keepdim=True).roll(1, 0)).bfloat16()
+
+        def mask(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            return torch.where(x < 0, x, x.sum(-1, keepdim=True)).bfloat16()
+
+        def stride(a, b):
+            x = (a @ b).float().unflatten(-1, (128, -1)).transpose(-1, -2)
+            return (x + x.sum(-1, keepdim=True)).bfloat16()
+
+        def masked_pair(a, b):
+            x = (a @ b).float().reshape(-1, 128)
+            y = x * x.sum(-1, keepdim=True)
+            even, odd = y[:, ::2], y[:, 1::2]
+            return torch.stack((torch.where(even < 0, odd, even), odd), -1).bfloat16()
+
+        args = self.aligned_matrices(4096, 4096, 2048)
+        for fn in (
+            precision,
+            dot_output,
+            short,
+            exposed,
+            mask,
+            masked_pair,
+            cross_group,
+            stride,
+            intermediate,
+        ):
+            with self.subTest(fn=fn):
+                code = helion_output_code(fn, *args)
+                self.assertNotIn("acc0 = hl.zeros", code)
+        a = cuda_tensor(4096, 1024, dtype=torch.float32)
+        b = cuda_tensor(4096, 1024, dtype=torch.float32)
+        self.assertNotIn("acc0 = hl.zeros", helion_output_code(precision, a, b.T))
+
     def test_shifted_sum_and_max_share_partials(self):
         def fn(a, b):
             y = a @ b

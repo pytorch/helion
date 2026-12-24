@@ -27,6 +27,7 @@ from torch._inductor.dependencies import extract_read_writes
 from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FixedLayout
+from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import IRNode
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 from torch._inductor.ir import Reduction
@@ -5753,3 +5754,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             origin.meta.get(SPLIT_LAYOUT) == shape
             for origin in first_origins(operation.get_origins())
         )
+
+
+class RowKernel(HelionKernel):
+    """A rowwise schedule that replays Inductor bodies at local coordinates."""
+
+    def codegen_loop(self, code: IndentedBuffer) -> None:
+        code.splice(self.body)
+
+    def argument(
+        self,
+        name: str,
+        *dims: int,
+        output: bool = False,
+        offset: sympy.Expr = sympy.S.Zero,
+    ) -> str:
+        view = self.view(
+            V.graph.get_buffer(name),
+            dims,
+            FlexibleLayout.contiguous_strides(dims),
+            offset,
+        )
+        return self.tensor_arg(view, output=output).ref

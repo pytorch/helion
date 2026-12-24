@@ -2442,6 +2442,45 @@ class TestInductorCute(InductorBackendTestCase):
 
     @pytest.mark.slow
     @needs_native_matmul
+    def test_matmul_local_reduction(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b):
+            x = (a @ b.mT).float().reshape(-1, 128)
+            y = (x - 1.0) * x.sum(-1, keepdim=True)
+            even, odd = y[:, ::2], y[:, 1::2]
+            return torch.stack((even - odd, even + odd), -1).bfloat16()
+
+        # The unrounded product in each even column is 1 + 2**-9.
+        # Include different values in its paired column to distinguish
+        # a missing round from a transposed or duplicated store.
+        a = torch.zeros(4096, 2048, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros_like(a)
+        a[:, 0] = 1.0
+        a[:, 1] = 2**-9
+        b[:, 0] = 1
+        b[::2, 1] = 1
+        b[3::4, 0] = 2
+        (body,) = self.compile(fn, a, b, backend="cute", expected=fn(a, b), tol=0)
+        self.assertIn("acc0.to(torch.bfloat16).to(torch.float32)", body)
+        self.assertIn("acc1.to(torch.bfloat16).to(torch.float32)", body)
+
+        # One stream over all columns of a group, with a value for each column.
+        def scaled(a, b, scale):
+            x = (a @ b.mT).float().reshape(-1, 128)
+            return ((x - 1.0) * x.sum(-1, keepdim=True) * scale).bfloat16()
+
+        scale = torch.arange(1.0, 129.0, device=DEVICE)
+        expected = scaled(a, b, scale)
+        (body,) = self.compile(
+            scaled, a, b, scale, backend="cute", expected=expected, tol=0
+        )
+        self.assertIn("in2[:]", body)
+        self.assertNotIn("acc1", body)
+
+    @pytest.mark.slow
+    @needs_native_matmul
     def test_matmul_mixed_sum_rounding(self):
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.skipTest("requires Blackwell matrix reduction scheduling")
