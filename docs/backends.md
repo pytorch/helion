@@ -107,6 +107,23 @@ or scalar `hl.grid` coordinates that select a fixed plane. Each gather index
 must be nonnegative and smaller than both `n` and the size of the indexed
 dimension of `x`.
 
+CuTe can also gather from a computed FP32 or Int32 tile, the result of an
+elementwise operation, when the x lanes of one CUDA warp hold its gathered
+axis: a tile axis covering exactly `[0, 32)`, one element per lane, on
+CUDA x (the first axis of the loop order that takes threads), in a
+two-axis `hl.tile` loop that is the kernel's only one, with no nested loop
+or branch around the gather. The other axis must be a warp-uniform tile coordinate. The index
+is an `int64` tensor that varies along the gathered axis only: the lane's
+tile index, optionally combined by XOR with constants in `[0, 32)`, such
+as `(lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)`; a size-one
+index holding a constant in `[0, 32)` selects one value per row. The
+kernel's writes must be ordinary stores into two-dimensional tensors with
+static strides, contiguous columns and rows that do not overlap, at the
+row tile and at a column that varies injectively with the lane, such as
+`lane` or `lane.index * 2 + 1`, with no atomics, in-place operations or
+opaque inline assembly, and its index type must not be `torch.uint32` or
+`torch.uint64`. The final launch must keep exactly 32 x threads.
+
 CuTe cannot replay a nontrivial explicit load mask, a jagged tile, a scalar
 tensor subscript, a transformed subscript such as `lane + 1`, or correlated
 subscripts such as `x[lane, lane]`. Older versions could compile some of these

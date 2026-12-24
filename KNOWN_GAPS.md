@@ -4535,6 +4535,64 @@ these labelled lines.
   element. The first kernel, the loop-carried one and the block of 1
   are pinned by none.
 
+## cute-shape-op-moves-a-tile-dim-to-another-tile
+
+- Area: CuTe backend: the lowering of `expand`
+  (`aten_lowering.codegen_expand_cute`, which returns its operand's
+  per-thread value) and of `reshape` and `view`
+  (`cute_reshape.codegen_cute_reshape`) in a root of two tiles of the
+  same literal block size, and whatever reads their result: a store, a
+  pointwise op, a gather from the registers of a warp
+  (`warp_gather.can_gather_warp_registers` follows the dims of its index
+  through their producers, not those of its source).
+- What is wrong: with both block sizes literal, tracing accepts a shape
+  op that puts a dim of one tile where the other tile's dim stands
+  (`[u0, 1]` expanded to `[u1, u0]`, `[u0]` reshaped to `[u1, 1]`). The
+  CuTe code keeps the operand's per-thread value, which follows the
+  first tile's thread coordinate, and the result's dim is read as the
+  second tile's:
+
+  ```python
+  for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
+      t = x[row, lane]
+      out[row, lane] = lane.index[:, None].expand_as(t) + t * 0
+  ```
+
+  Eager stores `lane.index[r]` at `[r, c]`; the CuTe code stores the
+  lane's coordinate `indices_0` there, so only the diagonal is right.
+  Rendered on CPU on origin/main (c6ac8d2f4) with a [32, 32] Int32
+  input: the same `indices_0` for
+  `torch.broadcast_to(lane.index[:, None], (row.block_size,
+  lane.block_size))`, `lane.index.reshape(row.block_size, 1)` and
+  `lane.index.view(row.block_size, 1)`, and the row's coordinate
+  `indices_1` for the row's index moved to the lane's dim,
+  `row.index[None, :].expand_as(t)`. Triton renders the first kernel and
+  the reshape with the lane's index along dim 0 (`indices_0[:, None]`
+  broadcast to `[_BLOCK_SIZE_1, _BLOCK_SIZE_0]`, `tl.reshape(indices_0,
+  [_BLOCK_SIZE_1, 1])`), which is right. With the row block size taken
+  from the config, tracing refuses the first kernel ("expand: attempting
+  to expand a dimension of length u0 -> u1!"). Nothing ran on a GPU.
+
+  A gather from the registers of a warp reads such a value as a store
+  does: `torch.gather(lane.index[:, None].expand_as(t) + t * 0, 1, ix)`,
+  `ix` the lane index xor 13, renders a shuffle of `indices_0` where
+  eager gathers the row's value. Before that gather the scalar lowering
+  refused every computed source ("torch.gather input").
+- Since: on `main` when this entry was added.
+- Why deferred: these lowerings do not know which tile each dim of
+  their result stands for: `expand` passes its operand through, and the
+  reshape keeps the coordinate of the operand's tile. A fix compares the
+  tile of every dim of more than one element before and after each
+  shape op, and moves the value between threads, as the exchange of a
+  pointwise operand at another block's position does
+  (`cute_reshape.codegen_cute_rebound_exchange`), or refuses; or tracing
+  refuses the shape, which Triton lowers right today. Either changes
+  kernels that compile today in lowerings of their own, among them right
+  ones whose value does not vary along the moved dim (a fill expanded
+  across both tiles), so it needs these shape ops compared over the
+  suite before and after, with device runs.
+- Pinned by: none.
+
 ## one-tiles-index-tensor-at-two-dims-indexes-by-block
 
 - Area: compiled kernels and reference mode: a subscript that holds one
@@ -9670,7 +9728,8 @@ these labelled lines.
   `_in_extremum_chain`, `_same_elements_operand`), integer `torch.fmax` /
   `torch.fmin` (`aten_lowering.NumericExtremumLowering`), and chains written
   as compares and selects. Whatever reads the chain's row has its wrong
-  elements: a store, a sort, a bounded gather.
+  elements: a store, a sort, a bounded gather, a gather of a computed value
+  from the registers of a warp (`helion/_compiler/cute/warp_gather.py`).
 
 - What is wrong: ptxas (CUDA 13.3, sm_100a) fuses two signed Int32 or Int16
   maxima, or two minima, of three values into one three-operand instruction
@@ -9827,6 +9886,24 @@ these labelled lines.
   bounded gathers that those rows make provable add no program that reaches
   this gap. That gate goes when the gap is closed.
 
+  A gather of a computed FP32 or Int32 value from the registers of one
+  complete warp (`warp_gather.can_gather_warp_registers`) is not gated, and
+  adds programs that reach this gap. Kernels ported to it combine Int32
+  maxima across lanes with it (the peak of a block scale,
+  `torch.maximum(peak, torch.gather(peak, 1, ix))` with `ix` the lane
+  index xor a constant), and others take integer selects or clamps of an
+  index beside a gathered sum; the gate would refuse every one of them.
+  Without this gather none of these kernels compiled: before it the backend
+  refused each of them with BackendUnsupported "torch.gather input", as it
+  refused both kernels of the test named under Pinned by. In a kernel that
+  takes a signed-integer extremum, the bounded gathers above cannot prove
+  an index computed from a tile's index, and before this gather the scalar
+  lowering refused every computed source. Form 2 gathered along a 32-lane row
+  (`torch.gather(torch.maximum(inner + (v - v), -(v + 1)), 1, ix)`, `ix` the
+  lane index xor 13) now compiles to two signed Int32 maxima and a shuffle
+  of their result, which reads the chain's elements, wrong ones included,
+  as a store does. Its elements were not measured on a GPU.
+
 - Since: on origin/main, where the directly joined chain and the chains
   through views, copies and identities are wrong as well (764 of the 1,449
   cases; main keys the Int32 combine of a reduction loop only). Narrowed by
@@ -9887,7 +9964,9 @@ these labelled lines.
   test_computed_keys_add_no_sort_to_a_kernel_with_an_integer_extremum`,
   `test_computed_operands_add_no_gather_to_a_kernel_with_an_integer_extremum`
   and `test_a_kernel_that_is_being_lowered_counts_as_one_with_an_extremum`,
-  which go with it.
+  which go with it. The gather from warp registers that the gate leaves
+  out is pinned by `test/test_cute_gathered_vector_loads.py::
+  test_computed_warp_gather_compiles_beside_a_signed_integer_extremum`.
 
 ## grid-floors-use-the-current-gpu
 

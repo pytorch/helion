@@ -6543,6 +6543,12 @@ class CuteBackend(Backend):
                 else None
             )
             launched = device_function.cute_state.lanes.launch_block
+            if device_function.cute_state.lanes.register_gather_x_warp and (
+                launched is None or launched[0] != 32
+            ):
+                raise self.unsupported(
+                    f"computed register gather requires a full 32-lane x axis, got {block_arg}"
+                )
             if device_function.cute_state.lanes.shared_fragment_uses_warps and (
                 launched is None or math.prod(launched) % 32 != 0
             ):
