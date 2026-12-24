@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import itertools
 import math
 import operator
@@ -33,6 +34,13 @@ def execute_pointwise_thread_program(
     An atomic add is an add in place, of any tensor and any number of times:
     it is no store, so it does not count toward the output's ownership.  A
     register tensor is a list of its element type's zeros.
+
+    A program that calls ``cute.arch.shuffle_sync`` runs the 32 threads of
+    each warp in lockstep (consecutive linear thread ids, x fastest), each
+    until its next shuffle: every lane of a complete warp must reach each
+    shuffle together, at the same call of the source, and each reads the
+    value of the lane its index names (``mask=0xffffffff``,
+    ``mask_and_clamp=31``: the index's low five bits).
     """
     writes: dict[tuple[int, int], int] = {}
 
@@ -122,17 +130,89 @@ def execute_pointwise_thread_program(
         ]
         for cta in itertools.product(*(range(size) for size in grid)):
             current["block"] = (*cta, *((0,) * (3 - len(cta))))
-            for thread in itertools.product(*(range(size) for size in block)):
+            if not inspect.isgeneratorfunction(function):
+                for thread in itertools.product(*(range(size) for size in block)):
+                    current["thread"] = thread
+                    function(*args)
+                continue
+            sizes = (*block, 1, 1)[:3]
+            ordered: list[tuple[int, ...]] = [
+                (x, y, z)
+                for z in range(sizes[2])
+                for y in range(sizes[1])
+                for x in range(sizes[0])
+            ]
+            for first in range(0, len(ordered), 32):
+                run_warp(function, args, ordered[first : first + 32])
+
+    def run_warp(
+        function: Callable[..., Any],
+        args: list[object],
+        warp: list[tuple[int, ...]],
+    ) -> None:
+        lanes = []
+        for thread in warp:
+            current["thread"] = thread
+            lanes.append(function(*args))
+        replies: list[object] = [None] * len(warp)
+        while True:
+            requests = []
+            for lane, (thread, program) in enumerate(zip(warp, lanes, strict=True)):
                 current["thread"] = thread
-                function(*args)
+                try:
+                    requests.append(program.send(replies[lane]))
+                except StopIteration:
+                    requests.append(None)
+            if all(request is None for request in requests):
+                return
+            # Every lane of a complete warp is at the same shuffle.
+            assert (
+                len(warp) == 32
+                and None not in requests
+                and len({request[0] for request in requests}) == 1
+            ), "a shuffle that not every lane of a complete warp reaches"
+            for _, _, _, mask, clamp in requests:
+                assert (int(mask), int(clamp)) == (0xFFFFFFFF, 31)
+            values = [request[1] for request in requests]
+            replies = [values[int(request[2]) & 31] for request in requests]
+
+    class _Shuffles(ast.NodeTransformer):
+        """``cute.arch.shuffle_sync(v, i, mask=m, mask_and_clamp=c)``
+        becomes ``(yield (site, v, i, m, c))``, ``site`` numbering the call
+        in the source: the launcher answers each lane."""
+
+        def __init__(self) -> None:
+            self.sites = 0
+
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            if ast.unparse(node.func) != "cute.arch.shuffle_sync":
+                return node
+            options = {keyword.arg: keyword.value for keyword in node.keywords}
+            assert len(node.args) == 2 and set(options) == {"mask", "mask_and_clamp"}
+            self.sites += 1
+            site = ast.Constant(self.sites)
+            return ast.Yield(
+                value=ast.Tuple(
+                    elts=[
+                        site,
+                        *node.args,
+                        options["mask"],
+                        options["mask_and_clamp"],
+                    ],
+                    ctx=ast.Load(),
+                )
+            )
 
     tree = ast.parse(source)
     body = []
+    shuffles = _Shuffles()
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             continue
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
+            node = shuffles.visit(node)
         body.append(node)
     namespace: dict[str, Any] = {
         "helion": helion,

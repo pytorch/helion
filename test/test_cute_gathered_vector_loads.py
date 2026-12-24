@@ -14,6 +14,7 @@ import torch
 
 import helion
 from helion._compiler.cute.handler_ops import may_be_signed_integer_extremum
+from helion._compiler.cute.lane_functions import MAX_GRID_POINTS
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import skipIfNotCUDA
@@ -894,16 +895,26 @@ def _gather_fp32_by_lane_index(x: torch.Tensor, form: hl.constexpr) -> torch.Ten
             ix = index[None, :]
         elif form == "row_subscript":
             ix = index[:, None]
+        elif form == "row_on_the_lane_dim":
+            ix = row.index.to(torch.int64)[None, :]
+        elif form == "constant_row_block":
+            ix = hl.full([1, row.block_size], 3, dtype=torch.int64)
+        elif form == "constant_lane_tile":
+            ix = hl.full([lane, 1], 3, dtype=torch.int64)
         else:
             ix = index.unsqueeze(-1)
         out[row, lane] = torch.gather(v, 1, ix.expand_as(v))
     return out
 
 
-@pytest.mark.parametrize("form", ["lane", "row_subscript", "row_unsqueeze"])
+@pytest.mark.parametrize(
+    "form", ["lane", "row_subscript", "row_unsqueeze", "row_on_the_lane_dim"]
+)
 def test_computed_fp32_gather_follows_the_dim_of_the_lane_index(form: str) -> None:
     # Expanded along the row dim, the lane's index selects v[r, r] for row r
-    # in eager; a shuffle by the lane's own index would read v[r, c].
+    # in eager; a shuffle by the lane's own index would read v[r, c].  The
+    # row's index along the lane's dim selects v[r, c] in eager, and a
+    # shuffle by each thread's row index would read v[r, r].
     x = torch.empty(32, 32, dtype=torch.float32)
     if form != "lane":
         with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
@@ -911,6 +922,18 @@ def test_computed_fp32_gather_follows_the_dim_of_the_lane_index(form: str) -> No
         return
     code = _generate(_gather_fp32_by_lane_index, (x, form))
     assert code.count("cute.arch.shuffle_sync(") == 1
+
+
+@pytest.mark.parametrize("form", ["constant_row_block", "constant_lane_tile"])
+def test_constant_gather_index_of_a_tile_sized_dim_still_compiles(form: str) -> None:
+    # A constant varies along none of its dims, even one whose size is a
+    # tile's: each index was one shuffle before lane functions were
+    # evaluated, and still is.
+    x = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32)
+    code = _generate(_gather_fp32_by_lane_index, (x, form))
+    assert code.count("cute.arch.shuffle_sync(") == 1
+    out, _ = execute_pointwise_thread_program(code, (x, form))
+    assert torch.equal(out, (x * 2.0)[:, 3:4].expand(32, 32))
 
 
 def test_register_gather_requires_one_element_per_physical_x_lane() -> None:
@@ -1115,3 +1138,714 @@ def test_computed_warp_gather_keeps_row_lane_and_bits(mode: str) -> None:
     assert "cute.arch.shuffle_sync(" in bound.to_code(config)
     bound.set_config(config)
     assert torch.equal(bound(x, 32, mode), wanted)
+
+
+def _gather_by_lane_function(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for lane, row in hl.tile([32, x.size(0)], block_size=[32, None]):
+        c = lane.index
+        r = row.index
+        v = x[row, lane] ^ 0x12345678
+        if form == "octet":
+            ix = (c % 8)[None, :]
+        elif form == "leader":
+            ix = (c - c % 8)[None, :]
+        elif form == "row_pairs":
+            # A warp-uniform term of the row beside a function of the lane.
+            ix = 2 * (r % 16)[:, None] + ((c % 8) // 4)[None, :]
+        elif form == "negative_remainder":
+            # PyTorch's remainder takes the divisor's sign: 24 for lane 0.
+            ix = ((c - 8) % 32)[None, :]
+        elif form == "negative_floor":
+            # Floor division gives -1 at every lane, so this is the lane;
+            # truncating division would give lane + 1, past the warp.
+            ix = (c + (c - 32) // 32 + 1)[None, :]
+        elif form == "logical":
+            # Logical operations of integer operands: 0, 8, 16 or 24.
+            ix = (
+                torch.logical_and(c, c - 3).to(torch.int64) * 16
+                + torch.logical_or(c % 4, c % 8).to(torch.int64) * 8
+            )[None, :]
+        elif form == "reversed":
+            ix = (31 - c)[None, :]
+        elif form == "past_the_warp":
+            ix = (c + 1)[None, :]
+        elif form == "doubled":
+            ix = (c * 2)[None, :]
+        elif form == "below_zero":
+            ix = (c - 1)[None, :]
+        elif form == "row_past_the_warp":
+            ix = (r % 64)[:, None] + 0 * c[None, :]
+        elif form == "data":
+            ix = v & 31
+        elif form == "narrow_wrap":
+            # Inside the coordinates, but the int8 product wraps from lane 16
+            # on, where eager reads lane // 2 + 16.
+            ix = (c.to(torch.int8) * 8 // 16 % 32)[None, :]
+        elif form == "narrow_number":
+            # Eager divides by int8(200) == -56: lane 1 reads lane -55.
+            ix = (c.to(torch.int8) % 200)[None, :]
+        elif form == "narrow_zero_dim":
+            # A 0-d tensor converts to the int8 of the other operand too.
+            ix = (c.to(torch.int8) % hl.full([], 200, dtype=torch.int32))[None, :]
+        elif form == "bool_fill":
+            # True filled into int64 is 1, so eager reads lane - 2.
+            ix = (~hl.full([1, 32], True, dtype=torch.int64)).to(torch.int32)
+            ix = ix + c[None, :]
+        elif form == "outside_int64_mask":
+            ix = (c & 0xFFFFFFFFFFFFFFFF)[None, :]
+        elif form == "outside_int64_bound":
+            ix = (c < 2**63).to(torch.int64)[None, :]
+        elif form == "wide_number":
+            # With int64 coordinates the number fits them but not the
+            # int32 compare: eager compares with 5, from lane 5 on 40 + c.
+            ix = ((c.to(torch.int32) >= 2**32 + 5).to(torch.int64) * 40 + c)[None, :]
+        elif form.startswith("int64_min"):
+            # INT64_MIN // -1 overflows int64 (the CuTe code's
+            # `arith.floordivsi` is undefined there), and so does
+            # -INT64_MIN: an operand of magnitude 2**63 is refused.  So it is
+            # for `%`, conservatively: INT64_MIN % -1 is 0 in eager and in
+            # the CuTe code's `python_mod`.
+            low = hl.full([1, 32], -(2**63), dtype=torch.int64)
+            if form == "int64_min":
+                ix = ((-(2**63) + 0 * c.to(torch.int64)) // -1 % 32 + c)[None, :]
+            elif form == "int64_min_remainder":
+                ix = low % -1 + c[None, :]
+            else:
+                ix = ((-low) < 0).to(torch.int64) * c[None, :]
+        # Forms the gather admitted before it evaluated lane functions:
+        # constants of a shape that no tile has, a dim kept by an expand.
+        elif form == "constant_row":
+            ix = hl.full([1, 32], 3, dtype=torch.int64)
+        elif form == "zeros_row":
+            ix = hl.zeros([1, 32], dtype=torch.int64)
+        elif form == "constant_vector":
+            ix = (hl.full([32], 7, dtype=torch.int32) ^ 5)[None, :]
+        elif form == "constant_widened":
+            ix = hl.full([1, 1], 9, dtype=torch.int64).expand(1, 32)
+        elif form == "kept_dims":
+            ix = (c ^ 3)[None, :].expand(-1, -1)
+        else:
+            # Exactly the lane, but the Int32 product wraps (to -2**31 at
+            # lane 1) in eager and in the CuTe code alike, giving -1 there.
+            ix = (c * 65536 * 32768 // 32768 // 65536)[None, :]
+        out[row, lane] = torch.gather(v, 1, ix.expand_as(v).to(torch.int64))
+    return out
+
+
+_lane_function_gather = helion.kernel(
+    _gather_by_lane_function,
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
+_LANE_FUNCTION_FORMS = [
+    "octet",
+    "leader",
+    "row_pairs",
+    "negative_remainder",
+    "negative_floor",
+    "logical",
+    "reversed",
+]
+
+
+def _distinct_words(rows: int, device: object = "cpu") -> torch.Tensor:
+    """Int32 words that name their row and lane, INT32_MIN and a NaN pattern
+    among them."""
+    x = torch.arange(rows * 32, device=device, dtype=torch.int32).reshape(rows, 32)
+    x = x * 40503 - 2**30
+    x[1, 3] = -(2**31)
+    x[rows - 1, 11] = 0x7FC12345
+    return x
+
+
+def _shuffles(code: str) -> list[ast.Call]:
+    device = next(
+        node
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    return [
+        node
+        for node in ast.walk(device)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "cute.arch.shuffle_sync"
+    ]
+
+
+@functools.cache
+def _render_lane_function_gather(form: str, rows: int) -> str:
+    x = torch.empty(rows, 32, dtype=torch.int32)
+    return _generate(_lane_function_gather, (x, form), block_sizes=[4])
+
+
+@pytest.mark.parametrize("form", _LANE_FUNCTION_FORMS)
+def test_lane_function_gather_is_one_shuffle(form: str) -> None:
+    shuffles = _shuffles(_render_lane_function_gather(form, 9))
+    assert len(shuffles) == 1
+    # The lane each thread reads is the index it computes, not a constant.
+    (index,) = shuffles[0].args[1:]
+    assert isinstance(index, ast.Call) and isinstance(index.args[0], ast.Name)
+
+
+@pytest.mark.parametrize("form", _LANE_FUNCTION_FORMS)
+def test_lane_function_gather_matches_eager_on_the_thread_model(form: str) -> None:
+    # The CuTe code, run warp by warp on the CPU with its shuffles, against
+    # the kernel's Python run by reference mode.  The thread model computes
+    # `%` (`_cute_python_mod`) and `//` with Python's floor semantics, which
+    # the device code's correction of `remsi` and `arith.floordivsi` give;
+    # test_cuda_lane_function_gather_matches_eager covers that lowering.
+    x = _distinct_words(9)
+    reference = helion.kernel(
+        _gather_by_lane_function,
+        backend="cute",
+        static_shapes=True,
+        ref_mode=helion.RefMode.EAGER,
+    )
+    out, launches = execute_pointwise_thread_program(
+        _render_lane_function_gather(form, 9), (x, form)
+    )
+    assert launches == [(32, 4, 1)]
+    assert torch.equal(out, reference(x, form))
+
+
+# Each form pins its own refusal: an index outside [0, 32) found by the
+# lane bounds (past the warp, doubled, below zero) or only at later rows (the
+# row's term); an operand with no value (a loaded value); a wrap of an Int32
+# or an int8 intermediate, of a Python number or a 0-d tensor converted to
+# the operation's dtype, or of a bool fill; an integer past int64 in a mask
+# and in a bound.
+@pytest.mark.parametrize(
+    "form",
+    [
+        "past_the_warp",
+        "doubled",
+        "below_zero",
+        "row_past_the_warp",
+        "data",
+        "wrapped",
+        "narrow_wrap",
+        "narrow_number",
+        "narrow_zero_dim",
+        "bool_fill",
+        "outside_int64_mask",
+        "outside_int64_bound",
+    ],
+)
+def test_lane_function_gather_is_refused_outside_the_warp_or_without_value(
+    form: str,
+) -> None:
+    # 64 rows: the row's remainder by 64 reaches lanes past 31.
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _render_lane_function_gather(form, 64)
+
+
+_SHUFFLES_IN_BRANCHES = """
+def _helion_shuffles(out, divergent):
+    x, _, _ = cute.arch.thread_idx()
+    if divergent and x % 2 == 1:
+        v = cute.arch.shuffle_sync(x, 1, mask=4294967295, mask_and_clamp=31)
+    else:
+        v = cute.arch.shuffle_sync(x, 31, mask=4294967295, mask_and_clamp=31)
+    (out.iterator + x).store(v)
+
+
+def shuffles(out, divergent):
+    _default_cute_launcher(_helion_shuffles, (1,), out, divergent, block=(32, 1, 1))
+    return out
+"""
+
+
+@pytest.mark.parametrize("divergent", [False, True])
+def test_thread_model_requires_every_lane_at_the_same_shuffle(divergent: bool) -> None:
+    # Odd and even lanes at two shuffles of the source reach neither
+    # together; the thread model does not pair them as one.
+    out = torch.zeros(32, dtype=torch.int64)
+    if divergent:
+        with pytest.raises(AssertionError, match="not every lane of a complete warp"):
+            execute_pointwise_thread_program(_SHUFFLES_IN_BRANCHES, (out, True))
+        return
+    got, launches = execute_pointwise_thread_program(
+        _SHUFFLES_IN_BRANCHES, (out, False)
+    )
+    assert launches == [(32, 1, 1)]
+    assert torch.equal(got, torch.full((32,), 31, dtype=torch.int64))
+
+
+_KEPT_INDEX_FORMS = [
+    "constant_row",
+    "zeros_row",
+    "constant_vector",
+    "constant_widened",
+    "kept_dims",
+]
+
+
+@pytest.mark.parametrize("form", _KEPT_INDEX_FORMS)
+def test_constant_and_kept_gather_indices_still_compile(form: str) -> None:
+    # A constant varies along none of its dims, of whatever size, and an
+    # expand that keeps a dim (-1) keeps its tile; each was one shuffle
+    # before lane functions were evaluated, and still is.
+    code = _render_lane_function_gather(form, 9)
+    assert len(_shuffles(code)) == 1
+    x = _distinct_words(9)
+    reference = helion.kernel(
+        _gather_by_lane_function,
+        backend="cute",
+        static_shapes=True,
+        ref_mode=helion.RefMode.EAGER,
+    )
+    out, _ = execute_pointwise_thread_program(code, (x, form))
+    assert torch.equal(out, reference(x, form))
+
+
+@pytest.mark.parametrize(
+    "form", ["int64_min", "int64_min_remainder", "int64_min_negated", "wide_number"]
+)
+def test_gather_index_beyond_int64_or_its_dtype_is_refused(form: str) -> None:
+    # With int64 coordinates, INT64_MIN fits the coordinate type; its
+    # magnitude does not fit int64, and the evaluation refuses it.  So does
+    # a number that fits the coordinates but not its operation's int32.
+    kernel = helion.kernel(
+        _gather_by_lane_function,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ref_mode=helion.RefMode.OFF,
+        index_dtype=torch.int64,
+    )
+    x = torch.empty(9, 32, dtype=torch.int32)
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(kernel, (x, form), block_sizes=[4])
+
+
+def test_row_dependent_gather_index_is_refused_past_the_evaluated_rows() -> None:
+    # The row's terms are evaluated at every row of the row tile (at most
+    # 65,536 rows); an index of the lane alone needs no row.
+    rows = MAX_GRID_POINTS // 32 + 1
+    assert _render_lane_function_gather("leader", rows).count("shuffle_sync(") == 1
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _render_lane_function_gather("row_pairs", rows)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("form", _LANE_FUNCTION_FORMS)
+def test_cuda_lane_function_gather_matches_eager(form: str) -> None:
+    x = _distinct_words(9, DEVICE)
+    lanes = torch.arange(32, device=DEVICE)
+    rows = torch.arange(9, device=DEVICE)[:, None]
+    wanted_index = {
+        "octet": lanes % 8,
+        "leader": lanes - lanes % 8,
+        "row_pairs": 2 * (rows % 16) + (lanes % 8) // 4,
+        "negative_remainder": (lanes - 8) % 32,
+        "negative_floor": lanes,
+        "logical": ((lanes != 0) & (lanes != 3)) * 16 + (lanes % 8 != 0) * 8,
+        "reversed": 31 - lanes,
+    }[form]
+    wanted = torch.gather(x ^ 0x12345678, 1, wanted_index.expand(9, 32))
+    bound = _lane_function_gather.bind((x, form))
+    config = helion.Config(block_sizes=[4])
+    assert bound.to_code(config).count("cute.arch.shuffle_sync(") == 1
+    bound.set_config(config)
+    assert torch.equal(bound(x, form), wanted)
+
+
+def _lane_chosen_stores(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    rows = x.size(0)
+    one_column = ("row_scalars", "leaders", "shared_leader", "constant_column")
+    if form == "row_pairs":
+        size = ((rows + 1) // 2, 32)
+    elif form in ("two_stores", "matrix_overlap"):
+        size = (rows, 64)
+    elif form == "tile_twice":
+        size = (4 * rows, 32)
+    elif form in ("constant_dim", "cartesian"):
+        size = (rows, 32, 1)
+    else:
+        size = (4 * rows, 1 if form in one_column else 8)
+    out = torch.empty(size, dtype=x.dtype, device=x.device)
+    halves = out.view(torch.int16) if form == "two_element_sizes" else out
+    for lane, row in hl.tile([32, rows], block_size=[32, None]):
+        c = lane.index
+        r = row.index[:, None]
+        v = x[row, lane] ^ 0x12345678
+        w = torch.gather(v, 1, (c ^ 5)[None, :].expand_as(v).to(torch.int64))
+        group = (c // 8)[None, :]
+        slot = (c % 8)[None, :]
+        if form == "slots":
+            # One lane per (row, slot): four rows of eight slots per warp.
+            hl.store(out, [r + group * rows, slot], w)
+        elif form == "row_scalars":
+            hl.store(out, [r + c[None, :] * rows, 0], w, extra_mask=c[None, :] < 4)
+        elif form == "leaders":
+            hl.store(out, [r + group * rows, 0], w, extra_mask=slot == 0)
+        elif form == "row_pairs":
+            # An exact mask of the row makes the halved rows one-to-one.
+            hl.store(out, [r // 2, c[None, :]], w, extra_mask=r % 2 == 0)
+        elif form == "two_stores":
+            out[row, lane] = v
+            hl.store(out, [r, 32 + (c ^ 3)[None, :]], w)
+        elif form == "constant_column":
+            # A constant's dim of 32 elements broadcasts beside the lane's.
+            zeros = hl.zeros([1, 32], dtype=torch.int64)
+            hl.store(out, [r + group * rows, zeros], w, extra_mask=slot == 0)
+        elif form == "constant_dim":
+            # ... and alone it follows no tile.
+            zeros = hl.zeros([1, 1, 32], dtype=torch.int64)
+            hl.store(out, [r[:, :, None], c[None, :, None], zeros], w[:, :, None])
+        elif form == "cartesian":
+            # Two 1-D index tensors run along a dim each: the mask stands at
+            # the constant's dim, and every column of the lane's is written.
+            zeros = hl.zeros([32], dtype=torch.int64)
+            hl.store(out, [row, c ^ 3, zeros], w[:, :, None], extra_mask=c == 0)
+        elif form == "scalar_index":
+            zero = hl.zeros([], dtype=torch.int64)
+            hl.store(out, [r + group * rows, zero], w, extra_mask=slot == 0)
+        elif form == "sliced":
+            out[r + group * rows, :] = w[:, :, None].expand(-1, -1, 8)
+        elif form == "transposed_mask":
+            # Under 32 rows per block, the mask's lane dim stands at the row's.
+            hl.store(out, [r + group * rows, slot], w, extra_mask=(c < 4)[:, None])
+        elif form == "tile_twice":
+            hl.store(out, [r + group * rows, lane], w)
+        elif form == "folded_rows":
+            hl.store(out, [r + group, slot], w)
+        elif form == "neighbor_blocks":
+            # Rows r and r + 4 meet in different blocks of four rows.
+            hl.store(out, [r + group * 4, slot], w)
+        elif form == "shared_leader":
+            hl.store(out, [r + group * rows, 0], w)
+        elif form == "data_mask":
+            hl.store(out, [r + group * rows, 0 * slot], w, extra_mask=w > 0)
+        elif form == "overlapping_stores":
+            # Each store alone has one lane per element; lane l + 1 of the
+            # first and lane l of the second write the same one.
+            hl.store(out, [r + group * rows, slot], w)
+            hl.store(
+                out, [r + 0 * group, (c + 1)[None, :] % 8], v, extra_mask=group == 0
+            )
+        elif form == "matrix_overlap":
+            # The matrix store writes [r, l] from lane l, the other one
+            # [r, l ^ 3]: lanes l and l ^ 3 meet.
+            out[row, lane] = v
+            hl.store(out, [r, (c ^ 3)[None, :]], w)
+        elif form == "read_back":
+            # Lane l reads the element lane l % 8 wrote.
+            hl.store(out, [r + group * rows, slot], w)
+            again = hl.load(out, [r + 0 * group, slot])
+            hl.store(out, [r + group * rows, slot], again + 1)
+        elif form == "two_element_sizes":
+            # Int16 element 16 * k + 1 is half of int32 element 8 * k.
+            hl.store(out, [r + group * rows, 0], w, extra_mask=slot == 0)
+            hl.store(
+                halves,
+                [r + group * rows, 1],
+                w.to(torch.int16),
+                extra_mask=slot == 1,
+            )
+        elif form == "below_zero":
+            hl.store(out, [r - 1 + group * rows, slot], w)
+        elif form == "past_the_end":
+            hl.store(out, [r + group * rows + rows, slot], w)
+        else:
+            hl.store(out, [r + (v & 3) * rows, slot], w)
+    return out
+
+
+_lane_chosen = helion.kernel(
+    _lane_chosen_stores,
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ref_mode=helion.RefMode.OFF,
+)
+_LANE_CHOSEN_FORMS = [
+    "slots",
+    "row_scalars",
+    "leaders",
+    "row_pairs",
+    "two_stores",
+    "constant_column",
+]
+
+
+@functools.cache
+def _render_lane_chosen(form: str, rows_per_block: int = 4) -> str:
+    x = torch.empty(9, 32, dtype=torch.int32)
+    return _generate(_lane_chosen, (x, form), block_sizes=[rows_per_block])
+
+
+def _stores(code: str) -> tuple[list[ast.Call], list[ast.If]]:
+    """The device function's stores, and the ifs that guard one."""
+    device = next(
+        node
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+    calls = [
+        node
+        for node in ast.walk(device)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "store"
+    ]
+    guards = [
+        node
+        for node in ast.walk(device)
+        if isinstance(node, ast.If)
+        and len(node.body) == 1
+        and isinstance(node.body[0], ast.Expr)
+        and node.body[0].value in calls
+    ]
+    return calls, guards
+
+
+@pytest.mark.parametrize("form", _LANE_CHOSEN_FORMS)
+def test_lane_chosen_store_is_a_guarded_store_beside_one_shuffle(form: str) -> None:
+    code = _render_lane_chosen(form)
+    assert len(_shuffles(code)) == 1
+    calls, guards = _stores(code)
+    assert len(calls) == len(guards) == (2 if form == "two_stores" else 1)
+
+
+@pytest.mark.parametrize("form", _LANE_CHOSEN_FORMS)
+def test_lane_chosen_store_matches_eager_on_the_thread_model(form: str) -> None:
+    # Every output element is written once (the thread model checks that),
+    # with the value reference mode stores there.
+    x = _distinct_words(9)
+    reference = helion.kernel(
+        _lane_chosen_stores,
+        backend="cute",
+        static_shapes=True,
+        ref_mode=helion.RefMode.EAGER,
+    )
+    out, launches = execute_pointwise_thread_program(
+        _render_lane_chosen(form), (x, form)
+    )
+    assert launches == [(32, 4, 1)]
+    assert torch.equal(out, reference(x, form))
+
+
+# One case per rule of the proof: rows of two warps that meet (in a block of
+# rows and across blocks), lanes that share an element without a mask or
+# behind a data mask, two stores whose elements meet (both at lane-chosen
+# rows, or a matrix store and one, or through views of two element sizes),
+# a read of a written tensor, an index below zero or past the tensor, and a
+# row read from data.
+@pytest.mark.parametrize(
+    "form",
+    [
+        "folded_rows",
+        "neighbor_blocks",
+        "shared_leader",
+        "data_mask",
+        "overlapping_stores",
+        "matrix_overlap",
+        "two_element_sizes",
+        "read_back",
+        "below_zero",
+        "past_the_end",
+        "data_row",
+    ],
+)
+def test_lane_chosen_store_without_one_owner_per_element_is_refused(
+    form: str,
+) -> None:
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _render_lane_chosen(form)
+
+
+# One case per rule of the subscript's layout: a dim that follows no tile
+# has one element (a constant's dim of 32 elements alone, also beside a 1-D
+# index tensor, each of which runs along a dim of its own), a 0-d index
+# tensor and a slice have no evaluation, and, under 32 rows per block,
+# where tracing accepts both, an exact mask's dims follow the subscript's
+# and no tile takes two dims of the subscript.  The CuTe store lowering
+# refuses the last two as well, with its own messages.
+@pytest.mark.parametrize(
+    ("form", "rows_per_block"),
+    [
+        ("constant_dim", 4),
+        ("cartesian", 4),
+        ("scalar_index", 4),
+        ("sliced", 4),
+        ("transposed_mask", 32),
+        ("tile_twice", 32),
+    ],
+)
+def test_lane_chosen_store_outside_the_subscript_layout_is_refused(
+    form: str, rows_per_block: int
+) -> None:
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _render_lane_chosen(form, rows_per_block)
+
+
+def _pick_by_storage_offset(
+    x: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """A helper that host code calls opaquely: traced, it returns `b`'s view."""
+    return (a if x.storage_offset() else b).view_as(a)
+
+
+def _view_or_copy(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Traced (a fake drops `requires_grad`), a copy of `b`; called with a
+    tensor that requires grad, a view of `a`."""
+    return a.view_as(a) if x.requires_grad else b.clone()
+
+
+def _zeros_like(x: torch.Tensor) -> torch.Tensor:
+    return torch.zeros_like(x)
+
+
+def _stores_beside_a_host_selection(
+    x: torch.Tensor, select: int, form: hl.constexpr
+) -> torch.Tensor:
+    rows = x.size(0)
+    a = torch.zeros_like(x)
+    b = torch.zeros_like(x)
+    seen = torch.zeros_like(x)
+    if form == "opaque_selection":
+        picked = _pick_by_storage_offset(x, a, b)
+    elif form == "opaque_copy":
+        picked = _view_or_copy(x, a, b)
+    elif form == "opaque_allocations":
+        # Storages that helpers make: the tracker knows neither, so the
+        # selection by an opaque call discards no fact about them.
+        a = _zeros_like(x)
+        picked = _pick_by_storage_offset(x, a, _zeros_like(x))
+    elif select > 0:
+        picked = a
+    else:
+        picked = b
+    for lane, row in hl.tile([32, rows], block_size=[32, None]):
+        c = lane.index
+        r = row.index[:, None]
+        v = x[row, lane] ^ 0x12345678
+        w = torch.gather(v, 1, (c ^ 5)[None, :].expand_as(v).to(torch.int64))
+        # When the host picks `a`, the warp of row r ^ 1 reads what lane l
+        # of row r writes.
+        if form == "selected_load":
+            hl.store(a, [r ^ 1, c[None, :]], w)
+            seen[row, lane] = picked[row, lane]
+        else:
+            hl.store(picked, [r ^ 1, c[None, :]], w)
+            seen[row, lane] = a[row, lane]
+    return seen
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "selected_store",
+        "selected_load",
+        "opaque_selection",
+        "opaque_copy",
+        "opaque_allocations",
+    ],
+)
+def test_lane_chosen_store_beside_a_host_selection_is_refused(form: str) -> None:
+    # A tensor that the host code selects can have each of its storages at a
+    # launch: a store through one has no known addresses, and a load
+    # through one may read a written storage.  An opaque host call may
+    # return a view of any storage it can reach, so a store goes only into
+    # an argument's or a host allocation's storage whose provenance no such
+    # call discarded: not into what one returned (a view, a copy, or a
+    # selection among storages that helpers made).
+    kernel = helion.kernel(
+        _stores_beside_a_host_selection,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ref_mode=helion.RefMode.OFF,
+    )
+    x = torch.empty(4, 32, dtype=torch.int32)
+    with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+        _generate(kernel, (x, 1, form), block_sizes=[4])
+
+
+def _stores_into_views(
+    x: torch.Tensor, buf: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    rows = x.size(0)
+    fresh = torch.zeros_like(buf)
+    view = buf.as_strided((rows, 32), (32, 1), rows * 32)
+    alias = fresh
+    if form == "opaque_alias":
+        # Traced, `fresh`'s view; at a launch with `x` at an offset, `buf`'s.
+        alias = _pick_by_storage_offset(x, buf, fresh)
+    # Placed by a host value read at the trace: at storage offset 0 there,
+    # at rows * 32 for `x` passed at that offset.
+    placed = fresh.as_strided((rows, 32), (32, 1), x.storage_offset())
+    for lane, row in hl.tile([32, rows], block_size=[32, None]):
+        c = lane.index
+        r = row.index[:, None]
+        v = x[row, lane] ^ 0x12345678
+        w = torch.gather(v, 1, (c ^ 5)[None, :].expand_as(v).to(torch.int64))
+        if form == "argument_views":
+            # Traced at storage offset 0, `buf`'s first rows and the view
+            # look disjoint; passed at offset rows * 32 they are the same.
+            buf[row, lane] = v
+            hl.store(view, [rows - 1 - r, c[None, :]], w)
+        elif form == "allocation_views":
+            hl.store(fresh, [r + rows, c[None, :]], v)
+            hl.store(placed, [rows - 1 - r, c[None, :]], w)
+        elif form == "opaque_alias":
+            # The warp of row rows - 1 - r reads, through the alias, what
+            # the warp of row r writes into the argument.
+            hl.store(buf, [rows - 1 - r, c[None, :]], w + alias[row, lane])
+        else:
+            buf[row, lane] = v
+            hl.store(buf, [2 * rows - 1 - r, c[None, :]], w)
+    return buf
+
+
+@pytest.mark.parametrize(
+    "form", ["argument_views", "allocation_views", "opaque_alias", "one_tensor"]
+)
+def test_lane_chosen_store_writes_a_storage_through_one_tensor(form: str) -> None:
+    # The traced storage offset of an argument need not be its launch's, and
+    # a view of an allocation may be placed by a value read at the trace:
+    # two views of one storage have no known placement, one tensor does.
+    # After an opaque host call, which may have returned a view of the
+    # argument, the argument has no known provenance either.
+    kernel = helion.kernel(
+        _stores_into_views,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ref_mode=helion.RefMode.OFF,
+    )
+    x = torch.empty(4, 32, dtype=torch.int32)
+
+    def argument() -> torch.Tensor:
+        return torch.zeros(12, 32, dtype=torch.int32)[4:]
+
+    if form != "one_tensor":
+        with pytest.raises(helion.exc.BackendUnsupported, match="torch.gather input"):
+            _generate(kernel, (x, argument(), form), block_sizes=[4])
+        return
+    code = _generate(kernel, (x, argument(), form), block_sizes=[4])
+    assert len(_shuffles(code)) == 1
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("form", _LANE_CHOSEN_FORMS)
+def test_cuda_lane_chosen_store_matches_eager(form: str) -> None:
+    x = _distinct_words(9, DEVICE)
+    reference = helion.kernel(
+        _lane_chosen_stores,
+        backend="cute",
+        static_shapes=True,
+        ref_mode=helion.RefMode.EAGER,
+    )
+    wanted = reference(x, form)
+    bound = _lane_chosen.bind((x, form))
+    config = helion.Config(block_sizes=[4])
+    assert len(_shuffles(bound.to_code(config))) == 1
+    bound.set_config(config)
+    assert torch.equal(bound(x, form), wanted)

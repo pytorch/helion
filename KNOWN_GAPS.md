@@ -1950,7 +1950,11 @@ these labelled lines.
   `x.storage_offset()`, `x.data_ptr()` or `x.is_contiguous()`, and
   computes with the value. This also affects Triton device tensor
   descriptors with dynamic shapes when PyTorch specializes a zero
-  storage offset.
+  storage offset, and, on CuTe, the proof that stores at lane-chosen rows
+  beside a gather from warp registers write each element from one thread
+  (`lane_functions.owned_writes`): it takes the tensor that such a read
+  selects in host code as the trace's (`picked = a if x.storage_offset()
+  else b` is proved for `b`, beside a load of `a`).
 - What is wrong: the read is evaluated on the tensor that the kernel is
   traced with, and the generated code holds its value as a constant. With
   static shapes, the default, that tensor starts its storage whatever
@@ -4543,8 +4547,10 @@ these labelled lines.
   (`cute_reshape.codegen_cute_reshape`) in a root of two tiles of the
   same literal block size, and whatever reads their result: a store, a
   pointwise op, a gather from the registers of a warp
-  (`warp_gather.can_gather_warp_registers` follows the dims of its index
-  through their producers, not those of its source).
+  (`warp_gather.can_gather_warp_registers` checks through
+  `lane_functions.LaneGrid` that each dim of its index follows its own
+  tile, and so of the subscript of a store at a row or column that the
+  lane chooses, but not the dims of its source or of the stored value).
 - What is wrong: with both block sizes literal, tracing accepts a shape
   op that puts a dim of one tile where the other tile's dim stands
   (`[u0, 1]` expanded to `[u1, u0]`, `[u0]` reshaped to `[u1, 1]`). The

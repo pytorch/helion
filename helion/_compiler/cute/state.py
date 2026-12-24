@@ -1010,6 +1010,11 @@ class CuteLaneState:
     shared_fragment_uses_warps: bool = False
     # A computed matrix gather uses the x coordinate as the hardware lane.
     register_gather_x_warp: bool = False
+    # Whether the root's writes leave each element to one thread
+    # (``warp_gather._owned_matrix_writes``), by (lane block, row block).
+    warp_gather_writes: dict[tuple[int, int], bool] = dataclasses.field(
+        default_factory=dict
+    )
     # Minimum x threads required by the warp-partitioned row sums in this
     # kernel. Zero means that no row-sum partition was emitted.
     warp_row_threads: int = 0

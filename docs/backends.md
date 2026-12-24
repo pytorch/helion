@@ -113,16 +113,49 @@ axis: a tile axis covering exactly `[0, 32)`, one element per lane, on
 CUDA x (the first axis of the loop order that takes threads), in a
 two-axis `hl.tile` loop that is the kernel's only one, with no nested loop
 or branch around the gather. The other axis must be a warp-uniform tile coordinate. The index
-is an `int64` tensor that varies along the gathered axis only: the lane's
-tile index, optionally combined by XOR with constants in `[0, 32)`, such
-as `(lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)`; a size-one
-index holding a constant in `[0, 32)` selects one value per row. The
-kernel's writes must be ordinary stores into two-dimensional tensors with
-static strides, contiguous columns and rows that do not overlap, at the
-row tile and at a column that varies injectively with the lane, such as
-`lane` or `lane.index * 2 + 1`, with no atomics, in-place operations or
+is an `int64` tensor computed from the lane's tile index, the row's tile
+index and integer constants (constant tensors of any shape, such as
+`hl.zeros([1, 32], dtype=torch.int64)`, included) with `+`, `-`, `*`,
+`//` and `%`, which take PyTorch's floor semantics, `&`, `|`, `^`, `~`,
+comparisons, `torch.logical_and`, `torch.logical_or`, `torch.logical_not`
+and integer conversions, through unit dims, full slices and expands. Its value at every lane of every row must be in `[0, 32)`, every
+intermediate must fit its dtype and the kernel's coordinate type, and every
+Python number the dtype its operation computes in, as in
+`(lane.index % 8)[None, :]`,
+`(lane.index - lane.index % 8)[None, :]`,
+`(lane.index ^ 13)[None, :].expand_as(v).to(torch.int64)` or
+`2 * (row.index % 16)[:, None] + (lane.index % 8 // 4)[None, :]`. Its
+gathered dim follows the lane, or does not vary (it has one element, or it
+is a constant's) and selects one value per row, and its other dim follows
+the row. An index that reads the row
+needs a row tile with a constant range of at most 65,536 rows. The
+kernel's writes must be stores with no atomics, in-place operations or
 opaque inline assembly, and its index type must not be `torch.uint32` or
-`torch.uint64`. The final launch must keep exactly 32 x threads.
+`torch.uint64`. A store into a two-dimensional tensor with static strides,
+contiguous columns and rows that do not overlap, at the row tile and at a
+column that varies injectively with the lane, such as `lane` or
+`lane.index * 2 + 1`, is admitted on its own; beside a store of the
+following kind into its storage, it counts in that store's proof. A store
+may also index with
+integer expressions of the lane and the row like the gather's, as
+`[row.index[:, None] + (lane.index // 8 * n)[None, :], (lane.index % 8)[None, :]]`
+(one lane per row and slot) or `[row.index[:, None] + (lane.index * n)[None, :], 0]`
+under `extra_mask=(lane.index < 4)[None, :]`, when the row tile's range is
+constant, of at most 65,536 rows, and the tensor has static sizes, strides
+and storage offset. Counting every store to its storage and the parts of
+the masks that are functions of the lane and the row, no element may be
+written by two threads, every index of a thread that may write must be
+inside its dim, and nothing else in the kernel may read that storage. The
+proof counts the storages that the kernel's tensors share; tensor arguments
+that alias one another are taken as distinct, as elsewhere in Helion. A
+tensor that the host code selects counts as every tensor it can be. A
+store of that kind, and every store into its storage, writes into the
+storage of an argument or of an allocation of the host code, through one
+tensor and not through a selected one, and not into a storage that an
+opaque call of the host code may have returned a view of; a store of that
+kind is refused in a kernel whose host code points a tensor at another
+storage. The
+final launch must keep exactly 32 x threads.
 
 CuTe cannot replay a nontrivial explicit load mask, a jagged tile, a scalar
 tensor subscript, a transformed subscript such as `lane + 1`, or correlated
