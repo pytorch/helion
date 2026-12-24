@@ -52,6 +52,8 @@ from .cute_reshape import subscript_rebound_block_dims
 from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
+from .iota_utils import ATOMIC_RANGE_COPIES
+from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .warp_atomic import warp_atomic_candidate
 
@@ -1809,14 +1811,14 @@ def _resolve_tensor_index_iota_node(
             return None
         visited.add(current)
         if current.target is torch.ops.prims.iota.default:
-            return current
-        if current.op == "call_function" and current.target in {
-            _tracing_ops._new_var,
-            _tracing_ops._phi,
-            torch.ops.aten.clone.default,
-            torch.ops.aten.detach.default,
-            torch.ops.prims.convert_element_type.default,
-        }:
+            if all(
+                range_is_exact_in(current, node.meta["val"].dtype) for node in visited
+            ):
+                return current
+            return None
+        if current.op == "call_function" and (
+            current.target is _tracing_ops._phi or current.target in ATOMIC_RANGE_COPIES
+        ):
             arg = current.args[0] if current.args else None
             if not isinstance(arg, torch.fx.Node):
                 return None
@@ -1924,10 +1926,9 @@ def _active_reduction_axis_of_iota(
     from ..compile_environment import CompileEnvironment
     from .emitters.memory_access import _cute_active_index_var
 
-    iota_node = _resolve_tensor_index_iota_node(state, node)
-    if iota_node is None or state.fx_node is None:
+    if node.target is not torch.ops.prims.iota.default or state.fx_node is None:
         return None
-    iota_val = iota_node.meta.get("val")
+    iota_val = node.meta.get("val")
     if not isinstance(iota_val, torch.Tensor) or iota_val.ndim != 1:
         return None
     env = CompileEnvironment.current()

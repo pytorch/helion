@@ -71,6 +71,9 @@ from .iota_utils import cute_free_arange_memory_index_positions
 from .iota_utils import cute_iota_has_atomic_tensor_index_only_users
 from .iota_utils import cute_iota_is_free_memory_index
 from .iota_utils import cute_padded_range_reduction_block
+from .iota_utils import cute_range_reaches_rolled_reduction
+from .iota_utils import cute_range_tile
+from .iota_utils import range_passes_int32
 from .math_templates import bool_extremum_expr
 from .matmul_fallback import _emit_cute_matmul
 from .matmul_fallback import _emit_cute_matmul_n_collapse
@@ -916,6 +919,7 @@ def _cute_compacted_tile_begin_lane_expr(
     start: object,
     step: object,
     dtype: torch.dtype,
+    length: int | None,
 ) -> ast.AST | None:
     """Resolve ``hl.arange(block // F)`` to the tile-local lane ``lane // F``.
 
@@ -940,7 +944,7 @@ def _cute_compacted_tile_begin_lane_expr(
     if local_coord is None:
         return None
     expr = f"({local_coord}) // cutlass.Int32({factor})"
-    return _wrap_iota_coord_expr(ctx, expr, start, step, dtype)
+    return _wrap_iota_coord_expr(ctx, expr, start, step, dtype, length)
 
 
 def _cute_ranges_along(node: Node, dim: int) -> set[Node]:
@@ -1127,14 +1131,13 @@ def _wrap_iota_coord_expr(
     start: object,
     step: object,
     dtype: torch.dtype,
+    length: int | None,
 ) -> ast.AST:
-    """Apply ``start``/``step``/``dtype`` to a per-thread iota coordinate.
-
-    Mirrors the trailing wrapping ``_cute_iota_expr`` applies to a resolved
-    block-id coordinate so the synthetic-axis path produces identical
-    ``start + step * coord`` arithmetic.
-    """
+    """Apply ``start``/``step``/``dtype`` to a per-thread iota coordinate."""
     expr = coord_expr
+    if dtype != torch.int32 and range_passes_int32(length, start, step):
+        # The coordinate is Int32, and its sum would wrap ahead of the cast.
+        expr = f"cutlass.Int64({expr})"
     if step != 1:
         expr = f"{{step}} * ({expr})"
     if start != 0:
@@ -1150,29 +1153,49 @@ def _wrap_iota_coord_expr(
     )
 
 
-def _cute_inactive_loop_block_coord(cg: GenerateAST, block_id: int) -> str | None:
+def _cute_inactive_loop_block_coord(
+    cg: GenerateAST, block_id: int, source: Node, length: int | None
+) -> str | None:
     """The lane coordinate of ``block_id`` where its device loop is not running.
 
     A value with a dim of that block keeps it on the loop's thread axis, as
     the accumulator ``acc = hl.zeros([tile_m, bn])`` of ``for tile_n in
     hl.tile(n, block_size=bn)`` does after the loop, so ``out[tile_m, 0:bn] =
     acc`` must index the range by that axis rather than by a synthetic one.
-    ``None`` when no strategy of the running grid owns a thread axis for the
-    block.
+    A rolled reduction must cover the full ``length`` outside its sweep.
+    An atomic-only index is traversed by the atomic itself. Return ``None``
+    for it or when no strategy of this grid owns the block.
     """
+    from ..reduction_strategy import LoopedReductionStrategy
+
     tile_strategy = cg.device_function.tile_strategy
     grid_state = cg.current_grid_state
     axis = tile_strategy.thread_axis_for_block_id(block_id)
-    if axis is None or grid_state is None:
+    if grid_state is None:
         return None
     owners = [s for s in tile_strategy.strategies if block_id in s.block_ids]
     if not owners or not tile_strategy.strategies_can_coexecute(
         grid_state.strategy, owners[0]
     ):
         return None
-    if len(owners[0].block_ids) != 1 or tile_strategy.thread_extent_for_block_id(
-        block_id
-    ) != cg.device_function.resolved_block_size(block_id):
+    extent = tile_strategy.thread_extent_for_block_id(block_id)
+    if (
+        isinstance(owners[0], LoopedReductionStrategy)
+        and length is not None
+        and (extent is None or extent < length)
+    ):
+        if cute_iota_has_atomic_tensor_index_only_users(source, cg):
+            return None
+        raise exc.BackendUnsupported(
+            "cute",
+            f"hl.arange() of length {length} outside a rolled reduction "
+            "needs one thread per element",
+        )
+    if axis is None:
+        return None
+    if len(
+        owners[0].block_ids
+    ) != 1 or extent != cg.device_function.resolved_block_size(block_id):
         # Outside its loop, a value of the block has one register per
         # thread: a lane loop or a multi-block layout has no coordinate for
         # each of its elements there.
@@ -1196,6 +1219,7 @@ def _cute_iota_expr(
 ) -> object:
     from ..device_ir import ForLoopGraphInfo
     from ..generate_ast import GenerateAST
+    from ..reduction_strategy import LoopedReductionStrategy
     from ..tile_strategy import _stepped_grid_block
     from .cute_reshape import _get_block_local_coord
     from .cute_reshape import _get_dim_local_coord
@@ -1210,12 +1234,19 @@ def _cute_iota_expr(
         else CompileEnvironment.current().index_dtype
     )
 
+    env = CompileEnvironment.current()
+    length_hint: int | None = None
+    if isinstance(length_arg, (int, torch.SymInt)):
+        length_hint = _resolve_tile_extent(length_arg, env, cg.device_function.config)
+
+    def wrap(coord: str) -> ast.AST:
+        return _wrap_iota_coord_expr(ctx, coord, start, step, dtype, length_hint)
+
     if (rolled := rolled_reduction_iota_index(ctx, source_node)) is not None:
         # The thread's position in the whole reduction dim; its block-local
         # coordinate would restart the range at every chunk.
-        return _wrap_iota_coord_expr(ctx, rolled, start, step, dtype)
+        return wrap(rolled)
 
-    env = CompileEnvironment.current()
     if isinstance(length_arg, int) and length_arg == 1:
         # A one-element range (``hl.arange(1)``, the literal broadcast
         # coordinate of a unit tile such as the flex example's batch / head
@@ -1225,9 +1256,6 @@ def _cute_iota_expr(
         if dtype != torch.int32:
             expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(expr, start=ctx.to_ast(start))
-    length_hint: int | None = None
-    if isinstance(length_arg, (int, torch.SymInt)):
-        length_hint = _resolve_tile_extent(length_arg, env, cg.device_function.config)
 
     def active_iota_expr() -> ast.AST | None:
         active_block_ids: list[int] = []
@@ -1349,26 +1377,33 @@ def _cute_iota_expr(
         if len(matched) != 1:
             return None
         _, expr = matched[0]
-        if step != 1:
-            expr = f"{{step}} * ({expr})"
-        if start != 0:
-            expr = f"{{start}} + ({expr})"
-        if dtype != torch.int32:
-            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
-        return expr_from_string(
-            expr,
-            start=ctx.to_ast(start),
-            step=ctx.to_ast(step),
-        )
+        return wrap(expr)
 
     block_id = env.resolve_block_id(length_arg)
     original_block_id = block_id
     if block_id is None:
         if (affine_range := match_cute_affine_range_iota(source_node)) is not None:
             return affine_range
+    elif (
+        env.block_sizes[block_id].reduction
+        and isinstance(length_arg, int)
+        and (tile := cute_range_tile(cg, source_node, length_arg)) is not None
+    ):
+        # The reduction has this length by coincidence.
+        size = cg.device_function.resolved_block_size(tile)
+        if size != length_arg:
+            raise exc.BackendUnsupported(
+                "cute", f"hl.arange() of length {length_arg} along a tile of {size}"
+            )
+        coord = _get_block_local_coord(cg, tile)
+        if coord is None:
+            raise exc.BackendUnsupported(
+                "cute", "hl.arange() along a tile whose loop has not started"
+            )
+        return wrap(coord)
     if (
         compacted := _cute_compacted_tile_begin_lane_expr(
-            ctx, source_node, start, step, dtype
+            ctx, source_node, start, step, dtype, length_hint
         )
     ) is not None:
         return compacted
@@ -1381,9 +1416,30 @@ def _cute_iota_expr(
             if length_hint == 1:
                 # A one-element range holds only ``start``.  Matching an active
                 # axis of extent one would read that axis' global index.
-                return _wrap_iota_coord_expr(
-                    ctx, "cutlass.Int32(0)", start, step, dtype
+                return wrap("cutlass.Int32(0)")
+            if (
+                block_id is not None
+                and isinstance(length_hint, int)
+                and env.block_sizes[block_id].reduction
+                and not cg.active_device_loops.get(block_id)
+                and any(
+                    isinstance(s, LoopedReductionStrategy) and block_id in s.block_ids
+                    for s in cg.device_function.tile_strategy.strategies
                 )
+                and cute_range_reaches_rolled_reduction(
+                    cg, source_node, block_id, length_hint
+                )
+                and (
+                    coord := _cute_inactive_loop_block_coord(
+                        cg, block_id, source_node, length_hint
+                    )
+                )
+                is not None
+            ):
+                # Check the whole carried range before trying the grid by
+                # size. A row tile can have that same size by coincidence,
+                # and is the right axis for a range the reduction never reads.
+                return wrap(coord)
             if (
                 block_id is None
                 and cute_free_arange_lanes(cg).root(source_node) is not None
@@ -1398,21 +1454,10 @@ def _cute_iota_expr(
                 # (FreeArangeLanes): an active axis whose block size matches or
                 # is a multiple of its length is another dim of those values
                 # (``x[tile_m, hl.arange(4)]``), so it takes its own lane.
-                return _wrap_iota_coord_expr(ctx, synthetic, start, step, dtype)
+                return wrap(synthetic)
             local_coord = _get_dim_local_coord(cg, fake_val, 0)
             if local_coord != "cutlass.Int32(0)":
-                expr = local_coord
-                if step != 1:
-                    expr = f"{{step}} * ({expr})"
-                if start != 0:
-                    expr = f"{{start}} + ({expr})"
-                if dtype != torch.int32:
-                    expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
-                return expr_from_string(
-                    expr,
-                    start=ctx.to_ast(start),
-                    step=ctx.to_ast(step),
-                )
+                return wrap(local_coord)
             if block_id is None:
                 block_id = env.resolve_block_id(fake_val.shape[0])
             if block_id is None and isinstance(fake_val.shape[0], torch.SymInt):
@@ -1468,7 +1513,7 @@ def _cute_iota_expr(
                 cg, source_node, length_hint, start, step
             )
         ) is not None:
-            return _wrap_iota_coord_expr(ctx, synthetic, start, step, dtype)
+            return wrap(synthetic)
         raise exc.BackendUnsupported(
             "cute",
             "hl.arange() requires an active tile/reduction axis in cute kernels",
@@ -1520,7 +1565,11 @@ def _cute_iota_expr(
                     break
         if thread_axis is not None:
             expr = _grid_local_coord_expr(cg, block_id, thread_axis)
-        elif (coord := _cute_inactive_loop_block_coord(cg, block_id)) is not None:
+        elif (
+            coord := _cute_inactive_loop_block_coord(
+                cg, block_id, source_node, length_hint
+            )
+        ) is not None:
             expr = coord
         elif (active_expr := active_iota_expr()) is not None:
             return active_expr
@@ -1538,23 +1587,13 @@ def _cute_iota_expr(
                 cg, source_node, length_hint, start, step
             )
         ) is not None:
-            return _wrap_iota_coord_expr(ctx, synthetic, start, step, dtype)
+            return wrap(synthetic)
         else:
             raise exc.BackendUnsupported(
                 "cute",
                 f"hl.arange() axis block_id={block_id} is not active in this scope",
             )
-    if step != 1:
-        expr = f"{{step}} * ({expr})"
-    if start != 0:
-        expr = f"{{start}} + ({expr})"
-    if dtype != torch.int32:
-        expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
-    return expr_from_string(
-        expr,
-        start=ctx.to_ast(start),
-        step=ctx.to_ast(step),
-    )
+    return wrap(expr)
 
 
 @iota_lowering.register_codegen("cute")

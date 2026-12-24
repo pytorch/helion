@@ -511,6 +511,7 @@ def capture_pointwise(interp: GraphInterpreter, node: torch.fx.Node) -> None:
                 node.kwargs.get("start", 0),
                 node.kwargs.get("step", 1),
                 node.meta["val"].dtype,
+                columns,
             )
             _column_loop(
                 cg,

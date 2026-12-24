@@ -11,7 +11,10 @@ Pure graph reading; nothing is rewritten.
 
 from __future__ import annotations
 
+import math
+import operator
 from typing import TYPE_CHECKING
+from typing import cast
 
 import sympy
 import torch
@@ -28,18 +31,359 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..indexing_strategy import LANE_PRESERVING_OPS
+from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import load_index_axes
+from ..rebound_dims import VIEW_TARGETS
 from ..variable_origin import BlockSizeOrigin
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Sequence
 
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
 
     _Slot = tuple[Node, int]
+
+
+def _view_axes(
+    node: Node, source_value: torch.Tensor, value: torch.Tensor
+) -> list[tuple[int, int]] | None:
+    """Map preserved axes from the source tensor to a view."""
+    target = node.target
+    pairs: list[tuple[int, int]] = []
+    if target is view_ops.subscript:
+        entries = node.args[1]
+        if not isinstance(entries, (list, tuple)):
+            return None
+        source_dim = output_dim = 0
+        for entry in entries:
+            if entry is None:
+                output_dim += 1
+            elif isinstance(entry, slice) and entry == slice(None):
+                pairs.append((source_dim, output_dim))
+                source_dim += 1
+                output_dim += 1
+            else:
+                return None
+        pairs.extend(
+            (source_dim + i, output_dim + i)
+            for i in range(source_value.ndim - source_dim)
+        )
+    elif target is torch.ops.aten.permute.default:
+        dims = node.args[1]
+        assert isinstance(dims, (list, tuple))
+        pairs = []
+        for output_dim, dim in enumerate(dims):
+            assert isinstance(dim, int)
+            pairs.append((dim % source_value.ndim, output_dim))
+    elif target is torch.ops.aten.unsqueeze.default:
+        new_dim = node.args[1]
+        assert isinstance(new_dim, int)
+        new_dim %= value.ndim
+        pairs = [
+            (source_dim, source_dim + (source_dim >= new_dim))
+            for source_dim in range(source_value.ndim)
+        ]
+    elif target is torch.ops.aten.expand.default:
+        offset = value.ndim - source_value.ndim
+        pairs = [
+            (source_dim, source_dim + offset) for source_dim in range(source_value.ndim)
+        ]
+    else:
+        return None
+    return pairs
+
+
+def _range_axes(value: Node, dim: int, user: Node) -> Iterator[int]:
+    """The axes of user that carry the given range dimension of value."""
+    src = value.meta.get("val")
+    out = user.meta.get("val")
+    if not isinstance(src, torch.Tensor) or not isinstance(out, torch.Tensor):
+        return
+    # A pointwise operand or a load mask broadcasts from the right.
+    aligned = out.ndim - src.ndim + dim
+    if user.target is memory_ops.load:
+        if value is user.args[2]:
+            yield aligned
+        indices = user.args[1]
+        axes = load_index_axes(user)
+        if axes is not None and isinstance(indices, (list, tuple)):
+            for pos, idx in enumerate(indices):
+                if idx is value and pos in axes and dim < len(axes[pos]):
+                    axis = axes[pos][dim]
+                    if axis is not None:
+                        yield axis
+    elif (
+        user.target in (_tracing_ops._phi, _tracing_ops._mask_to)
+        or user.target in _LANE_PASSTHROUGH_TARGETS
+        or _is_elementwise(user.target)
+    ):
+        yield aligned
+    elif user.target in VIEW_TARGETS or user.target in (
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.default,
+    ):
+        # A reshape preserves a dimension if both its size and the
+        # number of elements to its right stay the same.
+        env = CompileEnvironment.current()
+        for i, size in enumerate(out.shape):
+            if env.known_equal(size, src.size(dim)) and env.known_equal(
+                math.prod(out.shape[i + 1 :]), math.prod(src.shape[dim + 1 :])
+            ):
+                yield i
+    else:
+        for old, new in _view_axes(user, src, out) or ():
+            if old == dim:
+                yield new
+
+
+ATOMIC_RANGE_COPIES = frozenset(
+    {
+        _tracing_ops._new_var,
+        torch.ops.aten.clone.default,
+        torch.ops.aten.detach.default,
+        torch.ops.prims.convert_element_type.default,
+    }
+)
+
+
+def _literal_bounds(
+    length: object, start: object, step: object
+) -> tuple[int, int] | None:
+    """The least and the greatest index of a range, where both are literal."""
+    if not (
+        isinstance(length, int) and isinstance(start, int) and isinstance(step, int)
+    ):
+        return None
+    first, last = sorted((start, start + step * (length - 1)))
+    return first, last
+
+
+def range_passes_int32(length: object, start: object, step: object) -> bool:
+    """Whether an index of the range is past Int32, the type of the backend's
+    coordinates. A range without literal bounds is taken to stay in Int32."""
+    bounds = _literal_bounds(length, start, step)
+    limits = torch.iinfo(torch.int32)
+    return bounds is not None and not (
+        limits.min <= bounds[0] and bounds[1] <= limits.max
+    )
+
+
+def range_is_exact_in(source: Node, dtype: torch.dtype) -> bool:
+    """Whether Int32 and ``dtype`` both hold every index of ``source``.
+
+    An atomic's loop counts over the range itself in Int32 and would lose a
+    cast that wraps or rounds an index.
+    """
+    length = source.args[0]
+    start = source.kwargs.get("start", 0)
+    step = source.kwargs.get("step", 1)
+    if range_passes_int32(length, start, step):
+        return False
+    if (bounds := _literal_bounds(length, start, step)) is None:
+        return dtype in (torch.int32, torch.int64)
+    first, last = bounds
+    if dtype is torch.bool:
+        return first >= 0 and last <= 1
+    if dtype.is_floating_point or dtype.is_complex:
+        # The integers up to this magnitude have no gaps.
+        limit = 2 / torch.finfo(dtype).eps
+        return -limit <= first and last <= limit
+    limits = torch.iinfo(dtype)
+    return limits.min <= first and last <= limits.max
+
+
+def _branch_results(cg: GenerateAST, call: Node, value: Node) -> Iterator[Node]:
+    """Results assigned in either arm or passed through from the outer scope."""
+    from ..device_ir import IfGraphInfo
+
+    true_id = call.args[1]
+    if not isinstance(true_id, int):
+        return
+    info = cg.get_graph(true_id)
+    if not isinstance(info, IfGraphInfo) or not info.branches_outputs:
+        return
+    for use in call.users:
+        if use.target is not operator.getitem or not isinstance(use.args[1], int):
+            continue
+        source = info.result_source(call, use.args[1])
+        if source is value:
+            yield use
+        elif isinstance(source, tuple):
+            graph_id, slot = source
+            branch = cg.get_graph(graph_id).graph
+            items = branch.find_nodes(op="output")[0].args[0]
+            if isinstance(items, (list, tuple)) and items[slot] is value:
+                yield use
+
+
+def _captured_range_users(cg: GenerateAST, call: Node, value: Node) -> Iterator[Node]:
+    """Uses of a captured value across a for loop or conditional."""
+    if call.target is _tracing_ops._if:
+        yield from _branch_results(cg, call, value)
+        children = ((1, 3), (2, 4))
+    elif _tracing_ops.is_for_loop_target(call.target):
+        children = ((0, 3),)
+    else:
+        return
+    for key, position in children:
+        graph_id, args = call.args[key], call.args[position]
+        if isinstance(graph_id, int) and isinstance(args, (tuple, list)):
+            inputs = cg.get_graph(graph_id).graph.find_nodes(op="placeholder")
+            for arg, param in zip(args, inputs, strict=False):
+                if arg is value:
+                    yield param
+
+
+def _range_uses(
+    cg: GenerateAST, source: Node, length: int
+) -> Iterator[tuple[Node, int, Node]]:
+    """Each ``(value, dim, user)`` where a user reads the range's axis.
+
+    A loop can compute a whole vector before the reduction sweep. Follow
+    its capture and result slots, including both arms of a branch. A scalar
+    subscript adds no axis, and a mask can carry the same lanes as an index.
+    """
+    from ..device_ir import control_flow_parent_entries
+
+    graphs = cg.codegen_graphs
+    by_graph = {g.graph: g for g in graphs}
+    parents = control_flow_parent_entries(graphs)
+
+    def returned(value: Node, output: Node) -> Iterator[Node]:
+        parent = parents.get(by_graph[value.graph].graph_id)
+        items = output.args[0]
+        if parent is None or not isinstance(items, (tuple, list)):
+            return
+        call, _ = parent
+        if call.target is _tracing_ops._if:
+            yield from _branch_results(cg, call, value)
+        elif _tracing_ops.is_for_loop_target(call.target):
+            for use in call.users:
+                if (
+                    use.target is operator.getitem
+                    and isinstance(use.args[1], int)
+                    and items[use.args[1]] is value
+                ):
+                    yield use
+
+    seen: set[_Slot] = set()
+    pending = [(source, 0)]
+    while pending:
+        value, dim = pending.pop()
+        if (value, dim) in seen:
+            continue
+        seen.add((value, dim))
+        for user in value.users:
+            if user.op == "output":
+                pending.extend((use, dim) for use in returned(value, user))
+                continue
+            if (
+                _tracing_ops.is_for_loop_target(user.target)
+                or user.target is _tracing_ops._if
+            ):
+                pending.extend(
+                    (use, dim) for use in _captured_range_users(cg, user, value)
+                )
+                continue
+            yield value, dim, user
+            if _reduced_block(value, dim, user) is not None:
+                continue
+            out = user.meta.get("val")
+            if isinstance(out, torch.Tensor):
+                for axis in _range_axes(value, dim, user):
+                    if (
+                        0 <= axis < out.ndim
+                        and CompileEnvironment.current().known_equal(
+                            out.size(axis), length
+                        )
+                    ):
+                        pending.append((user, axis))
+
+
+def _reduced_block(value: Node, dim: int, user: Node) -> int | None:
+    """The block of the reduction that ``user`` runs over ``dim``, if any."""
+    from ..inductor_lowering import ReductionLowering
+
+    lowering = user.meta.get("lowering")
+    tensor = value.meta.get("val")
+    if (
+        isinstance(lowering, ReductionLowering)
+        and isinstance(tensor, torch.Tensor)
+        # (the user's operation: a mean sums on an extra node)
+        and dim in lowering._get_reduction_dims(user.meta["orig_node"], tensor)
+    ):
+        return lowering.block_index
+    return None
+
+
+def cute_range_reaches_rolled_reduction(
+    cg: GenerateAST, source: Node, block_id: int, length: int
+) -> bool:
+    """Does this range feed the rolled axis, rather than a same-sized row?"""
+    from ..device_ir import ReductionLoopGraphInfo
+
+    rolled = {
+        info.graph
+        for info in cg.codegen_graphs
+        if isinstance(info, ReductionLoopGraphInfo)
+    }
+    return any(
+        user.graph in rolled and _reduced_block(value, dim, user) == block_id
+        for value, dim, user in _range_uses(cg, source, length)
+    )
+
+
+def cute_range_tile(cg: GenerateAST, source: Node, length: int) -> int | None:
+    """The tile that this range runs along, element by element, in an access.
+
+    A trace does not hold the literal length of a mask or of a stored value
+    against the tile's block size, so a range matched by its length alone can
+    take a reduction of the same length for the tile. ``None`` where the
+    range meets no tile.
+    """
+    env = CompileEnvironment.current()
+    blocks: set[int | None] = set()
+    for value, dim, user in _range_uses(cg, source, length):
+        if (reduced := _reduced_block(value, dim, user)) is not None:
+            blocks.add(reduced)
+        else:
+            blocks.update(_accessed_blocks(value, dim, user))
+    tiles = {b for b in blocks if b is not None and not env.block_sizes[b].reduction}
+    if not tiles:
+        return None
+    if len(blocks) > 1:
+        raise exc.BackendUnsupported(
+            "cute", "one hl.arange() along a tile and along another dimension"
+        )
+    return tiles.pop()
+
+
+def _accessed_blocks(value: Node, dim: int, user: Node) -> Iterator[int | None]:
+    """The block of each dim that ``value``'s ``dim`` meets in a load's mask or
+    in a store's index, value or mask (None: a dim that no block sizes)."""
+    env = CompileEnvironment.current()
+    region: Sequence[int | torch.SymInt]
+    if user.target is memory_ops.load:
+        operands, region = user.args[2:3], user.meta["val"].shape
+    elif user.target is memory_ops.store and isinstance(user.args[0], Node):
+        operands = user.args[2:4]
+        entries = cast("list[object]", user.args[1])
+        # A tensor index sizes its dims of the stored region itself.
+        if any(entry is value for entry in entries):
+            yield None
+        index = torch.fx.map_arg(user.args[1], lambda arg: arg.meta["val"])
+        region = SubscriptIndexing.compute_shape(
+            user.args[0].meta["val"], cast("list[object]", index)
+        )
+    else:
+        return
+    if value in operands:
+        axis = len(region) - value.meta["val"].ndim + dim
+        yield None if axis < 0 else env.get_block_id(region[axis])
 
 
 def _is_atomic_tensor_index_iota_user(source_node: Node, user: Node) -> bool:
@@ -53,56 +397,34 @@ def _is_atomic_tensor_index_iota_user(source_node: Node, user: Node) -> bool:
         isinstance(index_arg, (list, tuple))
         and len(index_arg) == 1
         and index_arg[0] is source_node
+        and all(arg is not source_node for arg in user.args[2:])
     )
 
 
 def cute_iota_has_atomic_tensor_index_only_users(
-    source_node: Node,
-    cg: GenerateAST,
-    *,
-    _visited: set[Node] | None = None,
+    source_node: Node, cg: GenerateAST
 ) -> bool:
-    from ..device_ir import ForLoopGraphInfo
-
-    visited = set() if _visited is None else _visited
-    if source_node in visited:
-        return False
-    visited.add(source_node)
-
-    users = list(source_node.users)
-    if len(users) != 1:
-        return False
-    (user,) = users
-    if _is_atomic_tensor_index_iota_user(source_node, user):
-        return True
-    if (
-        user.op != "call_function"
-        or not _tracing_ops.is_for_loop_target(user.target)
-        or not user.args
-        or not isinstance(user.args[0], int)
-    ):
-        return False
-
-    graph_info = cg.get_graph(user.args[0])
-    if not isinstance(graph_info, ForLoopGraphInfo):
-        return False
-
-    matched_placeholders = [
-        placeholder
-        for placeholder, outer_node in zip(
-            graph_info.graph.find_nodes(op="placeholder"),
-            graph_info.node_args,
-            strict=True,
-        )
-        if outer_node is source_node
-    ]
-    if len(matched_placeholders) != 1:
-        return False
-    return cute_iota_has_atomic_tensor_index_only_users(
-        matched_placeholders[0],
-        cg,
-        _visited=visited,
-    )
+    """The atomics enumerate the bare range themselves, even across captures."""
+    seen: set[Node] = set()
+    pending = [source_node]
+    found = False
+    while pending:
+        value = pending.pop()
+        if value in seen:
+            continue
+        seen.add(value)
+        if not range_is_exact_in(source_node, value.meta["val"].dtype):
+            return False
+        for user in value.users:
+            if _is_atomic_tensor_index_iota_user(value, user):
+                found = True
+            elif user.target in ATOMIC_RANGE_COPIES:
+                pending.append(user)
+            elif captures := list(_captured_range_users(cg, user, value)):
+                pending.extend(captures)
+            else:
+                return False
+    return found
 
 
 # Per-thread pointwise / reshape ops that keep each thread's scalar element in
@@ -708,47 +1030,8 @@ class FreeArangeLanes:
         source_value = source.meta.get("val")
         if not isinstance(source_value, torch.Tensor):
             return False
-        pairs: list[tuple[int, int]] = []
-        if target is view_ops.subscript:
-            entries = node.args[1]
-            if not isinstance(entries, (list, tuple)):
-                return False
-            source_dim = output_dim = 0
-            for entry in entries:
-                if entry is None:
-                    output_dim += 1
-                elif isinstance(entry, slice) and entry == slice(None):
-                    pairs.append((source_dim, output_dim))
-                    source_dim += 1
-                    output_dim += 1
-                else:
-                    return False
-            pairs.extend(
-                (source_dim + i, output_dim + i)
-                for i in range(source_value.ndim - source_dim)
-            )
-        elif target is torch.ops.aten.permute.default:
-            dims = node.args[1]
-            assert isinstance(dims, (list, tuple))
-            pairs = []
-            for output_dim, dim in enumerate(dims):
-                assert isinstance(dim, int)
-                pairs.append((dim % source_value.ndim, output_dim))
-        elif target is torch.ops.aten.unsqueeze.default:
-            new_dim = node.args[1]
-            assert isinstance(new_dim, int)
-            new_dim %= value.ndim
-            pairs = [
-                (source_dim, source_dim + (source_dim >= new_dim))
-                for source_dim in range(source_value.ndim)
-            ]
-        elif target is torch.ops.aten.expand.default:
-            offset = value.ndim - source_value.ndim
-            pairs = [
-                (source_dim, source_dim + offset)
-                for source_dim in range(source_value.ndim)
-            ]
-        else:
+        pairs = _view_axes(node, source_value, value)
+        if pairs is None:
             return False
         for source_dim, output_dim in pairs:
             source_slot = (source, source_dim - source_value.ndim)
