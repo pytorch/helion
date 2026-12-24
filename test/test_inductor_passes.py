@@ -48,6 +48,7 @@ from torch.utils import _pytree as pytree
 from helion._compat import requires_torch_version
 from helion._compiler import backend_registry
 from helion._compiler import inductor_lowering_extra
+from helion._compiler import online_reduction
 from helion._compiler.cute import inductor_plan
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
@@ -188,19 +189,23 @@ class TestSourceHash(TestCase):
         }
         self.assertLessEqual(expected, hashed)
 
-    def test_covers_shared_division_lowering(self):
-        # The FX graph cache must miss when a change to the shared floor
-        # algorithm changes the generated kernel, e.g. the cast before floor.
-        shared = pathlib.Path(inductor_lowering_extra.__file__)
+    def test_covers_shared_lowering_rules(self):
+        # A new cast before floor or a change to the accepted shift in
+        # exp(x - peak) can change a kernel without editing helion.inductor.
         read_bytes = pathlib.Path.read_bytes
+        for module in (inductor_lowering_extra, online_reduction):
+            shared = pathlib.Path(module.__file__)
 
-        def changed(path):
-            return read_bytes(path) + (b"# changed" if path == shared else b"")
+            def changed(path, shared=shared):
+                return read_bytes(path) + (b"# changed" if path == shared else b"")
 
-        with patch.object(pathlib.Path, "read_bytes", changed):
-            self.assertNotEqual(
-                helion_config._hash_sources(), helion_config._source_hash
-            )
+            with (
+                self.subTest(module=module),
+                patch.object(pathlib.Path, "read_bytes", changed),
+            ):
+                self.assertNotEqual(
+                    helion_config._hash_sources(), helion_config._source_hash
+                )
 
     def test_covers_backend_rules(self):
         # So does a change to any registered backend's matmul rules
@@ -2209,6 +2214,203 @@ class TestMatmulReduction(TestCase):
     @staticmethod
     def matrices(m=4096, n=1024, k=512, dtype=torch.bfloat16):
         return cuda_tensor(m, k, dtype=dtype), cuda_tensor(k, n, dtype=dtype)
+
+    @staticmethod
+    def aligned_matrices(m=8192, n=32768, k=1024):
+        a = cuda_tensor(m, k, dtype=torch.bfloat16)
+        b = cuda_tensor(n, k, dtype=torch.bfloat16)
+        return a, b.mT
+
+    def test_shifted_sum_and_max_share_partials(self):
+        def fn(a, b):
+            y = a @ b
+            values = y.float()
+            peak = values.amax(1, keepdim=True)
+            offset = torch.where(torch.isinf(peak), 0.0, peak)
+            total = (values - offset).exp().sum(1)
+            return y, torch.sqrt(total) + peak[:, 0]
+
+        dot, fold = helion_sources(fn, *self.aligned_matrices())
+        self.assertIn("return peaks, sums", dot)
+        self.assertIn("hl.register_block_size(32768)", dot)
+        self.assertEqual(dot.count(".to(torch.bfloat16)"), 1)
+        self.assertIn("torch.sqrt(", fold)
+        self.assertIn("torch.isinf(high)", fold)
+
+    def test_shifted_sum_native_and_base_two(self):
+        def direct(a, b):
+            y = (a @ b).float()
+            h = y.amax(1, keepdim=True)
+            return (y - h).exp().sum(1, keepdim=True).sqrt() + h
+
+        def base_two(a, b):
+            y = (a @ b).float()
+            h = y.amax(1, keepdim=True)
+            return (y - h).exp2().sum(1, keepdim=True).sqrt() + h
+
+        for fn, op in ((direct, "torch.exp("), (base_two, "torch.exp2(")):
+            with self.subTest(fn=fn):
+                dot, fold = helion_sources(fn, *self.aligned_matrices())
+                self.assertIn("return peaks, sums", dot)
+                self.assertIn(op, dot)
+                self.assertIn(op, fold)
+                self.assertIn('float("nan")', fold)
+                self.assertIn("torch.sqrt(", fold)
+
+    def test_shifted_sum_domain(self):
+        def fn(a, b):
+            return torch.logsumexp((a @ b).float(), 1)
+
+        for m, n, k, fused in (
+            (1024, 4096, 1024, False),
+            (8192, 2048, 1024, True),
+            (32768, 512, 1024, True),
+            (65536, 256, 1024, False),
+            (4096, 4096, 128, False),
+            (4096, 8192, 192, False),
+            (8192, 8192, 192, True),
+            (4096, 8192, 256, False),
+            (8192, 8192, 256, True),
+            (4096, 4096, 512, True),
+            (4096, 4096, 1024, True),
+            (1024, 16384, 1024, True),
+        ):
+            with self.subTest(m=m, n=n, k=k):
+                code = helion_output_code(fn, *self.aligned_matrices(m, n, k))
+                self.assertEqual("return peaks, sums" in code, fused)
+
+    def test_shifted_sum_indexed_read(self):
+        def read(a, b, labels):
+            y = a @ b
+            return torch.logsumexp(y.float(), 1) - y.gather(1, labels[:, None])[:, 0]
+
+        def returned(a, b, labels):
+            y = a @ b
+            return y, torch.logsumexp(y.float(), 1) - y.gather(1, labels[:, None])[:, 0]
+
+        def wrapped(a, b, labels):
+            y = a @ b
+            chosen = torch.take_along_dim(y.float(), labels[:, None], 1)
+            return torch.logsumexp(y.float(), 1) - chosen[:, 0]
+
+        def advanced(a, b, labels):
+            y = a @ b
+            rows = torch.arange(a.shape[0], device=a.device)
+            return torch.logsumexp(y.float(), 1) - y[rows, labels]
+
+        a, b = self.aligned_matrices()
+        labels = cuda_tensor(8192, dtype=torch.int64)
+        for fn in (read, returned, wrapped, advanced):
+            with self.subTest(fn=fn):
+                code = helion_output_code(
+                    fn, a, b, labels, assert_indirect_indexing=False, nan_asserts=True
+                )
+                self.assertNotIn("buf0_partials.isnan()", code)
+                self.assertIn("return peaks, sums", code)
+                self.assertEqual(
+                    "return peaks, sums, selected" in code, fn is not returned
+                )
+                self.assertEqual("out0[tile_y, tile_x]" in code, fn is returned)
+                self.assertEqual("torch.remainder(" in code, fn in (wrapped, advanced))
+                self.assertLess(
+                    code.rindex("buf0_partials["), code.rindex("del arg2_1")
+                )
+                self.assertNotIn("buf1 = empty_strided_cuda", code)
+
+    def test_shifted_sum_rejected_index_restores_dependencies(self):
+        from torch._inductor.choices import InductorChoices
+        from torch._inductor.scheduler import Scheduler
+
+        def fn(a, b, labels):
+            y = a @ b
+            return torch.logsumexp(y.float(), 1) - y.gather(1, labels[:, None])[:, 0]
+
+        original = Scheduler.can_fuse
+        default = InductorChoices.can_fuse
+        trials = []
+
+        def refuse_dot(scheduler, producer, reader, score):
+            if producer.is_native_matmul():
+                return False
+            return default(scheduler, producer, reader, score)
+
+        def try_pair(scheduler, producer, reader, *args, **kwargs):
+            before = set(reader.unmet_dependencies)
+            result = original(scheduler, producer, reader, *args, **kwargs)
+            if producer.is_native_matmul() and len(reader.get_nodes()) == 3:
+                trials.append((before, set(reader.unmet_dependencies)))
+            return result
+
+        labels = cuda_tensor(8192, dtype=torch.int64)
+        with (
+            patch.object(Scheduler, "can_fuse", try_pair),
+            patch.object(InductorChoices, "can_fuse", staticmethod(refuse_dot)),
+        ):
+            code = helion_output_code(
+                fn, *self.aligned_matrices(), labels, assert_indirect_indexing=False
+            )
+        self.assertNotIn("return peaks", code)
+        self.assertTrue(trials)
+        for before, after in trials:
+            self.assertEqual(before, after)
+
+    def test_shifted_sum_requires_compatible_consumers(self):
+        def scaled(a, b):
+            y = (a @ b).float()
+            h = y.amax(1, keepdim=True)
+            return (y - torch.where(torch.isinf(h), 0.0, h) * 2).exp().sum(1).log()
+
+        def rounded(a, b):
+            y = (a @ b).float()
+            h = y.amax(1, keepdim=True)
+            part = (y - torch.where(torch.isinf(h), 0.0, h)).exp().half()
+            return part.float().sum(1).log()
+
+        def reused(a, b):
+            y = a @ b
+            return torch.logsumexp(y.float(), 1), y.sin()
+
+        def plain(a, b):
+            return torch.logsumexp((a @ b).float(), 1)
+
+        def shifted(a, b):
+            y = (a @ b).float()
+            peak = y.amax(1, keepdim=True)
+            offset = torch.where(torch.isinf(peak), 1.0, peak)
+            return (y - offset).exp().sum(1).sqrt() + peak[:, 0]
+
+        def finite_peak(a, b):
+            y = (a @ b).float()
+            peak = y.amax(1, keepdim=True)
+            offset = torch.where(peak.abs() == 3.0, 0.0, peak)
+            return (y - offset).exp().sum(1) + peak[:, 0]
+
+        def strided(a, b, labels):
+            y = a @ b
+            return torch.logsumexp(y.float(), 1) - y.gather(1, labels[::2, None])[:, 0]
+
+        def narrower(a, b, labels):
+            y = a @ b
+            # For label 129, remainder(label, y.size(1)) would select
+            # column 129 instead of column 1.
+            idx = labels[:, None] % 128
+            return torch.logsumexp(y.float(), 1) - y.gather(1, idx)[:, 0]
+
+        for fn, m in ((strided, 16384), (narrower, 8192)):
+            with self.subTest(fn=fn):
+                labels = cuda_tensor(m, dtype=torch.int64)
+                code = helion_output_code(
+                    fn, *self.aligned_matrices(), labels, assert_indirect_indexing=False
+                )
+                self.assertNotIn("return peaks", code)
+        for fn in (scaled, rounded, reused, shifted, finite_peak):
+            with self.subTest(fn=fn):
+                code = helion_output_code(fn, *self.aligned_matrices())
+                self.assertNotIn("return peaks", code)
+        for m, n in ((128, 4096), (2048, 256), (2048, 4095)):
+            with self.subTest(m=m, n=n):
+                code = helion_output_code(plain, *self.aligned_matrices(m, n))
+                self.assertNotIn("return peaks", code)
 
     def test_matmul_mixed_sums(self):
         def fn(a, b, x):

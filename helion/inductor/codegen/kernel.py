@@ -88,6 +88,8 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
     from torch._inductor.ops_handler import ReductionType
 
+    from ..online_reduction import OnlineReduction
+
 
 # A tile name per dim, or 1 for a broadcast dim.
 TileShape = tuple[str | int, ...]
@@ -410,6 +412,7 @@ class MatmulReduction:
     axis: str
     persistent: bool
     batched: bool = False
+    online: OnlineReduction | None = None
 
     @property
     def partials(self) -> str:
@@ -419,6 +422,10 @@ class MatmulReduction:
     @property
     def workspace(self) -> str:
         return f"ws_{self.axis}" if self.batched else "ws"
+
+    @property
+    def workspaces(self) -> tuple[str, ...]:
+        return self.online.partials if self.online is not None else (self.workspace,)
 
     @property
     def function(self) -> str:
@@ -3146,6 +3153,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # The [partials, splits, r] workspace of the partials of the
             # reduction over x (codegen_split_x()).
             params.append("ws")
+        if self.fold is not None and self.fold.online is not None:
+            params.extend(self.fold.online.partials)
         signature = ", ".join(f"{name}: torch.Tensor" for name in params)
         result = "None" if not self.workspaces else "torch.Tensor"
         if len(self.workspaces) > 1:
@@ -3181,7 +3190,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return {
                 f"ws{i}": axis for i, (axis, _) in enumerate(self.mixed_sums.values())
             }
-        return {e.workspace: e.axis for e in self.partial_buffers}
+        return {name: e.axis for e in self.partial_buffers for name in e.workspaces}
 
     @property
     def partial_names(self) -> str:
@@ -3238,10 +3247,35 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             sizes += f", block_size=[{blocks}]"
         code.writeline(f"for {tiles} in hl.tile({sizes}):")
         with code.indent():
+            if self.fold is not None and self.fold.online is not None:
+                self.codegen_online_fold(code, self.fold.online)
             self.codegen_rdim(code, self.rdim_tile())
             code.splice(self.body)
         if self.workspaces:
             code.writeline("return " + ", ".join(self.workspaces))
+
+    @staticmethod
+    def codegen_online_fold(code: IndentedBuffer, online: OnlineReduction) -> None:
+        # Keep the original pointwise node after the two reductions. If
+        # its shift is zero for infinite peaks, a row of -inf contributes
+        # zero, a row with +inf contributes +inf. A -inf tile on a row
+        # with peak -9984 must not evaluate 0 * exp(9984).
+        code.writelines(
+            [
+                "high = peaks[tile_x, :]",
+                "part = sums[tile_x, :]",
+                "peak = torch.amax(high, 1)",
+                "offset = torch.where(torch.isinf(peak), 0.0, peak)",
+                "part = torch.where(torch.isinf(high), 0.0, part)",
+                "high = torch.where(torch.isinf(high), offset[:, None], high)",
+                f"scaled = torch.sum(part * torch.{online.exponential}(high - offset[:, None]), 1)",
+                'total = torch.where(peak == float("inf"), peak, scaled)'
+                if online.guarded
+                else 'total = torch.where(torch.isinf(peak), float("nan"), scaled)',
+            ]
+        )
+        if online.column is not None:
+            code.writeline("picked = torch.amax(selected[tile_x, :], 1)")
 
     def runs_unroll(self) -> bool:
         """Whether unroll_runs() unrolls the kernel's runs, once a probe has
@@ -3543,7 +3577,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         #     fold(buf0_partials, buf1)
         # A nan check of buf0 would read the full product, which may
         # never have been allocated.
-        if self.fold is not None and self.fold.source == name:
+        if (
+            self.fold is not None
+            and self.fold.online is None
+            and self.fold.source == name
+        ):
             # [batch, rows, partial_columns] has one contiguous outer
             # row space. The column workspace [batch, partial_rows, columns]
             # instead has its partials between the retained dimensions.
@@ -3553,7 +3591,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return name
 
     def call_args(self) -> list[str]:
-        return [self.argument_name(param.reference) for param in self.kernel_params()]
+        args = [self.argument_name(param.reference) for param in self.kernel_params()]
+        if self.fold is not None and self.fold.online is not None:
+            args.extend(
+                f"{self.fold.partials}[{i}]"
+                for i, _ in enumerate(self.fold.online.partials)
+            )
+        return args
 
     def codegen_nan_check(self) -> None:
         # Check each buffer, as Triton does, not call_args(): a flat operand is
@@ -3662,7 +3706,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if name in self.outer_stores:
             return self.outer_stores[name]
         buffer = V.graph.get_buffer(name)
-        if self.fold is not None and self.fold.source == name:
+        if self.fold is not None and self.fold.online is not None:
+            values = {
+                self.fold.output.get_name(): "peak",
+                self.fold.online.total: "total",
+            }
+            if self.fold.online.column is not None:
+                values[self.fold.source] = "picked"
+            if name in values:
+                return self.cse.generate(
+                    self.loads,
+                    values[name],
+                    dtype=torch.float32,
+                    shape=self.value_shape(["x"]),
+                )
+        elif self.fold is not None and self.fold.source == name:
             arg = self.tensor_arg(buffer)
             subscript = ", ".join(
                 self.coordinate(TILE_NAMES[axis]) for axis in self.axes
@@ -3925,6 +3983,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         rounded: CSEVariable,
         dtype: torch.dtype,
     ) -> None:
+        if epilogue.online is not None:
+            code.writeline(f"peak = torch.amax({rounded}, 1)")
+            code.writeline("peaks[tile_y, tile_x.id] = peak")
+            code.writeline(
+                f"sums[tile_y, tile_x.id] = torch.sum(torch.{epilogue.online.exponential}({rounded} - peak[:, None]), 1)"
+            )
+            if epilogue.online.column is not None:
+                labels = self.tensor_arg(V.graph.get_buffer(epilogue.online.column))
+                column = f"{labels.ref}[tile_y]"
+                if epilogue.online.wrap:
+                    column = f"torch.remainder({column}, {self.extents['x']})"
+                # Exactly one lane owns the gather. Keep its value through
+                # both maxima, using -inf for all other lanes and tiles.
+                # sum(where(hit, value, 0.0)) loses the sign of -0.0, so
+                # reciprocal(gather(...)) would produce +inf instead of -inf.
+                code.writeline(f"hit = tile_x.index[None, :] == {column}[:, None]")
+                code.writeline(
+                    f'selected[tile_y, tile_x.id] = torch.amax(torch.where(hit, {rounded}, float("-inf")), 1)'
+                )
+            return
         if epilogue.per_cta:
             code.writeline("parts = tile_y.block_size // 128")
             code.writeline(

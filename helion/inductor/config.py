@@ -16,6 +16,7 @@ from torch._environment import is_fbcode
 from torch.utils._config_module import install_config_module
 
 from .._compiler import inductor_lowering_extra
+from .._compiler import online_reduction
 from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import list_backends
 from ..runtime.settings import _env_get_literal
@@ -82,10 +83,11 @@ def _source_files() -> list[pathlib.Path]:
 
 
 def _hash_sources() -> str:
-    """The modules of helion.inductor, the shared division lowerings and
+    """The modules of helion.inductor, shared lowering and reduction rules and
     every registered backend's matmul rules (Backend.inductor_rules_key())."""
     digest = hashlib.sha256(b"".join(path.read_bytes() for path in _source_files()))
     digest.update(pathlib.Path(inductor_lowering_extra.__file__).read_bytes())
+    digest.update(pathlib.Path(online_reduction.__file__).read_bytes())
     for name in sorted(list_backends()):
         digest.update(get_backend(name).inductor_rules_key().encode())
     return digest.hexdigest()

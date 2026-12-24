@@ -544,12 +544,26 @@ class HelionScheduling(SIMDScheduling):
                     for node in rows
                 ):
                     return sympy_product(sizes[:2]), int(sizes[2]), first
-        return SIMDScheduling._native_matmul_row_split(nodes)
+        split = SIMDScheduling._native_matmul_row_split(nodes)
+        # Inductor recognizes max and sum as row nodes individually.
+        # Its online_softmax_reduce pair also belongs in the row fold.
+        if (
+            split is not None
+            and split[2] > 1
+            and HelionChoices.matmul_online_reduction(nodes) is not None
+        ):
+            return split[0], split[1], 1
+        return split
 
     def _native_matmul_row_epilogue_can_fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         nodes = node1.get_nodes()
+        if (
+            HelionChoices.matmul_online_reduction([*nodes, *node2.get_nodes()])
+            is not None
+        ):
+            return True
         if not isinstance(node2, SchedulerNode) and not (
             is_native_matmul(nodes[0]) and len(nodes[0].get_ranges()[0]) == 3
         ):
@@ -577,6 +591,11 @@ class HelionScheduling(SIMDScheduling):
                 )
             return tuple(partials)
         row = nodes[-1]
+        if (online := HelionChoices.matmul_online_reduction(nodes)) is not None:
+            maximum = nodes[1].node
+            assert isinstance(maximum, ComputedBuffer)
+            (source,) = dot.get_buffer_names()
+            return (MatmulReduction(source, maximum, "x", False, online=online),)
         (product,) = row.read_writes.reads
         assert isinstance(row.node, ComputedBuffer)
         (_, width), _ = dot.get_ranges()
@@ -597,7 +616,11 @@ class HelionScheduling(SIMDScheduling):
         # the fold before finalizing the dot as that can remove its input
         # from the scheduler's live buffers.
         folds = []
-        trailing = [] if nodes[-1].is_reduction() else nodes[-1:]
+        trailing = (
+            nodes[-1:]
+            if not nodes[-1].is_reduction() and epilogues[0].online is None
+            else []
+        )
         rows = nodes[: len(nodes) - len(trailing)][-len(epilogues) :]
         for row, epilogue in zip(rows, epilogues, strict=True):
             features = self._kernel_features_from_nodes([row, *trailing])
@@ -623,10 +646,29 @@ class HelionScheduling(SIMDScheduling):
                 source = fold.codegen_kernel()
                 fold.kernel_name = self.define_kernel(source, schedule, fold)
                 self._launch_kernel_and_cleanup(
-                    fold, [row, *trailing], free_buffers=False
+                    fold, [row, *trailing], free_buffers=epilogue.online is not None
                 )
             V.graph.wrapper_code.writeline(f"del {epilogue.partials}")
         return kernel
+
+    def _launch_kernel_and_cleanup(
+        self,
+        kernel: SIMDKernel[Any] | MultiKernel,
+        base_scheduler_nodes: list[BaseSchedulerNode],
+        *,
+        free_buffers: bool = True,
+    ) -> None:
+        # A fold of two statistics also executes the original pointwise
+        # node. Its labels and other row inputs must live through that call.
+        if (
+            isinstance(kernel, HelionKernel)
+            and kernel.epilogues
+            and kernel.epilogues[0].online is not None
+        ):
+            free_buffers = False
+        super()._launch_kernel_and_cleanup(
+            kernel, base_scheduler_nodes, free_buffers=free_buffers
+        )
 
     def _codegen_native_matmul_row_epilogue_with_kernel(
         self,
@@ -638,8 +680,11 @@ class HelionScheduling(SIMDScheduling):
     ) -> None:
         assert kernel.epilogues
         with kernel:
-            for epilogue in kernel.epilogues:
-                kernel.store_buffer_names.add(epilogue.output.get_name())
+            kernel.store_buffer_names.update(
+                name
+                for node in nodes[first_row_node:]
+                for name in node.get_buffer_names()
+            )
             self._codegen_node_schedule_body(kernel.features.node_schedule, kernel)
             kernel.codegen_body()
 

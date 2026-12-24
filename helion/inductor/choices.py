@@ -69,6 +69,8 @@ from .codegen.kernel import rereads_rdim
 from .codegen.kernel import short_matmul_rows
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
+from .online_reduction import OnlineReduction
+from .online_reduction import online_reduction
 from .row_fusion import fuse_group
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_REDUCTION
@@ -2782,7 +2784,14 @@ class HelionChoices(InductorChoices):
         return True
 
     @staticmethod
-    def matmul_reduction_pays(free: int, r: int, k: int, device: torch.device) -> bool:
+    def matmul_reduction_pays(
+        free: int,
+        r: int,
+        k: int,
+        device: torch.device,
+        *,
+        min_area_per_sm: int = 128 * 128,
+    ) -> bool:
         """The fold needs enough work for a second launch. A full row
         needs enough independent work to compensate for losing split K.
         """
@@ -2796,9 +2805,9 @@ class HelionChoices(InductorChoices):
             if k > 1024:
                 return free >= 2 * k
             return k <= 512 or free >= k or (r <= 64 and 2 * free >= k)
-        # The fold costs another launch. Look for enough useful work
-        # to keep all SMs busy with roughly one 128 x 128 dot per SM.
-        return r >= 256 and free * r >= props.multi_processor_count * 128 * 128
+        # The fold costs another launch. Estimate work per SM in output
+        # elements. The tuner chooses the tile.
+        return r >= 256 and free * r >= props.multi_processor_count * min_area_per_sm
 
     @staticmethod
     def defer_matmul_reduction_split(r: int, free: int, device: torch.device) -> bool:
@@ -3050,6 +3059,98 @@ class HelionChoices(InductorChoices):
             ):
                 return False
         return True
+
+    @staticmethod
+    def matmul_online_reduction(
+        nodes: Sequence[BaseSchedulerNode],
+    ) -> OnlineReduction | None:
+        # Wait for all the consumers of the row to be in a single group.
+        # A single partial sum cannot be combined until its shift is known.
+        if (
+            len(nodes) != 4
+            or config.backend != "cute"
+            or inductor_config.cuda_backend != "helion"
+            or not is_native_matmul(nodes[0])
+            or any(
+                not isinstance(sn, SchedulerNode) or sn.has_aliasing_or_mutation()
+                for sn in nodes
+            )
+        ):
+            return None
+        dot, peak, total, finish = cast("Sequence[SchedulerNode]", nodes)
+        if not isinstance(dot.node, ComputedBuffer) or not isinstance(
+            finish.node, ComputedBuffer
+        ):
+            return None
+        sizes, reduction = dot.get_ranges()
+        if (
+            len(sizes) != 2
+            or len(reduction) != 1
+            or not all(isinstance(d, sympy.Integer) for d in (*sizes, *reduction))
+        ):
+            return None
+        m, n = map(int, sizes)
+        k = int(reduction[0])
+        source = dot.node.get_name()
+        group = OrderedSet(sn.get_name() for sn in nodes)
+        if not isinstance(peak.node, ComputedBuffer):
+            return None
+        native = peak.node.get_reduction_type() == "online_softmax_reduce"
+        kinds = ("online_softmax_reduce",) * 2 if native else ("max", "sum")
+        total_reads = dot.read_writes.writes
+        if not native:
+            total_reads = total_reads | peak.read_writes.writes
+        # Lowering can represent a @ b as (b.T @ a.T).T. The same
+        # swap_dot_inputs used for a row sum restores the dense row.
+        rows_on_x = any(rows for rows, _ in dot_layouts(dot))
+        layout = dot.node.get_layout()
+        if (
+            dot.node.get_dtype() not in (torch.float16, torch.bfloat16)
+            or dot.node.get_size() != list(sizes[::-1] if rows_on_x else sizes)
+            or not (layout.is_transposed() if rows_on_x else layout.is_contiguous())
+            # A short dot cannot hide two reductions and a partial
+            # store. At [8192, 32768] and K=128 on GB300, writing both
+            # statistics took 179 us versus 167 us reading the product.
+            or k <= 128
+            or n < 2 * 256
+            or n % 256
+            or m % 256
+            # For a few K tiles, require more independent work to
+            # amortize that store. At K=192, N=8192, returning partials
+            # took 30 vs 26 us at M=4096, but 55 vs 58 us at M=8192.
+            or not HelionChoices.matmul_reduction_pays(
+                m,
+                n,
+                k,
+                dot.node.get_device_or_error(),
+                min_area_per_sm=256 * 256 * (4 if k <= 256 else 1),
+            )
+            or not HelionChoices.matrix_operands(dot.node, dot._body)
+            or peak.read_writes.reads != dot.read_writes.writes
+            or total.read_writes.reads != total_reads
+            or any(
+                not isinstance(sn.node, ComputedBuffer)
+                or sn.node.get_reduction_type() != kind
+                or tuple(map(tuple, sn.get_ranges())) != ((m,), (n,))
+                or sn.node.get_dtype() != torch.float32
+                or not dot.scheduler.can_buffer_be_removed_through_fusion(
+                    sn.node.get_name(), group
+                )
+                for sn, kind in zip((peak, total), kinds, strict=True)
+            )
+            or not isinstance(finish.node.data, Pointwise)
+            or tuple(map(tuple, finish.get_ranges())) != ((m,), ())
+            or finish._body.subblocks
+            or not total.read_writes.writes <= finish.read_writes.reads
+            or any(
+                isinstance(user.node, BaseSchedulerNode)
+                and user.node.get_name() not in group
+                for out in dot.get_outputs()
+                for user in out.users
+            )
+        ):
+            return None
+        return online_reduction(source, peak, total, finish, n)
 
     @staticmethod
     def direct_matmul_reduction(row: SchedulerNode) -> bool:
@@ -3587,10 +3688,17 @@ class HelionChoices(InductorChoices):
         result directly, a fold uses just its partials."""
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
-            and HelionChoices.matmul_reduction(group.get_nodes())
             and (
-                group is node2
-                or not HelionChoices.matmul_reduction([*group.get_nodes(), node2])
+                HelionChoices.matmul_online_reduction(group.get_nodes()) is not None
+                or (
+                    HelionChoices.matmul_reduction(group.get_nodes())
+                    and (
+                        group is node2
+                        or not HelionChoices.matmul_reduction(
+                            [*group.get_nodes(), node2]
+                        )
+                    )
+                )
             )
             for group in (node1, node2)
         ):
@@ -3601,6 +3709,25 @@ class HelionChoices(InductorChoices):
             and (device := node1.get_device()) is not None
             and device.type == "cuda"
         ):
+            if (
+                is_native_matmul(node1)
+                and isinstance(node2, FusedSchedulerNode)
+                and HelionChoices.matmul_online_reduction([node1, *node2.get_nodes()])
+                is not None
+            ):
+                # The two reductions already cover every column of this
+                # very row. Its indexed read needs no other producer. Keep
+                # the ordinary matched dependency for vertical legality.
+                redundant = OrderedSet(
+                    dep
+                    for dep in node2.unmet_dependencies
+                    if isinstance(dep, MemoryDep)
+                    and dep.name in node1.get_buffer_names()
+                    and dep not in node1.read_writes.writes
+                )
+                if redundant:
+                    node1._before_loop_state_mutation()
+                    node2.unmet_dependencies = node2.unmet_dependencies - redundant
             if projected_operand(node2):
                 return False
             if projected_operand(node1):

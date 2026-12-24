@@ -2359,6 +2359,63 @@ class TestInductorCute(InductorBackendTestCase):
 
     @pytest.mark.slow
     @needs_native_matmul
+    def test_matmul_online_reduction(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b, t):
+            y = (a @ b).float()
+            selected = torch.take_along_dim(y, t[:, None], 1)[:, 0]
+            return torch.logsumexp(y, 1) - selected
+
+        n = 4096
+        # All schedules must round the BF16 product before selecting
+        # the target. A full grid with enough K work can also produce
+        # partial statistics in the dot kernel.
+        for m, k, fused in ((256, 1024, False), (4096, 128, False), (4096, 1024, True)):
+            with self.subTest(m=m, k=k), config.patch(assert_indirect_indexing=False):
+                b = torch.zeros((n, k), dtype=torch.bfloat16, device=DEVICE)
+                b[:, 0] = 1
+                b[::2, 1] = 1 / 128
+                b[1::2, 1] = 3 / 128
+                a = b.new_zeros((m, k))
+                a[:, 0] = 1
+                a[:, 1] = 0.5
+                t = torch.arange(m, device=DEVICE) % n
+                dot, fold = self.compile(
+                    fn, a, b.mT, t, expected=fn(a, b.mT, t), backend="cute", tol=3e-5
+                )
+                self.assertEqual("return peaks, sums, selected" in dot, fused)
+                if fused:
+                    self.assertIn("torch.isinf(high)", fold)
+
+        def reciprocal(a, b, labels):
+            y = a @ b
+            chosen = y.gather(1, labels[:, None])[:, 0]
+            return torch.logsumexp(y.float(), 1) - chosen.float().reciprocal()
+
+        # The FP16 products round to opposite signed zeros. Pick from
+        # alternating columns across all tiles so both reductions have
+        # to preserve the sign for the reciprocal.
+        a = torch.zeros((n, 1024), dtype=torch.float16, device=DEVICE)
+        a[:, 0] = 2**-14
+        b = a.clone()
+        b[::2, 0] = -(2**-14)
+        labels = torch.arange(n, device=DEVICE)
+        with config.patch(assert_indirect_indexing=False):
+            dot, _ = self.compile(
+                reciprocal,
+                a,
+                b.mT,
+                labels,
+                expected=reciprocal(a, b.mT, labels),
+                backend="cute",
+                tol=0,
+            )
+        self.assertIn("return peaks, sums, selected", dot)
+
+    @pytest.mark.slow
+    @needs_native_matmul
     def test_matmul_returned_cast_and_sum(self):
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.skipTest("requires Blackwell matrix reduction scheduling")
