@@ -13918,7 +13918,7 @@ class TestMetalRowReductionHeuristic(unittest.TestCase):
             (
                 row_pass_jsd,
                 (lq.float(), lp.float()),
-                (jsd_rows.sum().float(), (kl_q_m.sum(-1) / 37).float()),
+                (jsd_rows.sum().float(), (kl_q_m / 37).float()),
             ),
             (row_pass_kl_div, (pred.float(), target.float()), kl_div.float()),
             (row_pass_sq_err_sum, (x, y), sq_err.float()),
