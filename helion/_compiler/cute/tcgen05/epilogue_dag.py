@@ -42,6 +42,7 @@ from ....language import view_ops
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
+from ...online_reduction import shifted_exponential
 from .fixed_n import analyze_fixed_n_rhs
 from .fixed_n import find_interleaved_partner_root_output
 from .fixed_n import is_zero_init_full
@@ -984,34 +985,10 @@ def detect_online_lse_pairs(
     for j, r in enumerate(reductions):
         if r.op != "sum" or r.scope != "row":
             continue
-        exp_node = _unwrap_views(r.input_node)
-        if exp_node.op != "call_function":
+        shifted = shifted_exponential(r.input_node, unwrap_views=_unwrap_views)
+        if shifted is None:
             continue
-        uses_exp2 = exp_node.target is torch.ops.aten.exp2.default
-        if not uses_exp2 and exp_node.target is not torch.ops.aten.exp.default:
-            continue
-        if not exp_node.args or not isinstance(exp_node.args[0], Node):
-            continue
-        sub_node = _unwrap_views(exp_node.args[0])
-        if (
-            sub_node.op != "call_function"
-            or sub_node.target is not torch.ops.aten.sub.Tensor
-            or sub_node.kwargs
-            or len(sub_node.args) < 2
-            or not isinstance(sub_node.args[0], Node)
-            or not isinstance(sub_node.args[1], Node)
-        ):
-            continue
-        # The online update computes exp(x - running_max) in FP32. In
-        # exp(v - v.amax(1)[:, None]).sum(1, dtype=torch.float32) with
-        # BF16 v, both the subtraction and exp must round before the sum.
-        if any(
-            getattr(op.meta.get("val"), "dtype", None) != torch.float32
-            for op in (sub_node, exp_node)
-        ):
-            continue
-        x_node = _unwrap_views(sub_node.args[0])
-        m_node = _unwrap_views(sub_node.args[1])
+        x_node, m_node, uses_exp2 = shifted
         max_idx = max_by_input.get(x_node)
         if max_idx is not None and reductions[max_idx].node is m_node:
             pairs.append(
