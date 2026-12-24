@@ -1,8 +1,9 @@
 """The call a Helion kernel's first call is timed behind
 (``helion.inductor.kernel_sequence``), named where the wrapper code is
-written: the Helion kernel call just before it, when nothing between the two
-may launch other work and that call is its kernel's first, the call the
-runtime records. In the output code::
+written. Name the preceding Helion call when it is its kernel's first,
+the call the runtime records, and nothing else can launch work between
+them. The one exception is a deferred input alignment check. The runtime
+drops the prelude if this check copies its input. In the output code::
 
     helion_fused_0(arg0_1, buf0)
     buf1 = empty_strided_cuda((128, 96), (96, 1), torch.float32)
@@ -36,6 +37,7 @@ import re
 from typing import TYPE_CHECKING
 import weakref
 
+from torch._inductor.codegen import wrapper as inductor_wrapper
 from torch._inductor.codegen.wrapper import CommentLine
 from torch._inductor.codegen.wrapper import FreeLine
 from torch._inductor.codegen.wrapper import KernelDefinitionLine
@@ -46,19 +48,37 @@ if TYPE_CHECKING:
     from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 
 # Wrapper lines that launch no GPU work: buffer allocations, reuses, views
-# and frees, and comments.  Any other line may (an extern kernel, a fallback
-# op, a copy_), and so may a string other than a comment or a ``del``.  A
-# device context counts as a launch: the call after it may run on another
-# device than the call before.
-_NO_LAUNCH = (MemoryPlanningLine, FreeLine, CommentLine, LineContext)
+# and frees, comments and metadata checks. Other lines (an extern kernel,
+# a fallback op, a copy_) may launch work. A device context also counts as
+# a launch, since the next kernel may run on another device. Include the
+# deferred assertion lines in versions of Inductor that define them.
+_NO_LAUNCH = (
+    MemoryPlanningLine,
+    FreeLine,
+    CommentLine,
+    LineContext,
+    *(
+        cls
+        for name in ("AssertSizeStrideLine", "GroupedAssertSizeStrideLine")
+        if (cls := getattr(inductor_wrapper, name, None)) is not None
+    ),
+)
+# Keep a conditional alignment check between two kernels. SequencedKernel
+# drops the prelude if the check actually copies. Leave copies across
+# streams (arg = copy_if_misaligned(arg_orig)) and other launches alone.
+_ALIGN_INPUT = re.compile(r"(\w+) = copy_if_misaligned\(\1\)")
 
 
-def _launches(line: object) -> bool:
+def _launches(line: object, *, observe_alignment: bool = False) -> bool:
     if isinstance(line, _NO_LAUNCH):
         return False
     if isinstance(line, str):
         stripped = line.strip()
-        return bool(stripped) and not stripped.startswith(("#", "del "))
+        return (
+            bool(stripped)
+            and not stripped.startswith(("#", "del "))
+            and not (observe_alignment and _ALIGN_INPUT.fullmatch(stripped))
+        )
     return True
 
 
@@ -110,8 +130,11 @@ def predecessor(wrapper: PythonWrapperCodegen) -> str | None:
     if calls is None or calls.last is None:
         return None
     name, written_to, index = calls.last
+    # The runtime can drop the prelude of K(a); check(b); L(b) when
+    # check copies. Keep the guard as a barrier in note_call for
+    # K(a); check(b); K(b), where the repeat runs bare.
     if written_to() is not wrapper or any(
-        _launches(line) for line in wrapper.lines[index + 1 :]
+        _launches(line, observe_alignment=True) for line in wrapper.lines[index + 1 :]
     ):
         return None
     return name

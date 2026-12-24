@@ -27,7 +27,9 @@ when another launch comes between the two (an extern kernel) or the call
 before is a later call of its kernel, which runs bare. The first call is
 timed behind the call the module recorded last only when that call is
 ``after``'s: a kernel in a branch the run skips leaves another kernel's
-call there.
+call there. When a deferred input alignment check between the calls copies
+the input, the runtime discards the recorded call and tunes the next
+kernel alone.
 
 The prelude is the one call before, not every earlier call: a kernel's search
 replays its prelude before each timed call, so a longer one would make the
@@ -122,6 +124,7 @@ class GraphKernels:
     later run, which is then timed behind it."""
 
     def __init__(self) -> None:
+        self.alignment_check: Callable[[object], object] | None = None
         self.registered = 0
         self.launched = 0
         # the kernels some kernel's first call is timed behind (``after``)
@@ -266,7 +269,11 @@ class SequencedKernel:
 
     def __call__(self, *args: object) -> object:
         self.module_globals[self.name] = self.kernel
-        return self.graph.launch(
+        graph = self.graph
+        if graph.alignment_check is not None:
+            self.module_globals["copy_if_misaligned"] = graph.alignment_check
+            graph.alignment_check = None
+        result = graph.launch(
             self.kernel,
             args,
             self.index,
@@ -274,6 +281,22 @@ class SequencedKernel:
             self.after,
             followed=self.followed,
         )
+        # Inductor can defer an alignment check to the first user of a
+        # graph input, between this call and the next. Observe that guard
+        # while the prelude is live. The next kernel's first call
+        # restores the original guard before its search.
+        check = self.module_globals.get("copy_if_misaligned")
+        if graph.last is not None and callable(check):
+            graph.alignment_check = check
+
+            def align(value: object) -> object:
+                aligned = check(value)
+                if aligned is not value:
+                    graph.last = None
+                return aligned
+
+            self.module_globals["copy_if_misaligned"] = align
+        return result
 
 
 def in_sequence(

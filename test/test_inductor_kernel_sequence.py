@@ -22,6 +22,9 @@ if not requires_torch_version("2.16"):
 from torch._inductor.codegen.wrapper import CommentLine
 from torch._inductor.codegen.wrapper import KernelDefinitionLine
 
+from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import helion_output_code
+from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
@@ -139,6 +142,22 @@ def test_a_first_call_is_timed_behind_the_call_before() -> None:
     assert module["second"] is second.kernel  # pyrefly: ignore [missing-attribute]
     graph = module["_helion_graph_kernels"]
     assert isinstance(graph, GraphKernels) and graph.last is None
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_deferred_alignment_check(copied: bool) -> None:
+    module = _module()
+    check = torch._C._dynamo.guards.copy_if_misaligned
+    module["copy_if_misaligned"] = check
+    buffer, out = torch.zeros(4), torch.zeros(4)
+    module["first"](buffer, 3.0)  # pyrefly: ignore [not-callable]
+    x = torch.zeros(5)[int(copied) :]
+    aligned = module["copy_if_misaligned"](x)  # pyrefly: ignore [not-callable]
+    assert (aligned is not x) == copied
+    module["second"](buffer, out)  # pyrefly: ignore [not-callable]
+    assert module["copy_if_misaligned"] is check
+    [prior] = module["second"].preludes  # pyrefly: ignore [missing-attribute]
+    assert (prior is None) == copied
 
 
 def test_a_kernel_behind_another_searches_in_the_cycle_regime(
@@ -400,6 +419,37 @@ def test_a_first_call_is_named_behind_the_helion_call_just_before_it() -> None:
     assert _after(wrapper) == "helion_k0"
 
 
+def test_deferred_matrix_inputs_keep_the_predecessor() -> None:
+    def fn(x: torch.Tensor, w: torch.Tensor, residual: torch.Tensor):
+        h = x @ w
+        return h, (h + residual).sum(1)
+
+    args = [cuda_tensor(1024, 1024, dtype=torch.bfloat16) for _ in range(3)]
+    with stock_inductor_fusion():
+        source = helion_output_code(fn, *args, autotune_effort="full")
+    lines = source.splitlines()
+    first, second = [
+        i
+        for i, line in enumerate(lines)
+        if line.lstrip().startswith("helion_fused_") and " = " not in line
+    ]
+    assert any(
+        "copy_if_misaligned(" in line or "assert_size_stride" in line
+        for line in lines[first + 1 : second]
+    )
+    assert source.count(" = helion_in_sequence(") == 2
+    assert source.count("after=None") == 1
+
+
+def test_deferred_input_guard_keeps_the_predecessor() -> None:
+    wrapper = _Wrapper()
+    wrapper.call("helion_k0")
+    wrapper.lines.append("arg1_1 = copy_if_misaligned(arg1_1)")
+    assert _after(wrapper) == "helion_k0"
+    wrapper.lines.append("arg1_1 = copy_if_misaligned(arg1_1_orig)")
+    assert _after(wrapper) is None
+
+
 def test_a_first_call_after_another_launch_is_tuned_alone() -> None:
     """An extern kernel between the two calls, or a later call of the kernel
     before (the runtime records only first calls: ``K(a); K(b); L(c)``
@@ -493,7 +543,14 @@ def test_a_kernel_behind_another_keys_its_module_on_the_buffers_they_share() -> 
     assert behind == key(["tmp.view(4, 4)", "out"])
 
 
-def test_consecutive_repeat_calls_mark_definition_followed() -> None:
+@pytest.mark.parametrize(
+    "between",
+    [
+        "extern_kernels.mm(buf1, arg1_1, out=buf2)",
+        "arg1_1 = copy_if_misaligned(arg1_1)",
+    ],
+)
+def test_consecutive_repeat_calls_mark_definition_followed(between: str) -> None:
     """Two consecutive calls of the same kernel with no GPU launch between
     them update its ``KernelDefinitionLine`` to pass ``followed=True``; an
     intervening launch leaves ``followed`` unset, and recording a definition
@@ -525,7 +582,7 @@ def test_consecutive_repeat_calls_mark_definition_followed() -> None:
     wrapper_sep.lines.append(defn_sep)
     note_definition(wrapper_sep, "helion_k", defn_sep, followed_sep)  # pyrefly: ignore [bad-argument-type]
     wrapper_sep.call("helion_k")
-    wrapper_sep.lines.append("extern_kernels.mm(buf1, arg1_1, out=buf2)")
+    wrapper_sep.lines.append(between)
     wrapper_sep.call("helion_k")
     assert "followed=True" not in defn_sep.kernel_body
 
