@@ -1529,7 +1529,7 @@ class CutePersistentReductionEmitter(
             )
 
     def _plan_unrolled_masked_row(self, numel: sympy.Expr) -> bool:
-        """Plan a masked row that keeps its threads past one warp
+        """Plan vector lanes for a pointwise row or a masked reduction
         (``unrolled_masked_row_lanes``), or return False to leave the row to
         the rules below.
 
@@ -1545,14 +1545,19 @@ class CutePersistentReductionEmitter(
         (``fuse_two_pass_loads``), each thread folds its lanes and the
         threads combine with the cross-warp two-stage shared reduce
         (``_sibling_axis_group_params``), as the one-vector-per-thread row
-        does.  The row is one the kernel reduces, its threads are the
+        does. For an actual reduction, its threads are the
         config's request kept whole (an explicit ``num_threads`` entry that
         neither the thread budget nor ``tiled_row_threads`` lowered) and its
         static extent takes the layout; a resident, unpadded or scanned row,
         an argmin/argmax, a row an ``hl.reduce`` reduces, a row of a kernel
         of several root loops (which share one launch) and a row whose
         config names ``cute_lane_unroll`` (the lane-unrolled row it meant)
-        keep theirs, as ``cute_config_forms_unrolled_masked_row`` predicts."""
+        keep theirs, as ``cute_config_forms_unrolled_masked_row`` predicts.
+
+        A pointwise full slice has no combine. In a distinct subwarp
+        layout the requested threads cover the padded row, but only
+        those owning a live packet are launched.
+        """
         strategy = self.strategy
         fn = strategy.fn
         env = CompileEnvironment.current()
@@ -1565,14 +1570,34 @@ class CutePersistentReductionEmitter(
             or strategy._unpadded_extent
             or len(HostFunction.current().device_ir.grid_block_ids) != 1
             or requested_lane_unroll(fn.config.config) > 1
-            or block_index not in reduced_block_ids(fn.codegen)
             or _block_has_user_reduce(fn, block_index)
             or _block_has_indexed_reduction(fn, block_index)
             or _block_is_scanned(fn, block_index)
         ):
             return False
         width = _configured_block_entry(fn, "cute_vector_widths", block_index, 1)
-        lanes = unrolled_masked_row_lanes(int(numel), threads, width)
+        # A full slice adds a reduction axis even if the kernel has no
+        # reduction. One vector per thread can then cover even a row that
+        # is narrower than a warp. Keep real reductions on whole warps.
+        pointwise = block_index not in reduced_block_ids(fn.codegen)
+        if pointwise:
+            from .pointwise_row_packets import direct_row_io
+
+            spec = env.config_spec
+            if not (
+                spec.pointwise_facts
+                and len(spec.reduction_block_ids) == 1
+                and len(spec.grid_block_ids) == 1
+                and 0 < threads < _CUTE_WARP_REDUCTION_THREADS
+                and width > 1
+                and int(numel) % width == 0
+                and threads * width == next_power_of_2(int(numel))
+                and direct_row_io(env, HostFunction.current().device_ir) is not None
+            ):
+                return False
+            lanes = width
+        else:
+            lanes = unrolled_masked_row_lanes(int(numel), threads, width)
         if lanes is None or (
             width > 1
             and not fits_row_packets(
@@ -1584,6 +1609,10 @@ class CutePersistentReductionEmitter(
             )
         ):
             return False
+        if pointwise:
+            # No reduction combines these lanes. A whole number of packets
+            # fits each row, so don't launch the threads beyond its last one.
+            strategy._thread_count = int(numel) // width
         strategy._synthetic_cute_lane_var = fn.new_var(
             f"synthetic_lane_{block_index}", dce=False
         )

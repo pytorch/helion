@@ -7342,6 +7342,7 @@ class CuteBackend(Backend):
         from .coalesced_transpose_copy import lower_coalesced_transpose_copy
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
+        from .pointwise_row_packets import lower_pointwise_row_packets
         from .single_row_publication import partition_row_publication
         from .thread_budget import record_root_read_axes
         from .warp_row_partition import partition_row_sums
@@ -7350,6 +7351,8 @@ class CuteBackend(Backend):
         if lower_coalesced_transpose_copy(codegen, grid_state, body):
             return True
         if lower_ordered_columns(codegen, grid_state, body):
+            return True
+        if lower_pointwise_row_packets(codegen, grid_state, body):
             return True
         partition_row_sums(codegen, grid_state, body)
         partition_row_publication(codegen, grid_state, body)

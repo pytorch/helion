@@ -75,6 +75,7 @@ _DTYPE_INFO = {
 # bool row's marker (``cute_bool_byte_packets``) loads one packed integer.
 _STORE_DTYPE_INFO = {
     **_DTYPE_INFO,
+    "cutlass.Int64": ("cutlass.Uint64", 8, "_cute_store_u64_vec"),
     "cutlass.Float8E4M3FN": ("cutlass.Uint8", 1, "_cute_store_fp8e4m3fn_vec"),
     "cutlass.Float8E5M2": ("cutlass.Uint8", 1, "_cute_store_fp8e5m2_vec"),
     "cutlass.Boolean": ("cutlass.Uint8", 1, "_cute_store_u8_vec"),
@@ -87,8 +88,7 @@ _PREDICATED_LANE_DTYPES = frozenset(
 # Element bytes of each generated ``NAME(pointer, values)`` packet flush; the
 # lane passes treat exactly these helpers as one store of ``values``.
 PACKET_STORE_BYTES = {
-    **{helper: itemsize for _carrier, itemsize, helper in _STORE_DTYPE_INFO.values()},
-    "_cute_store_u64_vec": 8,
+    helper: itemsize for _carrier, itemsize, helper in _STORE_DTYPE_INFO.values()
 }
 
 

@@ -292,8 +292,8 @@ def bool_reduction_row_blocks(
 #   ``_cute_store_u8_vec``, and FP8 via ``_cute_store_fp8*_vec``
 #   (``LanePacketEmitter.flush_store``).
 # - Looped reductions keep their existing fp16/bf16/fp32/FP8 store set;
-#   persistent reductions keep their existing fp16/bf16/fp32/FP8/bool store set
-#   (``persistent_branch_vec``).
+#   persistent rows also pack bool and, for pointwise kernels, fresh
+#   int64 outputs (``persistent_branch_vec``).
 _CUTE_FP8_STORE_DTYPES = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
 _CUTE_FP8_STORE_WIDTHS = frozenset({2, 4, 8, 16})
 _CUTE_BYTE_STORE_WIDTHS = _CUTE_FP8_STORE_WIDTHS
@@ -6795,7 +6795,11 @@ def _cute_vector_load_mask_is_lane_only(
 
 
 def _cute_reduction_masked_vec_ok(
-    strategy: object, tensor: torch.Tensor, *, byte_packets: bool = False
+    strategy: object,
+    tensor: torch.Tensor,
+    *,
+    byte_packets: bool = False,
+    for_store: bool = False,
 ) -> bool:
     """Whether a masked rolled-reduction lattice may still emit vector packets.
 
@@ -6813,7 +6817,9 @@ def _cute_reduction_masked_vec_ok(
         # The row's width divides its extent (``unrolled_masked_row_lanes``):
         # each packet lies wholly inside the row or past it, which the
         # branch-local vectorizer's guard of the packet decides.
-        return tensor.dtype in _CUTE_VECTOR_UNROLL_DTYPES
+        return tensor.dtype in _CUTE_VECTOR_UNROLL_DTYPES or (
+            for_store and tensor.dtype is torch.int64
+        )
     if not isinstance(strategy, LoopedReductionStrategy):
         return False
     if tensor.dtype not in _CUTE_VECTOR_UNROLL_DTYPES and not byte_packets:
@@ -8917,7 +8923,8 @@ def _cute_vector_load_ctx(
     ``_cute_store_u32_vec``, int64/uint64/float64 via ``_cute_store_u64_vec``,
     and FP8 via ``_cute_store_fp8*_vec`` in ``LanePacketEmitter.flush_store``),
     while keeping looped reductions on fp16/bf16/fp32/FP8 and persistent
-    reductions on fp16/bf16/fp32/FP8/bool (``persistent_branch_vec``), and
+    rows on fp16/bf16/fp32/FP8/bool or, for pointwise kernels, fresh int64 outputs
+    (``persistent_branch_vec``), and
     gates the unmasked destination-multiple check for 1-D flat-row shifted
     tile stores.
 
@@ -9201,7 +9208,11 @@ def _cute_vector_load_ctx(
     byte_packet_store = for_store and tensor.dtype in _CUTE_BYTE_STORE_DTYPES
     fp8_packet_store = for_store and tensor.dtype in _CUTE_FP8_STORE_DTYPES
     if for_store and isinstance(strategy, PersistentReductionStrategy):
-        if tensor.dtype not in _CUTE_PERSISTENT_REDUCTION_STORE_DTYPES:
+        if tensor.dtype not in _CUTE_PERSISTENT_REDUCTION_STORE_DTYPES and not (
+            tensor.dtype is torch.int64
+            and env.config_spec.pointwise_facts
+            and env.tensor_storage_is_compiler_allocated(tensor)
+        ):
             return None
     elif for_store and isinstance(strategy, LoopedReductionStrategy):
         # Looped reductions keep their existing FP8/fp16/bf16/fp32 store set
@@ -9274,7 +9285,10 @@ def _cute_vector_load_ctx(
             and state.config.config.get("cute_bool_byte_packets") is True
         )
         if strategy._mask_var is not None and not _cute_reduction_masked_vec_ok(
-            strategy, tensor, byte_packets=byte_packets or byte_packet_store
+            strategy,
+            tensor,
+            byte_packets=byte_packets or byte_packet_store,
+            for_store=for_store,
         ):
             return None
         if isinstance(
