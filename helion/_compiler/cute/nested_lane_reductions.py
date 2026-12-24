@@ -13,7 +13,6 @@ from ._ast_pass_utils import _PURE_RELOCATABLE_NAMES
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
-from ._ast_pass_utils import block_uniform_scalar
 from ._ast_pass_utils import call_path_str
 from .lane_loops.markers import _dtype_ctor_from_identity
 from .lane_loops.markers import _find_lane_reduce_call
@@ -21,7 +20,12 @@ from .lane_loops.markers import _grouped_warp_reduce_expr
 from .lane_loops.markers import _is_lane_reduce_marker_assign
 from .lane_loops.markers import _static_lane_loop_extent
 from .lane_loops.markers import set_marker_owner
-from .lane_loops.owner_guards import _is_proven_uniform_name
+from .lane_loops.owner_guards import _SCALAR_CASTS
+from .lane_loops.owner_guards import _bound_names
+from .lane_loops.owner_guards import _is_block_uniform_scalar
+from .lane_loops.owner_guards import _scalar_uniform_names
+from .lane_loops.owner_guards import _uniform_loop_target
+from .lane_loops.owner_guards import _uniform_names_within
 from .lane_loops.owner_guards import _update_proven_uniform_names
 from .lane_loops.owner_guards import _update_scalar_definitions
 from .lane_loops.owner_guards import _update_thread_axis_names
@@ -42,24 +46,6 @@ _PROTECTED_GLOBALS = {
     "range",
     "_helion_lane_reduce",
     *(name.partition(".")[0] for name in _PURE_RELOCATABLE_NAMES),
-}
-_SCALAR_CASTS = {
-    f"cutlass.{name}"
-    for name in (
-        "Boolean",
-        "Int8",
-        "Int16",
-        "Int32",
-        "Int64",
-        "Uint8",
-        "Uint16",
-        "Uint32",
-        "Uint64",
-        "Float16",
-        "BFloat16",
-        "Float32",
-        "Float64",
-    )
 }
 
 
@@ -156,13 +142,6 @@ def _resolve_physical_reductions(
     ):
         return
 
-    allowed_calls = _SCALAR_CASTS | {"range", "cute.arch.block_idx"}
-
-    def uniform(expr: ast.AST, names: set[str]) -> bool:
-        return block_uniform_scalar(
-            expr, lambda name: _is_proven_uniform_name(name, names), allowed_calls
-        )
-
     def visit(statements: Sequence[ast.AST], names: set[str], complete: bool) -> None:
         for stmt in statements:
             marker = _is_lane_reduce_marker_assign(stmt)
@@ -200,31 +179,28 @@ def _resolve_physical_reductions(
                         stmt.value = ast.parse(
                             marker.finalize_expr(reduced), mode="eval"
                         ).body
-            writes = set(ReadWrites.from_ast(stmt).writes)
-            written = {rename_groups.get(name, name) for name in writes}
+            rw = ReadWrites.from_ast(stmt)
+            writes = set(rw.writes)
+            written = {rename_groups.get(name, name) for name in _bound_names(stmt, rw)}
             unwritten = {
                 name for name in names if rename_groups.get(name, name) not in written
             }
             if isinstance(stmt, ast.For):
-                child_names = set(unwritten)
-                loop_uniform = (
-                    uniform(stmt.iter, names)
-                    and isinstance(stmt.target, ast.Name)
-                    and getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None) is None
+                loop_uniform = _uniform_loop_target(stmt, names) is not None
+                visit(
+                    stmt.body,
+                    _uniform_names_within(stmt, "body", names, rename_groups),
+                    complete and loop_uniform,
                 )
-                if loop_uniform:
-                    assert isinstance(stmt.target, ast.Name)
-                    child_names.add(stmt.target.id)
-                visit(stmt.body, child_names, complete and loop_uniform)
                 visit(stmt.orelse, set(unwritten), False)
             elif isinstance(stmt, ast.If):
-                branch_uniform = uniform(stmt.test, names)
+                branch_uniform = _is_block_uniform_scalar(stmt.test, names)
                 visit(stmt.body, set(unwritten), complete and branch_uniform)
                 visit(stmt.orelse, set(unwritten), complete and branch_uniform)
             elif (
                 isinstance(stmt, ast.Assign)
                 and all(isinstance(target, ast.Name) for target in stmt.targets)
-                and uniform(stmt.value, names)
+                and _is_block_uniform_scalar(stmt.value, names)
             ):
                 names.update(writes)
                 continue
@@ -266,6 +242,7 @@ def normalize_nested_lane_reductions(
         statements: list[ast.AST],
         parent_lane: str | None,
         uniform: set[str],
+        scalar: set[str],
         thread_axes: dict[str, frozenset[int]],
         definitions: dict[str, ast.AST],
     ) -> list[ast.AST]:
@@ -288,7 +265,12 @@ def normalize_nested_lane_reductions(
                         visit(
                             children,
                             lane if is_lane and field == "body" else None,
-                            set(uniform),
+                            _uniform_names_within(
+                                statement, field, uniform, rename_groups, scalar
+                            ),
+                            _uniform_names_within(
+                                statement, field, scalar, rename_groups
+                            ),
                             dict(thread_axes),
                             dict(definitions),
                         ),
@@ -311,11 +293,14 @@ def normalize_nested_lane_reductions(
             else:
                 result.append(statement)
             _update_proven_uniform_names(statement, uniform, rename_groups)
+            scalar = _scalar_uniform_names([statement], scalar, rename_groups)
             _update_thread_axis_names(statement, thread_axes)
             _update_scalar_definitions(statement, definitions)
         return result
 
-    return visit(body, None, set(uniform_names), {}, {})
+    # ``uniform_names`` (the kernel arguments, the preamble's scalars) also
+    # seed the scalar rule that alone proves a loop's iterator.
+    return visit(body, None, set(uniform_names), set(uniform_names), {}, {})
 
 
 def _normalize_one(

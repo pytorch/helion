@@ -8,6 +8,11 @@ varies along (``_store_thread_axes``), bound generated integer scalars
 (``_scalar_integer_bounds``) and derive the owner predicates
 (``_thread_axis_owner_exprs`` / ``_guard_stmt_with_owner``) that keep a
 reduction-broadcast consumer from racing across the redundant thread axes.
+The proof that a name is the same on every thread of the block, which the
+lane passes share, starts from the kernel arguments and the preamble's
+scalars (``_scalar_uniform_names``) and enters loop bodies through
+``_uniform_names_within`` (a uniform loop's target, ``_uniform_loop_target``,
+whose iterator only names of that scalar rule prove).
 Also the store validators the lane split and the chunk-recurrence hoist share
 (``_memory_write_calls``, ``_validated_owner_store``,
 ``_validated_idempotent_store``).
@@ -24,10 +29,16 @@ from .... import exc
 from ...ast_extension import create
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
+from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
+from ...ast_read_writes import ReadWrites
 from .._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
+from .._ast_pass_utils import block_uniform_scalar
+from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import is_name_assign
+from .._ast_pass_utils import loop_target_names
+from .._ast_pass_utils import names_stored_or_deleted
 from ..persistent_branch_vec import PACKET_STORE_BYTES
 from ..reduce_call import ReduceCall
 from ..reduce_call import ReduceScope
@@ -39,10 +50,223 @@ from .markers import _LaneReduceMarker
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
 
 def _is_proven_uniform_name(name: str, uniform_names: set[str]) -> bool:
     return name in uniform_names or name.startswith(("_BLOCK_SIZE_", "_RDIM_SIZE_"))
+
+
+_SCALAR_CASTS = frozenset(
+    f"cutlass.{name}"
+    for name in (
+        "Boolean",
+        "Int8",
+        "Int16",
+        "Int32",
+        "Int64",
+        "Uint8",
+        "Uint16",
+        "Uint32",
+        "Uint64",
+        "Float16",
+        "BFloat16",
+        "Float32",
+        "Float64",
+    )
+)
+# The calls of a scalar proven the same on every thread of the block
+# (``block_uniform_scalar``): scalar casts, the minimum and maximum of such
+# scalars, the block's index (``cute.arch.block_idx()[i]``), and ``range``
+# over them, the iterator of a loop every thread steps through alike (the
+# grid loop of a persistent pid type, ``_uniform_loop_target``).
+_UNIFORM_SCALAR_CALLS = frozenset(
+    {*_SCALAR_CASTS, "range", "min", "max", "cute.arch.block_idx"}
+)
+
+
+def _is_block_uniform_scalar(expr: ast.AST, uniform_names: set[str]) -> bool:
+    """Whether ``expr`` is scalar arithmetic on names in ``uniform_names``,
+    constants and the block's index, through ``_UNIFORM_SCALAR_CALLS`` only:
+    nothing that reads a thread, lane or warp index or memory."""
+    return block_uniform_scalar(
+        expr,
+        lambda name: _is_proven_uniform_name(name, uniform_names),
+        _UNIFORM_SCALAR_CALLS,
+    )
+
+
+def _bound_names(stmt: ast.AST, rw: ReadWrites | None = None) -> set[str]:
+    """Every name ``stmt`` binds or deletes, the targets of its ``for`` loops
+    included (``ReadWrites`` skips a loop's target); ``rw`` is the
+    statement's ``ReadWrites`` when the caller has it.  ``ReadWrites.writes``
+    also names a tensor that ``stmt`` writes in place (a subscript store,
+    the first argument of ``.store`` or of an atomic), so a loop that stores
+    into a tensor argument leaves it out of the names its body starts with
+    (``_uniform_names_within``)."""
+    return {
+        *(rw or ReadWrites.from_ast(stmt)).writes,
+        *names_stored_or_deleted(stmt),
+        *(name.id for name in loop_target_names(stmt)),
+    }
+
+
+def _leaves_iterations_early(loop: ast.For) -> bool:
+    """Whether a ``break`` or ``continue`` of ``loop`` itself sits in its body.
+
+    Taken by some threads, it would put them in another iteration, with
+    another value of the loop's target, than the rest of the block at the
+    same statement.  The ``break`` and ``continue`` statements of a nested
+    loop's body leave that loop only.
+    """
+
+    def visit(node: ast.AST) -> bool:
+        if isinstance(node, (ast.Break, ast.Continue)):
+            return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            return any(visit(child) for child in node.orelse)
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        ):
+            return False
+        return any(visit(child) for child in ast.iter_child_nodes(node))
+
+    return any(visit(stmt) for stmt in loop.body)
+
+
+def _uniform_loop_target(stmt: ast.AST, scalar_names: set[str]) -> str | None:
+    """The target of a ``for`` that every thread of the block steps through
+    alike, or None.
+
+    The target is a plain name; the iterator is a call of ``range`` whose
+    arguments are block-uniform scalars (``_is_block_uniform_scalar``) over
+    ``scalar_names``, the names that the scalar rule
+    (``_scalar_uniform_names``) proves ahead of the loop, as in the
+    persistent grid loops (the block's index, a uniform total and the grid
+    size) and the device loops; and no ``break`` or ``continue`` of the
+    loop's own lets threads fall out of step (``_leaves_iterations_early``).
+    Each iteration then binds the target to the same value on every thread.
+    Not a name that only the looser rule of ``_update_proven_uniform_names``
+    proves (an assignment that reads proven names, no thread coordinate and
+    no call of a thread's own value): that rule trusts every other call,
+    while the scalar rule names the few it trusts.
+    Only ``range``: a name, an attribute or another call can stand for a
+    container whose handle is the same on every thread while its elements
+    are not (a register fragment's handle reads nothing per thread; its
+    elements are the thread's own).  A synthetic lane loop
+    (``HELION_LANE_LOOP_VAR_ATTR``) is never one: its iterations are the
+    lanes of a tile, which the lane passes reorder and split, and a value
+    of its coordinate differs from lane to lane.
+    """
+    if (
+        not isinstance(stmt, ast.For)
+        or not isinstance(stmt.target, ast.Name)
+        or getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None) is not None
+        or not isinstance(stmt.iter, ast.Call)
+        or not isinstance(stmt.iter.func, ast.Name)
+        or stmt.iter.func.id != "range"
+        or not _is_block_uniform_scalar(stmt.iter, scalar_names)
+        or _leaves_iterations_early(stmt)
+    ):
+        return None
+    return stmt.target.id
+
+
+def _uniform_names_within(
+    stmt: ast.AST,
+    field: str,
+    uniform_names: set[str],
+    rename_groups: Mapping[str, str] | None,
+    scalar_names: set[str] | None = None,
+) -> set[str]:
+    """The names proven uniform at the top of the statement list ``field``
+    of ``stmt``, given ``uniform_names`` ahead of ``stmt``.
+
+    A branch starts with the names proven ahead of it.  A loop's body and
+    ``else`` start without the names the loop binds, under any spelling of
+    their rename group: at the top of a later iteration such a name holds
+    what the iteration before bound, which may differ between the threads
+    although the name was uniform when the loop began (the walk through the
+    body proves it again where the iteration binds it).  The body of a
+    ``for`` with a uniform target (``_uniform_loop_target``) starts with
+    that target, bound afresh by each iteration.  ``scalar_names`` are the
+    names the scalar rule proves ahead of ``stmt``, which alone prove the
+    loop's iterator: a pass whose ``uniform_names`` also holds the names of
+    the looser assignment rule (``_update_proven_uniform_names``) keeps them
+    beside it; by default ``uniform_names`` holds only such names.
+    """
+    if not isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        return set(uniform_names)
+    groups = rename_groups or {}
+    bound = {groups.get(name, name) for name in _bound_names(stmt)}
+    names = {name for name in uniform_names if groups.get(name, name) not in bound}
+    scalar = uniform_names if scalar_names is None else scalar_names
+    if field == "body" and (target := _uniform_loop_target(stmt, scalar)):
+        names.add(target)
+    return names
+
+
+def _scalar_uniform_names(
+    statements: Sequence[ast.AST],
+    uniform_names: set[str],
+    rename_groups: Mapping[str, str] | None,
+) -> set[str]:
+    """``uniform_names`` and the names ``statements`` bind to scalars proven
+    uniform across the block (the scalar rule): the statements ahead of the
+    device body (``DeviceFunction.preamble``), as the persistent grid
+    setup's are (``total_pids``, ``start_pid``, ``end_pid``), and, one
+    statement at a time, the device body's, for the iterators of its loops
+    (``_uniform_names_within``).
+
+    A name assigned a block-uniform scalar (``_is_block_uniform_scalar``) is
+    proven, also when a branch on such a test reassigns it (the clamp of a
+    blocked range's end): every thread then takes the same branch.  Any
+    other binding (an allocation, a load, an atomic, a thread coordinate, a
+    loop) leaves the name unproven under every spelling of its rename group.
+    """
+    groups = rename_groups or {}
+
+    def walk(statements: Sequence[ast.AST], names: set[str]) -> set[str]:
+        for stmt in statements:
+            if is_name_assign(stmt) and _is_block_uniform_scalar(stmt.value, names):
+                names.add(cast("ast.Name", stmt.targets[0]).id)
+            elif isinstance(stmt, ast.If) and _is_block_uniform_scalar(
+                stmt.test, names
+            ):
+                names = walk(stmt.body, set(names)) & walk(stmt.orelse, set(names))
+            elif bound := {groups.get(name, name) for name in _bound_names(stmt)}:
+                names = {name for name in names if groups.get(name, name) not in bound}
+        return names
+
+    return walk(statements, set(uniform_names))
+
+
+# Besides atomics (``_is_atomic_call``, and code generation's ``_cute_atom*``
+# helpers), the calls whose value differs between the threads of a block
+# although they read no thread coordinate: ``elect_one`` runs its block on
+# one thread of each warp, and a register tensor holds each thread's own
+# elements (``frag[0]`` reads them through the handle).
+_THREAD_PRIVATE_CALL_PREFIXES = (
+    "_cute_atom",
+    "cute.arch.elect_one",
+    "cute.make_fragment",
+    "cute.make_rmem_tensor",
+)
+
+
+def _calls_thread_private_value(node: ast.AST) -> bool:
+    """Whether ``node`` calls an atomic read-modify-write, which returns each
+    thread's own old value, or one of ``_THREAD_PRIVATE_CALL_PREFIXES``."""
+    return any(
+        isinstance(call, ast.Call)
+        and (
+            _is_atomic_call(call)
+            or (call_path_str(call.func) or "").startswith(
+                _THREAD_PRIVATE_CALL_PREFIXES
+            )
+        )
+        for call in ast.walk(node)
+    )
 
 
 def _update_proven_uniform_names(
@@ -52,22 +276,24 @@ def _update_proven_uniform_names(
 ) -> None:
     """Track simple assignments proven uniform across the CUDA thread block.
 
-    A name is one spelling of its variable; ``rename_groups`` maps the
-    spellings to one name (a loop assigns ``flag_1``, its loop-output name,
-    and the code behind the loop reads ``flag``).  A statement that binds a
-    name to a value not proven uniform leaves the variable unproven under
-    every spelling.
+    An assignment is proven when it reads proven names only, no thread,
+    lane or warp index, and no call whose value is each thread's own
+    (``_calls_thread_private_value``).  A name is one spelling of its
+    variable; ``rename_groups`` maps the spellings to one name (a loop
+    assigns ``flag_1``, its loop-output name, and the code behind the loop
+    reads ``flag``).  A statement that binds a name to a value not proven
+    uniform leaves the variable unproven under every spelling; a loop
+    leaves its target so.
     """
-    from ...ast_read_writes import ReadWrites
-
     rw = ReadWrites.from_ast(stmt)
-    writes = set(rw.writes)
+    writes = _bound_names(stmt, rw)
     if not writes:
         return
     source = ast.unparse(stmt)
     if (
         isinstance(stmt, ast.Assign)
         and not any(name in source for name in _CUTE_THREAD_VARYING_INTRINSICS)
+        and not _calls_thread_private_value(stmt.value)
         and all(_is_proven_uniform_name(name, uniform_names) for name in rw.reads)
     ):
         uniform_names.update(writes)
@@ -183,8 +409,6 @@ def _update_thread_axis_names(
     (_grouped_shared_reduce()), its lane written inline or, through
     ``scalar_definitions``, as a name.
     """
-    from ...ast_read_writes import ReadWrites
-
     rw = ReadWrites.from_ast(stmt)
     writes = set(rw.writes)
     if not writes:
@@ -210,8 +434,6 @@ def _update_scalar_definitions(
     rename_groups: Mapping[str, str] | None = None,
 ) -> None:
     """Track simple generated scalar assignments for predicate proofs."""
-    from ...ast_read_writes import ReadWrites
-
     renames = rename_groups or {}
     invalidated = {renames.get(name, name) for name in ReadWrites.from_ast(stmt).writes}
     changed = True
@@ -274,8 +496,6 @@ def _lane_reduction_owner_exprs_for_statement(
     is intentional: it rejects unguardable memory writes and unknown side
     effects instead of letting a reduction-broadcast consumer race.
     """
-    from ...ast_read_writes import ReadWrites
-
     store_axes = _store_thread_axes(stmt, thread_axis_names, scalar_definitions)
     owner_exprs = _redundant_thread_axis_owner_exprs(markers, store_axes)
     if store_axes is None:
@@ -788,8 +1008,6 @@ def _loop_invariant_scalar_definitions(
     rename_groups: Mapping[str, str],
 ) -> dict[str, ast.AST]:
     """Invalidate body writes before any iteration, including carry aliases."""
-    from ...ast_read_writes import ReadWrites
-
     if not isinstance(statement, (ast.For, ast.While)):
         return scalar_definitions
     definitions = dict(scalar_definitions)
@@ -1248,8 +1466,6 @@ def _has_side_effect(stmt: ast.AST) -> bool:
 
 def _has_observable_memory_write(stmt: ast.AST) -> bool:
     """True for generated tensor stores/atomics, including guarded stores."""
-    from ...ast_read_writes import ReadWrites
-
     if ReadWrites.from_ast(stmt).inplace_writes:
         return True
     return bool(_memory_write_calls(stmt))
