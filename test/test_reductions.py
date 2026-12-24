@@ -31,6 +31,10 @@ from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfFn
 from helion._testing import xfailIfPallasTpu
+from helion._testing.floor_division import same_floats
+from helion._testing.max_min_dim_kernels import extremum_rows
+from helion._testing.max_min_dim_kernels import max_and_min_rows
+from helion._testing.max_min_dim_kernels import max_down_columns
 from helion._testing.reduction_inputs import exact_fp32_sum_input
 from helion._testing.row_iota_kernels import half_row_fill
 from helion.autotuner import IntegerFragment
@@ -2012,6 +2016,49 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(output, torch.argmax(x, dim=1, keepdim=True))
         _, output = code_and_output(argmin_keepdim_kernel, (x,), block_size=8)
         torch.testing.assert_close(output, torch.argmin(x, dim=1, keepdim=True))
+
+    @skipIfPallas("Pallas TPU argreduce cannot write int64 outputs")
+    def test_max_min_dim_values_and_indices(self):
+        """``torch.max(x, dim)`` and ``torch.min(x, dim)``: eager's indices
+        and the elements at them, bit for bit (the first of a zero of both
+        signs, the first NaN), persistent and rolled, also over a dim that is
+        not the last, and of bool rows.  ``test_max_min_dim.py`` runs
+        Triton's on the CPU."""
+        x = extremum_rows().to(DEVICE)
+        flags = extremum_rows(torch.bool).to(DEVICE)
+        rows = helion.kernel(max_and_min_rows, autotune_effort="none")
+        columns = helion.kernel(max_down_columns, autotune_effort="none")
+        high, low = torch.max(x, -1), torch.min(x, 1, keepdim=True)
+        flags_high, flags_low = torch.max(flags, -1), torch.min(flags, 1, keepdim=True)
+        for reduction_loop in (None, 16):
+            for kernel, operand, expected in (
+                (rows, x, (high.values, high.indices, low.values, low.indices)),
+                (columns, x.t().contiguous(), tuple(torch.max(x, -1))),
+                (
+                    rows,
+                    flags,
+                    (
+                        flags_high.values,
+                        flags_high.indices,
+                        flags_low.values,
+                        flags_low.indices,
+                    ),
+                ),
+            ):
+                with self.subTest(
+                    kernel=kernel.name,
+                    dtype=operand.dtype,
+                    reduction_loop=reduction_loop,
+                ):
+                    _, actual = code_and_output(
+                        kernel,
+                        (operand,),
+                        block_size=4,
+                        reduction_loop=reduction_loop,
+                    )
+                    for got, want in zip(actual, expected, strict=True):
+                        self.assertEqual(got.dtype, want.dtype)
+                        self.assertTrue(bool(same_floats(got, want).all()))
 
     @skipIfPallas("Pallas TPU argreduce cannot write int64 scalar outputs")
     def test_argmin_argmax_dim_none(self):

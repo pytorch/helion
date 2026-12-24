@@ -142,6 +142,32 @@ def compiler_libdevice_function(name: str) -> str | None:
     return name
 
 
+#: The module helpers that only compute, under the names that the compiler
+#: prefers for them (``compiler_pure_helper``): the copies of Helion's
+#: persistent argreduce wrappers (``_copied_argreduce_helpers`` in
+#: ``triton/backend.py``).
+_PURE_HELPERS = frozenset(
+    {"_helion_argreduce_max_with_index", "_helion_argreduce_min_with_index"}
+)
+
+
+def compiler_pure_helper(name: str) -> bool:
+    """Whether a call of ``name`` in the device code is the compiler's own
+    call of a module helper that it reserved as one that only computes
+    (``reserve_module_helper_name``), which a cross-loop dry pass runs
+    unchanged: the copies of Helion's persistent argreduce wrappers.  As
+    for ``compiler_libdevice_function``, a plain call of a name in a kernel
+    with raw ``hl.inline_triton`` code may be that code's own."""
+    # Each reserved name is one of those names and underscores; other calls
+    # need no device function.
+    if name.rstrip("_") not in _PURE_HELPERS:
+        return False
+    owner = DeviceFunction.current().codegen.device_function
+    if isinstance(name, _ModuleHelperName) or not owner._has_raw_inline:
+        return name in owner._pure_helpers
+    return False
+
+
 class RingFallback(exc.Base):
     """The gluon ring cannot lower ``feature`` of this kernel (the ring itself,
     "ring", by default): regenerate it without that feature
@@ -578,6 +604,8 @@ class DeviceFunction:
         # The libdevice function each reserved helper name calls
         # (``compiler_libdevice_function``).
         self._libdevice_helpers: dict[str, str] = {}
+        # The reserved helper names that only compute (``compiler_pure_helper``).
+        self._pure_helpers: set[str] = set()
         self.namespace._used_names.update(reserved_names())
         self.namespace._used_names.update(
             CompileEnvironment.current().backend.reserved_device_names()
@@ -1721,11 +1749,13 @@ class DeviceFunction:
         *,
         source_names: frozenset[str] = frozenset(),
         libdevice: str | None = None,
+        pure: bool = False,
     ) -> str:
         """Reserve a generated module helper against host and inline device
         names.  ``libdevice`` names the libdevice function the helper calls
-        (``compiler_libdevice_function``); the first request of a reservation
-        (``key``, ``preferred``) records it."""
+        (``compiler_libdevice_function``), and ``pure`` says that it only
+        computes (``compiler_pure_helper``); the first request of a
+        reservation (``key``, ``preferred``) records them."""
         # A temporary callback DeviceFunction emits into the kernel's module.
         owner = self.codegen.device_function
         reservation = (key, preferred)
@@ -1747,6 +1777,9 @@ class DeviceFunction:
         name = owner.namespace.create_name(candidate, reservation)
         if libdevice is not None:
             owner._libdevice_helpers[name] = libdevice
+        if pure:
+            assert preferred in _PURE_HELPERS, preferred
+            owner._pure_helpers.add(name)
         if owner._has_raw_inline:
             marker = _ModuleHelperName(name)
             owner._module_helper_markers[name] = marker

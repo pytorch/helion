@@ -756,6 +756,20 @@ class PallasBackend(Backend):
     def is_indexed_reduction(self, reduction_type: str) -> bool:
         return reduction_type in {"argmin", "argmax"}
 
+    @property
+    def argreduce_returns_first_extremum(self) -> bool:
+        """False.  On a TPU, CI's Pallas TPU job (JAX 0.12.1) measured this
+        backend's argmax, ``jnp.argmax`` of the block, as the index of
+        ``torch.max`` over a dim: for rows that repeat their maximum it
+        returned the last of the equal maxima, where eager returns the first,
+        and for a row of 28 elements that are all -inf the index 127, outside
+        the row.  ``pallas-interpret`` returns the first.  ``jnp.argmin``
+        lowers to the same Mosaic ``tpu.reduce_index`` and was not run on a
+        TPU.  ``torch.argmax`` and ``torch.argmin`` keep this argreduce
+        (KNOWN_GAPS.md,
+        pallas-tpu-argreduce-returns-the-last-of-equal-extrema)."""
+        return False
+
     def argreduce_result_expr(
         self,
         input_name: str,

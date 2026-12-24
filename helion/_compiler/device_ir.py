@@ -35,6 +35,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.lowering import lowerings
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+from torch._prims_common import canonicalize_dim
 from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
@@ -161,6 +162,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from collections.abc import Sequence
     from types import BuiltinMethodType
+    from types import NotImplementedType
 
     from torch._guards import Source
 
@@ -228,6 +230,95 @@ def _lerp_decomp(
         difference,
         torch.where(far, end, start),
     )
+
+
+# The node meta that marks the argreduce of a ``torch.max`` or ``torch.min``
+# over a dim (``_extremum_with_index``).
+EXTREMUM_WITH_INDEX_META = "extremum_with_index"
+
+
+def _extremum_with_index(
+    x: torch.Tensor, dim: int, keepdim: bool = False, *, largest: bool
+) -> tuple[torch.Tensor, torch.Tensor] | NotImplementedType:
+    """``torch.max(x, dim)`` (``largest``) or ``torch.min(x, dim)`` as eager
+    computes it: the index of the first extremum, or of the first NaN, and
+    the element at that index.  The index is the backend's argreduce, and a
+    backend whose argreduce can return another of equal extrema
+    (``Backend.argreduce_returns_first_extremum``: Pallas) refuses the pair
+    where device code keeps it (``_note_extrema_with_index``).
+
+    Inductor lowers the pair as one node with two outputs, which Helion's
+    reduction lowering does not take (the pair stopped with an internal
+    error): where its Triton branch applies (a CUDA tensor of a dtype other
+    than bool) an arg-reduction that carries the value, ``argmax_with_value``
+    (or ``argmax_value`` beside ``argmax`` when one output is used), and
+    elsewhere (a CPU tensor, bool) an ``amax`` beside an ``argmax``.  That
+    ``amax`` would not be the element at the index where a row's extremum is
+    a zero of both signs: eager returns the zero that comes first, IEEE's
+    maximum +0.0 and its minimum -0.0.  Here the value is a second reduction
+    of the row, in which every element but the one at the index is the
+    reduction's identity: it is that element in any order of combines, a
+    zero with its sign, a NaN as a NaN (whose payload the backend's maximum
+    need not keep).
+    """
+    dim = canonicalize_dim(x.ndim, dim)
+    if x.ndim == 0 or (isinstance(x.size(dim), int) and x.size(dim) == 1):
+        # Inductor lowers a reduction of one element element-wise, value and
+        # index both, as Helion has always compiled it.
+        return NotImplemented
+    argreduce = torch.ops.aten.argmax if largest else torch.ops.aten.argmin
+    # The index of a bool row is that of its int32 image, as Inductor's
+    # argreduce lowering takes it: a backend would otherwise accumulate and
+    # compare the argreduce in a one-bit type (Triton's rolled reduction
+    # carries an int1 accumulator that its loop reassigns an int64).
+    operand = x
+    if x.dtype == torch.bool:
+        operand = x.to(torch.int32)
+    indices = argreduce.default(operand, dim, True)
+    # The argreduce's node carries the pair for ``_note_extrema_with_index``:
+    # its ``original_aten`` names the outermost decomposed operation, which
+    # can be another one whose decomposition calls this one.
+    mode = proxy_tensor.get_proxy_mode()
+    assert mode is not None
+    proxy = proxy_tensor.get_proxy_slot(indices, mode.tracer).proxy
+    proxy.node.meta[EXTREMUM_WITH_INDEX_META] = True
+    shape = [1] * x.ndim
+    shape[dim] = x.size(dim)
+    positions = torch.arange(x.size(dim), device=x.device)
+    if x.dtype.is_floating_point:
+        identity: float | int | bool = -math.inf if largest else math.inf
+    elif x.dtype == torch.bool:
+        identity = not largest
+    else:
+        info = torch.iinfo(x.dtype)
+        identity = info.min if largest else info.max
+    picked = torch.where(positions.view(shape) == indices, x, identity)
+    extremum = torch.ops.aten.amax if largest else torch.ops.aten.amin
+    values = extremum.default(picked, [dim], keepdim)
+    return values, indices if keepdim else indices.squeeze(dim)
+
+
+def _note_extrema_with_index(graph: torch.fx.Graph) -> None:
+    """The ``torch.max`` and ``torch.min`` over a dim of more than one element
+    that ``graph`` keeps once its dead code is removed: the argreduces of
+    their decomposition, which ``_extremum_with_index`` marks
+    (``EXTREMUM_WITH_INDEX_META``).  A backend whose argreduce can return
+    another of equal extrema (``Backend.argreduce_returns_first_extremum``)
+    refuses them, and any other records them (``has_extremum_with_index``).
+    A call whose result is unused, which compiled before the decomposition,
+    is neither."""
+    for node in graph.nodes:
+        if not node.meta.get(EXTREMUM_WITH_INDEX_META):
+            continue
+        env = CompileEnvironment.current()
+        if not env.backend.argreduce_returns_first_extremum:
+            with node.meta["location"]:
+                raise env.backend.unsupported(
+                    "torch.max/torch.min over a dim of more than one element, "
+                    "since its argmax/argmin can return the last of equal "
+                    "extrema where eager returns the first"
+                )
+        env.has_extremum_with_index = True
 
 
 def _computed_as_eager(
@@ -449,6 +540,13 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
     # can decompose a small-k topk into argmax rounds and an aten.cat, which
     # would bypass that lowering.
     decomp_table.pop(torch.ops.aten.topk.default, None)
+    # ``torch.max(x, dim)`` and ``torch.min(x, dim)`` as eager computes them.
+    decomp_table[torch.ops.aten.max.dim] = functools.partial(
+        _extremum_with_index, largest=True
+    )
+    decomp_table[torch.ops.aten.min.dim] = functools.partial(
+        _extremum_with_index, largest=False
+    )
     # ``torch.lerp`` as eager computes it.
     for overload in (torch.ops.aten.lerp.Scalar, torch.ops.aten.lerp.Tensor):
         decomp_table[overload] = _computed_as_eager(_lerp_decomp)
@@ -1634,6 +1732,7 @@ class DeviceIR:
                 raise exc.NotAllowedInHelperFunction
         resolve_scalar_index_aliases(graph)
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
+        _note_extrema_with_index(graph)
         graph_id = len(self.graphs)
         self.graphs.append(graph_info_cls(graph_id=graph_id, graph=graph, **kwargs))
         return graph_id
