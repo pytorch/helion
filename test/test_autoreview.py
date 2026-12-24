@@ -1289,6 +1289,8 @@ def test_findings_are_labelled_defects_or_suggestions():
     )
     assert "the run says that the round is half done" in agents
     assert "only the failed reviewer runs again" in agents
+    assert "Continue investigating, fixing, testing and committing locally." in agents
+    assert "Never count a failed or partial run as a pass" in agents
     assert "half done" in autoreview.HALF_DONE_NOTICE
     assert "last used more than 30 days ago" in agents
     assert autoreview.REVIEW_KEEP_DAYS == 30

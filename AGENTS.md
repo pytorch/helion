@@ -71,23 +71,26 @@ requests, `git push` to any branch, landing or merging, and `git reset --hard`,
 4. Review at milestones (Code Review).
 5. Before handing back a larger project: rebase onto `origin/main`, shape the
    stack into pull-request-sized commits, run the lanes for the areas touched,
-   run autoreview over the stack, fix what comes up, record the passing review
-   in each commit (Code Review), and report. Submitting is the user's call.
+   run autoreview over the stack and fix what comes up. Record a passing
+   review in each covered commit. If the service remains unavailable, report
+   the pending review (Code Review). Submitting is the user's call.
 6. At the end of a turn, finished work is committed and the tree is clean.
    Stopping to ask the user a question may leave partial work uncommitted;
    say so in the question.
 
 ### When a tool or these instructions are wrong
 
-- `scripts/autoreview.py`, `scripts/gpu_board.py`, `scripts/run_tests.py`,
-  `lint.sh` and the skills are part of the workflow. If one is broken (a
+- If `scripts/autoreview.py` fails or returns an incomplete result, follow
+  Code Review below. Continue local development with the review pending.
+- `scripts/gpu_board.py`, `scripts/run_tests.py`, `lint.sh` and the skills
+  are part of the workflow. If one is broken (a
   crash or traceback, an error exit that is not a finding, a missing
   dependency or login, a hang, output that is clearly wrong), stop the work
   that depends on it and report it to the user: the command, the error and
-  what you were doing. Do not work around it: no skipping the review or
-  substituting your own, no picking GPUs by hand or passing `--no-board` or
-  `--force`, no plain pytest to get past `run_tests.py`, no local patches to
-  the tool. Fixing the tool is fine when that is the task or the user asks.
+  what you were doing. Do not work around it by picking GPUs by hand,
+  passing `--no-board` or `--force`, using plain pytest to get past
+  `run_tests.py` or patching the tool. Fixing the tool is fine when that
+  is the task or the user asks.
   A tool doing its job is not broken: a review finding, a test failure, a
   board refusing busy GPUs or a lint error is work to do.
 - Report bugs in these instructions the same way. When `AGENTS.md` or a skill
@@ -522,15 +525,36 @@ configured Codex model, both at effort `xhigh`; `--claude-model`,
 `--claude-effort`, `--codex-model` and `--codex-effort` (or
 `HELION_AUTOREVIEW_*` variables) change that, e.g. `--claude-model fable
 --claude-effort max` for a deeper pass on risky work.
-A run that fails (a non-zero exit, a reviewer's `ERROR:` line, a timeout) is a
-broken tool: report it rather than skipping the review or reviewing it
-yourself instead. The script first does what can be done. A reviewer that
-fails within seconds of its start is started once more. When one reviewer
-fails and the other finishes, the run still fails, but the finished review
-is saved and the run says that the round is half done: run the `--resume`
-command it prints once, with the code and the commit messages as they are,
-and only the failed reviewer runs again. Report the failure if that run
-fails too.
+
+A reviewer that fails within seconds of its start is started once more
+automatically. When the script can save a resumable session with one
+review finished and the other failed, the run says that the round is half
+done. A failure, timeout or unconfirmed result from a reviewer or the
+step combining the reviews leaves review pending.
+
+1. Try recovery once on the unchanged work. If a reviewer's session is
+   gone (`No conversation found`, `no rollout found`), no session was saved
+   or the script directs you to start over, start a new review without
+   `--resume` (Continuing a review). Otherwise, for a half-done round run
+   the printed `scripts/autoreview.py --resume <id>` command so only the
+   failed reviewer runs again. For other failed rounds with the saved
+   session unchanged, repeat the failed autoreview command.
+   The interactive `claude --resume … --fork-session` command only lets
+   you read a reviewer's conversation.
+2. If recovery fails, report the command, error, session ID if any and log
+   location. Keep the session and logs. Continue investigating, fixing,
+   testing and committing locally. Check any partial findings, including
+   `<reviewer>-review.txt` files in the run's log directory, and address
+   the ones that hold.
+3. After making progress or when the service recovers, review the updated
+   work. Use the saved session when possible (Continuing a review). Start
+   a new review if none was saved or the script directs you to. If review
+   remains unavailable at handoff, say which work still needs review.
+
+Never count a failed or partial run as a pass, substitute your own review,
+drop a reviewer or patch the tool to get past a failure. Fixing the tool
+is fine when that is the task or the user asks.
+
 The reviewers read: the change, the code around it, its history and the
 sources of installed packages. They run nothing (no tests, builds, scripts
 or snippets) and write no files, so Codex's read-only sandbox is all that a
@@ -685,11 +709,10 @@ set of findings about code that did not change.
   compare), the session belongs to another clone of the repository, or the
   round fails because a reviewer's own session no longer exists (`No
   conversation found`, `no rollout found`; the sessions and the refs are
-  kept for about 30 days). Starting over in that last case is not working
-  around a broken tool. Any other failure of a resumed round is one, as for
-  a first run; it leaves the saved session as it was, or with the round
-  half done (Code Review), so the same command runs the round again or
-  completes it.
+  kept for about 30 days). If the first round was half done and the work
+  has since changed, start a new review when the script directs you to.
+  For later rounds, `--resume` can review the changed work with both
+  reviewers. Follow Code Review above for other failures.
 - Starting over is also yours to choose when what the reviewers remember
   would no longer help: so much has changed since the session's last round
   that little of what they read still stands (a rebase that reworked the
