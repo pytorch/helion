@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -12,16 +13,165 @@ from helion._compiler.compile_environment import tensor_input_sources
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_render_target
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import tcgen05_target as _target
 from helion._testing.cute_fragment_index_domains import _masked_wide_window
 from helion._testing.cute_fragment_index_domains import nested_windowed_cumsum
 from helion._testing.cute_fragment_index_domains import windowed_cumsum
+from helion._testing.cute_fragment_kernels import shifted_matrix_io
+from helion._testing.cute_fragment_kernels import sibling_gathers
+from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 from helion._testing.cute_phase_liveness import grouped_selection_after_producer
 from helion._testing.cute_phase_liveness import routed_phase_config
 import helion.language as hl
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 pytestmark = pytest.mark.cpu_only
+
+
+def _simulated_call(
+    source: str, tmp_path: Path, name: str, *args: object
+) -> tuple[object, list[dict[str, int]]]:
+    """Call the generated host function, replaying each launch in the
+    fragment simulator; return its result and each launch's packet counts."""
+    path = tmp_path / f"{name}.py"
+    path.write_text(source)
+    fn = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.decorator_list
+    )
+    names = [a.arg for a in fn.args.args]
+    counts: list[dict[str, int]] = []
+
+    def launch(
+        kernel: object, grid: tuple[int, ...], *launched: object, **_: object
+    ) -> None:
+        counts.append(
+            simulate_independent_fragment(
+                source, dict(zip(names, launched, strict=True)), {}, grid[0]
+            )
+        )
+
+    result = getattr(load_generated_module(path), name)(*args, _launcher=launch)
+    return result, counts
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_one_register_packet_for_contiguous_sibling_gathers(dtype: torch.dtype) -> None:
+    width = 16 // dtype.itemsize
+    x = torch.empty(5, 32 * width, dtype=dtype)
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(sibling_gathers, (x, width, width, "plain"))
+        config = helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+        code = bound.to_code(config)
+        assert "fragment_sibling_packet = cute.make_rmem_tensor" in code
+        assert code.count("num_bits_per_copy=128") == 1
+        assert code.index("fragment_sibling_packet.fill(") < code.index("cute.copy(")
+        for lane in range(width):
+            assert f"fragment_sibling_packet[{lane}]" in code
+        # The last block has just one live row. Follow the actual copy's
+        # predicate back to the row bound, not merely to a guarded load.
+        tree = ast.parse(code)
+        (guard,) = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and any(
+                "fragment_sibling_packet)" in ast.unparse(stmt) for stmt in node.body
+            )
+        ]
+        assignments = {
+            stmt.targets[0].id: stmt.value
+            for stmt in ast.walk(tree)
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name)
+        }
+
+        def requires_row_bound(term: ast.expr) -> bool:
+            if isinstance(term, ast.Name) and term.id in assignments:
+                return requires_row_bound(assignments[term.id])
+            if isinstance(term, ast.BoolOp) and isinstance(term.op, ast.And):
+                return any(requires_row_bound(child) for child in term.values)
+            return (
+                isinstance(term, ast.Compare)
+                and isinstance(term.ops[0], ast.Lt)
+                and isinstance(term.comparators[0], ast.Constant)
+                and term.comparators[0].value == x.size(0)
+            )
+
+        assert requires_row_bound(guard.test)
+        assert "fragment_sibling_packet" not in bound.to_code(
+            helion.Config(block_sizes=[4])
+        )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["partial_set", "mask", "alias", "offset", "row_stride", "partial_row", "aot"],
+)
+def test_unproved_sibling_gathers_keep_the_existing_load(reason: str) -> None:
+    offset = int(reason == "offset")
+    stride = 256 + int(reason == "row_stride")
+    x = torch.empty(5 * stride + offset, dtype=torch.bfloat16).as_strided(
+        (5, 255 if reason == "partial_row" else 256), (stride, 1), offset
+    )
+    args = (
+        x,
+        8,
+        7 if reason == "partial_set" else 8,
+        reason,
+    )
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(sibling_gathers, args)
+        if reason == "aot":
+            bound.config_spec.unversioned_aot_owner = True
+        code = bound.to_code(
+            helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+        )
+    assert "fragment_sibling_packet" not in code
+
+
+def test_sibling_packet_uses_the_launched_matrix_layout() -> None:
+    # The call pointer is aligned; the generated wrapper moves the input
+    # itself to offset 1, which is only four-byte aligned at the launch.
+    x = torch.arange(648, dtype=torch.float32)[4:644].view(5, 128)
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(sibling_gathers, (x, 4, 4, "move_input"))
+        code = bound.to_code(
+            helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+        )
+    assert "cutlass.const_expr(x.iterator.alignment >= 16)" in code
+    assert "if not fragment_sibling_layout:" in code
+    assert ".load()" in code.split("if not fragment_sibling_layout:", 1)[1]
+
+
+def test_sibling_packet_alignment_follows_the_view_not_its_allocation() -> None:
+    # The clone is aligned, but the generated host wrapper computes the
+    # view's offset from the runtime input. Its trace can see a zero offset.
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def shifted_gather(src: torch.Tensor) -> torch.Tensor:
+        matrix = src.clone().as_strided((5, 128), (128, 1), src.storage_offset())
+        out = torch.empty((5, 16), dtype=src.dtype, device=src.device)
+        for row in hl.tile(5):
+            lane = hl.arange(32)
+            subtotal = hl.zeros([row, 32], dtype=torch.float32)
+            for j in hl.static_range(4):
+                subtotal = (
+                    subtotal + matrix[row.index[:, None], (4 * lane + j)[None, :]]
+                )
+            out[row, :] = subtotal.reshape(subtotal.size(0), 2, 16).sum(1)
+        return out
+
+    x = torch.arange(649, dtype=torch.float32)[1:]
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(shifted_gather, (x,))
+        code = bound.to_code(
+            helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+        )
+    assert "fragment_sibling_packet" not in code
 
 
 @pytest.mark.parametrize(
@@ -192,3 +342,106 @@ def test_slab_declines_an_int32_window_wrapped_by_a_folded_displacement() -> Non
         assert not bound.config_spec.cute_fragment_slab_loads_root_ids
         source = bound.to_code(bound.config_spec.default_config())
         assert "fragment_slab_scalar" not in source
+
+
+@pytest.mark.parametrize("offset,move", [(0, False), (1, False), (4, True)])
+def test_row_packet_view_of_owned_storage_checks_its_actual_pointer(
+    offset: int, move: bool, tmp_path
+) -> None:
+
+    x = torch.arange(648 + offset, dtype=torch.float32)[offset:]
+    if move:
+        x = x[:640].view(5, 128)
+    view = (
+        x.clone().as_strided((5, 128), (128, 1), x.storage_offset())
+        if not move
+        else x.as_strided((5, 128), (128, 1), 1)
+    )
+    config = (
+        helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+        if move
+        else helion.Config(block_sizes=[4], cute_fragment_vector_io=True)
+    )
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(shifted_matrix_io, (x, move))
+        source = bound.to_code(config)
+    assert "num_bits_per_copy=128" in source
+    (out, sums), (counts,) = _simulated_call(
+        source, tmp_path, "shifted_matrix_io", x, move
+    )
+    if offset == 0:
+        assert counts["host_vector_reads"] > 0 and counts["host_vector_writes"] > 0
+    else:
+        assert counts["host_vector_reads"] == 0
+    assert torch.equal(out, view)
+    assert torch.equal(sums, view.reshape(5, 32, 4).sum(2).reshape(5, 2, 16).sum(1))
+
+
+@pytest.mark.parametrize("kind", ["Int32", "Uint32"])
+def test_simulated_four_word_integer_packet(kind: str) -> None:
+    source = f"""
+@cute.kernel
+def _helion_integer_packet(x, out):
+    layout = cute.make_layout((4,))
+    atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.{kind}, num_bits_per_copy=128)
+    packet = cute.make_rmem_tensor(layout, cutlass.{kind})
+    scratch = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.{kind}, (8,), byte_alignment=16)
+    row = cute.make_tensor(scratch.iterator + 4, layout)
+    cute.copy(atom, cute.make_tensor(x.iterator, layout), packet)
+    packet[0] = cutlass.{kind}(packet[0])
+    cute.copy(atom, packet, row)
+    cute.copy(atom, row, packet)
+    cute.copy(atom, packet, cute.make_tensor(out.iterator, layout))
+"""
+    x = (
+        torch.tensor([-5, 0, 2**30, 2**31 - 1], dtype=torch.int32)
+        if kind == "Int32"
+        else torch.tensor([2**32 - 1, 0, 4, 2**31], dtype=torch.uint32)
+    )
+    out = torch.zeros_like(x)
+    packets = simulate_independent_fragment(source, {"x": x}, {"out": out}, 1)
+    assert torch.equal(out, x)
+    assert packets["host_vector_reads"] == packets["host_vector_writes"] == 1
+
+
+def test_simulated_int32_scratch_offset_is_four_bytes_per_word() -> None:
+    source = """
+@cute.kernel
+def _helion_bad_alignment():
+    scratch = cutlass.utils.SmemAllocator().allocate_tensor(cutlass.Int32, (8,), byte_alignment=16)
+    (scratch.iterator + 2).align(16)
+"""
+    with pytest.raises(AssertionError):
+        simulate_independent_fragment(source, {}, {}, 1)
+
+
+def test_simulator_refuses_a_lane_register_read_for_every_element(tmp_path) -> None:
+    # Each thread's sibling packet holds its own row's columns. The serial
+    # walk visits every thread's element on one thread, so it refuses the
+    # packet instead of publishing thread 0's lanes everywhere.
+    x = torch.arange(640, dtype=torch.float32).reshape(5, 128)
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(sibling_gathers, (x, 4, 4, "plain"))
+        source = bound.to_code(
+            helion.Config(block_sizes=[4], cute_fragment_packet_loads=True)
+        )
+    with pytest.raises(NotImplementedError, match="fragment_sibling_packet"):
+        _simulated_call(source, tmp_path, "sibling_gathers", x, 4, 4, "plain")
+
+
+def test_simulator_refuses_an_unrolled_walk_over_one_threads_slots() -> None:
+    # The walk visits the simulated thread's slots alone; with stores kept
+    # on their thread (per_thread_stores) that is the intended replay.
+    source = """
+@cute.kernel
+def _helion_unrolled(out):
+    fragment_thread = cute.arch.thread_idx()[0]
+    for fragment_slot in cutlass.range_constexpr(2):
+        fragment_index = fragment_thread + fragment_slot * 4
+        (out.iterator + fragment_index).store(cutlass.Float32(1))
+"""
+    out = torch.zeros(8)
+    with pytest.raises(NotImplementedError, match="fragment_slot"):
+        simulate_independent_fragment(source, {}, {"out": out}, 1)
+    simulate_independent_fragment(source, {}, {"out": out}, 1, per_thread_stores=True)
+    assert out.tolist() == [1, 0, 0, 0, 1, 0, 0, 0]

@@ -13,6 +13,7 @@ from helion._compiler.cute.fragment_slab_loads import plan_slab_loads
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import tcgen05_mma_support
+from helion._testing.cute_fragment_kernels import aligned_packet_source
 from helion._testing.cute_fragment_kernels import anchored_gram
 from helion._testing.cute_fragment_kernels import chunk_cumsum
 from helion._testing.cute_fragment_kernels import fragment_config
@@ -94,7 +95,9 @@ def test_varlen_windows_at_one_runtime_offset_share_a_slab(_cpu_only: None) -> N
     everything = bound.to_code(
         fragment_config(bound, **{SLAB: True, VEC: True, BATCH: True})
     )
-    assert everything.count(".load()") == 4  # the two tables, twice
+    assert (
+        aligned_packet_source(everything).count(".load()") == 4
+    )  # the two tables, twice
     assert everything.count("cute.copy(") == 3 * 2 + 2
     assert "cute.make_layout((8,)), cutlass.BFloat16" in everything
     assert "cute.make_layout((4,)), cutlass.Float32" in everything
@@ -142,7 +145,7 @@ def test_varlen_windows_along_the_contiguous_dim_share_a_slab(
     everything = bound.to_code(
         fragment_config(bound, **{SLAB: True, VEC: True, BATCH: True})
     )
-    assert everything.count(".load()") == 5
+    assert aligned_packet_source(everything).count(".load()") == 5
     assert everything.count(PACKET) == 1 and everything.count("cute.copy(") == 1
 
 
@@ -218,8 +221,8 @@ def test_odd_rows_decline_the_packets(_cpu_only: None) -> None:
     assert bound.config_spec.cute_fragment_vector_io_root_ids
     dense = bound.to_code(fragment_config(bound))
     vec = bound.to_code(fragment_config(bound, **{VEC: True}))
-    assert dense.count(".load()") == vec.count(".load()") == 2
-    assert dense.count(".store(") == 1 and ".store(" not in vec
+    assert dense.count(".load()") == aligned_packet_source(vec).count(".load()") == 2
+    assert dense.count(".store(") == 1 and ".store(" not in aligned_packet_source(vec)
     assert vec.count(PACKET) == 1
     assert dense.count(SYNC) == vec.count(SYNC)
 
@@ -232,7 +235,9 @@ def test_row_packets_replace_every_scalar_access(_cpu_only: None) -> None:
     # through 16-byte packets (two copies per load: global -> registers ->
     # shared; one per store), with one address and one predicate per packet.
     assert scalar.count(".load()") == 10 and scalar.count(".store(") == 2
-    assert ".load()" not in vec and ".store(" not in vec
+    assert ".load()" not in aligned_packet_source(
+        vec
+    ) and ".store(" not in aligned_packet_source(vec)
     assert vec.count("cute.copy(") == 22
     assert vec.count(PACKET) == 22
     # bf16 packets are eight lanes, fp32 packets four; the shared-memory
@@ -354,7 +359,7 @@ def test_slab_loads_stage_each_tensor_once(_cpu_only: None) -> None:
     )
     assert everything.count(SYNC) == 9
     assert everything.count("cute.copy(") == 8  # 3 slabs x 2 + 2 stores
-    assert ".load()" not in everything
+    assert ".load()" not in aligned_packet_source(everything)
 
 
 def test_slab_plan_declines_a_single_window_root(_cpu_only: None) -> None:
@@ -475,7 +480,7 @@ def test_a_slab_along_the_contiguous_dim_is_walked(_cpu_only: None) -> None:
     vectors = bound.to_code(fragment_config(bound, **{VEC: True}))
     everything = bound.to_code(fragment_config(bound, **{SLAB: True, VEC: True}))
     assert vectors.count(PACKET) == 3 and everything.count(PACKET) == 1
-    assert everything.count(".load()") == 1
+    assert aligned_packet_source(everything).count(".load()") == 1
     assert everything.count("cute.copy(") == 1 and "cute.copy(" not in slabs
 
 
@@ -517,5 +522,5 @@ def test_engine_varlen_gram_plans_three_slabs(_cpu_only: None) -> None:
     # fragment route's slab loads this test pins are reached with it off.
     assert bound.config_spec.default_config().config[RSB] == "on"
     code = bound.to_code(fragment_config(bound, **{SLAB: True, VEC: True, RSB: "off"}))
-    assert code.count(".load()") == 4
+    assert aligned_packet_source(code).count(".load()") == 4
     assert code.count("fragment_slab_scalar") >= 2

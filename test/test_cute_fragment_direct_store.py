@@ -25,6 +25,7 @@ from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import tcgen05_mma_support
+from helion._testing.cute_fragment_kernels import aligned_packet_source
 from helion._testing.cute_fragment_kernels import batched_dot
 from helion._testing.cute_fragment_kernels import chunk_cumsum
 from helion.autotuner.config_fragment import BooleanFragment
@@ -222,6 +223,44 @@ def _lane_loop(code: str) -> str:
     return code.split("for fragment_mma_tile")[1].split(SYNC)[0]
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_pair_sink(g: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    batches, chunk, width = g.shape
+    backing = torch.full((g.numel() + 8,), -7.0, dtype=torch.float32, device=g.device)
+    out = backing.as_strided(g.shape, (chunk * width, width, 1), g.storage_offset())
+    for tile_b, tile_d in hl.tile([batches, width], block_size=[1, None]):
+        idx = hl.arange(chunk)
+        ltri = (idx[:, None] >= idx[None, :]).to(torch.float32)
+        lower = ltri[None, :, :].broadcast_to([tile_b, chunk, chunk])
+        out[tile_b, :, tile_d] = hl.dot(lower, g[tile_b, :, tile_d].float())
+    return out, backing
+
+
+def test_direct_pair_store_checks_the_launch_argument(_cpu_only: None) -> None:
+    g = torch.ones(4 * 64 * 128 + 1, dtype=torch.bfloat16)[1:].view(4, 64, 128)
+    bound = cpu_bind(_shifted_pair_sink, (g,))
+    code = bound.to_code(_config(bound, **{DOT: "tf32_mma", VEC: True}))
+    loop = _lane_loop(code)
+    assert "out.iterator.alignment >= 8" in loop and ".align(8)" in loop
+    assert "fragment_scalar_lane" in loop and ".store(" in loop
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_direct_pair_store_at_four_byte_offset() -> None:
+    values = (
+        torch.arange(4 * 64 * 128 + 1, device=DEVICE).remainder(7).to(torch.bfloat16)
+    )
+    g = values[1:].view(4, 64, 128)
+    bound = _shifted_pair_sink.bind((g,))
+    config = _config(bound, **{DOT: "tf32_mma", VEC: True})
+    assert ".align(8)" in _lane_loop(bound.to_code(config))
+    out, backing = bound.compile_config(config)(g)
+    assert out.data_ptr() % 8 == 4
+    torch.testing.assert_close(out, torch.cumsum(g.float(), dim=1), rtol=0, atol=0)
+    assert backing[0].item() == -7 and (backing[1 + g.numel() :] == -7).all().item()
+
+
 def test_the_stored_dot_writes_from_the_lanes(_cpu_only: None) -> None:
     g = torch.ones(4, 64, 128, dtype=torch.bfloat16)
     bound = cpu_bind(chunk_cumsum, (g,))
@@ -248,7 +287,7 @@ def test_the_stored_dot_writes_from_the_lanes(_cpu_only: None) -> None:
     # ``cute_fragment_vector_io`` a lane's two adjacent columns leave as one
     # aligned 8-byte pair.
     assert _lane_loop(tf32).count(".store(") == 4 and PACKET not in tf32
-    assert ".store(" not in vec
+    assert ".store(" not in aligned_packet_source(vec)
     assert _lane_loop(vec).count(PACKET) >= 2 and _lane_loop(vec).count(PAIR) == 2
     assert ".align(8)" in _lane_loop(vec)
 
