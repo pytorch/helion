@@ -2314,16 +2314,30 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * w[None, None, :].squeeze(0)
             return out
 
+        # Every use of the squeezed weight counts, not only a single one.
+        @helion.kernel(autotune_effort="none")
+        def mul_add_weight_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[None, None, :].squeeze(0)
+                out[tile_m, :] = x[tile_m, :] * v + v
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(16, 32, device=DEVICE)
         w = torch.randn(32, device=DEVICE)
         grad_out = torch.randn_like(x)
-        for kernel in (mul_weight, mul_weight_none, mul_weight_squeeze):
+        for kernel, reference in (
+            (mul_weight, operator.mul),
+            (mul_weight_none, operator.mul),
+            (mul_weight_squeeze, operator.mul),
+            (mul_add_weight_squeeze, lambda x, w: x * w + w),
+        ):
             kernel(x, w)
             grad_x, grad_w = helion.experimental.backward(kernel, grad_out, x, w)
             x_ref = x.clone().requires_grad_(True)
             w_ref = w.clone().requires_grad_(True)
-            (x_ref * w_ref).backward(grad_out)
+            reference(x_ref, w_ref).backward(grad_out)
             torch.testing.assert_close(grad_x, x_ref.grad)
             torch.testing.assert_close(grad_w, w_ref.grad)
 
@@ -2361,15 +2375,24 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] + w[:, :]
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None, :].squeeze(1)
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(64, device=DEVICE)
         t = torch.randn(5, device=DEVICE)
         scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
         row = torch.randn(1, 256, device=DEVICE)
+        rows = torch.randn(4, 256, device=DEVICE)
         w = torch.randn(1, 256, device=DEVICE)
         # A rank-0 input sends the 1-D loop down the broadcast path, which must
         # still read t whole. A 2-D loop keeps its per-tile loads of a weight
-        # that the forward reads whole along the loop's own axes.
+        # that the forward reads whole along the loop's own axes, also when a
+        # squeeze drops an axis that its subscript inserts.
         cases = (
             ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
             (
@@ -2379,6 +2402,13 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 lambda x, t, scale: (x.unsqueeze(1) > t).sum(1) * x * scale,
             ),
             ("2d_same_rank_weight", add_row_weight, (row, w), operator.add),
+            ("2d_squeezed_weight", mul_row_weight_squeeze, (row, w), operator.mul),
+            (
+                "2d_squeezed_weight_rows",
+                mul_row_weight_squeeze,
+                (rows, w),
+                operator.mul,
+            ),
         )
         for case, kernel, args, reference in cases:
             with self.subTest(case=case):
