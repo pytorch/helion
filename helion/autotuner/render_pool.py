@@ -9,6 +9,17 @@ loads, JIT-compiles and times the earlier configs meanwhile. Each child is
 forked by a supervisor process of its own, which owns its process group
 (``process_utils.SupervisedWorker``).
 
+The autotuner waits for a worker still running when it comes to that
+worker's config until ``timeout`` (``autotune_compile_timeout``) after the
+worker's start, or until twice the longest render it has seen
+(``RenderAhead.note_render``) where that is later; past that the worker is
+given up and the config rendered in the parent. Without the second bound a
+kernel whose renders all take longer than the timeout would lose the one
+worker the autotuner waits for once every ``jobs`` configs (it catches up
+with the pool whenever its configs repeat code it measured) and render that
+config a second time, in the parent and serially, while the other workers
+sit done.
+
 A child forked after the parent initialised CUDA must not touch the driver
 (torch refuses with "Cannot re-initialize CUDA in forked subprocess"). Code
 generation reads a few device facts through ``torch.cuda``: the current
@@ -305,6 +316,8 @@ class RenderFuture:
     timeout: float
     # The worker, from its start until the future is done with it.
     worker: SupervisedWorker | None = None
+    # ``time.monotonic()`` at the worker's start: a step of the wall clock
+    # moves no deadline.
     start_time: float | None = None
     status: RenderStatus = "pending"
     code: str | None = None
@@ -324,14 +337,15 @@ class RenderFuture:
     def seconds_left(self) -> float:
         if self.start_time is None:
             return self.timeout
-        return self.timeout - (time.time() - self.start_time)
+        return self.timeout - (time.monotonic() - self.start_time)
 
     def wait(self, log: AutotuningLogger, group: WorkerGroup) -> None:
         """Block until the render finished or timed out and record the outcome.
 
         The timeout is a deadline on this wait, counted from the worker's
         start: a worker that has exited by the time it is waited for is
-        accepted however long it ran.
+        accepted however long it ran. (``RenderAhead.take`` raises it to
+        twice the longest render seen before it waits.)
         """
         worker = self.worker
         if worker is None or self.status != "pending":
@@ -457,6 +471,11 @@ class RenderAhead:
     the consumer still compiles the config in-process, loading the
     worker's source when there is one.
     ``take`` never raises for a worker problem.
+    ``take`` waits for a worker until ``timeout`` after its start, or until
+    twice ``longest_render`` where that is later: the longest render the
+    consumer has seen, a worker's (taken here) or its own
+    (``note_render``), from earlier batches as well (the consumer passes
+    it on).
     """
 
     def __init__(
@@ -471,8 +490,10 @@ class RenderAhead:
         log: AutotuningLogger,
         needs_worker: Sequence[bool] | None = None,
         shape_state: Callable[[BoundKernel], object] | None = None,
+        longest_render: float = 0.0,
     ) -> None:
         self.kernel = kernel
+        self.longest_render = longest_render
         self.shape_state = shape_state
         self.jobs = max(1, jobs)
         self.facts = facts
@@ -496,12 +517,30 @@ class RenderAhead:
         # The workers in flight.
         self.group = WorkerGroup()
 
+    def note_render(self, seconds: float) -> None:
+        """A render of this kernel outside this pool (one the consumer made
+        itself) took ``seconds``; later waits allow twice the longest."""
+        self.longest_render = max(self.longest_render, seconds)
+
+    def start(self) -> None:
+        """Start the workers of the first ``jobs`` configs now, without
+        waiting for one (``take`` starts them too), for a consumer that
+        works on something else while they render."""
+        self._start_ahead(0)
+
     def take(self, index: int) -> RenderFuture:
         self._start_ahead(index)
         future = self.futures[index]
+        # A worker that runs as long as the kernel's renders do is no hung
+        # one: rendering its config again here costs a whole render more,
+        # serially, while the workers ahead of it have finished.
+        future.timeout = max(future.timeout, 2 * self.longest_render)
         future.wait(self.log, self.group)
         if future.fork_error is not None and not self.unavailable:
             self._give_up(f"Could not fork a render worker ({future.fork_error})")
+        if future.status == "ok":
+            assert future.elapsed is not None
+            self.note_render(future.elapsed)
         if future.status == "ok" and self.shape_state is not None:
             forked = future.forked_shape_state
             if not (
@@ -561,4 +600,4 @@ class RenderAhead:
             self._give_up(f"Could not fork a render worker ({worker.start_error})")
             return
         future.worker = worker
-        future.start_time = time.time()
+        future.start_time = time.monotonic()

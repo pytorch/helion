@@ -15780,9 +15780,12 @@ these labelled lines.
   worker source is not that one is rendered in the parent, so a batch has
   the sources, and the parent the state, of a batch rendered in turn
   without workers, and workers add nothing to the gap there. The CuTe
-  search does not ask for it, because
-  every config the parent then rendered itself would move the state under
-  the sources already timed. That check also counts the reduction blocks a
+  search's batches do not ask for it, because every config the parent then
+  rendered itself would move the state under the sources already timed;
+  the simplification of its selection does
+  (`LocalBenchmarkProvider.render_for_comparison`), and only compares the
+  hashes of the sources, so it loads no worker source. The `shape_state`
+  check also counts the reduction blocks a
   render allocates with static shapes (Triton's tensor-descriptor check,
   for a slice of size 1) as a precaution: a later render of
   `out[tile, :, :] = x[tile, :, :]` with `x` of shape (256, 1, 64) has the
@@ -15801,6 +15804,46 @@ these labelled lines.
   `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`
   (the three workers forked before the first render resolved the size are
   stale): it pins the change of the shape state, not that of the source.
+
+## filter-edits-a-shared-opaque-tunable-in-place
+
+- Area: `autotune_config_filter` and opaque config values (a value that
+  `_copy_config_structure` keeps as it is, such as a list or dict subclass
+  among a user tunable's choices; `helion/autotuner/base_search.py`,
+  `helion/runtime/config.py`), every backend. The simplification of a
+  selection after a search that drops source aliases
+  (`PopulationBasedSearch._simplified_selected_config`, CuTe) is one place
+  that reaches it.
+- What is wrong: a config holds an opaque value by identity. The configs a
+  search generates hold its `EnumFragment` choice itself, and a config
+  copied for the filters (`_stored_config`) or derived from another
+  (`{**config.config, ...}`, as CuTe's `simplified_selected_config` builds
+  its proposals) shares it. A filter that edits such a value in place edits
+  every config that holds it. In the search, `_apply_config_filter` hands
+  the filter the candidate itself: with `user_defined_tunables={"selected":
+  EnumFragment((L([1]), L([2])))}` (`L` a list subclass), two configs
+  unflattened from one flat config hold the same choice, and a filter that
+  appends 2 to `config["selected"]` of one leaves the other holding `[1,
+  2]`. After the search the filter gets a copy of each proposal: for
+  `Config(load_eviction_policies=["last"], tag=L([1]))` and a filter that
+  appends 2 to `tag` where every policy is reset, the proposal is rejected
+  (its key changed under the filter), but the returned selection, measured
+  with `tag == [1]`, holds `[1, 2]`. Both reproduced at c0e91ae08 on CPU,
+  with the harnesses of `test/test_autotuner_config_identity.py` (`_search`)
+  and `test/test_autotuner_source_aliases.py` (`_harness_selection_search`
+  with the CuTe hook).
+- Since: on `main` when the entry was added.
+- Why deferred: opaque values are shared on purpose. `_config_value_key`
+  keys them by identity and contents, and `_copy_config_structure` copies
+  only the builtin containers, so that no copy hook of a user's type runs;
+  `test_handoff_refresh_retains_opaque_config_leaf_identity` pins the
+  identity across flatten and unflatten. A fix has to choose how the
+  filters receive such values, in the search and after it: copied (running
+  the type's copy hooks), or watched for an edit and refused. Either one
+  changes the config-identity contract, which every search and the handoff
+  read. Guarding the simplification alone would leave the search's own
+  candidates as they are.
+- Pinned by: none.
 
 ## precompile-reap-has-no-deadline
 

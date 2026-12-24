@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     from .logger import AutotuningLogger
     from .metrics import AutotuneMetrics
     from .precompile_future import SerializedCompiledFunction
+    from .render_pool import RenderFuture
 
 
 # True while the autotuner compiles configs to measure them (a search's
@@ -858,6 +859,12 @@ _BUDGET_EXEMPT_CANDIDATES = 3
 # succeeds (code generation that reads tensor data, say) are given up after
 # this many in a row: they would only add fork overhead to the serial path.
 _RENDER_POOL_MAX_FORK_ONLY_FAILURES = 3
+# They are given up as well after this many batches in a row of configs
+# rendered for comparison (``LocalBenchmarkProvider.render_for_comparison``)
+# in which workers failed and none rendered: each such batch waits for its
+# workers until their deadline and its configs are rendered in the parent
+# after all.
+_RENDER_POOL_MAX_FAILED_COMPARISON_BATCHES = 3
 # Distinct errors of candidates' benchmark jobs a search warns about, each in
 # full once (``LocalBenchmarkProvider._report_worker_exception``). Errors of
 # re-timings have no limit.
@@ -1268,15 +1275,27 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     _longest_cold_start_seconds: float = 0.0
     # Render workers (see ``_render_ahead``): the CUDA facts they serve,
     # captured once; whether they were given up (a fork failed, or they
-    # kept failing where the parent renders fine); the fork-only failure
-    # streak; and whether a worker timeout was already warned about. Class
-    # defaults, as the facts above: a batch with a precompile pool asks for
-    # render workers too, on a provider built without ``__init__`` as well.
+    # kept failing where the parent renders fine, or rendered nothing for
+    # comparison); whether a batch started one; the fork-only failure
+    # streak; the streak of comparison batches whose workers failed; the
+    # pool of the open comparison batch; and whether a worker timeout was
+    # already warned about. Class defaults, as the facts above: a batch
+    # with a precompile pool asks for render workers too, on a provider
+    # built without ``__init__`` as well.
     _cuda_facts: CudaDeviceFacts | None = None
     _render_pool_unavailable: bool = False
+    _render_workers_started: bool = False
     _render_fork_only_failures: int = 0
+    _failed_comparison_batches: int = 0
+    _comparison_renders: RenderAhead | None = None
     _render_timeout_warned: bool = False
     _invalid_timing_warned: bool = False
+    # The longest render of the kernel seen so far, a worker's or one in
+    # this process (a candidate's compile that loaded no worker's source, or
+    # an accuracy baseline's): a worker still running when its config comes
+    # up is waited for until twice that where it is later than
+    # ``autotune_compile_timeout`` after the worker's start (``RenderAhead``).
+    _longest_render_seconds: float = 0.0
     # Candidates that had no reading because of the prelude
     # (``prelude_failure_cascade``).
     _prelude_failures: int = 0
@@ -2734,6 +2753,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         pool = self._precompile_pool_enabled()
         compiled: CompiledConfig | Exception
+        compile_started = time.perf_counter()
         try:
             if self._faulted is not None and config in self._faulted.configs:
                 raise _BaselineAttemptError(
@@ -2754,6 +2774,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # No collective: the device may be in a bad state.
                 return e
             compiled = e
+        finally:
+            # A render in this process: the longest sets the render workers'
+            # deadline in the batches that follow (``RenderAhead``).
+            self._longest_render_seconds = max(
+                self._longest_render_seconds, time.perf_counter() - compile_started
+            )
         if not pool:
             return compiled
         shared = self._shared_baseline_failure(
@@ -3253,6 +3279,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self._effective_source_repairs.clear()
         self._compiler_seed_source_hashes.clear()
         self._compiler_seed_timeout_retry_claims.clear()
+        self._longest_render_seconds = 0.0
         # Drop the baseline tensors (GPU memory) so refcount frees them
         # the moment the provider loses its last external reference.
         self._baseline_output = None
@@ -4263,7 +4290,143 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self._needs_render_worker(kernel, config) for config in configs
             ],
             shape_state=shape_env_state if keeps_loaded_kernels else None,
+            longest_render=self._longest_render_seconds,
         )
+
+    def comparison_render_jobs(self) -> int:
+        """How many configs :meth:`render_for_comparison` renders at once:
+        the render workers (``_render_jobs``) where candidates render in
+        workers and a batch of the search started one, else 0 (also once the
+        workers were given up). A search whose batches forked no render
+        worker (each of one config, say) forks none to compare either."""
+        if not (self._render_pool_enabled() and self._render_workers_started):
+            return 0
+        return self._render_jobs()
+
+    @contextlib.contextmanager
+    def render_for_comparison(self, configs: list[Config]) -> Iterator[RenderAhead]:
+        """Render ``configs`` in forked workers, all at once (up to
+        :meth:`comparison_render_jobs`), for a caller that compares their
+        sources with a source it knows instead of loading them (the
+        simplification of a selection,
+        ``PopulationBasedSearch._simplified_selected_config``).
+
+        Yields the pool with its workers started, so the caller can render
+        another config itself meanwhile, then ``take`` each config in turn;
+        closes it on exit. The workers wait as long as the batches' do
+        (``RenderAhead``), and their renders count toward the longest one,
+        as do the caller's renders meanwhile (:meth:`note_render`).
+        A config the kernel has compiled gets no worker (``"cached"``), and
+        a worker's source is handed out only where its render left the
+        kernel's shape state as it was at the fork and the parent's state
+        is still that one at the take (``shape_env_state``, which the
+        caller compares with :meth:`render_state` again before it acts on
+        the source later): the source this process would render then,
+        whose render would leave nothing that later renders read.
+
+        A worker that fails or runs past its deadline is logged at debug
+        level: the caller renders that config itself where it needs the
+        answer. After ``_RENDER_POOL_MAX_FAILED_COMPARISON_BATCHES`` batches
+        in a row in which workers failed and none rendered, the workers are
+        given up (:meth:`comparison_render_jobs` is 0 from then on).
+        """
+        from ..runtime.kernel import BoundKernel
+
+        kernel = self.kernel
+        assert isinstance(kernel, BoundKernel)
+        if self._cuda_facts is None:
+            self._cuda_facts = CudaDeviceFacts.capture(kernel.env.device)
+        renders = RenderAhead(
+            kernel,
+            configs,
+            jobs=self._render_jobs(),
+            timeout=self.settings.autotune_compile_timeout,
+            facts=self._cuda_facts,
+            result_path=self._next_precompile_result_path,
+            log=self.log,
+            needs_worker=[
+                self._needs_render_worker(kernel, config) for config in configs
+            ],
+            shape_state=shape_env_state,
+            longest_render=self._longest_render_seconds,
+        )
+        try:
+            self._comparison_renders = renders
+            renders.start()
+            yield renders
+        finally:
+            self._comparison_renders = None
+            renders.close()
+            if renders.unavailable:
+                self._render_pool_unavailable = True
+            self._longest_render_seconds = max(
+                self._longest_render_seconds, renders.longest_render
+            )
+            self._note_comparison_renders(renders.futures)
+
+    def note_render(self, seconds: float) -> None:
+        """A render of the kernel in this process took ``seconds`` (one the
+        caller of :meth:`render_for_comparison` made): the longest render
+        sets the render workers' deadline, of the open comparison batch's
+        workers too, as a batch's own renders do."""
+        self._longest_render_seconds = max(self._longest_render_seconds, seconds)
+        if self._comparison_renders is not None:
+            self._comparison_renders.note_render(seconds)
+
+    def _note_comparison_renders(self, futures: Sequence[RenderFuture]) -> None:
+        """Log the workers of a :meth:`render_for_comparison` batch that
+        failed or ran past their deadline, and give the workers up after
+        ``_RENDER_POOL_MAX_FAILED_COMPARISON_BATCHES`` batches in a row in
+        which workers failed and none rendered (a ``"stale"`` worker
+        rendered, though its source is not taken)."""
+        failures = [
+            future for future in futures if future.status in ("error", "timeout")
+        ]
+        for future in failures:
+            if future.status == "timeout":
+                self.log.debug(
+                    lambda future=future: (
+                        f"Render worker exceeded {future.timeout:.0f}s for "
+                        f"{future.config!r}; it is rendered in-process where "
+                        "its comparison is needed."
+                    )
+                )
+            else:
+                self.log.debug(
+                    lambda future=future: (
+                        f"Render worker failed for {future.config!r}; it is "
+                        "rendered in-process where its comparison is needed:\n"
+                        f"{future.error}"
+                    )
+                )
+        if any(future.status in ("ok", "stale") for future in futures):
+            self._failed_comparison_batches = 0
+            return
+        if not failures:
+            return
+        self._failed_comparison_batches += 1
+        if self._failed_comparison_batches < _RENDER_POOL_MAX_FAILED_COMPARISON_BATCHES:
+            return
+        self._render_pool_unavailable = True
+        # Their errors are logged above, at debug level, and none here: such
+        # an error can be the config's own, which its render in-process
+        # raises again and logs by its classification, and not at all under
+        # ``autotune_ignore_errors``.
+        message = (
+            f"Render workers rendered nothing in {self._failed_comparison_batches} "
+            "batches in a row of configs to compare; rendering them in-process."
+        )
+        if self.settings.autotune_ignore_errors:
+            self.log.debug(message)
+        else:
+            self.log.warning(message)
+
+    def render_state(self) -> object:
+        """The kernel's shape state now (``render_pool.shape_env_state``): a
+        source :meth:`render_for_comparison` handed out is the one this
+        process would render while this equals its future's
+        ``forked_shape_state``."""
+        return shape_env_state(cast("BoundKernel[Any]", self.kernel))
 
     def benchmark(
         self,
@@ -4286,14 +4449,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         :mod:`helion.autotuner.render_pool`); the parent then only loads the
         source (and, streaming, JIT-compiles at first call and times). With a
         pool the batch's precompiles start once every source is loaded.
-        Whatever a worker's outcome (source, error, timeout past
-        ``autotune_compile_timeout``, no worker at all) the parent compiles
-        the config in-process, loading the worker's source when there is one
-        and generating it otherwise,
+        Whatever a worker's outcome (source, error, timeout past its
+        deadline, no worker at all) the parent compiles the config
+        in-process, loading the worker's source when there is one and
+        generating it otherwise,
         so a worker never fails a config and the per-config control flow,
         including the distributed collectives, is the same on every rank.
         Workers that keep failing where the parent renders fine are given
-        up for the rest of the search.
+        up for the rest of the search. A worker's deadline is
+        ``autotune_compile_timeout`` after its start, or twice the longest
+        render of the kernel seen so far where that is later
+        (``RenderAhead``).
 
         The budget hook (``budget_exceeded_fn``) is asked before each
         config's compile and, with a pool, before each config's timing; a
@@ -4473,6 +4639,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     )
                 )
 
+        def note_parent_render(rendered: RenderFuture | None, seconds: float) -> None:
+            """A compile that took ``seconds`` here rendered the config unless
+            it loaded a worker's source (``"ok"``): the longest render sets
+            the render workers' deadline. A config given no worker
+            (``"cached"``) is rendered here where the kernel does not hold
+            it (one that leaves out a user tunable, say); one the kernel
+            holds takes milliseconds, which leaves the longest as it was.
+            The pool learns of it at its next take, below."""
+            if rendered is not None and rendered.status == "ok":
+                return
+            self._longest_render_seconds = max(self._longest_render_seconds, seconds)
+
         def compile_unit(unit: list[int]) -> None:
             """Compile (code generation, or the load of a worker's render) one
             unit's configs in this process, then drop the configs whose code
@@ -4510,6 +4688,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # (its source loaded when the worker produced one, generated
                 # otherwise), so the per-config control flow and the
                 # collectives below never depend on worker outcomes.
+                if renders is not None:
+                    # Every render in this process so far, the batch's and
+                    # an accuracy baseline's compiled while it streams,
+                    # sets the deadline of the worker taken now.
+                    renders.note_render(self._longest_render_seconds)
                 rendered = renders.take(i) if renders is not None else None
                 worker_failed = rendered is not None and rendered.status in (
                     "error",
@@ -4527,10 +4710,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 elif rendered is not None and rendered.status == "timeout":
                     # Rendering in-process now costs the same render again; a
                     # timeout alone never fails the config.
+                    deadline = (
+                        "autotune_compile_timeout"
+                        if rendered.timeout <= self.settings.autotune_compile_timeout
+                        else "twice the longest render so far"
+                    )
                     self.log(
                         f"Render worker exceeded {rendered.timeout:.0f}s "
-                        f"(autotune_compile_timeout) for {config!r}; rendering "
-                        "in-process.",
+                        f"({deadline}) for {config!r}; rendering in-process.",
                         level=logging.WARNING
                         if not self._render_timeout_warned
                         else logging.DEBUG,
@@ -4569,6 +4756,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         inline_compile_times[i] = rendered.elapsed
                     else:
                         inline_compile_times[i] = time.perf_counter() - compile_started
+                        note_parent_render(rendered, inline_compile_times[i])
                     if worker_failed and renders is not None:
                         # The worker failed where the parent did not: a
                         # fork-only failure (code generation reading tensor
@@ -4591,6 +4779,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                                 "candidates in-process."
                             )
                 except Exception as e:
+                    note_parent_render(rendered, time.perf_counter() - compile_started)
                     if worker_failed or (
                         rendered is not None and rendered.status == "cached"
                     ):
@@ -5068,6 +5257,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 renders.close()
                 if renders.unavailable:
                     self._render_pool_unavailable = True
+                if any(future.start_time is not None for future in renders.futures):
+                    # (``comparison_render_jobs``)
+                    self._render_workers_started = True
+                self._longest_render_seconds = max(
+                    self._longest_render_seconds, renders.longest_render
+                )
 
         # A budget cut can end the batch before its last config, where the
         # compile error of an all-failing batch would have surfaced; the first

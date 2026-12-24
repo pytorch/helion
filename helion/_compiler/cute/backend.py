@@ -4137,7 +4137,7 @@ class CuteBackend(Backend):
     ) -> None:
         compiled_fn = getattr(module, kernel_name, None)
         kernels = self._compiled_kernels(compiled_fn, kernel_name)
-        source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        source_hash = self.rendered_source_hash(source)
         # Shared stage modules retain their own source hash. Two bundles may
         # reuse the same stage while differing in another stage's configuration.
         targets = (
@@ -4148,6 +4148,11 @@ class CuteBackend(Backend):
         for target in targets:
             with contextlib.suppress(AttributeError, TypeError):
                 target._helion_cute_source_hash = source_hash  # type: ignore[attr-defined]
+
+    def rendered_source_hash(self, source: str) -> str:
+        # What ``annotate_compiled_module`` attaches to the module loaded
+        # from ``source``.
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
     def generated_source_hash(self, compiled_fn: object) -> str | None:
         source_hash = getattr(compiled_fn, "_helion_cute_source_hash", None)
@@ -4193,11 +4198,27 @@ class CuteBackend(Backend):
         # hinted load: the policy leaves no trace in the code.  Which slots
         # those are is decided by the lane passes after codegen, so it is
         # read off renders: every policy reset at once first (one render when
-        # all are dead), else slot by slot, keeping each reset that leaves
-        # the source as it is.  The load-form knobs the search set for the
-        # policies go with them where the source allows.  What is returned
-        # is a config ``same_source`` accepted, as it was asked about, or
-        # ``config`` itself.
+        # all are dead), else in groups, keeping each reset that leaves the
+        # source as it is.  A group whose reset changes the source is halved
+        # down to its first live slot, and the group size follows the dead
+        # and live slots found so far (Hwang's generalized binary splitting,
+        # with what was found standing in for the number of live slots it
+        # needs): one slot at a time while live slots are as common as dead
+        # ones, as the slot-by-slot resets this replaces went, and at most
+        # about 2 k log2(n / k) renders for a few (k) live slots among n set
+        # ones, where one per slot took n.  (A hinted 2-byte tensor keeps
+        # its packets' hint only while all of its slots agree,
+        # ``record_element_packet_policy``, so each of its slots is live: a
+        # selection that hints such tensors throughout still takes about a
+        # render per slot.)  Where resetting a group changes the source
+        # exactly when it holds a slot whose reset alone does, every dead
+        # slot is reset and every live one kept, as the slot-by-slot resets
+        # did.  The load-form knobs the search set for the policies go with
+        # them where the source allows.  What is returned is a config
+        # ``same_source`` accepted, as it was asked about, or ``config``
+        # itself.  Nothing but the answers decides what is asked next, as
+        # the contract requires: the search may run this again for each
+        # wave of renders.
         policies = config.config.get("load_eviction_policies")
         if not isinstance(policies, list) or not any(policies):
             return config
@@ -4223,21 +4244,52 @@ class CuteBackend(Backend):
         # ``cleared`` dropped the form knobs too.  Where the config names
         # one, the policies may all be dead with the knob alive (it also
         # predicates a masked element whose hint the kernel spells out), so
-        # resetting the last set policy is asked about as well.
+        # resetting every policy is asked about as well.
         forms = any(config.config.get(key) is True for key in CUTE_LOAD_HINT_FORM_KEYS)
         accepted = config
         live = list(policies)
-        for index, policy in enumerate(policies):
+
+        def reset(group: Sequence[int]) -> bool:
+            """Reset the policies of ``group`` where the source allows;
+            whether it did."""
+            nonlocal accepted, live
             trial = [*live]
-            trial[index] = ""
-            # Without a form knob ``cleared`` is answered: the last set
-            # policy stays.
-            if policy == "" or not (forms or any(trial)):
-                continue
+            for index in group:
+                trial[index] = ""
+            # Without a form knob every policy reset is ``cleared``, which
+            # is answered.
+            if not (forms or any(trial)):
+                return False
             candidate = with_policies(trial)
-            if same_source(candidate):
-                live = trial
-                accepted = candidate
+            if not same_source(candidate):
+                return False
+            live = trial
+            accepted = candidate
+            return True
+
+        pending = [index for index, policy in enumerate(policies) if policy != ""]
+        dead = kept = 0
+        while pending:
+            ratio = (dead + 1) // (kept + 1)
+            group = pending[: 1 << max(0, ratio.bit_length() - 1)]
+            settled = set(group)
+            if reset(group):
+                dead += len(group)
+            else:
+                # The group holds a live slot: its first one is in the half
+                # whose reset changes the source, or past the half whose
+                # reset does not (where slots act each on its own).  The
+                # slots after it are asked about again.
+                while len(group) > 1:
+                    half = group[: len(group) // 2]
+                    if reset(half):
+                        dead += len(half)
+                        group = group[len(half) :]
+                    else:
+                        settled -= set(group[len(half) :])
+                        group = half
+                kept += 1
+            pending = [index for index in pending if index not in settled]
         # A load-form knob the search set for the policies (``open_load_hint_
         # forms``) is dead when no policy that stays needs its form.
         for key in CUTE_LOAD_HINT_FORM_KEYS:

@@ -61,6 +61,9 @@ from helion.autotuner.process_utils import start_without_collection
 from helion.autotuner.render_pool import CudaDeviceFacts
 from helion.autotuner.render_pool import RenderAhead
 import helion.language as hl
+from helion.runtime.config_cache import ConfigCache
+from helion.runtime.kernel import BoundKernel
+from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -204,6 +207,39 @@ def _generate_code_collecting_garbage(
     it may run into."""
     gc.collect()
     return "code"
+
+
+def _render_for_half_a_second(config: helion.Config, emit_repro_caller: bool) -> str:
+    """Stand-in for a render worker's code generation that takes longer than
+    a test's timeout."""
+    time.sleep(0.5)
+    return "code"
+
+
+def _render_until_killed(config: helion.Config, emit_repro_caller: bool) -> str:
+    """Stand-in for a render worker's code generation that does not finish."""
+    time.sleep(600)
+    return "code"
+
+
+class _SizeRecordingKernel(BoundKernel):
+    """A bound kernel without ``__init__`` whose code generation takes 0.2 s
+    and, for ``block_sizes=[2]`` only, records a size: it moves the
+    kernel's shape state, here ``state``."""
+
+    state: int = 0
+
+    def to_triton_code(  # type: ignore[override]
+        self, config: helion.Config, *, emit_repro_caller: bool = False
+    ) -> str:
+        time.sleep(0.2)
+        size = config.block_sizes[0]
+        if size == 2:
+            self.state += 1
+        return f"code {size}"
+
+    def _normalized_config_copy(self, config: helion.Config) -> helion.Config:  # type: ignore[override]
+        return helion.Config(**config.config)
 
 
 @contextlib.contextmanager
@@ -907,6 +943,122 @@ class TestRenderAheadBookkeeping(TestCase):
             pool.log.warning.assert_not_called()  # pyrefly: ignore[missing-attribute]
             self.assertTrue(process_utils.release_retired_supervisors(30))
 
+    @pytest.mark.cpu_only
+    def test_a_worker_as_slow_as_the_kernels_renders_is_waited_for(self) -> None:
+        """A worker still running past the timeout is given up and its
+        config rendered in the parent, unless it has run less than twice the
+        longest render seen (the consumer's own, ``note_render``, one handed
+        on from an earlier batch, or a worker's): a kernel whose renders all
+        take longer than the timeout keeps its workers."""
+
+        def pool(
+            tmp: str, render: object = _render_for_half_a_second, **kwargs: object
+        ) -> RenderAhead:
+            rendering = _stub_pool(tmp, timeout=0.1, **kwargs)
+            rendering.kernel.to_triton_code = render  # pyrefly: ignore[missing-attribute]
+            return rendering
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # No render seen yet: past the timeout, the worker is given up.
+            given_up = pool(tmp, _render_until_killed)
+            try:
+                future = given_up.take(0)
+                self.assertEqual(future.status, "timeout")
+                self.assertEqual(future.timeout, 0.1)
+            finally:
+                given_up.close()
+            # A render of 5 s seen: a worker is waited for 10 s.
+            for handed_on in (True, False):
+                waited = pool(tmp, longest_render=5.0 if handed_on else 0.0)
+                if not handed_on:
+                    waited.note_render(5.0)
+                try:
+                    future = waited.take(0)
+                    self.assertEqual(future.status, "ok")
+                    self.assertEqual(future.timeout, 10.0)
+                finally:
+                    waited.close()
+            # A worker's render counts once it is taken.
+            exited = pool(tmp)
+            try:
+                exited._start_ahead(0)
+                deadline = time.monotonic() + 60
+                while exited.group.running() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                future = exited.take(0)
+                self.assertEqual(future.status, "ok")
+                self.assertEqual(exited.longest_render, future.elapsed)
+                assert future.elapsed is not None
+                self.assertGreaterEqual(future.elapsed, 0.5)
+            finally:
+                exited.close()
+
+    @pytest.mark.cpu_only
+    def test_comparison_renders_run_while_the_parent_works(self) -> None:
+        """``LocalBenchmarkProvider.render_for_comparison`` starts a worker
+        for every config before it hands over the pool, so the parent can
+        render another config meanwhile.  A config the kernel has compiled
+        gets no worker, and a worker's source is handed out only where its
+        render left the kernel's shape state as it was at the fork; the
+        workers' renders, and the parent's meanwhile (``note_render``),
+        count toward the longest render, which sets the deadlines of these
+        workers and of later ones."""
+        kernel = object.__new__(_SizeRecordingKernel)
+        compiled = ConfigCache()
+        compiled[helion.Config(block_sizes=[1])] = lambda: None
+        settings = Settings(autotune_precompile_jobs=4)
+        vars(kernel).update(
+            kernel=SimpleNamespace(settings=settings),
+            _env=SimpleNamespace(
+                backend=SimpleNamespace(
+                    render_record=lambda kernel, config: None,
+                    render_registers_specializations=lambda: True,
+                ),
+                device=torch.device("cpu"),
+            ),
+            _compile_cache=compiled,
+        )
+        provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
+        vars(provider).update(
+            kernel=kernel,
+            settings=settings,
+            log=Mock(),
+            _precompile_tmpdir=None,
+            _precompile_result_counter=itertools.count(),
+        )
+        configs = [helion.Config(block_sizes=[size]) for size in range(4)]
+        try:
+            with (
+                patch.object(
+                    benchmark_provider_module,
+                    "shape_env_state",
+                    lambda kernel: kernel.state,
+                ),
+                provider.render_for_comparison(configs) as renders,
+            ):
+                started = [future.worker is not None for future in renders.futures]
+                # A render the parent made meanwhile counts toward the
+                # deadline of these workers too.
+                provider.note_render(0.1)
+                noted = renders.longest_render
+                taken = [renders.take(index) for index in range(4)]
+        finally:
+            if provider._precompile_tmpdir is not None:
+                provider._precompile_tmpdir.cleanup()
+
+        self.assertEqual(started, [True, False, True, True])
+        self.assertEqual(
+            [future.status for future in taken], ["ok", "cached", "stale", "ok"]
+        )
+        self.assertEqual(
+            [future.code for future in taken], ["code 0", None, None, "code 3"]
+        )
+        self.assertEqual(kernel.state, 0)
+        self.assertEqual(noted, 0.1)
+        self.assertGreaterEqual(provider._longest_render_seconds, 0.2)
+        self.assertIsNone(provider._comparison_renders)
+        self.assertEqual([future.worker for future in taken], [None] * 4)
+
     @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
     def test_timeout_kills_what_a_worker_that_exited_left_behind(self) -> None:
         with (
@@ -1565,7 +1717,7 @@ class TestRenderPool(TestCase):
             else:
                 worker = group.start("fork", time.sleep, (600,))
             future.worker = worker
-            future.start_time = time.time()
+            future.start_time = time.monotonic()
             process = worker._process
             assert process is not None and process.pid is not None
             deadline = time.monotonic() + 60
