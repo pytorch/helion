@@ -2316,8 +2316,10 @@ class TestInductorCute(InductorBackendTestCase):
                     fn, a, b, backend="cute", expected=fn(a, b), tol=0
                 )
                 self.assertIn(f"torch.{op.__name__}(", sources[0])
-                self.assertEqual(len(sources), 2)
+                self.assertEqual(len(sources), 1 if n == 128 else 2)
 
+        check(4096, 128, 1, torch.sum, False)
+        check(4096, 128, 1, torch.sum, True)
         check(4096, 1024, 1, torch.sum, False)
         check(4096, 1024, 0, torch.sum, False)
         check(4160, 1024, 0, torch.sum, True)
@@ -2325,6 +2327,20 @@ class TestInductorCute(InductorBackendTestCase):
         check(8192, 512, 1, torch.sum, False)
         check(256, 16384, 0, torch.amax, True)
         check(4096, 1024, 1, torch.sum, True)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_short_column_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b):
+            return (a @ b).float().sum(0, keepdim=True)
+
+        a = torch.randint(-1, 2, (128, 512), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.randint(-1, 2, (512, 4096), dtype=a.dtype, device=DEVICE)
+        (source,) = self.compile(fn, a, b, backend="cute", expected=fn(a, b), tol=0)
+        self.assertIn("out0[tile_x] = torch.sum(", source)
 
     @pytest.mark.slow
     @needs_native_matmul

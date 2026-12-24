@@ -365,11 +365,15 @@ def dot_reduction(node: torch.fx.Node | None) -> tuple[bool, torch.dtype | None]
 
 @dataclass(frozen=True)
 class MatmulReduction:
-    """The matrix reduction shared by the dot and the fold."""
+    """The same trailing reduction on either side of the kernel boundary.
+    A complete row writes the result directly. Otherwise the dot returns
+    fp32 partials and the second kernel reduces those along the same axis.
+    """
 
     source: str
     output: ComputedBuffer
     axis: str
+    persistent: bool
 
     @property
     def partials(self) -> str:
@@ -1090,6 +1094,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         no_runs = kwargs.pop("no_runs", False)
         self.fold: MatmulReduction | None = kwargs.pop("fold", None)
         self.epilogue: MatmulReduction | None = kwargs.pop("matmul_reduction", None)
+        self.full_row = self.epilogue is not None and self.epilogue.persistent
         features = kwargs["features"]
         mix_order = bool(kwargs.get("mix_order_reduction"))
         welford = "welford_reduce" in reduction_types(features)
@@ -1155,11 +1160,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #         ...
             #         out0[tile_y, tile_x] = acc.to(torch.bfloat16)
             row, col = self.dot_axes()
-            # Keep the matrix in output order for both sums. A sum
-            # along M reads the tile as a column reduction. Inductor
-            # places the reduced range on x, so its other range y
-            # becomes the columns for a column sum. In that case a dot
-            # whose rows run on y needs its operands exchanged.
+            # For a column reduction Inductor reorders the loops to
+            # [N, M]. Keep the product orientation for partials, or
+            # use b.T[tile_x, tile_r] @ a.T[tile_r, :] to reduce all
+            # M rows directly in a full-width accumulator.
             self.swap_dot_inputs = (
                 row == self.epilogue.axis
                 if self.epilogue is not None
@@ -1925,7 +1929,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def dim_code(self, dim: object) -> str:
         """A dim of a value's shape, as code: in a persistent reduction tile_r
         is no loop variable but the whole rdim (rdim_code()), or the segment of it
-        emitted (rdim_segment())."""
+        emitted (rdim_segment()). In a full matrix row the last axis
+        is a constant and tile_y becomes the sole tile_x loop."""
+        if self.full_row:
+            if str(dim) == "tile_x":
+                return str(self.extents["x"])
+            if str(dim) == "tile_y":
+                return "tile_x"
         if self.persistent_reduction and str(dim) == "tile_r":
             return self.rdim_code()
         return str(dim)
@@ -1958,7 +1968,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
     def coordinate(self, tile: str) -> str:
         """A subscript's coordinate for `tile`: `:`, the whole row, for tile_r in
-        a persistent reduction, e.g. in0[tile_x, :]."""
+        a persistent reduction, or for tile_x in a full matrix row."""
+        if self.full_row and tile != "tile_r":
+            assert tile in ("tile_x", "tile_y")
+            return ":" if tile == "tile_x" else "tile_x"
         return ":" if self.persistent_reduction and tile == "tile_r" else tile
 
     def create_cse_var(self, *args: Any, **kwargs: Any) -> CSEVariable:  # noqa: ANN401
@@ -2875,7 +2888,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
     @property
     def partial_buffer(self) -> str | None:
-        if self.epilogue is not None:
+        if self.epilogue is not None and not self.full_row:
             return self.epilogue.partials
         return None
 
@@ -2884,6 +2897,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         tiles = ", ".join(TILE_NAMES[axis] for axis in self.outer_axes)
         sizes = ", ".join(str(self.extents[axis]) for axis in self.outer_axes)
         sizes = sizes if len(self.outer_axes) == 1 else f"[{sizes}]"
+        if self.full_row:
+            tiles = "tile_x"
+            sizes = str(self.extents["y"])
         if self.partial_buffer is not None:
             assert self.epilogue is not None
             # Register both tunable block sizes in loop
@@ -3555,8 +3571,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             TILE_NAMES[epilogue.axis],
             upcast_compute_type(dtype),
         )
-        indices = "tile_y.id, tile_x" if epilogue.axis == "y" else "tile_y, tile_x.id"
-        code.writeline(f"ws[{indices}] = {total}")
+        if epilogue.persistent:
+            # The store indexes one axis even for a [1, M] BMM sum or
+            # [M, 1] with keepdim. Pass a vector view to out[tile_x].
+            layout = epilogue.output.get_layout()
+            vector = self.view(
+                epilogue.output,
+                [epilogue.output.get_numel()],
+                [sympy.S.One],
+                layout.offset,
+            )
+            dest = self.tensor_arg(vector, output=True)
+            code.writeline(
+                f"{dest.ref}[tile_x] = {total}.to({epilogue.output.get_dtype()})"
+            )
+        else:
+            indices = (
+                "tile_y.id, tile_x" if epilogue.axis == "y" else "tile_y, tile_x.id"
+            )
+            code.writeline(f"ws[{indices}] = {total}")
 
     def rounded_store_value(
         self, buffer: IndentedBuffer, value: CSEVariable, dtype: torch.dtype
@@ -4379,7 +4412,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.accumulator_count += 1
         acc = CSEVariable(name, ValueRanges.unknown(), dtype, tiles)
         self.outer_vars.add(acc)
-        shape = ", ".join(tiles)
+        shape = self.dims_code(tiles)
         if init == 0 and dtype != torch.bool:
             self.body.writeline(f"{acc} = hl.zeros([{shape}], dtype={dtype})")
         else:
