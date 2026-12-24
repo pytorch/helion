@@ -22,6 +22,7 @@ from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
@@ -35,6 +36,7 @@ from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
 from torch._inductor.lowering import make_pointwise
+from torch._inductor.scheduler import Scheduler
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops as inductor_ops
@@ -2480,6 +2482,46 @@ class TestMatmulReduction(TestCase):
             self.assertIn("return ws", helion_output_code(relu, *args))
             self.assertIn("return ws", helion_output_code(scaled, *args, bias))
 
+    def test_column_sum_over_split_axis(self):
+        # [outer, n, inner] addresses the same columns as [outer * inner, n].
+        # The two reduced dims need not be adjacent.
+        def plain(a, b):
+            y = a @ b
+            z = y.unflatten(0, (4, -1)).transpose(1, 2)
+            return y, z.float().sum((0, -1))
+
+        def epilogue(a, b):
+            y = torch.einsum("mk,kn->mn", a, b)
+            z = y.unflatten(0, (4, -1)).transpose(1, 2).relu()
+            return z.transpose(1, 2).flatten(0, 1), z.float().sum((0, 2))
+
+        for fn, transpose in ((plain, False), (epilogue, False), (epilogue, True)):
+            with (
+                self.subTest(fn=fn.__name__, transpose=transpose),
+                patch.object(HelionChoices, "transpose_matmul", return_value=transpose),
+            ):
+                dot, fold = helion_sources(fn, *self.matrices())
+                self.assertIn("ws[tile_y.begin // 128", dot)
+                self.assertEqual("torch.relu(" in dot, fn is epilogue)
+                self.assertIn("in0[:, tile_x]", fold)
+
+    def test_column_sum_over_mixed_axes_keeps_split(self):
+        # Same extents, but the inner 4 values now come from different
+        # columns. The partials of a column sum cannot be used.
+        def mixed(a, b):
+            y = (a @ b).view(1024, 1024, 4).relu()
+            return y, y.float().sum((0, 2))
+
+        def shared(a, b):
+            y = (a @ b).unflatten(0, (4, -1)).transpose(1, 2)
+            z = y.relu()
+            return y * 2, z, z.float().sum((0, 2))
+
+        self.assertNotIn("return ws", helion_output_code(mixed, *self.matrices()))
+        code = helion_output_code(shared, *self.matrices())
+        self.assertNotIn("return ws", code)
+        self.assertEqual(code.count("torch.sum("), 2)
+
     def test_column_sum_split_without_dense_fusion(self):
         # Each sum has one user, but the scheduler cannot fold it into a
         # dot with broadcast loads, a lossy cast or reinterpreted axes.
@@ -2501,6 +2543,68 @@ class TestMatmulReduction(TestCase):
 
         check(lambda y: (y.sum(-1), y.relu()))
         check(lambda y: (y.relu(), y.sum(-1)))
+
+    def test_reshape_keeps_the_reduction_domain(self):
+        a, b = self.matrices()
+        dot, fold = helion_sources(
+            lambda a, b: (a @ b).view(4096, -1, 32).sum((1, 2)), a, b
+        )
+        self.assertIn("ws[tile_y, tile_x.id] = torch.sum(", dot)
+        self.assertIn("in0[tile_x, :]", fold)
+        code = helion_output_code(lambda a, b: (a @ b).view(4096, -1, 32).sum(2), a, b)
+        self.assertNotIn("return ws", code)
+
+    def test_reshape_keeps_direct_bias_in_dot(self):
+        a = cuda_tensor(1008, 2048, dtype=torch.bfloat16)
+        b = cuda_tensor(1024, 2048, dtype=torch.bfloat16)
+
+        def check(width, bias, in_dot):
+            def fn(a, b, v):
+                y = (a @ b).view(1008, 8, 128) + bias(v)
+                return y.flatten(1), y.float().square().mean((1, 2))
+
+            v = cuda_tensor(width, dtype=torch.bfloat16)
+            with self.subTest(width=width):
+                dot, reduction = helion_sources(fn, a, b.mT, v)
+                self.assertEqual("in2[" in dot, in_dot)
+                self.assertEqual(" + " in reduction, not in_dot)
+
+        check(1024, lambda v: v.view(1, 8, 128), True)
+        check(8, lambda v: v.view(1, 8, 1), False)
+        check(2048, lambda v: v[::2].view(1, 8, 128), False)
+
+    def test_permuted_split_axis_stays_outside_dot(self):
+        def fn(a, b, v):
+            h = (a @ b).view(1008, 8, 128) + v.transpose(1, 2)
+            return h.flatten(1), h.float().square().mean((1, 2))
+
+        a = cuda_tensor(1008, 2048, dtype=torch.bfloat16)
+        b = cuda_tensor(1024, 2048, dtype=torch.bfloat16)
+        v = cuda_tensor(1008, 128, 8, dtype=torch.bfloat16)
+        dot, *rest = helion_sources(fn, a, b.mT, v)
+        self.assertNotIn("in2[", dot)
+        self.assertIn(" + ", "".join(rest))
+
+    def test_rejected_reduction_view_restores_loops(self):
+        original = Scheduler.can_fuse
+        trials = []
+
+        def try_pair(scheduler, producer, reader, *args, **kwargs):
+            before = reader.get_ranges()
+            result = original(scheduler, producer, reader, *args, **kwargs)
+            if len(before[1]) > 1 and not result:
+                trials.append((before, reader.get_ranges()))
+            return result
+
+        a, b = self.matrices()
+        with (
+            patch.object(Scheduler, "can_fuse", try_pair),
+            patch.object(InductorChoices, "can_fuse", return_value=False),
+        ):
+            helion_sources(lambda a, b: (a @ b).view(4096, -1, 32).sum((1, 2)), a, b)
+        self.assertTrue(trials)
+        for before, after in trials:
+            self.assertEqual(before, after)
 
     def test_leave_unrelated_reductions_alone(self):
         # Don't drop a computation in the reduction loader or reapply
@@ -2605,6 +2709,14 @@ class TestMatmulFusion(TestCase):
                 self.assertIn("tmp3 = tmp2 + acc", first)
                 self.assertIn("tmp3.to(torch.bfloat16).to(torch.float32)", first)
 
+        # Views of both keep one kernel too.
+        def viewed(a, b, bias, residual):
+            y = F.linear(a, b.mT, bias)
+            return y.view(a.size(0), 8, -1) + residual.view(a.size(0), 8, -1)
+
+        (dot,) = helion_sources(viewed, *args, bias, residual)
+        self.assertIn("in3[tile_y, tile_x]", dot)
+
         # The residual cannot leave torch.addmm(residual, a, b).
         dot, row = helion_sources(
             lambda a, b, r: (h := torch.addmm(r, a, b), h.float().square().mean(-1)),
@@ -2613,6 +2725,24 @@ class TestMatmulFusion(TestCase):
         )
         self.assertIn("in2[tile_y, tile_x]", dot)
         self.assertNotIn(" + ", row)
+
+    def test_returned_reduction_input_with_split_axis(self):
+        def fn(a, b, residual):
+            y = torch.einsum("mk,kn->mn", a, b).view(a.size(0), 8, -1)
+            h = y + residual.view_as(y)
+            return h.flatten(1), h.float().square().mean((1, 2))
+
+        for m, with_reduction in ((1000, True), (1024, False)):
+            with self.subTest(m=m):
+                a = cuda_tensor(m, 2048, dtype=torch.bfloat16)
+                b = cuda_tensor(1024, 2048, dtype=torch.bfloat16)
+                r = cuda_tensor(m, 1024, dtype=torch.bfloat16)
+                dot, reduction = helion_sources(fn, a, b.mT, r)
+                self.assertEqual(" + " in reduction, with_reduction)
+                self.assertEqual(" + " in dot, not with_reduction)
+                self.assertIn("torch.sum(", reduction)
+                if with_reduction:
+                    self.assertIn("in_out0[tile_x, :] =", reduction)
 
     def test_returned_row_stats_keep_transposed_product(self):
         def fn(a, b, bias, residual):

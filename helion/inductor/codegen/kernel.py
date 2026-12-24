@@ -1504,7 +1504,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
         shared = None
         for node in schedule:
-            if not isinstance(node, SchedulerNode) or not node.is_native_matmul():
+            if not is_native_matmul(node):
                 return False
             body = node._body
             loads = body.memory_usage[MemoryUsageType.LOAD]
