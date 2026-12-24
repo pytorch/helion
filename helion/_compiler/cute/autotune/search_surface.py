@@ -194,6 +194,8 @@ from ..ring_mma_dot import ring_mma_geometry_reason
 from ..ring_mma_dot import ring_mma_smem_budget
 from ..row_carry_stripes import stripe_tiles
 from ..row_carry_terms import can_unroll_carry
+from ..row_lookahead_config import ROW_LOOKAHEAD_STAGES
+from ..row_lookahead_config import row_lookahead_config_refusal
 from ..scalar_store_policy import DESCRIPTOR_POLICIES as SCALAR_DESCRIPTOR_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICY_KEY
@@ -293,6 +295,7 @@ from .config_keys import PIPELINE_ROW_PACKET_CHOICES
 from .config_keys import PIPELINE_ROW_PACKETS_KEY
 from .config_keys import REUSE_INDEXED_INPUT_KEY
 from .config_keys import ROW_DOT_KEY
+from .config_keys import ROW_LOOKAHEAD_KEY
 from .config_keys import SELECTION_HANDOFF_KEY
 from .config_keys import SPARE_ROW_PREFETCH_KEY
 from .config_keys import STAGED_GRID_KEY
@@ -1853,6 +1856,44 @@ def _normalize_cute_pipeline_row_packets(
         config.pop(key)
 
 
+def _normalize_cute_row_lookahead_stages(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_row_lookahead_stages`` (``row_lookahead``) is 0 or 1, absent
+    meaning 0.  It is no field of the flat search layout: no search samples
+    it, and the search space and config-spec fingerprint of a kernel are what
+    they were before the key existed.  A config names it, and
+    ``autotune_config_overrides`` lays it over every candidate of a search.
+    An explicit 0 is dropped: it renders as the key's absence.
+
+    1 needs what the config and the spec can show
+    (``row_lookahead_config_refusal``: a target with ``cp.async``, no
+    matmul, ``pid_type='flat'``, no explicit ``hl.pdl_*`` marker, and
+    ``cute_min_blocks_per_mp`` of at least 2); a config that lacks it is
+    refused, as is any other value (``fix_invalid`` drops the key).  The
+    loop's own conditions are checked when the kernel renders, which refuses
+    a kernel without such a loop."""
+    key = ROW_LOOKAHEAD_KEY
+    if key not in config:
+        return
+    value = config[key]
+    if type(value) is not int or value not in ROW_LOOKAHEAD_STAGES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key} must be one of {ROW_LOOKAHEAD_STAGES!r}, got {value!r}"
+            )
+        config.pop(key)
+        return
+    if value == 0:
+        config.pop(key)
+        return
+    reason = row_lookahead_config_refusal(config_spec, config)
+    if reason is not None:
+        if not fix_invalid:
+            raise InvalidConfig(f"{key}=1 requires {reason}")
+        config.pop(key)
+
+
 def _normalize_cute_async_load_pipeline(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -3317,12 +3358,15 @@ def _hold_proposed_capture_policy(
 
 # Options that a config may name and that no search proposes: no flat field
 # carries them, no compiler seed names them, and the configs a search decodes
-# leave them out.  ``cute_scalar_store_policy`` (``scalar_store_policy``) and
+# leave them out.  ``cute_scalar_store_policy`` (``scalar_store_policy``),
 # ``cute_narrow_load_hints``, whose hinted 2-byte load measured slower than
-# the plain one; ``Config`` says that the autotuner searches neither.
+# the plain one, and ``cute_row_lookahead_stages`` (``row_lookahead``), which
+# refuses every kernel without a row loop of its form and is pinned where
+# one has it; ``Config`` says that the autotuner searches none of them.
 UNSEARCHED_PROPOSAL_KEYS: tuple[str, ...] = (
     SCALAR_STORE_POLICY_KEY,
     "cute_narrow_load_hints",
+    ROW_LOOKAHEAD_KEY,
 )
 
 
@@ -5810,6 +5854,7 @@ def normalize_knobs(
     _normalize_cute_rng_packet(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_vector_reductions(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_pipeline_row_packets(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_row_lookahead_stages(config_spec, config, fix_invalid=fix_invalid)
     _normalize_gated_boolean(
         config,
         "cute_pair_lane_math",

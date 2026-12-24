@@ -184,6 +184,7 @@ class Config(Mapping[str, object]):
         cute_async_load_group_rows: int | None = None,
         cute_async_load_cache: CuteAsyncLoadCacheLiteral | None = None,
         cute_async_store_policy: CuteAsyncStorePolicyLiteral | None = None,
+        cute_row_lookahead_stages: int | None = None,
         cute_bf16x2_recurrence: bool | None = None,
         cute_signed_bitfield_bf16: bool | None = None,
         cute_proven_bounds: bool | None = None,
@@ -341,6 +342,46 @@ class Config(Mapping[str, object]):
             cute_async_load_cache: PTX cp.async cache policy ("cg" or "ca").
             cute_async_store_policy: Cache policy for the matching in-place
                 16-byte state store ("default" or "l2_evict_last").
+            cute_row_lookahead_stages: Copy the next trip's packets of a
+                kernel's row loop into shared memory while the current trip
+                runs: 0 (default) or 1.  For a top-level loop over a static
+                ``range`` (``for v in hl.grid(n)`` inside the tile loop),
+                every 16-byte packet load the loop reads at an address that
+                changes from trip to trip becomes a read of the thread's own
+                16-byte slot of a shared-memory buffer (packets x threads x
+                16 bytes); each thread copies the next trip's packets into
+                its slots with ``cp.async.cg`` right after its reads of the
+                current trip, waits for them at the start of the next trip,
+                copies the first trip's before the loop and none past the
+                loop's last trip.  The values are bitwise unchanged: a thread
+                reads only bytes it copied, after waiting for them, from
+                tensors no write of the kernel can reach.  A copy bypasses
+                L1 and keeps the L2 policy of the load it replaces (none for
+                an L1 priority alone) on SM103 with CUDA 13 where the
+                launcher can verify the hinted ``cp.async`` encoding (a
+                disassembler that runs), and is a plain copy otherwise.
+                1 requires a target with ``cp.async``, a kernel without a
+                matmul, ``pid_type="flat"``, no ``hl.pdl_*`` marker and
+                ``cute_min_blocks_per_mp`` of at least 2 (the launch then
+                passes the driver's carveout preference); the render
+                requires a kernel without ``cute_pdl``'s wait and without
+                other ``cp.async``, and exactly one such loop, with static
+                ``Int32`` bounds, at least one trip, a last trip whose sum
+                with the step fits ``Int32`` and no early exit, whose
+                varying packets are unmasked, unconditional, at addresses
+                affine in the loop index and of values fixed over the loop,
+                from tensors the kernel never writes, with a buffer that
+                fits beside the kernel's other shared memory at the declared
+                CTAs per SM.  Anything else is refused with
+                ``InvalidConfig``.  The loop's
+                other loads (element loads, packets every trip reads at the
+                same address) are unchanged.  The autotuner does not search
+                it: a config names it, and ``autotune_config_overrides``
+                carries it onto every candidate of a search (a candidate
+                whose loop does not admit it is refused; the value of a
+                seed config does not reach the candidates, and an LLM-guided
+                search drops it from the configs it proposes unless the
+                overrides name it).
             cute_bf16x2_recurrence: Pack a structurally proven BF16 rank-one
                 recurrence into native BF16x2 operations.
             cute_signed_bitfield_bf16: Convert proved signed byte fields to BF16
@@ -1304,6 +1345,7 @@ class Config(Mapping[str, object]):
             "cute_async_load_group_rows": cute_async_load_group_rows,
             "cute_async_load_cache": cute_async_load_cache,
             "cute_async_store_policy": cute_async_store_policy,
+            "cute_row_lookahead_stages": cute_row_lookahead_stages,
             "cute_bf16x2_recurrence": cute_bf16x2_recurrence,
             "cute_signed_bitfield_bf16": cute_signed_bitfield_bf16,
             "cute_proven_bounds": cute_proven_bounds,
@@ -1654,6 +1696,10 @@ class Config(Mapping[str, object]):
             "list[StoreCacheModifierLiteral]",
             self.config.get("store_cache_modifiers", []),
         )
+
+    @property
+    def cute_row_lookahead_stages(self) -> int:
+        return cast("int", self.config.get("cute_row_lookahead_stages", 0))
 
     @property
     def cute_async_load_stages(self) -> int:

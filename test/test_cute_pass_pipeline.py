@@ -133,6 +133,9 @@ KERNEL_DEF_PASS_NAMES = [
     # several row groups, staged through shared memory once per CTA from the
     # final load calls.
     "share_row_invariant_operands",
+    # After every pass that rewrites a load, before the shared-memory check:
+    # a row loop's packets copied one trip ahead (``cute_row_lookahead_stages``).
+    "stage_row_lookahead",
     "validate_parallel_row_sum",
     # A check of the finished kernel (``cute_mixed_tile_order``): no reader of
     # the block index outside the grid's coordinates.

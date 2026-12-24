@@ -9,9 +9,10 @@ failed check raises :class:`helion.exc.CuteSassCheckFailed`: the kernel never
 runs, and the autotuner drops the config as it drops any config that fails
 to compile.
 
-The one check today, ``hinted_cp_async``, guards the mma_dag emitter's
-L2-hinted operand packets (``cp.async.cg.shared.global.L2::cache_hint``,
-``cute_mma_dag_codegen.emit_issue_tile``).  The CuTe DSL's embedded
+The one check today, ``hinted_cp_async``, guards the L2-hinted ``cp.async``
+copies (``cp.async.cg.shared.global.L2::cache_hint``) of the mma_dag
+emitter's operand packets (``cute_mma_dag_codegen.emit_issue_tile``) and of
+the row lookahead's slots (``row_lookahead_runtime``).  The CuTe DSL's embedded
 assembler (cutlass-dsl 4.7.0: "Cuda compilation tools, release 13.3,
 V13.3.27", the producer its cubins name) has dropped the uniform-register
 operand fields of that instruction whenever it keeps a uniform term of the
@@ -47,8 +48,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# The mma_dag emitter's check name (``MMA_DAG_HINTED_CP_ASYNC_CHECK``; a
-# literal here so the launcher does not import the compiler's planner).
+# The check name the mma_dag emitter and the row lookahead declare
+# (``MMA_DAG_HINTED_CP_ASYNC_CHECK``; a literal here so the launcher does not
+# import the compiler's planner).
 HINTED_CP_ASYNC_CHECK = "hinted_cp_async"
 KNOWN_CHECKS: frozenset[str] = frozenset({HINTED_CP_ASYNC_CHECK})
 

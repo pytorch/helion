@@ -367,12 +367,14 @@ def nvdisasm_path() -> str | None:
 
 
 def hinted_cp_async_available() -> bool:
-    """Whether the mma_dag emitter may hint its staged operand packets
-    (``cp.async.cg.shared.global.L2::cache_hint``).
+    """Whether the compiler may hint its ``cp.async`` copies
+    (``cp.async.cg.shared.global.L2::cache_hint``): the mma_dag emitter's
+    staged operand packets and the row lookahead's slots.
 
     The DSL's assembler has misencoded that form (``sass_check.py``), so the
     launcher verifies every hinted kernel's SASS before it runs; without a
-    disassembler nothing can be verified and the packets stay plain (the
-    normalizer pins every ``load_eviction_policies`` slot to "").
+    disassembler nothing can be verified and the copies stay plain (the
+    normalizer pins every mma_dag ``load_eviction_policies`` slot to "", and
+    the row lookahead copies without a policy).
     """
     return nvdisasm_path() is not None
