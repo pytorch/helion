@@ -4556,7 +4556,14 @@ def _pure_epilogue_ancestors(value_node: torch.fx.Node) -> tuple[torch.fx.Node, 
         if node.graph is not value_node.graph or node.op != "call_function":
             continue
         target = node.target
-        if target in (view_ops.subscript, torch.ops.aten.unsqueeze.default):
+        # Follow the broadcast in scale[rows].float().reshape([rows, 1])
+        # so the cast is removed with the load, as for .float()[:, None].
+        if target in (
+            view_ops.subscript,
+            torch.ops.aten.unsqueeze.default,
+            torch.ops.aten.view.default,
+            torch.ops.aten.reshape.default,
+        ):
             pass
         elif not _cute_pointwise(target) or (
             isinstance(target, torch._ops.OpOverload) and node.is_impure()

@@ -48,8 +48,9 @@ def _mma_operand_cone(node: torch.fx.Node) -> frozenset[torch.fx.Node]:
 
 def _rank1_broadcast_view(node: torch.fx.Node) -> bool:
     """Whether ``node`` makes a rank-1 vector a column or a row of the tile
-    (``b[tile_n][:, None]``, ``b[tile_n].unsqueeze(-1)``, ``b[tile_m][None,
-    :]``): a pure view, which the epilogue chain reads as its broadcast leaf
+    through a subscript, unsqueeze or reshape with a singleton axis,
+    such as ``b[tile_m].reshape([tile_m, 1])``. The epilogue chain reads
+    this view as its broadcast leaf
     (the swap-AB linear's bias column, ``cute_epilogue``'s colvec form)."""
     from .cute_epilogue import _mask_base_from_broadcast
 
