@@ -25,6 +25,7 @@ from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
@@ -474,6 +475,40 @@ def test_full_width_store_narrow_rhs() -> None:
         assert _staged_plan(bk) is None
         code = bk.to_code(helion.Config(block_sizes=[128, 16], pid_type="flat"))
         assert "dot_product_0 = " in code
+
+
+def test_staged_epilogue_searches_ungrouped_clc() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        wt = torch.empty((32000, 4096), dtype=torch.bfloat16).T
+        tgt = torch.empty((4096,), dtype=torch.int64)
+        partials = tuple(torch.empty((4096, 125)) for _ in range(3))
+        staged = _lse_ce_kernel._bind_isolated((x, wt, tgt, *partials))
+        plain = plain_mm._bind_isolated((x, wt))
+        for bound in (plain, staged):
+            generation = bound.config_spec.create_config_generation()
+            deep = [
+                config
+                for _, config in generation.seed_flat_config_pairs()
+                if config.block_sizes == [256, 256, 64]
+                and config.get("tcgen05_ab_stages") == 6
+                and config.get("tcgen05_persistence_model") == "clc_persistent"
+                and config.get("tcgen05_cluster_n") == 1
+            ]
+            assert any(c.get("l2_groupings") == [4] for c in deep)
+            ungrouped = [
+                c
+                for c in deep
+                if c.get("l2_groupings") == [1]
+                and c.get("cute_compiler_pipeline") == "opt2"
+            ]
+            if bound is plain:
+                assert not ungrouped
+                continue
+            assert len(ungrouped) == 1
+            code = bound.to_code(ungrouped[0])
+            assert "PipelineClcFetchAsync" in code
+            assert "tcgen05_st_lse_nm" in code
 
 
 def test_staged_epilogue_requires_one_accumulator() -> None:

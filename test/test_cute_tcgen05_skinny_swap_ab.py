@@ -705,6 +705,78 @@ def test_dense_swap_ab_codegen_structure() -> None:
         assert "cute.select(out.layout, mode=[1, 0])" in code_res
 
 
+def test_dense_swap_ab_direct_aux_wait_placement() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((16, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 256), dtype=torch.bfloat16).T
+        bound = _residual_mm._bind_isolated((x, wt, torch.empty_like(x)))
+        spec = bound.config_spec
+        seed = next(
+            s for s in spec.compiler_seed_configs if s.config.get("tcgen05_swap_ab")
+        )
+        for placement in ("post_acc_wait", "pre_acc_wait"):
+            cfg = (
+                dict(spec.default_config().config)
+                | dict(seed.config)
+                | {
+                    "tcgen05_c_store_mode": "direct",
+                    "tcgen05_aux_load_placement": placement,
+                }
+            )
+            spec.normalize(cfg, _fix_invalid=True)
+            assert cfg["tcgen05_swap_ab"]
+            assert cfg["tcgen05_aux_load_placement"] == placement
+            spec.normalize(cfg, _fix_invalid=False)
+            code = bound.to_code(helion.Config(**cfg))
+            assert "cute.make_layout((256, 16), stride=(1, 256))" in code
+            load = code.index("cute.autovec_copy(tcgen05_tTR_gAux_subtile_0")
+            wait = code.index("tcgen05_acc_pipeline.consumer_wait(")
+            copy = code.index("cute.copy(tcgen05_tiled_copy_t2r, tcgen05_tTR_tAcc_mn")
+            if placement == "pre_acc_wait":
+                assert load < wait < copy
+            else:
+                assert wait < copy < load
+
+
+@pytest.mark.parametrize(
+    ("m", "aux", "store"),
+    [
+        (5, True, "direct"),
+        (16, False, "direct"),
+        (16, True, "normal"),
+        (64, True, "direct"),
+    ],
+)
+def test_dense_swap_ab_pre_wait_refusal(m: int, aux: bool, store: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        n = 16384 if m == 64 else 256
+        x = torch.empty((m, 256), dtype=torch.bfloat16)
+        wt = torch.empty((n, 256), dtype=torch.bfloat16).T
+        if aux:
+            res = torch.empty((m, n), dtype=torch.bfloat16)
+            bound = _residual_mm._bind_isolated((x, wt, res))
+        else:
+            bound = _plain_mm._bind_isolated((x, wt))
+        spec = bound.config_spec
+        seed = next(
+            s for s in spec.compiler_seed_configs if s.config.get("tcgen05_swap_ab")
+        )
+        cfg = (
+            dict(spec.default_config().config)
+            | dict(seed.config)
+            | {
+                "tcgen05_c_store_mode": store,
+                "tcgen05_aux_load_placement": "pre_acc_wait",
+            }
+        )
+        with pytest.raises(exc.InvalidConfig, match="post_acc_wait"):
+            spec.normalize(dict(cfg), _fix_invalid=False)
+        spec.normalize(cfg, _fix_invalid=True)
+        assert cfg["tcgen05_swap_ab"]
+        assert cfg["tcgen05_aux_load_placement"] == "post_acc_wait"
+        spec.normalize(cfg, _fix_invalid=False)
+
+
 def test_dense_swap_ab_fp8_normalization_and_rowwise_codegen() -> None:
     with gb300_target(), forbid_cuda_work():
         # FP8 rowwise scaling (1 colvec + 1 rowvec) at bm=32 (where

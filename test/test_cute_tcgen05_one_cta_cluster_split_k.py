@@ -333,7 +333,12 @@ def test_narrow_seeds_respect_resident_clusters_and_cover_swapped_decode() -> No
             for s in spec_32.compiler_seed_configs
             if s.get("tcgen05_split_k_cluster")
         ]
-        assert seeds_32 == [([64, 32, 64], 8), ([128, 32, 64], 16)]
+        assert seeds_32 == [
+            ([64, 32, 64], 8),
+            ([128, 32, 64], 16),
+            ([64, 32, 128], 8),
+            ([128, 32, 128], 16),
+        ]
 
     # Plain 16-token decode (16x1024x8192) runs swapped (swap_ab=True) and
     # gets thread-owned cluster split-K seeds storing through cute.select.
@@ -346,6 +351,8 @@ def test_narrow_seeds_respect_resident_clusters_and_cover_swapped_decode() -> No
         assert [(s["block_sizes"], s["tcgen05_split_k"]) for s in sw_seeds] == [
             ([16, 64, 64], 4),
             ([16, 128, 64], 8),
+            ([16, 64, 128], 4),
+            ([16, 128, 128], 8),
         ]
         bound_sw = plain_mm_into._bind_isolated(_decode_args(16, 1024, 8192))
         code_sw = bound_sw.to_code(sw_seeds[1])
@@ -364,7 +371,8 @@ def test_narrow_seeds_respect_resident_clusters_and_cover_swapped_decode() -> No
             if s.get("tcgen05_split_k_cluster")
         ]
         assert [(s["block_sizes"], s["tcgen05_split_k"]) for s in sw_tma_seeds] == [
-            ([32, 128, 64], 2)
+            ([32, 128, 64], 2),
+            ([32, 128, 128], 2),
         ]
         bound_sw_tma = plain_mm_into._bind_isolated(_decode_args(32, 8192, 8192))
         code_sw_tma = bound_sw_tma.to_code(sw_tma_seeds[0])
@@ -444,6 +452,80 @@ def test_a_few_tile_decode_is_seeded_with_the_cluster_split() -> None:
     assert not any(
         seed.get("tcgen05_split_k_cluster") for seed in many.compiler_seed_configs
     )
+
+
+def test_narrow_split_k_seeds_price_deep_k_tiles() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # 64x16x128 gets nine AB stages alongside its fp32 receive buffer.
+        spec = _spec(4096, 16, 8192)
+        seed = next(
+            s
+            for s in spec.compiler_seed_configs
+            if s.get("tcgen05_split_k_cluster") and s["block_sizes"] == [64, 16, 128]
+        )
+        _, config = ConfigGeneration(spec).strict_config_pair(seed)
+        assert config["tcgen05_split_k"] == 2
+        assert config["tcgen05_ab_stages"] == 9
+
+        # At K=1536 a two-way split has twelve 64-deep trips but
+        # only six 128-deep trips, fewer than the minimum eight.
+        short = _spec(4096, 16, 1536)
+        depths = {
+            s["block_sizes"][-1]
+            for s in short.compiler_seed_configs
+            if s.get("tcgen05_split_k_cluster")
+        }
+        assert depths == {64}
+
+
+@pytest.mark.parametrize("n", [16, 64])
+def test_column_major_output_seeds_cluster_split(n: int) -> None:
+    # out.T = weights @ hidden.T uses a column-major output without
+    # swapping the MMA. N=16 stores directly, N=64 uses a D TensorMap.
+    with gb300_target(), forbid_cuda_work():
+        m, k = 4096, 8192
+        a, b, _ = _decode_args(m, n, k)
+        out = torch.empty((n, m), dtype=a.dtype).T
+        bound = plain_mm_into._bind_isolated((a, b, out))
+        spec = bound.config_spec
+        assert not spec.tcgen05.swap_ab
+        seed = next(
+            s
+            for s in spec.compiler_seed_configs
+            if s.get("tcgen05_split_k_cluster") and s["block_sizes"] == [64, n, 64]
+        )
+        assert seed["tcgen05_split_k"] == 2
+        code = bound.to_code(seed)
+        assert "tcgen05_split_k_recv" in code
+        assert ("CopyR2GOp()" in code) == (n == 16)
+        assert ("'kind': 'tcgen05_d_tma'" in code) == (n == 64)
+
+        # A misaligned leading stride invalidates the TensorMap, but a
+        # thread-owned store needs only the two input TensorMaps.
+        padded = torch.empty((n, m + 1), dtype=a.dtype)[:, :m].T
+        unaligned = plain_mm_into._bind_isolated((a, b, padded))
+        assert any(
+            s.get("tcgen05_split_k_cluster")
+            for s in unaligned.config_spec.compiler_seed_configs
+        ) == (n == 16)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("n", [16, 64])
+def test_column_major_cluster_split_gpu(n: int) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("tcgen05 needs an SM100-family GPU")
+    m, k = 4096, 8192
+    a, b, _ = bf16_mm_args(m, n, k, device=DEVICE)
+    out = torch.full((n, m), float("nan"), dtype=a.dtype, device=DEVICE).T
+    bound = plain_mm_into._bind_isolated((a, b, out))
+    seed = next(
+        s
+        for s in bound.config_spec.compiler_seed_configs
+        if s.get("tcgen05_split_k_cluster") and s["block_sizes"] == [64, n, 64]
+    )
+    bound.compile_config(seed)(a, b, out)
+    torch.testing.assert_close(out, torch.mm(a, b), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.cuda

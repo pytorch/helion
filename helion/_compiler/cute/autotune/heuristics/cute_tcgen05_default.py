@@ -86,6 +86,8 @@ from ...tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
 from ...tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ...tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
+from ...tcgen05_constants import TCGEN05_SHORT_K_EPI_MAX_TILES
+from ...tcgen05_constants import TCGEN05_SHORT_K_EPI_WARP_GROUPS
 from ...tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
 from ...tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
@@ -180,11 +182,7 @@ _NARROW_BATCHED_PERSISTENT_MIN_K_TILES = 8
 # (``_ring_ab_stage_cap``).
 _PREFETCH_EPI_SUBTILE_N = 32
 _PREFETCH_SUBTILES = 2
-_RING_SHORT_K_TILES = 16
 _RING_AB_BYTES = 96 * 1024
-# The epilogue warp groups the ring default runs where its AB ring is capped
-# (see ``_multi_group_epilogue_values``).
-_SHORT_K_EPI_WARP_GROUPS = 3
 # K blocks up to which an exact-shape operand on the register loads bounds a
 # CTA pair by its epilogue, which then runs two warp groups (see ``_pick``).
 _REGISTER_OPERAND_MAX_K_TILES = 16
@@ -382,7 +380,7 @@ def _ring_ab_stage_cap(
     k: int,
 ) -> int | None:
     """The AB stages the multi-group ring default keeps at most on a short K
-    loop (at most ``_RING_SHORT_K_TILES`` k-blocks), else ``None``: the
+    loop (at most ``TCGEN05_SHORT_K_EPI_MAX_TILES`` k-blocks), else ``None``: the
     stages within ``_RING_AB_BYTES`` per CTA, so the SMEM the ring does not
     take stays L1 for the epilogue's global operand reads (B200, GELU
     backward, of the ATen GEMM, two groups, the 256x256 pair at 5 -> 3 stages:
@@ -406,7 +404,7 @@ def _ring_ab_stage_cap(
     )
     masks = len(pipeline_facts.exact_aux_itemsizes) - rings
     if (
-        cdiv(k, bk) > _RING_SHORT_K_TILES
+        cdiv(k, bk) > TCGEN05_SHORT_K_EPI_MAX_TILES
         # a ring-staged operand beside a second exact-shape operand wants the
         # deep ring on two groups (8192x4096x1024, one subtile ahead: GELU
         # backward under a dropout mask 133 us on two groups at five stages,
@@ -2034,7 +2032,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         operand, 32-column subtiles whose operand a register ring reads
         ahead, and over a short K loop the AB ring capped
         (``_ring_ab_stage_cap``) and a third group
-        (``_SHORT_K_EPI_WARP_GROUPS``). A kernel without auxiliary loads has
+        (``TCGEN05_SHORT_K_EPI_WARP_GROUPS``). A kernel without auxiliary loads has
         no operand for the ring and keeps the two groups alone, unless it
         stores row reductions or scatters its rows from the epilogue, which
         runs one group.
@@ -2150,7 +2148,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         # the MMA weighs more: 16 k-blocks at N=4096 (16384x4096x1024 1.19 ->
         # 1.16, 8192x4096x1024 1.16 -> 1.15), one-CTA 25216x3072x768 1.10 ->
         # 1.06. Four groups: 0.89 at 25088x2048x512.
-        return admitted(two_groups, _SHORT_K_EPI_WARP_GROUPS, cap) or two_groups
+        return admitted(two_groups, TCGEN05_SHORT_K_EPI_WARP_GROUPS, cap) or two_groups
 
     @classmethod
     def exposed_epilogue_seed_configs(cls, env: CompileEnvironment) -> list[Config]:
