@@ -50,6 +50,7 @@ from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
+from . import decision_hook
 from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import PARTS_KEPT_WHOLE
 from .codegen.kernel import RDIM_SEGMENT_MIN
@@ -1958,9 +1959,8 @@ class HelionChoices(InductorChoices):
         device = mat1.get_device_or_error()
         if not (device.type == "cuda" and inductor_config.cuda_backend == "helion"):
             return super().use_native_matmul(mat1, mat2)
-        native = (
-            config.native_matmul
-            and python_wrapper()
+        eligible = (
+            python_wrapper()
             and not numerics_modes()
             # Under emulate_precision_casts the product is cuBLAS's (eager's
             # own mm), as with stock Inductor, whose native matmul is off:
@@ -1974,6 +1974,31 @@ class HelionChoices(InductorChoices):
             and min(int(n) for n in (*mat1.get_size()[-2:], mat2.get_size()[-1]))
             >= (1 if config.backend == "cute" else 2)
         )
+        native = config.native_matmul and eligible
+        if decision_hook.is_active():
+            s1 = tuple(int(n) for n in mat1.get_size()) if static_layout(mat1) else ()
+            s2 = tuple(int(n) for n in mat2.get_size()) if static_layout(mat2) else ()
+            native = bool(
+                decision_hook.apply_decision(
+                    "use_native_matmul",
+                    ops=("bmm",) if len(mat1.get_size()) == 3 else ("mm",),
+                    shapes=(s1, s2),
+                    default_decision=native,
+                    reason=(
+                        f"config.native_matmul={config.native_matmul},backend={config.backend}"
+                        if eligible
+                        else "ineligible"
+                    ),
+                    extra={
+                        "dtype": str(mat1.get_dtype()),
+                        "backend": config.backend,
+                        "eligible": eligible,
+                        "mat1_realized": mat1.maybe_get_layout() is not None,
+                        "mat2_realized": mat2.maybe_get_layout() is not None,
+                    },
+                    allow_override=eligible,
+                )
+            )
         if native and config.backend == "cute":
             # Expose competing placements to fusion (realize_dot_operand).
             # A pad is computed by its own kernel, and the dot reads its buffer
@@ -2363,6 +2388,8 @@ class HelionChoices(InductorChoices):
         may take a private operand broadcast over one output axis
         (project_dot_prologue).
         The projected producer may only fuse into its consumer."""
+        reason = "inductor_default"
+        result: bool | None = None
         if (
             config.backend == "cute"
             and inductor_config.cuda_backend == "helion"
@@ -2370,12 +2397,14 @@ class HelionChoices(InductorChoices):
             and device.type == "cuda"
         ):
             if projected_operand(node2):
-                return False
-            if projected_operand(node1):
+                result = False
+                reason = "blocked_projected_operand"
+            elif projected_operand(node1):
                 if not scheduler.can_buffer_be_removed_through_fusion(
                     next(iter(node1.get_buffer_names())), node2.get_operation_names()
                 ):
-                    return False
+                    result = False
+                    reason = "blocked_projected_operand"
             elif (
                 isinstance(node1, SchedulerNode)
                 and not node1.is_reduction()
@@ -2388,40 +2417,66 @@ class HelionChoices(InductorChoices):
                     )
                 )
             ):
-                shared_data_score = (
-                    project_dot_prologue(scheduler, node1, node2) or shared_data_score
+                projected_score = project_dot_prologue(scheduler, node1, node2)
+                if projected_score:
+                    shared_data_score = projected_score
+                    reason = "project_dot_prologue"
+        if result is None:
+            if masked_into_looped_split(node1, node2) or (
+                reduction_beside_parts_kept_whole(node1, node2)
+            ):
+                result = False
+                reason = "blocked_masked_or_batchnorm"
+            # FusedMixOrderReductions also asks can_fuse() about extending
+            # either side of an existing pair. Apply takes_mix_order_pair()'s
+            # prologue check to the combined non-contiguous side then too.
+            # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
+            # makes the wrapper read y before its allocation (UnboundLocalError):
+            #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
+            #     buf3 = empty_strided_cuda(...)
+            #     helion_fused_mul_1(..., reinterpret_tensor(buf3, ...))
+            elif (
+                inductor_config.cuda_backend == "helion"
+                and node1.is_reduction()
+                and (device := node1.get_device()) is not None
+                and device.type == "cuda"
+                and isinstance(
+                    pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
                 )
-        if masked_into_looped_split(node1, node2) or (
-            reduction_beside_parts_kept_whole(node1, node2)
-        ):
-            return False
-        # FusedMixOrderReductions also asks can_fuse() about extending
-        # either side of an existing pair. Apply takes_mix_order_pair()'s
-        # prologue check to the combined non-contiguous side then too.
-        # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
-        # makes the wrapper read y before its allocation (UnboundLocalError):
-        #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
-        #     buf3 = empty_strided_cuda(...)
-        #     helion_fused_mul_1(..., reinterpret_tensor(buf3, ...))
-        if (
-            inductor_config.cuda_backend == "helion"
-            and node1.is_reduction()
-            and (device := node1.get_device()) is not None
-            and device.type == "cuda"
-            and isinstance(
-                pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
+                and node1 is pair.node2
+                and holds_reduction_prologue(node1, node2)
+            ):
+                result = False
+                reason = "blocked_mix_order_prologue"
+            else:
+                if HelionChoices.mix_order_reductions(node1, node2):
+                    shared_data_score = max(
+                        shared_data_score,
+                        MixOrderReduction.get_fusion_score(node1, node2),
+                    )
+                    reason = "mix_order_reduction"
+                elif shared_data_score == 0:
+                    shared_data_score = reindex_onto_reduction(scheduler, node1, node2)
+                    if shared_data_score > 0:
+                        reason = "reindex_onto_reduction"
+                result = InductorChoices.can_fuse(
+                    scheduler, node1, node2, shared_data_score
+                )
+        if decision_hook.is_active():
+            all_nodes = (*node1.get_nodes(), *node2.get_nodes())
+            result = bool(
+                decision_hook.apply_decision(
+                    "can_fuse",
+                    ops=HelionChoices._node_ops(all_nodes, cap=12),
+                    shapes=(),
+                    default_decision=result,
+                    reason=f"{reason}(score={shared_data_score})",
+                    node_names=tuple(n.get_name() for n in all_nodes),
+                    extra={"shared_data_score": shared_data_score},
+                    allow_override=result,
+                )
             )
-            and node1 is pair.node2
-            and holds_reduction_prologue(node1, node2)
-        ):
-            return False
-        if HelionChoices.mix_order_reductions(node1, node2):
-            shared_data_score = max(
-                shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
-            )
-        elif shared_data_score == 0:
-            shared_data_score = reindex_onto_reduction(scheduler, node1, node2)
-        return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
+        return result
 
     @staticmethod
     def can_fuse_horizontal(
@@ -2794,6 +2849,58 @@ class HelionChoices(InductorChoices):
         if above:
             return min(above)
         return max(c for c in counts if c <= 2 * split)
+
+    @staticmethod
+    def _node_ops(
+        nodes: Sequence[BaseSchedulerNode], *, cap: int = 12
+    ) -> tuple[str, ...]:
+        seen: set[str] = set()
+        for n in nodes:
+            ir_node = getattr(n, "node", None)
+            if ir_node is None:
+                continue
+            get_origins = getattr(ir_node, "get_origins", None)
+            origins: Any = (
+                get_origins()
+                if callable(get_origins)
+                else getattr(ir_node, "origins", ())
+            )
+            seen.update(
+                str(getattr(origin, "target", origin)) for origin in origins or ()
+            )
+        return tuple(sorted(seen)[:cap])
+
+    @staticmethod
+    def select_kernel_backend(nodes: Sequence[BaseSchedulerNode]) -> str:
+        """Select the Helion backend (``cute`` / ``triton`` / ``metal``) for one
+        fused kernel schedule, consulting the active decision hook when set."""
+        default = config.backend
+        if not decision_hook.is_active():
+            return default
+        node_names = tuple(n.get_name() for n in nodes)
+        ops = HelionChoices._node_ops(nodes, cap=12)
+        has_reduction = any(getattr(n, "is_reduction", lambda: False)() for n in nodes)
+        chosen = decision_hook.apply_decision(
+            "kernel_backend",
+            ops=ops,
+            shapes=(),
+            default_decision=default,
+            reason=f"config.backend={default}",
+            node_names=node_names,
+            extra={"has_reduction": has_reduction, "num_nodes": len(nodes)},
+        )
+        if not isinstance(chosen, str) or chosen not in decision_hook.VALID_BACKENDS:
+            raise ValueError(
+                f"DecisionPolicy.kernel_backend returned invalid backend {chosen!r}; "
+                f"expected one of {sorted(decision_hook.VALID_BACKENDS)}"
+            )
+        if chosen == "metal" and any(
+            (dev := n.get_device()) is not None and dev.type == "cuda" for n in nodes
+        ):
+            raise ValueError(
+                "DecisionPolicy.kernel_backend returned 'metal' for a CUDA schedule"
+            )
+        return chosen
 
     def uuid(self) -> None:
         # The FX graph cache key already holds what these choices read:
