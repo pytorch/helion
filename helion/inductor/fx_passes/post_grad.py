@@ -11,6 +11,8 @@ from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.fx_passes.reinplace import _get_view_base
+from torch._inductor.pattern_matcher import compute_mutation_region_ids
+from torch._inductor.pattern_matcher import same_mutation_regions
 from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from .. import config
@@ -135,6 +137,94 @@ def preserve_matmul_output_strides(graph: torch.fx.Graph) -> None:
             source.meta["inductor_realize_to_strides"] = True
 
 
+def reuse_extrema(graph: torch.fx.Graph) -> bool:
+    """If the maximum is already requested, the row contains a value
+    other than -inf exactly when its maximum differs from -inf. This
+    includes rows containing NaNs (for which a > test would be wrong).
+    The same holds for +inf and the minimum."""
+    aten = torch.ops.aten
+    node = torch.fx.Node
+
+    if not graph.find_nodes(op="call_function", target=aten.any.dim):
+        return False
+    # old = x.float(); x.view(-1).fill_(-inf); old.amax(1), x.ne(-inf).any(1)
+    # still needs both reductions. Either the cast or comparison can
+    # capture a different value before an intervening write.
+    compute_mutation_region_ids(graph)
+
+    def source(x: object, consumer: torch.fx.Node) -> torch.fx.Node | None:
+        if not isinstance(x, node) or not isinstance(x.meta.get("val"), torch.Tensor):
+            return None
+        if x.target == torch.ops.prims.convert_element_type.default:
+            prev = x.args[0]
+            if (
+                same_mutation_regions(x, consumer)
+                and isinstance(prev, node)
+                and isinstance(prev.meta.get("val"), torch.Tensor)
+                and x.meta["val"].dtype == torch.float32
+                and prev.meta["val"].dtype in (torch.float16, torch.bfloat16)
+            ):
+                x = prev
+        return (
+            x
+            if x.meta["val"].dtype in (torch.float16, torch.bfloat16, torch.float32)
+            else None
+        )
+
+    seen = {}
+    changed = False
+    for n in list(graph.nodes):
+        if n.op != "call_function":
+            continue
+        if n.kwargs or len(n.args) not in (2, 3):
+            continue
+        t, axes = n.args[:2]
+        keep = len(n.args) == 3 and n.args[2]
+        if n.target in (aten.amax.default, aten.amin.default):
+            x = source(t, n)
+            if (
+                x is None
+                or not x.meta["val"].ndim
+                or not isinstance(axes, (tuple, list))
+                or len(axes) != 1
+                or not isinstance(axes[0], int)
+            ):
+                continue
+            dim = axes[0] % x.meta["val"].ndim
+            bound = -torch.inf if n.target == aten.amax.default else torch.inf
+            seen[x, dim, keep, bound] = n
+        elif n.target == aten.any.dim and isinstance(t, node):
+            compare = t
+            if t.target == aten.logical_not.default:
+                compare = t.args[0]
+                if not isinstance(compare, node) or compare.target != aten.eq.Scalar:
+                    continue
+            elif t.target != aten.ne.Scalar:
+                continue
+            if (
+                len(compare.args) != 2
+                or not isinstance(compare.args[1], float)
+                or not isinstance(axes, int)
+                or not same_mutation_regions(compare, n)
+            ):
+                continue
+            x = source(compare.args[0], n)
+            if x is None or not x.meta["val"].ndim:
+                continue
+            bound = compare.args[1]
+            prev = seen.get((x, axes % x.meta["val"].ndim, keep, bound))
+            if prev is None or not same_mutation_regions(prev, n):
+                continue
+            n.target = aten.ne.Scalar
+            n.args = (prev, bound)
+            changed = True
+            if not t.users:
+                graph.erase_node(t)
+                if compare is not t and not compare.users:
+                    graph.erase_node(compare)
+    return changed
+
+
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
@@ -162,6 +252,9 @@ class HelionPostGradPass(CustomGraphModulePass):
             and native_matmul_enabled()
         ):
             preserve_matmul_output_strides(gm.graph)
+            if inductor_config.pattern_matcher and reuse_extrema(gm.graph):
+                gm.graph.lint()
+                gm.recompile()
         # As Inductor applies its replacements, under pattern_matcher.
         if (
             ONLINE_SOFTMAX is None

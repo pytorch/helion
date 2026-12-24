@@ -25,6 +25,7 @@ from torch._inductor.scheduler import FusedMixOrderReductions
 from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import get_fused_kernel_name
+from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Where
@@ -521,16 +522,58 @@ class HelionScheduling(SIMDScheduling):
 
     can_fuse_vertical = can_fuse
 
+    @staticmethod
+    def _native_matmul_row_split(
+        nodes: Sequence[BaseSchedulerNode],
+    ) -> tuple[sympy.Expr, int, int] | None:
+        # Use Inductor's row-epilogue dispatch and producer schedule.
+        # BMM has a third iteration axis which stays in both folds.
+        if nodes and is_native_matmul(dot := nodes[0]):
+            sizes, _ = dot.get_ranges()
+            if len(sizes) == 3 and isinstance(sizes[-1], sympy.Integer):
+                first = 2 if len(nodes) > 1 and not nodes[1].is_reduction() else 1
+                source = nodes[first - 1]
+                rows = nodes[first:]
+                if len(rows) == 2 and not rows[1].is_reduction():
+                    rows = rows[:1]
+                if isinstance(source, SchedulerNode) and all(
+                    HelionChoices.batched_reduction_axis(dot, node, source)
+                    for node in rows
+                ):
+                    return sympy_product(sizes[:2]), int(sizes[2]), first
+        return SIMDScheduling._native_matmul_row_split(nodes)
+
     def _native_matmul_row_epilogue_can_fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        return isinstance(node2, SchedulerNode) and HelionChoices.matmul_reduction(
-            [*node1.get_nodes(), node2]
-        )
+        nodes = node1.get_nodes()
+        if not isinstance(node2, SchedulerNode) and not (
+            is_native_matmul(nodes[0]) and len(nodes[0].get_ranges()[0]) == 3
+        ):
+            return False
+        return HelionChoices.matmul_reduction([*nodes, *node2.get_nodes()])
 
     @staticmethod
-    def describe_matmul_reduction(nodes: Sequence[SchedulerNode]) -> MatmulReduction:
-        dot, row = nodes[0], nodes[-1]
+    def matmul_reductions(
+        nodes: Sequence[SchedulerNode],
+    ) -> tuple[MatmulReduction, ...]:
+        dot = nodes[0]
+        if len(dot.get_ranges()[0]) == 3:
+            partials = []
+            source = dot if nodes[1].is_reduction() else nodes[1]
+            for row in nodes[1:]:
+                if not row.is_reduction():
+                    continue
+                axis = HelionChoices.batched_reduction_axis(dot, row, source)
+                assert axis and isinstance(row.node, ComputedBuffer)
+                (product,) = row.read_writes.reads
+                partials.append(
+                    MatmulReduction(
+                        product.name, row.node, axis, persistent=False, batched=True
+                    )
+                )
+            return tuple(partials)
+        row = nodes[-1]
         (product,) = row.read_writes.reads
         assert isinstance(row.node, ComputedBuffer)
         (_, width), _ = dot.get_ranges()
@@ -538,34 +581,48 @@ class HelionScheduling(SIMDScheduling):
         # For a short axis, transpose the product if needed to turn that
         # axis into a full row. Partial tiles keep the output orientation.
         outer = not persistent and HelionChoices.reduces_matrix_rows(dot)
-        return MatmulReduction(
-            product.name, row.node, "y" if outer else "x", persistent
+        return (
+            MatmulReduction(product.name, row.node, "y" if outer else "x", persistent),
         )
 
     def _codegen_native_matmul_row_epilogue(self, nodes: list[SchedulerNode]) -> Any:  # noqa: ANN401
-        epilogue = self.describe_matmul_reduction(nodes)
-        if epilogue.persistent:
+        # Inductor dispatches both full rows and partial tiles here.
+        epilogues = self.matmul_reductions(nodes)
+        if epilogues[0].persistent:
             return super()._codegen_native_matmul_row_epilogue(nodes)
         # Reuse the original reduction's codegen over the partials. Build
         # the fold before finalizing the dot as that can remove its input
         # from the scheduler's live buffers.
-        row = nodes[-1]
-        features = self._kernel_features_from_nodes([row])
-        fold = HelionKernel(
-            self.create_tiling([features.numel], [features.reduction_numel]),
-            features=features,
-            override_persistent_reduction=True,
-            override_cooperative_reduction=False,
-            no_runs=True,
-            fold=epilogue,
-        )
-        self.codegen_node_schedule_with_kernel(features.node_schedule, fold)
+        folds = []
+        trailing = [] if nodes[-1].is_reduction() else nodes[-1:]
+        rows = nodes[: len(nodes) - len(trailing)][-len(epilogues) :]
+        for row, epilogue in zip(rows, epilogues, strict=True):
+            features = self._kernel_features_from_nodes([row, *trailing])
+            free_dims = [features.numel]
+            if epilogue.batched and epilogue.axis == "y":
+                product = nodes[0].node
+                assert isinstance(product, ComputedBuffer)
+                b, _, n = product.get_size()
+                free_dims = [b, n]
+            fold = HelionKernel(
+                self.create_tiling(free_dims, [features.reduction_numel]),
+                features=features,
+                override_persistent_reduction=True,
+                override_cooperative_reduction=False,
+                no_runs=True,
+                fold=epilogue,
+            )
+            self.codegen_node_schedule_with_kernel(features.node_schedule, fold)
+            folds.append((row, fold, features.node_schedule, epilogue))
         kernel = super()._codegen_native_matmul_row_epilogue(nodes)
-        with V.set_kernel_handler(fold):
-            source = fold.codegen_kernel()
-            fold.kernel_name = self.define_kernel(source, features.node_schedule, fold)
-            self._launch_kernel_and_cleanup(fold, [row], free_buffers=False)
-        V.graph.wrapper_code.writeline(f"del {epilogue.partials}")
+        for row, fold, schedule, epilogue in folds:
+            with V.set_kernel_handler(fold):
+                source = fold.codegen_kernel()
+                fold.kernel_name = self.define_kernel(source, schedule, fold)
+                self._launch_kernel_and_cleanup(
+                    fold, [row, *trailing], free_buffers=False
+                )
+            V.graph.wrapper_code.writeline(f"del {epilogue.partials}")
         return kernel
 
     def _codegen_native_matmul_row_epilogue_with_kernel(
@@ -576,9 +633,10 @@ class HelionScheduling(SIMDScheduling):
         n: int,
         first_row_node: int,
     ) -> None:
-        assert kernel.epilogue is not None
+        assert kernel.epilogues
         with kernel:
-            kernel.store_buffer_names.add(kernel.epilogue.output.get_name())
+            for epilogue in kernel.epilogues:
+                kernel.store_buffer_names.add(epilogue.output.get_name())
             self._codegen_node_schedule_body(kernel.features.node_schedule, kernel)
             kernel.codegen_body()
 
@@ -836,7 +894,7 @@ class HelionScheduling(SIMDScheduling):
             if split is not None and split[2] < len(nodes):
                 kernel_kwargs = {
                     **kernel_kwargs,
-                    "matmul_reduction": self.describe_matmul_reduction(nodes),
+                    "matmul_reductions": self.matmul_reductions(nodes),
                 }
         kernel = HelionKernel(*kernel_args, **kernel_kwargs)
         if kernel.unrolls_runs and kernel.persistent_reduction:
