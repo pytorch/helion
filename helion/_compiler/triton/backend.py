@@ -26,6 +26,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..backend import Backend
 from ..backend import BackendState
+from ..backend import DeviceIRStage
 from ..backend import FloorDivision
 from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
@@ -58,6 +59,7 @@ if TYPE_CHECKING:
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
+    from ..device_ir_analysis import DeviceIRAnalysis
     from ..emitter_protocols import KernelGenerator
     from ..emitter_protocols import RetryPolicy
     from ..generate_ast import GenerateAST
@@ -192,6 +194,22 @@ class TritonBackend(Backend):
             # get_null_value. Use the same bitcast as tensor constants.
             return self.inductor_op_overrides().constant(value, torch.float32)
         return super().scalar_literal_expr(value)
+
+    @property
+    def trace_scalar_combines(self) -> bool:
+        return True
+
+    def rewrite_device_ir(
+        self,
+        stage: DeviceIRStage,
+        func: HostFunction | None,
+        device_ir: DeviceIR,
+        analysis: DeviceIRAnalysis | None = None,
+    ) -> None:
+        if stage is DeviceIRStage.BEFORE_GRAPH_LOWERINGS:
+            from .scan_ops import simplify_combine_views
+
+            simplify_combine_views(device_ir)
 
     def supports_block_ptr_indexing(self) -> bool:
         from ..._compat import supports_block_ptr
@@ -566,6 +584,10 @@ class TritonBackend(Backend):
         return True
 
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
+        if node.meta.get("singleton_combine_view"):
+            from ..aten_lowering import alias_lowering
+
+            return alias_lowering
         if (refused := _power_that_is_not_eagers(node)) is not None:
             raise self.unsupported(refused)
         if node.target is torch.ops.aten.cat.default:

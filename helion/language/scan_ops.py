@@ -152,9 +152,9 @@ def _(
     from .._compiler.device_ir import DeviceIR
     from .._compiler.device_ir import HelperFunctionGraphInfo
     from .._compiler.device_ir import args_to_proxies
-    from .._compiler.device_ir import combine_decomp_table
     from .._compiler.helper_function import create_combine_function_wrapper
     from .._compiler.helper_function import extract_helper_function_name
+    from .._compiler.helper_function import trace_combine_graph
 
     is_tuple_input = isinstance(input_tensor, (tuple, list))
     if is_tuple_input:
@@ -174,18 +174,7 @@ def _(
         combine_fn, input_tensor, target_format="unpacked"
     )
 
-    # Fake inputs in the unpacked format the wrapper takes: every left
-    # element, then every right element, each with its own operand's dtype.
-    operands = input_tensor if is_tuple_input else [input_tensor]
-    fake_inputs = [
-        torch.empty([1], dtype=tensor.dtype, device=tensor.device)
-        for _side in range(2)
-        for tensor in operands
-    ]
-
-    combine_graph = proxy_tensor.make_fx(
-        combine_fn, decomposition_table=combine_decomp_table()
-    )(*fake_inputs).graph
+    combine_graph = trace_combine_graph(combine_fn, input_tensor, reduction=False)
     combine_graph_id = DeviceIR.current().add_graph(
         combine_graph,
         HelperFunctionGraphInfo,
