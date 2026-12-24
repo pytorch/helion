@@ -69,6 +69,9 @@ pretuned_kernels/
 ├── vector_norm_cute/                 # GB300 CuTe Euclidean norm of each FP32 row
 ├── l2_normalize_cute/                # GB300 CuTe BF16 row normalization with the inverse L2 norm saved in FP32
 ├── logsumexp_cute/                   # GB300 CuTe log of the sum of exponentials of each FP32 row
+├── group_norm_cute/                  # GB300 FP32 group normalization with saved statistics
+├── instance_norm_cute/               # GB300 BF16 instance normalization with saved statistics
+├── weight_norm_cute/                 # GB300 FP32 weight normalization with saved norms
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── matmul_cute/                      # GB300 BF16 matrix multiplication from examples/matmul.py
@@ -128,6 +131,9 @@ discovery files.
 | `vector_norm_cute` | Euclidean norm of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `l2_normalize_cute` | BF16 row normalization with the inverse L2 norm saved in FP32 at 262144 × 128 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `logsumexp_cute` | Log of the sum of exponentials of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `group_norm_cute` | [FP32 group norm](group_norm_cute/group_norm_cute.py) at 128 × 512 × 512 with 128 groups. Computes the variance from centered values and saves the input and statistics (GB300) | PyTorch, default and tuned Inductor |
+| `instance_norm_cute` | [BF16 instance norm](instance_norm_cute/instance_norm_cute.py) at 16 × 16 × 1024 with affine parameters and saved FP32 statistics (GB300) | PyTorch, default and tuned Inductor |
+| `weight_norm_cute` | [FP32 weight norm](weight_norm_cute/weight_norm_cute.py) at 4096 × 256 with a saved norm per row (GB300) | PyTorch, default and tuned Inductor |
 | `rms_norm_fwd_cute` | GB300 BF16 RMSNorm with saved inverse RMS, using the same four input shapes as `sum_cute` | PyTorch, Inductor, Helion Triton and Quack when installed (`quack-kernels==0.6.5` for the measured configs) |
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |

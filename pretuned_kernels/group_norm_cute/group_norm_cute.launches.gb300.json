@@ -1,0 +1,12 @@
+{
+  "kernel": "group_norm_cute",
+  "hardware": "gb300",
+  "files": {"pretuned_kernels/_bench.py": "6d2a725fd956c2245222f431f7d8d0d601924e97f8b41360ac875e3c0d3b64c0", "pretuned_kernels/_torch_bench.py": "18ea1203466349c8f37101c4e1f09ab673eb2d91c436b3dc1fda4e037a4a16cc", "pretuned_kernels/group_norm_cute/_helion_aot_group_norm_cute_cuda_sm103.py": "3128cd3307a8be51c6bc2b0f68832a58baccf9691627ba3e8e904220e6aa72cb", "pretuned_kernels/group_norm_cute/group_norm_cute.py": "14050d70680f1e2dd18dee951b2ee4973bacbcb051b0b799c725752034ee5784"},
+  "configs": [
+    {"block_sizes": [1], "cute_cluster_n": 1, "cute_cluster_warp_online": false, "cute_compiler_pipeline": "default", "cute_early_sweep_loads": false, "cute_grid_lane_jam": false, "cute_guarded_lanes": false, "cute_independent_reduction": false, "cute_lane_layouts": ["blocked", "blocked"], "cute_lane_unroll": 1, "cute_min_blocks_per_mp": 0, "cute_pair_lane_math": true, "cute_pdl": false, "cute_predicated_element_loads": true, "cute_reduction_reloads": ["gmem"], "cute_register_row": false, "cute_register_row_tensor_copy": false, "cute_register_tile_cooperative_fold": false, "cute_register_tile_store_first": false, "cute_register_tile_warp_fold": false, "cute_replicated_reduction": false, "cute_scalar_epilogue": false, "cute_scalar_epilogue_keep_inputs": false, "cute_scalar_epilogue_owner_fold": false, "cute_scratch_forwarding": false, "cute_store_policy": "l2_evict_last", "cute_uniform_lane_compares": false, "cute_unpadded_rows": false, "cute_vector_packet_unroll": false, "cute_vector_widths": [4, 1], "cute_vloop_sink": false, "cute_warp_fp32_redux": false, "load_eviction_policies": ["", "", ""], "num_threads": [0, 64], "reduction_loops": [null]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "float32", "shape": [128, 512, 512]}, {"dtype": "float32", "shape": [512]}, {"dtype": "float32", "shape": [512]}, 128, 1e-06], "backend": "cute", "config": 0, "cpu_matches_device": true, "device_source": "1d68b5d4c7de80d4", "function": ["pretuned_kernels/group_norm_cute/group_norm_cute.py", "group_norm_cute"], "module": "_helion_pretuned_run_group_norm_cute"}
+  ],
+  "skipped": []
+}

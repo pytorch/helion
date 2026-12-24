@@ -582,6 +582,40 @@ def _gb300_tensor(
     )
 
 
+_NORM_FORWARDS = ("group_norm_cute", "instance_norm_cute", "weight_norm_cute")
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", _NORM_FORWARDS)
+def test_normalization_table(name: str) -> None:
+    runner = _import_pretuned_runner()
+    assert runner.KERNELS.count(name) == 1
+    assert runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    module = _import_pretuned_kernel_module(name)
+    select = getattr(table, f"autotune_{name}")
+    dtype = torch.bfloat16 if name == "instance_norm_cute" else torch.float32
+    x = _gb300_tensor(module.SHAPE, dtype=dtype)
+    channels = x.shape[0] if name == "weight_norm_cute" else x.shape[1]
+    scale = _gb300_tensor((channels,), dtype=dtype)
+    if name == "group_norm_cute":
+        extra = (_gb300_tensor(scale.shape, dtype=dtype), 128, 1e-6)
+    elif name == "instance_norm_cute":
+        extra = (_gb300_tensor(scale.shape, dtype=dtype), 1e-5)
+    else:
+        extra = ()
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        assert select(x, scale, *extra) == table._CONFIG
+        assert select(scale, x, *extra) is None
+        if name == "group_norm_cute":
+            assert select(x, scale, scale, 64, 1e-6) is None
+        scale.data_ptr = lambda: 4112
+        assert select(x, scale, *extra) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert select(x, _gb300_tensor((channels,), dtype=dtype), *extra) is None
+
+
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 @pytest.mark.parametrize("name", ["addmv_cute", "chunk_bmm_cute"])
@@ -3439,6 +3473,37 @@ class TestPretunedCuteCodegen(TestCase):
 
     def test_matmul_cute(self) -> None:
         self._check_matrix_presets("matmul_cute", remaining=False)
+
+    def test_normalization_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        for name in _NORM_FORWARDS:
+            with self.subTest(kernel=name):
+                module = _import_pretuned_kernel_module(name)
+                table = _import_pretuned_heuristic(name, "sm103")
+                kernel = getattr(module, name)
+                args = module.inputs(*module.SHAPE)
+                if name == "group_norm_cute":
+                    args[1].uniform_(-1, 1)
+                    args[2].uniform_(-1, 1)
+                    # Variance is one. Subtracting the squared mean from
+                    # the second moment would round it to zero in FP32.
+                    args[0][1, :, ::2] = 8191
+                    args[0][1, :, 1::2] = 8193
+                args[0][0].zero_()
+                actual = kernel(*args)
+                expected = module.reference(*args)
+                torch.testing.assert_close(actual, expected)
+                if name == "group_norm_cute":
+                    self.assertEqual(actual[1].data_ptr(), args[0].data_ptr())
+                if name == "weight_norm_cute":
+                    self.assertEqual(
+                        actual[1][0].item(), math.sqrt(torch.finfo(torch.float32).tiny)
+                    )
+                bound = kernel.bind(args)
+                config = helion.Config.from_dict(table._CONFIG)
+                self.assertEqual(
+                    bound._config, bound.config_spec.normalized_config(config)
+                )
 
     def test_addmv_presets(self) -> None:
         _require_table_gpu(self, "sm103")
