@@ -10,6 +10,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.cute.pipeline_smem import pipeline_smem_bytes
+from helion._compiler.cute.tcgen05_config import facts
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_constants import TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
 from helion._compiler.cute.tcgen05_constants import (
@@ -1143,3 +1144,34 @@ def test_zero_mask_requires_rounded_readers_and_positive_zero(
         else:
             assert "_cute_mask_bool_zero_" not in code
             assert "cute.where(" in code
+
+
+@pytest.mark.parametrize("bm,width,c_stages", [(128, 80, 4), (256, 160, 2)])
+def test_aligned_n_prices_both_column_sums(bm: int, width: int, c_stages: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(8192, 1024, dtype=torch.bfloat16)
+        b = torch.empty(13440, 1024, dtype=a.dtype).T
+        bound = _tunable_m_col_stats._bind_isolated((a, b))
+        spec = bound.config_spec
+        state = spec.tcgen05
+        surface = (
+            facts._one_cta_aligned_n_surface
+            if bm == 128
+            else facts._dense_aligned_n_surface
+        )
+        config = {
+            **surface(state),
+            "tcgen05_tile_n": width,
+            "block_sizes": [bm, bm, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_c_stages": c_stages,
+            "tcgen05_ab_stages": 7,
+        }
+        spec.normalize(dict(config), _fix_invalid=False)
+        code = bound.to_code(helion.Config.from_dict(config))
+        # Each warp stores both sums over the physical tile's columns.
+        # Ignoring this allocation let an eighth stage through.
+        assert f"alloc_smem(cutlass.Float32, {4 * width * 2})" in code
+        assert "num_stages=7" in code
+        with pytest.raises(exc.InvalidConfig, match="SMEM budget"):
+            spec.normalize(dict(config, tcgen05_ab_stages=8), _fix_invalid=False)
