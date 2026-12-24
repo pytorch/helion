@@ -277,6 +277,9 @@ class HelionScheduling(SIMDScheduling):
     def __init__(self, scheduler: Scheduler | None) -> None:
         super().__init__(scheduler)
         self._template_scheduling = TritonScheduling(scheduler)
+        # The dot is common to the fused group and the kernel schedule.
+        # Keep the chosen reduction axes and outputs local to this graph.
+        self.matmul_sums: dict[BaseSchedulerNode, dict[str, tuple[str, str]]] = {}
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -680,10 +683,42 @@ class HelionScheduling(SIMDScheduling):
     def codegen_node(
         self, node: FusedSchedulerNode | SchedulerNode
     ) -> SIMDKernel[Any] | MultiKernel | None:
+        group = node.get_nodes()
+        if (sums := self.matmul_sums.get(group[0])) is not None:
+            self.read_product_in_place(group, sums)
         # A pointwise node reindexed onto a reduction that did not take it
         # walks its own loops again (reindex_onto_reduction()).
         restore_unfused_reindex(node)
         return super().codegen_node(node)
+
+    def read_product_in_place(
+        self, group: Sequence[BaseSchedulerNode], sums: dict[str, tuple[str, str]]
+    ) -> None:
+        """Turn each sum over the rows or columns of a product into a
+        pointwise reader of its [tile_y, tile_x] tile, as
+        SIMDScheduling.codegen_mix_order_reduction() does for an array. The
+        kernel's partial_accumulate() then receives the value to sum."""
+        assert self.scheduler is not None
+        for reader in group[1:]:
+            assert isinstance(reader, SchedulerNode)
+            assert isinstance(reader.node, ComputedBuffer)
+            source = reader.node.get_name()
+            if source not in sums:
+                continue
+            axis, dest = sums[source]
+            if source != dest:
+                last = reader.get_outputs()[0].users[0].node
+                assert isinstance(last, SchedulerNode)
+                V.graph.removed_buffers.add(source)
+                self.scheduler.removed_ops.add(last.get_name())
+                last.mark_run()
+            reader.cancel_reduction_split()
+            reader.extract_pw_from_reduction()
+            if axis == "y":
+                reader.swap_pw_red_dimension()
+            else:
+                reader.apply_new_loop_order([0, 1])
+            reader.group = (reader.group[0], self.group_fn(reader.get_ranges()))
 
     def codegen_mix_order_reduction(self, node: FusedMixOrderReductions) -> None:
         """One Helion kernel for a mix-order pair, reductions over r and over x
@@ -882,6 +917,10 @@ class HelionScheduling(SIMDScheduling):
         (tiling,) = kernel_args
         if not HelionKernel.supports_tiling(tiling):
             raise Unsupported(f"tiling {tiling}")
+        if self.matmul_sums and (
+            sums := self.matmul_sums.get(next(iter(kernel_features.scheduler_nodes())))
+        ):
+            kernel_kwargs = {**kernel_kwargs, "mixed_matmul_sums": sums}
         # In Inductor's native matmul row epilogue the indexing
         # schedule includes the reduction, the outer schedule does not.
         if (
@@ -1225,14 +1264,31 @@ class HelionScheduling(SIMDScheduling):
     def define_kernel(
         self, src_code: str, node_schedule: list[Any], kernel: SIMDKernel[Any]
     ) -> str:
-        wrapper = V.graph.wrapper_code
-        if src_code in wrapper.src_to_kernel:
-            return wrapper.src_to_kernel[src_code]
         fused_name = (
             get_fused_kernel_name(node_schedule, config.triton.descriptive_names)
             if config.triton.descriptive_names
             else ""
         )
+        after = None
+        if helion_config.tune_in_sequence and not any(
+            # A workspace the call zeroes first is a memset launched between
+            # the two calls (generate_workspace_allocation writes it before
+            # the call): the kernel is tuned alone.
+            workspace.zero_mode != WorkspaceZeroMode.UNINITIALIZED
+            for workspace in kernel.args.workspace_args
+        ):
+            after = predecessor(V.graph.wrapper_code)
+        args = cast("HelionKernel", kernel).call_args() if after is not None else []
+        return self.define_source(src_code, fused_name, args, after)
+
+    @classmethod
+    def define_source(
+        cls, src_code: str, fused_name: str, args: list[str], after: str | None
+    ) -> str:
+        """Define a kernel and preserve its position in the tuning sequence."""
+        wrapper = V.graph.wrapper_code
+        if src_code in wrapper.src_to_kernel:
+            return wrapper.src_to_kernel[src_code]
         name = "_".join(
             part
             for part in ("helion", fused_name, wrapper.next_kernel_suffix())
@@ -1245,15 +1301,7 @@ class HelionScheduling(SIMDScheduling):
                 "from helion.inductor.kernel_sequence import "
                 "in_sequence as helion_in_sequence"
             )
-        after = after_key = None
-        if helion_config.tune_in_sequence and not any(
-            # A workspace the call zeroes first is a memset launched between
-            # the two calls (generate_workspace_allocation writes it before
-            # the call): the kernel is tuned alone.
-            workspace.zero_mode != WorkspaceZeroMode.UNINITIALIZED
-            for workspace in kernel.args.workspace_args
-        ):
-            after = predecessor(wrapper)
+        after_key = None
         if after is not None:
             (after_source,) = (
                 source
@@ -1265,13 +1313,13 @@ class HelionScheduling(SIMDScheduling):
                 name,
                 after,
                 after_source,
-                cast("HelionKernel", kernel).call_args(),
+                args,
             )
         # gpu=False keeps it out of the compile-time autotune block, which has
         # no PyCodeCache import.
         wrapper.define_kernel(
             name,
-            self.format_kernel_definition(name, src_code, after, after_key or ""),
+            cls.format_kernel_definition(name, src_code, after, after_key or ""),
             gpu=False,
             standalone=True,
         )
@@ -1280,7 +1328,7 @@ class HelionScheduling(SIMDScheduling):
                 wrapper,
                 name,
                 wrapper.lines[-1],
-                self.format_kernel_definition(
+                cls.format_kernel_definition(
                     name, src_code, after, after_key or "", followed=True
                 ),
             )

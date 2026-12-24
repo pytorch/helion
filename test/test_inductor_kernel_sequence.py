@@ -25,6 +25,8 @@ from torch._inductor.codegen.wrapper import KernelDefinitionLine
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import stock_inductor_fusion
+from helion.autotuner.benchmark_prelude import BenchmarkPrelude
+from helion.autotuner.benchmark_prelude import PreludeOutput
 from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
@@ -140,6 +142,43 @@ def test_a_first_call_is_timed_behind_the_call_before() -> None:
     # The module calls the kernels themselves from now on, and keeps no call.
     assert module["first"] is first.kernel  # pyrefly: ignore [missing-attribute]
     assert module["second"] is second.kernel  # pyrefly: ignore [missing-attribute]
+    graph = module["_helion_graph_kernels"]
+    assert isinstance(graph, GraphKernels) and graph.last is None
+
+
+@pytest.mark.parametrize(
+    "use_rows, use_cols", [(True, True), (True, False), (False, True)]
+)
+def test_siblings_replay_their_tuple_producer(use_rows: bool, use_cols: bool) -> None:
+    def partials(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return x + 1, x + 2
+
+    module: dict[str, object] = {}
+    first, second, third = _Kernel(partials), _Kernel(double_into), _Kernel(double_into)
+    for name, kernel, after in (
+        ("mm", first, None),
+        ("row", second, "mm"),
+        ("col", third, "row"),
+    ):
+        module[name] = in_sequence(kernel, module, name, after=after)  # pyrefly: ignore
+    x = torch.arange(8)
+    rows, cols = module["mm"](x)  # pyrefly: ignore [not-callable]
+    module["row"](rows if use_rows else x, torch.empty_like(x))  # pyrefly: ignore [not-callable]
+    module["col"](cols if use_cols else x, torch.empty_like(x))  # pyrefly: ignore [not-callable]
+    assert first.followed == second.followed == [True]
+    assert third.followed == [False]
+    (prelude,) = third.preludes
+    assert isinstance(prelude, BenchmarkPrelude)
+    if use_rows and use_cols:
+        producer, sibling = prelude.steps
+        assert producer.fn is partials and sibling.fn is double_into
+        assert isinstance(sibling.args[0], PreludeOutput)
+        assert isinstance(prelude.args[0], PreludeOutput)
+        assert (sibling.args[0].step, sibling.args[0].leaf) == (0, 0)
+        assert (prelude.args[0].step, prelude.args[0].leaf) == (0, 1)
+    else:
+        (sibling,) = prelude.steps
+        assert sibling.fn is double_into
     graph = module["_helion_graph_kernels"]
     assert isinstance(graph, GraphKernels) and graph.last is None
 

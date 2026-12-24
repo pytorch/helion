@@ -8,7 +8,8 @@ kernel picks a config for a state it never runs in. So the generated code wraps
 every kernel (``in_sequence``): the first call of each one, during the graph's
 first run, is timed behind the call before it (``benchmark_prelude``'s
 ``timed_behind``, the regime of better-benchmark's ports), and later calls go
-to the kernel itself. In the output code::
+to the kernel itself. For two consecutive consumers of a tuple, replay
+the producer as well when tuning the second consumer. In the output code::
 
     helion_fused_sum_view_1 = PyCodeCache.load(
         helion_fused_sum_view_1_source, "7c1f0d2a9b3e5f64"
@@ -58,6 +59,9 @@ import logging
 import os
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import NamedTuple
+
+import torch
 
 from ..autotuner.benchmark_prelude import KernelSequence
 from ..autotuner.benchmark_prelude import PreludeRefused
@@ -73,6 +77,7 @@ from ..runtime.settings import runs_default_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import Kernel
@@ -116,6 +121,20 @@ def times_short_kernels(bound: BoundKernel[Any]) -> bool:
     return spec.backend.autotune_short_kernel_below_us(spec) is not None
 
 
+class _Call(NamedTuple):
+    fn: Callable[..., object]
+    args: tuple[object, ...]
+    output: object
+
+    def feeds(self, args: Sequence[object]) -> bool:
+        return isinstance(self.output, tuple) and any(
+            arg is item
+            for item in self.output
+            if isinstance(item, torch.Tensor)
+            for arg in args
+        )
+
+
 class GraphKernels:
     """The kernel calls of one generated module's first run: the first call
     that ran last, which the next kernel's first call is timed behind.  A
@@ -129,10 +148,9 @@ class GraphKernels:
         self.launched = 0
         # the kernels some kernel's first call is timed behind (``after``)
         self.wanted: set[str] = set()
-        # (kernel name, compiled function, arguments, output) of the last call
-        self.last: (
-            tuple[str, Callable[..., object], tuple[object, ...], object] | None
-        ) = None
+        # Keep the last call and, for two adjacent consumers of a tuple,
+        # their common producer. Never retain the whole graph's history.
+        self.last: tuple[str, _Call, _Call | None] | None = None
 
     def launch(
         self,
@@ -152,6 +170,7 @@ class GraphKernels:
         # building the prelude fails, which leaves the bare kernel in the
         # module's globals, and nothing would replace it.
         last, self.last = self.last, None
+        producer = None
         call_args = kernel.normalize_args(*args)
         prelude = None
         bound = kernel.bind(call_args)
@@ -181,16 +200,18 @@ class GraphKernels:
             and times_short_kernels(bound)
         ):
             sequence = KernelSequence()
-            sequence.record(*last[1:])
-            # Kernels recorded by note_call() (which can be a prelude) return
-            # None: the kernel partials_sum_source() renders
-            # (helion_partials_sum_N) returns its output, but its wrapper call
-            # is never recorded by note_call() or held as self.last. So no
-            # prelude call has an output a later argument could stand for;
-            # should one, a call it cannot replay leaves this kernel tuned alone.
+            # rows, cols = mm(a, b); fold_rows(rows); fold_cols(cols)
+            # Measuring just fold_rows -> fold_cols misses the overlap of
+            # both PDL launches with mm. Replay the producer for siblings
+            # that take its outputs directly, keeping other preludes short.
+            if last[2] is not None and last[2].feeds(call_args):
+                sequence.record(*last[2])
+            sequence.record(*last[1])
+            if last[1].feeds(call_args):
+                producer = last[1]
             with contextlib.suppress(PreludeUnsupported):
                 prelude = sequence.prelude(call_args)
-        # The prelude holds what it needs of the call before.
+        # The prelude and producer now hold any calls still needed.
         del last
         # A kernel that a later kernel's first call is timed behind, or that
         # has consecutive calls of itself with no intervening launch
@@ -236,7 +257,7 @@ class GraphKernels:
         # runs, not behind a call of an earlier run.)
         if wanted and self.launched < self.registered and index < self.registered - 1:
             compiled = bound.compile_config(allow_print=False)
-            self.last = (name, compiled, tuple(call_args), output)
+            self.last = (name, _Call(compiled, tuple(call_args), output), producer)
         return output
 
 

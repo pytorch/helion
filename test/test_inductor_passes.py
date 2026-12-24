@@ -2210,6 +2210,95 @@ class TestMatmulReduction(TestCase):
     def matrices(m=4096, n=1024, k=512, dtype=torch.bfloat16):
         return cuda_tensor(m, k, dtype=dtype), cuda_tensor(k, n, dtype=dtype)
 
+    def test_matmul_mixed_sums(self):
+        def fn(a, b, x):
+            y = (a @ b).float()
+            z = y * x
+            return y * 2, y.sum(1, True), z.sum(1), y.sum(0), z.sum(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(16384, 768, dtype=torch.float32)
+        for w in (b, b.T.contiguous().T):
+            with self.subTest(stride=w.stride()):
+                code = helion_output_code(fn, a, w, x, autotune_effort="full")
+                self.assertEqual(code.count("@helion.kernel("), 2)
+                self.assertEqual(
+                    code.count("acc.to(torch.bfloat16).to(torch.float32)"), 1
+                )
+                self.assertNotIn("] = acc.to(", code)
+                self.assertEqual(code.count("[tile_y, tile_x.id] = torch.sum("), 2)
+                self.assertEqual(
+                    code.count("tile_y.begin // 128 + hl.arange(0, parts)"), 2
+                )
+                self.assertIn("return ws0, ws1, ws2, ws3", code)
+                self.assertEqual(code.count(".to(torch.float64)"), 4)
+                self.assertRegex(code, r"buf\d+ = empty_strided_cuda\(\(16384, 1\)")
+                self.assertRegex(
+                    code,
+                    r"buf\d+_partials, buf\d+_partials, buf\d+_partials, buf\d+_partials = helion_",
+                )
+
+        # Keep a long column fold or a very short row fold separate.
+        for m, n in ((32768, 768), (16384, 512)):
+            with self.subTest(m=m, n=n):
+                a, b = self.matrices(m, n, 768)
+                x = cuda_tensor(m, n, dtype=torch.float32)
+                code = helion_output_code(fn, a, b, x, autotune_effort="full")
+                self.assertIn("return ws0, ws1, ws2, ws3", code)
+                self.assertEqual(code.count("@helion.kernel("), 3)
+
+    def test_mixed_sums_without_a_matrix_store(self):
+        def fn(a, b):
+            y = (a @ b).float()
+            return y.sum(1), y.sum(0)
+
+        code = helion_output_code(
+            fn, *self.matrices(16384, 768, 768, dtype=torch.float16)
+        )
+        self.assertIn("acc.to(torch.float16).to(torch.float32)", code)
+        self.assertIn("return ws0, ws1", code)
+        self.assertNotIn("out0[tile_y, tile_x]", code)
+
+    def test_matmul_mixed_sums_aux_without_store(self):
+        def fn(a, b, x):
+            y = (a @ b).float()
+            return ((y + x) * 3).sum(1), y.sum(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(16384, 768, dtype=torch.float32)
+        code = helion_output_code(fn, a, b, x)
+        self.assertNotIn("return ws0, ws1", code)
+        self.assertIn("torch.addmm(", code)
+
+    def test_matmul_mixed_sums_preserve_fallbacks(self):
+        def other(a, b, x):
+            return (a @ b), x.sum(1), x.sum(0)
+
+        def visible(a, b, x):
+            y = (a @ b).float()
+            return y, y.sum(1), y.sum(0)
+
+        def after_sum(a, b, x):
+            y = (a @ b).float()
+            return (y - y.sum(1, True)).sum(0), y.sum(1)
+
+        def transposed_aux(a, b, x):
+            y = (a @ b).float()
+            return y.sum(1), (y * x).sum(0)
+
+        def product(a, b, x):
+            y = (a @ b).float()
+            return y.sum(1), y.sum(0), y.prod(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(768, 16384, dtype=torch.float32).T
+        for fn in (other, visible, after_sum, transposed_aux, product):
+            with self.subTest(fn=fn):
+                src = helion_output_code(fn, a, b, x)
+                base = helion_output_code(fn, a, b, x, _post_fusion_custom_pass=None)
+                # Only the AOT invocation number may differ.
+                self.assertEqual(src.partition("\n")[2], base.partition("\n")[2])
+
     def test_whole_axis(self):
         # The reduction fits in the accumulator. Its free axis is the
         # kernel's only parallel axis, even for a sum over M.
