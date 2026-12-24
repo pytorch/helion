@@ -51,6 +51,7 @@ KERNELS = [
     "vector_norm_cute",
     "l2_normalize_cute",
     "logsumexp_cute",
+    "mask_padded_routes_cute",
     "rms_norm_fwd_cute",
     "softmax",
     "bmm_cute",

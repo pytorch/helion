@@ -65,6 +65,7 @@ pretuned_kernels/
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── row_amax_cute/                    # GB300 CuTe maximum of each FP32 row
+├── mask_padded_routes_cute/          # GB300 CuTe route masking and score gradient
 ├── vector_norm_cute/                 # GB300 CuTe Euclidean norm of each FP32 row
 ├── l2_normalize_cute/                # GB300 CuTe BF16 row normalization with the inverse L2 norm saved in FP32
 ├── logsumexp_cute/                   # GB300 CuTe log of the sum of exponentials of each FP32 row
@@ -123,6 +124,7 @@ discovery files.
 | `vector_add` | `2**i for i in range(19, 29)` | `x + y` |
 | `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
 | `row_amax_cute` | Maximum of each FP32 row at 16384 × 3072 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `mask_padded_routes_cute` | Padding mask for expert IDs, FP32 scores and the score gradient at 262144 tokens and 6, 8, 10 or 16 routes per token (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
 | `vector_norm_cute` | Euclidean norm of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `l2_normalize_cute` | BF16 row normalization with the inverse L2 norm saved in FP32 at 262144 × 128 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `logsumexp_cute` | Log of the sum of exponentials of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
