@@ -63,6 +63,7 @@ from .overrides import number_constant
 from .overrides import rounds_narrow_casts
 from .overrides import upcast_compute_type
 from .sequence import note_call
+from .sequence import predecessor
 from .tiling import PACKET_BYTES
 from .tiling import REDUCTION_RUNS_MAX
 from .tiling import UNROLLED_RDIM_MAX
@@ -1275,6 +1276,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         )
         self.full_row = bool(self.epilogues) and self.epilogues[0].persistent
         features = kwargs["features"]
+        self.mixed_sums: dict[str, tuple[str, str]] = kwargs.pop(
+            "mixed_matmul_sums", {}
+        )
+        self.product = (
+            next(iter(features.scheduler_nodes())).node.get_name()
+            if self.mixed_sums
+            else None
+        )
         mix_order = bool(kwargs.get("mix_order_reduction"))
         welford = "welford_reduce" in reduction_types(features)
         self.runs = (
@@ -1346,7 +1355,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.swap_dot_inputs = (
                 not self.scalar_batch and row == self.epilogues[0].axis
                 if self.epilogues
-                else self.transpose_dot_tiles(col)
+                else (row == "x" if self.mixed_sums else self.transpose_dot_tiles(col))
             )
             if self.swap_dot_inputs:
                 row, col = col, row
@@ -1891,6 +1900,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if reduction_type not in ("sum", "prod"):
             raise AssertionError(f"a reduction over x of {reduction_type}")
         value = self.as_tensor(value)
+        if self.mixed_sums:
+            axis, _ = self.mixed_sums[name]
+            # Removing the product before its store would also skip the
+            # cast cached for its consumers. Drop just the deferred write.
+            assert self.product is not None
+            self.removed_buffers.add(self.product)
+            workspace = f"ws{list(self.mixed_sums).index(name)}"
+
+            if axis == "y":
+                if name == next(k for k, (a, _) in self.mixed_sums.items() if a == "y"):
+                    self.stores.writeline("parts = tile_y.block_size // 128")
+                self.stores.writeline(
+                    f"{workspace}[tile_y.begin // 128 + hl.arange(0, parts), tile_x] = "
+                    f"torch.sum({value}.view(parts,128,tile_x),1)"
+                )
+            else:
+                self.stores.writeline(
+                    f"{workspace}[tile_y, tile_x.id] = torch.sum({value}, 1)"
+                )
+            return
         self.saved_partial_accumulate.append(
             PartialAccumulate(name, reduction_type, value)
         )
@@ -3148,10 +3177,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
     @property
     def workspaces(self) -> dict[str, str]:
+        if self.mixed_sums:
+            return {
+                f"ws{i}": axis for i, (axis, _) in enumerate(self.mixed_sums.values())
+            }
         return {e.workspace: e.axis for e in self.partial_buffers}
 
     @property
     def partial_names(self) -> str:
+        if self.mixed_sums:
+            return ", ".join(f"{out}_partials" for _, out in self.mixed_sums.values())
         return ", ".join(e.partials for e in self.partial_buffers)
 
     def codegen_loop(self, code: IndentedBuffer) -> None:
@@ -3167,7 +3202,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # batch index selects one independent 2-D tile per program.
             m, n = self.extents["y"], self.extents["x"]
             batch = f"{self.extents['z0_']}, " if self.scalar_batch else ""
-            per_cta = any(e.per_cta for e in self.partial_buffers)
+            per_cta = bool(self.mixed_sums) or any(
+                e.per_cta for e in self.partial_buffers
+            )
             # The last tile of 8064 rows has only one group of 128.
             # Allowing block_y=256 would write ws[63] past its 63 rows.
             # The tuner uses powers of two, so bound it by the largest
@@ -3551,8 +3588,57 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             call = f"{self.partial_names} = {call}"
         wrapper.writeline(call)
         note_call(wrapper, name, args)
+        if self.mixed_sums:
+            self.fold_mixed_sums()
         if deallocate_ws:
             self.deallocate_workspaces()
+
+    def fold_mixed_sums(self) -> None:
+        """Sum the workspaces sharing a free axis in one kernel.
+
+        The tuned GEMM chooses their shapes at run time, e.g.
+        ws0[tile_y, tile_x.id] produces [M, cdiv(N, block_x)].
+        As in the single-axis fold, the final sum promotes to FP64.
+        """
+        from .scheduling import HelionScheduling
+
+        wrapper = V.graph.wrapper_code
+
+        # A column fold with more than 128 partials benefits from its
+        # own thread budget. So does a row fold short enough to read
+        # just two partials at the widest (256-column) GEMM tile.
+        together = (
+            int(self.extents["y"]) <= 128 * 128 and int(self.extents["x"]) > 2 * 256
+        )
+        groups = (("x", "y"),) if together else (("x",), ("y",))
+        for axes in groups:
+            dests = [(dim, out) for dim, out in self.mixed_sums.values() if dim in axes]
+            imports, settings = _kernel_header()
+            params = [f"in{i}: torch.Tensor" for i in range(len(dests))]
+            params += [f"out{i}: torch.Tensor" for i in range(len(dests))]
+            code = [
+                *imports,
+                f"@helion.kernel({settings})",
+                f"def kernel({', '.join(params)}) -> None:",
+            ]
+            for axis in axes:
+                free = self.extents["y" if axis == "x" else "x"]
+                code.append(f"    for tile_x in hl.tile({free}):")
+                index = "tile_x, :" if axis == "x" else ":, tile_x"
+                for i, (dim, _) in enumerate(dests):
+                    if dim == axis:
+                        code.append(
+                            f"        out{i}[tile_x] = torch.sum(in{i}[{index}].to(torch.float64), {1 if axis == 'x' else 0}).to(torch.float32)"
+                        )
+            args = [f"{d}_partials" for _, d in dests]
+            args.extend(f"{d}.view(-1)" for _, d in dests)
+            after = predecessor(wrapper) if helion_config.tune_in_sequence else None
+            name = HelionScheduling.define_source(
+                "\n".join(code) + "\n", "partials_sum", args, after
+            )
+            wrapper.writeline(wrapper.wrap_kernel_call(name, args))
+            note_call(wrapper, name, args)
+        wrapper.writeline(f"del {self.partial_names}")
 
     def dot_load_axes(self, axes: list[str]) -> list[str]:
         """Keep a singleton matrix axis on a direct dot load. Without it a
@@ -3821,9 +3907,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 and isinstance(current, SchedulerNode)
                 and current.is_reduction()
             )
-            self.round_fused_reads(
-                name, value, dtype, self.stores if after_loop else self.compute
-            )
+            if name == self.product:
+                rounded = self.rounded_store_value(
+                    self.stores if after_loop else self.compute, value, dtype
+                )
+                self.outer_vars.add(rounded)
+                self.cse.store_cache[name] = rounded
+            else:
+                self.round_fused_reads(
+                    name, value, dtype, self.stores if after_loop else self.compute
+                )
 
     def store_matmul_reduction(
         self,

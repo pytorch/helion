@@ -2385,6 +2385,29 @@ class TestInductorCute(InductorBackendTestCase):
 
     @pytest.mark.slow
     @needs_native_matmul
+    def test_matmul_mixed_sum_rounding(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b, x):
+            y = (a @ b).float()
+            z = y * x
+            return y * 2, y.sum(1, True), z.sum(1), y.sum(0), z.sum(0)
+
+        # Each accumulator is exactly 1 + 2**-9. The BF16 product
+        # rounds to one, including for sums fused with its store.
+        a = torch.zeros(16384, 128, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(128, 768, dtype=a.dtype, device=DEVICE)
+        a[:, :2] = 1
+        b[0] = 1
+        b[1] = 2**-9
+        x = torch.ones(16384, 768, dtype=torch.float32, device=DEVICE)
+        x[:, 1::2] = -1
+        sources = self.compile(fn, a, b, x, backend="cute", expected=fn(a, b, x), tol=0)
+        self.assertIn("return ws0, ws1, ws2, ws3", sources[0])
+
+    @pytest.mark.slow
+    @needs_native_matmul
     def test_matmul_reduction(self):
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.skipTest("requires Blackwell matrix reduction scheduling")
