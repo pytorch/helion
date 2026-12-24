@@ -1602,7 +1602,11 @@ these labelled lines.
   `helion/_compiler/type_propagation.py`) and the lowering of device code
   that reads them back (`WalkDeviceAST.visit_Name`, `visit_Subscript`,
   `visit_Assign` and `visit_AugAssign` in `helion/_compiler/device_ir.py`),
-  every backend.
+  every backend. Kernels also reach it through a loop or a comprehension
+  over a tuple or a range made from such a container, or read out of one,
+  which takes no step where the container's type holds no element
+  (`TypeInfo.iterates_nothing`, `TypePropagation.visit_For` and
+  `_evaluate_comprehension`).
 - What is wrong: the type of a list or a dict is one object for every
   statement that names the container, and it has no order of changes. A
   change in place either changes the type for the statements before it as
@@ -1657,7 +1661,32 @@ these labelled lines.
   `lst += [5]` on its parameter; a dict in the same ways (`d |= {"b": 5}`
   under a second name, a call that sets a key). A comprehension over the
   container and a device loop over a list of tensors read the old contents
-  as `len` does. In device code,
+  as `len` does. A loop, a list comprehension or a generator expression
+  over a list or a dict that the compiler holds empty is refused
+  (`Iteration over SequenceType([]) is not supported: it has no elements,
+  but a call may add some in place, ...`); a dict comprehension over one
+  is an empty dict, so `len({0: item for item in items})` after
+  `add(items, y)` (below) is 0 where Python has 1. A tuple or a range made
+  from the container after any of the changes above that do not reach
+  its type, or a tuple read out of it, holds the old contents as well, and
+  a loop over one that holds none takes no step. With
+  `def add(items, value): items.append(value)` and
+  `def put(items, value): items[0] = value` in the kernel's module, after
+  `items = []` and `add(items, y)`, the loops `for item in tuple(items):`
+  and `for _ in hl.static_range(len(items)):` in the device loop, and
+  `for _ in range(len(items)):` in host code, take no step where Python
+  takes one; so does `for item in holder[0]:`
+  after `holder = [()]` and `put(holder, (y,))`, a loop over an item of a
+  dict that a call sets the same way, and, in host code, `for _ in t:` in
+  `for t in holder:`. Without a function of the module, the device loop
+  over `tuple(items)` takes no step after `items = []` and
+  `list.append(items, y)`, or `more = items` and `more += [y]`, in host
+  code; so does `for _ in hl.static_range(len(parts)):` after
+  `parts = []`, `other = parts` and `other += [x[tile, 0]]` in the device
+  loop. Each of these nine forms differs from eager in 8 of 8 elements in
+  Triton's CPU interpreter; they were refused before a loop over no
+  element compiled, and the forms of this paragraph are examples, not a
+  complete list. In device code,
 
   ```python
   for tile in hl.tile(x.size(0)):
@@ -1713,7 +1742,9 @@ these labelled lines.
 - Pinned by: `test/test_generate_ast.py::
   TestItemThatAContainerOfDeviceCodeDoesNotHave::
   test_item_that_a_host_call_added_gets_the_error_of_a_literal_index` (the
-  subscript of an item that a call added); the other forms: none.
+  subscript of an item that a call added) and `TestLoopsOverNothing::
+  test_loop_over_an_empty_list_or_dict_is_refused` (the refusal of a loop
+  over the empty container); the other forms: none.
 
 ## host-control-flow-binds-as-if-it-ran
 
@@ -1728,7 +1759,10 @@ these labelled lines.
 
   `visit_For` opens a scope for a loop's target and what its body binds and
   returns with it still open; the code that types the block around the loop
-  then closes the loop's scope for its own. A branch with a host loop in it
+  then closes the loop's scope for its own. (A loop over a value with no
+  element, such as `()` or `hl.static_range(0)`, takes no step and closes
+  its scope, and its `else` block runs as the statements after it: such a
+  loop binds as Python does.) A branch with a host loop in it
   keeps what it bound ahead of the loop as if the branch always ran:
 
   ```python
@@ -1741,8 +1775,13 @@ these labelled lines.
       out[tile] = x[tile] * factor
   ```
 
-  computes `x * 3` for `x * 2`. A host loop in the body of a host loop
-  loses what the outer body binds after it:
+  computes `x * 3` for `x * 2`. A kernel that compiles only since a loop
+  over no element takes no step reaches the gap through its other loops
+  and branches in the same way: with `for _ in (): pass` added in a
+  branch that runs after this one, or ahead of `factor = 3` in it (with
+  `range(1)` for `range(2)`), the kernel computes `x * 3` for `x * 2`, the
+  values that it computes without that loop. A host loop in the body of a
+  host loop loses what the outer body binds after it:
 
   ```python
   factor = 0
@@ -1779,6 +1818,68 @@ these labelled lines.
   The join changes what kernels with nested host control flow are compiled
   with, beyond the 168: where a name then has more than one possible value,
   the kernel reads it when it runs instead of having one compiled in.
+- Pinned by: none.
+
+## name-bound-only-by-skipped-code-reads-a-global
+
+- Area: type propagation of names, every backend: the lookup of a name
+  that the kernel's scopes do not hold, which falls back to the globals
+  of the kernel's module and then to the builtins, as Python looks up a
+  global (`LocalScope.get` and `GlobalScope.get` in
+  `helion/_compiler/type_propagation.py`). Kernels reach it through a
+  name that the kernel binds only in code that type propagation skips (a
+  branch under a constant condition, a loop over a value with no
+  element), or that its scopes lose
+  (`host-control-flow-binds-as-if-it-ran`), where the module has a global
+  or Python a builtin of that name.
+- What is wrong: a name that a function binds anywhere in its body is a
+  local of the function, and Python raises `UnboundLocalError` for a read
+  that no binding reaches. The kernel reads the global or the builtin
+  instead, and computes with it:
+
+  ```python
+  GLOBAL_FACTOR = 3
+
+  def kernel(x):
+      out = torch.empty_like(x)
+      if False:
+          GLOBAL_FACTOR = 5
+      for tile in hl.tile(x.size(0)):
+          out[tile] = x[tile] * GLOBAL_FACTOR
+      return out
+  ```
+
+  computes `x * 3` where Python, and the reference mode, raise
+  `UnboundLocalError`. So does `if x.size(0) > 100000:` for `if False:`
+  under static shapes, and `for GLOBAL_FACTOR in (): pass`, a loop over no
+  element (refused before such a loop compiled). A builtin is read the
+  same way: after `if False: len = 5`, or `for len in (): pass`,
+  `x[tile] * len((1, 2))` computes `x * 2` where Python raises. Where
+  the scopes lose a binding, the global stands in for it: after
+  `GLOBAL_FACTOR = 2` behind a host loop in the body of
+  `for _ in range(1):`, the kernel computes `x * 3` for `x * 2`. Without
+  a global or a builtin of that name the read is refused
+  (`UndefinedVariable`). Measured with the kernel bound on the CPU and
+  its Triton code run in Triton's CPU interpreter, at origin/main
+  c0e91ae08 (the branches and the lost binding) and at the commit that
+  added this entry (all six).
+- Since: on `main` when this entry was added.
+- Why deferred: a fix tells a read of a local name that no binding in the
+  scopes reaches from a read of a global. The kernel's local names come
+  from its symbol table (the `symtable` module: `co_varnames` also holds
+  the variables of the comprehensions that Python inlines since 3.12, PEP
+  709; a function defined in the kernel needs a table of its own), and
+  `TypePropagation.visit_Name` refuses such a read with
+  `UndefinedVariable` instead of reading the global. (A check in
+  `visit_Name` leaves `LocalScope.maybe_get` as it is, and with it
+  `CannotModifyHostVariableOnDevice`, which refuses a device loop's
+  `GLOBAL_FACTOR = x[tile] * 2` as an assignment to a host variable.) The
+  fix refuses kernels that compile today: every kernel that reads a
+  global or a builtin under a name that it binds, those whose binding
+  `host-control-flow-binds-as-if-it-ran` loses among them. Python raises
+  for each of them or reads another value, unless the global equals the
+  lost binding. It is a change of the typing of names of its own, with a
+  census of such kernels in the suite and the examples.
 - Pinned by: none.
 
 ## in-place-update-of-a-tensor-with-two-names
@@ -1942,6 +2043,106 @@ these labelled lines.
   propagation, with the question of that entry decided.
 - Pinned by: none. `test/test_static_loop_elements.py` holds the loops
   named here that are right today, which a fix has to keep right.
+
+## generator-expression-evaluated-where-it-is-written
+
+- Area: device code, every backend: a generator expression, which the
+  device walk unrolls where the expression stands into the tuple of its
+  elements (`WalkDeviceAST._handle_comprehension_unrolling` in
+  `helion/_compiler/device_ir.py`; the tuple is true, as a generator
+  object is, and itself and no other value for `is`). Type propagation
+  types it as the list of its elements.
+- What is wrong: Python computes a generator's elements when something
+  iterates it, once; the device code computes them where the expression
+  stands, and keeps them. Inside `for tile in hl.tile(x.size(0)):`:
+
+  ```python
+  groups = ((1,), (0,))  # ahead of the tile loop
+  acc = x[tile]
+  for i in hl.static_range(2):
+      if (1 // v for v in groups[i]):  # never iterated
+          acc = acc + 1
+  ```
+
+  ends in an `InternalError` (`ZeroDivisionError`) where Python computes
+  `x + 2`. With `g = (x[tile] for _ in hl.static_range(2))`,
+  `out[tile] = sum(g) + sum(g)` computes `x * 4` where Python computes
+  `x * 2` (the second `sum` finds the generator exhausted), and
+  `x[tile] * len(g)` computes `x * 2` where Python raises `TypeError` (a
+  generator has no length), as does `g[0]`. Measured with the kernel bound
+  on the CPU and its Triton code run in Triton's CPU interpreter, at
+  origin/main c0e91ae08 and at the commit that added this entry.
+- Since: on `main` when this entry was added.
+- Why deferred: a fix makes the device walk hold a generator as a lazy
+  iterator that is used up: its element is evaluated, in the scope where
+  the expression stands, as a consumer takes it. Every consumer of such a
+  value in the walk takes its elements one at a time then: the calls that
+  iterate their argument (`sum`, `any`, `all`, `min`, `max`, `tuple`,
+  `zip`, ...), the unrolled loop and the comprehensions over it, starred
+  arguments and `in`, as does its type, a list of known elements today,
+  which type propagation gives every use of the value (its length, its
+  items, the loops over it). That is a redesign of how device code types
+  and evaluates a generator expression.
+- Pinned by: none.
+
+## comprehension-value-held-as-a-tuple
+
+- Area: the value of a list comprehension or a generator expression in
+  device code, every backend: type propagation types it as the list of its
+  elements and folds `==` of two sequences by their elements
+  (`TypePropagation._compare` in `helion/_compiler/type_propagation.py`),
+  and the device code holds it as a tuple of the elements
+  (`WalkDeviceAST._handle_comprehension_unrolling` in
+  `helion/_compiler/device_ir.py`) and compares that.
+- What is wrong: Python's answer depends on the kind of the value, which
+  neither looks at: a list never equals a tuple, and a generator object
+  equals only itself. Inside `for tile in hl.tile(x.size(0)):`,
+  `if [1 for _ in (1,)] == (1,):` around `acc = acc + 1` adds 1 where
+  Python adds nothing, and `if [1 for _ in (1,)] == [1]:` adds nothing
+  where Python adds 1 (type propagation folds it true and types the body,
+  the device code compares a tuple with a list and leaves it); a
+  generator equals a tuple of its elements (`(None for _ in (1,)) ==
+  (None,)` is true), and `() in (g, 5)` is true where `g` has no element.
+  And `values = [1 for _ in (1,)]` then `values[0] = 2` is refused
+  ("Assigning to an item of 'values' is not supported in device code"),
+  where Python assigns the item; it ended in an `InternalError` (an
+  assertion in `WalkDeviceAST.visit_Assign`) before the commit that added
+  this entry. Measured with the kernel bound on the CPU and its Triton
+  code run in Triton's CPU interpreter, at origin/main c0e91ae08 and at
+  the commit that added this entry (origin/main dropped a comprehension's
+  `None` elements, which made the comparisons with `(None,)` false).
+- Since: on `main` when this entry was added.
+- Why deferred: a fix gives each sequence's type the kind and, for a
+  generator, the identity of the value that it stands for, keeps them
+  wherever a type is rebuilt from a value or stands for several values,
+  and holds the value in the device code as what it is. The folding of
+  `==` reads the types; a fix in it alone, or in the device code alone,
+  makes the two disagree, and the device code then takes a branch that
+  type propagation never typed. Three such fixes were built and measured,
+  each with kernels that the parent compiles and gets right:
+  - a list comprehension's value held as a list in the device code alone
+    (which would take the item assignment) refuses `if [1 for _ in (1,)]
+    == (1,): acc + acc else: acc + x[tile]`: type propagation folds the
+    test true by the elements and types only the first branch ("Reading
+    'x' is not supported here");
+  - an identity `==` for a generator in the device code alone refuses
+    `if g == (1,): acc + acc else: acc + x[tile]` the same way;
+  - a generator mark on the type, with a fold of a list against a tuple
+    to false, refuses `alias = tuple([g])[0]` then `if alias == g:`
+    around a host read (`TypeInfo.from_example` drops the mark for a
+    call's result) and `([1], (1,))[i] == (1,)` in `hl.static_range(2)`
+    around a host read (the item that the index selects is typed as the
+    first), computes `x + 1` for `x` where a generator bound ahead of the
+    tile loop, a list on the device, is compared with
+    `[1 for _ in (1,)]`, and refuses `len((1,) if g == g else ())` (the
+    unknown answer for two generators types both arms, which type
+    propagation cannot merge).
+
+  That is a redesign of how type propagation types sequence values, in
+  code that the commit adding this entry does not otherwise change.
+- Pinned by: `test/test_generate_ast.py::TestItemThatAStaticIndexSelects::
+  test_item_assignment_to_a_comprehension_value_is_refused` (the refusal
+  of the item assignment); none for the comparisons.
 
 ## tensor-storage-property-taken-at-trace-time
 
@@ -2264,7 +2465,11 @@ these labelled lines.
   `float()` or `bool()` of a float computed from integer arguments or,
   without static shapes, from a size. The conversion runs where the
   kernel is traced and hands the kernel a Python number; every later call
-  with other values of those arguments, or with another size.
+  with other values of those arguments, or with another size. Kernels
+  also reach it through a loop over a range or an `hl.static_range` that
+  such a number bounds, which takes no step where the call that binds the
+  kernel makes the number 0 (`TypeInfo.iterates_nothing`,
+  `TypePropagation.visit_For` and `_evaluate_comprehension`).
 - What is wrong: PyTorch answers the conversion with the values the kernel
   is traced with (`SymInt.__int__`; `SymFloat.__int__`, which truncates and
   asks the integer; `SymFloat.__float__`; `__bool__` of both): an integer
@@ -2305,6 +2510,25 @@ these labelled lines.
   5. `bool()`. `bool(n - 7)` adds 0 for 1, in device code and from a host
      statement; `bool(n / m - 3.5)`, `bool(n * 0.5 - 3.5)` and
      `bool(x.size(0) / 4 - 2.0)` do in device code.
+
+  A loop that such a number bounds takes no step where the call that
+  binds the kernel makes the number 0, and the kernel is compiled without
+  the loop's body. With `f = 2` and `for _ in range(int(n)): f = f + 1` in
+  host code ahead of `out[tile] = x[tile] * f`, bound with `n = 0`, a call
+  with `n = 3` computes `x * 2` for `x * 5`; bound with `n = 1` instead,
+  the loop's names are read when the kernel runs, and every call is right.
+  The same loop in a branch that runs, and a loop over
+  `tuple(range(int(n)))` there, do the same. In device code,
+  `for _ in hl.static_range(int(n)):` around `acc = acc + 1`, bound with
+  `n = 0`, adds 0 where a call with `n = 2` adds 2 (bound with `n = 1` it
+  adds 1 at every call, as `range(int(n))` of item 1 does);
+  `len([1 for _ in hl.static_range(int(n))])` adds 0 for 3; and without
+  static shapes `hl.static_range(int(x.size(0) / 8) - 1)`, bound with 8
+  elements, adds 0 for 1 with 16. Measured on the CPU with `x` from
+  `torch.arange`, Triton's code bound once and run in Triton's CPU
+  interpreter for both calls: each second call differs from eager in every
+  element but, in the host forms, the one where `x` is 0. These kernels
+  were refused while a loop over no element did not compile.
 
   Not in this entry, each measured the same way at both trees. A float
   argument of the kernel has no value where the kernel is traced: its
