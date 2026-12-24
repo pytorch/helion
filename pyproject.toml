@@ -13,6 +13,7 @@ dynamic = ["version"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
+    "Typing :: Typed",
 ]
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -211,6 +212,7 @@ include = [
   "helion/**/*.json",
   "helion/**/*.md",
   "helion/_compiler/cute/selection/sorting_networks.LICENSE",
+  "helion/py.typed",
   "pretuned_kernels/dist_moe",
   "LICENSE",
 ]
