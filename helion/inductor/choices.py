@@ -941,15 +941,94 @@ def projected_operand(node: BaseSchedulerNode) -> bool:
     )
 
 
+def prefer_plain_matmul(
+    dot: SchedulerNode, rows: int, width: int, device: torch.device
+) -> bool:
+    """A transposed product can fill the last wave of SM pairs better.
+    The CuTe kernel can swap the operands of a plain store, but loading
+    a full residual in its epilogue prevents that swap. For short rows,
+    put the residual into the row kernel for a tall matrix with a K
+    loop long enough to pay for the extra output traffic. For a
+    BF16 16384 x 768 x 3072 product on GB300 this frees the 256 x 224
+    transposed tile, filling 222 of 228 SM-pair slots across three
+    waves. The original 256 x 256 tile fills 192.
+
+        out0[tile_y, tile_x] = acc.to(torch.bfloat16)
+        ...
+        tmp2 = in0[:].to(torch.float32) + in_out0[tile_x, :].to(torch.float32)
+        tmp4 = tmp2 + in1[tile_x, :].to(torch.float32)
+        in_out0[tile_x, :] = tmp4.to(torch.bfloat16)
+        tmp7 = torch.sum(tmp4, -1)
+
+    With row mean and variance this took 51.9 vs 54.5 us in bursts.
+    The dot epilogue won at K=512 (20.2 vs 20.6 us) and with only
+    one 256-column tile at K=3072 (27.6 vs 28.4 us).
+    """
+    _, reduction = dot.get_ranges()
+    if len(reduction) != 1 or not isinstance(k := reduction[0], sympy.Integer):
+        return False
+    if rows < 128:
+        # With fewer than one tile of rows, a plain GEMM keeps split-K
+        # available. At M=16, N=1024, moving the residual into the row
+        # kernel took 4.98 vs 4.08 us for K=2048, but won by 20% at
+        # K=3072. Small products cannot amortize the extra output store.
+        return bool(k >= 2 * width and rows * width * k > 2**25)
+    backend = _backend()
+    if not (
+        backend is not None
+        and min(rows, k) >= 2048
+        and 512 <= width <= 1024
+        and isinstance(dot.node, ComputedBuffer)
+        and isinstance(dot.node.data, Reduction)
+        and dot.node.data.src_dtype == torch.bfloat16
+        and HelionChoices.matrix_operands(dot.node, dot._body)
+        and len(dot.read_writes.reads) == 2
+    ):
+        return False
+    # Prove each operand's dense strides and zero offset in the
+    # scheduler's coordinates. For example, y * (k + 16) + r, y * k
+    # + 2 * r and y * k + r + 16 all fail this check.
+    a = b = None
+    for read in dot.read_writes.reads:
+        if not isinstance(read, MemoryDep) or tuple(read.size) != (rows, width, k):
+            return False
+        y, x, r = read.var_names
+        axes = [v for v in read.var_names if read.index.has(v)]
+        order = memory_order(read.index, axes, read.ranges)
+        if order == [y, r]:
+            a = (int(k), 1)
+        elif order == [x, r]:
+            b = (1, int(k))
+        elif order == [r, x]:
+            b = (width, 1)
+    if a is None or b is None:
+        return False
+    return backend.inductor_matmul_plan(
+        _facts(
+            torch.bfloat16,
+            device,
+            m=rows,
+            n=width,
+            k=int(k),
+            a_strides=a,
+            b_strides=b,
+            a_offset=0,
+            b_offset=0,
+        )
+    ).transpose
+
+
 def reduce_matmul_side_output(
     scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: BaseSchedulerNode
 ) -> bool:
     """Whether to break a fusion tie in favor of the row reduction.
 
     For h = a @ b + r, return h, h.float().square().mean(-1), either pair
-    shares a full matrix. When the output does not tile by 128, staging r
-    in the dot requires smaller tiles or SIMT loads. Keep the plain store
-    and load r when computing the row statistics:
+    shares a full matrix. The dot can take r unless prefer_plain_matmul()
+    needs it alone, for fewer than 128 rows or a transposed GEMM. When the
+    output does not tile by 128, staging r in the dot requires smaller
+    tiles or SIMT loads. Keep the plain store then too, and load r when
+    computing the row statistics:
 
         out0[tile_y, tile_x] = acc.to(torch.bfloat16)
         ...
@@ -991,17 +1070,29 @@ def reduce_matmul_side_output(
     if not (
         isinstance(rows, sympy.Integer)
         and isinstance(width, sympy.Integer)
-        and min(rows, width) >= 128
-        and (rows % 128 or width % 128)
+        and rows > 0
+        and width >= 128
         and MixOrderReduction.is_contiguous_node(reduction)
     ):
         return False
     (write,) = pointwise.read_writes.writes
     (output,) = pointwise.get_outputs()
+    ragged = bool(rows % 128 or width % 128)
     if (
         not isinstance(write, MemoryDep)
-        or len(output.users) != 2
         or not any(isinstance(user.node, OutputNode) for user in output.users)
+        or (ragged and len(output.users) != 2)
+        or not all(
+            isinstance(reader := user.node, OutputNode)
+            or (
+                isinstance(reader, SchedulerNode)
+                and reader.is_reduction()
+                and not reader.is_native_matmul()
+                and reader.group == reduction.group
+                and reader.read_writes.reads == reduction.read_writes.reads
+            )
+            for user in output.users
+        )
     ):
         return False
     dense = {
@@ -1014,11 +1105,22 @@ def reduce_matmul_side_output(
         return False
     for dep in pointwise.unmet_dependencies:
         producer = scheduler.name_to_buf[dep.name].defining_op
+        assert producer is not None
         dot = addmm_product(producer) or producer
         if (
             dep.name in dense
             and is_native_matmul(dot)
             and tuple(dot.get_ranges()[0]) == (rows, width)
+            and (
+                (ragged and rows >= 128)
+                or (
+                    prefer_plain_matmul(dot, int(rows), int(width), device)
+                    # Preserve a reduction that can run in the GEMM tile itself.
+                    and not HelionChoices.matmul_reduction(
+                        [*OrderedSet([dot, producer]), pointwise, reduction]
+                    )
+                )
+            )
         ):
             return True
     return False
