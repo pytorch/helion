@@ -75,6 +75,9 @@ from .online_reduction import online_reduction
 from .row_fusion import contiguous_product
 from .row_fusion import fuse_group
 from .row_fusion import private_buffers
+from .selection import fuse_selections
+from .selection import is_selection
+from .selection import same_selection
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_REDUCTION
 from .support import addmm_product
@@ -3008,6 +3011,7 @@ class HelionChoices(InductorChoices):
         body: LoopBody,
         *,
         transpose: bool = False,
+        input_dtype: torch.dtype | None = None,
     ) -> bool:
         batched = len(body.iter_vars) == 3
         # The dot needs dense operands to use tensor cores.
@@ -3053,7 +3057,8 @@ class HelionChoices(InductorChoices):
             if (
                 read.buffer_name is None
                 or read.buffer_name in V.graph.unaligned_buffers
-                or V.graph.get_dtype(read.buffer_name) != dot.get_dtype()
+                or V.graph.get_dtype(read.buffer_name)
+                != (input_dtype or dot.get_dtype())
                 or len(axes) != 1
                 or (order := memory_order(index, [*axes, r], body.var_ranges)) is None
                 # In b.T[tile_x, tile_r] @ a.T[tile_r, :], the slice of
@@ -3438,6 +3443,37 @@ class HelionChoices(InductorChoices):
         )
 
     @staticmethod
+    def select_from_product(dot: SchedulerNode, m: int, n: int) -> bool:
+        """A register insertion over a whole MMA row is profitable for narrow N."""
+        if (
+            not isinstance(dot.node, ComputedBuffer)
+            or not dot.is_native_matmul()
+            or dot.has_aliasing_or_mutation()
+            or DeviceProperties.create(dot.get_device()).major != 10
+            or dot.node.get_dtype() != torch.float32
+        ):
+            return False
+        shape, reductions = dot.get_ranges()
+        body = dot._body
+        if (
+            len(reductions) != 1
+            or not isinstance(reductions[0], sympy.Integer)
+            or shape != [m, n]
+            or not HelionChoices.matrix_operands(
+                dot.node, body, input_dtype=torch.bfloat16
+            )
+        ):
+            return False
+        k = int(reductions[0])
+        # One CTA keeps the whole row for k insertions, so N no
+        # longer provides parallelism. At N=32, k=8 the fused store
+        # took 9.74 us versus 10.42 us apart on GB300. For wider rows
+        # or too few rows to cover K keep split-K available.
+        if n > 32 or n % 8 or m % 128 or k % 16 or m < k:
+            return False
+        return contiguous_product(dot, n, k) is not None
+
+    @staticmethod
     def matmul_block_reduction(
         producer: BaseSchedulerNode, consumer: BaseSchedulerNode
     ) -> BlockReduction | None:
@@ -3771,7 +3807,15 @@ class HelionChoices(InductorChoices):
         (project_dot_prologue).
         The projected producer may only fuse into its consumer. A terminal
         matrix reduction finishes its group. A full row writes the
-        result directly, a fold uses just its partials."""
+        result directly, a fold uses just its partials. The values and the
+        indices of one topk only fuse with each other. fuse_selections()
+        adds the kernels around them after fusion."""
+        members = [*node1.get_nodes(), *node2.get_nodes()]
+        picks = [n for n in members if is_selection(n)]
+        if picks:
+            return len(picks) == len(members) and all(
+                same_selection(picks[0], n) for n in picks[1:]
+            )
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
             and (
@@ -4327,6 +4371,9 @@ class FuseMatmulReductions(CustomSchedulerPass):
     A reduction over groups of D columns reads D*g+r, never the address
     N*i+j the dot writes. All its other consumers have to be in its group
     before the group's reads can be checked on one tile.
+
+    fuse_selections() runs first. A top-k ends the row of n columns and starts
+    one of k, which pairwise fusion does not cross either.
     """
 
     def uuid(self) -> str:
@@ -4336,6 +4383,7 @@ class FuseMatmulReductions(CustomSchedulerPass):
     def __call__(self, nodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
         if inductor_config.cuda_backend != "helion" or config.backend != "cute":
             return nodes
+        nodes = fuse_selections(nodes)
         result: list[BaseSchedulerNode] = []
         remaining = iter(enumerate(nodes, 1))
         for after, node in remaining:

@@ -34,9 +34,13 @@ from typing import Any
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
+
+from ..selection import Selection
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -139,6 +143,18 @@ def reduce_in_memory_order(
         if permutation is not None:
             x = inductor_lowering.permute(x, permutation)
         out = replaced(x, *args, **kwargs) if replaced is not None else None
+        if (
+            out is None
+            and op is aten.sum.dim_IntList
+            and isinstance(x, TensorBox)
+            and isinstance(x.data, StorageBox)
+            and isinstance(x.data.data, ComputedBuffer)
+            and isinstance(x.data.data.data, Selection)
+        ):
+            # Keep sum(v) in v / sum(v) as a row reduction even for k=2.
+            # v[:, 0] + v[:, 1] no longer has the same indexing as v.
+            with inductor_config.patch(unroll_reductions_threshold=1):
+                return inductor_lowering.lowerings[op](x, *args, **kwargs)
         if out is None and permutation is not None:
             out = inductor_lowering.lowerings[op](x, *args, **kwargs)
         return out

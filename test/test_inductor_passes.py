@@ -2221,6 +2221,132 @@ class TestMatmulReduction(TestCase):
         b = cuda_tensor(n, k, dtype=torch.bfloat16)
         return a, b.mT
 
+    def test_select_product_rows(self):
+        def run(a, b):
+            y = torch.mm(a, b, out_dtype=torch.float32)
+            v, i = y.softmax(-1).topk(2)
+            return v / v.sum(-1, True), i.int()
+
+        for m, n, k, fused in (
+            (1024, 8, 512, True),
+            (1024, 32, 512, True),
+            (1024, 64, 512, False),
+            (128, 32, 512, False),
+        ):
+            with self.subTest(m=m, n=n, k=k):
+                sources = helion_sources(run, *self.aligned_matrices(m, n, k))
+                self.assertEqual(len(sources), 1 if fused else 2)
+                self.assertIn("torch.addmm(", sources[0])
+                self.assertEqual(sources[-1].count("torch.topk("), 1)
+                self.assertIn(".to(torch.int32)", sources[-1])
+                self.assertEqual(sources[-1].count("torch.sum("), 2)
+
+    def test_selection_dependencies(self):
+        def dependent(a, b):
+            y = torch.mm(a, b, out_dtype=torch.float32)
+            return (y.sum(-1, True) - y).topk(4)
+
+        def outputs(a, b):
+            y = torch.mm(a, b, out_dtype=torch.float32)
+            v, i = y.softmax(-1).topk(4)
+            return y, v, i
+
+        def reverse(a, b):
+            v, _ = torch.mm(a, b, out_dtype=torch.float32).topk(4)
+            return v.sum(-1, True) / v
+
+        # The selection kernel reads FP32 rows. After a BF16 product the
+        # softmax keeps a kernel that widens them first.
+        def half(a, b):
+            return (a @ b).softmax(-1).float().topk(4)
+
+        for fn in (dependent, outputs, reverse, half):
+            with self.subTest(fn=fn.__name__):
+                sources = helion_sources(fn, *self.aligned_matrices(1024, 32, 512))
+                self.assertGreater(len(sources), 1)
+                if fn is half:
+                    self.assertIn("in0[tile_x, :].to(torch.float32)", sources[1])
+                self.assertEqual(sum(s.count("torch.topk(") for s in sources), 1)
+                if fn is reverse:
+                    self.assertNotIn("torch.topk(", sources[-1])
+                else:
+                    self.assertNotIn("torch.topk(", sources[0])
+
+    def test_selection_row_addresses(self):
+        def exposed_input(x):
+            y = x + x
+            return y, y.topk(4).values
+
+        def exposed_sum(x):
+            v = x.topk(4).values
+            total = v.sum(-1, True)
+            return v / total, total
+
+        def broadcast(x):
+            return (x - x[:, :1]).topk(4)
+
+        # The selection writes [m, 4]. Its input and sum need [m, n]
+        # and [m, 1] stores. Replaying x[:, :1] as the whole tile
+        # would give topk(x - x, 4).
+        for fn in (exposed_input, exposed_sum, broadcast):
+            with self.subTest(fn=fn.__name__):
+                sources = helion_sources(fn, cuda_tensor(17, 13))
+                self.assertEqual(len(sources), 2)
+                self.assertEqual(sum(s.count("torch.topk(") for s in sources), 1)
+
+    def test_selection_refuses_numerics_modes(self):
+        def normalize(x):
+            values, indices = x.softmax(-1).topk(4)
+            return values / values.sum(-1, True), indices.int()
+
+        for fn, mode in (
+            (lambda x: x.topk(4), "strict_reduction"),
+            (normalize, "eager_numerics.division_rounding"),
+        ):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(Exception, f"Unsupported: {mode}"),
+            ):
+                helion_output_code(fn, cuda_tensor(64, 32), **{mode: True})
+
+    def test_selection_keeps_its_layout(self):
+        # A reader can set the strides of a buffer whose layout is open. The
+        # kernel would still store rows into buf0:
+        #     buf0 = empty_strided_cuda((64, 4), (1, 64), torch.float32)
+        #     helion_fused_topk_0(arg0_1, reinterpret_tensor(buf0, (64, 4), (4, 1), 0))
+        def column_major(x):
+            return ir.ExternKernel.require_stride_order(x, [0, 1])
+
+        sin = torch.ops.aten.sin.default
+        with patch.dict(inductor_lowering.user_lowerings, {sin: column_major}):
+            code = helion_output_code(
+                lambda x: x.topk(4).values.sin(), cuda_tensor(64, 32)
+            )
+        self.assertIn("buf0 = empty_strided_cuda((64, 4), (4, 1)", code)
+        # Inductor would pad the outer stride of 1200 to 1216.
+        code = helion_output_code(
+            lambda x: x.topk(4).values.sin(), cuda_tensor(2, 300, 32)
+        )
+        self.assertIn("empty_strided_cuda((2, 300, 4), (1200, 4, 1)", code)
+
+    def test_selection_slice_offset(self):
+        def pick(x):
+            return x[1:].clone().topk(4)
+
+        # Once Inductor drops the clone, the kernel's first row must
+        # still read x[1, :] through the wrapper's view of x.
+        code = helion_output_code(pick, cuda_tensor(30, 32))
+        self.assertIn("torch.topk(", code)
+        self.assertRegex(code, r"reinterpret_tensor\(\w+, \(29, 32\), \(32, 1\), 32\)")
+
+    def test_selection_different_widths(self):
+        def pick(x):
+            return x.topk(4).indices, x.topk(6).indices
+
+        sources = helion_sources(pick, cuda_tensor(512, 32, dtype=torch.float32))
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(sum(s.count("torch.topk(") for s in sources), 2)
+
     def test_matmul_local_reduction(self):
         def two_lanes(a, b):
             x = (a @ b).float().reshape(-1, 128)
@@ -4601,6 +4727,25 @@ class TestLayoutSplit(TestCase):
             ]
             with self.subTest(fn.__name__):
                 self.assertEqual(reads_masked_parts(node), expected)
+
+
+@skipUnlessBackends(["cute"])
+class TestInductorDtypeView(TestCase):
+    def test_cute_bitcast_in_reduction(self):
+        def keys(x):
+            return x.sin().view(torch.int32).amax(-1)
+
+        def narrow(x):
+            return x.sin().view(torch.int16).amax(-1)
+
+        x = cuda_tensor(256, 64)
+        (source,) = helion_sources(keys, x, backend="cute")
+        self.assertIn(".view(torch.int32)", source)
+        self.assertIn("torch.amax(", source)
+
+        # Changing element width requires a layout view outside the kernel.
+        sources = helion_sources(narrow, x, backend="cute")
+        self.assertNotIn(".view(torch.int16)", "".join(sources))
 
 
 class TestInductorRoundedProduct(TestCase):
