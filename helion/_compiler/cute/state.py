@@ -679,9 +679,11 @@ class CuteTcgen05State:
     # preferred body's (the A/B TMA atoms built without the multicast across
     # the cluster's N lanes): preferred name -> fallback name.
     fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
-    # Device tensor name -> Cutlass dtype string for direct-store kernels that
-    # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
-    # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
+    # Device tensor name -> Cutlass dtype string for the tensors whose element
+    # type a kernel states itself (emitted as ``_helion_cute_compiled_dtypes``
+    # and compared by ``launcher._validate_compiled_dtypes``): among them the
+    # output of a direct-store kernel that omits ``tcgen05_d_tma``, the SIMT
+    # GEMV tensors and the blocked int32 prefix's source and destination.
     compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
     # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): secondary -> primary
     # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.

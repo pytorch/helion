@@ -46,6 +46,7 @@ ROOT_ORDER = (
     "warp_mma_gemm",
     "simt_gemv",
     "attention_flash",
+    "blocked_scan",
     "computed_fragment",
 )
 GENERATOR_ORDER = (
