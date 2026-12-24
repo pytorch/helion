@@ -23,6 +23,7 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
+from ..support import rounds_after_bias
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -344,6 +345,61 @@ def register_mm() -> None:
         return None if previous is None else previous(mat1, mat2)
 
     _register_product(aten.mm, lower_mm)
+
+
+def lowering_of_addmm(
+    op: torch._ops.OpOverload, replaced: Callable[..., Any] | None
+) -> Callable[..., Any]:
+    """Give an addmm a buffer of its own, as Inductor's GEMM calls have.
+
+    Eager rounds an addmm with a bias vector once, after adding the bias.
+    Inductor inlines that add into the pointwise node which reads the addmm.
+    The rounding then comes before the bias where the reader needs a rounded
+    product, as gelu(addmm(bias, a, b)) that feeds another dot does:
+
+        tmp2 = acc.to(torch.bfloat16).to(torch.float32)
+        tmp4 = in2[tile_x].to(torch.float32) + tmp2
+
+    or where the kernel that reduces h = addmm(bias, a, b) + r computes h:
+
+        out0[tile_y, tile_x] = acc.to(torch.bfloat16)
+        ...
+        tmp2 = in0[:].to(torch.float32) + in_out0[tile_x, :].to(torch.float32)
+        tmp4 = tmp2 + in1[tile_x, :].to(torch.float32)
+
+    acc = 256.5 and bias = -256 give 0 there and 0.5 in eager. With its own
+    buffer the add is one scheduler node, which fuses with the dot, and the
+    value of that buffer is the one that is rounded:
+
+        tmp3 = in2[tile_x].to(torch.float32) + acc
+        tmp4 = tmp3.to(torch.bfloat16).to(torch.float32)
+
+    A kernel that computes the add and all of its readers does not store it."""
+
+    def lower(
+        inp: ir.IRNode,
+        mat1: ir.IRNode,
+        mat2: ir.IRNode,
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        if replaced is not None:
+            out = replaced(inp, mat1, mat2, *args, **kwargs)
+            if out is not None:
+                return out
+        if not (
+            isinstance(V.choices, HelionChoices)
+            and inductor_config.cuda_backend == "helion"
+            and mat1.get_device_or_error().type == "cuda"
+            and rounds_after_bias(V.graph.current_node)
+            and V.choices.use_native_matmul(mat1, mat2)
+        ):
+            return None
+        out = lowerings[op](inp, mat1, mat2, *args, **kwargs)
+        out.realize()
+        return out
+
+    return lower
 
 
 def register_bmm() -> None:

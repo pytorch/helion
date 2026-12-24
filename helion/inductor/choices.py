@@ -70,11 +70,14 @@ from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_REDUCTION
+from .support import addmm_product
 from .support import dot_layouts
 from .support import factory_names_rdim
+from .support import is_native_matmul
 from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
+from .support import rounds_after_bias
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -850,9 +853,12 @@ EXPENSIVE_PROLOGUE_OPS = (
 
 
 def dot_operand_reductions(pw: Pointwise) -> set[str | None]:
-    """The reductions feeding a computed operand. None denotes a pointwise input."""
+    """The reductions feeding a computed operand. None denotes a pointwise
+    input. An addmm with its own buffer counts as its dot."""
     return {
-        buf.get_reduction_type()
+        "dot"
+        if (origin := buf.get_origin_node()) is not None and rounds_after_bias(origin)
+        else buf.get_reduction_type()
         for name in pw.get_read_names()
         if isinstance(buf := V.graph.try_get_buffer(name), ComputedBuffer)
     }
@@ -1003,16 +1009,19 @@ def reduce_matmul_side_output(
         for read in pointwise.read_writes.reads
         if isinstance(read, MemoryDep) and read.index == write.index
     }
-    return len(dense) >= 2 and any(
-        dep.name in dense
-        and isinstance(
-            producer := scheduler.name_to_buf[dep.name].defining_op, SchedulerNode
-        )
-        and isinstance(producer.node, ComputedBuffer)
-        and producer.is_native_matmul()
-        and tuple(producer.get_ranges()[0]) == (rows, width)
-        for dep in pointwise.unmet_dependencies
-    )
+    # torch.addmm(r, a, b) is rounded once, after adding r.
+    if len(dense) < 2 or addmm_product(pointwise) is not None:
+        return False
+    for dep in pointwise.unmet_dependencies:
+        producer = scheduler.name_to_buf[dep.name].defining_op
+        dot = addmm_product(producer) or producer
+        if (
+            dep.name in dense
+            and is_native_matmul(dot)
+            and tuple(dot.get_ranges()[0]) == (rows, width)
+        ):
+            return True
+    return False
 
 
 def project_dot_prologue(
@@ -2705,22 +2714,31 @@ class HelionChoices(InductorChoices):
         if (
             inductor_config.cuda_backend != "helion"
             or config.backend != "cute"
-            or len(nodes) not in (2, 3)
+            or len(nodes) < 2
         ):
             return False
-        dot, *siblings, row = nodes
+        dot, *epilogues, row = nodes
+        if not is_native_matmul(dot):
+            return False
+        # The readers of h = addmm(bias, a, b) take h as the product.
+        source, siblings = dot, epilogues
+        if epilogues and addmm_product(epilogues[0]) is dot:
+            source, siblings = cast("SchedulerNode", epilogues[0]), epilogues[1:]
+            if not dot.read_writes.writes <= source.read_writes.reads:
+                return False
+        (value,) = source.get_buffer_names()
+        product = cast("ComputedBuffer", dot.node)
         if (
             not isinstance(row, SchedulerNode)
             or not isinstance(row.node, ComputedBuffer)
             or not isinstance(row.node.data, Reduction)
             or row.node.data.reduction_type not in ("sum", "max")
-            or not isinstance(dot, SchedulerNode)
-            or not isinstance(dot.node, ComputedBuffer)
-            or not dot.is_native_matmul()
-            or dot.node.get_dtype() not in (torch.bfloat16, torch.float16)
-            or row.node.get_dtype() not in (dot.node.get_dtype(), torch.float32)
+            or product.get_dtype() not in (torch.bfloat16, torch.float16)
+            or row.node.get_dtype() not in (product.get_dtype(), torch.float32)
             or any(sn.has_aliasing_or_mutation() for sn in nodes)
         ):
+            return False
+        if len(siblings) > 1:
             return False
         rows_on_x = any(rows for rows, _ in dot_layouts(dot))
         sizes, reduction = dot.get_ranges()
@@ -2728,19 +2746,19 @@ class HelionChoices(InductorChoices):
             len(sizes) != 2
             or len(reduction) != 1
             or not all(isinstance(d, sympy.Integer) for d in (*sizes, *reduction))
-            or dot.node.get_size() != list(sizes[::-1] if rows_on_x else sizes)
+            or product.get_size() != list(sizes[::-1] if rows_on_x else sizes)
         ):
             return False
         m, n = sizes
         persistent = HelionChoices.full_reduction_width(int(n))
         if not HelionChoices.matmul_reduction_pays(
-            int(m), int(n), int(reduction[0]), dot.node.get_device_or_error()
+            int(m), int(n), int(reduction[0]), product.get_device_or_error()
         ):
             return False
         # For (a @ b).sum(0), the row of a @ b runs on x after
         # align_matmul_reduction(). Lowering may have already expressed
         # the product as b.T @ a.T with a transposed output layout.
-        layout = dot.node.get_layout()
+        layout = product.get_layout()
         if not (layout.is_transposed() or layout.is_contiguous()):
             return False
         columns = HelionChoices.reduces_matrix_rows(dot)
@@ -2754,22 +2772,26 @@ class HelionChoices(InductorChoices):
         if (
             columns
             and persistent
-            and (siblings or dot.node.get_name() in V.graph.get_output_names())
+            and (
+                siblings
+                or source is not dot
+                or product.get_name() in V.graph.get_output_names()
+            )
         ):
             return False
         if not HelionChoices.matrix_operands(
-            dot.node, dot._body, transpose=columns and persistent
+            product, dot._body, transpose=columns and persistent
         ):
             return False
         if (
             tuple(map(tuple, row.get_ranges())) != ((m,), (n,))
             or row.node.get_size() not in ([m], [m, 1], [1, m])
             or not row.node.get_layout().is_contiguous()
-            or (not chained and row.read_writes.reads != dot.read_writes.writes)
+            or (not chained and row.read_writes.reads != source.read_writes.writes)
             or (
-                dot.node.get_name() not in V.graph.get_output_names()
+                value not in V.graph.get_output_names()
                 and not dot.scheduler.can_buffer_be_removed_through_fusion(
-                    dot.node.get_name(), OrderedSet(sn.get_name() for sn in nodes)
+                    value, OrderedSet(sn.get_name() for sn in nodes)
                 )
             )
         ):
@@ -2792,14 +2814,15 @@ class HelionChoices(InductorChoices):
             and (not persistent or HelionChoices.full_row_pointwise(sn._body))
             and tuple(sn.get_ranges()[0]) == tuple(sizes)
             and (
-                sn.read_writes.reads == dot.read_writes.writes
+                sn is source
+                or sn.read_writes.reads == source.read_writes.writes
                 or (
                     chained
-                    and dot.read_writes.writes <= sn.read_writes.reads
-                    and sn.node.get_dtype() == dot.node.get_dtype()
+                    and source.read_writes.writes <= sn.read_writes.reads
+                    and sn.node.get_dtype() == product.get_dtype()
                 )
             )
-            for sn in siblings
+            for sn in epilogues
         ) and all(
             not isinstance(user.node, BaseSchedulerNode)
             for output in row.get_outputs()
@@ -3030,18 +3053,25 @@ class HelionChoices(InductorChoices):
         if (
             inductor_config.cuda_backend == "helion"
             and config.backend == "cute"
-            and isinstance(node1, SchedulerNode)
-            and isinstance(node1.node, ComputedBuffer)
-            and node1.is_native_matmul()
+            and is_native_matmul(dot := addmm_product(node1) or node1)
             and not node2.is_reduction()
-            and any(
+        ):
+            if addmm_product(node2) is dot:
+                # First of all, so that no other kernel takes the bias.
+                return dataclasses.replace(score, template_score=3)
+            if dot is not node1:
+                # Rank the readers of an addmm as those of its dot, a
+                # reduction. Two pointwise nodes would score higher.
+                score = dataclasses.replace(score, node_type_score=0)
+            if any(
                 isinstance(user.node, SchedulerNode)
-                and HelionChoices.matmul_reduction([node1, node2, user.node])
+                and HelionChoices.matmul_reduction(
+                    [*OrderedSet([dot, node1]), node2, user.node]
+                )
                 for output in node1.get_outputs()
                 for user in output.users
-            )
-        ):
-            return dataclasses.replace(score, node_type_score=1)
+            ):
+                return dataclasses.replace(score, node_type_score=1)
         if HelionChoices.mix_order_reductions(node1, node2):
             return dataclasses.replace(
                 score,

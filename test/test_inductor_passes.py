@@ -2514,6 +2514,64 @@ class TestMatmulFusion(TestCase):
                 self.assertEqual("in2[" in dot, not with_row)
                 self.assertEqual(" + " in row, with_row)
 
+    def test_addmm_keeps_its_bias(self):
+        # addmm(bias, a, b) is rounded once, after the bias. The kernel that
+        # takes the residual reads that value and not a rounded product.
+        def addmm(a, b, bias, residual):
+            h = torch.addmm(bias, a, b) + residual
+            return h, h.float().square().mean(-1)
+
+        def linear(a, b, bias, residual):
+            h = torch.nn.functional.linear(a, b.mT, bias).mT + residual.mT
+            return h.mT, h.float().square().mean(0)
+
+        def baddbmm(a, b, bias, residual):
+            h = torch.baddbmm(bias, a[None], b[None]) + residual
+            return h.squeeze(0), h.float().square().mean(-1)
+
+        def scaled(a, b, bias, residual):
+            h = torch.addmm(bias, a, b) * residual
+            return h, h.float().square().mean(-1)
+
+        def halves(*shape):
+            return cuda_tensor(*shape, dtype=torch.bfloat16)
+
+        args = halves(1000, 512), halves(1024, 512).mT
+        bias, residual = halves(1024), halves(1000, 1024)
+        for fn in (addmm, linear, baddbmm, scaled):
+            with self.subTest(fn=fn.__name__):
+                dot, row = helion_sources(fn, *args, bias, residual)
+                self.assertIn("in2[tile_x].to(torch.float32)", dot)
+                self.assertNotIn("in3", dot)
+                self.assertNotIn("acc.to(", dot)
+                self.assertIn("in_out0[tile_x, :]", row)
+                self.assertNotIn("[:]", row)
+
+        # One kernel for the bias and its reader needs no store between them.
+        # The next dot reads h, so the sums round where eager rounds them.
+        def chained(a, b, bias, residual, c):
+            return (torch.addmm(bias, a, b) + residual) @ c
+
+        def activated(a, b, bias, residual, c):
+            return F.gelu(torch.addmm(bias, a, b)) @ c
+
+        for fn in (chained, activated):
+            with self.subTest(fn=fn.__name__):
+                first, _ = helion_sources(fn, *args, bias, residual, halves(1024, 256))
+                self.assertEqual(first.count("out0["), 1)
+                self.assertNotIn("acc.to(", first)
+                self.assertIn("tmp3 = tmp2 + acc", first)
+                self.assertIn("tmp3.to(torch.bfloat16).to(torch.float32)", first)
+
+        # The residual cannot leave torch.addmm(residual, a, b).
+        dot, row = helion_sources(
+            lambda a, b, r: (h := torch.addmm(r, a, b), h.float().square().mean(-1)),
+            *args,
+            residual,
+        )
+        self.assertIn("in2[tile_y, tile_x]", dot)
+        self.assertNotIn(" + ", row)
+
     def test_keep_side_output_rounding(self):
         def fp16(a, b, r):
             h = a @ b + r

@@ -14,12 +14,14 @@ import functools
 
 from torch._inductor import lowering as inductor_lowering
 
+from ..support import ADDMM
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
 from .division_modes import lowering_of_division_modes
 from .max_pool_gradient import SCATTER_ADD
 from .max_pool_gradient import lowering_of_max_pool_gradient
+from .mm import lowering_of_addmm
 from .mm import register_bmm
 from .mm import register_mm
 from .padded_softmax import ONLINE
@@ -37,7 +39,8 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS, of aten.constant_pad_nd, of
+    reduction of REDUCTIONS, of aten.addmm and aten.baddbmm, of
+    aten.constant_pad_nd, of
     prims.convert_element_type, of prepare_softmax_online and of
     aten.div (Tensor, Tensor_mode, Scalar_mode) once. Registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
@@ -56,6 +59,7 @@ def register_lowerings() -> None:
         (ONLINE, record_softmax_scores),
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),
+        *((op, functools.partial(lowering_of_addmm, op)) for op in ADDMM),
     ]:
         current = inductor_lowering.user_lowerings.get(op)
         if not getattr(current, _WRAPPER, False):

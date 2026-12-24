@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import functools
 from typing import TYPE_CHECKING
+from typing import TypeGuard
+from typing import cast
 
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import Pointwise
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import last_power_of_2
@@ -34,6 +37,53 @@ MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
 
 def python_wrapper() -> bool:
     return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
+
+
+def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
+    """Whether `node` is one native matmul. A group can also start with a
+    template: in add_kernel(x, y).relu(), where the program calls a
+    @helion.kernel, nodes[0].node is a HelionTemplateBuffer, for which
+    SchedulerNode.is_native_matmul() raises
+        AssertionError: type(self.node)=<class '...HelionTemplateBuffer'>"""
+    return (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ComputedBuffer)
+        and node.is_native_matmul()
+    )
+
+
+ADDMM = (torch.ops.aten.addmm.default, torch.ops.aten.baddbmm.default)
+
+
+def rounds_after_bias(node: torch.fx.Node) -> bool:
+    """Whether `node` is an addmm of the program. Inductor does not split it
+    into mm and add for half dtypes (keep_addmm_fused_for_half_dtypes), so its
+    value is rounded once, after the bias. It also writes a @ b + r, which
+    eager rounds twice, as an addmm. That one keeps the target of the add."""
+    return node.target in ADDMM and node.meta.get("original_aten") is node.target
+
+
+def addmm_product(node: object) -> SchedulerNode | None:
+    """The dot whose bias the pointwise `node` adds, for an addmm with a buffer
+    of its own (lowering_of_addmm()), else None."""
+    if not (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ComputedBuffer)
+        and isinstance(node.node.data, Pointwise)
+        and (origin := node.node.get_origin_node()) is not None
+        and rounds_after_bias(origin)
+    ):
+        return None
+    for name in node.node.data.get_read_names():
+        buffer = node.scheduler.name_to_buf.get(name)
+        # The input of addmm(c @ d, a, b) is a product too.
+        if (
+            buffer is not None
+            and is_native_matmul(dot := buffer.defining_op)
+            and cast("ComputedBuffer", dot.node).get_origins() & {origin}
+        ):
+            return dot
+    return None
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.

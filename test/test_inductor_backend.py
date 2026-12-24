@@ -2512,6 +2512,52 @@ class TestInductorCute(InductorBackendTestCase):
                     )
 
     @needs_native_matmul
+    def test_addmm_rounds_after_the_bias(self):
+        # 256 + 1 - 256 in bf16. Rounding the product first gives zero.
+        def stats(bias, a, b, residual):
+            h = torch.addmm(bias, a, b) + residual
+            return h, h.float().sum(-1)
+
+        def chained(bias, a, b, residual, c):
+            return (torch.addmm(bias, a, b) + residual) @ c
+
+        def activated(bias, a, b, residual, c):
+            return torch.relu(torch.addmm(bias, a, b)) @ c
+
+        for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
+            with self.subTest(dtype=dtype):
+                a = torch.zeros((200, 128), device=DEVICE, dtype=dtype)
+                b = torch.zeros((128, 192), device=DEVICE, dtype=dtype)
+                a[:, 0], a[:, 1] = base, 1
+                b[:2] = 1
+                bias = torch.full((192,), -base, device=DEVICE, dtype=dtype)
+                h = torch.ones((200, 192), device=DEVICE, dtype=dtype)
+                residual = torch.zeros_like(h)
+                self.compile(
+                    stats,
+                    bias,
+                    a,
+                    b,
+                    residual,
+                    expected=(h, h.float().sum(-1)),
+                    tol=0,
+                    backend="cute",
+                )
+                c = torch.eye(192, 64, device=DEVICE, dtype=dtype)
+                for fn in (chained, activated):
+                    self.compile(
+                        fn,
+                        bias,
+                        a,
+                        b,
+                        residual,
+                        c,
+                        expected=h[:, :64],
+                        tol=0,
+                        backend="cute",
+                    )
+
+    @needs_native_matmul
     def test_singleton_returned_operand(self):
         def fn(a, b):
             y = a.relu()

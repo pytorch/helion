@@ -50,6 +50,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
+from ..support import addmm_product
 from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
@@ -3794,6 +3795,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         names = [name, *current.get_output(name).get_mutations()]
         name_set = set(names)
         later = nodes[nodes.index(current) + 1 :]
+        # addmm(bias, a, b) is rounded once, after adding the bias.
+        if any(addmm_product(node) is current for node in later):
+            return
         node_reads = {
             node: {
                 loaded.args[1]
@@ -3828,7 +3832,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         #     tmp3 = tmp2 - 256.0
         rounded_nodes: OrderedSet[SchedulerNode] = (
             depends_on_names.copy()
-            if value in self.dot_results
+            if (value in self.dot_results or addmm_product(current) is not None)
             and any(
                 isinstance(user.node, SchedulerNode)
                 and isinstance(user.node.node, ComputedBuffer)
