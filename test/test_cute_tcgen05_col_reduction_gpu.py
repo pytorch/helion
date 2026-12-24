@@ -638,3 +638,61 @@ def test_2d_tile_sinks_two_cta_amax_and_standalone_one_cta_sum_numerics() -> Non
         device=DEVICE,
     )
     torch.testing.assert_close(psum, ref_sum, rtol=1e-2, atol=5e-2)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _masked_rounded_col_sum(
+    a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    part = torch.empty((helion.cdiv(m, 128), n), dtype=torch.float32, device=a.device)
+    for tm, tn in hl.tile([m, n], block_size=[128, None]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        x = acc + 1.0
+        if mask is not None:
+            x = torch.where(mask[tm, tn], 0.0, x)
+        out[tm, tn] = x.to(a.dtype)
+        part[tm.id, tn] = x.to(a.dtype).float().sum(0)
+    return out, part
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("ragged", [False, True])
+def test_masked_rounded_col_sum(dtype: torch.dtype, ragged: bool) -> None:
+    # The last three rows share a tile with masked lanes. The +1 would
+    # contribute even on a zero-padded GEMM row without the reduction mask.
+    m, n, k = (131, 72, 64) if ragged else (256, 128, 128)
+    a = torch.zeros((m, k), dtype=dtype, device=DEVICE)
+    b = torch.zeros((k, n), dtype=dtype, device=DEVICE)
+    rows = torch.arange(m, device=DEVICE)
+    cols = torch.arange(n, device=DEVICE)
+    a[:, 0] = rows % 8
+    a[:, 1] = 1
+    b[0] = cols % 16
+    b[1] = torch.finfo(dtype).eps / 4
+    mask = (rows[:, None] + cols[None, :] * 3) % 7 == 0
+    args = (a, b, None if ragged else mask)
+    bound = _masked_rounded_col_sum._bind_isolated(args)
+    seeds = bound.config_spec.compiler_seed_configs
+    cfg = seeds[0] if seeds else bound.config_spec.default_config()
+    fn = bound.compile_config(cfg, allow_print=False)
+    out, part = fn(*args)
+
+    # All rounded values are small integers. An fp32 sum is exact, while
+    # summing before the cast would retain the quarter-ulp perturbation.
+    ref = (a.float() @ b.float() + 1).to(dtype)
+    if not ragged:
+        ref.masked_fill_(mask, 0)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    for i, tile in enumerate(ref.split(128)):
+        torch.testing.assert_close(part[i], tile.float().sum(0), atol=0, rtol=0)
+
+    a[-1, 0] = float("nan")
+    _, poisoned = fn(*args)
+    expected = torch.ones_like(mask[-1]) if ragged else ~mask[-1]
+    assert torch.equal(poisoned[-1].isnan(), expected)
+    assert not poisoned[0].isnan().any()
