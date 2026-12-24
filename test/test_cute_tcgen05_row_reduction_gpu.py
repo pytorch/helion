@@ -15,6 +15,7 @@ from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
+from helion._testing.cute_row_reduction import bmm_xy_partials
 from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
@@ -729,3 +730,28 @@ def test_gelu_bwd_pre_cast_epi32_clc_and_tile224_gpu(fast_math: bool) -> None:
         d_got, c1_got = bk.compile_config(cfg, allow_print=False)(a, b, pre, c1)
         torch.testing.assert_close(d_got, d_ref, atol=6.25e-2, rtol=2e-2)
         torch.testing.assert_close(c1_got, c1_ref, atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "dtype,kind", [(torch.bfloat16, "sum"), (torch.float16, "max")]
+)
+def test_xy_partials_mask_the_last_tiles(dtype: torch.dtype, kind: str) -> None:
+    # Neither output axis nor K ends at the tile boundary. All-negative
+    # maxima catch using the sum identity (zero) in place of -inf.
+    a = torch.rand((3, 144, 80), device=DEVICE, dtype=dtype)
+    w = -torch.rand((3, 208, 80), device=DEVICE, dtype=dtype)
+    args = (a, w.mT, kind)
+    bound = bmm_xy_partials.bind(args)
+    config = helion.Config(
+        block_sizes=[128, 128, 64], pid_type="flat", tcgen05_cluster_m=1
+    )
+    assert "tcgen05_acc_pipeline" in bound.to_code(config)
+    bound.set_config(config)
+    out, x, y = bound(*args)
+    torch.testing.assert_close(out, torch.bmm(a, w.mT), rtol=0.02, atol=0.01)
+    reduce = torch.sum if kind == "sum" else torch.amax
+    for dim, actual in ((2, x), (1, y)):
+        expected = torch.stack(
+            [reduce(t, dim=dim) for t in out.float().split(128, dim=dim)], dim=dim
+        )
+        torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-5)

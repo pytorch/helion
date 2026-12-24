@@ -36,6 +36,7 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
+from helion._testing.cute_row_reduction import bmm_xy_partials
 from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
@@ -1377,3 +1378,28 @@ def test_row_reduction_aux_rider_repairs_direct_store_mode() -> None:
     assert s0["tcgen05_c_store_mode"] == "normal"
     code = bound.to_code(helion.Config(**s0))
     assert "tcgen05_red_" in code
+
+
+@pytest.mark.parametrize("kind", ("sum", "max", "relu"))
+def test_xy_partials_share_mask_only_when_both_stores_lower(kind: str) -> None:
+    args = (
+        torch.empty((3, 144, 80), dtype=torch.bfloat16),
+        torch.empty((3, 208, 80), dtype=torch.bfloat16).mT,
+        kind,
+    )
+    bound = bmm_xy_partials._bind_isolated(args)
+    graphs = bound.host_function.device_ir.graphs
+    with bound.env, bound.host_function:
+        node = _matmul(bound)
+        sinks = tcgen05_row_reduction_sinks(graphs, node)
+        if kind == "relu":
+            # The other use must still see the zero mask before applying ReLU.
+            assert not sinks
+            return
+        assert [s.axis for s in sinks] == [1, 0]
+        assert sinks[0].reduction.args[0] is sinks[1].reduction.args[0]
+        assert all(s.reduction_type == kind for s in sinks)
+    config = helion.Config(
+        block_sizes=[128, 128, 64], pid_type="flat", tcgen05_cluster_m=1
+    )
+    assert "tcgen05_acc_pipeline" in bound.to_code(config)
