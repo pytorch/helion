@@ -2162,19 +2162,32 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
 
     def test_gradient_of_whole_loaded_input_is_rejected(self):
         @helion.kernel(autotune_effort="none")
-        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        def weighted_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             out = torch.empty_like(x)
             for tile in hl.tile(x.size(0)):
                 out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1)
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def scaled_sum(
+            x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1) * scale[()]
+            return out
+
         x = torch.randn(64, device=DEVICE)
         w = torch.randn(5, device=DEVICE)
-        kernel(x, w)
-        with self.assertRaisesRegex(
-            helion.exc.AutodiffNotSupported, "which the forward loads whole"
-        ):
-            helion.experimental.backward(kernel, torch.ones_like(x), x, w)
+        scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
+        # The rank-0 input moves the loop onto the broadcast path.
+        for kernel, args in ((weighted_sum, (x, w)), (scaled_sum, (x, w, scale))):
+            with self.subTest(kernel=kernel.fn.__name__):
+                kernel(*args)
+                with self.assertRaisesRegex(
+                    helion.exc.AutodiffNotSupported, "which the forward loads whole"
+                ):
+                    helion.experimental.backward(kernel, torch.ones_like(x), *args)
 
     def test_2d_whole_loaded_input_is_rejected(self):
         @helion.kernel(autotune_effort="none")
@@ -2253,6 +2266,62 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         (x_ref_m * mask).backward(grad_out)
         torch.testing.assert_close(grad_x_m, x_ref_m.grad)
         torch.testing.assert_close(grad_mask, torch.zeros_like(mask))
+
+    def test_whole_loaded_input_across_loop_paths(self):
+        @helion.kernel(autotune_effort="none")
+        def bin_count(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def bin_count_scaled(
+            x: torch.Tensor, t: torch.Tensor, scale: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (
+                    (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile] * scale[()]
+                )
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def add_row_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] + w[:, :]
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(64, device=DEVICE)
+        t = torch.randn(5, device=DEVICE)
+        scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
+        row = torch.randn(1, 256, device=DEVICE)
+        w = torch.randn(1, 256, device=DEVICE)
+        # A rank-0 input sends the 1-D loop down the broadcast path, which must
+        # still read t whole. A 2-D loop keeps its per-tile loads of a weight
+        # that the forward reads whole along the loop's own axes.
+        cases = (
+            ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
+            (
+                "1d_rank0_input",
+                bin_count_scaled,
+                (x, t, scale),
+                lambda x, t, scale: (x.unsqueeze(1) > t).sum(1) * x * scale,
+            ),
+            ("2d_same_rank_weight", add_row_weight, (row, w), operator.add),
+        )
+        for case, kernel, args, reference in cases:
+            with self.subTest(case=case):
+                grad_out = torch.randn_like(args[0])
+                kernel(*args)
+                grads = helion.experimental.backward(kernel, grad_out, *args)
+                refs = [a.clone().requires_grad_(a.is_floating_point()) for a in args]
+                reference(*refs).backward(grad_out)
+                for grad, ref in zip(grads, refs, strict=True):
+                    expected = torch.zeros_like(ref) if ref.grad is None else ref.grad
+                    torch.testing.assert_close(grad, expected)
 
     def test_unassigned_tiled_input_grad_is_zero(self):
         @helion.kernel(autotune_effort="none")
