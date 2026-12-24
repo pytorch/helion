@@ -370,6 +370,37 @@ def test_row_partials_exclude_paired_m_subtiles(n: int, k: int, tile_n: int) -> 
     assert "tcgen05_red_" in bound.to_code(helion.Config(**config))
 
 
+@pytest.mark.parametrize(
+    "m,k_major,expect_wide",
+    [(8192, True, True), (8192, False, True), (1024, True, False)],
+)
+def test_row_partials_deep_clc_groupings(
+    m: int, k_major: bool, expect_wide: bool
+) -> None:
+    x = torch.empty(m, 4096, dtype=torch.bfloat16)
+    w = (
+        torch.empty(32768, 4096, dtype=torch.bfloat16).T
+        if k_major
+        else torch.empty(4096, 32768, dtype=torch.bfloat16)
+    )
+    bound = mm_rowsum_into_its_own_partials._bind_isolated((x, w))
+    seeds = [
+        seed
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed["block_sizes"] == [256, 256, 64]
+        and seed.get("tcgen05_persistence_model") == "clc_persistent"
+        and seed.get("tcgen05_cluster_n", 1) == 1
+        and seed.get("tcgen05_ab_stages") == 6
+    ]
+    assert any(seed["l2_groupings"] == [4] for seed in seeds)
+    wide = [seed for seed in seeds if seed["l2_groupings"] == [16]]
+    assert bool(wide) == expect_wide
+    for seed in wide:
+        code = bound.to_code(seed)
+        assert "group_size_m = 16" in code
+        assert "tcgen05_red_" in code
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def mm_rowsum_into_power_of_two_partials(
     x: torch.Tensor, w: torch.Tensor
