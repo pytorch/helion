@@ -2435,8 +2435,9 @@ class Backend(abc.ABC):
         the positions: where ``stop``, the stop of the loop's range, is an
         integer, the dtype that the compiled code gives the offset plus that
         expression.  ``stop`` is ``None`` where it is symbolic.  By default
-        the index dtype."""
-        return index_dtype
+        the dtype of a tile index (:meth:`tile_index_dtype`), which the
+        positions' arange has."""
+        return self.tile_index_dtype(index_dtype)
 
     def reduction_loop_stop_expr(self, expr: str, stop: int | None, step: int) -> str:
         """The stop of a rolled reduction's loop range from 0 in steps of

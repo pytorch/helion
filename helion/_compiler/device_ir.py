@@ -4315,8 +4315,13 @@ class WalkDeviceAST(NodeVisitor):
             return tile
 
         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
+            # The positions are coordinates, of a tile's index type
+            # (``Backend.tile_index_dtype``): at least 32 bits on a backend
+            # whose coordinates need them under a narrower index type.
+            env = CompileEnvironment.current()
+            dtype = env.backend.tile_index_dtype(env.index_dtype)
             # pyrefly: ignore [bad-argument-type]
-            positions = hl.arange(lower, upper)
+            positions = hl.arange(lower, upper, dtype=dtype)
             # The range holds a slice's positions, not an index tensor's
             # elements: the slice's bounds go with it, for a backend that
             # counts an index tensor's element below zero from the end.

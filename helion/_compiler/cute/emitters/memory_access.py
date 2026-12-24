@@ -919,13 +919,14 @@ def _cute_resolve_subscript(
                 # a literal does below (``_cute_wrap_negative_index``).  Its
                 # select takes operands of one type: a loop's coordinate is
                 # an ``Int32`` beside the ``Int64`` of a size that is not
-                # static.
+                # static.  That type is the coordinate type, which is at
+                # least 32 bits wide (``CuteBackend.tile_index_dtype``).
                 index_expr = scalar_index_from_the_end(
                     state,
                     idx,
                     index_expr,
                     tensor.shape[tensor_dim],
-                    operand_type=env.backend.dtype_str(env.index_dtype),
+                    operand_type=env.index_type(),
                 )
             resolved("symint", env.get_block_id(idx), index_expr)
             tensor_dim += 1
@@ -952,10 +953,12 @@ def _cute_resolve_subscript(
                 )
             ast_idx = numeric_tensor_index(state, idx, ast_idx)
             lifted = state.codegen.lift(ast_idx, dce=True, prefix="index")
+            # The element's value as a coordinate: never narrower than 32 bits
+            # under an 8- or 16-bit index type, which would wrap it.
             index_dtype = (
                 "cutlass.Int64"
                 if state.device_function.cute_state.split_store_owners
-                else env.backend.dtype_str(env.index_dtype)
+                else env.index_type()
             )
             resolved("tensor", None, f"{index_dtype}({lifted.id})")
             tensor_dim += 1
@@ -1488,7 +1491,7 @@ def _cute_combined_mask(
             dce=True,
             prefix="index_mask",
         ).id
-        index_dtype = env.backend.dtype_str(env.index_dtype)
+        index_dtype = env.index_type()
         dim_size = _cute_tensor_dim_size_expr(state, tensor, tensor_dim)
         return f"{index_dtype}({index_var}) < {dim_size}"
 
@@ -1661,9 +1664,7 @@ def _cute_combined_mask(
                         "an access over a padded hl.arange outside the lanes "
                         "of its reduction dim",
                     )
-                term = (
-                    f"{env.backend.dtype_str(env.index_dtype)}({index_var}) < {length}"
-                )
+                term = f"{env.index_type()}({index_var}) < {length}"
                 if term not in terms:
                     terms.append(term)
             # A free ``hl.arange`` mapped onto a synthetic thread axis carries no

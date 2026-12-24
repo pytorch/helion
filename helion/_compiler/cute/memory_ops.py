@@ -1512,7 +1512,8 @@ def _cute_reduction_packet_fill_is_dead(
         covered.add(ast.dump(expr_from_string(extra_mask.id)))
     ast_subscript = state.ast_args[1]
     assert isinstance(ast_subscript, (list, tuple))
-    index_dtype = env.backend.dtype_str(env.index_dtype)
+    # The bound term of a tensor index as ``_cute_combined_mask`` writes it.
+    index_dtype = env.index_type()
     proven = proven_gather_positions(state, tensor, subscript, through_loop_inputs=True)
     tensor_dim = 0
     for position, index in enumerate(subscript):
@@ -2958,12 +2959,15 @@ def _codegen_cute_affine_range_store(
         return None
 
     lane_var = state.device_function.new_var("affine_lane", dce=True)
-    index_expr = _cute_affine_range_expr(
-        state, affine, lane_var, dtype=CompileEnvironment.current().index_dtype
-    )
+    env = CompileEnvironment.current()
+    # The positions of the store and of its source are coordinates, of the
+    # coordinate type whatever the iota's dtype: at least 32 bits wide
+    # (``CuteBackend.tile_index_dtype``).
+    index_dtype = env.backend.tile_index_dtype(env.index_dtype)
+    index_expr = _cute_affine_range_expr(state, affine, lane_var, dtype=index_dtype)
     if index_expr is None:
         return None
-    backend = CompileEnvironment.current().backend
+    backend = env.backend
     if (
         value_node is not None
         and value_node.op == "call_function"
@@ -2991,10 +2995,7 @@ def _codegen_cute_affine_range_store(
         if source_affine.factor != affine.factor:
             return None
         source_index_expr = _cute_affine_range_expr(
-            state,
-            source_affine,
-            lane_var,
-            dtype=CompileEnvironment.current().index_dtype,
+            state, source_affine, lane_var, dtype=index_dtype
         )
         if source_index_expr is None:
             return None
@@ -3297,7 +3298,9 @@ def _codegen_cute_affine_reshape_store(
         return None
 
     backend = env.backend
-    index_dtype = backend.dtype_str(env.index_dtype)
+    # The row and the column are coordinates, of the coordinate type whatever
+    # the iota's dtype: at least 32 bits wide (``CuteBackend.tile_index_dtype``).
+    index_dtype = env.index_type()
     target_dtype = backend.dtype_str(tensor.dtype)
     value_expr = backend.ast_to_dtype_expr(ast.unparse(value_ast), target_dtype)
 
@@ -3456,7 +3459,7 @@ def _codegen_cute_strided_slice_store(
 
     env = CompileEnvironment.current()
     backend = env.backend
-    index_dtype = backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     loop_var = state.device_function.new_var("slice_idx", dce=True)
     target_index = f"{index_dtype}({target_start} + {loop_var} * {target_step})"
 
@@ -3604,7 +3607,7 @@ def _codegen_cute_store_loaded_index_trailing_slices(
     if len(target_prefix) != indexer_value.ndim:
         return None
 
-    index_dtype = env.backend.dtype_str(env.index_dtype)
+    index_dtype = env.index_type()
     source_loop_vars = [
         state.device_function.new_var("slice_idx", dce=True) for _ in trailing_source
     ]

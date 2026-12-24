@@ -761,7 +761,7 @@ class ReductionStrategy(TileStrategy):
             dim,
             fake_output.dtype,
             block_size_var=self.block_size_var(self.block_index),
-            index_dtype=env.index_dtype,
+            index_dtype=env.backend.tile_index_dtype(env.index_dtype),
             dtype=dtype,
         )
 
