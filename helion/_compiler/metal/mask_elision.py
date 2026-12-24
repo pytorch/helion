@@ -81,6 +81,16 @@ class MppHandoffUnavailable(exc.Base):
         return str(self)
 
 
+class MppCarryUnavailable(exc.Base):
+    """An MPP register carry's source and destination ops diverged in their
+    final cooperative tensor layouts after planning: generated again, the plan
+    stages the seed through ``_mpp_seed`` instead (``mpp_carry_off``).  An
+    ``exc.Base``, so codegen's visitors pass it to ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
 class RootsOverLaunch(exc.Base):
     """The roots of a kernel, whose automatic thread counts were each fitted
     alone (``MetalBackend.tile_loop_thread_count``), launch more threads
@@ -120,6 +130,7 @@ class MetalRetry(RetryPolicy):
         InvariantStagingOverBudget,
         MppLinesUnavailable,
         MppHandoffUnavailable,
+        MppCarryUnavailable,
         RootsOverLaunch,
         BackendUnsupported,
     )
@@ -141,6 +152,7 @@ class MetalRetry(RetryPolicy):
         backend.invariant_views = False
         backend.mpp_lines_off = False
         backend.materialized_dots_off = False
+        backend.mpp_carry_off = False
         backend.fragment_views_off = False
         backend.mpp_plan_narrow = backend.mpp_plan_views = False
         backend.joint_roots = False
@@ -154,6 +166,7 @@ class MetalRetry(RetryPolicy):
             backend.invariant_views = False
             backend.mpp_lines_off = False
             backend.materialized_dots_off = False
+            backend.mpp_carry_off = False
             backend.fragment_views_off = False
             backend.joint_roots = False
             backend.several_roots = False
@@ -210,6 +223,11 @@ class MetalRetry(RetryPolicy):
             if caller_graphs or backend.mpp_lines_off:
                 return None
             backend.mpp_lines_off = True
+            return config
+        if isinstance(signal, MppCarryUnavailable):
+            if caller_graphs or backend.mpp_carry_off:
+                return None
+            backend.mpp_carry_off = True
             return config
         if isinstance(signal, InvariantStagingOverBudget):
             # A caller's graphs keep the first pass's planning.
