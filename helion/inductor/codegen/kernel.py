@@ -54,6 +54,7 @@ from ..support import addmm_product
 from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
+from ..support import is_native_matmul
 from ..support import names_rdim
 from ..support import split_k_reduction
 from .overrides import HelionOverrides
@@ -1280,7 +1281,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.swap_dot_inputs = (
                 row == self.epilogue.axis
                 if self.epilogue is not None
-                else self.transpose_shared_rhs(col)
+                else self.transpose_dot_tiles(col)
             )
             if self.swap_dot_inputs:
                 row, col = col, row
@@ -1438,8 +1439,21 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         assert len(rows_on_x) <= 1, "a kernel's dots run their rows on one axis"
         return ("x", "y") if True in rows_on_x else ("y", "x")
 
-    def transpose_shared_rhs(self, col_axis: str) -> bool:
-        """Put a common operand on the left of independent CuTe matmuls.
+    def transpose_dot_tiles(self, col_axis: str) -> bool:
+        """Choose the orientation of a CuTe matmul after fusion.
+
+        Lowering may transpose a plain a @ b for better tile coverage.
+        Multiple extra inputs can lose the TMA load of a matrix c in
+        the transposed epilogue. Keep its contiguous axis last. For
+        a @ b + bias + c this emits
+
+            tmp2 = in2[tile_x].to(torch.float32)
+            tmp4 = in3[tile_y, tile_x].to(torch.float32)
+
+        On GB300 this took 15.19 us for bf16 [8192, 1024] @ [1024, 1024]
+        versus 20.04 us reading c.T. A lone matrix input can use TMA in
+        either orientation. A broadcast alone reads less than one value
+        per output.
 
         For (a @ b, c @ b) this emits b.T @ a.T and b.T @ c.T, writing
         the transposed tiles into the original outputs. This also undoes
@@ -1455,6 +1469,38 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             or min(self.numels["x"], self.numels["y"]) < 64
         ):
             return False
+        # Keep complete 256-row pairs. Reversing a transposed bf16
+        # 6272 x 1024 x 1024 product introduces a partial edge and
+        # took 16.04 us versus 14.29 on GB300.
+        # For longer K loops keep the orientation chosen for the GEMM.
+        # At [16384, 1024] with a bias and residual, undoing the transpose
+        # took 78.28 us vs 73.59 for K=3072 on GB300, but won for K=1024.
+        if (
+            col_axis == "y"
+            and self.numels["y"] % 256 == 0
+            and self.numels["r0_"] <= 2048
+        ):
+            nodes = self.features.scheduler_nodes()
+            dot, *epilogues = nodes
+            # addmm(bias, a, b) + c has one node for each add.
+            if (
+                is_native_matmul(dot)
+                and epilogues
+                and [addmm_product(sn) for sn in epilogues[:-1]] in ([], [dot])
+                and not epilogues[-1].is_reduction()
+            ):
+                inputs = OrderedSet(
+                    dep
+                    for sn in epilogues
+                    for dep in sn.read_writes.reads
+                    if isinstance(dep, MemoryDep)
+                    and all(dep.name not in node.get_buffer_names() for node in nodes)
+                )
+                return len(inputs) > 1 and any(
+                    dep.get_numel() == self.features.numel
+                    and dep.stride1_for_last_dim(result_for_complex_expression=False)
+                    for dep in inputs
+                )
         plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
         shared = None
         for node in schedule:

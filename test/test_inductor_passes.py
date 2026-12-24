@@ -1760,6 +1760,43 @@ class TestTransposeMatmul(TestCase):
             return HelionChoices().transpose_matmul(a, b)
 
     @skipUnlessBackends(["cute"])
+    def test_transposed_dot_reads_dense_epilogue_input(self):
+        def fn(a, b, v, c):
+            return a @ b + v + c
+
+        m, n, k = 8192, 1024, 1024
+        a = cuda_tensor(m, k, dtype=torch.bfloat16)
+        b = cuda_tensor(n, k, dtype=torch.bfloat16).mT
+        v = cuda_tensor(n, dtype=torch.bfloat16)
+        c = cuda_tensor(m, n, dtype=torch.bfloat16)
+        t = cuda_tensor(n, m, dtype=torch.bfloat16).mT
+        with patch.object(HelionChoices, "transpose_matmul", return_value=True):
+            padded = cuda_tensor(m, n + 64, dtype=torch.bfloat16)[:, :n]
+            for dense in (c, padded):
+                for program in (fn, lambda a, b, v, c: torch.addmm(v, a, b) + c):
+                    (dot,) = helion_sources(program, a, b, v, dense)
+                    self.assertIn("hl.tile([8192, 1024])", dot)
+                    self.assertIn("in2[tile_x]", dot)
+                    self.assertIn("in3[tile_y, tile_x]", dot)
+            # A transposed matrix reads along the other axis. A
+            # broadcast vector supplies only one value per column.
+            for other in (t, cuda_tensor(n, dtype=torch.bfloat16)):
+                (dot,) = helion_sources(fn, a, b, v, other)
+                self.assertIn("hl.tile([1024, 8192])", dot)
+            # A long K loop favors lowering's choice of GEMM orientation.
+            for inner, tiles in ((2048, "[8192, 1024]"), (3072, "[1024, 8192]")):
+                left = cuda_tensor(m, inner, dtype=torch.bfloat16)
+                right = cuda_tensor(n, inner, dtype=torch.bfloat16).mT
+                (dot,) = helion_sources(fn, left, right, v, c)
+                self.assertIn(f"hl.tile({tiles})", dot)
+            (dot,) = helion_sources(fn, a[:6272], b, v, c[:6272])
+            self.assertIn("hl.tile([1024, 6272])", dot)
+            (dot,) = helion_sources(lambda a, b, c: (a @ b).relu() + c, a, b, c)
+            self.assertIn("hl.tile([1024, 8192])", dot)
+            (dot,) = helion_sources(fn, a, b, v, c, backend="triton")
+            self.assertIn("hl.tile([1024, 8192])", dot)
+
+    @skipUnlessBackends(["cute"])
     def test_transposed_dot_and_row_sum(self):
         def fn(x, w):
             y = x @ w.T
@@ -2495,17 +2532,22 @@ class TestMatmulFusion(TestCase):
             h = a @ b + r
             return h, h.float().square().mean(-1)
 
-        for rows, width, bias, backend, with_row in (
-            (1000, 1024, False, "cute", True),
-            (1024, 992, False, "cute", True),
-            (1152, 1024, False, "cute", False),
-            (16, 1024, False, "cute", False),
-            (1000, 1024, True, "cute", False),
-            (1000, 1024, False, "triton", False),
+        for rows, width, k, bias, backend, with_row in (
+            (1000, 1024, 2048, False, "cute", True),
+            (1024, 992, 2048, False, "cute", True),
+            (1152, 1024, 2048, False, "cute", False),
+            (16, 1024, 2048, False, "cute", False),
+            (16, 4096, 14336, False, "cute", True),
+            (16, 4096, 14336, True, "cute", False),
+            (64, 2048, 4096, False, "cute", True),
+            (64, 512, 2048, False, "cute", True),
+            (16, 8192, 8192, False, "cute", False),
+            (1000, 1024, 2048, True, "cute", False),
+            (1000, 1024, 2048, False, "triton", False),
         ):
-            with self.subTest(rows=rows, width=width, bias=bias, backend=backend):
-                a = cuda_tensor(rows, 2048, dtype=torch.bfloat16)
-                b = cuda_tensor(width, 2048, dtype=torch.bfloat16)
+            with self.subTest(rows=rows, width=width, k=k, bias=bias, backend=backend):
+                a = cuda_tensor(rows, k, dtype=torch.bfloat16)
+                b = cuda_tensor(width, k, dtype=torch.bfloat16)
                 residual = (width,) if bias else (rows, width)
                 r = cuda_tensor(*residual, dtype=torch.bfloat16)
                 dot, row = helion_sources(fn, a, b.mT, r, backend=backend)
@@ -2571,6 +2613,86 @@ class TestMatmulFusion(TestCase):
         )
         self.assertIn("in2[tile_y, tile_x]", dot)
         self.assertNotIn(" + ", row)
+
+    def test_returned_row_stats_keep_transposed_product(self):
+        def fn(a, b, bias, residual):
+            h = torch.addmm(bias, a, b) + residual
+            return h, *torch.var_mean(h.float(), dim=1, correction=0)
+
+        for m, n, k, transposed_b, with_row in (
+            (16384, 768, 3072, True, True),
+            (16384, 768, 3072, False, True),
+            (18432, 768, 3072, True, False),
+            (16384, 768, 512, True, False),
+            (16384, 256, 3072, True, False),
+            (2048, 2560, 2560, True, False),
+        ):
+            with self.subTest(m=m, n=n, k=k, transposed_b=transposed_b):
+                a = cuda_tensor(m, k, dtype=torch.bfloat16)
+                b = (
+                    cuda_tensor(n, k, dtype=torch.bfloat16).mT
+                    if transposed_b
+                    else cuda_tensor(k, n, dtype=torch.bfloat16)
+                )
+                bias = cuda_tensor(n, dtype=torch.bfloat16)
+                residual = cuda_tensor(m, n, dtype=torch.bfloat16)
+                dot, row = helion_sources(fn, a, b, bias, residual)
+                self.assertEqual("in3[" in dot, not with_row)
+                self.assertEqual("in_out0[tile_x, :]" in row, with_row)
+                self.assertIn("torch.sum(", row)
+
+    def test_returned_row_stats_require_dense_dot_reads(self):
+        m, n, k = 16384, 768, 3072
+
+        def tensor(*shape):
+            return cuda_tensor(*shape, dtype=torch.bfloat16)
+
+        def check(a, b, left=(), right=()):
+            def fn(a, b, bias, residual):
+                h = torch.addmm(bias, a[left], b[right].mT) + residual
+                return h, *torch.var_mean(h.float(), dim=1, correction=0)
+
+            dot, row = helion_sources(fn, a, b, tensor(n), tensor(m, n))
+            self.assertIn("in3[", dot)
+            self.assertNotIn("in_out0", row)
+
+        for extra, cols, view in (
+            (0, k + 16, (slice(None), slice(k))),
+            (1, k, (slice(1, None),)),
+            (0, 2 * k, (slice(None), slice(None, None, 2))),
+        ):
+            with self.subTest(extra=extra, cols=cols):
+                check(tensor(m + extra, cols), tensor(n, k), left=view)
+                check(tensor(m, k), tensor(n + extra, cols), right=view)
+        check(tensor(k, m).mT, tensor(n, k))
+
+    def test_returned_row_stats_keep_explicit_rounding(self):
+        def fn(a, b, bias, residual):
+            h = ((a @ b).float() + bias.float() + residual.float()).bfloat16()
+            return h, *torch.var_mean(h.float(), dim=1, correction=0)
+
+        a = cuda_tensor(16384, 3072, dtype=torch.bfloat16)
+        b = cuda_tensor(768, 3072, dtype=torch.bfloat16)
+        bias = cuda_tensor(768, dtype=torch.bfloat16)
+        residual = cuda_tensor(16384, 768, dtype=torch.bfloat16)
+        dot, row = helion_sources(fn, a, b.mT, bias, residual)
+        self.assertIn(".to(torch.bfloat16)", dot)
+        self.assertIn("in0[tile_x, :].to(torch.float32)", row)
+        self.assertNotIn("in_out0", row)
+
+    def test_returned_row_sum_keeps_matmul_partials(self):
+        def fn(a, b, bias, residual):
+            h = torch.addmm(bias, a, b) + residual
+            return h, h.float().sum(-1)
+
+        a = cuda_tensor(16384, 3072, dtype=torch.bfloat16)
+        b = cuda_tensor(768, 3072, dtype=torch.bfloat16)
+        bias = cuda_tensor(768, dtype=torch.bfloat16)
+        residual = cuda_tensor(16384, 768, dtype=torch.bfloat16)
+        dot, fold = helion_sources(fn, a, b.mT, bias, residual)
+        self.assertIn("in3[", dot)
+        self.assertIn("return ws", dot)
+        self.assertIn("torch.sum(", fold)
 
     def test_keep_side_output_rounding(self):
         def fp16(a, b, r):
