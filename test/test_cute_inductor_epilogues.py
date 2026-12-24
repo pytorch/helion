@@ -985,7 +985,7 @@ def test_row_reduction_sinks_keep_one_epilogue_group(
     shape: tuple[int, int, int], pair_tile: list[int]
 ) -> None:
     """A row-reduction sink beside the GELU store walks the accumulator on
-    one group of four epilogue warps, and code generation refuses a second
+    one group of four epilogue warps, and normalization refuses a second
     group. Such a kernel gets neither the two-group default tile nor the
     two-group lead seed: it keeps the base default, which renders the sink's
     walk."""
@@ -1019,8 +1019,22 @@ def test_row_reduction_sinks_keep_one_epilogue_group(
         and seed.config.get("tcgen05_tvm_ffi_launch") is False
     )
     two_groups = helion.Config(**{**pair.config, "tcgen05_epi_warp_groups": 2})
-    with pytest.raises(exc.BackendUnsupported, match="one group of 4 epilogue warps"):
+    with pytest.raises(exc.InvalidConfig, match="one group of four warps"):
         bound.to_code(two_groups)
+
+
+@pytest.mark.parametrize(("m", "n"), [(8000, 768), (8192, 752)])
+def test_row_reduction_edge_keeps_single_group_tile(m: int, n: int) -> None:
+    """The edge store already uses a single group. Losing the tile
+    heuristic here would revert the 256x256 pair to a flat 128x16 tile.
+    """
+    bound = _bind_activation("gelu_row_sums", m, n, 3072)
+    spec = bound.config_spec
+    assert spec.compiler_default_config is not None
+    default = spec.default_config()
+    assert default.block_sizes == [256, 256, 64]
+    assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
+    assert "tcgen05_red_tAcc = " in bound.to_code(default)
 
 
 # Each kind of row-scatter sink, at a shape where the GELU GEMM alone takes

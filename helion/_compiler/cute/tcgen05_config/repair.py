@@ -7949,14 +7949,35 @@ def worklist_program_subtiles_refusal(
 def epi_warp_groups_refusal(
     state: CuteTcgen05Config, config: dict[str, object], *, region: int | None = None
 ) -> str | None:
-    """Why ``tcgen05_epi_warp_groups`` is refused for ``config``; None if admitted.
+    """Validate the schedule and the reduction walk of each launch."""
+    reason = epi_warp_groups_schedule_refusal(state, config, region=region)
+    if reason is not None or config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1) == 1:
+        return reason
+    if config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is not None or (
+        region is None and state.materialized_matmul_block_ids
+    ):
+        # Grouped stores and the individual launches were checked above.
+        return None
+    # The store walk for out = acc, partial = acc.sum(0) (or sum(1))
+    # needs one warp group. The launch records the column exchange or
+    # the row hand-off even for atomic sinks with no dense GEMM proof.
+    pipeline = facts._launch_pipeline_facts(state, region)
+    if pipeline is not None and (pipeline.has_col_exchange or pipeline.exchange_bytes):
+        return "a reduction epilogue requires one group of four warps"
+    return None
+
+
+def epi_warp_groups_schedule_refusal(
+    state: CuteTcgen05Config, config: dict[str, object], *, region: int | None = None
+) -> str | None:
+    """Whether the store schedule itself can split across groups.
 
     Mirrors the store lowering's gate (``memory_ops``, which fails closed
     on the same facts): the standard role-local TMA-store epilogue with
     the pre-loop or before-store C acquire, the accumulator wait inside
     the subtile loop (the groups move it ahead of their own loop), no
-    staged row-vector operands (the row stages are sized per warp), the
-    shared fanout on a kernel with several output stores (each group
+    staged row-vector operands (the row stages are sized per warp), shared
+    fanout on a kernel with several output stores (each group
     must walk both outputs' subtiles together) and a known subtile count.
     On a materialized chain every GEMM launch renders the groups
     (``chain_launches``). A grouped matmul takes the groups where its

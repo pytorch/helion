@@ -1929,6 +1929,16 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             in (None, TCGEN05_AUX_LOAD_MODE_SIMT)
             and cdiv(k, bk) <= _REGISTER_OPERAND_MAX_K_TILES
         ):
+            # A full-tile GELU store can replace the base default by
+            # splitting the work across two groups. A row sum alongside
+            # it keeps one group. Keep the base default there, before
+            # search repairs two groups to one. Edge tiles already use
+            # a single group and keep their own tile choice.
+            if pipeline_facts.exchange_bytes and not state.aux_kernel_detected:
+                tile = _rendered_values(spec, values)
+                tile[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = 2
+                if repair.epi_warp_groups_schedule_refusal(state, tile) is None:
+                    return None
             values = cls._multi_group_epilogue_values(env, values, pipeline_facts, k=k)
         if batch > 1 and values.get("tcgen05_cluster_m", 1) == 2:
             # (ungrouped: this overrides the M-tile grouping chosen above;
@@ -1970,17 +1980,11 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             return values
         if (
             not spec._cute_tcgen05_config.aux_kernel_detected
-            # (not beside row-reduction sinks, ``exchange_bytes``: their
-            # epilogue runs one group of four warps and code generation
-            # refuses a second, ``tcgen05.row_reduction_epilogue``, so the two
-            # groups would be a default that does not compile. Such a kernel
-            # is left as it was: the ring below drops the heuristic for it.)
-            and not pipeline_facts.exchange_bytes
-            # (nor beside row-scatter sinks, ``no_output_ring``, whose
+            # (not beside row-scatter sinks, ``no_output_ring``, whose
             # ``exchange_bytes`` are 0: their walk stores from registers,
             # ``tcgen05.row_scatter_epilogue``, without the TMA-store
             # epilogue that code generation needs for a second group,
-            # ``cute_mma``. Left as it was in the same way.)
+            # ``cute_mma``. The ring below drops the heuristic for them.)
             and not pipeline_facts.no_output_ring
         ):
             # No auxiliary operand for the ring below to read ahead
@@ -2144,9 +2148,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # an auxiliary operand's chain was measured beside the defaults
             # the heuristic promotes only (``_multi_group_epilogue_values``)
             or pipeline_facts.has_auxiliary_loads
-            # row-reduction sinks: their epilogue runs one group of four
-            # warps, and code generation refuses the seed's second
-            # (``tcgen05.row_reduction_epilogue``)
+            # Row-reduction sinks require a single group of four warps.
             or pipeline_facts.exchange_bytes
             # row-scatter sinks: no TMA-store epilogue for the seed's second
             # group (``_multi_group_epilogue_values``). The term stands for

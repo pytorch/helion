@@ -583,6 +583,21 @@ def test_rmsnorm_qknorm_2pass_and_lanes_refusal_codegen() -> None:
         assert "tcgen05_st_rcaux_r" in code_rc
 
 
+def test_staged_epilogue_keeps_single_group_default() -> None:
+    """The staged softmax already uses one group, even on full tiles."""
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((65536, 1024), dtype=torch.bfloat16)
+        w = torch.empty((128, 1024), dtype=torch.bfloat16)
+        bound = _router_topk_kernel._bind_isolated((x, w))
+        spec = bound.config_spec
+        assert spec._cute_tcgen05_config.staged_epilogue
+        assert spec.compiler_default_config is not None
+        default = spec.default_config()
+        assert default.block_sizes == [256, 64]
+        assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
+        bound.to_code(default)
+
+
 def test_router_topk_softmax_analysis() -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((512, 256), dtype=torch.bfloat16)
