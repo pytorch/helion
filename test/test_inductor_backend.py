@@ -3739,6 +3739,33 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             len(self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")), 1
         )
 
+    @needs_native_matmul
+    def test_matmul_welford_columns(self):
+        # The first row differs by one bfloat16 step. Computing the
+        # variance as E[y*y] - E[y]**2 in fp32 would lose it entirely.
+        def columns(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y.float(), dim=0, correction=0)
+
+        a = torch.zeros(65536, 64, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.zeros(64, 256, device=DEVICE, dtype=torch.bfloat16)
+        a[:, 0] = 1
+        a[0, 1] = 1
+        b[0] = 4096
+        b[1] = 32
+        y = a @ b
+        var, mean = torch.var_mean(y.double(), dim=0, correction=0)
+        self.enterContext(split_as_on_gb300())
+        _, parts, fold = self.compile(
+            columns,
+            a,
+            b,
+            expected=(y, var.float(), mean.float()),
+            tol=1e-6,
+            backend="cute",
+        )
+        self.assertNotIn("for tile_r", parts + fold)
+
     def test_wide_or_unnormalized_var_mean_takes_the_split(self):
         # Over 2048 channels (4.2M values), past WHOLE_BATCH_NORM_OUTPUTS, a
         # BatchNorm in training takes the layout split, as does a var_mean
