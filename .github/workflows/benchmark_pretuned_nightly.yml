@@ -12,10 +12,10 @@ on:
   schedule:
     - cron: '0 10 * * *'  # 2 AM PST (10 AM UTC)
     - cron: '0 16 * * *'  # 8 AM PST (4 PM UTC), MI350X only: Benchmark
-                          # Nightly's mi350x shards were observed finishing
-                          # at 15:08/15:03/14:33 UTC on 2026-12-12/13/14,
-                          # so an mi350x sweep at 10:00 UTC would share GPUs
-                          # with them; 16:00 UTC is past every observed end.
+                          # Nightly's mi350x shards (08:00 UTC) have been
+                          # observed finishing as late as ~15:10 UTC, so an
+                          # mi350x sweep at 10:00 UTC would share GPUs with
+                          # them.
   workflow_dispatch:
 
 jobs:

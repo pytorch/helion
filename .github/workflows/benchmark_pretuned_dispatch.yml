@@ -108,10 +108,10 @@ jobs:
       torch-version: "2.15.*"
       container-options: --device=/dev/kfd --device=/dev/dri --ulimit nofile=65536:65536
       alias: mi350x
-      # High index: Benchmark Nightly's 13 mi350x shards land on
-      # job-index % NUM_GPUS, so on an 8-GPU host GPU 7 carries at most one
-      # shard while GPUs 0-4 carry two. The nightly cron additionally runs
-      # this group at 16:00 UTC, past every observed shard end (see
+      # High index: Benchmark Nightly's mi350x shards are pinned to
+      # job-index % NUM_GPUS, so the highest GPU indices carry the fewest
+      # shards. The nightly cron additionally runs this group at 16:00 UTC,
+      # past every observed shard end (see
       # benchmark_pretuned_nightly.yml), so this is defense for manual
       # dispatches and retries, not the primary avoidance.
       rocm-gpu: 7

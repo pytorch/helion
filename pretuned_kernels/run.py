@@ -209,8 +209,10 @@ def run_kernel(name: str, current_hardware: str) -> dict:
         # main(verbose=True) prints the per-shape table (relayed to CI logs) and
         # returns the metrics dict directly -- no stdout scraping.
         metrics = module.main(verbose=True)
-        # An architecture-matched device can expose fewer SMs than the
-        # checked-in schedule requires, for instance in a partition.
+        # main() can report a skip instead of metrics: an
+        # architecture-matched device can expose fewer SMs than the
+        # checked-in schedule requires (e.g. a partition), or a comparison
+        # baseline can be intentionally unavailable on this platform.
         if "skipped" in metrics:
             record["skipped"] = metrics["skipped"]
             return record
