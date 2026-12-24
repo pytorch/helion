@@ -366,6 +366,7 @@ from helion._testing import TestCase
 from helion._testing import default_cute_mma_support
 from helion._testing import import_example
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
@@ -9450,7 +9451,7 @@ class TestSmallMReductionGrid(TestCase):
             states.append((len(shape_env.guards), dict(shape_env.replacements)))
         self.assertEqual(states[0], states[1])
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_packed_rows_get_a_warp_each_in_ttgir(self) -> None:
         # The packing rule rests on Triton's layout: with the reduced axis
         # contiguous and covered by 32 lanes of one vector, four rows over four

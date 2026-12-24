@@ -50,6 +50,9 @@ from helion._compiler.triton.backend import TritonHandlerOpOverrides
 from helion._compiler.triton.overrides import compared_fp8_number
 from helion._compiler.triton.overrides import stored_fp8_number
 from helion._testing import DEVICE
+from helion._testing import is_cuda
+from helion._testing import is_xpu
+from helion._testing import onlyOn
 from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEagerMark
@@ -549,9 +552,25 @@ def _triton_rounds_fp8e5_ties_to_even() -> bool:
 
 def _skip_without_fp8e4nv(dtype: torch.dtype) -> None:
     """Triton has ``fp8e4nv``, its type for ``float8_e4m3fn``, from CUDA
-    capability 8.9 on; ``fp8e5``, for ``float8_e5m2``, has no such bound."""
-    if dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (8, 9):
+    capability 8.9 on; ``fp8e5``, for ``float8_e5m2``, has no such bound.
+    Non-CUDA platforms (e.g., XPU) do not run the CUDA capability query."""
+    if (
+        dtype == torch.float8_e4m3fn
+        and is_cuda()
+        and torch.cuda.get_device_capability() < (8, 9)
+    ):
         pytest.skip("Triton's fp8e4nv needs CUDA capability 8.9")
+
+
+def _skip_xpu_before_triton_3_9_e4m3fn(dtype: torch.dtype, reason: str) -> None:
+    """Skip XPU ``float8_e4m3fn`` cases whose Triton-XPU < 3.9 lowering differs
+    from eager."""
+    if (
+        dtype == torch.float8_e4m3fn
+        and is_xpu()
+        and _compat.get_triton_version() < Version("3.9")
+    ):
+        pytest.skip(reason)
 
 
 def _every_pair(
@@ -2149,12 +2168,16 @@ def test_which_floats_the_backend_converts_to_uint8_through_int64() -> None:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize(("dtype", "test"), _IN_FP32, ids=_case_id)
 def test_the_test_of_every_narrow_float_value_equals_eager(
     dtype: torch.dtype, test: str
 ) -> None:
     _skip_without_fp8e4nv(dtype)
+    if test == "isnan":
+        _skip_xpu_before_triton_3_9_e4m3fn(
+            dtype, "Triton-XPU < 3.9 float8_e4m3fn isnan differs from eager"
+        )
     x = _every_value(dtype, DEVICE)
     _skip_reference_mode_without(getattr(torch, test), x)
     flags = _TESTS[test](x, _flags(x))
@@ -2162,7 +2185,7 @@ def test_the_test_of_every_narrow_float_value_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @_EAGER_SIGN_OF_A_NAN
 @pytest.mark.parametrize("dtype", _HALVES, ids=_case_id)
 def test_the_sign_of_every_16_bit_float_value_is_its_bit(dtype: torch.dtype) -> None:
@@ -2181,7 +2204,7 @@ def test_the_sign_of_every_16_bit_float_value_is_its_bit(dtype: torch.dtype) -> 
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _HALVES, ids=_case_id)
 def test_isinf_of_a_16_bit_quotient_equals_eager(dtype: torch.dtype) -> None:
     """The largest value over one half is an infinity of the dtype.  For
@@ -2198,7 +2221,7 @@ def test_isinf_of_a_16_bit_quotient_equals_eager(dtype: torch.dtype) -> None:
 
 @_EAGER_ORDERS_ZEROS
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _HALVES, ids=_case_id)
 def test_fmax_of_every_16_bit_value_and_each_special_value_equals_eager(
     dtype: torch.dtype,
@@ -2235,7 +2258,7 @@ def test_fmax_of_every_16_bit_value_and_each_special_value_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _HALVES, ids=_case_id)
 def test_nan_to_num_of_every_16_bit_value_equals_eager(dtype: torch.dtype) -> None:
     x = _every_value(dtype, DEVICE)
@@ -2244,7 +2267,7 @@ def test_nan_to_num_of_every_16_bit_value_equals_eager(dtype: torch.dtype) -> No
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _HALVES, ids=_case_id)
 def test_angle_of_every_16_bit_value_equals_eager(dtype: torch.dtype) -> None:
     """Pi for a negative value, 0.0 for another, a NaN for a NaN of either
@@ -2264,6 +2287,7 @@ def test_angle_of_every_16_bit_value_equals_eager(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.cuda
+# PyTorch 2.13 XPU lacks compare_eq_ne_xpu for packed Float4_e2m1fn_x2.
 @skipIfNotCUDA()
 def test_isnan_of_packed_fp4_bytes_equals_eager_on_the_device() -> None:
     x = _every_value(torch.float4_e2m1fn_x2, DEVICE)
@@ -2274,7 +2298,7 @@ def test_isnan_of_packed_fp4_bytes_equals_eager_on_the_device() -> None:
 
 @_EAGER_HAS_NO_ORDERED_FP8_COMPARE
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_each_compare_of_every_pair_of_fp8_values_is_that_of_their_values(
     dtype: torch.dtype,
@@ -2283,6 +2307,9 @@ def test_each_compare_of_every_pair_of_fp8_values_is_that_of_their_values(
     conversion gives exactly.  Eager has ``==`` and ``!=`` for an fp8 dtype,
     with the same results, and no ordered compare."""
     _skip_without_fp8e4nv(dtype)
+    _skip_xpu_before_triton_3_9_e4m3fn(
+        dtype, "Triton-XPU < 3.9 float8_e4m3fn comparisons differ from eager"
+    )
     x, y = _every_pair(dtype, DEVICE)
     a, b = x.to(torch.float32), y.to(torch.float32)
     expected = torch.stack([a == b, a != b, a < b, a <= b, a > b, a >= b])
@@ -2293,7 +2320,7 @@ def test_each_compare_of_every_pair_of_fp8_values_is_that_of_their_values(
 
 @_EAGER_HAS_NO_ORDERED_FP8_COMPARE
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_number_is_compared_with_every_fp8_value_as_eager_converts_it(
     dtype: torch.dtype,
@@ -2303,6 +2330,9 @@ def test_a_number_is_compared_with_every_fp8_value_as_eager_converts_it(
     infinity, each true for one byte.  The ordered compares, which eager
     does not have, compare with the same value."""
     _skip_without_fp8e4nv(dtype)
+    _skip_xpu_before_triton_3_9_e4m3fn(
+        dtype, "Triton-XPU < 3.9 float8_e4m3fn scalar comparisons differ from eager"
+    )
     x = _every_value(dtype, DEVICE)
     a = x.to(torch.float32)
     third = torch.tensor(0.3, dtype=torch.float64).to(dtype).to(torch.float32)
@@ -2334,7 +2364,7 @@ def test_the_number_is_converted_on_the_cpu_under_a_cuda_default_device() -> Non
 
 @_EAGER_HAS_NO_FP8_ISPOSINF
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 def test_isposinf_of_every_float8_e5m2_value_is_that_of_its_value() -> None:
     """Eager has no ``torch.isposinf`` for an fp8 dtype; the kernel compares
     with the infinity that the dtype holds."""
@@ -2345,7 +2375,7 @@ def test_isposinf_of_every_float8_e5m2_value_is_that_of_its_value() -> None:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_isfinite_of_every_fp8_value_equals_eager(dtype: torch.dtype) -> None:
     """``torch.isfinite`` is made of compares, which did not compile."""
@@ -2363,6 +2393,7 @@ def _bytes_as(dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
 
 
 @pytest.mark.cuda
+# Triton-XPU 3.7.2 float16-to-fp8 conversion row differs from eager.
 @skipIfNotCUDA()
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_value_converted_to_an_fp8_dtype_equals_eager(dtype: torch.dtype) -> None:
@@ -2416,7 +2447,7 @@ def test_a_value_converted_to_an_fp8_dtype_equals_eager(dtype: torch.dtype) -> N
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_every_fp8_value_converted_to_another_dtype_equals_eager(
     dtype: torch.dtype,
@@ -2431,6 +2462,10 @@ def test_every_fp8_value_converted_to_another_dtype_equals_eager(
     and differs between the CPU and the device there.  So is its cast of a
     NaN and of an infinity, to every integer dtype."""
     _skip_without_fp8e4nv(torch.float8_e4m3fn)
+    _skip_xpu_before_triton_3_9_e4m3fn(
+        dtype,
+        "Triton-XPU < 3.9 float8_e4m3fn to bfloat16 conversion differs from eager",
+    )
     (other,) = set(_FP8) - {dtype}
     x = _every_value(dtype, DEVICE).reshape(-1)
     targets = (
@@ -2463,7 +2498,7 @@ def test_every_fp8_value_converted_to_another_dtype_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 def test_a_float_converted_to_uint8_equals_eager() -> None:
     """Every float16 and bfloat16 value, and float32 and float64 values
     below 0, through the dtype, around 65536 and up to the ends of int64,
@@ -2498,7 +2533,7 @@ def test_a_float_converted_to_uint8_equals_eager() -> None:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_an_integer_stored_into_an_fp8_tensor_equals_eager(dtype: torch.dtype) -> None:
     """The integers that the kernel writes within the dtype's finite values,
@@ -2513,7 +2548,7 @@ def test_an_integer_stored_into_an_fp8_tensor_equals_eager(dtype: torch.dtype) -
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_float_stored_into_an_fp8_tensor_equals_eager(dtype: torch.dtype) -> None:
     """The floats that the kernel writes within the dtype's finite values,
@@ -2540,7 +2575,7 @@ def test_a_float_stored_into_an_fp8_tensor_equals_eager(dtype: torch.dtype) -> N
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 def test_an_infinity_stored_into_a_float8_e5m2_tensor_equals_eager() -> None:
     """The two infinities, written, and a float argument that is an
     infinity of either sign or 2.5, against eager's assignment of each to a
@@ -2558,7 +2593,7 @@ def test_an_infinity_stored_into_a_float8_e5m2_tensor_equals_eager() -> None:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_number_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> None:
     """``hl.full``, ``torch.full_like`` and a number beside every value of
@@ -2589,7 +2624,7 @@ def test_a_number_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> Non
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_fill_that_fp32_rounds_to_negative_zero_equals_eager(
     dtype: torch.dtype,
@@ -2613,7 +2648,7 @@ def test_a_fill_that_fp32_rounds_to_negative_zero_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_float_argument_that_fills_an_fp8_tile_equals_eager(
     dtype: torch.dtype,
@@ -2639,7 +2674,7 @@ def test_a_float_argument_that_fills_an_fp8_tile_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_value_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> None:
     """``hl.full`` with an element of a float16, a bfloat16 and a float32
@@ -2669,7 +2704,7 @@ def test_a_value_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> None
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_16_bit_quotient_that_fills_an_fp8_tile_equals_eager(
     dtype: torch.dtype,
@@ -2694,7 +2729,7 @@ def test_a_16_bit_quotient_that_fills_an_fp8_tile_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize(
     ("dtype", "source"),
     [
@@ -2724,7 +2759,7 @@ def test_a_16_bit_quotient_that_fills_a_tile_of_another_dtype_equals_eager(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_sum_over_a_zero_fill_in_a_padded_tile_is_positive_zero(
     dtype: torch.dtype,
@@ -2744,7 +2779,7 @@ def test_a_sum_over_a_zero_fill_in_a_padded_tile_is_positive_zero(
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_rounding_that_fills_an_fp8_tile_equals_eager(dtype: torch.dtype) -> None:
     """``torch.sym_int`` and ``math.floor`` of a float argument that fill a
@@ -3088,7 +3123,7 @@ def _store_written_nans(out: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=_case_id
 )
@@ -3116,6 +3151,7 @@ def test_a_written_nan_is_stored_with_its_own_sign(dtype: torch.dtype) -> None:
     "PyTorch 2.13 and 2.14"
 )
 @pytest.mark.cuda
+# Triton-XPU 3.7.2 float8_e5m2 tie-conversion differs from eager.
 @skipIfNotCUDA()
 def test_each_kind_of_value_converted_to_e5m2_equals_eager_at_the_ties() -> None:
     """``_to_e5m2_from_each_source`` against eager's conversions
@@ -3130,7 +3166,7 @@ def test_each_kind_of_value_converted_to_e5m2_equals_eager_at_the_ties() -> None
 
 
 @pytest.mark.cuda
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("dtype", _FP8, ids=_case_id)
 def test_a_sum_over_an_fp8_fill_in_a_padded_tile_equals_eager(
     dtype: torch.dtype,

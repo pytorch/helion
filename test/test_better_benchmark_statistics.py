@@ -58,7 +58,6 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import onlyOn
 from helion._testing import output_only
-from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion.runtime.settings import _get_backend
 
@@ -1165,9 +1164,9 @@ def _padded_dot_partials(repro: str) -> tuple[int, int, list[torch.Tensor]]:
     return block, 1, [dot.t()]
 
 
-# CUDA only, as the six tests below that carry skipIfNotCUDA: written and run
-# on CUDA, not tried on XPU; onlyOn needs an XPU run first.
-@skipIfNotCUDA()
+# CUDA and XPU: the seven tests below previously carried skipIfNotCUDA and now
+# run and pass on both platforms.
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", PADDED_SPLIT_SUMS)
 def test_a_lane_past_the_data_adds_nothing_to_a_split_sum(repro: str) -> None:
     # A channel's last block is shorter than the others, and its lanes past
@@ -1181,7 +1180,7 @@ def test_a_lane_past_the_data_adds_nothing_to_a_split_sum(repro: str) -> None:
         assert dot.tolist() == expected
 
 
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", list(SPLITS))
 def test_a_split_norm_stores_the_mean_and_m2_rounded_once(repro: str) -> None:
     spec = SPLITS[repro]
@@ -1266,7 +1265,7 @@ def _row_statistics(
     return summed, rstd, mean, normalized
 
 
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", list(LAYERNORMS))
 def test_a_looped_layernorm_returns_its_rows_statistics_rounded_once(
     repro: str,
@@ -1289,7 +1288,7 @@ def test_a_looped_layernorm_returns_its_rows_statistics_rounded_once(
     assert torch.isnan(rstd[INFINITY]) and torch.isnan(lost[INFINITY]).all()
 
 
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", list(LAYERNORMS))
 def test_a_looped_layernorm_takes_its_moments_about_a_pivot(repro: str) -> None:
     # Rows whose offset is a million times their spread: sums of the values
@@ -1358,7 +1357,7 @@ def _looped_batchnorm(
     return mean, rstd
 
 
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 def test_the_looped_batchnorm_stores_the_statistics_of_what_it_read() -> None:
     # 5 images of 767 elements per channel: 3835 elements, 59 blocks of 64
     # and 59 more. A channel that holds an infinity gets NaN statistics;
@@ -1374,7 +1373,7 @@ def test_the_looped_batchnorm_stores_the_statistics_of_what_it_read() -> None:
     assert torch.isfinite(mean[HUGE_ONE]) and rstd[HUGE_ONE] > 0
 
 
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 def test_the_looped_batchnorm_takes_its_moments_about_a_pivot() -> None:
     # An fp32 activation whose offset is a million times its spread, and an
     # infinity in a channel's first element, the pivot.
@@ -1463,7 +1462,7 @@ _LONG_SPLIT_CONFIGS = {
 }
 
 
-@skipIfNotCUDA()
+@onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("layout", list(_LONG_SPLIT_CONFIGS))
 def test_the_long_split_blocks_sum_to_their_float64_sums_rounded_once(
     layout: str,

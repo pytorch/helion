@@ -1108,7 +1108,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                 self._assert_powers(result, expected, special, rtol=0)
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_powers_by_an_integer_literal_are_eagers_pow(self):
         # Inductor multiplies an integer exponent below 32 in magnitude out,
         # by squares, of the reciprocal for a negative one, and each product
@@ -1187,7 +1187,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                 )
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_fp64_square_root_matches_eager(self):
         # An fp64 torch.sqrt, and x ** 0.5, which is lowered through it, did
         # not compile on Triton: tl.sqrt_rn takes fp32 only.
@@ -1357,7 +1357,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                 divided = 0 if dtype == torch.float64 else 2 * torch.finfo(dtype).eps
                 self._assert_powers(result[2:], expected[2:], special, divided)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_a_literal_exponent_that_the_dtype_rounds_to_zero_gives_ones(self):
         # ``x ** 1e-50`` is pow(x, 0.0) in eager at fp32 and the 16-bit
         # dtypes: one for every x, a NaN included.
@@ -1614,7 +1614,7 @@ class TestMisc(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton", "cute"])
     @skipIfRefEager("ref eager mode runs one tile and refuses no power")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_float_that_both_arms_of_a_branch_assign_is_their_number(self):
         # Each arm computes a number of the config, which the kernel's code
         # holds as a number: the branch reads the two by the names of their
@@ -1659,7 +1659,7 @@ class TestMisc(RefEagerTestBase, TestCase):
         ):
             code_and_output(power, (x,), block_sizes=[4], h=0.5)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_16_bit_literals_rounded_to_a_kernel_exponent_are_pows(self):
         # bf16 x ** 0.501 and x ** -0.4999 are pow(x, 0.5) and pow(x, -0.5)
         # in eager, whose scalar is no 0.5: +0.0 and +inf, and +inf and
@@ -1960,7 +1960,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                 )
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("Autotuning not supported in ref eager mode")
     def test_a_refused_exponent_raises_eagers_error_from_an_autotuning_call(self):
         # A kernel without a config autotunes on its first call, and the
@@ -1986,7 +1986,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                 power(x, -1)
             self.assertIs(type(raised.exception), RuntimeError)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_a_bool_tensor_to_a_bool_is_a_bool(self):
         # The tensor for True and ones for False, a bool tensor in eager.
         # PyTorch's reference types the power int64, so the next operation
@@ -2013,7 +2013,7 @@ class TestMisc(RefEagerTestBase, TestCase):
             expected = torch.stack([y + y, ~y, y * 5, z + z, ~z, z * 5])
             self.assertTrue(torch.equal(result, expected.to(torch.int64)))
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfFbTriton(
         "fbtriton crashes the test worker on 8- and 16-bit integer math "
         "(every fbtriton-h100 CI run, Nov 2026)"
@@ -2164,7 +2164,7 @@ class TestMisc(RefEagerTestBase, TestCase):
         with self.assertRaisesRegex(RuntimeError, "attempted to promote Bool"):
             base_of_flags(flags, 2**63)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfFbTriton(
         "fbtriton crashes the test worker on 8- and 16-bit integer math "
         "(every fbtriton-h100 CI run, Nov 2026)"
@@ -2280,7 +2280,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                             expected[row, 0] = listed
                 self.assertTrue(torch.equal(result, expected))
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipUnlessBackends(["triton"])
     def test_ldexp_of_a_float_narrower_than_float64_matches_eager(self):
         # libdevice has ldexp for float32 and float64, and Inductor's Triton
@@ -2324,7 +2324,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                     self.assertTrue(bool((same | (got.isnan() & want.isnan())).all()))
                     self.assertEqual(result.dtype, dtype)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("eager has no power for these dtypes")
     @skipIfFbTriton(
         "fbtriton crashes the test worker on 8- and 16-bit integer math "

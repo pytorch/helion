@@ -13,6 +13,7 @@ import helion
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.roll_reduction import ReductionRoller
 from helion._testing import DEVICE
+from helion._testing import is_xpu
 from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
@@ -98,7 +99,7 @@ def _assert_topk(x, k, largest, values, indices):
     assert torch.equal(values.view(bits), x.view(bits).gather(-1, indices))
 
 
-@onlyOn(["cuda", "rocm"])
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("largest", [False, True])
@@ -114,6 +115,8 @@ def _assert_topk(x, k, largest, values, indices):
     ],
 )
 def test_float_topk_preserves_values_and_valid_indices(case, largest, dtype):
+    if is_xpu() and dtype == torch.bfloat16 and case == "mixed_nan":
+        pytest.skip("XPU bfloat16 mixed_nan topk payload differs from eager")
     x = _input(case, dtype)
     before = x.view(torch.uint8).clone()
     values, indices = _native_topk(_get_backend())(x, 4, largest)
@@ -121,7 +124,7 @@ def test_float_topk_preserves_values_and_valid_indices(case, largest, dtype):
     assert torch.equal(x.view(torch.uint8), before)
 
 
-@onlyOn(["cuda", "rocm"])
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("largest", [False, True])
 @skipIfRefEager("uses an explicitly compiled dynamic-shape configuration")
@@ -143,7 +146,7 @@ def test_float_topk_dynamic_tails(largest):
         _assert_topk(x, 4, largest, values, indices)
 
 
-@onlyOn(["cuda", "rocm"])
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("largest", [False, True])
@@ -152,6 +155,8 @@ def test_float_topk_dynamic_tails(largest):
 def test_float_topk_selection_paths_preserve_payloads(
     dtype, largest, width, k, rows_per_program, monkeypatch
 ):
+    if is_xpu() and dtype == torch.bfloat16:
+        pytest.skip("XPU bfloat16 NaN topk payload differs from eager")
     repetitions = (width + 15) // 16
     x = _input("mixed_nan", dtype).repeat(1, repetitions)[:, :width].contiguous()
     x[1, :] = _input("all_nan", dtype)[0].repeat(repetitions)[:width]
@@ -169,7 +174,7 @@ def test_float_topk_selection_paths_preserve_payloads(
     _assert_topk(x, k, largest, values, indices)
 
 
-@onlyOn(["cuda", "rocm"])
+@onlyOn(["cuda", "rocm", "xpu"])
 @skipUnlessBackends(["triton", "tileir"])
 @pytest.mark.parametrize("largest", [False, True])
 @pytest.mark.parametrize(
