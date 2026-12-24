@@ -52,10 +52,13 @@ def fixed_l2_evict_last_store_policy_supported(
     target_device_capability: tuple[int, int] | None,
     cuda_version: str | None,
 ) -> bool:
-    """Whether the validated opaque store-policy descriptor is safe to emit.
+    """Whether the validated opaque store-policy descriptors are safe to emit.
 
-    The descriptor was obtained from CUDA 13 for SM103.  Keep this probe free
-    of CuTe imports so config normalization can use it before backend setup.
+    The evict-last descriptor was obtained from CUDA 13 for SM103, and the
+    scalar stores of ``cute_scalar_store_policy`` pass it and the evict-first
+    one (``cache_hint_forms.L2_EVICT_FIRST_POLICY``) under the same gate.
+    Keep this probe free of CuTe imports so config normalization can use it
+    before backend setup.
     """
 
     return target_device_capability == (10, 3) and bool(

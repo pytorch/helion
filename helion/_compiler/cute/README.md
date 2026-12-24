@@ -107,7 +107,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    `pdl_ops.validate_explicit_launch`,
    `smem_footprint.check_smem_budget` (a kernel past the per-block shared
    memory maximum is `BackendUnsupported`, not a libNVVM failure),
-   `launch_attributes.module_statements`, and `project_launch_block`. Core
+   `launch_attributes.module_statements`, `project_launch_block`, and,
+   after the installers that read plain stores,
+   `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`). Core
    code then splices explicit
    `hl.pdl_*` entry/exit markers after every body rewrite, preserving source
    order. Explicit markers govern the launch protocol and disable automatic

@@ -194,6 +194,9 @@ from ..ring_mma_dot import ring_mma_geometry_reason
 from ..ring_mma_dot import ring_mma_smem_budget
 from ..row_carry_stripes import stripe_tiles
 from ..row_carry_terms import can_unroll_carry
+from ..scalar_store_policy import DESCRIPTOR_POLICIES as SCALAR_DESCRIPTOR_POLICIES
+from ..scalar_store_policy import SCALAR_STORE_POLICIES
+from ..scalar_store_policy import SCALAR_STORE_POLICY_KEY
 from ..selection.radix_selection_config import ALGORITHM_KEY as RADIX_ALGORITHM_KEY
 from ..selection.radix_selection_config import ALGORITHMS as RADIX_ALGORITHMS
 from ..selection.radix_selection_config import BOOLEAN_KEYS as RADIX_BOOLEAN_KEYS
@@ -444,7 +447,8 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
 # with one launch of a standalone runtime, which only its plan's ``cute_*_attn_*`` knobs (and the compile options)
 # change: the coordinates of the displaced lowering, its store policy included, cannot.
 _KV_ATTENTION_ROOT_LOWERING_KEYS = _CUTE_MXFP8_ROOT_LOWERING_KEYS | {
-    "cute_store_policy"
+    "cute_store_policy",
+    SCALAR_STORE_POLICY_KEY,
 }
 
 
@@ -1734,6 +1738,55 @@ def _normalize_paired_store_policy(
         )
     ):
         config["cute_store_policy"] = "default"
+
+
+def _normalize_cute_scalar_store_policy(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_scalar_store_policy`` (``scalar_store_policy``) is one of its
+    names, absent meaning ``default``.  It is no field of the flat search
+    layout: no search samples it, and the search space and config-spec
+    fingerprint of a kernel are what they were before the key existed.  A
+    config names it, and ``autotune_config_overrides`` lays it over every
+    candidate of a search.
+
+    It reads as ``default`` where it changes no store: the descriptor
+    policies on a target where their fixed descriptor is not validated
+    (``streaming`` needs none, as for ``cute_store_policy``), and every
+    policy in a kernel whose memory-op facts hold no store to a global
+    tensor, a kernel whose only memory operations are atomics among them
+    (the facts leave atomics out, so its list is empty).  A spec that no
+    kernel filled in (no ``kernel_grid_fact``, no memory-op facts) keeps
+    it.  Whether a store of a kernel with global stores renders as an
+    element store or in a packet depends on the config and the lane passes,
+    so a config whose stores all go in packets keeps the policy and renders
+    as the default: harmless, since no search samples it."""
+    key = SCALAR_STORE_POLICY_KEY
+    if key not in config:
+        return
+    value = config[key]
+    if value not in SCALAR_STORE_POLICIES:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key} must be one of {SCALAR_STORE_POLICIES!r}, got {value!r}"
+            )
+        config[key] = "default"
+        return
+    # The policy's name, whatever compared equal to it (a member of a
+    # ``StrEnum``): code generation renders the normalized value.
+    policy = SCALAR_STORE_POLICIES[SCALAR_STORE_POLICIES.index(value)]
+    facts = config_spec.memory_op_facts
+    # The analysis that records the facts records the grid as well.
+    filled = bool(facts) or config_spec.kernel_grid_fact is not None
+    if (
+        policy in SCALAR_DESCRIPTOR_POLICIES
+        and not config_spec.cute_l2_evict_last_store_policy_supported
+    ) or (
+        filled
+        and not any(fact.kind == "store" and fact.dtype is not None for fact in facts)
+    ):
+        policy = "default"
+    config[key] = policy
 
 
 def _normalize_cute_exact_div_form(
@@ -3260,6 +3313,42 @@ def _hold_proposed_capture_policy(
         )
         if was != now
     )
+
+
+# Options that a config may name and that no search proposes: no flat field
+# carries them, no compiler seed names them, and the configs a search decodes
+# leave them out.  ``cute_scalar_store_policy`` (``scalar_store_policy``) and
+# ``cute_narrow_load_hints``, whose hinted 2-byte load measured slower than
+# the plain one; ``Config`` says that the autotuner searches neither.
+UNSEARCHED_PROPOSAL_KEYS: tuple[str, ...] = (
+    SCALAR_STORE_POLICY_KEY,
+    "cute_narrow_load_hints",
+)
+
+
+def _hold_unsearched_options(
+    config: dict[str, object], overrides: Mapping[str, object]
+) -> tuple[str, ...]:
+    """Take out of ``config``, a proposal that reaches a search from outside
+    its flat fields (``ConfigSpec.search_proposal``: the configs of an LLM's
+    reply, which may name whatever normalization accepts), the options of
+    ``UNSEARCHED_PROPOSAL_KEYS`` that ``overrides``, the search's
+    ``autotune_config_overrides``, do not name, and name them.
+
+    A candidate the search decodes holds none of them, so a proposal is held
+    to the same: what is left is the config without the option, as the
+    search would have drawn it.  An option the overrides name stays as the
+    reply has it: the search layers the overrides over the proposal after
+    this hook (``ConfigGeneration.layer_overrides``), as over every
+    candidate."""
+    returned = tuple(
+        key
+        for key in UNSEARCHED_PROPOSAL_KEYS
+        if key in config and key not in overrides
+    )
+    for key in returned:
+        del config[key]
+    return returned
 
 
 def _hold_proposed_launch_release(
@@ -5710,6 +5799,7 @@ def normalize_knobs(
     _normalize_cute_pointwise_pid_type(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_async_load_pipeline(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_store_policy(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_scalar_store_policy(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_exact_div_form(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_bf16x2_recurrence(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_signed_bitfield_bf16(config_spec, config, fix_invalid=fix_invalid)
@@ -9485,6 +9575,7 @@ class CuteSearchSurface(BackendSearchSurface):
             )
             + _hold_proposed_capture_policy(config_spec, config, overrides)
             + _hold_proposed_launch_release(config_spec, config, overrides)
+            + _hold_unsearched_options(config, overrides)
         )
 
     def prepare_config_generation_overrides(

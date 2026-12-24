@@ -50,6 +50,17 @@ PACKET_FLUSH_HELPER_NAMES = (
     | frozenset(PACKET_FLUSH_STREAMING.values())
 )
 
+# ``cute_scalar_store_policy`` value -> the helper ``NAME(PTR, VALUE)`` that
+# stores one scalar as ``PTR.store(VALUE)`` does, with that cache policy
+# (``scalar_store_policy.lower_scalar_store_policy``).  Not packet flushes:
+# nothing that matches a flush (``match_packet_access``) knows them, and they
+# are written after every pass that reads a kernel's stores.
+SCALAR_STORE_BY_POLICY = {
+    "l2_evict_last": "_cute_store_scalar_l2_evict_last",
+    "l2_evict_first": "_cute_store_scalar_l2_evict_first",
+    "streaming": "_cute_store_scalar_streaming",
+}
+
 
 # The paired paged-attention body flushes no packet: it stores its outputs
 # itself, with operators of its own template
@@ -97,7 +108,12 @@ def streaming_store_rendered(source: str) -> bool:
     The packet helpers and the paired attention body use ``st.global.cs``,
     evict-first at L1 and L2. Ragged-K grouped GEMM sets an L2 evict-first
     priority on its TMA output copy inside ``PyCodeCache.load``. Scalar,
-    narrower packet and staged stores keep their default policy.
+    narrower packet and staged stores keep their default policy under
+    ``cute_store_policy``.  The streaming scalar stores of
+    ``cute_scalar_store_policy`` are not counted: no search samples that
+    key, and an LLM's proposals go without it unless the search's overrides
+    name it (``search_surface._hold_unsearched_options``), so the finalists
+    of a search all share its value.
 
     The autotuner's final selection asks this of a
     finalist's rendered source (``CuteBackend.finalist_preference``):

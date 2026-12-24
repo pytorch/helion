@@ -3582,6 +3582,7 @@ class CuteBackend(Backend):
         from .passes import launch_attributes
         from .passes import pdl
         from .passes.pipeline import run_kernel_def_passes
+        from .passes.pipeline import run_scalar_store_policy
         from .pdl_ops import validate_explicit_launch
         from .scalar_fragment_assertion import requires_assertion_owner
         from .smem_footprint import check_smem_budget
@@ -3647,6 +3648,9 @@ class CuteBackend(Backend):
                 raise exc.InvalidConfig(
                     "staged indexed rows require their exact final launch block"
                 )
+        # Last: every pass and installer above reads or writes plain
+        # ``.store`` statements (``run_scalar_store_policy``).
+        run_scalar_store_policy(fn_def, ctx)
         return statements
 
     def tensors_proven_disjoint(
@@ -4697,6 +4701,9 @@ class CuteBackend(Backend):
             "_cute_store_u32x4_l2_evict_last": "from helion._compiler.cute.l2_policy import store_u32x4_l2_evict_last as _cute_store_u32x4_l2_evict_last",
             "_cute_store_u16x8_streaming": "from helion._compiler.cute.l2_policy import store_u16x8_streaming as _cute_store_u16x8_streaming",
             "_cute_store_u32x4_streaming": "from helion._compiler.cute.l2_policy import store_u32x4_streaming as _cute_store_u32x4_streaming",
+            "_cute_store_scalar_l2_evict_last": "from helion._compiler.cute.l2_policy import store_scalar_l2_evict_last as _cute_store_scalar_l2_evict_last",
+            "_cute_store_scalar_l2_evict_first": "from helion._compiler.cute.l2_policy import store_scalar_l2_evict_first as _cute_store_scalar_l2_evict_first",
+            "_cute_store_scalar_streaming": "from helion._compiler.cute.l2_policy import store_scalar_streaming as _cute_store_scalar_streaming",
             "_cute_ctc_stg_u32x4": "from helion._compiler.cute.l2_policy import store_u32x4 as _cute_ctc_stg_u32x4",
             "_cute_ctc_ldg_u32": "from helion._compiler.cute.l2_policy import load_u32_evict_first as _cute_ctc_ldg_u32",
             "_cute_ctc_ldg_u32x2": "from helion._compiler.cute.l2_policy import load_u32x2_evict_first as _cute_ctc_ldg_u32x2",

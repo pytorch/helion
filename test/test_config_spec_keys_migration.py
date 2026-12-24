@@ -164,6 +164,7 @@ _BASE_VALID_KEYS = """
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
@@ -391,6 +392,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
@@ -542,6 +544,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
@@ -697,6 +700,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit

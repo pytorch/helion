@@ -1986,21 +1986,54 @@ def _select_native_warp_reductions(s: _KernelDefState) -> None:
     s.definition.body = select_native_warp_reductions(s.definition.body)
 
 
+def _global_tensor_names(s: _KernelDefState) -> frozenset[str]:
+    """The renamed tensor parameters: the global store targets (shared and
+    register pointers are not)."""
+    variable_renames = s.ctx.rename_groups
+    return frozenset(
+        variable_renames.get(argument.name, argument.name)
+        for argument in s.param_args
+        if isinstance(argument, TensorArg)
+        and not isinstance(argument, TensorDescriptorArg)
+    )
+
+
 def _lower_packet_store_policy(s: _KernelDefState) -> None:
     from ..packet_store_policy import lower_packet_store_policy
 
-    variable_renames = s.ctx.rename_groups
     s.definition.body = lower_packet_store_policy(
         s.definition.body,
         policy=s.ctx.config.cute_store_policy,
-        # Shared and register pointers are not global store targets.
-        global_tensor_names=frozenset(
-            variable_renames.get(argument.name, argument.name)
-            for argument in s.param_args
-            if isinstance(argument, TensorArg)
-            and not isinstance(argument, TensorDescriptorArg)
-        ),
+        global_tensor_names=_global_tensor_names(s),
         target_device_capability=s.ctx.target_device_capability,
+        cuda_version=torch.version.cuda,
+    )
+
+
+def run_scalar_store_policy(
+    definition: ast.FunctionDef, ctx: DeviceBodyContext
+) -> None:
+    """``cute_scalar_store_policy`` over the finished kernel, in place.
+
+    ``CuteBackend.finalize_kernel_def`` calls this after
+    ``KERNEL_DEF_PASSES`` and the installers that follow them, so after
+    every step that recognizes a plain ``.store`` statement or rewrites
+    one (``pair_lane_math``, ``stage_cta_loads`` / ``stage_cta_stores``,
+    ``guard_lanes``, the element-load passes, and the cooperative row
+    normalization, early indexed input, selection hand-off and spare-row
+    prefetch installers): none of them sees a policy helper in a store's
+    place.  ``default`` changes nothing."""
+    policy = ctx.device_function.config.cute_scalar_store_policy
+    if policy == "default":
+        return
+    from ..scalar_store_policy import lower_scalar_store_policy
+
+    state = _KernelDefState(definition, [], ctx)
+    definition.body = lower_scalar_store_policy(
+        definition.body,
+        policy=policy,
+        global_tensor_names=_global_tensor_names(state),
+        target_device_capability=state.ctx.target_device_capability,
         cuda_version=torch.version.cuda,
     )
 
