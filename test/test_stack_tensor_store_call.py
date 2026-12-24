@@ -462,6 +462,32 @@ def test_such_a_kernel_is_refused_where_the_graph_is_made_functional(
     torch._dynamo.reset()
 
 
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+def test_refuse_resultless_unrecorded_container_store() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def write(items, src):
+        dst = items[0]
+        off = src.storage_offset()
+        for t in hl.tile(4, block_size=4):
+            dst[t] = src[t] + off + 1
+
+    def step(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        write((dst,), src)
+        return dst.clone()
+
+    args = (torch.zeros(4), torch.arange(4.0))
+    with (
+        cpu_render_target(),
+        pytest.raises(
+            BackendCompilerFailed, match="cannot preserve a write to a container"
+        ),
+    ):
+        torch.compile(step, backend="aot_eager", fullgraph=True)(*args)
+
+
 def _the_calls_a_functional_graph_keeps(
     step: object, args: tuple[object, ...]
 ) -> list[str]:
@@ -751,6 +777,331 @@ def test_native_direct_keyword_store_and_atomic_effects() -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     _check_direct_keyword_writes(DEVICE, "inductor")
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _container_fill(arg: tuple[torch.Tensor]):
+    dst = arg[0]
+    for t in hl.tile(dst.numel(), block_size=4):
+        dst[t] = 1.0
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _container_update(arg):
+    src, dims, outputs = arg
+    assert dims[0] == src.size(0)
+    dst = outputs["dst"][0]
+    for t in hl.tile(src.size(0), block_size=4):
+        hl.store(tensor=dst, index=[t], value=src[t] + 1.0)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _container_result(src, outputs, fresh: hl.constexpr):
+    dst = outputs[0]
+    other = torch.empty_like(src)
+    for t in hl.tile(src.size(0), block_size=4):
+        dst[t] = src[t] + 1.0
+        other[t] = src[t] + 2.0
+    return other if fresh else dst
+
+
+def _check_container_writes(device: str, backend: str) -> None:
+    def fill(out):
+        _container_fill((out,))
+        return out.clone()
+
+    def update(src, out):
+        _container_update((src, [4], {"dst": [out]}))
+        return out.clone()
+
+    def drop(src, out):
+        _container_result(src, [out], True)
+        return out.clone()
+
+    def keep(src, out):
+        return _container_result(src, [out], False)
+
+    # These kernels declare static_shapes=True. The strided output
+    # and later aliasing calls can trigger automatic stride dynamism.
+    for fn in (fill, update, drop, keep):
+        remove_from_cache(fn)
+    src = torch.arange(4, dtype=torch.float32, device=device)
+    dst = torch.zeros_like(src)
+    got = torch.compile(fill, backend=backend, fullgraph=True, dynamic=False)(dst)
+    torch.testing.assert_close(got, torch.ones_like(src))
+    torch.testing.assert_close(dst, got)
+
+    run = torch.compile(update, backend=backend, fullgraph=True, dynamic=False)
+    backing = torch.full((8,), -5.0, device=device)
+    view = backing[::2]
+    torch.testing.assert_close(run(src, view), src + 1)
+    torch.testing.assert_close(view, src + 1)
+    torch.testing.assert_close(backing[1::2], torch.full_like(src, -5))
+    repeated = src.clone()
+    torch.testing.assert_close(run(repeated, repeated), src + 1)
+    torch.testing.assert_close(repeated, src + 1)
+    overlap = torch.arange(5, dtype=src.dtype, device=device)
+    before = overlap.clone()
+    with pytest.raises(RuntimeError, match="storage|overlap"):
+        run(overlap[:-1], overlap[1:])
+    torch.testing.assert_close(overlap, before)
+
+    torch.testing.assert_close(
+        torch.compile(drop, backend=backend, fullgraph=True, dynamic=False)(src, dst),
+        src + 1,
+    )
+    torch.testing.assert_close(dst, src + 1)
+    dst.zero_()
+    assert (
+        torch.compile(keep, backend=backend, fullgraph=True, dynamic=False)(src, dst)
+        is dst
+    )
+    torch.testing.assert_close(dst, src + 1)
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+def test_container_writes_reach_aot(monkeypatch) -> None:
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        x = torch.ones(4)
+        assert infer_output_spec(_container_fill, ((x,),))["mutated_inputs"] == [
+            "arg.0"
+        ]
+        spec = infer_output_spec(_container_update, ((x, [4], {"dst": [x.clone()]}),))
+        assert spec["mutated_inputs"] == ["arg.2"]
+        _check_container_writes("cpu", "aot_eager")
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+def test_container_write_with_layout_observation(monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def write(items, method: hl.constexpr):
+        dst = items[0]
+        for t in hl.tile(dst.numel(), block_size=4):
+            if method == "attribute":
+                dst[t] = dst.stride(0)
+            elif method == "getattr":
+                dst[t] = getattr(dst, "stride")(0)  # noqa: B009
+            else:
+                dst[t] = torch.ops.aten.sym_stride.int(dst, 0)
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def snapshot(items):
+        dst = items[0]
+        before = dst.contiguous()
+        for t in hl.tile(dst.numel(), block_size=4):
+            dst[t] = 1.0
+        return before.clone()
+
+    def run(dst, method):
+        write((dst,), method)
+        return dst.clone()
+
+    def take_snapshot(dst):
+        return snapshot((dst,))
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        call = torch.compile(run, backend="aot_eager", fullgraph=True)
+        for method in ("attribute", "getattr", "aten"):
+            backing = torch.zeros(8)
+            got = call(backing[::2], method)
+            torch.testing.assert_close(got, torch.full((4,), 2.0))
+            torch.testing.assert_close(backing[::2], got)
+            assert torch.count_nonzero(backing[1::2]) == 0
+        dst = torch.zeros(8)[::2]
+        got = torch.compile(take_snapshot, backend="aot_eager", fullgraph=True)(dst)
+        torch.testing.assert_close(got, torch.zeros(4))
+        torch.testing.assert_close(dst, torch.ones(4))
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+def test_container_write_preserves_returned_input_identity(monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def read_only(items):
+        src, dst = items
+        for t in hl.tile(src.numel(), block_size=4):
+            dst[t] = src[t]
+        return src
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def selected(src, items, fresh: bool, dims=[4]):  # noqa: B006
+        dst = items[0]
+        other = torch.empty_like(src)
+        for t in hl.tile(src.numel(), block_size=4):
+            dst[t] = src[t] + 1.0
+            other[t] = src[t] + 2.0
+        return other if fresh else dst
+
+    def keep(src, dst):
+        return read_only((src, dst))
+
+    def select(src, dst):
+        return selected(src, [dst], False)
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        expanded = torch.ones(1).expand(4)
+        out = torch.zeros(4)
+        assert (
+            torch.compile(keep, backend="aot_eager", fullgraph=True)(expanded, out)
+            is expanded
+        )
+        torch.testing.assert_close(out, expanded)
+        src = torch.arange(4.0)
+        assert (
+            torch.compile(select, backend="aot_eager", fullgraph=True)(src, out) is out
+        )
+        torch.testing.assert_close(out, src + 1)
+
+
+_absolute_view = torch.as_strided
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires HOP functionalization"
+)
+def test_container_fallback_preserves_live_writes(monkeypatch) -> None:
+    held = torch.ones(4)
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def write(items, src=held):
+        dst = items[0]
+        for t in hl.tile(dst.numel(), block_size=4):
+            dst[t] = src[t] + 1
+        return dst
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def snapshot(items):
+        dst = items[0]
+        before = _absolute_view(dst, (1,), (1,), 0).clone()
+        for t in hl.tile(dst.numel(), block_size=4):
+            dst[t] = 1.0
+        return before
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scatter(items, src):
+        dst = items[0]
+        before = dst.as_strided_scatter(src, (1,), (1,), 0).clone()
+        for t in hl.tile(dst.numel(), block_size=4):
+            dst[t] = 1.0
+        return before
+
+    def spread(dst, src):
+        return scatter((dst,), src)
+
+    def defaulted(dst):
+        return write((dst,))
+
+    def take(dst):
+        return snapshot((dst,))
+
+    use_triton_cpu_interpreter(monkeypatch)
+    with cpu_render_target():
+        dst = torch.zeros(4)
+        actual = torch.compile(defaulted, backend="aot_eager", fullgraph=True)(dst)
+        torch.testing.assert_close(actual, torch.full_like(dst, 2))
+        torch.testing.assert_close(dst, actual)
+        backing = torch.arange(5.0)
+        actual = torch.compile(take, backend="aot_eager", fullgraph=True)(backing[1:])
+        torch.testing.assert_close(actual, torch.zeros(1))
+        torch.testing.assert_close(backing[1:], torch.ones(4))
+        backing = torch.arange(5.0)
+        actual = torch.compile(spread, backend="aot_eager", fullgraph=True)(
+            backing[1:], torch.tensor([9.0])
+        )
+        torch.testing.assert_close(actual, torch.arange(1.0, 5.0))
+        torch.testing.assert_close(backing[1:], torch.ones(4))
+
+
+@skipUnlessBackends(["triton"])
+def test_container_capture_unproven_effects() -> None:
+    held = torch.zeros(4)
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def update(items, src=held):
+        dst = items[0]
+        for t in hl.tile(dst.numel(), block_size=4):
+            dst[t] = 1.0
+        return src.clone()
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def host_write(items):
+        src = items[0][0]
+        src.zero_()
+        out = torch.empty_like(src)
+        for t in hl.tile(out.numel(), block_size=4):
+            out[t] = 1.0
+        return out
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def host_assignment(items):
+        src = items[0][0]
+        src[0] = 7.0
+        out = torch.empty_like(src)
+        for t in hl.tile(src.numel(), block_size=4):
+            out[t] = 1.0
+        return out
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def offset_selects_dtype(items):
+        src = items[0][0]
+        a = torch.empty_like(src)
+        b = torch.empty_like(src, dtype=torch.int32)
+        for t in hl.tile(src.numel(), block_size=4):
+            a[t] = src[t] + 1
+            b[t] = src[t].int() + 2
+        return a, (a if src.storage_offset() == 0 else b)
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def return_default(items, fallback=(held,)):
+        x = items[0]
+        dst = torch.empty_like(x)
+        for t in hl.tile(x.numel(), block_size=4):
+            dst[t] = x[t] + 1
+        return fallback[0]
+
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def unmodeled(items):
+        x = items[0][0]
+        dst = torch.empty_like(x)
+        off = x.storage_offset()
+        for t in hl.tile(x.numel(), block_size=4):
+            dst[t] = x[t] + off + 1
+        return dst, x
+
+    with cpu_render_target():
+        # A default argument is not among the operands that can be guarded.
+        spec = infer_output_spec(update, ((held,), held), supplied={"items"})
+        assert spec["mutated_inputs"] == []
+        spec = infer_output_spec(
+            return_default, ((held.clone(),), (held,)), supplied={"items"}
+        )
+        assert spec["direct_aliases"] == {}
+        for kernel in (host_write, host_assignment, unmodeled, offset_selects_dtype):
+            with pytest.raises(RuntimeError, match="unproven destination"):
+                infer_output_spec(kernel, (([torch.arange(5.0)[1:]],),))
+
+
+@pytest.mark.cuda
+@skipIfTileIR("stock Inductor requires KernelMetadata.shared on the TileIR fork")
+@pytest.mark.skipif(
+    not _a_backend_is_handed_the_call(), reason="requires native Helion HOP lowering"
+)
+def test_container_writes_reach_inductor() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    _check_container_writes(DEVICE, "inductor")
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
