@@ -432,6 +432,59 @@ def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
     assert select(x, weight, 1e-6) is None
 
 
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_route_mask_tables() -> None:
+    name = "mask_padded_routes_cute"
+    entry = _import_pretuned_kernel_module(name)
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    forward = table.autotune_mask_padded_routes_cute
+    backward = table.autotune_mask_route_grad_cute
+
+    def sample(*shape: int, dtype: torch.dtype) -> SimpleNamespace:
+        return SimpleNamespace(
+            dtype=dtype,
+            device=torch.device("cuda:0"),
+            is_cuda=True,
+            shape=shape,
+            ndim=len(shape),
+            size=shape.__getitem__,
+            data_ptr=lambda: 4096,
+            is_contiguous=lambda: True,
+        )
+
+    mask = sample(entry.TOKENS, dtype=torch.bool)
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        for width in (*entry.ROUTES, 7):
+            ids = sample(entry.TOKENS, width, dtype=torch.int64)
+            scores = sample(entry.TOKENS, width, dtype=torch.float32)
+            assert bool(forward(ids, scores, mask)) == (width in entry.ROUTES)
+            assert bool(backward(scores, mask)) == (width in entry.ROUTES)
+        ids = sample(entry.TOKENS, 8, dtype=torch.int64)
+        scores = sample(entry.TOKENS, 8, dtype=torch.float32)
+        for change in (
+            {"dtype": torch.bfloat16},
+            {"is_contiguous": lambda: False},
+            {"data_ptr": lambda: 4112},
+        ):
+            other = SimpleNamespace(**(vars(scores) | change))
+            assert forward(ids, other, mask) is None
+            assert backward(other, mask) is None
+        assert forward(sample(entry.TOKENS, 6, dtype=torch.int64), scores, mask) is None
+        bad_ids = SimpleNamespace(**(vars(ids) | {"data_ptr": lambda: 4112}))
+        assert forward(bad_ids, scores, mask) is None
+        short = sample(4096, 8, dtype=torch.float32)
+        assert backward(short, sample(4096, dtype=torch.bool)) is None
+        bad_mask = SimpleNamespace(**(vars(mask) | {"data_ptr": lambda: 4112}))
+        assert forward(ids, scores, bad_mask) is None
+        assert backward(scores, bad_mask) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
+        assert forward(ids, scores, mask) is None
+        assert backward(scores, mask) is None
+
+
 _ROW_REDUCTIONS = {
     "row_amax_cute": ((16384, 3072), torch.float32),
     "vector_norm_cute": ((8192, 4096), torch.float32),
@@ -3543,6 +3596,45 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_route_mask_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        name = "mask_padded_routes_cute"
+        entry = _import_pretuned_kernel_module(name)
+        table = _import_pretuned_heuristic(name, "sm103")
+        for width in entry.ROUTES:
+            ids, scores, padding = entry.inputs(width)
+            ids[0, 0] = 2**42 + 7
+            padding[:2] = False
+            padding[2:4] = True
+            scores[:4, :2] = torch.tensor([-0.0, float("nan")], device=DEVICE)
+            expected_ids, expected_scores = entry.reference(ids, scores, padding)
+            actual_ids, actual_scores = entry.mask_padded_routes_cute(
+                ids, scores, padding
+            )
+            actual_grad = entry.mask_route_grad_cute(scores, padding)
+            self.assertTrue(torch.equal(actual_ids, expected_ids))
+            for actual in (actual_scores, actual_grad):
+                self.assertTrue(
+                    torch.equal(
+                        actual.view(torch.uint8), expected_scores.view(torch.uint8)
+                    )
+                )
+            for kernel, args in (
+                (entry.mask_padded_routes_cute, (ids, scores, padding)),
+                (entry.mask_route_grad_cute, (scores, padding)),
+            ):
+                key = kernel.fn.__name__
+                selected = getattr(table, f"autotune_{key}")(*args)
+                self.assertTrue(selected)
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(
+                        helion.Config.from_dict(selected)
+                    ),
+                )
 
     @onlyBackends(["cute"])
     def test_row_reduction_presets(self) -> None:
