@@ -346,6 +346,27 @@ def _lse_widened_strip128_gpu(
 
 
 @pytest.mark.cuda
+@pytest.mark.parametrize("m,n", [(144, 512), (16, 384)])
+def test_staged_partial_m_search_gpu(m: int, n: int) -> None:
+    _requires_sm100()
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    x = torch.randn((m, 256), dtype=torch.bfloat16, device=device) * 0.25
+    wt = (torch.randn((n, 256), dtype=x.dtype, device=device) * 0.25).mT
+    bound = _lse_widened_strip128_gpu.bind((x, wt))
+    generation = bound.config_spec.create_config_generation()
+    _, seed = generation.seed_flat_config_pairs()[0]
+    logits, pmax, psum = bound.compile_config(seed)(x, wt)
+    acc = x.float() @ wt.float()
+    strips = acc.reshape(m, n // 128, 128)
+    hi = strips.amax(2)
+    total = (strips - hi[:, :, None]).exp().sum(2)
+    torch.testing.assert_close(logits, acc.to(x.dtype), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pmax, hi, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(psum, total, atol=2e-1, rtol=2e-2)
+
+
+@pytest.mark.cuda
 def test_tiled_paired_nvfp4_and_widened_lse_ce_gpu() -> None:
     """Blackwell 2-CTA BM=256xBN=256 GPU parity for tiled paired even/odd
     NVFP4 (bias + GELU) and per_strip_128 widened online-LSE (BN=128->256)."""

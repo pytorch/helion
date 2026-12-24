@@ -16,6 +16,52 @@ import helion.language as hl
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.mark.parametrize("m,n", [(16, 512), (64, 384), (128, 512), (144, 384)])
+def test_staged_search_on_partial_m_tiles(m: int, n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((m, 256), dtype=torch.bfloat16)
+        w = torch.empty((n, 256), dtype=x.dtype).mT
+        stats = torch.empty((m, n // 128))
+        bound = _lse_per_strip128_overalloc_cpu._bind_isolated(
+            (x, w, stats, torch.empty_like(stats))
+        )
+        spec = bound.config_spec
+        # N=512 admits widening across two 128-column strips. N=384
+        # exercises the same epilogue without tile-factor widening.
+        assert spec.tcgen05.staged_epilogue
+        assert (spec.tcgen05.tile_factor is not None) == (n == 512)
+        # An untuned one-CTA 64-row tile gives each row to two lanes.
+        # The staged epilogue needs one owner per row, even with M < 128.
+        default = spec.default_config()
+        assert default.block_sizes[0] >= 128
+        assert "tcgen05_acc_pipeline" in bound.to_code(default)
+        generation = spec.create_config_generation()
+        # A saved seed without a persistence model is projected before
+        # validation. Reject an empty tile without taking M % 0 or K % 0.
+        for blocks in ([0, 64], [128, 0]):
+            invalid = helion.Config(block_sizes=blocks, pid_type="persistent_blocked")
+            assert generation.transfer_seed(invalid) is None
+        _, seed = generation.seed_flat_config_pairs()[0]
+        sample = helion.Config.from_dict(
+            dict(
+                seed.config,
+                pid_type="persistent_blocked",
+                tcgen05_persistence_model="static_persistent",
+            )
+        )
+        pair = generation.transfer_seed(sample)
+        assert pair is not None and pair[1] == seed
+        assert bound.env.backend.autotune_config_is_viable(spec, seed)
+        code = bound.to_code(seed)
+        assert "tcgen05_acc_pipeline" in code
+        assert "_helion_tcgen05_persistent_total_tiles" not in code
+        if m == 128:
+            assert seed.config["pid_type"] == "persistent_blocked"
+        else:
+            assert seed.config["pid_type"] == "flat"
+            assert seed.config["tcgen05_persistence_model"] == "non_persistent"
+
+
 @pytest.mark.parametrize("mode", ["per_strip_128", "head_pair"])
 def test_warp_pair_must_not_combine_different_strips(mode: str) -> None:
     with gb300_target(), forbid_cuda_work():
