@@ -617,6 +617,7 @@ def _(
     from ..runtime.ref_mode import device_load
     from ..runtime.ref_mode import enclosed_slice_indices
     from ..runtime.ref_mode import positional_index
+    from ..runtime.ref_mode import record_tile_load
     from ..runtime.ref_mode import slice_indices
     from ..runtime.ref_mode import with_new_axes
     from ..runtime.ref_mode import without_new_axes
@@ -624,6 +625,7 @@ def _(
     from ..runtime.ref_mode import zero_dim_indices_under_a_mask
     from .ref_tile import RefTile
 
+    original_index = index
     index = list(index)
     # A 0-d index tensor beside tiles, slices and integers is the integer it
     # holds, ahead of the layout of the index tensors: it takes no dim.
@@ -651,10 +653,11 @@ def _(
         # Several index tensors broadcast or form a Cartesian product
         indices = _ref_layout_indices(tensor, index, indices)
         # Integer and slice indices give a view.
-        return device_load(
+        value = device_load(
             # pyrefly: ignore [bad-argument-type, bad-index]
             with_new_axes(tensor[tuple(indices)], new_axes)
         )
+        return record_tile_load(value, original_index)
 
     extra_mask = without_new_axes(extra_mask, new_axes, rank)
     # A mask with dims of one element ahead of the loaded elements' is taken
@@ -753,7 +756,8 @@ def _(
                 in_bounds = in_bounds.unsqueeze(0)
             valid_mask = valid_mask & in_bounds
 
-    return with_new_axes(torch.where(valid_mask, values, result), new_axes)
+    value = with_new_axes(torch.where(valid_mask, values, result), new_axes)
+    return record_tile_load(value, original_index)
 
 
 @has_side_effect

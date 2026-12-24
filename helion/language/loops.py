@@ -588,6 +588,7 @@ def _(
             bs_list = bs_list * len(begin_list)
 
     # Build tile ranges for each dimension
+    has_tail = False
     dim_ranges: list[list[tuple[int, int, int, int, int]]] = []
     for b, e, bs in zip(begin_list, end_list, bs_list, strict=True):
         b_int, e_int = _to_int(b), _to_int(e)
@@ -599,6 +600,7 @@ def _(
             return
         bs_int = _to_int(bs) if bs is not None else (e_int - b_int)
         assert bs_int is not None
+        has_tail |= bs_int > 0 and (e_int - b_int) % bs_int != 0
         dim_ranges.append(
             [
                 (s, min(s + bs_int, e_int), bs_int, b_int, e_int)
@@ -609,16 +611,34 @@ def _(
     if not dim_ranges:
         return
 
-    for combo in _ref_device_loop(itertools.product(*dim_ranges)):
+    for combo in _ref_device_loop(itertools.product(*dim_ranges), has_tail=has_tail):
         tiles = list(starmap(RefTile, combo))
-        yield tiles[0] if scalar_input else tuple(tiles)
+        item = tiles[0] if scalar_input else tuple(tiles)
+        if len(tiles) == 1 and has_tail and combo[0][1] - combo[0][0] == 1:
+            from ..runtime.ref_mode import RefModeContext
+            from ..runtime.ref_mode import _VectorTail
+
+            mode = RefModeContext.current().func_mode
+            mode.vector_tails.append(_VectorTail(tiles[0]))
+            try:
+                yield item
+            finally:
+                mode.vector_tails.pop()
+        else:
+            yield item
 
 
-def _ref_device_loop(iterable: Iterable[_T]) -> Iterator[_T]:
+def _ref_device_loop(iterable: Iterable[_T], *, has_tail: bool = False) -> Iterator[_T]:
     """Iterate a device loop in ref mode, counting it as enclosing the body."""
     from ..runtime.ref_mode import RefModeContext
 
     context = RefModeContext.current()
+    if has_tail:
+        context.has_partial_tile = True
+        if context.used_unsigned_fallback:
+            raise NotImplementedError(
+                "Reference-mode unsigned arithmetic fallback does not support partial tiles"
+            )
     context.device_loop_depth += 1
     try:
         yield from iterable

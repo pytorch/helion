@@ -1038,6 +1038,547 @@ def _atomic_xchg_through_a_gathered_row(
 @onlyBackends(["triton", "cute"])
 class TestRefEagerMisc(TestCase):
     @pytest.mark.cpu_only
+    def test_narrow_integer_indices_are_offsets(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def access(x: torch.Tensor, offsets: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            read = torch.zeros_like(x)
+            written = torch.zeros_like(x)
+            masked = torch.zeros_like(x)
+            loaded = torch.zeros_like(x)
+            added = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0), block_size=8):
+                idx = offsets[tile]
+                read[tile] = x[idx]
+                written[idx] = x[tile]
+                keep = tile.index % 2 == 0
+                values = hl.load(x, [idx], extra_mask=keep)
+                loaded[tile] = values
+                hl.store(masked, [idx], values + 1, extra_mask=keep)
+                hl.atomic_add(added, [idx], x[tile])
+            return read, written, loaded, masked, added
+
+        x = torch.arange(13, dtype=torch.int32) + 5
+        reverse = x.flip(0)
+        loaded = torch.zeros_like(x)
+        loaded[::2] = reverse[::2]
+        masked = torch.zeros_like(x)
+        masked[::2] = x[::2] + 1
+        for dtype in (
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+        ):
+            with self.subTest(dtype=dtype):
+                offsets = torch.arange(12, -1, -1).to(dtype)
+                torch.testing.assert_close(
+                    access(x, offsets), (reverse, reverse, loaded, masked, reverse)
+                )
+
+    @pytest.mark.cpu_only
+    def test_narrow_scalar_index_and_mixed_dtypes(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(
+            x: torch.Tensor, col: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            result = torch.zeros_like(x)
+            row = torch.zeros_like(x[0])
+            for tile in hl.tile(x.size(0), block_size=4):
+                idx = tile.index.to(torch.uint8)
+                result[idx, col] = hl.load(x, [idx, col])
+                hl.store(row, [tile], hl.load(x, [tile, col[0]]))
+            return result, row
+
+        x = torch.arange(16).reshape(4, 4)
+        col = torch.tensor([2, 1, 3, 0], dtype=torch.int16)
+        torch.testing.assert_close(read(x, col), (x, x[:, 2]))
+
+    @pytest.mark.cpu_only
+    def test_scalar_beside_masked_index_vector_takes_no_axis(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, rows, cols):
+            result = torch.zeros_like(x)
+            sums = torch.zeros(1, dtype=x.dtype)
+            for tile in hl.tile(4, block_size=4):
+                idx = rows[tile]
+                mask = tile.index >= 0
+                values = hl.load(x, [idx, cols[0]], extra_mask=mask)
+                sums[0] = values.sum()
+                hl.store(result, [idx, cols[0]], values, extra_mask=mask)
+            return sums, result
+
+        x = torch.arange(8.0).reshape(4, 2)
+        expected = torch.zeros_like(x)
+        expected[:, 1] = x[:, 1]
+        for dtype in (torch.int16, torch.int32, torch.uint64):
+            rows = torch.arange(4).to(dtype)
+            cols = torch.tensor([1], dtype=dtype)
+            torch.testing.assert_close(
+                read(x, rows, cols), (torch.tensor([16.0]), expected)
+            )
+
+    @pytest.mark.cpu_only
+    def test_parameter_index_uses_integer_offsets(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, row):
+            out = torch.empty_like(x[0])
+            for tile in hl.tile(4, block_size=4):
+                out[tile] = x[row, tile]
+            return out
+
+        x = torch.arange(8).reshape(2, 4)
+        row = torch.nn.Parameter(
+            torch.tensor(1, dtype=torch.uint8), requires_grad=False
+        )
+        torch.testing.assert_close(read(x, row), x[1])
+
+    @pytest.mark.cpu_only
+    def test_narrow_indices_do_not_enable_ambiguous_stores(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def store(out, rows, cols, scalar: hl.constexpr):
+            for tile in hl.tile(4, block_size=4):
+                c = cols[tile]
+                if scalar:
+                    hl.store(out, [c, c, rows[0]], 3.0)
+                else:
+                    out[c[:, None], :, c[:, None]] = 5.0
+
+        cols = torch.arange(4, dtype=torch.int16)
+        for scalar in (True, False):
+            out = torch.zeros(4, 4, 4)
+            with self.assertRaises(IndexError):
+                store(out, cols, cols, scalar)
+            self.assertEqual(out.count_nonzero().item(), 0)
+
+    @pytest.mark.cpu_only
+    def test_adjacent_narrow_broadcast_indices(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, rows, cols):
+            plain = torch.zeros_like(x)
+            called = torch.zeros_like(x)
+            for i, j in hl.tile(x.shape, block_size=[4, 4]):
+                r, c = rows[i][:, None], cols[j][None, :]
+                plain[i, j] = x[r, c]
+                called[i, j] = hl.load(x, [r, c])
+            return plain, called
+
+        x = torch.arange(16).reshape(4, 4)
+        reverse = torch.arange(3, -1, -1, dtype=torch.int16)
+        expected = x.flip((0, 1))
+        torch.testing.assert_close(read(x, reverse, reverse), (expected, expected))
+
+    @pytest.mark.cpu_only
+    def test_masked_scalar_missing_or_past_int64(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, rows, col):
+            dims = torch.zeros(2, dtype=torch.long)
+            out = torch.zeros_like(x)
+            for tile in hl.tile(4, block_size=4):
+                mask = tile.index >= 0
+                values = hl.load(x, [rows[tile], col], extra_mask=mask)
+                dims[0] = values.numel()
+                dims[1] = values.count_nonzero()
+                hl.store(out, [rows[tile], col], values + 1, extra_mask=mask)
+            return dims, out
+
+        rows = torch.arange(4, dtype=torch.int16)
+        for cols, index in ((0, 0), (2, -1)):
+            x = torch.ones(4, cols)
+            col = torch.tensor(index).to(torch.uint64)
+            dims, out = read(x, rows, col)
+            self.assertEqual(dims.tolist(), [4, 0])
+            self.assertEqual(out.count_nonzero().item(), 0)
+
+    @pytest.mark.cpu_only
+    def test_parameter_index_beside_two_vectors_pairs(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(out, cols, row):
+            for tile in hl.tile(4, block_size=4):
+                idx = cols[tile]
+                out[idx, idx, row] = 3.0
+            return out
+
+        cols = torch.arange(4, dtype=torch.int32)
+        row = torch.nn.Parameter(
+            torch.tensor(1, dtype=torch.int32), requires_grad=False
+        )
+        actual = write(torch.zeros(4, 4, 2), cols, row)
+        torch.testing.assert_close(actual[:, :, 1], 3 * torch.eye(4))
+        self.assertEqual(actual[:, :, 0].count_nonzero().item(), 0)
+
+    @pytest.mark.cpu_only
+    def test_parameter_does_not_hide_an_ambiguous_store(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def write(out, row):
+            for tile in hl.tile(4, block_size=4):
+                c = tile.index
+                hl.store(out, [None, row, c, c], 3.0)
+
+        row = torch.nn.Parameter(
+            torch.tensor(1, dtype=torch.int32), requires_grad=False
+        )
+        with self.assertRaises(IndexError):
+            write(torch.zeros(2, 4, 4), row)
+
+    @pytest.mark.cpu_only
+    def test_scalar_and_vectors_in_a_broadcast_group(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, rows):
+            out = torch.empty(4, 4, dtype=x.dtype)
+            for tile in hl.tile(4, block_size=4):
+                c = rows[tile]
+                out[tile, :] = x[c[:, None], c, c, rows[1]]
+            return out
+
+        x = torch.arange(256).reshape(4, 4, 4, 4)
+        rows = torch.arange(4)
+        torch.testing.assert_close(
+            read(x, rows.short()), x[rows[:, None], rows, rows, 1]
+        )
+
+    @pytest.mark.cpu_only
+    def test_unsigned_fallback_keeps_partial_accumulator_errors(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def total(x, keyword: hl.constexpr):
+            out = torch.empty(2)
+            block = hl.register_block_size(4, 4)
+            for m in hl.tile(2, block_size=2):
+                acc = hl.zeros([m, block], dtype=x.dtype)
+                for n in hl.tile(6, block_size=block):
+                    if keyword:
+                        acc = torch.add(input=acc, other=x[m, n])
+                    else:
+                        acc = acc + x[m, n]
+                out[m] = acc.float().sum(-1)
+            return out
+
+        # Clipping the accumulator would silently lose two elements.
+        with self.assertRaises(RuntimeError):
+            total(torch.ones(2, 6), True)
+        try:
+            result = total(torch.ones(2, 6, dtype=torch.uint32), False)
+        except RuntimeError:
+            return
+        torch.testing.assert_close(result, torch.full((2,), 6.0))
+
+    @pytest.mark.cpu_only
+    def test_unsigned_floor_division_and_remainder(self) -> None:
+        def extract(x):
+            out = torch.empty(8, 8, dtype=torch.int64)
+            for t in hl.tile(8, block_size=8):
+                lane = hl.arange(t.block_size)
+                values = x[t]
+                out[0, t] = (lane // 2).long()
+                out[1, t] = (values % 7).long()
+                out[2, t] = (values // -1).long()
+                out[3, t] = (values % -1).long()
+                before = values
+                values //= 3
+                out[4, t] = before.long()
+                out[5, t] = torch.div(lane, 2, rounding_mode="floor").long()
+                out[6, t] = torch.divide(values, 5, rounding_mode="trunc").long()
+                values.div_(2, rounding_mode="floor")
+                out[7, t] = before.long()
+            return out
+
+        for dtype in (torch.uint16, torch.uint32):
+            limit = torch.iinfo(dtype).max
+            x = torch.tensor([0, 1, 2, 3, limit, limit - 1, limit // 2, limit // 2 + 1])
+            kernel = helion.kernel(
+                extract,
+                static_shapes=True,
+                ref_mode=helion.RefMode.EAGER,
+                index_dtype=dtype,
+            )
+            expected = torch.stack(
+                (
+                    torch.arange(8) // 2,
+                    x % 7,
+                    x // limit,
+                    x % limit,
+                    x // 3,
+                    torch.arange(8) // 2,
+                    x // 15,
+                    x // 6,
+                )
+            )
+            torch.testing.assert_close(kernel(x.to(dtype)), expected)
+
+    @pytest.mark.cpu_only
+    def test_uint64_division_full_range(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def extract(x, y):
+            for _ in hl.grid(1):
+                q = torch.div(input=x, other=y, rounding_mode="trunc")
+                via_alias = torch.div(x1=x, x2=y, rounding_mode="floor")
+                r = torch.remainder(x, other=y)
+                scalar = (x // -1, x % 7, -1 // y, -1 % y)
+                alias = x
+                x //= y
+            return q, r, *scalar, alias, via_alias
+
+        high = 1 << 63
+        top = 2 * high - 1
+        a = [0, 1, high - 1, high, high + 1, top, top, top]
+        b = [1, 2, high, high - 1, high, top, high - 1, 3]
+        x = torch.tensor(a, dtype=torch.uint64)
+        y = torch.tensor(b, dtype=torch.uint64)
+        with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
+            extract(x, torch.zeros_like(y))
+        results = extract(x, y)
+        q = [u // v for u, v in zip(a, b, strict=True)]
+        self.assertEqual(
+            [t.tolist() for t in results],
+            [
+                q,
+                [u % v for u, v in zip(a, b, strict=True)],
+                [u // top for u in a],
+                [u % 7 for u in a],
+                [top // v for v in b],
+                [top % v for v in b],
+                q,
+                q,
+            ],
+        )
+
+    @pytest.mark.cpu_only
+    def test_unsigned_fallback_does_not_repeat_a_single_tail_lane(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def total(x, cast_first: hl.constexpr):
+            out = torch.empty(5, dtype=torch.int64)
+            for t in hl.tile(5, block_size=4):
+                lane = hl.arange(t.block_size, dtype=torch.uint32)
+                if cast_first:
+                    v = x[t] * (lane.float() + 1)
+                else:
+                    v = x[t].to(torch.uint32) + (lane - lane)
+                out[t] = v.to(torch.int64).sum()
+            return out
+
+        for cast_first in (True, False):
+            try:
+                result = total(torch.ones(5), cast_first)
+            except NotImplementedError:
+                continue
+            self.assertEqual(result[-1].item(), 1)
+
+    @pytest.mark.cpu_only
+    def test_cast_and_outer_ranges_do_not_broadcast_the_tail(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def total(x, outer: hl.constexpr):
+            out = torch.empty_like(x)
+            for m in hl.tile(2, block_size=2):
+                if outer:
+                    lane = hl.arange(4, dtype=torch.uint32)
+                for n in hl.tile(5, block_size=4):
+                    if not outer:
+                        lane = hl.arange(n.block_size).to(torch.uint64) % 4
+                    out[m, n] = (x[m, n] * (lane.float() + 1)).sum(-1, keepdim=True)
+            return out
+
+        for outer in (True, False):
+            try:
+                result = total(torch.ones(2, 5), outer)
+            except NotImplementedError:
+                continue
+            torch.testing.assert_close(result[:, -1], torch.ones(2))
+
+    @pytest.mark.cpu_only
+    def test_unsigned_range_arithmetic(self) -> None:
+        def gather(x):
+            copied = torch.zeros_like(x)
+            flipped = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0), block_size=4):
+                idx = hl.arange(tile.block_size, out=None)
+                offsets = torch.add(idx, other=tile.begin)
+                offsets += 1
+                offsets.sub_(1)
+                copied[tile] = x[offsets + idx - idx]
+                flipped[tile] = x[tile.end - 1 - idx]
+            return copied, flipped
+
+        x = torch.arange(8)
+        for dtype in (torch.uint16, torch.uint32, torch.uint64):
+            with self.subTest(dtype=dtype):
+                kernel = helion.kernel(
+                    gather,
+                    index_dtype=dtype,
+                    static_shapes=True,
+                    ref_mode=helion.RefMode.EAGER,
+                )
+                torch.testing.assert_close(
+                    kernel(x), (x, x.reshape(2, 4).flip(1).flatten())
+                )
+
+    @pytest.mark.cpu_only
+    def test_narrow_arange_index(self) -> None:
+        def gather(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0), block_size=8):
+                idx = hl.arange(tile.block_size) + tile.begin
+                out[idx] = hl.load(x, [idx]) + x[idx]
+            return out
+
+        x = torch.arange(16, dtype=torch.int32)
+        for dtype in (
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+        ):
+            with self.subTest(dtype=dtype):
+                kernel = helion.kernel(
+                    gather,
+                    index_dtype=dtype,
+                    static_shapes=True,
+                    ref_mode=helion.RefMode.EAGER,
+                )
+                torch.testing.assert_close(kernel(x), 2 * x)
+
+    @pytest.mark.cpu_only
+    def test_reduce_product_of_single_live_lane_and_gather(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x, weights, byte: hl.constexpr):
+            out = torch.empty(6, 5)
+            for t in hl.tile(5, block_size=4):
+                lane = hl.arange(t.block_size)
+                idx = (lane == 0).to(torch.uint8 if byte else torch.int32)
+                w = weights[idx]
+                out[0, t] = (x[t] * w).sum()
+                out[1, t] = (w * hl.load(x, [t])).amin()
+                v = hl.load(x, [t], extra_mask=lane >= 0)
+                out[2, t] = torch.sum(input=torch.mul(input=v, other=w), dim=0)
+                out[3, t] = (x[t] * (lane + 1)).sum()
+                out[4, t] = (x[t] * w * 2).sum()
+                # An actual singleton still broadcasts over a full vector.
+                out[5, t] = (weights[:1] * weights[:]).sum()
+            return out
+
+        for byte in (True, False):
+            for x in (torch.arange(1.0, 6.0), torch.ones(1)):
+                w = torch.tensor([2.0, 5.0, 1.0, 1.0])
+                actual = read(x, w, byte)
+                for start in (0, 4):
+                    values = x.expand(5)[start : start + 4]
+                    lanes = torch.arange(values.numel())
+                    products = values * w[(lanes == 0).long()]
+                    expected = torch.stack(
+                        (
+                            products.sum(),
+                            products.amin(),
+                            products.sum(),
+                            (values * (lanes + 1)).sum(),
+                            products.sum() * 2,
+                            (w[0] * w).sum(),
+                        )
+                    )
+                    torch.testing.assert_close(
+                        actual[:, start : start + 4],
+                        expected[:, None].expand(-1, values.numel()),
+                    )
+
+    @pytest.mark.cpu_only
+    def test_product_tail_reductions_keep_the_block_for_other_uses(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.empty(7)
+            for (t,) in hl.tile([5], block_size=[4]):
+                if t.begin == 4:
+                    lane = hl.arange(t.block_size) + 1
+                    product = x[t] * lane
+                    out[0] = product.amax()
+                    out[1] = product.amin()
+                    out[2] = product.prod()
+                    out[3] = product.mean()
+                    out[4] = product.numel()
+                    replacement = x[t] * torch.full_like(lane, 2)
+                    replacement.view(-1).fill_(2)
+                    out[5] = replacement.sum()
+            out[6] = product.sum()
+            return out
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                actual = read(torch.ones(10)[::2])
+                torch.testing.assert_close(
+                    actual, torch.tensor([1.0, 1.0, 1.0, 1.0, 4.0, 8.0, 10.0])
+                )
+
+    @pytest.mark.cpu_only
+    def test_product_tail_keywords_and_mutations(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.empty(8, dtype=torch.long)
+            for t in hl.tile(5, block_size=4):
+                lane = hl.arange(t.block_size).long() + 1
+                product = x[t] * lane
+                buf = torch.empty((), dtype=torch.long)
+                out[0] = torch.sum(product, 0, out=buf)
+                out[1] = torch.max(product, out=buf)
+                out[2] = torch.max(product, dim=0).values
+                out[3] = torch.max(product, axis=0).values
+                torch.fill_(input=product.view(-1), value=2)
+                out[4] = product.sum()
+                bits = x[t] * lane
+                bits |= 1
+                out[5] = bits.sum()
+                values = x[t] * lane
+                torch.sort(lane, out=[values, torch.empty_like(lane)])
+                out[6] = values.sum()
+                out[7] = torch.mul(x[t], lane, out=values).sum()
+            return out
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                actual = read(torch.ones(5, dtype=torch.long))
+                self.assertEqual(actual.tolist(), [1, 1, 4, 4, 8, 12, 10, 1])
+
+    @pytest.mark.cpu_only
+    def test_product_tail_can_overwrite_its_input(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.empty(5, dtype=x.dtype)
+            for t in hl.tile(5, block_size=4):
+                lane = hl.arange(t.block_size).long() + 1
+                product = x[t] * lane
+                torch.mul(product, lane, out=product)
+                out[0] = product.sum()
+                product *= lane
+                out[1] = product.sum()
+                product.mul_(lane)
+                out[2] = product.sum()
+                product.multiply_(lane)
+                out[3] = product.sum()
+                torch.mul(lane, lane, out=product)
+                out[4] = product.sum()
+            return out
+
+        for inference in (False, True):
+            with torch.inference_mode(inference):
+                actual = read(torch.ones(5, dtype=torch.long))
+                self.assertEqual(actual.tolist(), [1, 1, 1, 1, 30])
+
+    @pytest.mark.cpu_only
+    def test_nested_product_tails(self) -> None:
+        @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
+        def read(x):
+            out = torch.empty(5, 3)
+            for m in hl.tile(5, block_size=4):
+                for n in hl.tile(3, block_size=2):
+                    lane = hl.arange(m.block_size)
+                    product = x[m] * (lane + 1)
+                    out[m, n] = product.sum() + product.max() - product.min()
+            return out
+
+        expected = torch.full((5, 3), 13.0)
+        expected[-1] = 1
+        torch.testing.assert_close(read(torch.ones(5)), expected)
+
+    @pytest.mark.cpu_only
     def test_masked_tail_reduces_live_lanes_only(self):
         @helion.kernel(static_shapes=True, ref_mode=helion.RefMode.EAGER)
         def read(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

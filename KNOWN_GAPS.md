@@ -886,11 +886,25 @@ these labelled lines.
   `tile-index-traced-narrower-than-widened-root` holds what Triton's code
   computes on it at them.
 
-  An index tensor from `hl.arange` has the kernel's index dtype in both
-  modes, and reference mode cannot index with it:
-  `x[hl.arange(tile.block_size) + tile.begin]` raises PyTorch's
-  `IndexError` at int16, int8 and uint8, and `NotImplementedError` at
-  uint32 (`torch.arange` has none), where Triton's code is right.
+  Reference mode widens a single integer offset tensor when indexing,
+  after the kernel's arithmetic. It also widens a Cartesian product of
+  vectors and the scalar beside a single vector. For example,
+  `x[hl.arange(tile.block_size) + tile.begin]` works at int8, uint8,
+  int16, uint16, uint32 and uint64. Adjacent higher-rank indices
+  broadcast. Separated higher-rank tensor groups and scalar indices
+  beside several vectors retain their previous handling
+  (`reference-mode-index-tensors-apart-broadcast-together` and
+  `zero-dim-index-counts-among-index-tensors`).
+
+  On calls with full tiles the uint16, uint32 and uint64 reference
+  fallback builds `hl.arange` through int64 and implements addition,
+  subtraction, floor division and remainder. Native PyTorch kernels
+  still take precedence. The fallback leaves operands of different
+  shapes to PyTorch and does not handle a call with any clipped tile
+  loop, even if the range was built in another loop. The interpreter
+  cannot distinguish a cast of a block-wide range beside a single
+  live lane from an intentional broadcast. See
+  `ref-eager-block-sized-accumulator-beside-a-clipped-tile`.
 
   CuTe gives a tile's index Int32 at an index dtype of int16, int8, uint8
   or uint16 (`CuteBackend.tile_index_dtype`): generated on the CPU, its
@@ -901,21 +915,20 @@ these labelled lines.
 
 - Since: on `main` when the entry was added.
 
-- Why deferred: PyTorch indexes with int32 and int64 tensors only: an
-  int16 or int8 index tensor raises, a uint8 one is taken for a mask, and
-  `torch.arange` has no uint32. A tile index of the kernel's narrow dtype
-  has to be widened wherever reference mode indexes with a tensor: every
-  subscript handler of `helion/runtime/ref_mode.py` and the reference
-  implementations of `hl.load`, `hl.store` and the atomics, for the index
-  and for every value a kernel computes from it. That alters results of
-  programs that work today (gathers and stores by a tile's index at these
-  settings are right in reference mode, and raise with a narrow index) in
-  code that the fix for the int64 setting does not touch, and judging it
-  takes tables of its own over every kind of index entry at every setting.
-
-- Pinned by: `test/test_int64_indexing.py::TestInt64Indexing::
-  test_int16_tile_index_in_reference_mode` (a gather, a store and
-  arithmetic inside int16 are right in reference mode).
+- Why deferred: changing the dtype of `RefTile.index` itself also
+  changes arithmetic on it. A narrow product with a tensor loses the
+  widened value that Triton computes above, and the two backends already
+  differ for products by a scalar. Matching them needs operation-specific
+  promotion and separate coverage for the wide-coordinate case.
+- Pinned by: `test_int16_tile_index_in_reference_mode` in
+  `test/test_int64_indexing.py` covers arithmetic inside int16.
+  `test_narrow_arange_index`, `test_narrow_integer_indices_are_offsets`
+  and `test_narrow_scalar_index_and_mixed_dtypes` in
+  `test/test_ref_eager.py` cover the corrected memory accesses.
+  The same module covers masked scalar and vector pairs, Parameter
+  indices and adjacent broadcast groups. Its
+  `test_narrow_indices_do_not_enable_ambiguous_stores` checks that
+  widening does not admit the two ambiguous layouts above.
 
 ## tile-index-and-range-pair-by-block
 
@@ -11914,7 +11927,11 @@ these labelled lines.
   length 1 broadcasts its one element across the accumulator and sums to 16
   times its value. Compiled code computes the masked sums.
 
-  The same happens in a one-lane tail with a fixed block size. For
+  A one-dimensional loop with a single live lane now tracks direct
+  tile loads (including masked loads) through multiplication. When the
+  result has the block width, `sum`, `mean`, `prod`, `amin`, `amax` and
+  the no-dimension forms of `min` and `max` in that iteration see only
+  the first lane. For example, with
   `x = torch.ones(5)` and `out = torch.empty_like(x)`:
 
   ```python
@@ -11923,13 +11940,22 @@ these labelled lines.
       out[t] = (x[t] * (lane + 1)).sum()
   ```
 
-  The last element is 10 instead of 1, reproduced at `ab8b7aabb`.
-  A masked read `hl.load(x, [t], extra_mask=t.begin + lane < 5)`
-  now also has the one live lane. A block-wide mask used to give
-  that read four elements, the last three zero, making the product
-  sum to 1 by cancellation. Keeping such zeros in the load gives
-  `v.amin()` of 0 instead of 1 at the same revision. Accumulators
-  such as `hl.zeros([t.block_size])` also trigger the broadcast.
+  The last element is now 1. It was 10 at `ab8b7aabb`. This also
+  covers multiplying by a vector gathered with integer offsets,
+  including `weights[(lane == 0).to(torch.uint8)]`.
+
+  Addition can still count the padding. In the same loop use
+  `x = torch.arange(1., 6.)`, `weights = torch.tensor([2., 5., 1., 1.])`
+  and `idx = (lane == 0).int()`. For `(x[t] + weights[idx]).sum()`,
+  reference mode gives 31 on the last tile. On B200 Triton gives
+  10 with `hl.arange(t.block_size)`, but 16 if the range is written
+  `hl.arange(4)`. Only the first range shares the tile's mask.
+  Replacing the expression with `(x[t] * weights[idx] + lane).sum()`
+  gives 61 instead of 25 with the tile-sized range. A block-wide
+  accumulator or another operation after a product can lose the
+  information about the live lanes. This includes taking a view of
+  a product. A write through a view invalidates the original's record
+  and only the result of the multiplication gets a new record.
 
   Where the operation needs equal lengths, it raises. With the same
   loop, `out = torch.empty(2, 5)` and `v = x[t]`, either of
@@ -11940,13 +11966,15 @@ these labelled lines.
   ```
 
   raises for lengths 1 and 4 on the last tile, measured at `aba75086d`.
-  The masked read above now does too. It used to stack or concatenate
+  Using `v = hl.load(x, [t], extra_mask=t.begin + lane < 5)` now
+  raises too. The masked read used to stack or concatenate
   four elements and let the store drop the last three. A reshape of
   the live value to the tile can fail for the same reason
   (`ref-eager-partial-tile-size-sums-padding`).
 - Since: reproduced on `main` at `4c10a917f`.
-- Why deferred: ref mode infers tiling from tensor shapes, and a tile
-  clipped to one element is indistinguishable from a broadcast dimension.
+- Why deferred: the tile is available at a direct load, but reference
+  mode sees an integer in both range expressions. A general fix needs
+  the origin of each axis through arithmetic, masks and reductions.
   Treating a dimension of size 1 in both operands as no broadcast would
   meet `[1, 16]` and `[1, 5]` over their overlap, but that overlap also
   drops lanes: with a block narrower than the extent
@@ -11956,7 +11984,10 @@ these labelled lines.
   operand's lanes (pad the shorter one, as masked loads do) inside device
   loops and tell tiles from broadcast dimensions, a redesign of its shape
   handling.
-- Pinned by: none. The jagged sum and mean examples avoid the form: they
+- Pinned by: `test_reduce_product_of_single_live_lane_and_gather` and
+  `test_product_tail_reductions_keep_the_block_for_other_uses` in
+  `test/test_ref_eager.py` cover vector products. The jagged sum and
+  mean examples avoid the accumulator problem. They
   index whole blocks, `tile_k.begin + hl.arange(block_k)` masked to each
   row, so that the loaded block has the accumulator's extent in ref mode
   too, and `test_jagged_sum` and `test_jagged_mean` run in ref-eager mode
