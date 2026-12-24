@@ -5778,30 +5778,28 @@ def _node_ndim(node: object) -> int | None:
 def _load_meeting_ranks(load: Node) -> tuple[int, int]:
     """Ranks where a load's value first meets another tensor.
 
-    Follows every chain of single-tensor ops from the load, through all their
-    users, and returns the highest rank of a value that combines it with
-    another tensor and the highest rank of its own value at that point. A
-    squeeze can drop axes that the subscript inserted before then, as in
+    A tensor computed only from the load's value and rank-0 tensors, such as
+    ``v * v`` or ``v * scale[()]``, still counts as that value; walking the
+    graph in order sees every path to a node before the node. Returns the
+    highest rank of a value that combines it with another tensor and the
+    highest rank of its own value at that point. A squeeze can drop axes that
+    the subscript inserted before then, as in
     ``x[tile, :] * w[:, None, :].squeeze(1)``.
     """
+    derived = {load}
     combined = own = 0
-    work = [load]
-    seen = {load}
-    while work:
-        node = work.pop()
-        ndim = _node_ndim(node) or 0
-        for user in node.users:
-            user_ndim = _node_ndim(user)
-            if (
-                user_ndim is not None
-                and sum(_node_ndim(a) is not None for a in user.args) == 1
-            ):
-                if user not in seen:
-                    seen.add(user)
-                    work.append(user)
-                continue
-            combined = max(combined, ndim if user_ndim is None else user_ndim)
-            own = max(own, ndim)
+    for node in load.graph.nodes:
+        inputs = node.all_input_nodes
+        if not any(a in derived for a in inputs):
+            continue
+        ndim = _node_ndim(node)
+        # Non-tensor and rank-0 inputs bring no axes of their own.
+        if ndim is not None and all(a in derived or not _node_ndim(a) for a in inputs):
+            derived.add(node)
+            continue
+        read = max(_node_ndim(a) or 0 for a in inputs if a in derived)
+        combined = max(combined, read if ndim is None else ndim)
+        own = max(own, read)
     return combined, own
 
 
