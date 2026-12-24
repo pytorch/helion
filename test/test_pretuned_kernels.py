@@ -289,6 +289,31 @@ def test_runner_registers_flash_mla_cute() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3_30b_a3b_moe_missing_vllm_skips_on_rocm() -> None:
+    module = _import_pretuned_kernel_module("qwen3_30b_a3b_moe")
+    with (
+        patch.object(module, "_require_pretuned_hardware", lambda: None),
+        patch.object(module, "has_vllm", lambda: False),
+        patch.object(torch.version, "hip", "7.18"),
+    ):
+        result = module.main(verbose=False)
+    assert "skipped" in result
+    assert "vLLM" in result["skipped"]
+
+
+@pytest.mark.cpu_only
+def test_qwen3_30b_a3b_moe_missing_vllm_errors_off_rocm() -> None:
+    module = _import_pretuned_kernel_module("qwen3_30b_a3b_moe")
+    with (
+        patch.object(module, "_require_pretuned_hardware", lambda: None),
+        patch.object(module, "has_vllm", lambda: False),
+        patch.object(torch.version, "hip", None),
+        pytest.raises(RuntimeError, match="vLLM is required"),
+    ):
+        module.main(verbose=False)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.slow
 @onlyBackends(["cute"])
 def test_flash_mla_fresh_b200_import_defers_conflicting_gb300_policy() -> None:
