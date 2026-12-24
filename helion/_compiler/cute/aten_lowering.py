@@ -1196,6 +1196,7 @@ def _cute_iota_expr(
 ) -> object:
     from ..device_ir import ForLoopGraphInfo
     from ..generate_ast import GenerateAST
+    from ..tile_strategy import _stepped_grid_block
     from .cute_reshape import _get_block_local_coord
     from .cute_reshape import _get_dim_local_coord
     from .cute_reshape import _grid_local_coord_expr
@@ -1312,6 +1313,10 @@ def _cute_iota_expr(
                 continue
 
             candidate_size = cg.device_function.resolved_block_size(candidate)
+            # A grid step is the distance between iterations. Each
+            # iteration has just one index and no lanes for a range.
+            if _stepped_grid_block(candidate, candidate_size):
+                continue
             if (
                 not isinstance(candidate_size, int)
                 or candidate_size <= 0

@@ -51,6 +51,7 @@ from ..rebound_dims import rebound_operands
 from ..tile_strategy import DeviceGridState
 from ..tile_strategy import DeviceLoopState
 from ..tile_strategy import PerThreadFlattenedTileStrategy
+from ..tile_strategy import _stepped_grid_block
 from ..variable_origin import BlockSizeOrigin
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
@@ -205,6 +206,9 @@ def _resolve_dim_block_id(
             continue
         bid = info.block_id
         if cg.active_device_loops.get(bid) or bid in grid_axes:
+            # Even a single iteration with extent == step has no lanes.
+            if _stepped_grid_block(bid, cg.device_function.resolved_block_size(bid)):
+                continue
             candidates.append(bid)
     if len(candidates) != 1:
         return None
