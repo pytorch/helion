@@ -248,13 +248,18 @@ class TorchJSDBaseline(nn.Module):
         log_p, log_q = log_p.to(torch.float), log_q.to(torch.float)
         log_p, log_q = log_p.view(-1, log_p.size(-1)), log_q.view(-1, log_q.size(-1))
 
-        # Mixture distribution
-        m = torch.lerp(torch.exp(log_q), torch.exp(log_p), self.beta)
+        if self.beta == 0:  # Forward KL: KL(P || Q), the kernel's convention
+            loss = self.kl(log_q, log_p).sum(dim=-1)
+        elif self.beta == 1:  # Reverse KL: KL(Q || P)
+            loss = self.kl(log_p, log_q).sum(dim=-1)
+        else:
+            # Mixture distribution
+            m = torch.lerp(torch.exp(log_q), torch.exp(log_p), self.beta)
 
-        # JSD loss
-        loss = self.beta * self.kl(torch.log(m), log_p).sum(dim=-1) + (
-            1 - self.beta
-        ) * self.kl(torch.log(m), log_q).sum(dim=-1)
+            # JSD loss
+            loss = self.beta * self.kl(torch.log(m), log_p).sum(dim=-1) + (
+                1 - self.beta
+            ) * self.kl(torch.log(m), log_q).sum(dim=-1)
 
         if label is not None:
             assert label.shape == log_q.shape[:1], (
