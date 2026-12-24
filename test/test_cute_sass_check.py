@@ -2,22 +2,39 @@
 encoding the CuTe DSL's assembler produced for the mma_dag emitter's hinted
 ``cp.async`` packets against the correct encoding of the same PTX, parsed
 from real ``nvdisasm`` / ``cuobjdump`` lines; the cubin extraction from a
-fat binary; the fail-closed verification of a compiled module.  Pure
-Python: no GPU, no DSL."""
+fat binary; the fail-closed verification of a compiled module; the choice of
+the disassembler among the installed binaries, and which tests skip by it
+and which by the DSL's own.  Pure Python: no GPU, and nothing compiled with
+the DSL."""
 
 from __future__ import annotations
 
 import importlib.metadata
+import os
+from pathlib import Path
+from pathlib import PurePosixPath
 import struct
+import subprocess
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+import unittest
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from cutlass.base_dsl import env_manager as cute_dsl_env
+from cutlass.base_dsl.common import DSLUserCodeError
 import pytest
 
 from helion import exc
 from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute.cute_mma_dag import MMA_DAG_HINTED_CP_ASYNC_CHECK
+from helion._testing.cute_sass import skip_unless_cute_dsl_dumps_sass
+from helion._testing.cute_sass import skip_unless_nvdisasm_runs
 from helion.runtime.cute import sass_check
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
 
@@ -360,11 +377,294 @@ def test_disassemble_needs_the_disassembler() -> None:
 
 def test_the_bundled_nvdisasm_is_found() -> None:
     # Helion's cute extra installs the nvidia-cuda-nvdisasm wheel; where it is
-    # installed the lookup finds its binary (the environment this repository
-    # tests the cute backend in), whether or not it runs: on the aarch64
-    # GB300 hosts it dies at startup and nvdisasm_path() is None.
-    pytest.importorskip("cutlass")
-    # A system toolkit binary must not hide a missing package dependency.
-    assert importlib.metadata.distribution("nvidia-cuda-nvdisasm").version
-    path = cutedsl_compat._nvdisasm_binary()
-    assert path is not None and path.endswith("nvdisasm")
+    # installed its binary is the first candidate (the environment this
+    # repository tests the cute backend in), whether or not it runs: on the
+    # aarch64 GB300 hosts it dies at startup, and the checks take the next
+    # candidate that runs or have no disassembler.  (The DSL is installed:
+    # the module imports it.)  A system toolkit binary must not hide a
+    # missing package dependency.
+    dist = importlib.metadata.distribution("nvidia-cuda-nvdisasm")
+    assert dist.version
+    shipped = {
+        str(dist.locate_file(entry))
+        for entry in dist.files or ()
+        if entry.name == "nvdisasm"
+    }
+    first = cutedsl_compat._nvdisasm_candidates()[0]
+    assert first in shipped
+    # Where it runs (CI), the checks accept it: a version banner they could
+    # not read would turn every SASS check off there, and the tests that read
+    # SASS would skip.  (Asked for real: one child process.)
+    failure = cutedsl_compat._nvdisasm_failure(first)
+    assert failure is None or not failure.startswith(
+        (f"{first} is from CUDA", f"{first} --version names no CUDA release")
+    ), failure
+
+
+def _banner(release: str) -> bytes:
+    """``nvdisasm --version`` of the CUDA toolkit ``release`` (as 13.0's)."""
+    return (
+        "nvdisasm: NVIDIA (R) CUDA disassembler\n"
+        "Copyright (c) 2005-2025 NVIDIA Corporation\n"
+        f"Cuda compilation tools, release {release}, V{release}.85\n"
+    ).encode()
+
+
+def _version_of(
+    kind: str, args: list[str], **kwargs: object
+) -> subprocess.CompletedProcess:
+    """What the ``--version`` of a stand-in of ``kind`` does: ``runs``
+    answers as CUDA 13.0's, ``crashes`` dies as the aarch64 wheel's binary
+    does on the GB300 hosts, ``hangs`` never answers, ``broken`` cannot be
+    started, ``old`` answers as CUDA 12.8's (which cannot decode an SM103
+    cubin), ``other`` answers as no CUDA tool does.  No child is started: a
+    real child's start and reaping take the host's time
+    (``test_cute_mma_dag.py``'s crashing stand-in says why)."""
+    tool, flag = args
+    assert flag == "--version" and kwargs["check"] is False
+    assert kwargs["timeout"] == cutedsl_compat._NVDISASM_PROBE_TIMEOUT_S
+    if kind == "hangs":
+        raise subprocess.TimeoutExpired(args, cutedsl_compat._NVDISASM_PROBE_TIMEOUT_S)
+    if kind == "broken":
+        raise PermissionError(13, "Permission denied", tool)
+    if kind == "crashes":
+        return subprocess.CompletedProcess(args, -11, b"", b"")
+    stdout = {"runs": _banner("13.0"), "old": _banner("12.8"), "other": b"v2.1\n"}
+    return subprocess.CompletedProcess(args, 0, stdout[kind], b"")
+
+
+class _StandIns:
+    """Stand-in ``nvdisasm`` files where the lookup searches: the wheel's
+    (``importlib.metadata`` finds a stand-in distribution), a directory on
+    ``PATH``, and the ``bin`` directories of ``CUDA_HOME`` and
+    ``CUDA_PATH``; none of them is set until a test installs there."""
+
+    def __init__(self, root: Path, env: pytest.MonkeyPatch) -> None:
+        self.root = root
+        self.env = env
+        self.wheel: Path | None = None
+        # Each stand-in's kind, by its real path: the path of a test's
+        # temporary directory may name a kind anywhere above it.
+        self.kinds: dict[str, str] = {}
+        env.setenv("PATH", str(root / "nothing"))
+        env.delenv("CUDA_HOME", raising=False)
+        env.delenv("CUDA_PATH", raising=False)
+
+    def install(self, place: str, kind: str) -> str:
+        """A binary of ``kind`` (``_version_of``) at ``place``: "wheel",
+        "PATH", "CUDA_HOME" or "CUDA_PATH"."""
+        home = self.root / place / kind
+        bin_dir = home / ("nvidia/cu13/bin" if place == "wheel" else "bin")
+        bin_dir.mkdir(parents=True)
+        binary = bin_dir / "nvdisasm"
+        binary.write_text("#!/bin/sh\nexit 1\n")
+        binary.chmod(0o755)
+        self.kinds[os.path.realpath(binary)] = kind
+        if place == "wheel":
+            self.wheel = home
+        elif place == "PATH":
+            self.env.setenv("PATH", str(bin_dir))
+        else:
+            self.env.setenv(place, str(home))
+        return str(binary)
+
+    def run(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        """``subprocess.run`` for the stand-ins' ``--version``."""
+        return _version_of(self.kinds[os.path.realpath(args[0])], args, **kwargs)
+
+    def distribution(self, name: str) -> object:
+        """``importlib.metadata.distribution`` with the stand-in wheel."""
+        if name != "nvidia-cuda-nvdisasm":
+            return _distribution(name)
+        site = self.wheel
+        if site is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return SimpleNamespace(
+            files=[PurePosixPath("nvidia/cu13/bin/nvdisasm")],
+            locate_file=lambda entry: site / entry,
+        )
+
+
+_distribution = importlib.metadata.distribution
+
+
+@pytest.fixture
+def stand_ins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[_StandIns, MagicMock]]:
+    """The stand-ins and the ``subprocess.run`` that answers for them; the
+    probe's cache is empty before and after."""
+    installed = _StandIns(tmp_path, monkeypatch)
+    cutedsl_compat._probe_nvdisasm.cache_clear()
+    try:
+        with (
+            patch.object(
+                importlib.metadata, "distribution", side_effect=installed.distribution
+            ),
+            patch.object(subprocess, "run", side_effect=installed.run) as probe,
+        ):
+            yield installed, probe
+    finally:
+        cutedsl_compat._probe_nvdisasm.cache_clear()
+
+
+def _probed(probe: MagicMock) -> list[str]:
+    return [call.args[0][0] for call in probe.call_args_list]
+
+
+def test_the_checks_take_the_first_installed_disassembler_that_runs(
+    stand_ins: tuple[_StandIns, MagicMock],
+) -> None:
+    # The wheel's binary dies at startup and the one on PATH runs: the
+    # checks disassemble with it, and hinted packets may render.  The one
+    # under CUDA_HOME, which runs too, is not asked.
+    installed, probe = stand_ins
+    wheel = installed.install("wheel", "crashes")
+    on_path = installed.install("PATH", "runs")
+    installed.install("CUDA_HOME", "runs")
+    assert cutedsl_compat.nvdisasm_path() == on_path
+    assert cutedsl_compat.nvdisasm_unusable_reason() is None
+    assert cutedsl_compat.hinted_cp_async_available()
+    assert _probed(probe) == [wheel, on_path]
+    # One probe of each per process: the answer is cached.
+    assert cutedsl_compat.nvdisasm_path() == on_path
+    assert probe.call_count == 2
+
+
+def test_the_cuda_toolkit_disassemblers_come_last(
+    stand_ins: tuple[_StandIns, MagicMock],
+) -> None:
+    # Nothing on PATH: CUDA_HOME's binary, which hangs, then CUDA_PATH's.
+    installed, probe = stand_ins
+    wheel = installed.install("wheel", "crashes")
+    cuda_home = installed.install("CUDA_HOME", "hangs")
+    cuda_path = installed.install("CUDA_PATH", "runs")
+    assert cutedsl_compat.nvdisasm_path() == cuda_path
+    assert _probed(probe) == [wheel, cuda_home, cuda_path]
+
+
+def test_no_installed_disassembler_runs(
+    stand_ins: tuple[_StandIns, MagicMock],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every candidate fails, each its own way: no disassembler, as without
+    # one, and the reason gives each failure in the order they were tried.
+    # CUDA_HOME's binary is the file on PATH under another name: tried once.
+    installed, probe = stand_ins
+    wheel = installed.install("wheel", "crashes")
+    on_path = installed.install("PATH", "hangs")
+    cuda_path = installed.install("CUDA_PATH", "broken")
+    alias = tmp_path / "toolkit"
+    alias.symlink_to(Path(on_path).parent.parent)
+    monkeypatch.setenv("CUDA_HOME", str(alias))
+    assert cutedsl_compat._nvdisasm_candidates() == [wheel, on_path, cuda_path]
+    assert cutedsl_compat.nvdisasm_path() is None
+    assert cutedsl_compat.nvdisasm_unusable_reason() == (
+        f"{wheel} --version exits with status -11; "
+        f"{on_path} --version does not answer within "
+        f"{cutedsl_compat._NVDISASM_PROBE_TIMEOUT_S} s; "
+        f"{cuda_path} does not start: [Errno 13] Permission denied: '{cuda_path}'"
+    )
+    assert not cutedsl_compat.hinted_cp_async_available()
+    assert _probed(probe) == [wheel, on_path, cuda_path]
+
+
+def test_a_disassembler_older_than_the_backends_cuda_is_passed_over(
+    stand_ins: tuple[_StandIns, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The wheel's binary dies, the one on PATH is CUDA 12.8's (it answers
+    # --version but cannot decode the SM103 cubins the DSL writes: taken,
+    # it would have every hinted kernel refused at its launch), and the one
+    # under CUDA_HOME is another program of that name: the checks take
+    # CUDA_PATH's, a CUDA 13 one.
+    installed, probe = stand_ins
+    wheel = installed.install("wheel", "crashes")
+    on_path = installed.install("PATH", "old")
+    cuda_home = installed.install("CUDA_HOME", "other")
+    cuda_path = installed.install("CUDA_PATH", "runs")
+    assert cutedsl_compat.nvdisasm_path() == cuda_path
+    assert _probed(probe) == [wheel, on_path, cuda_home, cuda_path]
+    # Without it, none is left: no disassembler, and hinted packets render
+    # plain, as where no candidate runs.
+    cutedsl_compat._probe_nvdisasm.cache_clear()
+    monkeypatch.delenv("CUDA_PATH")
+    assert cutedsl_compat.nvdisasm_path() is None
+    assert cutedsl_compat.nvdisasm_unusable_reason() == (
+        f"{wheel} --version exits with status -11; "
+        f"{on_path} is from CUDA 12.8, older than the CUDA "
+        f"{cutedsl_compat.CUTE_MIN_CUDA_VERSION} the backend requires; "
+        f"{cuda_home} --version names no CUDA release"
+    )
+    assert not cutedsl_compat.hinted_cp_async_available()
+
+
+def test_no_disassembler_is_installed(stand_ins: tuple[_StandIns, MagicMock]) -> None:
+    # No wheel, nothing on PATH, no CUDA toolkit: nothing to probe.
+    _, probe = stand_ins
+    assert cutedsl_compat._nvdisasm_candidates() == []
+    assert cutedsl_compat.nvdisasm_unusable_reason() == "no nvdisasm binary"
+    assert cutedsl_compat.nvdisasm_path() is None
+    assert not cutedsl_compat.hinted_cp_async_available()
+    assert not probe.called
+
+
+def _skip_reason(skip_unless: Callable[[], None]) -> str | None:
+    """The reason ``skip_unless`` skips with, or None when it lets the test
+    run (a skip must not pass for a test that ran)."""
+    try:
+        skip_unless()
+    except unittest.SkipTest as skip:
+        return str(skip)
+    return None
+
+
+@pytest.mark.parametrize(
+    "helion_disassembles", [True, False], ids=["checks-disassemble", "checks-cannot"]
+)
+@pytest.mark.parametrize("dsl_dumps", [True, False], ids=["dsl-dumps", "dsl-refuses"])
+def test_a_sass_dump_of_the_dsl_is_gated_by_the_dsls_own_lookup(
+    dsl_dumps: bool, helion_disassembles: bool
+) -> None:
+    # A test that has the DSL write the SASS (CUTE_DSL_KEEP=sass, in a child)
+    # runs where the DSL's own lookup accepts a binary, whatever the SASS
+    # checks have; a test that disassembles with the checks' binary runs
+    # where that one runs, whatever the DSL would do.  The two differ on the
+    # aarch64 GB300 hosts: the DSL takes the wheel's binary, which dies at
+    # startup (and would refuse a CUDA 13.0 toolkit's as older than the
+    # release it was built with), while the checks take the toolkit's.
+    refusal = DSLUserCodeError(
+        "nvdisasm at '/wheel/nvdisasm' reports an unknown version, which is"
+        " not supported for SASS dumping."
+    )
+    checks_failure = "/wheel/nvdisasm --version exits with status -11"
+    major, minor = cute_dsl_env._min_nvdisasm_version()
+    with (
+        patch.object(
+            cute_dsl_env,
+            "_find_nvdisasm_binary",
+            return_value="/wheel/nvdisasm",
+            side_effect=None if dsl_dumps else refusal,
+        ) as dsl_lookup,
+        patch.object(
+            cutedsl_compat,
+            "nvdisasm_unusable_reason",
+            return_value=None if helion_disassembles else checks_failure,
+        ) as checks_lookup,
+    ):
+        assert _skip_reason(skip_unless_cute_dsl_dumps_sass) == (
+            None
+            if dsl_dumps
+            else "the CuTe DSL cannot dump SASS on this host (CUTE_DSL_KEEP=sass): "
+            "nvdisasm at '/wheel/nvdisasm' reports an unknown version, which is "
+            f"not supported for SASS dumping. It requires nvdisasm >= {major}.{minor}."
+        )
+        dsl_lookup.assert_called_once_with()
+        checks_lookup.assert_not_called()
+        assert _skip_reason(skip_unless_nvdisasm_runs) == (
+            None
+            if helion_disassembles
+            else f"nvdisasm cannot run on this host: {checks_failure}"
+        )
+        checks_lookup.assert_called_once_with()
+        dsl_lookup.assert_called_once_with()
