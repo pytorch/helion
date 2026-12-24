@@ -55,6 +55,7 @@ KERNELS = [
     "instance_norm_cute",
     "weight_norm_cute",
     "mask_padded_routes_cute",
+    "pointwise_cute",
     "rms_norm_fwd_cute",
     "softmax",
     "bmm_cute",

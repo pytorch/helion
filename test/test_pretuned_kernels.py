@@ -434,6 +434,41 @@ def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
 
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
+def test_pointwise_tables() -> None:
+    name = "pointwise_cute"
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    entry = _import_pretuned_kernel_module(name)
+    table = _import_pretuned_heuristic(name, "sm103")
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        for dtype, length in entry.LENGTHS.items():
+            x = SimpleNamespace(
+                is_cuda=True,
+                device=torch.device("cuda:0"),
+                shape=(length,),
+                dtype=dtype,
+                is_contiguous=lambda: True,
+                data_ptr=lambda: 4096,
+            )
+            for op, (kernel, _) in entry.OPERATIONS.items():
+                select = getattr(table, f"autotune_{op}")
+                others = (x,) * (len(inspect.signature(kernel.fn).parameters) - 1)
+                assert select(*others, x)
+                for change in (
+                    {"shape": (length // 2,)},
+                    {"dtype": torch.float16},
+                    {"is_contiguous": lambda: False},
+                    {"data_ptr": lambda: 4112},
+                ):
+                    assert (
+                        select(*others, SimpleNamespace(**(vars(x) | change))) is None
+                    )
+    with patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
+        assert table.autotune_threshold(x) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
 def test_route_mask_tables() -> None:
     name = "mask_padded_routes_cute"
     entry = _import_pretuned_kernel_module(name)
@@ -3661,6 +3696,46 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_pointwise_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        entry = _import_pretuned_kernel_module("pointwise_cute")
+        table = _import_pretuned_heuristic("pointwise_cute", "sm103")
+        for op, (kernel, reference) in entry.OPERATIONS.items():
+            for dtype in entry.LENGTHS:
+                with self.subTest(operation=op, dtype=dtype):
+                    args = entry.inputs(op, dtype)
+                    args[0][:6] = torch.tensor(
+                        [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 0.25],
+                        device=DEVICE,
+                        dtype=dtype,
+                    )
+                    if op == "addcdiv":
+                        args[2][6:10] = torch.tensor(
+                            [0.0, -0.0, float("inf"), float("nan")],
+                            device=DEVICE,
+                            dtype=dtype,
+                        )
+                    actual = kernel(*args)
+                    expected = reference(*args)
+                    if op in ("heaviside", "threshold"):
+                        self.assertTrue(
+                            torch.equal(
+                                actual.view(torch.uint8), expected.view(torch.uint8)
+                            )
+                        )
+                    else:
+                        torch.testing.assert_close(actual, expected, equal_nan=True)
+                    saved = getattr(table, f"autotune_{op}")(*args)
+                    self.assertTrue(saved)
+                    bound = kernel.bind(args)
+                    self.assertEqual(
+                        bound._config,
+                        bound.config_spec.normalized_config(
+                            helion.Config.from_dict(saved)
+                        ),
+                    )
 
     @onlyBackends(["cute"])
     def test_route_mask_presets(self) -> None:
