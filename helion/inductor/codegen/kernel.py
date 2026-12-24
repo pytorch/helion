@@ -364,6 +364,24 @@ def dot_reduction(node: torch.fx.Node | None) -> tuple[bool, torch.dtype | None]
 
 
 @dataclass(frozen=True)
+class MatmulReduction:
+    """The matrix reduction shared by the dot and the fold."""
+
+    source: str
+    output: ComputedBuffer
+
+    @property
+    def partials(self) -> str:
+        return f"{self.source}_partials"
+
+    @property
+    def function(self) -> str:
+        kind = self.output.get_reduction_type()
+        assert kind is not None
+        return REDUCTION_FUNCTIONS[kind]
+
+
+@dataclass(frozen=True)
 class HelionTensorArg:
     # Placeholder for the parameter, named by codegen_kernel().
     ref: str
@@ -1060,6 +1078,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # no_runs: a kernel whose runs unroll_runs() declined reads its rdim
         # flat (HelionScheduling.create_kernel_choices()).
         no_runs = kwargs.pop("no_runs", False)
+        self.fold: MatmulReduction | None = kwargs.pop("fold", None)
+        self.epilogue: MatmulReduction | None = kwargs.pop("matmul_reduction", None)
         features = kwargs["features"]
         mix_order = bool(kwargs.get("mix_order_reduction"))
         welford = "welford_reduce" in reduction_types(features)
@@ -1105,7 +1125,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # where in0[tile_y, tile_x, tile_r] puts the dim of stride 144 last,
         # and the autotuner must find lanes and vectors along a dim that is not.
         matmul = self.is_native_matmul
-        outer = self.inside_reduction and self.reads_strided_rdim(self.features)
+        outer = (
+            self.fold is None
+            and self.inside_reduction
+            and self.reads_strided_rdim(self.features)
+        )
         self.swap_dot_inputs = False
         order = (
             ("z0_", "y", "r0_", "x")
@@ -1952,7 +1976,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
     def value_shape(self, axes: Iterable[str]) -> TileShape:
         """Shape of a value over `axes`: their tiles in the kernel's axis order,
-        (z, y, r0_, x) with a dot (dot_axes()) or with an
+        (z, rows, r0_, cols) with a dot (dot_axes()), (z, y, r0_, x) with an
         outer reduction (reads_strided_rdim()) and (z, y, x, r0_) without. A
         value holds only its own tiles, since an r0_-only value in a matmul's K
         loop is [tile_r] next to [tile_y, tile_r] but [tile_r, 1] next to
@@ -2810,7 +2834,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # reduction over x (codegen_split_x()).
             params.append("ws")
         signature = ", ".join(f"{name}: torch.Tensor" for name in params)
-        code.writeline(f"def kernel({signature}) -> None:")
+        result = "None" if self.partial_buffer is None else "torch.Tensor"
+        code.writeline(f"def kernel({signature}) -> {result}:")
         with code.indent():
             if self.mix_order_reduction:
                 self.codegen_split_x(code)
@@ -2829,11 +2854,30 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             source = cast("str", unroll_runs(source, self.runs[0]))
         return source
 
+    @property
+    def partial_buffer(self) -> str | None:
+        if self.epilogue is not None:
+            return self.epilogue.partials
+        return None
+
     def codegen_loop(self, code: IndentedBuffer) -> None:
         """The kernel's one loop over its outer tiles, with its body."""
         tiles = ", ".join(TILE_NAMES[axis] for axis in self.outer_axes)
         sizes = ", ".join(str(self.extents[axis]) for axis in self.outer_axes)
         sizes = sizes if len(self.outer_axes) == 1 else f"[{sizes}]"
+        if self.partial_buffer is not None:
+            assert self.epilogue is not None
+            # Register both tunable block sizes in loop
+            # order so that block_sizes still reads [M, N, K].
+            m, n = (self.extents[axis] for axis in self.outer_axes)
+            code.writeline(f"block_y = hl.register_block_size({m})")
+            code.writeline(f"block_x = hl.register_block_size({n})")
+            workspace_shape = f"{m}, helion.cdiv({n}, block_x)"
+            code.writeline(
+                f"ws = torch.empty([{workspace_shape}], "
+                "dtype=torch.float32, device=in0.device)"
+            )
+            sizes += ", block_size=[block_y, block_x]"
         if self.runs is not None:
             # One block holds every run (rdim_runs()): a power of two, as
             # Triton's tl.arange takes, whose lanes past the runs Helion masks.
@@ -2846,6 +2890,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         with code.indent():
             self.codegen_rdim(code, self.rdim_tile())
             code.splice(self.body)
+        if self.partial_buffer is not None:
+            code.writeline("return ws")
 
     def runs_unroll(self) -> bool:
         """Whether unroll_runs() unrolls the kernel's runs, once a probe has
@@ -3141,8 +3187,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             counts[prefix] += 1
         return params
 
+    def argument_name(self, name: str) -> str:
+        # The wrapper binds the original buffer to the returned partials:
+        #     buf0_partials = dot(a, b)
+        #     fold(buf0_partials, buf1)
+        # A nan check of buf0 would read the full product, which may
+        # never have been allocated.
+        if self.fold is not None and self.fold.source == name:
+            return self.fold.partials
+        return name
+
     def call_args(self) -> list[str]:
-        return [param.reference for param in self.kernel_params()]
+        return [self.argument_name(param.reference) for param in self.kernel_params()]
 
     def codegen_nan_check(self) -> None:
         # Check each buffer, as Triton does, not call_args(): a flat operand is
@@ -3152,6 +3208,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         _, call_args, signatures, _ = self.args.python_argdefs()
         for arg, signature in zip(call_args, signatures, strict=True):
             if isinstance(signature, TensorArg):
+                arg = self.argument_name(arg)
                 wrapper.writeline(f"assert not {arg}.isnan().any().item()")
                 wrapper.writeline(f"assert not {arg}.isinf().any().item()")
 
@@ -3171,7 +3228,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 self.numels["r0_"],
             )
             args.append(f"{workspace.outer_name}.view{dims}")
-        wrapper.writeline(wrapper.wrap_kernel_call(name, args))
+        call = wrapper.wrap_kernel_call(name, args)
+        if self.partial_buffer is not None:
+            call = f"{self.partial_buffer} = {call}"
+        wrapper.writeline(call)
         note_call(wrapper, name, args)
         if deallocate_ws:
             self.deallocate_workspaces()
@@ -3198,6 +3258,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if name in self.outer_stores:
             return self.outer_stores[name]
         buffer = V.graph.get_buffer(name)
+        if self.fold is not None and self.fold.source == name:
+            arg = self.tensor_arg(buffer)
+            return self.cse.generate(
+                self.loads,
+                f"{arg.ref}[tile_x, :]",
+                dtype=torch.float32,
+                shape=self.value_shape(["x", "r0_"]),
+            )
         index = self.tile_index(index)
         axes = self.index_axes(index)
         if (
@@ -3358,7 +3426,22 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.stores_complex_parts = True
         cast_suffix = "" if value.dtype == dtype else f".to({dtype})"
         buffer_code = self.compute if self.in_reduction else self.stores
-        value_code = self.align(value, shape)
+        epilogue = self.epilogue
+        stored = value
+        if epilogue is not None and epilogue.source == name and cast_suffix:
+            # The store and its reduction read the same rounded product:
+            #     tmp2 = acc.to(torch.bfloat16)
+            #     out0[tile_y, tile_x] = tmp2
+            #     tmp3 = tmp2.to(torch.float32)
+            #     ws[tile_y, tile_x.id] = torch.amax(tmp3, -1)
+            # With a second acc.to(torch.bfloat16), CuTe has two epilogues
+            # and cannot take the maximum directly over the packed store.
+            stored = self.cse.generate(
+                buffer_code, f"{value}{cast_suffix}", dtype=dtype, shape=value.shape
+            )
+            self.outer_vars.add(stored)
+            cast_suffix = ""
+        value_code = self.align(stored, shape)
         value_axes = tile_axes(value.shape)
         aligned = scope_shape(value_axes, tile_axes(shape))
         if value_axes and len(aligned) < len(shape):
@@ -3375,6 +3458,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # hl.full([], 0.0, ...)): Helion broadcasts both.
             value_code = f"{value_code}.expand({self.dims_code(shape)})"
         value_code += cast_suffix
+        if epilogue is not None and epilogue.source == name:
+            buffer_code.writeline(
+                DeferredLine(
+                    name, f"{arg.ref}[{', '.join(coordinates)}] = {value_code}"
+                )
+            )
+            # Leave the original value available to ordinary pointwise users.
+            rounded = self.rounded_store_value(buffer_code, stored, dtype)
+            self.outer_vars.add(rounded)
+            self.round_fused_reads(name, value, dtype, buffer_code, rounded)
+            self.store_matmul_reduction(buffer_code, epilogue, rounded, dtype)
+            return
         if mode == "atomic_add":
             # index_put(out, (i,), x, accumulate=True) with i = arange(4) // 2
             # adds x[0] and x[1] to out[0]:
@@ -3408,12 +3503,38 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 name, value, dtype, self.stores if after_loop else self.compute
             )
 
+    def store_matmul_reduction(
+        self,
+        code: IndentedBuffer,
+        epilogue: MatmulReduction,
+        rounded: CSEVariable,
+        dtype: torch.dtype,
+    ) -> None:
+        total = reduce_call(
+            epilogue.function,
+            rounded,
+            TILE_NAMES["x"],
+            upcast_compute_type(dtype),
+        )
+        code.writeline(f"ws[tile_y, tile_x.id] = {total}")
+
+    def rounded_store_value(
+        self, buffer: IndentedBuffer, value: CSEVariable, dtype: torch.dtype
+    ) -> CSEVariable:
+        """A fused read with the same casts as a store to dtype and a load."""
+        compute = upcast_compute_type(dtype)
+        store = str(value) if value.dtype == dtype else f"{value}.to({dtype})"
+        return self.cse.generate(
+            buffer, f"{store}.to({compute})", dtype=compute, shape=value.shape
+        )
+
     def round_fused_reads(
         self,
         name: str,
         value: CSEVariable,
         dtype: torch.dtype,
         buffer: IndentedBuffer,
+        rounded: CSEVariable | None = None,
     ) -> None:
         """Record a 16-bit-rounded copy of `value`, stored to the 16-bit float
         buffer `name`, for the later nodes in this kernel connected to a
@@ -3543,12 +3664,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     tainted_writes.update(node_writes[node])
                     needed_reads.update(node_reads[node] - name_set)
                     changed = True
-        rounded = self.cse.generate(
-            buffer,
-            f"{value}.to({dtype}).to({value.dtype})",
-            dtype=value.dtype,
-            shape=value.shape,
-        )
+        if rounded is None:
+            rounded = self.rounded_store_value(buffer, value, dtype)
         for key in names:
             if self.cse.store_cache.get(key) is value:
                 self.rounded_stores[key] = (value, rounded, rounded_nodes)
@@ -4418,7 +4535,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # [u0, u2]". The result is aligned to the accumulator, e.g. (tile_y, 1).
         dims = [str(dim) for dim in value.shape or ()]
         kept = [TILE_AXES[dim] for dim in dims if dim not in ("tile_r", "1")]
-        part = reduce_call(fn, value, "tile_r", dtype)
+        if self.fold is not None and fn == "sum":
+            # The matrix values were 16-bit but the partial sums are
+            # FP32. With 256 partials of 0.1 and 32 reduction threads,
+            # torch.sum(tmp0, -1) chains eight per thread and misses the
+            # rounded 25.6 by one ULP. Widen only the final reduction.
+            axis = dims.index("tile_r") - len(dims)
+            part = f"torch.sum({value}.to(torch.float64), {axis}).to(torch.float32)"
+        else:
+            part = reduce_call(fn, value, "tile_r", dtype)
         aligned = scope_shape(kept, self.outer_axes)
         if aligned != self.value_shape(kept):
             part = f"{part}.reshape([{self.dims_code(aligned)}])"

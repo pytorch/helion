@@ -2156,6 +2156,112 @@ class TestZeroPadLowering(TestCase):
 
 
 @skipUnlessBackends(["cute"])
+class TestMatmulReduction(TestCase):
+    @staticmethod
+    def matrices(m=4096, n=1024, k=512, dtype=torch.bfloat16):
+        return cuda_tensor(m, k, dtype=dtype), cuda_tensor(k, n, dtype=dtype)
+
+    def test_partial_sum_and_nan_checks(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                code = helion_output_code(
+                    lambda a, b: (a @ b).sum(-1),
+                    *self.matrices(dtype=dtype),
+                    nan_asserts=True,
+                )
+                self.assertIn("block_x = hl.register_block_size(1024)", code)
+                self.assertIn("helion.cdiv(1024, block_x)", code)
+                self.assertIn("ws[tile_y, tile_x.id] = torch.sum(", code)
+                self.assertIn("in0[tile_x, :]", code)
+                self.assertIn("return ws", code)
+                self.assertNotIn("empty_strided_cuda((4096, 1024)", code)
+                self.assertIn("(buf0_partials, buf1)", code)
+                self.assertIn("assert not buf0_partials.isnan()", code)
+                self.assertNotIn("assert not buf0.isnan()", code)
+                self.assertIn("del buf0_partials", code)
+
+    def test_returned_product_and_maximum(self):
+        def fn(a, b):
+            y = a @ b
+            return y, y.amax(-1)
+
+        dot, fold = helion_sources(fn, *self.matrices())
+        (stored,) = re.findall(r"(tmp\d+) = acc\.to\(torch\.bfloat16\)", dot)
+        self.assertIn(f"out0[tile_y, tile_x] = {stored}", dot)
+        self.assertIn(f"{stored}.to(torch.float32)", dot)
+        self.assertIn("ws[tile_y, tile_x.id] = torch.amax(", dot)
+        self.assertIn("torch.amax(", fold)
+
+    def test_reduction_of_returned_epilogue(self):
+        def fn(a, b):
+            y = (a @ b).relu()
+            return y, y.sum(-1)
+
+        dot, fold = helion_sources(fn, *self.matrices())
+        self.assertIn("torch.relu(acc)", dot)
+        self.assertIn("ws[tile_y, tile_x.id] = torch.sum(", dot)
+        self.assertIn("in0[tile_x, :]", fold)
+        self.assertIn("torch.float64", fold)
+
+    def test_masked_sibling_and_irregular_operands(self):
+        def masked(a, b):
+            y = a @ b
+            return torch.nn.functional.pad(y[:, :-64], (0, 64)), y.sum(-1)
+
+        a, b = self.matrices()
+        self.assertNotIn("ws[", helion_output_code(masked, a, b))
+        expanded = helion_output_code(
+            lambda a, b: (a[:1].expand_as(a) @ b).sum(-1), a, b
+        )
+        self.assertNotIn("ws[", expanded)
+
+        # Slicing can force a copy. Only a dot reading the contiguous
+        # copy can supply partials, not one reading at offset 1.
+        wider = cuda_tensor(4096, 520, dtype=a.dtype)
+        sliced = helion_output_code(lambda a, b: (a[:, 1:513] @ b).sum(-1), wider, b)
+        self.assertIn("return ws", sliced)
+        self.assertIn("empty_strided_cuda((4096, 512), (512, 1)", sliced)
+        self.assertNotIn(
+            "reinterpret_tensor(",
+            next(
+                line
+                for line in sliced.splitlines()
+                if "_partials = helion_fused_" in line
+            ),
+        )
+
+    def test_both_orders_of_pointwise_sibling(self):
+        def check(read):
+            dot, fold = helion_sources(lambda a, b: read(a @ b), *self.matrices())
+            self.assertIn("torch.relu(", dot)
+            self.assertIn("ws[tile_y, tile_x.id] = torch.sum(", dot)
+            self.assertIn("in0[tile_x, :]", fold)
+
+        check(lambda y: (y.sum(-1), y.relu()))
+        check(lambda y: (y.relu(), y.sum(-1)))
+
+    def test_leave_unrelated_reductions_alone(self):
+        # Don't drop a computation in the reduction loader or reapply
+        # a partial sum before all tiles have contributed.
+        def check(read):
+            code = helion_output_code(lambda a, b: read(a @ b), *self.matrices())
+            self.assertNotIn("return ws", code)
+
+        check(lambda y: y.abs().sum(-1))
+        check(lambda y: y[:, ::2].sum(-1))
+        check(lambda y: y.sum(-1) + 1)
+        check(lambda y: y - y.sum(-1, keepdim=True))
+        for inputs in (
+            self.matrices(128, 128, 4096),
+            self.matrices(128, 1024),
+            self.matrices(dtype=torch.float32),
+        ):
+            code = helion_output_code(lambda a, b: (a @ b).sum(-1), *inputs)
+            self.assertNotIn("return ws", code)
+            self.assertGreaterEqual(code.count("@helion.kernel"), 2)
+
+
+@skipUnlessBackends(["cute"])
 class TestMatmulFusion(TestCase):
     def test_product_rounding_before_epilogue(self):
         def fn(base, wide, a, b, c):
