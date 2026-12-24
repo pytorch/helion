@@ -2129,10 +2129,29 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile] = (t[None, :] < x[tile].unsqueeze(1)).sum(1) * x[tile]
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def step_slice(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[::1]).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def start_slice(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[0:]).sum(1) * x[tile]
+            return out
+
         # Each count spans all of t, also when t is exactly as long as x, and
         # the loop follows x even when the forward loads t first, which shows
-        # only when t has another length.
-        for kernel, ns in ((x_first, (5, 64)), (t_first, (5, 64))):
+        # only when t has another length. t[::1] and t[0:] read all of t too.
+        for kernel, ns in (
+            (x_first, (5, 64)),
+            (t_first, (5, 64)),
+            (step_slice, (5,)),
+            (start_slice, (5,)),
+        ):
             for n in ns:
                 with self.subTest(kernel=kernel.fn.__name__, n=n):
                     torch.manual_seed(0)
@@ -2189,6 +2208,23 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 ):
                     helion.experimental.backward(kernel, torch.ones_like(x), *args)
 
+    def test_inserted_axis_after_whole_slice_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (t[:, None] < x[tile].unsqueeze(0)).sum(0) * x[tile]
+            return out
+
+        # Without the axis, equal lengths compare x and t pairwise.
+        x = torch.randn(64, device=DEVICE)
+        t = torch.randn(64, device=DEVICE)
+        kernel(x, t)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "axis inserted after a sliced one"
+        ):
+            helion.experimental.backward(kernel, torch.ones_like(x), x, t)
+
     def test_2d_whole_loaded_input_is_rejected(self):
         @helion.kernel(autotune_effort="none")
         def broadcast_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
@@ -2223,6 +2259,30 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         ):
             helion.experimental.backward(same_rank_kernel, torch.ones_like(x), x, t_2d)
 
+        # Only axes that the subscript inserts count: an unsqueeze after the
+        # load keeps the backward of main, which is right when t is as long
+        # as the rows.
+        @helion.kernel(autotune_effort="none")
+        def unsqueezed_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = (x[tile_m, :].unsqueeze(2) > t[:].unsqueeze(0)).sum(
+                    2
+                ) * x[tile_m, :]
+            return out
+
+        x_rows = torch.randn(200, 300, device=DEVICE)
+        t_rows = torch.randn(200, device=DEVICE)
+        grad_out = torch.randn_like(x_rows)
+        unsqueezed_kernel(x_rows, t_rows)
+        grad_x, grad_t = helion.experimental.backward(
+            unsqueezed_kernel, grad_out, x_rows, t_rows
+        )
+        x_ref = x_rows.clone().requires_grad_(True)
+        ((x_ref.unsqueeze(2) > t_rows).sum(2) * x_ref).backward(grad_out)
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_t, torch.zeros_like(t_rows))
+
     def test_2d_iteration_axis_full_slice_input(self):
         @helion.kernel(autotune_effort="none")
         def mul_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -2246,11 +2306,19 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * w[None, :]
             return out
 
+        # The squeeze drops an inserted axis before w meets x.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[None, None, :].squeeze(0)
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(16, 32, device=DEVICE)
         w = torch.randn(32, device=DEVICE)
         grad_out = torch.randn_like(x)
-        for kernel in (mul_weight, mul_weight_none):
+        for kernel in (mul_weight, mul_weight_none, mul_weight_squeeze):
             kernel(x, w)
             grad_x, grad_w = helion.experimental.backward(kernel, grad_out, x, w)
             x_ref = x.clone().requires_grad_(True)

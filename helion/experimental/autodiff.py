@@ -5715,8 +5715,8 @@ def _forward_has_root_matmul(forward_graph: torch.fx.Graph) -> bool:
 
 def _forward_input_loads(
     forward_graph: torch.fx.Graph,
-) -> Iterator[tuple[str, list[object]]]:
-    """Yield ``(input name, subscript)`` for every load of a kernel input."""
+) -> Iterator[tuple[str, list[object], Node]]:
+    """Yield ``(input name, subscript, load)`` for every load of a kernel input."""
     for n in forward_graph.nodes:
         if n.op != "call_function" or getattr(n.target, "__name__", "") != "load":
             continue
@@ -5731,7 +5731,7 @@ def _forward_input_loads(
         ):
             continue
         sub = n.args[1]
-        yield host.args[0], list(sub) if isinstance(sub, (list, tuple)) else [sub]
+        yield host.args[0], list(sub) if isinstance(sub, (list, tuple)) else [sub], n
 
 
 def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[str]:
@@ -5754,29 +5754,72 @@ def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[
         )
 
     has_tiled: dict[str, bool] = {}
-    for name, sub_list in _forward_input_loads(forward_graph):
+    for name, sub_list, _ in _forward_input_loads(forward_graph):
         tiled = any(_is_tiled_index(idx) for idx in sub_list)
         has_tiled[name] = has_tiled.get(name, False) or tiled
     return frozenset(name for name, tiled in has_tiled.items() if not tiled)
 
 
+def _is_full_slice(index: object) -> bool:
+    """``:`` in any spelling that keeps the whole axis, such as ``0:`` or ``::1``."""
+    return (
+        isinstance(index, slice)
+        and index.stop is None
+        and (index.start is None or (isinstance(index.start, int) and index.start == 0))
+        and (index.step is None or (isinstance(index.step, int) and index.step == 1))
+    )
+
+
+def _node_ndim(node: object) -> int | None:
+    val = node.meta.get("val") if isinstance(node, Node) else None
+    return val.ndim if isinstance(val, torch.Tensor) else None
+
+
+def _combined_load_rank(load: Node, rank: int) -> int:
+    """Rank of the value where a load first meets another tensor, at most ``rank``.
+
+    A view can drop the axes that the subscript inserted before then, as the
+    squeeze does in ``x[tile, :] * w[None, None, :].squeeze(0)``.
+    """
+    node = load
+    while len(node.users) == 1:
+        (user,) = node.users
+        user_ndim = _node_ndim(user)
+        if user_ndim is None:
+            break
+        if sum(_node_ndim(a) is not None for a in user.args) != 1:
+            return min(rank, user_ndim)
+        node = user
+    return rank
+
+
 def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, int]:
     """Input tensors whose every load subscript is only ``:`` and ``None``.
 
-    Maps each such input name to its maximum load subscript rank (``len(sub_list)``).
-    Every iteration reads all of such a tensor (e.g. ``t[None, :]`` has rank 2,
-    ``w[:]`` has rank 1). Unlike ``_extract_forward_untiled_inputs``, a scalar
-    index such as an ``hl.grid`` index keeps a tensor out.
+    Maps each such input name to the highest rank of a value where one of its
+    loads first meets another tensor, at most the subscript's length
+    (``_combined_load_rank``): ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every
+    iteration reads all of such a tensor. Unlike ``_extract_forward_untiled_inputs``, a
+    scalar index such as an ``hl.grid`` index keeps a tensor out. A ``None``
+    after a sliced axis, as in ``t[:, None]``, is rejected: the backward reads
+    the tensor without it.
     """
     whole: dict[str, bool] = {}
     max_load_ndim: dict[str, int] = {}
-    for name, sub_list in _forward_input_loads(forward_graph):
-        full = all(
-            idx is None or (isinstance(idx, slice) and idx == slice(None, None, None))
-            for idx in sub_list
-        )
+    for name, sub_list, load in _forward_input_loads(forward_graph):
+        full = all(idx is None or _is_full_slice(idx) for idx in sub_list)
         whole[name] = whole.get(name, True) and full
-        max_load_ndim[name] = max(max_load_ndim.get(name, 0), len(sub_list))
+        if not full:
+            continue
+        sliced = [i for i, idx in enumerate(sub_list) if idx is not None]
+        if sliced and None in sub_list[sliced[0] :]:
+            raise exc.AutodiffNotSupported(
+                f"{name!r}, which the forward loads whole, has an axis inserted "
+                "after a sliced one"
+            )
+        max_load_ndim[name] = max(
+            max_load_ndim.get(name, 0), _combined_load_rank(load, len(sub_list))
+        )
     return {name: max_load_ndim[name] for name, full in whole.items() if full}
 
 
