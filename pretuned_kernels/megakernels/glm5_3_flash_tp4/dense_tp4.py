@@ -18,13 +18,15 @@ Roots, in launch order (one persistent CTA per SM, TMA ring, dynamic dispatch; e
 root's tasks on workers of their own, so every weight stream starts at launch):
   1. input quant: one task per (8 tokens, K step of 512): the NVFP4 copy of the
      input that the gate|up GEMM reads, in its K-step layout;
-  2. gate|up per 128-row tile (48 tasks) over the full K, with the clamped SwiGLU and
-     the activation's NVFP4 in its epilogue (``_common.clamped_swiglu_nvfp4``, the
-     shared expert's; FP32 until the NVFP4 rounding, where the stock path rounds
-     gate|up and the SwiGLU to BF16);
+  2. gate|up per 128-row tile (48 tasks; 96 over 32 rows) over the full K, with the
+     clamped SwiGLU and the activation's NVFP4 in its epilogue
+     (``_common.clamped_swiglu_nvfp4``, the shared expert's; FP32 until the NVFP4
+     rounding, where the stock path rounds gate|up and the SwiGLU to BF16);
   3. down per (128-row tile, K split): BF16 partials (stock's AR dtype) straight into
      this rank's symmetric buffer [splits, T, 4096] (no combine root);
-  4-6. the mHC boundary (``_mhc``): the ranks' split partials summed split-major in
+  4. the boundary's comb made final per 8 rows (raw: its Sinkhorn, once a tile) ->
+     ``comb_s``;
+  5-7. the mHC boundary (``_mhc``): the ranks' split partials summed split-major in
      rank order, hc_post, the next layer's hc_attn_pre and input RMSNorm -> li, R',
      post', comb'.
 
@@ -58,7 +60,9 @@ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_til
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import clamped_swiglu_nvfp4
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import lanes
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import nvfp4_pairs
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import requests_of
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import trtllm_gen_w13
 from pretuned_kernels.megakernels.qwen3_5_moe_tp4._setup import _nvfp4_quant
 import torch
@@ -67,9 +71,13 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-# K splits of the down GEMM (6 K steps of 512; the symmetric buffer's shape
-# carries it into the kernel)
-DOWN_SPLITS = 2
+
+def down_splits(tokens: int) -> int:
+    """K splits of the down GEMM (6 K steps of 512; the symmetric buffer's shape
+    carries it into the kernel): two for one request (64 down tasks), one over 8
+    rows, where the all-reduce's bytes (it moves every split's partial to every
+    rank in band) outweigh the split's parallelism (30 rows: -4.6 us a launch)."""
+    return 2 if tokens <= 8 else 1
 
 
 @helion.kernel(
@@ -91,7 +99,8 @@ def glmf_dense_tp4(
     input_scale,  # [T, 8, 32] e4m3
     act_q,  # [T, I / 2] uint8: the NVFP4 activation
     act_scale,  # [T, I / 16] e4m3
-    symmetric_partial,  # [DOWN_SPLITS, T, 4096] bf16 symmetric memory: this rank's down partials
+    comb_s,  # [T, 4, 4] fp32: the final comb (``comb_in_raw``: its Sinkhorn root)
+    symmetric_partial,  # [down_splits(T), T, 4096] bf16 symmetric memory: this rank's down partials
     # the mHC boundary after the FFN (``_mhc``, as ``moe_tp4``)
     r,  # [T, 4, 4096] bf16
     post,  # [T, 4] fp32
@@ -121,7 +130,7 @@ def glmf_dense_tp4(
     down_splits = symmetric_partial.size(0)
     # (host code: a size read inside a device loop stays symbolic)
     down_split_steps = down_steps // down_splits
-    assert tokens <= 8 and x.shape[2:] == (32, 16) and w13.shape[1:] == (gu_steps, 256)
+    assert tokens <= 64 and x.shape[2:] == (32, 16) and w13.shape[1:] == (gu_steps, 256)
     assert down_steps % down_splits == 0 and w13_tiles * 64 == down_steps * 512
     assert symmetric_partial.shape[1:] == (tokens, hidden)
     act_q_groups = act_q.view(tokens, w13_tiles, 4, 8)
@@ -151,8 +160,13 @@ def glmf_dense_tp4(
     # and gate rows) over the full K, then SGLang's clamped SwiGLU (after the
     # alpha) and the activation's NVFP4 (``_common.clamped_swiglu_nvfp4``, the
     # MoE shared expert's epilogue); FP32 until the NVFP4 rounding (the stock
-    # path rounds gate|up and the SwiGLU to BF16)
-    for g_tile, g_t in hl.tile([w13_tiles, tokens], block_size=[1, 8]):
+    # path rounds gate|up and the SwiGLU to BF16). Up to 32 rows in one task per
+    # weight tile (``lanes``, several requests: ``_common.window_rows``); over 32
+    # two tasks a tile: 96 tasks stream the 48 tiles, the ring stays 4 deep (6 or
+    # 8 requests: -2.5 / -3.2 us a launch)
+    for g_tile, g_t in hl.tile(
+        [w13_tiles, tokens], block_size=[1, min(32, lanes(tokens))]
+    ):
         g_acc = hl.zeros([128, g_t], dtype=torch.float32)
         for g_s in hl.tile(gu_steps, block_size=1):
             g_acc = hl.dot_scaled(
@@ -171,10 +185,14 @@ def glmf_dense_tp4(
         act_q_groups[g_t, g_tile.begin, :, :] = g_packed
         act_scale_groups[g_t, g_tile.begin, :] = g_bs
 
-    # 3. down per (128-row tile, K split): BF16 partials into this rank's
-    # symmetric buffer (the boundary's all-reduce sums every rank's splits: no
-    # combine root)
-    for w_m, w_t, w_s in hl.tile([hidden, tokens, down_splits], block_size=[128, 8, 1]):
+    # 3. down per (128-row tile, K split, up to 16 rows): BF16 partials into this
+    # rank's symmetric buffer (the boundary's all-reduce sums every rank's
+    # splits: no combine root). Over 16 rows each W2 tile streams once per 16
+    # rows: 64 tasks without a second K split's all-reduce bytes (4 requests:
+    # 29.1 -> 24.9 us a launch)
+    for w_m, w_t, w_s in hl.tile(
+        [hidden, tokens, down_splits], block_size=[128, min(16, lanes(tokens)), 1]
+    ):
         w_alpha = hl.load(scales, [3])
         w_acc = hl.zeros([w_m, w_t], dtype=torch.float32)
         for w_k in hl.tile(down_split_steps, block_size=1):
@@ -191,35 +209,67 @@ def glmf_dense_tp4(
             )
         symmetric_partial[w_s.begin, w_t, w_m] = (w_acc * w_alpha).T.to(torch.bfloat16)
 
+    # 4. the boundary's comb made final once per 8 rows (raw: the previous
+    # boundary's logits, their Sinkhorn here; final: copied), claimed after the
+    # down tasks, long before the down partials arrive: in every chunk task
+    # instead (each 20 serial iterations before its all-reduce wait) it held the
+    # tail 2 us at 4 requests, 3 at 8
+    # (one request: the chunk tasks below run the Sinkhorn themselves and do not
+    # wait for this root's task: a chunk task waiting for it cost the one-request
+    # step more than the tail it saves there)
+    for cs_t in hl.tile(tokens, block_size=8):
+        if requests_of(tokens) > 1:  # one request: an empty task
+            cs_c = comb[cs_t, :, :]
+            if comb_in_raw:
+                cs_c = _mhc.sinkhorn_init(cs_c)
+                for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                    cs_c = _mhc.sinkhorn_step(cs_c)
+            comb_s[cs_t, :, :] = cs_c
     hl.pdl_launch_dependents()
-    # 4-6. the mHC boundary (``_mhc``): the all-reduce of the ranks' split
+    # 5-7. the mHC boundary (``_mhc``): the all-reduce of the ranks' split
     # partials, hc_post, the next layer's hc_attn_pre -> its input, R', post',
     # comb'
     for tt, tc in hl.tile([tokens, hidden], block_size=[8, 128]):
-        # a raw comb made final per chunk task (redundant across chunks, a few
-        # hundred FLOPs) before its all-reduce wait: no root nor barrier of its
-        # own
-        cc = comb[tt, :, :]
-        if comb_in_raw:
-            cc = _mhc.sinkhorn_init(cc)
-            for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
-                cc = _mhc.sinkhorn_step(cc)
-        _mhc.chunk(
-            remote_partials,
-            tt,
-            tc,
-            r,
-            post,
-            cc,
-            fn_pad,
-            r_new,
-            mix_part,
-            gram_part,
-            sq_part,
-            ksplit=down_splits,
-            mix_t=mix_t,
-            comb_tile=True,
-        )
+        if requests_of(tokens) > 1:
+            _mhc.chunk(
+                remote_partials,
+                tt,
+                tc,
+                r,
+                post,
+                comb_s,
+                fn_pad,
+                r_new,
+                mix_part,
+                gram_part,
+                sq_part,
+                ksplit=down_splits,
+                mix_t=mix_t,
+            )
+        else:
+            # one request: the raw comb made final per chunk task (redundant
+            # across chunks, a few hundred FLOPs) before its all-reduce wait
+            cc = comb[tt, :, :]
+            if comb_in_raw:
+                cc = _mhc.sinkhorn_init(cc)
+                for _cs_it in hl.tile(19, block_size=1):  # ITERS - 1
+                    cc = _mhc.sinkhorn_step(cc)
+            _mhc.chunk(
+                remote_partials,
+                tt,
+                tc,
+                r,
+                post,
+                cc,
+                fn_pad,
+                r_new,
+                mix_part,
+                gram_part,
+                sq_part,
+                ksplit=down_splits,
+                mix_t=mix_t,
+                comb_tile=True,
+            )
     for tb, tn in hl.tile([tokens, hidden], block_size=[8, 512]):
         _mhc.finalize(
             tb,
@@ -235,7 +285,7 @@ def glmf_dense_tp4(
             li,
             mix_t=mix_t,
         )
-    for ts in hl.tile(tokens, block_size=2):
+    for ts in hl.tile(tokens, block_size=2 if tokens <= 8 else 8):
         c = _mhc.comb_logits(
             ts,
             hidden,
@@ -245,6 +295,7 @@ def glmf_dense_tp4(
             base_post,
             base_comb,
             post_out,
+            mix_t=mix_t,
         )
         if not comb_out_raw:
             c = _mhc.sinkhorn_init(c)
@@ -277,8 +328,9 @@ def mk_config(bound) -> helion.Config:
     """The dot operands of ``RING_LOADS`` through the TMA ring, every other
     access by pointer; one persistent CTA per SM claiming tasks root by root;
     the ring roots and their loops warp-specialized (``ring_config_fields``'
-    ``"root_loops"``); the all-reduce in band (Lamport). Every positional list
-    is derived from the bound kernel."""
+    ``"root_loops"``); the all-reduce in band (Lamport); the ring 4 deep (both
+    GEMMs' token tiles are at most 32 lanes). Every positional list is derived
+    from the bound kernel."""
     # (Imported here, below the kernel: its source lines stay put.)
     from pretuned_kernels.megakernels._ring_config import lamport_transports
 
@@ -305,16 +357,17 @@ def scratch(device: torch.device, tokens: int) -> dict[str, torch.Tensor]:
         "input_scale": torch.zeros(tokens, steps, 32, device=device, dtype=e4m3),
         "act_q": torch.zeros(tokens, inter // 2, device=device, dtype=u8),
         "act_scale": torch.zeros(tokens, inter // 16, device=device, dtype=e4m3),
+        "comb_s": _mhc.comb_scratch(device, tokens),
     }
 
 
-SCRATCH_ORDER = ("input_q", "input_scale", "act_q", "act_scale")
+SCRATCH_ORDER = ("input_q", "input_scale", "act_q", "act_scale", "comb_s")
 
 
 def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
     """The (shape, dtype) of the symmetric buffer (rendezvoused on the TP group) the
     kernel writes this rank's down split partials into and reads the peers' from."""
-    return (DOWN_SPLITS, tokens, _setup.HIDDEN), torch.bfloat16
+    return (down_splits(tokens), tokens, _setup.HIDDEN), torch.bfloat16
 
 
 def prepared_weights(w: dict) -> dict:
@@ -402,7 +455,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     and outputs: the same bits."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
-    T = _setup.T
+    T = _setup.ROWS  # GLMF_B requests of GLMF_T tokens (dead lanes zero)
     t = _setup.boundary_inputs(seed=11, device=device)
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
     weights = _setup.dense_weights(seed=100 + rank, device=device)
@@ -418,7 +471,12 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             t = dict(t, comb=_setup.comb_logits(seed=5, device=device))
         w = dict(weights, alpha1=weights["alpha1"] * factor)
         g = torch.Generator(device=device).manual_seed(10 * i + rank)
-        x = torch.randn(T, _setup.HIDDEN, generator=g, device=device).to(torch.bfloat16)
+        x = torch.randn(_setup.B * _setup.T, _setup.HIDDEN, generator=g, device=device)
+        x = (
+            _setup.pad_rows(x.to(torch.bfloat16))
+            if _setup.B > 1
+            else x.to(torch.bfloat16)
+        )
         out = _mhc.new_outputs(t["r"])
         args = kernel_args(
             x,
@@ -450,7 +508,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     poisoned = [
         *launches[-1][1],
         *scratch(device, T).values(),
-        *_mhc.scratch(device, _setup.HIDDEN).values(),
+        *_mhc.scratch(device, _setup.HIDDEN, T).values(),
     ]
     back_to_back, nan = _setup.repeat_bitwise(launches, poisoned)
     ok &= back_to_back and nan
@@ -469,7 +527,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
     reps = int(os.environ.get("REPS", "4"))
-    T = _setup.T
+    T = _setup.ROWS
     t = _setup.boundary_inputs(device=device)
     mhc, out = _mhc.boundary_operands(t), _mhc.new_outputs(t["r"])
     partial = symmetric_buffer(*symmetric_partial_spec(T), group.group_name, device)
@@ -493,7 +551,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
     median, minimum = graph_time(step, layers, reps)
     if verbose:
-        say(f"rank{rank} T={T} us/launch med {median:.2f} min {minimum:.2f}")
+        say(
+            f"rank{rank} B={_setup.B} T={_setup.T} rows={T} us/launch med {median:.2f} "
+            f"min {minimum:.2f}"
+        )
     return {T: {"latency_us": median, "min_latency_us": minimum}}
 
 

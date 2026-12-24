@@ -2610,6 +2610,84 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
     )
 
 
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hc_tp1",
+        "ple_tp1",
+        "ple_prep_tp1",
+        "ple_commit_tp1",
+        "embed_tp1",
+        "gdn_tp1",
+        "commit_tp1",
+        "qsa_tp1",
+        "qsa_decode_tp1",
+        "moe_tp1",
+        "mtp_tp1",
+        "draft_tp1",
+    ],
+)
+def test_qwen3_8_megakernels_check(name: str) -> None:
+    # Each check compares its kernels with a torch reference, or with SGLang's
+    # own ops (bitwise for the integer and state copies), on synthetic weights
+    # and state at the served windows.
+    ops = "sglang.kernels.ops."
+    needs = {
+        "ple_commit_tp1": [ops + "mamba.mamba_state_scatter_triton"],
+        "gdn_tp1": [
+            ops + "attention.fla.layernorm_gated",
+            ops + "attention.linear.gdn_replayssm_spec_decode",
+            ops + "mamba.causal_conv1d_triton",
+        ],
+        "commit_tp1": [ops + "attention.linear.gdn_replayssm_spec_decode"],
+        "draft_tp1": [
+            ops + "speculative.topk1",
+            "sglang.srt.layers.attention.qsa.kernel",
+        ],
+    }
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the Qwen3.8 megakernels need an SM100-family GPU")
+    for module in needs.get(name, ()):
+        try:
+            importlib.import_module(module)
+        except ImportError:
+            pytest.skip(f"the check imports {module}")
+    if name == "commit_tp1":
+        from pretuned_kernels.megakernels.qwen3_8_tp1 import commit_tp1
+
+        if (gap := commit_tp1.reference_gap()) is not None:
+            pytest.skip(gap)
+    directory = PRETUNED_KERNELS_DIR / "megakernels" / "qwen3_8_tp1"
+    path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
+    subprocess.run(
+        [sys.executable, str(directory / f"{name}.py"), "--check"],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, path))},
+        check=True,
+    )
+
+
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(900)
+def test_megakernels_topk_check() -> None:
+    # _topk's exact top-k (register rows, candidate lists of shuffled blocks,
+    # streamed rows) against a sort-based reference on random, tied, mostly-zero
+    # and signed scores.
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the megakernel helpers are checked on an SM100-family GPU")
+    path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
+    subprocess.run(
+        [sys.executable, str(PRETUNED_KERNELS_DIR / "megakernels" / "_topk.py")],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, path))},
+        check=True,
+    )
+
+
 def test_pre_captured_graph_sweep_passes_resets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

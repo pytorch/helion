@@ -356,7 +356,8 @@ _LAYER_IMAGES = {
 def _layer_ring_tensors(world: int, image: str) -> list[str]:
     """The tensors an image streams through the ring by TMA: the GEMM operands,
     the expert banks and the MoE's activations (with their block scales on
-    NVFP4 experts; TP4's router splits its weight into two planes)."""
+    NVFP4 experts; TP4's router splits its weight into two planes, and TP4's
+    attention streams the KV cache's key tiles)."""
     if image == "entry":  # the prelude's QKV GEMM
         return ["act3", "wq4"]
     tensors = ["act", "act", "act3", "out4", "weights2", "weights_g", "wo", "wp"]
@@ -364,7 +365,7 @@ def _layer_ring_tensors(world: int, image: str) -> list[str]:
     if "expert_bf16" not in _LAYER_IMAGES[image]:
         tensors += ["scales", "xs3", "z_scale"]
     if world == 4:
-        tensors.append("wr_lo")
+        tensors += ["k_tiles", "v_tiles", "wr_lo"]
     if "final_norm" in _LAYER_IMAGES[image]:  # no next-layer QKV
         tensors.remove("act3")
         tensors.remove("wq4")
@@ -528,6 +529,9 @@ def _qwen3_5_args(name: str, group_name: str) -> tuple[object, ...]:
     from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_layer_tp4 import (
         merged_args,
     )
+    from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_layer_tp4 import (
+        named_args,
+    )
     from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_moe_tp4 import (
         qwen3_5_moe_tp4,
     )
@@ -589,11 +593,8 @@ def _qwen3_5_args(name: str, group_name: str) -> tuple[object, ...]:
     )
     if name == "qwen3_5_moe_tp4":
         return moe_args
-    moe_named = dict(zip(qwen3_5_moe_tp4.signature.parameters, moe_args, strict=True))
-    mixer_named = dict(
-        zip(qwen3_5_gdn_mixer_tp4.signature.parameters, mixer, strict=True)
-    )
-    return tuple(merged_args(moe_named, mixer_named))
+    moe_named = named_args(qwen3_5_moe_tp4, moe_args)
+    return tuple(merged_args(moe_named, named_args(qwen3_5_gdn_mixer_tp4, mixer)))
 
 
 @_needs_gluon
@@ -642,17 +643,18 @@ def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
 
 
 # The GLM-5.3 kernels (``glm5_3_tp4/``) bound at their served windows at TP4 and
-# TP8: the target's verify window (EAGLE 5/1/6), the MTP draft's decode step (one
-# row: the attention, eh and LM head kernels) and its extend (6 rows). Each
-# derives its config at bind (``mk_config``): the ring kernels' descriptor loads
-# must be ``RING_LOADS``, the MoE's pointer accesses must all still bind
-# (``POINTER_ACCESSES``) and its DSMEM transports move the norm's tensors.
+# TP8: the target's verify window (EAGLE 5/1/6; also at 8 requests' 48 rows), the
+# MTP draft's decode step (one row: the attention, eh and LM head kernels) and its
+# extend (6 rows). Each derives its config at bind (``mk_config``): the ring
+# kernels' descriptor loads must be ``RING_LOADS``, the MoE's pointer accesses
+# must all still bind (``POINTER_ACCESSES``) and its DSMEM transports move the
+# norm's tensors (up to 16 lanes; none past).
 _GLM5_3_HIDDEN = 6144
 _GLM5_3_KERNELS = {
-    "glm5_3_moe_tp4": (6,),
-    "glm5_3_attn_front_tp4": (6, 1),
-    "glm5_3_attn_out_tp4": (6, 1),
-    "glm5_3_indexer_tp4": (6,),
+    "glm5_3_moe_tp4": (6, 48),
+    "glm5_3_attn_front_tp4": (6, 1, 48),
+    "glm5_3_attn_out_tp4": (6, 1, 48),
+    "glm5_3_indexer_tp4": (6, 48),
     "glm5_3_draft_eh_tp4": (1, 6),
     "glm5_3_lm_head_tp4": (1,),
 }
@@ -678,6 +680,7 @@ def _glm5_3_args(
     from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
     from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_lm_head_tp4 as lm_head
     from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_out_tp4 import SCALE_LOG2
+    from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_moe_tp4 import lanes
 
     bf16, e4m3, H = torch.bfloat16, torch.float8_e4m3fn, _GLM5_3_HIDDEN
 
@@ -715,9 +718,9 @@ def _glm5_3_args(
             empty(tokens, H, dtype=bf16),
             empty(tokens, H // 2, dtype=torch.uint8),
             empty(tokens, H // 16, dtype=e4m3),
-            empty(8, m.top_k, dtype=torch.int32),
-            empty(8, m.top_k),
-            empty(8, E // 32, dtype=torch.int32),
+            empty(lanes(tokens), m.top_k, dtype=torch.int32),
+            empty(lanes(tokens), m.top_k),
+            empty(lanes(tokens), E // 32, dtype=torch.int32),
             *_setup.moe_kernel_weight_args(weights, m),
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
@@ -748,6 +751,8 @@ def _glm5_3_args(
         )
     if name == "glm5_3_attn_out_tp4":
         experts = _setup.MOE_SHAPE.num_experts
+        # the next MoE's pick tables: T's next power of two rows, at least 8
+        picks = max(8, 1 << (tokens - 1).bit_length())
         return (
             empty(tokens, heads, a.kv_lora + a.rope, dtype=e4m3),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
@@ -764,9 +769,9 @@ def _glm5_3_args(
             # the next MoE's routing (bias, scale, picks) and NVFP4 input
             empty(experts),
             2.5,
-            empty(8, 8, dtype=torch.int32),
-            empty(8, 8),
-            empty(8, experts // 32, dtype=torch.int32),
+            empty(picks, 8, dtype=torch.int32),
+            empty(picks, 8),
+            empty(picks, experts // 32, dtype=torch.int32),
             empty(1),
             empty(tokens, H // 2, dtype=torch.uint8),
             empty(tokens, H // 16, dtype=e4m3),
@@ -783,7 +788,8 @@ def _glm5_3_args(
             empty(32768, i.rope),
             empty(tokens, dtype=torch.int64),
             *_setup.cache_views(empty(4096, 132 * i.page, dtype=torch.uint8)),
-            empty(3170, dtype=torch.int32),
+            # every request's pages (6-row windows)
+            empty(tokens // 6, 3170, dtype=torch.int32),
             empty(tokens, dtype=torch.int32),
             _setup.INDEXER_WEIGHT_SCALE,
         )
@@ -844,7 +850,7 @@ def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
             )
             if on
         ]
-        assert dsmem == ["norm_partial", "norm_input"]
+        assert dsmem == (["norm_partial", "norm_input"] if tokens <= 16 else [])
     else:
         ring = {
             f.tensor_name
@@ -1071,6 +1077,27 @@ def test_glm5_3_flash_ring_loads(name: str, tokens: int, raw: bool) -> None:
         and config["indexing"][fact.indexing_index] == "tensor_descriptor"
     }
     assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
+
+
+@_needs_gluon
+@pytest.mark.parametrize("tokens", [2, 8])
+def test_glm5_3_flash_mtp_moe_rows_ring_loads(tokens: int) -> None:
+    """The draft MoE's rows kernel (several requests' rows) loads
+    ``ROWS_RING_LOADS`` through the ring."""
+    from pretuned_kernels.megakernels.glm5_3_flash_tp4 import mtp_moe_tp4 as module
+
+    assert module.kernel_for(tokens) is module.glmf_mtp_moe_rows_tp4
+    with _modelled_ranks(4) as group:
+        args = _glm5_3_flash_args(module, group.group_name, tokens, False)
+        bound = module.glmf_mtp_moe_rows_tp4.bind(args)
+        config = module.mk_config(bound)
+    ring = {
+        fact.tensor_name
+        for fact in bound.config_spec.memory_op_facts
+        if fact.kind == "load"
+        and config["indexing"][fact.indexing_index] == "tensor_descriptor"
+    }
+    assert ring == set(module.ROWS_RING_LOADS), ring ^ set(module.ROWS_RING_LOADS)
 
 
 @skipUnlessCudaBuilt()
