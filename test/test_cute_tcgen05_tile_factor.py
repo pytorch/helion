@@ -965,3 +965,30 @@ def test_grouped_cluster_with_n_first(m: int) -> None:
         repaired = helion.Config.from_dict(copy.deepcopy(grouped))
         odd.config_spec.normalize(repaired, _fix_invalid=True)
         assert repaired.config["tcgen05_cluster_n"] == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_widened_n_clc_groups_and_ring_depth(dtype: torch.dtype) -> None:
+    with gb300_target(), forbid_cuda_work():
+        d = 128
+        for m, h, k, expand in (
+            (8192, 32, 2048, True),
+            (8192, 32, 384, True),
+            (8192, 32, 320, False),
+            (768, 160, 2048, True),
+        ):
+            x = torch.empty(m, k, dtype=dtype)
+            w = torch.empty(h, d, k + 8, dtype=dtype)[..., :k]
+            scale = torch.empty(d, dtype=dtype)
+            out = torch.empty(m, h, d, dtype=dtype)
+            bound = _q_proj_qknorm_mhd_cpu._bind_isolated((x, w, scale, out, 1e-6))
+            gen = bound.config_spec.create_config_generation()
+            options = {
+                (c["l2_groupings"][0], c["tcgen05_ab_stages"])
+                for _, seed in gen.seed_flat_config_pairs()
+                if (c := seed.config).get("tcgen05_tile_factor") == 2
+                and c["tcgen05_persistence_model"] == "clc_persistent"
+                and c.get("tcgen05_fallback_cluster")
+                and c["block_sizes"] == [256, 64]
+            }
+            assert options == ({(1, 6), (1, 5), (2, 6), (2, 5)} if expand else {(1, 6)})

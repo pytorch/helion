@@ -5537,6 +5537,23 @@ def _allowed_swap_ab_block_ms(
     return swap_ms
 
 
+def _skinny_swap_ab_placement_supported(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    placement = config.get(
+        TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY, TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+    )
+    # Only the full-tile SIMT store has a choice: the masked edge
+    # already reads its auxiliaries before acc.consumer_wait().
+    return placement == TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT or (
+        placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        and config.get("tcgen05_cluster_m", 1) == 1
+        and config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY) == TCGEN05_C_STORE_MODE_DIRECT
+        and pre_acc_wait_admissible(state, config)
+        and not facts._has_any_matmul_fact_edge_tile(state, config)
+    )
+
+
 def dense_swap_ab_refusal(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> str | None:
@@ -5573,14 +5590,11 @@ def dense_swap_ab_refusal(
         TCGEN05_AUX_LOAD_MODE_SIMT
     ):
         return "tcgen05_aux_load_mode='simt'"
-    if (
-        config.get(
-            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
-            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+    if not _skinny_swap_ab_placement_supported(state, config):
+        return (
+            "tcgen05_aux_load_placement='post_acc_wait' or 'pre_acc_wait' "
+            "for an eligible full-tile, single-CTA direct store"
         )
-        != TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
-    ):
-        return "tcgen05_aux_load_placement='post_acc_wait'"
     if config.get(TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY) is True:
         return "tcgen05_aux_fragment_hoist=False"
     if config.get(TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY, 0) != 0:
@@ -5725,10 +5739,6 @@ def _normalize_skinny_swap_ab(
             config[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = None
         if TCGEN05_AUX_LOAD_MODE_CONFIG_KEY in config:
             config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
-        if TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY in config:
-            config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
-                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
-            )
         if TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY in config:
             config[TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY] = False
         if TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY in config:
@@ -5824,6 +5834,10 @@ def _normalize_skinny_swap_ab(
             and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY) == "non_persistent"
         ):
             config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = "static_persistent"
+        if not _skinny_swap_ab_placement_supported(state, config):
+            config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+            )
     refusal = dense_swap_ab_refusal(state, config)
     if refusal is None:
         return

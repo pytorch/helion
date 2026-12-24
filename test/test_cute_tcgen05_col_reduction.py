@@ -1280,6 +1280,7 @@ def test_aligned_n_narrow_store_col_sum_seed(m: int, n: int, heavy: bool) -> Non
         spec.normalize(dict(seed.config), _fix_invalid=False)
         assert seed.config["pid_type"] == "persistent_interleaved"
         assert seed.config["l2_groupings"] == [4]
+        assert seed.config.get("cute_compiler_pipeline") == "opt2"
         assert seed.config["tcgen05_ab_stages"] == 6
         code = bound.to_code(seed)
         assert "_BLOCK_SIZE_1 = 192" in code

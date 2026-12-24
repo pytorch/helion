@@ -1363,6 +1363,11 @@ TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY = "tcgen05_epi_warp_groups"
 TCGEN05_TILE_FACTOR_CONFIG_KEY = "tcgen05_tile_factor"
 TCGEN05_FIXED_N_TWO_CTA_TILES = frozenset({64, 128, 256})
 TCGEN05_EPI_WARP_GROUP_CHOICES = (1, 2, 3, 4)
+# On a short K loop the MMA can finish before a transcendental
+# epilogue. The default and the search can share that work across
+# three groups of four warps.
+TCGEN05_SHORT_K_EPI_MAX_TILES = 16
+TCGEN05_SHORT_K_EPI_WARP_GROUPS = 3
 TCGEN05_EPI_WARPS_PER_GROUP = 4
 TCGEN05_EPILOG_SYNC_BARRIER_ID = 2
 # Named barrier of the split-K partial exchange (the epilogue warps only).

@@ -45,6 +45,7 @@ from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._compiler.cute.split_k_exchange import Tcgen05SplitKClusterNames
 from helion._compiler.cute.split_k_exchange import render_split_k_cluster_exchange
 from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import (
@@ -70,6 +71,7 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import epilogue_role as _epilogue_role
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 import helion.language as hl
 
@@ -92,6 +94,70 @@ def pair(*parts: dict[str, Any], **overrides: Any) -> dict[str, Any]:
 def two_groups(*parts: dict[str, Any], **overrides: Any) -> dict[str, Any]:
     """The 256x256x64 CTA-pair fanout with two epilogue warp groups."""
     return pair({GROUPS: 2}, *parts, **overrides)
+
+
+def _bias_tanh(x: Tensor, w: Tensor, bias: Tensor) -> Tensor:
+    m, k = x.shape
+    n = w.size(0)
+    out = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, x[i, r], w[j, r].T)
+        z = acc.to(x.dtype).float() + bias[j].float()
+        out[i, j] = torch.tanh(z).to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("m", "k", "grouped_seed"),
+    [(4096, 1024, True), (4096, 2048, False), (1024, 1024, False)],
+)
+def test_transcendental_seed_prices_three_epilogue_groups(
+    m: int, k: int, grouped_seed: bool
+) -> None:
+    kernel = helion.kernel(
+        _bias_tanh, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    bound = kernel._bind_isolated(
+        (
+            torch.empty((m, k), dtype=torch.bfloat16),
+            torch.empty((4096, k), dtype=torch.bfloat16),
+            torch.empty(4096, dtype=torch.bfloat16),
+        )
+    )
+    state = state_of(bound)
+    with bound.env:
+        generation = ConfigGeneration(bound.config_spec)
+        candidates = seeds._paired_pipeline_seed_configs(state)
+        grouped = [s for s in candidates if s.config.get(GROUPS) == 3]
+        assert candidates
+        # At 1024 x 4096 all 64 tiles fit in one wave. There is no
+        # next tile on the pair waiting for the epilogue to finish.
+        if not grouped_seed:
+            assert not grouped
+            return
+        assert grouped
+        for seed in grouped:
+            _, canonical = generation.canonicalize_flat(generation.flatten(seed))
+            config = canonical.config
+            assert config[GROUPS] == 3 and config[SUBTILE] == 32
+            assert config[PLACEMENT] == "post_acc_wait"
+            assert config["tcgen05_ab_stages"] == 5
+            assert smem._paired_pipeline_stage_limit(state, config) == 5
+    # One pair per tile, and a 2x2 cluster whose two pairs share each A tile.
+    assert [s.config["tcgen05_cluster_n"] for s in grouped] == [1, 2]
+    for seed in grouped:
+        code = bound.to_code(seed)
+        assert "tcgen05_epi_group = tcgen05_warp_idx // cutlass.Int32(4)" in code
+        assert "block=(32, 14, 1)" in code
+
+
+def test_plain_store_skips_grouped_epilogue_seeds() -> None:
+    bound = bind(plain_single)
+    with bound.env:
+        candidates = seeds._paired_pipeline_seed_configs(state_of(bound))
+    assert all(seed.config.get(GROUPS, 1) == 1 for seed in candidates)
 
 
 def test_two_group_hoist_renders_the_grouped_epilogue() -> None:
