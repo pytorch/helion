@@ -59,6 +59,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -2629,6 +2630,29 @@ class TestMatmulReduction(TestCase):
 
 @skipUnlessBackends(["cute"])
 class TestMatmulFusion(TestCase):
+    def test_reuse_extrema_respects_mutations(self):
+        def cast_before_write(x):
+            old = torch.ops.prims.convert_element_type.default(x, torch.float32)
+            x.flatten().fill_(-torch.inf)
+            return old.amax(1), x.ne(-torch.inf).any(1)
+
+        def compare_before_write(x):
+            old = x.ne(-torch.inf)
+            x.flatten().fill_(-torch.inf)
+            return x.amax(1), old.any(1)
+
+        def reduce_before_write(x):
+            old = x.amax(1)
+            x.flatten().fill_(-torch.inf)
+            return old, x.ne(-torch.inf).any(1)
+
+        for fn in (cast_before_write, compare_before_write, reduce_before_write):
+            x = torch.ones(2, 4, dtype=torch.bfloat16)
+            gm = make_fx(fn)(x.clone())
+            self.assertFalse(post_grad.reuse_extrema(gm.graph))
+            gm.recompile()
+            torch.testing.assert_close(gm(x.clone()), fn(x))
+
     def test_returned_row_reduction_input(self):
         # Put h = a @ b + r beside the statistics when a full-matrix r
         # would constrain the dot's tile. A broadcast vector stays cheap.
@@ -2927,6 +2951,53 @@ class TestMatmulFusion(TestCase):
             any(n.meta.get("inductor_realize_to_strides") for n in gm.graph.nodes)
         )
 
+    def test_rounded_matmul_predicate(self):
+        def sibling(a, b):
+            v = a @ b
+            x = v.float()
+            return x, x.flatten(0, 1).eq(-torch.inf).all(-1), torch.sin(v)
+
+        def local(a, b):
+            v = a @ b
+            return v.isinf(), torch.sin(v)
+
+        def separate(a, b):
+            v = a @ b
+            x = v.float()
+            return x, x.flatten(0, 1).amax(-1).ne(-torch.inf), torch.sin(v)
+
+        def folded(a, b):
+            x = (a @ b).float()
+            return x, x.flatten(0, 1).amax(-1).ne(-torch.inf)
+
+        def continuous(a, b):
+            x = (a @ b).float()
+            return x, x.flatten(0, 1).amax(-1)
+
+        a = cuda_tensor(8, 128, 64, dtype=torch.bfloat16)
+        b = cuda_tensor(8, 64, 256, dtype=torch.bfloat16)
+        for fn in (sibling, local, separate):
+            with self.subTest(fn=fn):
+                first, *_ = helion_sources(fn, a, b, autotune_effort="full")
+                self.assertIn("acc.to(torch.bfloat16).to(torch.float32)", first)
+                self.assertIn("torch.sin(acc)", first)
+        first, *_ = helion_sources(folded, a, b, autotune_effort="full")
+        self.assertIn("acc.to(torch.bfloat16).to(torch.float32)", first)
+        first, *_ = helion_sources(continuous, a, b, autotune_effort="full")
+        self.assertNotIn("acc.to(torch.bfloat16).to(torch.float32)", first)
+
+    def test_addmm_threshold_rounds_after_bias(self):
+        def fn(x, weight, bias):
+            y = torch.relu(torch.addmm(bias, x, weight))
+            return y, y <= 0
+
+        x = cuda_tensor(128, 64, dtype=torch.bfloat16)
+        weight = cuda_tensor(64, 256, dtype=x.dtype)
+        bias = cuda_tensor(256, dtype=x.dtype)
+        (src,) = helion_sources(fn, x, weight, bias, autotune_effort="full")
+        self.assertNotIn("acc.to(torch.bfloat16)", src)
+        self.assertLess(src.index("torch.relu("), src.index(".to(torch.bfloat16).to("))
+
     def test_product_rounding_before_epilogue(self):
         def fn(base, wide, a, b, c):
             y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
@@ -3022,6 +3093,233 @@ class TestMatmulFusion(TestCase):
         self.assertLess(source.index("torch.relu("), dot)
         self.assertLess(source.index("torch.abs("), dot)
         self.assertNotIn(".expand(", source)
+
+    def test_bmm_partial_max_and_sentinel(self):
+        def direct(a, w):
+            y = a @ w
+            return y.float(), y.float().amax(-1), y.ne(-torch.inf).any(-1)
+
+        def viewed(a, w):
+            y = torch.bmm(a, w).float()
+            rows = y.flatten(0, 1)
+            return y, rows.amax(1), ~rows.eq(-torch.inf).all(1)
+
+        a = cuda_tensor(8, 128, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 64, 256, dtype=torch.bfloat16)
+        for fn in (direct, viewed):
+            with self.subTest(fn=fn.__name__):
+                dot, fold = helion_sources(fn, a, w)
+                self.assertIn("acc.to(torch.bfloat16).to(torch.float32)", dot)
+                self.assertIn("ws_x[", dot)
+                self.assertIn("torch.amax(", dot)
+                self.assertIn("torch.amax(", fold)
+                self.assertIn(" != ", fold)
+
+    def test_bmm_pointwise_and_row_sum(self):
+        def fn(a, w, scale):
+            y = (a @ w).float() * scale
+            return y, y.unflatten(-1, (-1, 8)).sum((-1, -2))
+
+        a = cuda_tensor(8, 512, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 128, 512, dtype=torch.bfloat16)
+        scale = cuda_tensor(8, 512, 512, dtype=torch.float32)
+        dot, fold = helion_sources(fn, a, w, scale)
+        self.assertIn("torch.addmm(", dot)
+        self.assertIn("out0[tile_z.begin, tile_y, tile_x]", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("in0[tile_x, :]", fold)
+
+    def test_returned_bmm_pointwise_reduces_both_axes(self):
+        def fn(a, w, p, mask):
+            x = (a @ w).float() * p.float() * mask.float()
+            return x, x.sum(1), x.sum(2), x.sum(0)
+
+        a = cuda_tensor(128, 128, 32, dtype=torch.bfloat16)
+        w = cuda_tensor(128, 32, 128, dtype=torch.bfloat16)
+        p = cuda_tensor(128, 128, 128, dtype=torch.bfloat16)
+        mask = cuda_tensor(128, 128, 128, dtype=torch.bool)
+        dot, *folds = helion_sources(fn, a, w, p, mask)
+        self.assertIn("out0[tile_z.begin, tile_y, tile_x]", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("ws_y[", dot)
+        self.assertEqual(len(folds), 3)
+
+    def test_bmm_two_ragged_axes(self):
+        def pair(a, w):
+            y = a @ w
+            return y, y.sum(1), y.sum(2)
+
+        def row(a, w):
+            y = a @ w
+            return y, y.sum(2)
+
+        a = cuda_tensor(8, 272, 128, dtype=torch.float16)
+        w = cuda_tensor(8, 128, 240, dtype=torch.float16)
+        dot, *_ = helion_sources(row, a, w)
+        self.assertIn("ws_x[", dot)
+        self.assertNotIn("ws_y[", dot)
+        dot, *_ = helion_sources(pair, a, w)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("ws_y[", dot)
+
+    def test_bmm_reduces_both_matrix_directions(self):
+        def direct(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(2), y.sum(1), y.sum(0)
+
+        def viewed(a, w):
+            y = a @ w
+            return (
+                y.unflatten(-1, (-1, 8)).sum((-1, -2)),
+                y.movedim(1, -1).sum(-1),
+                y.sum(0),
+            )
+
+        def promoted(a, w):
+            y = torch.bmm(a, w)
+            return tuple(y.movedim(i, -1).float().sum(-1) for i in (2, 1, 0))
+
+        a = cuda_tensor(8, 1024, 128, dtype=torch.bfloat16)
+        for fn in (direct, viewed, promoted):
+            for w in (
+                cuda_tensor(8, 512, 128, dtype=torch.bfloat16).mT,
+                cuda_tensor(8, 128, 512, dtype=torch.bfloat16),
+            ):
+                with self.subTest(fn=fn.__name__, stride=w.stride()):
+                    code = helion_output_code(fn, a, w)
+                    dot, *sums = SOURCE_RE.findall(code)
+                    self.assertIn("_partials_x.flatten(0, 1)", code)
+                    self.assertNotIn("].permute(", dot)
+                    self.assertIn("torch.addmm(", dot)
+                    self.assertIn("in0[tile_z.begin, tile_y, tile_r]", dot)
+                    self.assertIn("out0[tile_z.begin, tile_y, tile_x]", dot)
+                    self.assertIn("ws_x[tile_z.begin, tile_y, tile_x.id]", dot)
+                    self.assertIn("ws_y[tile_z.begin, tile_y.id, tile_x]", dot)
+                    self.assertEqual(len(sums), 3)
+                    self.assertTrue(any("in0[tile_x, :]" in s for s in sums))
+                    self.assertTrue(any("in0[tile_y, :, tile_x]" in s for s in sums))
+
+    def test_bmm_reductions_without_matrix_store(self):
+        def fn(a, w):
+            y = a @ w
+            return y.sum(1), y.sum(2, dtype=torch.float32)
+
+        a = cuda_tensor(16, 512, 128, dtype=torch.float16)
+        w = cuda_tensor(16, 512, 128, dtype=torch.float16).mT
+        dot, first, second = helion_sources(fn, a, w)
+        self.assertNotIn("out0[", dot)
+        self.assertIn("ws_y[", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertEqual(sum(".to(torch.float16)" in s for s in (first, second)), 1)
+
+    def test_bmm_sum_with_scalar_view(self):
+        def fn(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(1), y.sum(2), y.as_strided((), ())
+
+        a = cuda_tensor(8, 1024, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 512, 128, dtype=torch.bfloat16).mT
+        dot = helion_sources(fn, a, w)[0]
+        self.assertIn("ws_y[", dot)
+        self.assertIn("ws_x[", dot)
+
+    def test_bmm_ineligible_sums_keep_the_split(self):
+        def relu(a, w):
+            y = torch.bmm(a, w).relu()
+            return y.sum(1), y.sum(2)
+
+        def mixed_axes(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(1), y.unflatten(-1, (-1, 2)).sum((1, 3))
+
+        def wider(a, w):
+            y = torch.bmm(a, w).double()
+            return y.sum(1), y.sum(2)
+
+        def chain(a, w):
+            y = torch.bmm(a, w).double()
+            return y.float().sum(2), y.movedim(1, -1).float().sum(-1)
+
+        for fn, b, m, n in (
+            (relu, 8, 1024, 512),
+            (mixed_axes, 2, 512, 1024),
+            (wider, 8, 1024, 512),
+            (chain, 8, 1024, 512),
+        ):
+            a = cuda_tensor(b, m, 128, dtype=torch.bfloat16)
+            w = cuda_tensor(b, n, 128, dtype=torch.bfloat16).mT
+            with self.subTest(fn=fn.__name__):
+                sources = helion_sources(fn, a, w)
+                self.assertNotIn("ws_x[", sources[0])
+                if fn is mixed_axes:
+                    # Direct sum(1) is eligible. The second sum reads
+                    # nonadjacent axes. Read its materialized input.
+                    self.assertIn("ws_y[", sources[0])
+                    self.assertIn("out0[tile_z.begin, tile_y, tile_x]", sources[0])
+                    self.assertIn("hl.arange(rdim) // 2", sources[-1])
+                    self.assertIn("hl.arange(rdim) % 2", sources[-1])
+                else:
+                    self.assertNotIn("ws_y[", sources[0])
+                    self.assertTrue(
+                        any("for tile_r in hl.tile(" in src for src in sources[1:])
+                    )
+
+    def test_bmm_overlapping_view_keeps_split(self):
+        def fn(a, w):
+            y = torch.bmm(a, w)
+            b, m, n = y.shape
+            # Each group of eight addresses spans 0 to 7 but reads 1
+            # and 6 twice and misses 3 and 4.
+            z = y.as_strided((b, m, n // 8, 2, 2, 2), (m * n, n, 8, 5, 1, 1))
+            return y.sum(1), z.sum((2, 3, 4, 5))
+
+        a = cuda_tensor(2, 128, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(2, 65536, 128, dtype=torch.bfloat16).mT
+        dot, *folds = helion_sources(fn, a, w)
+        self.assertIn("ws_y[", dot)
+        self.assertNotIn("ws_x[", dot)
+        # The separate reduction can split the long axis. Deferring its
+        # split would leave 256 programs looping over 65,536 elements.
+        self.assertEqual(len(folds), 3)
+        self.assertFalse(any("in hl.tile(65536):" in src for src in folds))
+
+    def test_bmm_reduction_boundaries(self):
+        def batch(a, w):
+            y = a @ w
+            return y.sum(2), y.sum(0)
+
+        def shifted(a, w):
+            y = a @ w
+            return y.sum(2), y[:, 1:].sum(1)
+
+        def pointwise(a, w):
+            y = a @ w
+            return y.sum(2), y.relu().sum(1)
+
+        def pair(a, w):
+            y = a @ w
+            return y.sum(2), y.sum(1)
+
+        for fn, m, k in (
+            (batch, 1024, 128),
+            (shifted, 1024, 128),
+            (pointwise, 1024, 128),
+            (pair, 64, 128),
+            (pair, 960, 80),
+            (pair, 960, 192),
+        ):
+            a = cuda_tensor(8, m, k, dtype=torch.bfloat16)
+            w = cuda_tensor(8, 512, k, dtype=torch.bfloat16).mT
+            with self.subTest(fn=fn.__name__, m=m, k=k):
+                src = "\n".join(helion_sources(fn, a, w))
+                self.assertNotIn("ws_y[", src)
+                if fn is pair:
+                    self.assertNotIn("ws_x[", src)
+                else:
+                    self.assertIn("ws_x[", src)
+                    self.assertIn("out0[tile_z.begin, tile_y, tile_x]", src)
+                    if fn is pointwise:
+                        self.assertIn("torch.relu(", src)
 
     def test_bmm_scales_over_flattened_heads(self):
         def fn(x, y, scale):

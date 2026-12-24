@@ -2359,6 +2359,32 @@ class TestInductorCute(InductorBackendTestCase):
 
     @pytest.mark.slow
     @needs_native_matmul
+    def test_matmul_returned_cast_and_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b, scale):
+            y = ((a @ b).float() * scale.float()).to(a.dtype)
+            return y, y.sum(0, dtype=torch.float32)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                # The product with scale is halfway between representable
+                # values. Summing it before the explicit cast changes the sum.
+                a = torch.zeros((4096, 512), device=DEVICE, dtype=dtype)
+                b = a.new_zeros((1024, 512))
+                a[:, 0] = 1.5
+                b[:, 0] = 1
+                scale = a.new_full((1024,), 1 + torch.finfo(dtype).eps)
+                args = (a, b.mT, scale)
+                dot, _ = self.compile(
+                    fn, *args, backend="cute", expected=fn(*args), tol=0
+                )
+                self.assertIn("return ws", dot)
+                self.assertEqual(dot.count(f".to({dtype})"), 1)
+
+    @pytest.mark.slow
+    @needs_native_matmul
     def test_matmul_reduction(self):
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.skipTest("requires Blackwell matrix reduction scheduling")
@@ -2602,9 +2628,123 @@ class TestInductorCute(InductorBackendTestCase):
             backend="cute",
         )
 
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_bmm_matrix_sums_and_batch_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(2), y.sum(1, dtype=torch.float32), y.sum(0)
+
+        # Integer inputs keep the comparison exact across all fold orders.
+        for m, k, n, dtype, fused in (
+            (1024, 128, 512, torch.bfloat16, True),
+            (1008, 128, 512, torch.float16, True),
+            (1024, 128, 528, torch.float16, True),
+            (1008, 128, 528, torch.float16, True),
+            (272, 128, 240, torch.float16, True),
+            (240, 128, 240, torch.bfloat16, True),
+            (272, 96, 240, torch.float16, False),
+        ):
+            a = torch.randint(-1, 2, (8, m, k), device=DEVICE, dtype=dtype)
+            w = torch.randint(-1, 2, (8, n, k), device=DEVICE, dtype=dtype).mT
+            with self.subTest(m=m, n=n, dtype=dtype):
+                src = self.compile(fn, a, w, expected=fn(a, w), tol=0, backend="cute")
+                self.assertEqual("ws_x[" in src[0], fused)
+                self.assertEqual("ws_y[" in src[0], fused)
+
+    @needs_native_matmul
+    def test_bmm_returned_epilogue_and_both_sums(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, w, p, mask):
+            y = torch.bmm(a, w).float() * p.float() * mask.float()
+            return y, y.sum(1), y.sum(2), y.sum(0)
+
+        def values(*sizes):
+            return torch.randint(-1, 2, sizes, device=DEVICE, dtype=torch.bfloat16)
+
+        a = values(128, 128, 32)
+        w = values(128, 32, 128)
+        p = values(128, 128, 128)
+        mask = values(128, 128, 128) > 0
+        args = (a, w, p, mask)
+        dot, *folds = self.compile(fn, *args, expected=fn(*args), tol=0, backend="cute")
+        self.assertIn("ws_x[", dot)
+        self.assertIn("ws_y[", dot)
+        self.assertEqual(len(folds), 3)
+
+    @needs_native_matmul
+    def test_bmm_ragged_row_and_batch_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, b):
+            y = torch.bmm(a, b)
+            return y, y.float().sum(2), y.float().sum(0)
+
+        for k in (128, 96):
+            a = torch.randint(-1, 2, (2, 1008, k), device=DEVICE, dtype=torch.float16)
+            w = torch.randint(-1, 2, (2, 528, k), device=DEVICE, dtype=a.dtype).mT
+            with self.subTest(k=k):
+                dot, *_ = self.compile(
+                    fn, a, w, expected=fn(a, w), tol=0, backend="cute"
+                )
+                self.assertEqual("ws_x[" in dot, k == 128)
+                self.assertNotIn("ws_y[", dot)
+
+    @needs_native_matmul
+    def test_bmm_partial_max_and_sentinel(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, b):
+            x = torch.bmm(a, b).float()
+            return x, x.amax(-1), x.ne(-torch.inf).any(-1)
+
+        # The finite fp32 dot in the first row rounds to -inf. The
+        # predicate must observe the same value as the partial maxima.
+        a = torch.zeros(8, 128, 64, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(8, 64, 256, dtype=a.dtype, device=DEVICE)
+        a[:, :2, 0] = -torch.finfo(a.dtype).max
+        a[:, 0, 1] = -float(3 * 2**118)
+        a[:, 1, 1] = -float(2**118)
+        a[:, 2, 0] = torch.nan
+        b[:, :2, :] = 1
+        dot, fold = self.compile(fn, a, b, expected=fn(a, b), backend="cute", tol=0)
+        self.assertIn("ws_x[", dot)
+        self.assertIn(" != ", fold)
+
     @needs_native_matmul
     def test_bmm_epilogue(self):
         self.check_bmm_epilogue("cute")
+
+    @needs_native_matmul
+    def test_bmm_finiteness_after_widening(self):
+        def fn(a, b):
+            x = torch.bmm(a, b).float()
+            return x, x.flatten(0, 1).eq(-torch.inf).all(-1)
+
+        def folded(a, b):
+            x = torch.bmm(a, b).float()
+            return x, x.amax(-1), x.amax(-1).ne(-torch.inf)
+
+        # The first three rows straddle the bf16 overflow boundary.
+        # Testing the fp32 accumulator would mark all three as finite.
+        a = torch.zeros(8, 128, 64, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(8, 64, 256, dtype=a.dtype, device=DEVICE)
+        a[:, :, 0] = -torch.finfo(a.dtype).max
+        for i in range(3):
+            a[:, i, 1] = -float((3 - i) * 2**118)
+        b[:, :2, :] = 1
+        for program in (fn, folded):
+            with self.subTest(program=program):
+                self.compile(
+                    program, a, b, expected=program(a, b), backend="cute", tol=0
+                )
 
     def test_mix_order_reduction(self):
         self.check_mix_order_reduction("cute")
