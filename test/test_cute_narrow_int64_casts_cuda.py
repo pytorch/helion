@@ -5,9 +5,12 @@ from __future__ import annotations
 import pytest
 import torch
 
+import helion
 from helion._testing import DEVICE
+from helion._testing.cute_cast_kernels import FOLDED_RANKS_CONFIG
 from helion._testing.cute_cast_kernels import casts
 from helion._testing.cute_cast_kernels import casts_reference
+from helion._testing.cute_cast_kernels import folded_ranks
 from helion._testing.cute_cast_kernels import masked
 from helion._testing.cute_cast_kernels import masked_reference
 from helion._testing.cute_cast_kernels import nearest
@@ -18,6 +21,8 @@ from helion._testing.cute_cast_kernels import rounded
 from helion._testing.cute_cast_kernels import rounded_reference
 from helion._testing.cute_cast_kernels import shifted
 from helion._testing.cute_cast_kernels import shifted_reference
+from helion._testing.cute_cast_kernels import uniforms
+from helion._testing.cute_cast_kernels import uniforms_reference
 from helion._testing.cute_cast_kernels import window_mean
 from helion._testing.cute_cast_kernels import window_mean_reference
 
@@ -78,3 +83,21 @@ def test_values_that_round_past_their_exact_bounds() -> None:
     x = torch.tensor([6, 7], device=DEVICE)
     for got, want in zip(_run(rounded, x), rounded_reference(x), strict=True):
         assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("seed", [7, -1])
+def test_random_words_become_the_numbers_of_eager(seed: int) -> None:
+    out = torch.empty(4096, 4, device=DEVICE)
+    assert torch.equal(_run(uniforms, out, seed), uniforms_reference(out, seed))
+
+
+def test_a_rank_folds_its_sign() -> None:
+    x = torch.randn((5, 64), dtype=torch.bfloat16, device=DEVICE)
+    # Ten distinct values above the noise, the greatest in the first columns: the
+    # ranks are the columns 0, 7, ... 49, two of them below the ninth.
+    x[:, ::7] = 17 - torch.arange(10, dtype=x.dtype, device=DEVICE)
+    config = helion.Config.from_dict(FOLDED_RANKS_CONFIG)
+    got = folded_ranks.bind((x, 8)).compile_config(config)(x, 8)
+    offset = torch.arange(8, device=DEVICE) * 7 - 9
+    want = torch.where(offset < 0, -offset - 1, offset)
+    assert torch.equal(got, want.expand_as(got))
