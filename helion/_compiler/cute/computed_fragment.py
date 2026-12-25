@@ -60,6 +60,7 @@ from .fragment_context import _static_selection_extent
 from .fragment_control_flow import FragmentControlFlow
 from .fragment_domain import selected_ownership
 from .fragment_dot import FragmentDotEmitter
+from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_expression import FragmentExpression
 from .fragment_launch import fragment_option_fits_shared_block
 from .fragment_launch import uses_shared_barrier
@@ -2632,6 +2633,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         and not requires_assertion_owner()
         else None
     ) or FragmentCompiler(cg, graphs)
+    compiler.whole_tile_products = (
+        root.graph_id not in cute_env_state(env).scalar_whole_tile_roots
+    )
     if shared_launch:
         # Shared launches can packetize the proved row-carry registers, not
         # the serial shared staging walks of arbitrary sibling phases.
@@ -2836,6 +2840,14 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             "the gathered producer did not finalize its certified single-page partial"
         )
     capacity = target_facts.per_cta_smem_capacity_bytes(compiler.env.device)
+    if (
+        capacity
+        and compiler.smem_bytes > capacity
+        and compiler.used_whole_tile_products
+    ):
+        # The tensor cores read padded copies of operands that the scalar loop reads
+        # in place. A root that these copies push past the capacity keeps that loop.
+        raise WholeTileProductsTooLarge(root.graph_id)
     if (
         required_owner
         and cg.statements_stack[-1] is compiler.df.body

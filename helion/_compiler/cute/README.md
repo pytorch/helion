@@ -1996,7 +1996,10 @@ regenerates after `RegisterTileUnsupported`, `VloopSinkNotApplied`,
 `FragmentMmaNotApplied`, `RingMmaNotApplied` or `LaneUnrollNotApplied`, with
 the knob that raised switched off, and after `VloopSinkLayoutRefused` (codegen
 refused the tile-first reduction layout `cute_vloop_sink` planned) with the
-knob still on and the default layout.  `materialized_fission` (and
+knob still on and the default layout.  After `WholeTileProductsTooLarge` (the
+operand copies of tensor-core products over whole tiles do not fit a computed
+fragment's shared memory) it keeps the config, and those products of the root
+stay in the scalar loop.  `materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.
 

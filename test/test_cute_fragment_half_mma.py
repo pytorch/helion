@@ -13,6 +13,9 @@ from helion._compiler.cute.target_facts import per_cta_smem_capacity_bytes
 from helion._testing import DEVICE
 from helion._testing import matchesBackends
 from helion._testing.cuda_graph import cuda_graph_for_replay
+from helion._testing.cute_fast_weights import fast_weights
+from helion._testing.cute_fast_weights import fast_weights_operands
+from helion._testing.cute_fast_weights import fast_weights_reference
 from helion._testing.cute_gathered_bf16 import partial_sink_inputs
 from helion._testing.cute_gathered_bf16 import routed_transposed_product
 from helion._testing.cute_gathered_bf16 import split_paged_attention
@@ -67,6 +70,26 @@ def test_half_mma_keeps_a_computed_loop_accumulator() -> None:
             x[:, step].float() * 0.5, y[:, step].float()
         )
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
+@pytest.mark.parametrize("steps", [256, 250])
+def test_products_over_the_steps_of_a_chunk(dtype: torch.dtype, steps: int) -> None:
+    args = fast_weights_operands(dtype, 32, 16, DEVICE, steps)
+    bound = fast_weights.bind(args)
+    mode = (
+        {"cute_fragment_half_mma": True}
+        if dtype == torch.bfloat16
+        else {"cute_fp32_dot": "tf32_mma"}
+    )
+    config = helion.Config.from_dict(dict(bound.config_spec.default_config()) | mode)
+    states = bound.compile_config(config)(*args)
+    for got, want in zip(states, fast_weights_reference(*args), strict=True):
+        # A row that a product missed would move each state by 1e-2 of its scale. A
+        # bf16 state is rounded by up to 4e-3 of it.
+        bound_on_error = 8e-3 if got.dtype == torch.bfloat16 else 3e-3
+        scale = want.float().abs().max().item()
+        torch.testing.assert_close(got, want, rtol=0, atol=bound_on_error * scale)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

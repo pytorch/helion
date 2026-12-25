@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import ast
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.cute import target_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_fast_weights import fast_weights
+from helion._testing.cute_fast_weights import fast_weights_operands
 from helion._testing.cute_half_mma import batched_dot
 from helion._testing.cute_half_mma import cast_dot
 from helion._testing.cute_half_mma import computed_dot
+from helion._testing.cute_repeated_axes import full_slice_tiled_dot
+import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
 KEY = "cute_fragment_half_mma"
@@ -79,6 +85,96 @@ def test_half_mma_is_searchable_and_predicates_partial_tiles(
         simt = bound.to_code(spec.default_config())
         assert "for fragment_k in" in simt
         assert f"_helion_fragment_mma.mma_{kind}(" not in simt
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=str)
+@pytest.mark.parametrize(("steps", "whole"), [(256, True), (250, False)])
+def test_chunks_that_divide_the_steps_use_the_tensor_cores(
+    dtype: torch.dtype, steps: int, whole: bool
+) -> None:
+    with cpu_target():
+        args = fast_weights_operands(dtype, 32, 16, torch.device("cpu"), steps)
+        bound = cpu_bind(fast_weights, args)
+        mode = {KEY: True} if dtype == torch.bfloat16 else {"cute_fp32_dot": "tf32_mma"}
+        config = dict(bound.config_spec.default_config()) | mode
+        code = bound.to_code(helion.Config.from_dict(config))
+    # One product contracts the keys, the other the steps of a chunk; the last
+    # chunk of 250 steps is partial.
+    kind = "bf16" if dtype == torch.bfloat16 else "tf32"
+    assert code.count(f"_helion_fragment_mma.mma_{kind}(") == (2 if whole else 1)
+    assert code.count("for fragment_k in") == (0 if whole else 1)
+
+
+def test_chunks_whose_padded_copies_do_not_fit_keep_the_scalar_loop() -> None:
+    x = torch.empty(2, 64, 512)
+    config = helion.Config(
+        block_sizes=[1, 256], cute_fragment_threads=64, cute_fp32_dot="tf32_mma"
+    )
+    sources = []
+    with cpu_target():
+        bound = cpu_bind(full_slice_tiled_dot, (x, x.clone(), False))
+        # The operands, the carry and the product take 163,840 bytes, and the padded
+        # copies that the tensor cores read another 140,288.
+        for capacity in (331_776, 232_448):
+            with patch.object(
+                target_facts, "per_cta_smem_capacity_bytes", return_value=capacity
+            ):
+                sources.append(bound.to_code(config))
+    roomy, tight = sources
+    assert "_helion_fragment_mma.mma_tf32(" in roomy
+    assert "for fragment_k in" not in roomy
+    assert "_helion_fragment_mma" not in tight
+    assert "for fragment_k in range(256):" in tight
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _staged_columns(x, a, fragment_buffer_8, c, d, e, copies, out):
+    a_out, b_out, c_out, d_out, e_out = copies
+    for rows in hl.tile(x.size(0), block_size=16):
+        staged_x = x[rows, :]
+        out[rows.id, :, :] = hl.dot(staged_x.T, staged_x) + 1
+        # Each column block is staged until its successor is loaded.
+        staged_a = a[rows, :]
+        staged_b = fragment_buffer_8[rows, :]
+        a_out[rows, :] = staged_a
+        staged_c = c[rows, :]
+        b_out[rows, :] = staged_b
+        staged_d = d[rows, :]
+        c_out[rows, :] = staged_c
+        staged_e = e[rows, :]
+        d_out[rows, :] = staged_d
+        e_out[rows, :] = staged_e
+    return out
+
+
+def test_the_scalar_loop_is_what_it_is_without_the_attempt() -> None:
+    # The scalar root shares the memory of its buffers and just fits: ties in that
+    # placement go by name, and an argument can have the name of a buffer.
+    columns = tuple(
+        torch.empty(64, width, dtype=dtype)
+        for width, dtype in (
+            (16, torch.float32),
+            (32, torch.float16),
+            (32, torch.bfloat16),
+            (32, torch.int16),
+            (4, torch.int32),
+        )
+    )
+    copies = tuple(torch.empty_like(column) for column in columns)
+    args = (torch.empty(64, 16), *columns, copies, torch.empty(4, 16, 16))
+    sources = []
+    with cpu_target():
+        bound = cpu_bind(_staged_columns, args)
+        for product, capacity in (("tf32_mma", 0), ("tf32_mma", 2048), ("simt", 2048)):
+            config = helion.Config(cute_fragment_threads=64, cute_fp32_dot=product)
+            with patch.object(
+                target_facts, "per_cta_smem_capacity_bytes", return_value=capacity
+            ):
+                sources.append(bound.to_code(config).replace(product, "PRODUCT"))
+    roomy, tight, scalar = sources
+    assert "_helion_fragment_mma" in roomy
+    assert "fragment_arena" in tight
+    assert tight == scalar
 
 
 @pytest.mark.parametrize("capability", [(7, 5), None])

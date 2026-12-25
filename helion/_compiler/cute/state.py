@@ -244,6 +244,10 @@ class CuteEnvState:
     # ``vloop_sink_reduction_layout_disabled`` meanwhile.
     vloop_sink_reduction_layout_planned: bool = False
     vloop_sink_reduction_layout_disabled: bool = False
+    # Roots whose products over whole tiles stay in the scalar loop: set by
+    # ``generate_ast`` while it regenerates a kernel in which the operand copies
+    # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
+    scalar_whole_tile_roots: frozenset[int] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
