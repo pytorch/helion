@@ -408,6 +408,7 @@
  "test/test_cute_root_grid_index.py": 29.4,
  "test/test_cute_row_lookahead.py": 16.6,
  "test/test_cute_row_reduction.py": 1.2,
+ "test/test_cute_row_slices.py": 24.3,
  "test/test_cute_row_stream_seeds.py": 12.2,
  "test/test_cute_scalar_float_operands.py": 30.6,
  "test/test_cute_scalar_load_hints.py": 16.0,

@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
 from typing import NoReturn
+from typing import TypeGuard
 from typing import TypeVar
 from typing import cast
 
@@ -90,6 +91,7 @@ from ..tile_strategy import _to_sympy
 from ..utils import compute_slice_size
 from . import thread_budget
 from .analysis.broadcast_axis import explicitly_replicated_axis
+from .analysis.elementwise_kernel import computes_each_element
 from .argreduce import codegen_packed_reduction
 from .device_state import CuteVloopWrapperFact
 from .execution_plans import VloopSinkLayoutRefused
@@ -1684,9 +1686,10 @@ class CutePersistentReductionEmitter(
         (``_meets_axis_in_a_value``).  The sibling is
 
         * in a kernel without reductions (``pointwise_facts``), another
-          full-slice axis when the config spells the same explicit thread
-          count for both and both static extents are multiples of it, so no
-          thread falls outside either (``_pointwise_axis_partner``);
+          full-slice axis, whole or rolled into chunks, when the config spells
+          the same explicit thread count for both and both static extents are
+          multiples of it, so no thread falls outside either
+          (``_pointwise_axis_partner``);
         * otherwise a reduction owning a thread axis (an RMSNorm row beside
           the half rows of rotate_half), unless the config spells another
           thread count for this block (``_reduction_axis_partner``).  The
@@ -1806,7 +1809,7 @@ class CutePersistentReductionEmitter(
 
     def _pointwise_axis_partner(
         self, concurrent: list[TileStrategy], size_hint: int
-    ) -> PersistentReductionStrategy | None:
+    ) -> PersistentReductionStrategy | LoopedReductionStrategy | None:
         """The full-slice sibling of a pure pointwise kernel spelling this
         block's explicit thread count (``plan_axis_partner``)."""
         strategy = self.strategy
@@ -1823,11 +1826,8 @@ class CutePersistentReductionEmitter(
             return None
         for sibling in concurrent:
             if (
-                isinstance(sibling, PersistentReductionStrategy)
-                and sibling is not strategy
-                and sibling._cute_axis_partner is None
-                and sibling._cute_requested_threads == requested
-                and sibling._thread_count == requested
+                sibling is not strategy
+                and self._owns_an_axis_of(sibling, requested)
                 # Another root's block shares no CTA with this one, whose
                 # root's own blocks would take the axis it leaves them.
                 and strategy.fn.tile_strategy.blocks_share_one_root(
@@ -1842,6 +1842,34 @@ class CutePersistentReductionEmitter(
                 ):
                     return sibling
         return None
+
+    def _owns_an_axis_of(
+        self, sibling: TileStrategy, requested: int
+    ) -> TypeGuard[PersistentReductionStrategy | LoopedReductionStrategy]:
+        """Whether ``sibling`` is a full slice on a thread axis of its own, of the
+        ``requested`` threads that the config spells for it.
+
+        A rolled slice gives its axis only in a kernel of one root loop without views
+        (``computes_each_element``).  A view can store this slice's elements over the
+        rolled one, no value or subscript carrying both blocks as dims, and the
+        refusal of that (``view_subtile.shared_lane_conflict``) does not see a store
+        outside the rolled slice's loop.  A second root can launch more threads on the
+        axis than this slice has, which no mask keeps off its row."""
+        if isinstance(sibling, PersistentReductionStrategy):
+            return (
+                sibling._cute_axis_partner is None
+                and sibling._cute_requested_threads == requested
+                and sibling._thread_count == requested
+            )
+        return (
+            isinstance(sibling, LoopedReductionStrategy)
+            and sibling._thread_count == requested
+            and _configured_block_entry(
+                self.strategy.fn, "num_threads", sibling.block_index, 0
+            )
+            == requested
+            and computes_each_element(HostFunction.current().device_ir)
+        )
 
     def _cute_runtime_lane_group_params(self, group_span: int) -> tuple[str, int]:
         """Lane expression and group count that key a two-stage shared reduce's
