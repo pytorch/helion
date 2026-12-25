@@ -243,8 +243,10 @@ def _accuracy(
     inputs: Sequence[object],
     post_args: Sequence[object],
 ) -> dict[str, object]:
-    """The case's accuracy rule, as autotuning applied it: an ``AccuracyCheck``'s
-    tolerances, or the ``autotune_baseline_*`` settings (``_tolerances``).
+    """The case's elementwise tolerances from ``AccuracyCheck`` or the
+    ``autotune_baseline_*`` settings (``_tolerances``). Handoff keeps this
+    stricter check. The search's fp16/bf16 roundoff allowance depends on
+    repeated execution of its baseline and is not exported.
 
     ``atol_scale`` is the check's per-tensor atol scaling (None, "rms" or
     "peak"); ``scale_atol`` repeats ``atol_scale == "rms"`` for evaluators
