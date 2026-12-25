@@ -2246,6 +2246,14 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * (w_col * z[None, :]).sum(0)
             return out
 
+        # The sum over the inserted axis sums the row in the backward.
+        @helion.kernel(autotune_effort="none")
+        def summed_axis_kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None, :].sum(1)
+            return out
+
         # Without the axis, equal lengths compare x and t pairwise.
         x = torch.randn(64, device=DEVICE)
         t = torch.randn(64, device=DEVICE)
@@ -2257,6 +2265,7 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             (squeezed_kernel, (x, t)),
             (outer_kernel, (rows, w, z)),
             (squeezed_outer_kernel, (rows, w, z)),
+            (summed_axis_kernel, (rows, w[None, :])),
         ):
             k(*args)
             with self.assertRaisesRegex(
@@ -2380,6 +2389,23 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * gelu.squeeze(0)
             return out
 
+        # A squeeze or a reshape removes an axis inserted after w's own.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_trailing_squeeze(
+            x: torch.Tensor, w: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[None, :, None].squeeze(-1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_reshape(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None].reshape(1, w.size(0))
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(16, 32, device=DEVICE)
         w = torch.randn(32, device=DEVICE)
@@ -2394,6 +2420,8 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 mul_weight_gelu_squeeze,
                 lambda x, w: x * (w * torch.sigmoid(1.702 * w)),
             ),
+            (mul_weight_trailing_squeeze, operator.mul),
+            (mul_weight_reshape, operator.mul),
         ):
             kernel(x, w)
             grad_x, grad_w = helion.experimental.backward(kernel, grad_out, x, w)
@@ -2486,6 +2514,24 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[:, tile_n] = x[:, :] * y[:, tile_n]
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_join(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[:, None, :] * z[:, :]).squeeze(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_normalized(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[:, None, :]
+                v = v / v.abs().sum(-1, keepdim=True)
+                out[tile_m, :] = x[tile_m, :] * v.squeeze(1)
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(64, device=DEVICE)
         t = torch.randn(5, device=DEVICE)
@@ -2499,8 +2545,8 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         # still read t whole. A 2-D loop keeps its per-tile loads of a weight
         # that the forward reads whole along the loop's own axes, also when a
         # squeeze drops an axis that its subscript inserts, after a rank-0
-        # scale or other whole reads join it. An input read whole with more
-        # than one axis still sets the iteration shape.
+        # scale, other whole reads or a reduction with keepdim. An input read
+        # whole with more than one axis still sets the iteration shape.
         cases = (
             ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
             (
@@ -2549,6 +2595,18 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                     torch.randint(1, 4, (1, 32), dtype=torch.int32, device=DEVICE),
                 ),
                 operator.mul,
+            ),
+            (
+                "2d_inserted_axis_beside_row",
+                mul_row_weight_join,
+                (rows, w, z),
+                lambda x, w, z: x * (w * z),
+            ),
+            (
+                "2d_keepdim_normalized_weight",
+                mul_row_weight_normalized,
+                (rows, w),
+                lambda x, w: x * (w / w.abs().sum(-1, keepdim=True)),
             ),
         )
         for case, kernel, args, reference in cases:

@@ -5777,29 +5777,104 @@ def _node_ndim(node: object) -> int | None:
     return val.ndim if isinstance(val, torch.Tensor) else None
 
 
-def _none_behind_real_axis(mask: tuple[bool, ...]) -> bool:
-    """Whether a ``None`` axis (``True``) lies behind a real one, as in ``t[:, None]``."""
-    return False in mask and True in mask[mask.index(False) :]
+# The backward replays the forward's ops on each whole input without the
+# ``None`` axes of its subscript. A value computed from whole loads alone maps
+# to the kinds of its axes in the forward and in that replay, ``True`` for an
+# extent other than 1; the wider axes of the two correspond one to one, in
+# order.
+_WholeAxes = tuple[tuple[bool, ...], tuple[bool, ...]]
+
+_AXIS_REDUCTIONS = (
+    torch.ops.aten.sum.dim_IntList,
+    torch.ops.aten.mean.dim,
+    torch.ops.aten.amax.default,
+    torch.ops.aten.amin.default,
+)
+_RESHAPES = (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
 
 
-def _broadcast_none_axes(
-    masks: list[tuple[bool, ...]], ndim: int
-) -> tuple[bool, ...] | None:
-    """Right-align the ``None``-axis masks of a pointwise op's operands.
+def _is_wide(size: object) -> bool:
+    """Whether an axis of this size may hold more than one element."""
+    return not (isinstance(size, int) and size == 1)
 
-    An axis of the result is a ``None`` axis when no operand has a real axis
-    there. Returns ``None`` when a ``None`` axis behind a real one in one
-    operand lines up with a real axis of another: without that axis, the
-    backward pairs the real axes differently.
-    """
-    rows = [(None,) * (ndim - len(mask)) + mask for mask in masks]
-    joined = tuple(False not in column for column in zip(*rows, strict=True))
-    for row in rows:
-        if False in row:
-            first = row.index(False)
-            if any(row[i] is True and not joined[i] for i in range(first + 1, ndim)):
+
+def _matches_forward(axes: _WholeAxes) -> bool:
+    """Whether the replayed value, padded with leading axes of extent 1, has
+    the forward value's shape, and so broadcasts as it does."""
+    fwd, bare = axes
+    return len(bare) <= len(fwd) and (False,) * (len(fwd) - len(bare)) + bare == fwd
+
+
+def _axis_indices(dims: object, ndim: int) -> set[int] | None:
+    """Axes that an op's ``dims`` names in a value of ``ndim`` axes, every
+    axis for ``None`` or ``[]``; ``None`` where the op would raise."""
+    if dims is None or dims == []:
+        return set(range(ndim))
+    bound = max(ndim, 1)
+    named = list(dims) if isinstance(dims, (list, tuple)) else [dims]
+    valid = [d for d in named if isinstance(d, int) and -bound <= d < bound]
+    if len(valid) < len(named):
+        return None
+    return {d % bound for d in valid} if ndim else set()
+
+
+def _broadcast_whole_axes(operands: list[_WholeAxes]) -> _WholeAxes | None:
+    """Axes of a pointwise op's result, or ``None`` when the replay pairs the
+    operands' wide axes otherwise than the forward, as an outer product
+    ``w[:, None] * z[None, :]`` does."""
+    pairs: dict[int, int] = {}
+    for fwd, bare in operands:
+        forward_wide = [len(fwd) - 1 - i for i, wide in enumerate(fwd) if wide]
+        replay_wide = [len(bare) - 1 - i for i, wide in enumerate(bare) if wide]
+        for f, b in zip(forward_wide, replay_wide, strict=True):
+            if pairs.setdefault(f, b) != b:
                 return None
-    return joined
+    replay = [pairs[f] for f in sorted(pairs)]
+    if replay != sorted(set(replay)):
+        return None
+    ndim = max(len(fwd) for fwd, _ in operands)
+    replay_ndim = max(len(bare) for _, bare in operands)
+    return (
+        tuple(ndim - 1 - i in pairs for i in range(ndim)),
+        tuple(replay_ndim - 1 - i in replay for i in range(replay_ndim)),
+    )
+
+
+def _replayed_axes(node: Node, axes: _WholeAxes) -> tuple[_WholeAxes | None, bool]:
+    """Axes of a squeeze or a reduction over dims of one value.
+
+    The replay applies the op's dims to its own axes. Returns the result's
+    axes, ``None`` where they are not known, and whether the replay computes
+    the forward's values: a reduction must reduce the same wide axes.
+    """
+    fwd, bare = axes
+    target, args = node.target, node.args
+    if target in (torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims):
+        f_idx = _axis_indices(args[1], len(fwd))
+        b_idx = _axis_indices(args[1], len(bare))
+        if f_idx is None or b_idx is None:
+            return None, True
+        return (
+            tuple(w for i, w in enumerate(fwd) if w or i not in f_idx),
+            tuple(w for i, w in enumerate(bare) if w or i not in b_idx),
+        ), True
+    dims = args[1] if len(args) > 1 else node.kwargs.get("dim")
+    keepdim = args[2] if len(args) > 2 else node.kwargs.get("keepdim", False)
+    f_idx = _axis_indices(dims, len(fwd))
+    b_idx = _axis_indices(dims, len(bare))
+    if f_idx is None or b_idx is None:
+        return None, True
+    # Each wide axis by its place among the wide ones.
+    reduced = {sum(fwd[:i]) for i in f_idx if fwd[i]}
+    if reduced != {sum(bare[:i]) for i in b_idx if bare[i]}:
+        return None, False
+
+    def reduce(kinds: tuple[bool, ...], idx: set[int]) -> tuple[bool, ...]:
+        if keepdim:
+            return tuple(w and i not in idx for i, w in enumerate(kinds))
+        return tuple(w for i, w in enumerate(kinds) if i not in idx)
+
+    return (reduce(fwd, f_idx), reduce(bare, b_idx)), True
 
 
 def _keeps_axes(target: object) -> bool:
@@ -5811,18 +5886,21 @@ def _keeps_axes(target: object) -> bool:
 
 
 def _whole_value_axes(
-    graph: torch.fx.Graph, loads: dict[Node, tuple[bool, ...]]
-) -> dict[Node, tuple[bool, ...] | None]:
-    """Values whose axes all come from whole loads, with their ``None`` axes.
+    graph: torch.fx.Graph, loads: dict[Node, _WholeAxes]
+) -> tuple[dict[Node, _WholeAxes | None], set[Node]]:
+    """Values computed from whole loads alone, with their axes (``_WholeAxes``).
 
-    The backward reads a whole input without the ``None`` axes of its
-    subscript, so each value maps to a mask of those axes. Pointwise ops and
-    casts join their operands' masks (``_broadcast_none_axes``). After other
-    ops a value with ``None`` axes maps to ``None``, as its axes are no longer
-    known. Operands whose masks cannot be joined meet there instead, and the
-    op is left out. Rank-0 operands, such as ``scale[()]``, bring no axes.
+    Pointwise ops and casts broadcast their operands' axes, and squeezes and
+    reductions over dims replay their dims (``_replayed_axes``). A reshape
+    gives the forward's axes, and so does another op on values that the
+    replay reads as the forward does; after another op, a value whose replay
+    lacks axes maps to ``None``, as its axes are no longer known. Rank-0
+    operands, such as ``scale[()]``, bring no axes. Also returns the values
+    that the replay computes otherwise than the forward, as an outer product
+    of two whole loads.
     """
-    axes: dict[Node, tuple[bool, ...] | None] = dict(loads)
+    axes: dict[Node, _WholeAxes | None] = dict(loads)
+    mismatched: set[Node] = set()
     for node in graph.nodes:
         ndim = _node_ndim(node)
         tensors = [a for a in node.all_input_nodes if _node_ndim(a) is not None]
@@ -5835,36 +5913,61 @@ def _whole_value_axes(
             or any(a not in axes and _node_ndim(a) for a in tensors)
         ):
             continue
-        masks = [axes[a] for a in tensors if _node_ndim(a)]
-        known = [mask for mask in masks if mask is not None]
-        if len(known) == len(masks) and _keeps_axes(node.target):
-            joined = _broadcast_none_axes(known, ndim)
-            if joined is not None:
-                axes[node] = joined
-        elif len(known) == len(masks) and not any(True in mask for mask in known):
-            axes[node] = (False,) * ndim
-        elif len(masks) == 1:
+        operands = [axes[a] for a in tensors if _node_ndim(a)]
+        known = [op for op in operands if op is not None]
+        result: _WholeAxes | None = None
+        matches = True
+        if len(known) < len(operands):
+            if len(operands) > 1:
+                continue
+        elif _keeps_axes(node.target) and known:
+            result = _broadcast_whole_axes(known)
+            matches = result is not None
+        elif len(known) == 1 and node.target in (
+            torch.ops.aten.squeeze.dim,
+            torch.ops.aten.squeeze.dims,
+            *_AXIS_REDUCTIONS,
+        ):
+            result, matches = _replayed_axes(node, known[0])
+        elif all(fwd == bare for fwd, bare in known) or (
+            len(known) == 1 and node.target in _RESHAPES
+        ):
+            # The replay gives a reshape the forward's sizes, and the axes it
+            # lacks hold one element each.
+            kinds = tuple(_is_wide(size) for size in node.meta["val"].shape)
+            result = (kinds, kinds)
+        elif len(known) > 1:
+            continue
+        if not matches:
+            mismatched.add(node)
+        elif result is None or len(result[0]) == ndim:
+            axes[node] = result
+        else:
             axes[node] = None
-    return axes
+    return axes, mismatched
 
 
 def _load_meeting(
-    load: Node, axes: dict[Node, tuple[bool, ...] | None], real: int
+    load: Node,
+    axes: dict[Node, _WholeAxes | None],
+    mismatched: set[Node],
+    real: int,
 ) -> tuple[int, bool]:
     """Where a whole load's value first meets another tensor.
 
     Values computed from whole loads alone (``_whole_value_axes``) still
     count as the load's value; walking the graph in order sees every path to
     a node before the node. Returns the highest rank of a value that combines
-    it with another tensor, and whether a ``None`` axis behind a real one is
-    still there at such a value. With its axes unknown, a value counts as
-    keeping one when it has more axes than the load's ``real`` axes. A
-    squeeze can drop that axis before then, as in
-    ``x[tile, :] * w[:, None, :].squeeze(1)``.
+    it with another tensor, and whether the replay reads such a value
+    otherwise than the forward: values that it computes otherwise, or does
+    not pad to the forward's shape. With its axes unknown, a value counts as
+    misread when it has more axes than the load's ``real`` ones. A squeeze can
+    drop an inserted axis before then, as in
+    ``x[tile, :] * w[None, :, None].squeeze(-1)``.
     """
     derived = {load}
     combined = 0
-    keeps = False
+    misread = False
     for node in load.graph.nodes:
         reads = [a for a in node.all_input_nodes if a in derived]
         if not reads:
@@ -5875,14 +5978,15 @@ def _load_meeting(
         ndim = _node_ndim(node)
         read = max(_node_ndim(a) or 0 for a in reads)
         combined = max(combined, read if ndim is None else ndim)
+        misread = misread or node in mismatched
         for a in reads:
-            mask = axes[a]
-            keeps = keeps or (
+            value_axes = axes[a]
+            misread = misread or (
                 (_node_ndim(a) or 0) > real
-                if mask is None
-                else _none_behind_real_axis(mask)
+                if value_axes is None
+                else not _matches_forward(value_axes)
             )
-    return combined, keeps
+    return combined, misread
 
 
 def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, int]:
@@ -5894,27 +5998,33 @@ def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, in
     ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every iteration reads all of
     such a tensor. Unlike ``_extract_forward_untiled_inputs``, a
     scalar index such as an ``hl.grid`` index keeps a tensor out. A ``None``
-    after a sliced axis that is still there when the value meets another
-    tensor, as in ``t[:, None]``, is rejected: the backward reads the tensor
-    without it.
+    after a sliced axis is rejected where the backward, which reads the
+    tensor without it, would read the value otherwise, as for ``t[:, None]``
+    compared with ``x[tile]``.
     """
     loads = list(_forward_input_loads(forward_graph))
-    load_masks = {
-        load: tuple(idx is None for idx in sub_list)
-        + (False,) * ((_node_ndim(load) or 0) - len(sub_list))
-        for _, sub_list, load in loads
-        if all(idx is None or _is_full_slice(idx) for idx in sub_list)
-    }
-    axes = _whole_value_axes(forward_graph, load_masks)
+    whole_loads: dict[Node, _WholeAxes] = {}
+    for _, sub_list, load in loads:
+        host = load.args[0]
+        if isinstance(host, Node) and all(
+            idx is None or _is_full_slice(idx) for idx in sub_list
+        ):
+            host_kinds = tuple(_is_wide(size) for size in host.meta["val"].shape)
+            rest = iter(host_kinds)
+            fwd = tuple(False if idx is None else next(rest) for idx in sub_list)
+            whole_loads[load] = (fwd + tuple(rest), host_kinds)
+    axes, mismatched = _whole_value_axes(forward_graph, whole_loads)
     whole: dict[str, bool] = {}
     max_load_ndim: dict[str, int] = {}
     for name, sub_list, load in loads:
-        mask = load_masks.get(load)
-        whole[name] = whole.get(name, True) and mask is not None
-        if mask is None:
+        whole[name] = whole.get(name, True) and load in whole_loads
+        if load not in whole_loads:
             continue
-        combined, keeps = _load_meeting(load, axes, mask.count(False))
-        if keeps and _none_behind_real_axis(mask):
+        combined, misread = _load_meeting(
+            load, axes, mismatched, len(whole_loads[load][1])
+        )
+        sliced = [i for i, idx in enumerate(sub_list) if idx is not None]
+        if misread and sliced and None in sub_list[sliced[0] :]:
             raise exc.AutodiffNotSupported(
                 f"{name!r}, which the forward loads whole, has an axis inserted "
                 "after a sliced one"
