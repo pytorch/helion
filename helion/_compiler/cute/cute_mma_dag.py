@@ -1083,7 +1083,11 @@ MMA_DAG_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4)
 # measured (none and all l2_last included), while 25 other one-stage
 # unroll-4 points (one to 16 pages a tile, one to eight warps) stayed
 # exact.  So every one-stage ring is capped; no unroll-2 and no deeper ring
-# measured went wrong.
+# measured went wrong.  All of that was measured while the kernels' names
+# held "cutlass", which can cost a kernel its thread index
+# (``standalone_launcher._standalone_compile``).  Later, on a B200, that tile
+# was right at unroll 4 under both names, with eight hint patterns (the two
+# logged ones among them) on two batches; the other points were not repeated.
 MMA_DAG_ONE_STAGE_MAX_UNROLL = 2
 # The assembler that measurement read (the producer its cubins name,
 # ``sass_check.assembler``): a CuTe DSL that embeds another one fails

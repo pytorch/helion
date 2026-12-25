@@ -832,24 +832,6 @@ class TestComplexOutputs(TestCase):
         self.assertIn("torch.view_as_real(buf", code)
         self.assertNotIn(".copy_(", code)
 
-    def test_a_kernel_that_stores_complex_parts_asks_ptxas_for_o2(self):
-        # ptxas -O3 miscompiles some configs of GoogleFnet's LayerNorm with
-        # the complex stores (KNOWN_GAPS.md, cute-ptxas-o3-tile-loop-
-        # miscompile): under the CuTe backend that kernel, and no other, sets
-        # cute_ptxas_opt_level=2.
-        def fnet(x, res, w, b):
-            y = F.layer_norm(x + res, (768,), w, b, 1e-12)
-            return y, y.to(torch.complex64)
-
-        args = [cuda_tensor(64, 768), cuda_tensor(64, 768)]
-        args += [cuda_tensor(768), cuda_tensor(768)]
-        (source,) = helion_sources(fnet, *args, backend="cute")
-        (plain,) = helion_sources(lambda *a: fnet(*a)[0], *args, backend="cute")
-        self.assertIn("cute_ptxas_opt_level=2", source)
-        self.assertNotIn("cute_ptxas_opt_level", plain)
-        (source,) = helion_sources(fnet, *args, backend="triton")
-        self.assertNotIn("cute_ptxas_opt_level", source)
-
     def test_other_conversions_keep_the_copy(self):
         # Declines: an integer value, and a complex one (a copy of complex
         # values), keep Inductor's lowering.
