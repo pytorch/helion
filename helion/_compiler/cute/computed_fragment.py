@@ -293,6 +293,19 @@ class FragmentCompiler(
         finally:
             self.expression = previous
 
+    def owned_reduction(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        reduction_shape: tuple[int, ...],
+        compute_dtype: torch.dtype,
+        kind: str,
+        element: Callable[[tuple[str, ...], tuple[str, ...]], str],
+        combine: Callable[[str, str], str],
+    ) -> Fragment | None:
+        """The result of a reduction whose storage a subclass owns."""
+        return None
+
     def pointwise(self, node: Node, values: dict[Node, object]) -> Fragment:
         lowering = cast("PointwiseLowering | ReductionLowering", node.meta["lowering"])
         inputs = lowering.input_nodes(node)
@@ -400,6 +413,18 @@ class FragmentCompiler(
                     # including a NaN encountered in a preceding local tile.
                     expression = f"{left} if {left} != {left} else ({expression})"
                 return expression
+
+            owned = self.owned_reduction(
+                result_shape,
+                fake.dtype,
+                reduction_shape,
+                compute_dtype,
+                lowering.reduction_type,
+                element,
+                combine,
+            )
+            if owned is not None:
+                return owned
 
             if node in self.scan_reductions:
                 plan = self.scan_reductions[node]
@@ -2106,6 +2131,10 @@ def prefer_computed_fragment_root(cg: GenerateAST, root_graph_id: int) -> bool:
                     spec.cute_fragment_warp_result_root_ids,
                 ),
                 (
+                    config.get("cute_fragment_register_lanes", 0) != 0,
+                    spec.cute_fragment_register_lanes_root_ids,
+                ),
+                (
                     config.get("cute_fragment_threads", 128) != 128,
                     spec.cute_fragment_thread_root_ids,
                 ),
@@ -2185,6 +2214,66 @@ def selection_storage_is_disjoint(
     ) and fragment_destinations_are_disjoint(env, region, allow_unbound=allow_unbound)
 
 
+def fragment_layouts_supported(
+    compiler: FragmentCompiler, graphs: list[GraphInfo]
+) -> bool:
+    """Whether the inner functions' saved index layouts fit the current shapes."""
+    for info in graphs:
+        for node in info.graph.nodes:
+            lowering = node.meta.get("lowering")
+            if not isinstance(lowering, (PointwiseLowering, ReductionLowering)):
+                continue
+            ranges = lowering.buffer.data.ranges
+            if isinstance(lowering, ReductionLowering):
+                assert isinstance(lowering.buffer.data, Reduction)
+                ranges = [*ranges, *lowering.buffer.data.reduction_ranges]
+            if any(compiler.static_extent(dim) is None for dim in ranges):
+                return False
+            # Captured placeholders do not invoke their producer's inner function.
+            if node.op != "call_function":
+                continue
+            inputs = lowering.input_nodes(node)
+            input_layouts = {
+                source: lowering.input_layouts[name]
+                for name, source in zip(lowering.input_names, inputs, strict=True)
+                if name in lowering.input_layouts
+            }
+            for source in node.all_input_nodes:
+                value = source.meta.get("val")
+                if not isinstance(value, torch.Tensor):
+                    if isinstance(
+                        value,
+                        (torch.SymInt, torch.SymFloat, torch.SymBool, int, float, bool),
+                    ):
+                        continue
+                    return False
+                shape = tuple(compiler.static_extent(dim) for dim in value.shape)
+                layout = input_layouts.get(source)
+                index_strides = layout[1] if layout is not None else value.stride()
+                strides = tuple(compiler.static_extent(dim) for dim in index_strides)
+                if len(shape) != len(strides) or any(
+                    dim is None for dim in (*shape, *strides)
+                ):
+                    # Saved strides decode the inner function's index, but loads
+                    # address the current fragment shape. Their ranks must agree.
+                    # This owner also requires static capacities and strides.
+                    return False
+                span = 1
+                for stride, size in sorted(
+                    zip(
+                        cast("tuple[int, ...]", strides),
+                        cast("tuple[int, ...]", shape),
+                        strict=True,
+                    )
+                ):
+                    if size <= 1 or stride == 0:
+                        continue
+                    if stride < span:
+                        return False
+                    span += (size - 1) * stride
+    return True
+
+
 def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     """Own static axes and complete contractions that scalar indexing cannot express."""
     from .autotune.heuristics.cute_fragment_reduction import (
@@ -2199,6 +2288,10 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     root = cg.current_root_graph_info
     assert root is not None
     sources = cg.host_function.device_ir.source_graphs
+    register_layout_required = (
+        cg.device_function.config.get("cute_fragment_register_lanes", 0) != 0
+        and root.graph_id in env.config_spec.cute_fragment_register_lanes_root_ids
+    )
     threads_required = (
         cg.device_function.config.get("cute_fragment_threads", 128) != 128
         and root.graph_id in env.config_spec.cute_fragment_thread_root_ids
@@ -2244,7 +2337,8 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     # borrowing the ordinary scalar/iota layout. Warp-result publication also
     # owns captured reductions, but does not change free-iota ownership.
     coordinate_schedule_required = (
-        threads_required
+        register_layout_required
+        or threads_required
         or register_loads_required
         or producer_cache_required
         or pure_regions_required
@@ -2458,6 +2552,11 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                 "resident reduction schedules cannot share a computed fragment root"
             )
         return False
+    if register_layout_required:
+        # Another owner of this root has raised above.
+        from .fragment_registers import codegen_register_fragment_root
+
+        return codegen_register_fragment_root(cg)
     # A required ordinary fragment can share the launch with distinct root
     # schedules. Its element walk consumes the physical CTA's dimensions;
     # it cannot choose a block shape on behalf of its siblings.
@@ -2668,59 +2767,8 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
                     and math.prod(compiler.shape(value.shape)) != 1
                 ):
                     return decline()
-    for info in region_graphs:
-        for node in info.graph.nodes:
-            lowering = node.meta.get("lowering")
-            if not isinstance(lowering, (PointwiseLowering, ReductionLowering)):
-                continue
-            ranges = lowering.buffer.data.ranges
-            if isinstance(lowering, ReductionLowering):
-                assert isinstance(lowering.buffer.data, Reduction)
-                ranges = [*ranges, *lowering.buffer.data.reduction_ranges]
-            if any(compiler.static_extent(dim) is None for dim in ranges):
-                return decline()
-            # Captured placeholders do not invoke their producer's inner function.
-            if node.op != "call_function":
-                continue
-            inputs = lowering.input_nodes(node)
-            input_layouts = {
-                source: lowering.input_layouts[name]
-                for name, source in zip(lowering.input_names, inputs, strict=True)
-                if name in lowering.input_layouts
-            }
-            for source in node.all_input_nodes:
-                value = source.meta.get("val")
-                if not isinstance(value, torch.Tensor):
-                    if isinstance(
-                        value,
-                        (torch.SymInt, torch.SymFloat, torch.SymBool, int, float, bool),
-                    ):
-                        continue
-                    return decline()
-                shape = tuple(compiler.static_extent(dim) for dim in value.shape)
-                layout = input_layouts.get(source)
-                index_strides = layout[1] if layout is not None else value.stride()
-                strides = tuple(compiler.static_extent(dim) for dim in index_strides)
-                if len(shape) != len(strides) or any(
-                    dim is None for dim in (*shape, *strides)
-                ):
-                    # Saved strides decode the inner function's index, but loads
-                    # address the current fragment shape. Their ranks must agree.
-                    # This owner also requires static capacities and strides.
-                    return decline()
-                span = 1
-                for stride, size in sorted(
-                    zip(
-                        cast("tuple[int, ...]", strides),
-                        cast("tuple[int, ...]", shape),
-                        strict=True,
-                    )
-                ):
-                    if size <= 1 or stride == 0:
-                        continue
-                    if stride < span:
-                        return decline()
-                    span += (size - 1) * stride
+    if not fragment_layouts_supported(compiler, region_graphs):
+        return decline()
     required_owner = (
         compiler.checked_root
         or local_required

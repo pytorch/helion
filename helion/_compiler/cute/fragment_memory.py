@@ -32,6 +32,7 @@ from .fragment_context import DirectStoreSink
 from .fragment_context import Fragment
 from .fragment_context import FragmentContext
 from .fragment_context import HostTensor
+from .fragment_context import HostWindow
 from .fragment_context import _resolve
 from .fragment_indexing import memory_index_coordinates
 from .fragment_slab_loads import uniform_integer_expr
@@ -926,6 +927,7 @@ class FragmentMemoryEmitter(FragmentContext):
                 direct.shape = shape
                 direct.address = address
                 direct.tensor = tensor
+                direct.window = HostWindow(tensor, indices, index_coordinates, address)
                 direct.lanes = (
                     self.row_packet_lanes(
                         tensor, indices, values, shape, output.dtype, index_coordinates
@@ -1063,7 +1065,16 @@ class FragmentMemoryEmitter(FragmentContext):
                 )
                 if isinstance(value, Fragment)
             )
-            result = dataclasses.replace(loaded_fragment, dependencies=dependencies)
+            result = dataclasses.replace(
+                loaded_fragment,
+                dependencies=dependencies,
+                # A packet tests the predicate of its first element alone.
+                window=(
+                    HostWindow(tensor, indices, index_coordinates, address)
+                    if mask_value is None
+                    else None
+                ),
+            )
             if (
                 carry_packet is not None
                 and mask_value is None

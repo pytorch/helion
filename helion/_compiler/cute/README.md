@@ -32,7 +32,7 @@ grep for it.
 | `cute_mma_dag*.py` | the MMA dataflow (`mma_dag`) family |
 | `chunk_*`, `gdn_recurrence*`, `*rank1_recurrence*`, `direct_affine_*` | the recurrence families |
 | `selection/` | top-k, row top-k, radix select |
-| `computed_fragment.py`, `fragment_*.py` | CTA-local fragment programs |
+| `computed_fragment.py`, `fragment_*.py`, `register_layout.py` | CTA-local fragment programs |
 | `device/`, `*_runtime.py`, `*_helpers.py` | device helpers traced into kernels (`ptx.py` primitive rows, `sync.py`, the family runtimes) |
 | `runtime_hooks.py`, `launch_shape.py`, `standalone.py` | the host-side hooks, the structural launch-shape check, the standalone exporter |
 | `target_facts.py`, `_codegen_modules.py` | the target model and the per-CTA SMEM probes, the op-handler modules registered through `@_decorators.codegen(op, "cute")` |
@@ -202,6 +202,28 @@ root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention`, `block_s
 | BF16-KV pool prefill attention (root `bf16_kv_attention`) | `bf16_kv_attention.py` (the same form, with the pool's BF16 rows) | `bf16_kv_attention_runtime.py` | `host_wrappers/bf16_kv_attention.py` |
 | contiguous int32 prefix sums | `blocked_scan.py` checks the full-axis load, additive scan and store, including an optional subtraction of the same input | `device/blocked_prefix.py` scans adjacent runs inside each lane, then lane totals and warp totals; `num_threads` seeds 128 and 256 threads and `cute_vector_widths` permits aligned packets | -- |
 | host-sum tails | `host_sums.py` | `host_single_sum.py`, `host_paired_sum.py`, `host_full_sum.py`, `host_remainder_fills.py` | `runtime/cute/single_sum.py`, `paired_sum.py`, `full_sum.py` |
+
+A computed fragment stages its values in shared memory and ends every phase
+with a barrier. `cute_fragment_register_lanes` (`fragment_registers.py`) holds
+them in registers instead. Shared memory holds only what lanes pass on to each
+other: a value that is read along another axis than the one its lanes hold, or
+at a computed coordinate, and the partial results of a sum over warps. Each of
+them waits once for its writers and, in a loop, once for the readers of the last
+step. A recurrence that updates a matrix needs no barrier if its sums stay
+within a warp and every value is read along the axes that hold it. The root is
+walked twice. The first walk records which coordinates every held value is read
+at. `register_layout.plan_axes` unites the coordinates into axes and spreads
+each axis over the lanes of a warp, the warps of the block and the slots of a
+lane. The second walk visits the slots, reduces over the lanes with butterfly
+shuffles and exchanges partial results between the warps, and `place_barriers`
+adds the barriers, one for all accesses that wait at the same point.
+The value of the knob is the number of lanes along the axis that the root
+reduces most. The axis next to it takes the other lanes and the warps, unless
+`cute_fragment_register_warp_sums` gives the warps to the reduced axis. The
+axes must divide the lanes and the warps, and a lane holds at most 255 registers
+of one value: any other config is refused. The lanes do not wait for each other
+at a load or store: loads must be read-only and stores disjoint, and a store in
+a loop has to give an element to the same lane on every trip.
 
 A kernel with one CTA-local fragment root can check a scalar Boolean it computed,
 for example `torch._assert_async(counts.sum() <= capacity, "capacity exceeded")`.

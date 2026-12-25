@@ -69,9 +69,11 @@ from ..fragment_knobs import CuteFragmentProducerCacheHeuristic
 from ..fragment_knobs import CuteFragmentPublishedScalarsHeuristic
 from ..fragment_knobs import CuteFragmentPureProducerRegionsHeuristic
 from ..fragment_knobs import CuteFragmentReductionHeuristic
+from ..fragment_knobs import CuteFragmentRegisterLanesHeuristic
 from ..fragment_knobs import CuteFragmentRegisterLoadsHeuristic
 from ..fragment_knobs import CuteFragmentRegisterProducersHeuristic
 from ..fragment_knobs import CuteFragmentRegisterSnapshotsHeuristic
+from ..fragment_knobs import CuteFragmentRegisterWarpSumsHeuristic
 from ..fragment_knobs import CuteFragmentRowCarryHeuristic
 from ..fragment_knobs import CuteFragmentScanExportsHeuristic
 from ..fragment_knobs import CuteFragmentScanHeuristic
@@ -100,9 +102,11 @@ from ..fragment_knobs import register_fragment_producer_cache_coverage
 from ..fragment_knobs import register_fragment_published_scalars_coverage
 from ..fragment_knobs import register_fragment_pure_producer_regions_coverage
 from ..fragment_knobs import register_fragment_reduction_coverage
+from ..fragment_knobs import register_fragment_register_lanes_coverage
 from ..fragment_knobs import register_fragment_register_loads_coverage
 from ..fragment_knobs import register_fragment_register_producers_coverage
 from ..fragment_knobs import register_fragment_register_snapshots_coverage
+from ..fragment_knobs import register_fragment_register_warp_sums_coverage
 from ..fragment_knobs import register_fragment_row_carry_coverage
 from ..fragment_knobs import register_fragment_scan_coverage
 from ..fragment_knobs import register_fragment_scan_exports_coverage
@@ -388,6 +392,8 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteFragmentWarpProducerRegionsHeuristic,
     CuteFragmentBoundedGatherHeuristic,
     CuteFragmentPureProducerRegionsHeuristic,
+    CuteFragmentRegisterLanesHeuristic,
+    CuteFragmentRegisterWarpSumsHeuristic,
     CuteRadixSelectionHeuristic,
     CuteFragmentHalfMmaHeuristic,
     CuteStridedReductionHeuristic,
@@ -1701,6 +1707,12 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_cached_gathers_coverage(env)
     register_store_packet_tiers_coverage(env)
     register_accumulate_stores_coverage(env)
+    register_fragment_register_lanes_coverage(
+        env, device_ir, resource_carrier=resource_carrier
+    )
+    register_fragment_register_warp_sums_coverage(
+        env, device_ir, resource_carrier=resource_carrier
+    )
 
 
 def register_early_sweep_loads_coverage(env: CompileEnvironment) -> None:

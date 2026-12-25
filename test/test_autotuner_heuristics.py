@@ -4560,6 +4560,8 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_ragged_k_gemm",
     "cute_companion_pipeline",
     "cute_coalesced_transpose_copy",
+    "cute_fragment_register_lanes",
+    "cute_fragment_register_warp_sums",
 )
 
 

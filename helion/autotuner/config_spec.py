@@ -2226,6 +2226,9 @@ class ConfigSpec:
         self.cute_fragment_threads_search_enabled = False
         self.cute_fragment_producer_cache_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_producer_cache_search_enabled = False
+        self.cute_fragment_register_lanes_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_register_lanes_search_enabled = False
+        self.cute_fragment_register_warp_sums_search_enabled = False
         self.cute_fragment_register_load_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_scan_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_scan_requirements: tuple[

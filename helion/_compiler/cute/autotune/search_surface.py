@@ -274,6 +274,7 @@ from .config_keys import CUTE_COMPILER_PIPELINE_CHOICES
 from .config_keys import CUTE_COMPILER_PIPELINE_KEY
 from .config_keys import CUTE_CONFIG_KEYS
 from .config_keys import CUTE_DEBUG_KEYS
+from .config_keys import CUTE_FRAGMENT_KEYS
 from .config_keys import CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY
 from .config_keys import CUTE_GDN_RECURRENCE_MMA_M_KEY
 from .config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
@@ -318,6 +319,7 @@ from .flash_surface import pdl_searched
 from .flash_surface import prepare_config_generation_overrides
 from .flash_surface import prepare_override_normalization
 from .heuristic_search_policy import cute_heuristic_policy
+from .heuristics.cute_fragment_register_lanes import CHOICES as REGISTER_LANE_CHOICES
 from .heuristics.cute_fragment_topk_network import active_network_roots
 from .indexed_row_epilogue import reusable_row_axes
 from .indexed_row_epilogue import supports_row_epilogue
@@ -573,6 +575,16 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
     "cute_fragment_row_carry": _FragmentOption(
         lambda spec, config: spec.cute_fragment_row_carry_root_ids,
         "a pure FP32 row carry consumed by a trailing-axis sum",
+    ),
+    "cute_fragment_register_lanes": _FragmentOption(
+        lambda spec, config: spec.cute_fragment_register_lanes_root_ids,
+        "a complete fragment root of pointwise operations and reductions",
+        REGISTER_LANE_CHOICES,
+    ),
+    "cute_fragment_register_warp_sums": _FragmentOption(
+        lambda spec, config: config.get("cute_fragment_register_lanes", 0) != 0,
+        "values held in registers (cute_fragment_register_lanes)",
+        excludes=(),
     ),
     "cute_fragment_register_loads": _FragmentOption(
         lambda spec, config: spec.cute_fragment_register_load_root_ids,
@@ -1462,6 +1474,25 @@ def _normalize_cute_fragment_mma_rows(
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_mma_rows", fix_invalid=fix_invalid
     )
+
+
+def _normalize_cute_fragment_register_lanes(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """A register layout has none of the phases that the other modes configure."""
+    key = "cute_fragment_register_lanes"
+    _normalize_fragment_option(config_spec, config, key, fix_invalid=fix_invalid)
+    sums = "cute_fragment_register_warp_sums"
+    _normalize_fragment_option(config_spec, config, sums, fix_invalid=fix_invalid)
+    if key not in config:
+        return
+    for other in CUTE_FRAGMENT_KEYS:
+        option = _FRAGMENT_OPTIONS.get(other)
+        if other in (key, sums) or option is None or other not in config:
+            continue
+        if config[other] != option.choices[0] and not fix_invalid:
+            raise InvalidConfig(f"{key} replaces the phases of {other}")
+        config.pop(other)
 
 
 def _normalize_cute_fragment_threads(
@@ -5681,6 +5712,9 @@ def normalize_knobs(
     if config.get("cute_parallel_row_sum") is False:
         config.pop("cute_parallel_row_sum")
     _normalize_cute_host_paired_sum(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_fragment_register_lanes(
+        config_spec, config, fix_invalid=fix_invalid
+    )
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_scan", fix_invalid=fix_invalid
     )
@@ -6768,7 +6802,15 @@ def normalize_reduction_threads(
 ) -> None:
     register_tile = False
     budget = config_spec.max_reduction_threads
-    if budget is not None and config_spec.reduction_loops:
+    if (
+        budget is not None
+        and config_spec.reduction_loops
+        # The register layout spreads the axes of a root over its own block, and
+        # no loop of ``reduction_loops`` reaches its code. The other roots of
+        # the kernel miss this pass too: codegen fits their threads
+        # (``_fit_reduction_thread_count``).
+        and not config.get("cute_fragment_register_lanes")
+    ):
         reduction_block_ids = _reduction_axis_block_ids(config_spec)
         # Under row_stats_fission, Stage 0's full-row reduction runs in its own
         # flat 1-D launch separate from Stage 1's tcgen05 GEMM launch, so Stage 1's
@@ -7426,6 +7468,15 @@ def pdl_fields(
     )
 
 
+def _fragment_register_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFragment]:
+    fields: dict[str, ConfigSpecFragment] = {}
+    if config_spec.cute_fragment_register_lanes_search_enabled:
+        fields["cute_fragment_register_lanes"] = EnumFragment(REGISTER_LANE_CHOICES)
+    if config_spec.cute_fragment_register_warp_sums_search_enabled:
+        fields["cute_fragment_register_warp_sums"] = BooleanFragment()
+    return fields
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -7610,6 +7661,7 @@ def cute_flat_fields(
         )
     if config_spec.cute_fragment_register_loads_search_enabled:
         fields["cute_fragment_register_loads"] = BooleanFragment()
+    fields.update(_fragment_register_fields(config_spec))
     if config_spec.cute_fragment_threads_search_enabled:
         from .heuristics.cute_fragment_threads import THREADS
 
@@ -8876,6 +8928,7 @@ def flatten_missing_field_default(
         "cute_fragment_local_atomic_registers",
         "cute_fragment_register_snapshots",
         "cute_fragment_register_producers",
+        "cute_fragment_register_warp_sums",
         "cute_fragment_scan_exports",
         "cute_fragment_warp_producer_regions",
         "cute_fragment_bounded_gather",
@@ -8898,6 +8951,8 @@ def flatten_missing_field_default(
         return True, "direct"
     if key == "cute_fragment_threads":
         return True, 128
+    if key == "cute_fragment_register_lanes":
+        return True, 0
     if key in ("cute_fragment_scan", "cute_fragment_reduction"):
         return True, "serial"
     if key == "cute_fp32_dot":
