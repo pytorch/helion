@@ -240,6 +240,25 @@ def _matmul_axis_specs(
     return specs[0], specs[1], specs[2]
 
 
+def matmul_tile_admitted(state: CuteTcgen05Config, tile: tuple[int, int, int]) -> bool:
+    """Whether the kernel's M, N and K block sizes can be ``tile``.
+
+    The search range alone does not say so. With
+    ``hl.register_block_size(128, 256)`` for a K of 320, the search caps K
+    at 64 and its range is [64, 64], but normalization raises a 64 to 128
+    (``BlockSizeSpec._normalize``)."""
+    specs = _matmul_axis_specs(state)
+    fragments = _matmul_block_fragments(state)
+    if specs is None or fragments is None:
+        return False
+    blocks = state.config_spec.block_sizes
+    return all(
+        fragment.low <= size <= fragment.high
+        and (index is None or blocks[index].min_size <= size)
+        for (index, _), fragment, size in zip(specs, fragments, tile, strict=True)
+    )
+
+
 def _matmul_block_indices(state: CuteTcgen05Config) -> tuple[int, int, int] | None:
     if state.matmul_block_ids is None:
         return None

@@ -15,6 +15,8 @@ from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
+from helion._testing.cute_dense_tcgen05 import plain_bmm_into
+from helion._testing.cute_row_reduction import batched_row_partials
 from helion._testing.cute_row_reduction import bmm_xy_partials
 from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
@@ -730,6 +732,44 @@ def test_gelu_bwd_pre_cast_epi32_clc_and_tile224_gpu(fast_math: bool) -> None:
         d_got, c1_got = bk.compile_config(cfg, allow_print=False)(a, b, pre, c1)
         torch.testing.assert_close(d_got, d_ref, atol=6.25e-2, rtol=2e-2)
         torch.testing.assert_close(c1_got, c1_ref, atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("sums", "n", "dtype"),
+    [
+        # Without sums, N=256 has CTA pairs to search instead.
+        ("none", 240, torch.bfloat16),
+        ("rows", 240, torch.float16),
+        ("rows", 256, torch.bfloat16),
+        ("only", 240, torch.bfloat16),
+        ("only", 256, torch.float16),
+    ],
+)
+def test_ragged_batch_default_is_one_wide_tile(
+    sums: str, n: int, dtype: torch.dtype
+) -> None:
+    # 272 rows end in a tile with 16 of its 128 rows. The outputs start as
+    # NaN and have a guard row.
+    a = torch.randn((8, 272, 128), device=DEVICE, dtype=dtype) / 8
+    b = torch.randn((8, 128, n), device=DEVICE, dtype=dtype)
+    nan = float("nan")
+    out = torch.full((8, 273, n), nan, device=DEVICE, dtype=dtype)[:, :272]
+    args = (a, b, None if sums == "only" else out)
+    kernel = plain_bmm_into if sums == "none" else batched_row_partials
+    bound = kernel.bind(args)
+    config = bound.config_spec.default_config()
+    assert config.block_sizes[-3:-1] == [128, 128]
+    assert "tcgen05_acc_pipeline" in bound.to_code(config)
+    bound.set_config(config)
+    rows = bound(*args)
+    expected = torch.bmm(a.float(), b.float())
+    if sums != "only":
+        torch.testing.assert_close(out.float(), expected, rtol=0.02, atol=0.02)
+        assert out._base[:, 272].isnan().all()
+    if sums != "none":
+        for actual, y in zip(rows, expected, strict=True):
+            tiles = reference_partials(y, 128, "sum")
+            torch.testing.assert_close(actual, tiles, rtol=1e-3, atol=0.05)
 
 
 @pytest.mark.parametrize(

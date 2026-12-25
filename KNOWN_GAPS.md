@@ -16856,6 +16856,12 @@ these labelled lines.
   (`HelionKernel.rdim_reads_sum_exactly()`: the loads' dtypes and the
   values its sums and Welford means add; a cat of 16-bit channels), so the
   constant rdims above do not reach it through those rules.
+  `short_matmul_rows()` makes the variance of 1025 to 4096 values after a
+  matmul one block. A constant row stays exact there: its first sums are
+  exact or corrected. For the other rows the kernel sums the lanes of a
+  packet apart (`cute_independent_reduction`), which shortens the chain by
+  the packet's width. Without packets, or with few threads per row, it is
+  as long as in the looped kernel at the same config.
 - Why deferred: the fix folds a thread's lanes in a tree (trees over the
   lanes of a trip, then per-lane partials across trips), which changes the
   generated code and the timing of every persistent reduction. The

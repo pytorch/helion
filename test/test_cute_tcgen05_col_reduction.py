@@ -311,6 +311,39 @@ def test_col_sum_keeps_transcendental_chain_unpacked() -> None:
         assert "_cute_col_sum_unpack" not in code
 
 
+def test_column_exchange_fits_beside_one_store_ring() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((4096, 1024), dtype=torch.bfloat16)
+        b = torch.empty((1024, 4096), dtype=torch.bfloat16)
+        out = torch.empty((4096, 4096), dtype=torch.float32)
+        partials = [torch.empty((32, 4096), dtype=torch.float32) for _ in range(3)]
+        spec = _dense_col_stats._bind_isolated((a, b, out, *partials)).config_spec
+        for bk, depth in ((32, 12), (64, 6), (128, 3)):
+            # Each AB ring is 192 KiB. Two stages of out (32 KiB) fit
+            # without the three sums' 12 KiB exchange, but not beside it.
+            config: dict[str, object] = {
+                "block_sizes": [256, 256, bk],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": 2,
+                "tcgen05_cta_group": "auto",
+                "tcgen05_ab_stages": depth,
+                "tcgen05_c_stages": 2,
+            }
+            with pytest.raises(exc.InvalidConfig, match="column exchange"):
+                spec.normalize(dict(config), _fix_invalid=False)
+            repaired = dict(config)
+            spec.normalize(repaired, _fix_invalid=True)
+            assert repaired["tcgen05_ab_stages"] == depth - 1
+            assert repaired["tcgen05_c_stages"] == 2
+            spec.normalize(repaired, _fix_invalid=False)
+
+            # Dropping one C stage instead leaves all AB stages legal.
+            config["tcgen05_c_stages"] = 1
+            spec.normalize(config, _fix_invalid=False)
+            assert config["tcgen05_ab_stages"] == depth
+
+
 def test_col_reduction_edge_guards() -> None:
     with gb300_target(), forbid_cuda_work():
         a = torch.empty((256, 128), dtype=torch.bfloat16)

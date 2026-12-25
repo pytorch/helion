@@ -74,6 +74,19 @@ def _promotes_b200_defaults() -> bool:
     )
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_column(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc + bias[rows].to(torch.float32)[:, None]).to(out.dtype)
+
+
 @helion.kernel(static_shapes=True)
 def _bias_gemm(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
     m, k = a.size()
@@ -2300,11 +2313,67 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
         )
 
+    @unittest.skipUnless(_promotes_b200_defaults(), "seeds a B200-sized grid")
+    def test_bias_pair_seeds_clip_partial_rows_and_columns(self) -> None:
+        # Both grids fill 64 CTA pairs. The N edge also clips the bias
+        # vector load to the last 40 columns of its 64-column tile.
+        def integers(*shape: int) -> torch.Tensor:
+            return torch.randint(-2, 3, shape, device=DEVICE, dtype=torch.bfloat16)
+
+        for kernel, m, n, k, width in (
+            (bias_mm_into, 1000, 1024, 2048, 128),
+            (_add_column, 1000, 1024, 2048, 128),
+            (bias_mm_into, 512, 1000, 1280, 64),
+        ):
+            length = m if kernel is _add_column else n
+            x = integers(m + 128, k)
+            w = integers(n + 128, k)
+            bias = integers(length + 128)
+            x[m:].zero_()
+            w[n:].zero_()
+            bias[length:].fill_(float("nan"))
+            padded = torch.empty(m + 128, n + 128, device=DEVICE, dtype=x.dtype)
+            out = padded[:m, :n]
+            args = (x[:m], w[:n].T, bias[:length], out)
+            bound = kernel._bind_isolated(args)
+            config = next(
+                seed
+                for seed in bound.config_spec.compiler_seed_configs
+                if seed.get("tcgen05_cta_group") == "two"
+                and seed.get("block_sizes") == [128, width, 64]
+            )
+            code = bound.to_code(config)
+            self.assertIn(f"CtaGroup.TWO, (128, {width})", code)
+            if n % width:
+                self.assertIn("pred=tcgen05_aux_rowvec", code)
+            fn = bound.compile_config(config, allow_print=False)
+            for zero_edge in (False, True):
+                if zero_edge:
+                    # A skipped final tile must not leave the NaN sentinel
+                    # in place of the expected zeros.
+                    bias[:length].zero_()
+                    if m % 128:
+                        x[m // 128 * 128 :].zero_()
+                    if n % width:
+                        w[n // width * width :].zero_()
+                padded.fill_(float("nan"))
+                fn(*args)
+                # Small integers make the FP32 accumulation exact.
+                addend = bias[:m, None] if kernel is _add_column else bias[:n]
+                expected = (x[:m].float() @ w[:n].float().T + addend.float()).to(
+                    out.dtype
+                )
+                torch.testing.assert_close(
+                    out.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
+                )
+                self.assertTrue(padded[m:].isnan().all())
+                self.assertTrue(padded[:m, n:].isnan().all())
+
     def test_bias_epilogue_runs_the_256_row_pair_family(self) -> None:
         # Auxiliary epilogues are detected after planning, so a bf16 bias GEMM
         # at 1000^3 is admitted to the edge family on the 128x128 tile count
-        # but runs the family's 256x256 pairs (the 128-row pair excludes aux
-        # kernels): its cluster_m=2 seeds compile and match torch.
+        # but runs the family's 256x256 pairs (the 128-row broadcast pair
+        # needs whole K tiles): its cluster_m=2 seeds compile and match torch.
         a = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)
         bias = torch.randn(1000, device=DEVICE, dtype=torch.bfloat16)

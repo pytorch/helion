@@ -150,7 +150,7 @@ def test_a_half_machine_of_256_row_pairs_keeps_the_edge_family_on_them() -> None
 
 
 def test_fp8_and_auxiliary_epilogues_keep_the_256_row_pair() -> None:
-    # The 128-row pair is validated for plain 16-bit GEMMs only. fp8 keeps
+    # A K tail keeps the 128-row pair for plain 16-bit GEMMs. fp8 keeps
     # the 256x256 pair count in the planner's work gate too (16 pairs at
     # 1000^3, under a quarter wave: no two-CTA search at all), while an
     # auxiliary epilogue is detected after planning, so the bf16 bias GEMM
@@ -278,6 +278,97 @@ def test_one_wave_family_runs_128_row_pairs_at_its_deepest_ring() -> None:
             and seed.config["block_sizes"][:3] == [128, 128, 64]
             for seed in seeds.autotune_seed_configs(whole_tcgen05)
         )
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "width", "depths"),
+    (
+        (1000, 1024, 2048, 128, {64: 13}),
+        (512, 1000, 1280, 64, {64: 16, 128: 8}),
+        (128, 1000, 640, 64, {64: 10, 128: 5}),
+    ),
+)
+def test_broadcast_edge_pair_survives_repair(m, n, k, width, depths) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(m, n, k)
+        bias = torch.empty(n, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        spec = bound.config_spec
+        gen = ConfigGeneration(spec)
+        pairs = [
+            seed
+            for _, seed in gen.seed_flat_config_pairs()
+            if seed.get("tcgen05_cta_group") == "two"
+        ]
+        assert {
+            seed["block_sizes"][2]: seed["tcgen05_ab_stages"] for seed in pairs
+        } == depths
+        default = spec.default_config()
+        assert default["block_sizes"] == [128, width, 64]
+        assert default["tcgen05_cluster_m"] == 2
+        for seed in pairs:
+            assert seed["block_sizes"][:2] == [128, width]
+            assert seed["tcgen05_aux_load_placement"] == "post_acc_wait"
+            repaired = gen.unflatten(gen.flatten(seed))
+            assert repaired["block_sizes"] == seed["block_sizes"]
+            assert repaired["tcgen05_cluster_m"] == 2
+            assert repaired["tcgen05_cta_group"] == "two"
+            assert repaired["pid_type"] != "flat"
+            assert repaired["tcgen05_ab_stages"] == seed["tcgen05_ab_stages"]
+            gen.strict_config_pair(repaired)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _registered_k_bias_mm(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, low: int
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.shape[1]
+    block_k = hl.register_block_size(low, 256)
+    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (bias[cols].to(torch.float32) + acc).to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize("low", (64, 128))
+def test_broadcast_edge_pair_keeps_a_registered_k_minimum(low: int) -> None:
+    # The search caps K at 64 here, also for a K registered at 128 or more.
+    # The 64-deep pair then breaks the user's bound, and normalization
+    # raises its K to 128, which does not divide 320.
+    with gb300_target(), forbid_cuda_work():
+        a, b, _ = bf16_mm_args(1024, 1000, 320)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = _registered_k_bias_mm._bind_isolated((a, b, bias, low))
+        spec = bound.config_spec
+        width = surface.broadcast_edge_pair128_width(spec.tcgen05)
+        assert width == (128 if low == 64 else None)
+        gen = ConfigGeneration(spec)
+        configs = [spec.default_config().config, *_samples(gen, 40)]
+        for config in configs:
+            k_tile = config["block_sizes"][0]
+            if config.get("tcgen05_cta_group") == "two":
+                assert k_tile >= low
+        gen.strict_config_pair(spec.default_config())
+
+
+def test_broadcast_edge_pair_needs_one_wave_and_tma_operands() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # Two waves, a K tail and a byte stride TMA cannot represent.
+        for m, n, k in ((2000, 2048, 1024), (512, 1000, 1000), (512, 1004, 640)):
+            a, b, out = bf16_mm_args(m, n, k)
+            bias = torch.empty(n, dtype=a.dtype)
+            bound = bias_mm_into._bind_isolated((a, b, bias, out))
+            assert (
+                surface.broadcast_edge_pair128_width(bound.config_spec.tcgen05) is None
+            )
+        a, b, residual = bf16_mm_args(512, 1000, 1280)
+        matrix = rank_two_aux._bind_isolated((a, b, residual))
+        assert matrix.config_spec.tcgen05.non_broadcast_aux_kernel_detected
+        assert surface.broadcast_edge_pair128_width(matrix.config_spec.tcgen05) is None
 
 
 def test_one_wave_family_runs_the_64_wide_pair_on_a_half_empty_grid() -> None:
@@ -575,8 +666,8 @@ def test_edge_family_runs_the_64_wide_pair_over_a_k_tail_on_a_half_empty_grid() 
         for config in _samples(gen, 200):
             if config.get("tcgen05_cluster_m", 1) == 2:
                 assert config["block_sizes"][:2] == [128, 64]
-        # An auxiliary epilogue (Inductor's addmm bias row) runs no 128-row
-        # pair: it stays under the gate, on one-CTA tiles.
+        # A bias row over a K tail runs no 128-row pair, so the search
+        # stays under the gate, on one-CTA tiles.
         a, b, out = bf16_mm_args(128, 4096, 1000, rhs_k_major=False)
         bias = torch.randn(4096, dtype=torch.bfloat16)
         biased = bias_mm_into._bind_isolated((a, b, bias, out))
@@ -917,8 +1008,8 @@ def test_the_narrow_pair_stays_off_other_shapes(m: int, n: int, k: int) -> None:
 
 
 def test_an_auxiliary_epilogue_keeps_the_narrow_pair_off() -> None:
-    # The 128-row pair is validated for plain 16-bit GEMMs only: the bias
-    # GEMM meets every other condition of the family.
+    # This multi-wave family requires a plain epilogue. The broadcast
+    # pairs below the one-wave limit do not apply here.
     with _sm100_target():
         a, b, out = bf16_mm_args(39200, 176, 192)
         bias = torch.empty(176, dtype=torch.bfloat16)

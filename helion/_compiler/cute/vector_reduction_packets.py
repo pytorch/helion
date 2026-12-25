@@ -5,7 +5,7 @@ They preserve the per-element expression and its casts, but reassociate sums.
 ``_PacketReductions`` owns the one lane-splitting emitter (per-lane partials,
 expanded traversal, butterfly join); its three matchers admit a packet loop
 (``split``), a carried-cache packet nest (``split_carried``) or, late in the
-pipeline, a cached rolled traversal (``split_rolled``, driven top-level-only by
+pipeline, a cached rolled traversal (``split_rolled``, driven by
 :func:`split_rolled_vector_sums` under the ``_cute_rolled_*`` name prefix).
 """
 
@@ -14,7 +14,6 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from functools import cached_property
-from itertools import pairwise
 from typing import TYPE_CHECKING
 from typing import TypeVar
 from typing import cast
@@ -26,6 +25,7 @@ from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import names_read
+from ._ast_pass_utils import names_written
 from ._ast_pass_utils import substitute_names
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .packet_access import match_packet_access
@@ -757,7 +757,7 @@ class _PacketReductions:
             and ast.unparse(iterator.func) == "cutlass.range_constexpr"
             and len(iterator.args) == 1
             and isinstance(iterator.args[0], ast.Constant)
-            and iterator.args[0].value in (2, 4, 8)
+            and iterator.args[0].value in (2, 4, 8, 16)
         ):
             return None
         width = iterator.args[0].value
@@ -1003,10 +1003,8 @@ def rolled_sums_split_after(
     proven = prove(copies)
     split = {
         id(originals[id(loop)])
-        for previous, loop in pairwise(proven)
-        if isinstance(loop, ast.For)
-        and id(loop) in originals
-        and splits_rolled_sum(previous, loop)
+        for zero, loop in _rolled_sum_candidates(proven)
+        if id(loop) in originals and splits_rolled_sum(zero, loop)
     }
     return lambda previous, loop: id(loop) in split
 
@@ -1015,24 +1013,70 @@ def _walk(body: list[ast.stmt]) -> Iterator[ast.AST]:
     return ast.walk(ast.Module(body=body, type_ignores=[]))
 
 
+def _zero_before_loop(statements: list[ast.stmt]) -> int | None:
+    """The index of the zero that a loop behind ``statements`` adds to.
+
+    ``pipeline_inner_loads`` puts the first load of the loop between the two::
+
+        acc = cutlass.Float32(0)
+        _pipe_load_0 = cute.arch.load(...)
+        for roffset in range(...):
+            values = _pipe_load_0
+            _pipe_load_0 = cute.arch.load(...)
+            for lane in cutlass.range_constexpr(8):
+                acc = acc + cutlass.Float32(values[lane])
+    """
+    touched: set[str] = set()
+    for index in reversed(range(len(statements))):
+        statement = statements[index]
+        if not _is_proven_relocatable_assignment(statement, allow_load=True):
+            return None
+        assert isinstance(statement, ast.Assign)
+        if _float_zero(statement.value):
+            return None if assigned_name(statement) in touched else index
+        touched.update(names_read(statement), names_written(statement))
+    return None
+
+
+def _rolled_sum_candidates(
+    body: list[ast.stmt],
+) -> Iterator[tuple[ast.stmt, ast.For]]:
+    """Each loop of ``body`` behind the zero of an accumulator, with that zero,
+    also inside a loop over the rows of a tile."""
+    for index, statement in enumerate(body):
+        if isinstance(statement, ast.For):
+            zero = _zero_before_loop(body[:index])
+            if zero is not None:
+                yield body[zero], statement
+            yield from _rolled_sum_candidates(statement.body)
+
+
 def split_rolled_vector_sums(body: list[ast.stmt]) -> list[ast.stmt]:
     """Independent FP32 sums across a cached rolled vector traversal.
 
-    Top-level only: each zero-initialized accumulator followed by a rolled
-    loop nest is offered to ``_PacketReductions.split_rolled``.  Fresh names
-    use the ``_cute_rolled_*`` prefix and plain parsed statements.
+    Each loop nest behind the zero of its accumulator
+    (``_rolled_sum_candidates``) is offered to
+    ``_PacketReductions.split_rolled``.  Fresh names use the
+    ``_cute_rolled_*`` prefix and plain parsed statements.
     """
     reductions = _rolled_sums(body)
-    result: list[ast.stmt] = []
-    for statement in body:
-        if isinstance(statement, ast.For) and result:
-            replacement = reductions.split_rolled(result[-1], statement)
-            if replacement is not None:
-                result.pop()
-                result.extend(replacement)
-                continue
-        result.append(statement)
-    return result
+
+    def split(statements: list[ast.stmt]) -> list[ast.stmt]:
+        result: list[ast.stmt] = []
+        for statement in statements:
+            if isinstance(statement, ast.For):
+                zero = _zero_before_loop(result)
+                if zero is not None:
+                    replacement = reductions.split_rolled(result[zero], statement)
+                    if replacement is not None:
+                        del result[zero]
+                        result.extend(replacement)
+                        continue
+                statement.body = split(statement.body)
+            result.append(statement)
+        return result
+
+    return split(body)
 
 
 def optimize_vector_reductions(

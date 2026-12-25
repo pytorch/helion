@@ -549,6 +549,45 @@ def unbatched_pair128_m_edge_admitted(state: CuteTcgen05Config) -> bool:
     )
 
 
+def broadcast_edge_pair128_width(state: CuteTcgen05Config) -> int | None:
+    """The narrowest 128-row pair covering a broadcast epilogue in one wave.
+
+    On a partial M tile the pair's TMA store clips the last rows. A partial
+    N tile also predicates the vector load, e.g. for a BF16 row of length
+    1000, ``cute.copy(..., pred=coord < 1000 - tile_offset)``. This does
+    not cover a matrix operand, which needs its own tile load and budget.
+    """
+    pf = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    if (
+        not state.output_edge_persistent_admitted
+        or state.matmul_has_leading_passthrough
+        or state.matmul_radix_store
+        or not state.matmul_operands_tma_provable
+        or not state.aux_kernel_detected
+        or state.non_broadcast_aux_kernel_detected
+        or state.has_reduction_sink
+        or pf is None
+        or pf.input_dtype_bytes != 2
+        or pf.output_count != 1
+        or pf.output_column_major
+        or extents is None
+        or any(v is None or v <= 0 for v in extents)
+        or "persistent_interleaved" not in state.allowed_pid_types
+    ):
+        return None
+    m, n, k = cast("tuple[int, int, int]", extents)
+    if k % 64 or (m % 128 == 0 and n % 64 == 0):
+        return None
+    for bn in (64, 128):
+        ctas = 2 * -(-m // 128) * -(-n // bn)
+        if ctas <= state.device_sm_count and facts.matmul_tile_admitted(
+            state, (128, bn, 64)
+        ):
+            return bn
+    return None
+
+
 def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -560,6 +599,13 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
         or fragments is None
         or any(value is None or value <= 0 for value in extents)
     ):
+        return False
+    if state.has_col_reduction_sink and not _tile_in_fragments(
+        fragments[:1], (TCGEN05_TWO_CTA_BLOCK_M,)
+    ):
+        # A per-column partial reduces 128 rows in each CTA. Projecting
+        #     ws_y[z, tile_y.id, tile_x] = acc.sum(0)
+        # onto a 128-row pair gives each CTA only 64 rows.
         return False
     if pipeline_facts.input_dtype_bytes == 1:
         return (
@@ -602,10 +648,12 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
         # batched pair's TMA loads zero-fill and its 3-D TMA store clips
         # (``search_plan.batched_pair128_matrix``), or an unbatched plain
         # 16-bit GEMM whose M ends in a partial 128-row tile with a TMA-valid
-        # output (``unbatched_pair128_m_edge``)
+        # output (``unbatched_pair128_m_edge``), or a one-wave broadcast
+        # epilogue on a partial M or N tile.
         (
             state.batched_pair128_matrix
             or unbatched_pair128_m_edge_admitted(state)
+            or broadcast_edge_pair128_width(state) is not None
             or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
         )
         and _tile_ok()

@@ -95,6 +95,7 @@ from ...tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ...tcgen05_constants import TCGEN05_TWO_CTA_NARROW_BLOCK_N
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ...tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
+from .cute import CuteTcgen05ClusterM2Heuristic
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -1451,13 +1452,73 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def _pick(cls, env: CompileEnvironment, device_ir: DeviceIR) -> Config | None:
+        state = env.config_spec._cute_tcgen05_config
+        if not state.search_enabled or state.device_sm_count <= 0:
+            return None
+        picked = cls._pick_tile(env, device_ir)
+        if (
+            state.matmul_leading_work_multiplier <= 1
+            or state.has_col_reduction_sink
+            or state.kernel_has_atomics
+            or state.prologue_active
+            or not state.matmul_inputs_tma_provable
+        ):
+            return picked
+        if (
+            state.row_reduction_aux_rides_required
+            and state.matmul_operands_tma_provable
+            and (
+                picked is None
+                or picked.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+                != TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            )
+        ):
+            # The returned tile and its rows share the same auxiliary
+            # loads. Prefer a staged tile so both can use one TMA:
+            #     out[z, y, x] = acc * aux
+            #     partial[z, y, x.id] = sum(acc * aux, dim=1)
+            for candidate in seeds.autotune_seed_configs(state):
+                if (
+                    candidate.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+                    == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                ):
+                    return Config(**_promoted_values(candidate))
+        if picked is not None:
+            return picked
+        if seeds._batched_matrix_edge(state):
+            edge = seeds._matrix_reduction_seed_configs(state)
+            if edge:
+                return edge[0]
+        if (
+            not state.has_reduction_sink
+            or state.matmul_output_matches_extents
+            or state.aux_kernel_detected
+            or state.matmul_input_dtype not in (torch.bfloat16, torch.float16)
+        ):
+            return None
+        # The narrow base tile would write a partial every 16 columns.
+        # If no store is as large as the matrix, use the widest seed
+        # for partial[z, y, x.id] = sum(acc, dim=1).
+        if CuteTcgen05ClusterM2Heuristic.is_eligible(env, device_ir):
+            picked = CuteTcgen05ClusterM2Heuristic.get_seed_config(env, device_ir)
+        if picked is None:
+            # register_block_size(n) can precede register_block_size(m)
+            # even for a loop ordered [batch, m, n].
+            widest = 0
+            for candidate in seeds.autotune_seed_configs(state):
+                tiles = facts._matmul_config_tiles(state, candidate.config)
+                bn = tiles and tiles[1]
+                if isinstance(bn, int) and bn > widest:
+                    picked, widest = candidate, bn
+        return Config(**_promoted_values(picked)) if picked is not None else None
+
+    @classmethod
+    def _pick_tile(cls, env: CompileEnvironment, device_ir: DeviceIR) -> Config | None:
         spec = env.config_spec
         state = spec._cute_tcgen05_config
         # Only kernels whose pipeline the compiler proved: TMA operands, and
         # the paired-pipeline allocation facts or, for the edge + K-tail
         # family, a plain dense GEMM body (``_edge_k_tail_default``).
-        if not spec.tcgen05.search_enabled or state.device_sm_count <= 0:
-            return None
         if not spec.tcgen05.matmul_operands_tma_provable:
             if state.prologue_active and state.swap_ab and not state.kernel_has_atomics:
                 decode_pro = seeds.swapped_decode_prologue_seed_configs(state)
@@ -1487,7 +1548,17 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # (``full_tile_direct_entry_seed_eligible``).
             return None
         if state.has_col_reduction_sink:
-            col_seeds = seeds._col_reduction_seed_configs(state)
+            col_seeds = seeds._matrix_reduction_seed_configs(state)
+            if state.matmul_has_leading_passthrough:
+                # The staged FP32 output and its column partial share
+                # the epilogue tile. As in the batched epi_tma seeds,
+                # stage 32 columns at a time to shorten their live range.
+                for seed in col_seeds:
+                    if (
+                        seed.config.get("tcgen05_cluster_m") == 1
+                        and seed.config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY) == 32
+                    ):
+                        return seed
             return col_seeds[0] if col_seeds else None
         extents = state.matmul_compile_time_static_extents
         if extents is None or not all(isinstance(v, int) and v > 0 for v in extents):

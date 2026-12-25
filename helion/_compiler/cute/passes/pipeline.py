@@ -656,8 +656,8 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
     exact_thread_block_dims = ctx.exact_thread_block_dims
     assert exact_thread_block_dims is not None
     # Skip fusion when ``cute_independent_reduction`` is enabled:
-    # ``split_rolled_vector_sums`` splits a single-accumulator sweep whose
-    # zero initializer sits immediately before the loop.
+    # ``split_rolled_vector_sums`` splits a single-accumulator sweep, with
+    # nothing but relocatable assignments between its zero and the loop.
     if not _independent_reduction(s):
         s.kernel_body = fuse_independent_rolled_sweeps(
             s.kernel_body, rename_groups=ctx.rename_groups

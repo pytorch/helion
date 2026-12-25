@@ -9,7 +9,10 @@ import helion
 from helion._compiler.cute.aux_tensor import analyze_tcgen05_matmul_store_chains
 from helion._compiler.cute.tcgen05_config import facts
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_bmm_into
+from helion._testing.cute_row_reduction import mm_rowsum
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -527,3 +530,150 @@ def test_batched_rank3_and_broadcast_mask_epi_tma_render_and_price_smem() -> Non
         bk2.config_spec.normalize(c_in_cfg2, _fix_invalid=False)
         code_c_in2 = bk2.to_code(helion.Config(**c_in_cfg2))
         assert "tcgen05_aux_pipeline" in code_c_in2
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _batched_partials(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    columns: hl.constexpr,
+    out: torch.Tensor | None,
+    scale: torch.Tensor | None,
+    n_first: hl.constexpr = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    batch, m, k = a.size()
+    n = b.size(2)
+    if n_first:
+        block_x = hl.register_block_size(n)
+        block_y = hl.register_block_size(m)
+    else:
+        block_y = hl.register_block_size(m)
+        block_x = hl.register_block_size(n)
+    rows = torch.empty(
+        [batch, m, helion.cdiv(n, block_x)], dtype=torch.float32, device=a.device
+    )
+    if columns:
+        cols = torch.empty(
+            [batch, helion.cdiv(m, block_y), n], dtype=torch.float32, device=a.device
+        )
+    for z, y, x in hl.tile([batch, m, n], block_size=[1, block_y, block_x]):
+        acc = hl.zeros([y, x], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, y, r], b[z.begin, r, x])
+        if scale is not None:
+            acc = acc * scale[z.begin, y, x].float()
+        if out is not None:
+            out[z.begin, y, x] = acc.to(out.dtype)
+        rows[z.begin, y, x.id] = torch.sum(acc, -1)
+        if columns:
+            cols[z.begin, y.id, x] = torch.sum(acc, -2)
+    if columns:
+        return rows, cols
+    return rows
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "bn"), [(1024, 512, 128, 256), (128, 256, 64, 64)]
+)
+@pytest.mark.parametrize("n_first", [False, True])
+def test_batched_row_partials_reuse_wide_seed(
+    m: int, n: int, k: int, bn: int, n_first: bool
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((8, m, k), dtype=torch.bfloat16)
+        b = torch.empty((8, k, n), dtype=torch.bfloat16)
+        bound = _batched_partials._bind_isolated((a, b, False, None, None, n_first))
+        config = bound.config_spec.default_config()
+        assert config.block_sizes[0 if n_first else 1] == bn
+        assert "tcgen05_acc_pipeline" in bound.to_code(config)
+
+
+@pytest.mark.parametrize(("k", "bk"), [(80, 16), (96, 32), (128, 64)])
+def test_batched_column_partials_with_matrix_store_keep_one_cta(
+    k: int, bk: int
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((512, 128, k), dtype=torch.bfloat16)
+        b = torch.empty((512, k, 128), dtype=torch.bfloat16)
+        out = torch.empty((512, 128, 128), dtype=torch.bfloat16)
+        bound = _batched_partials._bind_isolated((a, b, True, out, None))
+        spec = bound.config_spec
+        assert spec.tcgen05.has_col_reduction_sink
+        config = spec.default_config()
+        assert config.block_sizes == [128, 128, bk]
+        assert config.config["tcgen05_cluster_m"] == 1
+        assert "tcgen05_acc_pipeline" in bound.to_code(config)
+
+
+@pytest.mark.parametrize("columns", [False, True])
+def test_short_k_batched_partials_keep_epilogue_tma(columns: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((128, 128, 32), dtype=torch.bfloat16)
+        b = torch.empty((128, 32, 128), dtype=torch.bfloat16)
+        scale = torch.empty((128, 128, 128), dtype=torch.bfloat16)
+        out = torch.empty_like(scale, dtype=torch.float32)
+        bound = _batched_partials._bind_isolated((a, b, columns, out, scale))
+        config = bound.config_spec.default_config()
+        assert config.config["tcgen05_aux_load_mode"] == "epi_tma"
+        assert config.config["tcgen05_epi_subtile_n"] == 32
+        assert "tcgen05_aux_pipeline" in bound.to_code(config)
+
+
+@pytest.mark.parametrize("columns", [False, True])
+def test_batched_partials_at_both_matrix_edges(columns: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((8, 272, 128), dtype=torch.float16)
+        b = torch.empty((8, 128, 240), dtype=torch.float16)
+        bound = _batched_partials._bind_isolated((a, b, columns, None, None))
+        config = bound.config_spec.default_config()
+        assert bound.config_spec.tcgen05.has_col_reduction_sink is columns
+        assert config.block_sizes[0] == 128
+        assert config.config["tcgen05_cluster_m"] == 1
+        assert "tcgen05_acc_pipeline" in bound.to_code(config)
+
+
+@pytest.mark.parametrize(
+    ("shape", "b_k_major"),
+    [((2, 1008, 528, 128), True), ((8, 272, 240, 128), False)],
+)
+def test_batched_plain_store_at_both_matrix_edges(
+    shape: tuple[int, int, int, int], b_k_major: bool
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = bind_bmm(shape, torch.float16, b_k_major=b_k_major)
+        config = bound.config_spec.default_config()
+        assert not bound.config_spec.tcgen05.has_reduction_sink
+        assert config.block_sizes[:2] == [1, 128]
+        assert config.config["tcgen05_cluster_m"] == 1
+        assert "tcgen05_acc_pipeline" in bound.to_code(config)
+
+
+def test_batched_plain_store_keeps_a_full_64_row_tile() -> None:
+    with gb300_target(), forbid_cuda_work():
+        bound = bind_bmm((4, 192, 224, 64), torch.bfloat16, b_k_major=True)
+        config = bound.config_spec.default_config()
+        assert config.block_sizes[:2] == [1, 64]
+        assert "tcgen05_acc_pipeline" in bound.to_code(config)
+
+
+def test_batched_edge_seeds_preserve_paired_tiles() -> None:
+    with gb300_target(), forbid_cuda_work():
+        pair = bind_bmm((8, 272, 256, 128), torch.float16)
+        a = torch.empty((528, 64), dtype=torch.float16)
+        b = torch.empty((64, 1024), dtype=torch.float16)
+        rows = mm_rowsum._bind_isolated((a, b))
+        # The batched store has a two-CTA tile. A sum without a batch
+        # already has its own pairs, even when M is not a multiple of 128.
+        for bound in (pair, rows):
+            seeds = bound.config_spec.compiler_seed_configs
+            assert seeds and all(s.config["tcgen05_cluster_m"] == 2 for s in seeds)
+
+
+def test_batched_edge_seeds_require_an_exact_store() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((8, 272, 128), dtype=torch.float16)
+        b = torch.empty((8, 128, 240), dtype=torch.float16)
+        out = torch.empty((8, 280, 240), dtype=torch.float16)
+        bound = plain_bmm_into._bind_isolated((a, b, out))
+        # out[:, 272:, :] lies outside the product.
+        assert not bound.config_spec.compiler_seed_configs
