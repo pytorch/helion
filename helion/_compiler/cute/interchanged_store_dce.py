@@ -325,8 +325,13 @@ def _overwritten_stores(
 
     # Freeze prefixes at the loop entry. A suffix/backedge mutation of a free
     # bound is caught by mutable_names; lane-dependent bounds are rejected too.
-    before_snapshots = _definition_snapshots([*prefix, ast.Pass()])
-    after_snapshots = _definition_snapshots([*final_prefix, ast.Pass()])
+    bound_names = _reads(serial_loop.iter)
+    before_snapshots = _definition_snapshots(
+        [*prefix, ast.Pass()], required_names=bound_names
+    )
+    after_snapshots = _definition_snapshots(
+        [*final_prefix, ast.Pass()], required_names=bound_names
+    )
     if before_snapshots is None or after_snapshots is None:
         return {}
     before_bounds = before_snapshots[-1]
@@ -348,16 +353,33 @@ def _overwritten_stores(
     ):
         return {}
 
-    original_definitions = _definition_snapshots(original_flat)
-    final_definitions = _definition_snapshots(final_flat)
+    stores = {
+        index: store
+        for index in indices
+        if (store := _single_store(serial_loop.body[index])) is not None
+    }
+    # Expand what the stores' addresses and masks read, not what they store:
+    #     v_1 = v_0 * v_0 + v_0
+    #     v_2 = v_1 * v_1 + v_1
+    #     v_3 = v_2 * v_2 + v_2
+    #     (out.iterator + indices_1 * out.layout.stride[0]).store(v_3 - sum_1)
+    # v_3 in terms of v_0 names it 27 times, 81 one line further, and soon
+    # exceeds _freeze_definition's budget, which declines the whole proof.
+    coverage_names = {
+        name
+        for index, store in stores.items()
+        for expression in _coverage_expressions(serial_loop.body[index], store)
+        for name in _reads(expression)
+    }
+    original_definitions = _definition_snapshots(
+        original_flat, required_names=coverage_names
+    )
+    final_definitions = _definition_snapshots(final_flat, required_names=coverage_names)
     if original_definitions is None or final_definitions is None:
         return {}
     proven: dict[int, ast.Call] = {}
-    for index in indices:
+    for index, store in stores.items():
         statement = serial_loop.body[index]
-        store = _single_store(statement)
-        if store is None:
-            continue
         matches = [
             (position, other, final_store)
             for position, other in enumerate(final_flat)
@@ -1207,7 +1229,9 @@ def _serial_span(
     in the cases that need its direction (``cutlass.Int32(2147483648)``
     counts down).
     """
-    entry = _definition_snapshots([*prefix, ast.Pass()])
+    entry = _definition_snapshots(
+        [*prefix, ast.Pass()], required_names=_reads(serial_loop.iter)
+    )
     if (
         entry is None
         or _dependency_names(cast("list[ast.AST]", prefix), _reads(serial_loop.iter))
