@@ -14,6 +14,7 @@ from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -231,3 +232,30 @@ def test_small_k_seeds_and_two_cta_single_k_tile_codegen() -> None:
         )
         src_1cta_k40 = b40s.to_code(cfg_1cta_k40)
         assert "_helion_tcgen05_persistent_total_tiles" in src_1cta_k40
+
+
+@pytest.mark.parametrize(
+    "n,k,k_major,block_k",
+    [
+        (13, 16, True, 32),
+        (8, 24, True, 32),
+        # TMA cannot load rows of 34 bytes, so this tile stays.
+        (8, 17, True, 16),
+        (16, 16, True, 16),
+        (8, 16, False, 16),
+    ],
+)
+def test_short_k_narrow_rhs_default(
+    n: int, k: int, k_major: bool, block_k: int
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((128, k), dtype=torch.bfloat16)
+        wt = (
+            torch.empty((n, k), dtype=x.dtype).T
+            if k_major
+            else torch.empty((k, n), dtype=x.dtype)
+        )
+        bound = plain_mm._bind_isolated((x, wt))
+        config = bound.config_spec.default_config()
+        assert config.block_sizes[2] == block_k
+        assert "tcgen05_acc_pipeline" in bound.to_code(config)

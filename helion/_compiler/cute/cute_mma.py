@@ -23362,18 +23362,6 @@ def plan_tcgen05_pipeline(
     )
     if _has_non_root_lane_loops(cg, allowed_loop_states=allowed_k_lane_loops):
         return Declined("non-root lane loops were not suppressed")
-    if (
-        mma_impl == "tcgen05"
-        and m_block_id is not None
-        and _grid_thread_extent(cg, m_block_id) > 32
-    ):
-        # The tcgen05 role launch is one physical warp per role row (see
-        # ``_tcgen05_root_m_threads``).  Only an explicit ``num_threads``
-        # request maps more threads along M; the MMA detection already
-        # declined it (``_specialized_mma_root_threads_support_impl``), so the
-        # matmul takes the generic SIMT lowering like any other unsupported
-        # thread layout instead of reaching the launch guard below.
-        return Declined("the root tile maps more than 32 threads along M")
     zero_acc_expr = acc_expr is not None and _is_zero_acc_expr(acc_expr)
     if (
         analysis is None
@@ -23412,6 +23400,22 @@ def plan_tcgen05_pipeline(
         # standalone tcgen05 so they compose cleanly with subsequent seeded
         # K-part(s) in the same outer tile loop.
         mma_impl = "universal"
+    if (
+        mma_impl == "tcgen05"
+        and m_block_id is not None
+        and _grid_thread_extent(cg, m_block_id) > 32
+    ):
+        # The tcgen05 role launch is one physical warp per role row (see
+        # ``_tcgen05_root_m_threads``).  Only an explicit ``num_threads``
+        # request, or another root whose second K loop runs on the universal
+        # atom, maps more threads along M.
+        #
+        # Check after the switch to that atom. The K lanes of a loop that adds
+        # to an accumulator are suppressed already, so refusing it here would
+        # add one product of each 16-deep tile:
+        #     for tile_offset in range(0, K, 16):
+        #         acc = acc + a[m, tile_offset] * b[tile_offset, n]
+        return Declined("the root tile maps more than 32 threads along M")
     if input_dtype == torch.int8 and mma_impl != "warp":
         # ``_choose_mma_impl`` falls back to the universal atom, and a seeded
         # accumulator moves to it: it has no int8 form (its FMA takes float
