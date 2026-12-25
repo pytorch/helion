@@ -7657,18 +7657,19 @@ def cute_flat_fields(
                     policies[slot] = policy
                 policy_choices.append(policies)
             fields["load_eviction_policies"] = EnumFragment(tuple(policy_choices))
-        elif _searches_batched_tma_policies(config_spec):
-            # A batch can reuse either operand across its output tiles.
-            # Let either load stream without displacing the other from L2.
-            batched = (
-                [],
-                ["streaming", ""],
-                ["", "streaming"],
-                ["streaming", "streaming"],
-            )
+        elif _batched_tma_slots(config_spec):
+            # Keep the same per-load domain for bindings that read the
+            # residual at different times. _prepare_tma_policies projects
+            # each proposal onto the two matrix inputs of this binding.
+            empty = config_spec.load_eviction_policies.default()
+            batched: list[object] = [[]]
+            for mask in range(1, 1 << len(empty)):
+                batched.append(
+                    ["streaming" if mask & (1 << i) else "" for i in range(len(empty))]
+                )
             # A proposal can repeat the normalized default. Sample it once.
             fields["load_eviction_policies"] = EnumFragment(
-                (*batched, ["", ""]), search_choices=batched
+                (*batched, empty), search_choices=tuple(batched)
             )
         if config_spec.tcgen05.grouped_warp_mma_search_supported:
             # A grouped worklist search also measures flat warp alternatives.
@@ -8958,23 +8959,30 @@ def seed_configs(config_spec: ConfigSpec) -> list[Config]:
     return seed_configs
 
 
-def _searches_batched_tma_policies(spec: ConfigSpec) -> bool:
+def _batched_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
     # Use the batch raster's structural condition. A zero batch stride
     # removes the dense cost model, but must not split autotune_multi.
-    return (
+    if not (
         spec.tcgen05.search_enabled
         and spec.tcgen05.matmul_has_leading_passthrough
         and not spec.tcgen05.matmul_rhs_is_grouped
         and not spec.cute_topk_search_enabled
-        # A shared rank-2 input bypasses the batched TMA hint path.
-        and spec.load_eviction_policies.length == 2
-        and sum(
-            op.ndim == 3 and op.eviction_index is not None
-            for op in spec.memory_op_facts
-        )
-        == 2
         and spec.supports_config_key("load_eviction_policies")
-    )
+    ):
+        return ()
+    count = spec.load_eviction_policies.length
+    if count != 2 and not (count == 3 and spec.tcgen05.exact_shape_aux_kernel_detected):
+        return ()
+    # A shared rank-2 input bypasses the batched TMA hint path. An
+    # explicit eviction policy leaves no slot for that matrix.
+    operands = {
+        op.eviction_index: op.matmul_operand
+        for op in spec.memory_op_facts
+        if op.ndim == 3 and op.eviction_index is not None and op.matmul_operand
+    }
+    if len(operands) != 2 or set(operands.values()) != {"lhs", "rhs"}:
+        return ()
+    return tuple(operands)
 
 
 def _searched_grouped_tma_slots(spec: ConfigSpec) -> tuple[int, ...]:
@@ -9009,8 +9017,15 @@ def _prepare_tma_policies(state: CuteTcgen05Config, config: dict[str, object]) -
         if config[TCGEN05_GROUPED_MODE_CONFIG_KEY] != TCGEN05_GROUPED_MODE_WORKLIST_NM:
             config.pop("load_eviction_policies", None)
             return
-    elif not _searches_batched_tma_policies(state.config_spec):
-        return
+    else:
+        slots = _batched_tma_slots(state.config_spec)
+        if not slots:
+            return
+        values = config.get("load_eviction_policies")
+        if isinstance(values, (list, tuple)) and len(values) == 3:
+            config["load_eviction_policies"] = [
+                value if i in slots else "" for i, value in enumerate(values)
+            ]
     policies = config.get("load_eviction_policies")
     if isinstance(policies, (list, tuple)) and all(policy == "" for policy in policies):
         config.pop("load_eviction_policies")
@@ -9061,7 +9076,7 @@ def _repair_tma_search_policies(
     # A sparse proposal drops its None group mode during normalization.
     # Use the same structural sites that expose the enum; an ordinary SIMT
     # surface keeps its independent load choices.
-    if not (_searches_batched_tma_policies(spec) or _searched_grouped_tma_slots(spec)):
+    if not (_batched_tma_slots(spec) or _searched_grouped_tma_slots(spec)):
         return ()
     effective = config | dict(overrides)
     effective.setdefault(TCGEN05_GROUPED_MODE_CONFIG_KEY, None)
