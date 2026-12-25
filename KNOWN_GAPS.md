@@ -636,6 +636,44 @@ these labelled lines.
   `test_a_load_of_a_later_lanes_element_after_the_atomics_runs_per_lane`
   (the atomic, the barrier and the load in one lane loop).
 
+## cute-atomic-converts-a-product-per-lane
+
+- Area: the CuTe backend's scalar matmul, where `hl.atomic_add` takes a
+  product in an integer dtype that does not hold its sum over K (one narrower
+  than int32, or any for operands that are floats) and the K tile has more
+  elements than threads.
+- What is wrong: each thread walks its share of the K tile in lanes, and the
+  atomic adds every lane's partial sum on its own
+  (`CuteAtomicLaneRoute.PER_LANE`). The partial sum takes the product's dtype
+  first, so the product wraps or is truncated once per lane instead of once
+  per tile, and of fp32 operands every product is truncated on its own:
+
+  ```
+  for rows, columns, inner in hl.tile([x.size(0), y.size(1), x.size(1)]):
+      hl.atomic_add(
+          out,
+          [rows, columns],
+          hl.dot(x[rows, inner], y[inner, columns], out_dtype=torch.int16),
+      )
+  ```
+
+  With operands of 32 x 64 and 64 x 48, `out` in int32 and K tiles of 32, of
+  the 1,536 elements (GB300, on `main` at ebd2f0080): for int8 operands of 64
+  to 127, 906 are wrong on 8 threads for K, all on one thread and none on 32.
+  With `out_dtype=torch.int32` and operands in [-2, 2), 1,070, 1,359 and none
+  are wrong for bf16; for fp32 it is 1,378 on 8 threads and on one. While the
+  sums stay in int16, or the products are whole numbers, the result is right.
+- Since: on `main` when the entry was added.
+- Why deferred: the atomic has to wait for the whole sum. The route that
+  completes it first (`CuteAtomicLaneRoute.OWNED`, which half-precision
+  products take) has no schedule for an atomic beside the K lanes of a grid's
+  tile and refuses the config. Sending these products there refuses the
+  default config of the kernel above, which compiles today and is right while
+  the sums fit. A fix teaches the lane scheduler to run the consumer of a
+  completed sum once per tile, which half-precision products need as well.
+- Pinned by: `test_an_atomic_converts_each_product_as_before`
+  (test/test_cute_dot_out_dtype.py), the conversion of a partial sum to uint8.
+
 ## cute-held-pointer-store-touches-no-tensor
 
 - Area: CuTe backend, the lane-loop nest check

@@ -42,6 +42,7 @@ from ..compile_environment import CompileEnvironment
 from ..dtype_utils import cast_ast
 from ..matmul_utils import _needs_f32_accumulator
 from ..utils import is_full_slice
+from .dtypes import cute_cast_text
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import match_cute_stack_reshape_rhs
@@ -77,6 +78,8 @@ def cute_f32_mma_matches_dot(
     """
     if lhs_dtype == rhs_dtype == torch.int8:
         return out_dtype in (None, torch.int32) and acc_dtype in (None, torch.int32)
+    if cute_narrowed_product_dtype(lhs_dtype, rhs_dtype, acc_dtype, out_dtype):
+        return False
     if not _needs_f32_accumulator(lhs_dtype, rhs_dtype) and not any(
         dtype is not None and dtype.is_floating_point and dtype.itemsize < 4
         for dtype in (acc_dtype, out_dtype)
@@ -95,6 +98,7 @@ def cute_scalar_reduction_dtype(
     Sub-32-bit operands, and a sub-32-bit float accumulator, sum in fp32 and
     narrow the result once: rounding every product to fp16/bf16 would lose
     precision that ``hl.dot`` (and Triton's fp32 ``tl.dot`` tile) does not.
+    So do fp32 products that become an integer.
     Sub-32-bit integer operands with an int32 (or no) accumulator sum in
     int32, exact like Triton's integer ``tl.dot``; fp32 is exact only below
     2**24.  Wider integers keep their own dtype.
@@ -106,21 +110,98 @@ def cute_scalar_reduction_dtype(
         and not rhs_dtype.is_floating_point
         and lhs_dtype.itemsize < 4
         and rhs_dtype.itemsize < 4
-        and (
-            requested is None
-            or (not requested.is_floating_point and requested.itemsize <= 4)
-        )
+        and (requested is None or not requested.is_floating_point)
     ):
-        return torch.int32
+        # The bits of an int64 sum are those of a uint64 one, and a signed operand
+        # widens to it with its sign.
+        wide = requested is not None and requested.itemsize > 4
+        return torch.int64 if wide else torch.int32
     if (
         lhs_dtype is not None
         and rhs_dtype is not None
         and _needs_f32_accumulator(lhs_dtype, rhs_dtype)
     ) or (
-        requested is not None and requested.is_floating_point and requested.itemsize < 4
+        requested is not None
+        and (
+            requested.itemsize < 4
+            if requested.is_floating_point
+            else lhs_dtype == torch.float32
+        )
     ):
         return torch.float32
     return requested
+
+
+def _dtype_holds(dtype: torch.dtype, source: torch.dtype) -> bool:
+    """Whether every value of ``source`` keeps its value in ``dtype`` (False for
+    an integer that becomes a float, which some widths would round)."""
+    return dtype == source or (
+        dtype.is_floating_point == source.is_floating_point
+        and dtype.itemsize > source.itemsize
+        and (dtype.is_signed or not source.is_signed)
+    )
+
+
+def cute_cast_from(value: ast.AST, dtype: torch.dtype, source: torch.dtype) -> ast.AST:
+    """``value``, a scalar of dtype ``source``, converted to ``dtype`` as eager
+    converts it (``cute_cast_text``: a negative float reaches uint8 through int64)."""
+    dtype_str = CompileEnvironment.current().backend.dtype_str(dtype)
+    return expr_from_string(cute_cast_text("{value}", dtype_str, source), value=value)
+
+
+def cute_narrowed_product_dtype(
+    lhs_dtype: torch.dtype | None,
+    rhs_dtype: torch.dtype | None,
+    acc_dtype: torch.dtype | None,
+    out_dtype: torch.dtype | None,
+) -> torch.dtype | None:
+    """The dtype that the product of an ``hl.dot`` takes ahead of the accumulation
+    and that its sum over K does not hold: int16 of int8 operands, which are summed
+    in int32.  The accumulator then stays out of that sum.
+
+    None where the two are summed together: ``out_dtype`` holds the sum, or is the
+    accumulator's (its default), which a float sum is rounded to once, after the
+    addition, and an integer one wraps in either way.
+
+    The sum has to be whole before it takes another dtype.  Where a thread walks
+    lanes of K it then completes once per K tile (``_cute_running_sum_route``),
+    for up to 256 lanes and without packets along K."""
+    if acc_dtype is None:
+        return None
+    product = out_dtype or acc_dtype
+    summed = cute_scalar_reduction_dtype(lhs_dtype, rhs_dtype, acc_dtype)
+    assert summed is not None
+    if _dtype_holds(product, summed) or (
+        product == acc_dtype and product.is_floating_point == summed.is_floating_point
+    ):
+        return None
+    return product
+
+
+def cute_accumulate_product(
+    acc: ast.AST,
+    product: ast.AST,
+    *,
+    acc_dtype: torch.dtype | None,
+    narrowed_dtype: torch.dtype | None,
+    reduction_dtype: torch.dtype,
+) -> ast.AST:
+    """``acc + product`` in the accumulator's dtype.  ``product`` is a whole
+    sum over K in ``reduction_dtype``; it takes ``narrowed_dtype``
+    (``cute_narrowed_product_dtype``) first."""
+    if narrowed_dtype is not None:
+        assert acc_dtype is not None
+        product = cute_cast_from(product, narrowed_dtype, reduction_dtype)
+        # A 16-bit float accumulator is rounded once, after the addition.
+        sum_dtype = cute_scalar_reduction_dtype(None, None, acc_dtype)
+        assert sum_dtype is not None
+        reduction_dtype = sum_dtype
+        product = cute_cast_from(product, reduction_dtype, narrowed_dtype)
+    if acc_dtype is None or acc_dtype == reduction_dtype:
+        return expr_from_string("{acc} + {prod}", acc=acc, prod=product)
+    base = cast_ast(acc, reduction_dtype)
+    total = expr_from_string("{acc} + {prod}", acc=base, prod=product)
+    return cast_ast(total, acc_dtype)
 
 
 def cute_matmul_root_placements(
@@ -853,6 +934,9 @@ def emit_cute_serial_mm_from_load_views(
     if lhs_k_extent != rhs_k_extent or lhs_k_extent < 1:
         return None
 
+    narrowed_dtype = cute_narrowed_product_dtype(
+        lhs_val.dtype, rhs_val.dtype, acc_dtype, out_dtype
+    )
     reduction_dtype = (
         cute_scalar_reduction_dtype(
             lhs_val.dtype, rhs_val.dtype, acc_dtype or out_dtype
@@ -875,15 +959,16 @@ def emit_cute_serial_mm_from_load_views(
         )
     )
     result: ast.AST = expr_from_string(acc_var)
-    final_dtype = out_dtype
     if acc is not None:
-        base = acc
-        if acc_dtype is not None and acc_dtype != reduction_dtype:
-            base = cast_ast(base, reduction_dtype)
-        result = expr_from_string("{acc} + {prod}", acc=base, prod=result)
-        final_dtype = acc_dtype
-    if final_dtype is not None and final_dtype != reduction_dtype:
-        result = cast_ast(result, final_dtype)
+        return cute_accumulate_product(
+            acc,
+            result,
+            acc_dtype=acc_dtype,
+            narrowed_dtype=narrowed_dtype,
+            reduction_dtype=reduction_dtype,
+        )
+    if out_dtype is not None and out_dtype != reduction_dtype:
+        result = cute_cast_from(result, out_dtype, reduction_dtype)
     return result
 
 
@@ -1081,9 +1166,11 @@ def cute_atomic_consumer_lane_route(
     if is_acc_none and _linear_atomic_add_consumer(fx_node) is not None:
         val = fx_node.meta["val"]
         assert isinstance(val, torch.Tensor)
-        # Per-lane partials are exact for integer results and carry one fp32
-        # rounding each; half-precision results would stack one rounding per
-        # K lane, so they take the owned product-sum route instead.
+        # Per-lane partials are exact in an integer that holds the sum and carry
+        # one fp32 rounding each; half-precision results would stack one rounding
+        # per K lane, so they take the owned product-sum route instead.  So should
+        # an integer that does not hold the sum, which each K lane converts to on
+        # its own (KNOWN_GAPS.md, cute-atomic-converts-a-product-per-lane).
         if val.dtype in (torch.float32, torch.float64) or not val.is_floating_point():
             return CuteAtomicLaneRoute.PER_LANE
         return CuteAtomicLaneRoute.OWNED
@@ -1606,6 +1693,26 @@ def cute_rematerialize_rhs_at_index_override(
         cute_state.tcgen05.matmul_operand_index_override = previous
 
 
+def cute_outer_accumulator_narrows_product(
+    lhs_dtype: torch.dtype,
+    rhs_dtype: torch.dtype,
+    outer_acc_dtype: torch.dtype | None,
+    out_dtype: torch.dtype | None,
+) -> bool:
+    """Whether the kernel itself adds an ``hl.dot`` to a total, and the product
+    takes an integer ``out_dtype`` first that its sum over K does not hold, as with
+    an accumulator (``cute_narrowed_product_dtype``).  A float product is summed in
+    the total's dtype instead (``cute_outer_accumulator_out_dtype``)."""
+    return (
+        out_dtype is not None
+        and not out_dtype.is_floating_point
+        and cute_narrowed_product_dtype(
+            lhs_dtype, rhs_dtype, outer_acc_dtype, out_dtype
+        )
+        is not None
+    )
+
+
 def cute_outer_accumulator_out_dtype(
     resolved_out_dtype: torch.dtype,
     outer_acc_dtype: torch.dtype | None,
@@ -1971,6 +2078,9 @@ def emit_cute_synthetic_lane_fold_mm(
     # the same type. Automatic indexing widens both to Int64 when an
     # input's K stride takes the last element past the Int32 limit.
     index_type = env.index_type()
+    narrowed_dtype = cute_narrowed_product_dtype(
+        lhs_dtype, rhs_dtype, acc_dtype, out_dtype
+    )
     reduction_dtype = (
         cute_scalar_reduction_dtype(lhs_dtype, rhs_dtype, acc_dtype or out_dtype)
         or torch.float32
@@ -2042,15 +2152,15 @@ def emit_cute_synthetic_lane_fold_mm(
             scale=expr_from_string(f"{reduction_str}({fold_scale!r})"),
         )
     if acc is not None:
-        base = acc
-        if acc_dtype is not None and acc_dtype != reduction_dtype:
-            base = cast_ast(base, reduction_dtype)
-        result = expr_from_string("{acc} + {prod}", acc=base, prod=result)
-        final_dtype = acc_dtype
-    else:
-        final_dtype = out_dtype
-    if final_dtype is not None and final_dtype != reduction_dtype:
-        result = cast_ast(result, final_dtype)
+        return cute_accumulate_product(
+            acc,
+            result,
+            acc_dtype=acc_dtype,
+            narrowed_dtype=narrowed_dtype,
+            reduction_dtype=reduction_dtype,
+        )
+    if out_dtype is not None and out_dtype != reduction_dtype:
+        result = cute_cast_from(result, out_dtype, reduction_dtype)
     return result
 
 

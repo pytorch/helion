@@ -24,7 +24,6 @@ from ..ast_extension import statement_from_string
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import ReductionLowering
 from ..matmul_utils import _compute_out_dtype
-from ..matmul_utils import _needs_f32_accumulator
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .fragment_context import DirectStoreSink
 from .fragment_context import Fragment
@@ -36,6 +35,8 @@ from .fragment_domain import rewrite_ownership
 from .fragment_dot_support import fragment_half_dot_supported
 from .fragment_dot_support import fragment_tf32_dot_supported
 from .fragment_memory import FragmentMemoryEmitter
+from .matmul_utils import cute_narrowed_product_dtype
+from .matmul_utils import cute_scalar_reduction_dtype
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -165,17 +166,18 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
             tuple(self.df.new_var("fragment_dot_axis") for _ in shape),
             self.df.new_var("fragment_dot_contracted"),
         )
-        out_dtype = cast("torch.dtype | None", node.args[3]) or _compute_out_dtype(
-            lhs.dtype, rhs.dtype, acc.dtype if acc is not None else None
+        requested = cast("torch.dtype | None", node.args[3])
+        acc_dtype = acc.dtype if acc is not None else None
+        # The dtype the product takes ahead of the accumulation, if the sum has
+        # another; the result has the accumulator's.
+        narrowed = cute_narrowed_product_dtype(
+            lhs.dtype, rhs.dtype, acc_dtype, requested
         )
+        out_dtype = acc_dtype or requested or _compute_out_dtype(lhs.dtype, rhs.dtype)
         # A narrow float accumulator still sums in fp32 and rounds once, as
         # the other hl.dot lowerings do.
-        compute_dtype = (
-            torch.float32
-            if _needs_f32_accumulator(lhs.dtype, rhs.dtype)
-            or (out_dtype.is_floating_point and out_dtype.itemsize < 4)
-            else out_dtype
-        )
+        compute_dtype = cute_scalar_reduction_dtype(lhs.dtype, rhs.dtype, out_dtype)
+        assert compute_dtype is not None
         left_fake = cast("torch.Tensor", cast("Node", node.args[0]).meta["val"])
         mma_contraction = self.mma_contraction(
             node, lhs, rhs, acc, shape, left_fake, compute_dtype
@@ -260,7 +262,9 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         def contract(coords: tuple[str, ...]) -> None:
             total = self.df.new_var("fragment_dot")
             k = self.df.new_var("fragment_k")
-            initial = acc.broadcast(coords) if acc is not None else "0"
+            initial = (
+                acc.broadcast(coords) if acc is not None and narrowed is None else "0"
+            )
             self.emit(f"{total} = {self.cast(initial, compute_dtype)}")
             # All operands are in shared memory, so this serial per-output
             # contraction has ordinary IEEE FP32 multiplication and addition.
@@ -276,7 +280,17 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
                 self.emit(
                     f"{total} = {total} + {self.cast(left, compute_dtype)} * {self.cast(right, compute_dtype)}"
                 )
-            self.emit(f"{result.read(coords)} = {self.cast(total, out_dtype)}")
+            sum_dtype = compute_dtype
+            if acc is not None and narrowed is not None:
+                product = self.cast(total, narrowed, sum_dtype)
+                # A 16-bit float accumulator is rounded once, after the addition.
+                sum_dtype = cute_scalar_reduction_dtype(None, None, acc.dtype)
+                assert sum_dtype is not None
+                start = self.cast(acc.broadcast(coords), sum_dtype)
+                total = f"{start} + {self.cast(product, sum_dtype, narrowed)}"
+            self.emit(
+                f"{result.read(coords)} = {self.cast(total, out_dtype, sum_dtype)}"
+            )
 
         self.elements(shape, contract)
         self.held.pop()

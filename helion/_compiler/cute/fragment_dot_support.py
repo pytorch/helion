@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch.fx import Node
 
 from ...language import matmul_ops
+from .matmul_utils import cute_narrowed_product_dtype
 from .mma_support import cute_fp32_dot_uses_tf32
 
 if TYPE_CHECKING:
@@ -40,6 +42,13 @@ def _mma_dot_operands(
         not isinstance(acc, Node)
         or not isinstance(acc.meta.get("val"), torch.Tensor)
         or acc.meta["val"].dtype != torch.float32
+        or cute_narrowed_product_dtype(
+            lhs.dtype,
+            rhs.dtype,
+            torch.float32,
+            cast("torch.dtype | None", node.args[3]),
+        )
+        is not None
     ):
         return None
     capability = env.config_spec.target_device_capability
