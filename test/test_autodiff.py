@@ -2216,14 +2216,53 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile] = (t[:, None] < x[tile].unsqueeze(0)).sum(0) * x[tile]
             return out
 
+        # Squeezing the leading None keeps the inserted one.
+        @helion.kernel(autotune_effort="none")
+        def squeezed_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                t_col = t[None, :, None].squeeze(0)
+                out[tile] = (t_col < x[tile].unsqueeze(0)).sum(0) * x[tile]
+            return out
+
+        # w's inserted axis meets z's axis in an outer product, also after a
+        # squeeze of a leading None.
+        @helion.kernel(autotune_effort="none")
+        def outer_kernel(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[:, None] * z[None, :]).sum(0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def squeezed_outer_kernel(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                w_col = w[None, :, None].squeeze(0)
+                out[tile_m, :] = x[tile_m, :] * (w_col * z[None, :]).sum(0)
+            return out
+
         # Without the axis, equal lengths compare x and t pairwise.
         x = torch.randn(64, device=DEVICE)
         t = torch.randn(64, device=DEVICE)
-        kernel(x, t)
-        with self.assertRaisesRegex(
-            helion.exc.AutodiffNotSupported, "axis inserted after a sliced one"
+        rows = torch.randn(4, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        z = torch.randn(32, device=DEVICE)
+        for k, args in (
+            (kernel, (x, t)),
+            (squeezed_kernel, (x, t)),
+            (outer_kernel, (rows, w, z)),
+            (squeezed_outer_kernel, (rows, w, z)),
         ):
-            helion.experimental.backward(kernel, torch.ones_like(x), x, t)
+            k(*args)
+            with self.assertRaisesRegex(
+                helion.exc.AutodiffNotSupported, "axis inserted after a sliced one"
+            ):
+                helion.experimental.backward(k, torch.ones_like(args[0]), *args)
 
     def test_2d_whole_loaded_input_is_rejected(self):
         @helion.kernel(autotune_effort="none")
@@ -2414,6 +2453,32 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * (w[:, None, :] * scale[()]).squeeze(1)
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def mul_joined_weights_squeeze(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                joined = w[:, None, :] * z[:, None, :] * w[:, None, :]
+                out[tile_m, :] = x[tile_m, :] * joined.squeeze(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_leading_weight_bias_squeeze(
+            x: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[None, :, :] * b[:]).squeeze(0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def add_whole_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(x.size(1), block_size=32):
+                out[:, tile_n] = x[:, :] + y[tile_n]
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(64, device=DEVICE)
         t = torch.randn(5, device=DEVICE)
@@ -2421,11 +2486,14 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         row = torch.randn(1, 256, device=DEVICE)
         rows = torch.randn(4, 256, device=DEVICE)
         w = torch.randn(1, 256, device=DEVICE)
+        z = torch.randn(1, 256, device=DEVICE)
+        b = torch.randn(256, device=DEVICE)
         # A rank-0 input sends the 1-D loop down the broadcast path, which must
         # still read t whole. A 2-D loop keeps its per-tile loads of a weight
         # that the forward reads whole along the loop's own axes, also when a
-        # squeeze drops an axis that its subscript inserts, even after a rank-0
-        # scale multiplies it.
+        # squeeze drops an axis that its subscript inserts, after a rank-0
+        # scale or other whole reads join it. An input read whole that has a
+        # higher rank than the tiled ones still sets the iteration shape.
         cases = (
             ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
             (
@@ -2447,6 +2515,24 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 mul_row_weight_scaled_squeeze,
                 (rows, w, scale),
                 lambda x, w, scale: x * (w * scale),
+            ),
+            (
+                "2d_joined_squeezed_weights",
+                mul_joined_weights_squeeze,
+                (rows, w, z),
+                lambda x, w, z: x * (w * z * w),
+            ),
+            (
+                "2d_leading_axis_weight_and_bias",
+                mul_leading_weight_bias_squeeze,
+                (rows, w, b),
+                lambda x, w, b: x * (w * b),
+            ),
+            (
+                "1d_loop_whole_2d_input",
+                add_whole_rows,
+                (torch.randn(8, 32, device=DEVICE), torch.randn(32, device=DEVICE)),
+                operator.add,
             ),
         )
         for case, kernel, args, reference in cases:

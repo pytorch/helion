@@ -3461,15 +3461,17 @@ class FXToHelionConverter:
     def _iter_tensor_name(self) -> str:
         """Prefer a full operand over one broadcast across its tiled axis.
 
-        An input the forward reads whole does not span the iteration shape
-        unless every input is read whole. Preserve input order when shapes
-        tie or neither covers the other. A matmul's iteration tensor is
-        still the left operand.
+        An input the forward reads whole does not span the iteration shape,
+        so it gives way to an input of the same rank that the forward reads
+        per tile. Preserve input order when shapes tie or neither covers the
+        other. A matmul's iteration tensor is still the left operand.
         """
+        rank = max(len(self.tensor_shapes[name]) for name in self.grad_input_order)
         names = [
             name
             for name in self.grad_input_order
             if name not in self.forward_whole_inputs
+            and len(self.tensor_shapes[name]) == rank
         ] or self.grad_input_order
         best = max(names, key=lambda name: len(self.tensor_shapes[name]))
         if self._has_root_matmul:
@@ -5775,57 +5777,144 @@ def _node_ndim(node: object) -> int | None:
     return val.ndim if isinstance(val, torch.Tensor) else None
 
 
-def _load_meeting_ranks(load: Node) -> tuple[int, int]:
-    """Ranks where a load's value first meets another tensor.
+def _none_behind_real_axis(mask: tuple[bool, ...]) -> bool:
+    """Whether a ``None`` axis (``True``) lies behind a real one, as in ``t[:, None]``."""
+    return False in mask and True in mask[mask.index(False) :]
 
-    A tensor computed only from the load's value and rank-0 tensors, such as
-    ``v * v`` or ``v * scale[()]``, still counts as that value; walking the
-    graph in order sees every path to a node before the node. Returns the
-    highest rank of a value that combines it with another tensor and the
-    highest rank of its own value at that point. A squeeze can drop axes that
-    the subscript inserted before then, as in
+
+def _broadcast_none_axes(
+    masks: list[tuple[bool, ...]], ndim: int
+) -> tuple[bool, ...] | None:
+    """Right-align the ``None``-axis masks of a pointwise op's operands.
+
+    An axis of the result is a ``None`` axis when no operand has a real axis
+    there. Returns ``None`` when a ``None`` axis behind a real one in one
+    operand lines up with a real axis of another: without that axis, the
+    backward pairs the real axes differently.
+    """
+    rows = [(None,) * (ndim - len(mask)) + mask for mask in masks]
+    joined = tuple(False not in column for column in zip(*rows, strict=True))
+    for row in rows:
+        if False in row:
+            first = row.index(False)
+            if any(row[i] is True and not joined[i] for i in range(first + 1, ndim)):
+                return None
+    return joined
+
+
+def _keeps_axes(target: object) -> bool:
+    """Whether an op lines its operands' axes up with its result's by broadcasting."""
+    return isinstance(target, torch._ops.OpOverload) and (
+        torch.Tag.pointwise in target.tags
+        or target._opname in ("_to_copy", "convert_element_type", "alias", "detach")
+    )
+
+
+def _whole_value_axes(
+    graph: torch.fx.Graph, loads: dict[Node, tuple[bool, ...]]
+) -> dict[Node, tuple[bool, ...] | None]:
+    """Values whose axes all come from whole loads, with their ``None`` axes.
+
+    The backward reads a whole input without the ``None`` axes of its
+    subscript, so each value maps to a mask of those axes. Pointwise ops and
+    casts join their operands' masks (``_broadcast_none_axes``). After other
+    ops a value with ``None`` axes maps to ``None``, as its axes are no longer
+    known. Operands whose masks cannot be joined meet there instead, and the
+    op is left out. Rank-0 operands, such as ``scale[()]``, bring no axes.
+    """
+    axes: dict[Node, tuple[bool, ...] | None] = dict(loads)
+    for node in graph.nodes:
+        ndim = _node_ndim(node)
+        tensors = [a for a in node.all_input_nodes if _node_ndim(a) is not None]
+        # A value needs a whole operand and no operand of another kind with
+        # axes of its own.
+        if (
+            node in axes
+            or ndim is None
+            or not any(a in axes for a in tensors)
+            or any(a not in axes and _node_ndim(a) for a in tensors)
+        ):
+            continue
+        masks = [axes[a] for a in tensors if _node_ndim(a)]
+        known = [mask for mask in masks if mask is not None]
+        if len(known) == len(masks) and _keeps_axes(node.target):
+            joined = _broadcast_none_axes(known, ndim)
+            if joined is not None:
+                axes[node] = joined
+        elif len(known) == len(masks) and not any(True in mask for mask in known):
+            axes[node] = (False,) * ndim
+        elif len(masks) == 1:
+            axes[node] = None
+    return axes
+
+
+def _load_meeting(
+    load: Node, axes: dict[Node, tuple[bool, ...] | None], real: int
+) -> tuple[int, bool]:
+    """Where a whole load's value first meets another tensor.
+
+    Values computed from whole loads alone (``_whole_value_axes``) still
+    count as the load's value; walking the graph in order sees every path to
+    a node before the node. Returns the highest rank of a value that combines
+    it with another tensor, and whether a ``None`` axis behind a real one is
+    still there at such a value. With its axes unknown, a value counts as
+    keeping one when it has more axes than the load's ``real`` axes. A
+    squeeze can drop that axis before then, as in
     ``x[tile, :] * w[:, None, :].squeeze(1)``.
     """
     derived = {load}
-    combined = own = 0
+    combined = 0
+    keeps = False
     for node in load.graph.nodes:
-        inputs = node.all_input_nodes
-        if not any(a in derived for a in inputs):
+        reads = [a for a in node.all_input_nodes if a in derived]
+        if not reads:
             continue
-        ndim = _node_ndim(node)
-        # Non-tensor and rank-0 inputs bring no axes of their own.
-        if ndim is not None and all(a in derived or not _node_ndim(a) for a in inputs):
+        if node in axes:
             derived.add(node)
             continue
-        read = max(_node_ndim(a) or 0 for a in inputs if a in derived)
+        ndim = _node_ndim(node)
+        read = max(_node_ndim(a) or 0 for a in reads)
         combined = max(combined, read if ndim is None else ndim)
-        own = max(own, read)
-    return combined, own
+        for a in reads:
+            mask = axes[a]
+            keeps = keeps or (
+                (_node_ndim(a) or 0) > real
+                if mask is None
+                else _none_behind_real_axis(mask)
+            )
+    return combined, keeps
 
 
 def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, int]:
     """Input tensors whose every load subscript is only ``:`` and ``None``.
 
     Maps each such input name to the highest rank of a value where one of its
-    loads first meets another tensor, at most the subscript's length
-    (``_load_meeting_ranks``): ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every
-    iteration reads all of such a tensor. Unlike ``_extract_forward_untiled_inputs``, a
+    loads, or a value computed from whole loads alone, first meets another
+    tensor, at most the subscript's length (``_load_meeting``):
+    ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every iteration reads all of
+    such a tensor. Unlike ``_extract_forward_untiled_inputs``, a
     scalar index such as an ``hl.grid`` index keeps a tensor out. A ``None``
     after a sliced axis that is still there when the value meets another
     tensor, as in ``t[:, None]``, is rejected: the backward reads the tensor
     without it.
     """
+    loads = list(_forward_input_loads(forward_graph))
+    load_masks = {
+        load: tuple(idx is None for idx in sub_list)
+        + (False,) * ((_node_ndim(load) or 0) - len(sub_list))
+        for _, sub_list, load in loads
+        if all(idx is None or _is_full_slice(idx) for idx in sub_list)
+    }
+    axes = _whole_value_axes(forward_graph, load_masks)
     whole: dict[str, bool] = {}
     max_load_ndim: dict[str, int] = {}
-    for name, sub_list, load in _forward_input_loads(forward_graph):
-        full = all(idx is None or _is_full_slice(idx) for idx in sub_list)
-        whole[name] = whole.get(name, True) and full
-        if not full:
+    for name, sub_list, load in loads:
+        mask = load_masks.get(load)
+        whole[name] = whole.get(name, True) and mask is not None
+        if mask is None:
             continue
-        combined, own = _load_meeting_ranks(load)
-        sliced = [i for i, idx in enumerate(sub_list) if idx is not None]
-        inserted = sub_list[sliced[0] :].count(None) if sliced else 0
-        if inserted and own > len(sub_list) - inserted:
+        combined, keeps = _load_meeting(load, axes, mask.count(False))
+        if keeps and _none_behind_real_axis(mask):
             raise exc.AutodiffNotSupported(
                 f"{name!r}, which the forward loads whole, has an axis inserted "
                 "after a sliced one"
