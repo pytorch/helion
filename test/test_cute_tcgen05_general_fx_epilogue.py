@@ -298,7 +298,77 @@ def test_fanout_chain_key_supports_pointwise_tensor_expr() -> None:
     assert key1[0] == key2[0]
 
 
-def test_negative_guards_index_remapping_bool_out_and_float64() -> None:
+@pytest.mark.parametrize(
+    ("dtype", "ctype"),
+    [
+        (torch.int8, "Int8"),
+        (torch.uint8, "Uint8"),
+        (torch.int16, "Int16"),
+        (torch.int32, "Int32"),
+        (torch.float64, "Float64"),
+    ],
+)
+def test_tcgen05_terminal_cast(dtype: torch.dtype, ctype: str) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def cast_mm(x: torch.Tensor, w: torch.Tensor, target: hl.constexpr) -> torch.Tensor:
+        m, k = x.shape
+        n = w.shape[1]
+        out = torch.empty([m, n], dtype=target, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+            out[tm, tn] = acc.bfloat16().float().to(target)
+        return out
+
+    x, w, _ = _default_args()
+    _, code = _bind_and_codegen(cast_mm, (x, w, dtype))
+    assert "_cute_bf16_roundtrip" in code or ".to(cutlass.BFloat16)" in code
+    assert f".to(cutlass.{ctype})" in code
+    assert f"make_smem_layout_epi(cutlass.{ctype}" in code
+    if dtype == torch.float64:
+        assert "Tcgen05Load" in code
+        assert not any(
+            "cutlass.Float64" in line and "get_tmem_load_op(" in line
+            for line in code.splitlines()
+        )
+    elif dtype.itemsize < torch.int32.itemsize:
+        word = "Int32" if dtype.is_signed else "Int64"
+        assert f".to(cutlass.{word}).to(cutlass.{ctype})" in code
+
+
+def test_terminal_cast_keeps_input_precision() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def cast_mm(x: torch.Tensor, w: torch.Tensor, target: hl.constexpr) -> torch.Tensor:
+        m, k = x.shape
+        n = w.shape[1]
+        out = torch.empty([m, n], dtype=target, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], w[tk, tn])
+            if target == torch.uint8:
+                out[tm, tn] = acc.to(target)
+            elif target == torch.float8_e4m3fn:
+                out[tm, tn] = acc.to(torch.int8).to(target)
+            else:
+                out[tm, tn] = (acc.int() + 1).to(target)
+        return out
+
+    x, w, _ = _default_args()
+    _, code = _bind_and_codegen(cast_mm, (x, w, torch.uint8))
+    assert ".to(cutlass.Int64).to(cutlass.Uint8)" in code
+    _, code = _bind_and_codegen(cast_mm, (x, w, torch.float8_e4m3fn))
+    assert ".to(cutlass.Float32) + cutlass.Float32(0.0)" in code
+    _, code = _bind_and_codegen(cast_mm, (x, w, torch.float64))
+    # For acc = 2**24 the integer sum is 16777217. A Float32 step
+    # before converting to Float64 would lose the low bit.
+    tail = code.split(" + cutlass.Int32(1)", 1)[1]
+    assert ".to(cutlass.Float64)" in tail
+    assert ".to(cutlass.Float32)" not in tail.split(".to(cutlass.Float64)", 1)[0]
+
+
+def test_bool_out_and_guards_for_index_remapping_and_float64() -> None:
     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
     def flip_mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
         m, kk = x.size()
@@ -343,12 +413,16 @@ def test_negative_guards_index_remapping_bool_out_and_float64() -> None:
             b_flip.to_code(b_flip.config_spec.default_config())
 
         b_bool = cpu_bind(bool_out_mm, (x, w))
-        with pytest.raises(helion.exc.BackendUnsupported, match="tcgen05 MMA path"):
-            b_bool.to_code(b_bool.config_spec.default_config())
+        code = b_bool.to_code(b_bool.config_spec.default_config())
+        assert any(
+            " > 0.0" in line and "tcgen05_chain_step" in line
+            for line in code.splitlines()
+        )
+        assert ".to(cutlass.Uint8)" in code
 
         b_f64 = cpu_bind(fp64_intermediate_mm, (x, w))
-        with pytest.raises(helion.exc.BackendUnsupported, match="tcgen05 MMA path"):
-            b_f64.to_code(b_f64.config_spec.default_config())
+        assert not b_f64.config_spec.tcgen05.search_enabled
+        assert "out.iterator" in b_f64.to_code(b_f64.config_spec.default_config())
 
 
 def test_non_float_intermediate_carriers_emit_explicit_casts_and_typed_ops() -> None:
@@ -747,8 +821,8 @@ def test_trunc_float_div_declined_and_bool_ordered_compare_avoids_signed_i1() ->
         )
         with b_div.env:
             assert analyze_tcgen05_matmul_store_chains(graphs, mma_node) is None
-        with pytest.raises(helion.exc.BackendUnsupported):
-            b_div.to_code(b_div.config_spec.default_config())
+        assert not b_div.config_spec.tcgen05.search_enabled
+        assert "out.iterator" in b_div.to_code(b_div.config_spec.default_config())
 
         b_bool = _bool_cmp_max_mm._bind_isolated((x, w, m0, m1))
         cfg = b_bool.config_spec.default_config()

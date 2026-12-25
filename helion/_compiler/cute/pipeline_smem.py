@@ -315,6 +315,7 @@ def analyze_pipeline_smem_facts(
     from .aux_tensor import analyze_tcgen05_matmul_store_chains
     from .aux_tensor import batched_rowvec_stride_aligned
     from .aux_tensor import stages_through_epi_tma_ring
+    from .cute_epilogue import TCGEN05_STORE_DTYPES
     from .cute_epilogue import hoistable_rowvec_exclusive_leaves
     from .cute_epilogue import hoistable_rowvec_subexprs
     from .cute_epilogue import tcgen05_rowvec_aux_row
@@ -641,14 +642,9 @@ def analyze_pipeline_smem_facts(
     if (
         not isinstance(output, torch.Tensor)
         or (output.ndim != rank and not radix_store)
-        or output.dtype
-        not in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float8_e4m3fn,
-            torch.float8_e5m2,
-            torch.int8,
+        or (
+            output.dtype not in TCGEN05_STORE_DTYPES
+            and output.dtype != torch.float8_e5m2
         )
         or output_major not in ("row", "col")
         or (output_major == "col") != candidate.output_column_major
@@ -1158,7 +1154,7 @@ def pipeline_smem_bytes(
     )
     assert bm in (128, 256, 512) and bk in (64, 128, 256)
     assert facts.input_dtype_bytes in (1, 2)
-    assert facts.output_dtype_bytes in (1, 2, 4)
+    assert facts.output_dtype_bytes in (1, 2, 4, 8)
     assert ab_stages > 0 and c_stages in (1, 2, 4) and acc_stages in (1, 2)
     assert epi_warp_groups >= 1
     two_cta_m128 = bm == 128
@@ -1367,7 +1363,12 @@ def one_cta_pipeline_smem_bytes(
         and c_stages in (0, 2, 4)
         and acc_stages in (1, 2)
     )
-    assert facts.input_dtype_bytes in (1, 2) and facts.output_dtype_bytes in (1, 2, 4)
+    assert facts.input_dtype_bytes in (1, 2) and facts.output_dtype_bytes in (
+        1,
+        2,
+        4,
+        8,
+    )
     assert ab_stages > 0 and epi_warp_groups >= 1
     width = facts.output_dtype_bytes * 8
     epi_m, epi_n = tcgen05_default_epilogue_tile_size(

@@ -6337,16 +6337,50 @@ def test_the_alias_guard_refuses_a_stored_argument_that_overlaps_another() -> No
     guard.check((k, v, h, wide[:2], wide[2:]))
     strided = torch.empty((2, 8, 64, 128), dtype=torch.bfloat16)
     guard.check((strided[..., :64], strided[..., 64:], h, s, s2))
-    # Spans follow the view: a strided stored view whose span covers a
-    # loaded tensor's bytes is refused even where no element coincides.
+    # The plan was compiled for dense arguments. Its stores would hit the
+    # loaded bytes even when the launch passes disjoint strided views.
     both = torch.empty((2, 128), dtype=torch.float32)
+    args = (k, v, h, both[:, 1::2], both[:, 0::2])
     with pytest.raises(BackendUnsupported, match="'s_in' and 's_out' alias"):
-        guard.check((k, v, h, both[:, 1::2], both[:, 0::2]))
+        MmaDagAliasGuard(plan, args).check(args)
     # Empty tensors never alias; the pointers of empty allocations collide.
     empty = torch.empty((0, 64), dtype=torch.float32)
     guard0 = MmaDagAliasGuard(plan, (k, v, h, empty, empty))
     guard0.check((k, v, h, empty, empty))
     assert guard0.indices == (0, 1, 2)
+
+
+def test_alias_guard_checks_each_view_of_a_stacked_output() -> None:
+    # torch.stack([a @ w, b @ w], -1) gives the two stores the even
+    # and odd entries of one output. Their byte spans overlap.
+    stacked = torch.empty((4, 8, 2), dtype=torch.bfloat16)
+    even, odd = stacked.unbind(-1)
+    plan = {
+        "tensor_names": ["out0", "out1", "read"],
+        "stored": [True, True, False],
+        "tensor_idx": [0, 1, 2],
+        "strided_views": {
+            "out0": ((4, 8), (16, 2), 2),
+            "out1": ((4, 8), (16, 2), 2),
+            "read": ((4, 8), (32, 4), 1),
+        },
+    }
+    read = torch.empty_like(stacked.view(torch.uint8))[..., 1]
+    args = (even, odd, read)
+    guard = MmaDagAliasGuard(plan, args)
+    guard.check(args)
+    guard.check((odd, even, read))
+    wide = torch.empty((4, 8, 4), dtype=stacked.dtype)
+    other = (wide[..., 0], wide[..., 2], read)
+    with pytest.raises(BackendUnsupported, match="'out0' and 'out1' alias"):
+        MmaDagAliasGuard(plan, other).check(other)
+
+    # A later pointer set can overlap. Check past the disjoint odd view:
+    # this read touches the second byte of every even element.
+    with pytest.raises(BackendUnsupported, match="'out0' and 'read' alias"):
+        guard.check((even, odd, stacked.view(torch.uint8)[..., 1]))
+    with pytest.raises(BackendUnsupported, match="'out0' and 'out1' alias"):
+        guard.check((even, even, read))
 
 
 # --------------------------------------------------------------------------
@@ -6765,7 +6799,7 @@ def test_the_standalone_launcher_runs_the_alias_check() -> None:
     # The standalone export allowlisted the alias plan as launcher-only
     # metadata and the exported wrapper ran with no check.  The launch table
     # now carries the plan's positions and store flags and the exported
-    # launcher checks the spans like ``MmaDagAliasGuard``.
+    # launcher conservatively checks the full byte spans.
     indices = (0, 1, 2, 3, 4)
     stored = (False, False, True, False, True)
     k = torch.empty((2, 8, 64, 64), dtype=torch.bfloat16)
@@ -12619,6 +12653,9 @@ def test_aliased_arguments_are_refused_at_launch() -> None:
         compiled(t["k"], t["v"], s, s)
     with pytest.raises(helion.exc.BackendUnsupported, match="'s_in' and 's_out' alias"):
         compiled(t["k"], t["v"], s[:, 32:], s)
+    both = torch.empty((2, 128), dtype=s.dtype, device=s.device)
+    with pytest.raises(helion.exc.BackendUnsupported, match="'s_in' and 's_out' alias"):
+        compiled(t["k"], t["v"], both[:, 1::2], both[:, 0::2])
     torch.cuda.synchronize()
 
 

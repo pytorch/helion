@@ -315,6 +315,9 @@ def test_row_scatter_negative_guards() -> None:
             tcgen05_c_stages=2,
             tcgen05_num_epi_warps=4,
         )
+        assert not b_acq.config_spec.tcgen05.search_enabled
+        # Force tcgen05 past search to test the ordering diagnostic.
+        b_acq.config_spec.tcgen05.search_enabled = True
         with pytest.raises(exc.BackendUnsupported, match="acq_rel"):
             b_acq.to_code(cfg_1cta_pers)
 
@@ -372,5 +375,7 @@ def test_row_scatter_negative_guards() -> None:
                 )
                 == ()
             )
+        assert not b_alias.config_spec.tcgen05.search_enabled
+        b_alias.config_spec.tcgen05.search_enabled = True
         with pytest.raises(exc.BackendUnsupported):
             b_alias.to_code(cfg_1cta_pers)

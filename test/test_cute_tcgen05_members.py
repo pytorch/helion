@@ -375,6 +375,18 @@ def members2_into(
         y1[tile_m, tile_n] = acc1.to(x.dtype)
 
 
+def test_interleaved_stores_use_each_members_tile_width() -> None:
+    # Both outputs share an MMA, but neither has a unit stride. The SIMT
+    # stores must advance one output tile per pid, even for separate views.
+    with gb300_target(), forbid_cuda_work():
+        out = torch.empty(512, 384, 2, dtype=torch.bfloat16)
+        args = (*_args(2, m=384, n=512, k=256), out[..., 0].T, out[..., 1].T)
+        bound = members2_into._bind_isolated(args)
+        code = bound.to_code(_pair_config(32, cluster_m=1))
+        for name in ("y0", "y1"):
+            assert f"cute.local_tile({name}, (128, 32)," in code
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def members2_reads_its_output(
     w0: torch.Tensor, w1: torch.Tensor
