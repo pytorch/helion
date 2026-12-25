@@ -1,4 +1,4 @@
-"""Unit tests for generic FX axis-slicing, carry-slot splitting, and slot-pinning primitives."""
+"""Unit tests for generic FX axis-slicing, carry-slot splitting, and slot annotations."""
 
 from __future__ import annotations
 
@@ -14,16 +14,13 @@ import torch
 import helion
 from helion._compiler.device_function import MEMORY_OP_SLOT_OVERRIDE_META
 from helion._compiler.device_ir import ForLoopGraphInfo
+from helion._compiler.device_ir import annotate_memory_op_slots
 from helion._compiler.device_ir import codegen_memory_op_fact_pairs
-from helion._compiler.device_ir import snapshot_memory_op_slots
 from helion._compiler.indexing_strategy import SLICE_RDIM_BLOCK_IDS_META
 from helion._compiler.triton._fx_slicing import allocate_private_subtile_rdim
-from helion._compiler.triton._fx_slicing import attach_untouched_memory_op_slots
+from helion._compiler.triton._fx_slicing import analyze_slice
+from helion._compiler.triton._fx_slicing import analyze_store
 from helion._compiler.triton._fx_slicing import can_slice_elementwise_step
-from helion._compiler.triton._fx_slicing import can_slice_node
-from helion._compiler.triton._fx_slicing import can_slice_store
-from helion._compiler.triton._fx_slicing import clone_sliced_node
-from helion._compiler.triton._fx_slicing import collect_cloned_loads
 from helion._compiler.triton._fx_slicing import compute_inactive_reduction_block_ids
 from helion._compiler.triton._fx_slicing import emit_subtiled_consumer_dot
 from helion._compiler.triton._fx_slicing import finalize_rewritten_graphs
@@ -32,7 +29,7 @@ from helion._compiler.triton._fx_slicing import is_fresh_non_aliasing_host_tenso
 from helion._compiler.triton._fx_slicing import loads_safe_to_relocate_to
 from helion._compiler.triton._fx_slicing import store_operands_dominate
 from helion._compiler.triton._loop_partition import analyze_for_loop_carry_slot
-from helion._compiler.triton._loop_partition import iter_for_loop_carry_slots
+from helion._compiler.triton._loop_partition import iter_for_loop_carries
 from helion._compiler.triton._loop_partition import split_for_loop_carry_slot
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
@@ -227,7 +224,7 @@ def test_per_config_rewrite_rdim_isolation_and_subtiled_dot() -> None:
             assert isinstance(device_ir, DeviceIR)
             if config.num_stages == 1:
                 return
-            slots = snapshot_memory_op_slots(device_ir)
+            annotate_memory_op_slots(device_ir)
             ginfo = device_ir.graphs[device_ir.root_ids[0]]
             graph = ginfo.graph
             dots = [
@@ -241,9 +238,10 @@ def test_per_config_rewrite_rdim_isolation_and_subtiled_dot() -> None:
             assert isinstance(lhs_node, torch.fx.Node)
             assert isinstance(rhs_node, torch.fx.Node)
             assert isinstance(w1_node, torch.fx.Node)
-            assert can_slice_node(bound.env, w1_node, 1, 128, set())
-            assert can_slice_node(bound.env, lhs_node, 1, 128, {prod_dot})
-            assert can_slice_node(bound.env, rhs_node, 0, 128, set())
+            w1 = analyze_slice(bound.env, w1_node, 1, 128)
+            lhs = analyze_slice(bound.env, lhs_node, 1, 128, {prod_dot})
+            rhs = analyze_slice(bound.env, rhs_node, 0, 128)
+            assert w1 is not None and lhs is not None and rhs is not None
 
             from helion._compiler.triton._fx_slicing import emit_dot
             from helion._compiler.triton._fx_slicing import node_tensor_val
@@ -257,19 +255,7 @@ def test_per_config_rewrite_rdim_isolation_and_subtiled_dot() -> None:
                 pairs: list[tuple[torch.fx.Node, torch.fx.Node]] = []
                 for start in (0, 64):
                     cache: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
-                    w1_j = clone_sliced_node(
-                        bound.env,
-                        graph,
-                        w1_node,
-                        1,
-                        128,
-                        start,
-                        start + 64,
-                        rdim_64,
-                        {},
-                        cache,
-                        slots,
-                    )
+                    w1_j = w1.emit(bound.env, start, start + 64, rdim_64, {}, cache)
                     s_j = emit_dot(
                         graph,
                         prod_dot,
@@ -279,32 +265,10 @@ def test_per_config_rewrite_rdim_isolation_and_subtiled_dot() -> None:
                         torch.float32,
                         sub_prod_val,
                     )
-                    lhs_j = clone_sliced_node(
-                        bound.env,
-                        graph,
-                        lhs_node,
-                        1,
-                        128,
-                        start,
-                        start + 64,
-                        rdim_64,
-                        {prod_dot: s_j},
-                        cache,
-                        slots,
+                    lhs_j = lhs.emit(
+                        bound.env, start, start + 64, rdim_64, {prod_dot: s_j}, cache
                     )
-                    rhs_j = clone_sliced_node(
-                        bound.env,
-                        graph,
-                        rhs_node,
-                        0,
-                        128,
-                        start,
-                        start + 64,
-                        rdim_64,
-                        {},
-                        cache,
-                        slots,
-                    )
+                    rhs_j = rhs.emit(bound.env, start, start + 64, rdim_64, {}, cache)
                     pairs.append((rhs_j, lhs_j))
                 acc = emit_subtiled_consumer_dot(bound.env, graph, dot_node, 1, pairs)
             dot_node.replace_all_uses_with(acc)
@@ -312,7 +276,6 @@ def test_per_config_rewrite_rdim_isolation_and_subtiled_dot() -> None:
             from helion._compiler.fx_side_effects import is_impure_node
 
             graph.eliminate_dead_code(is_impure_node=is_impure_node)
-            attach_untouched_memory_op_slots(device_ir, slots)
             finalize_rewritten_graphs(device_ir, [ginfo])
 
         def _inactive(fn: object) -> frozenset[int]:
@@ -372,8 +335,8 @@ def test_per_config_rewrite_rdim_isolation_and_subtiled_dot() -> None:
 
 @skipUnlessBackends(["triton"])
 @skipIfRefEager("tests memory-op slot overrides across StackTensor and while loops")
-def test_memory_op_slot_pinning_stack_and_while_visits() -> None:
-    """Verify snapshot_memory_op_slots preserves StackTensor store slots and
+def test_memory_op_slot_annotations_stack_and_while_visits() -> None:
+    """Verify annotation preserves StackTensor store slots and
     per-visit while-condition load slots across codegen."""
     with cpu_render_target():
         bound = cpu_bind(
@@ -409,30 +372,29 @@ def test_memory_op_slot_pinning_stack_and_while_visits() -> None:
 
         code_baseline = bound.to_code(cfg)
 
-        def _pin_slots(device_ir: object, _config: helion.Config) -> None:
+        def _annotate_slots(device_ir: object, _config: helion.Config) -> None:
             from helion._compiler.device_ir import DeviceIR
 
             assert isinstance(device_ir, DeviceIR)
-            slots = snapshot_memory_op_slots(device_ir)
-            # While condition load of `limits` is visited twice during codegen.
-            multi_visit = [ovs for ovs in slots.values() if len(ovs) > 1]
-            assert len(multi_visit) == 1
-            assert len(multi_visit[0]) == 2
             expected = codegen_memory_op_fact_pairs(
                 device_ir.graphs, device_ir.root_ids
             )
-            attach_untouched_memory_op_slots(device_ir, slots)
+            nodes = annotate_memory_op_slots(device_ir)
+            assert not annotate_memory_op_slots(device_ir)
+            # While condition load of `limits` is visited twice during codegen.
+            visits = [node.meta[MEMORY_OP_SLOT_OVERRIDE_META] for node in nodes]
+            assert [len(v) for v in visits if len(v) > 1] == [2]
             assert (
                 codegen_memory_op_fact_pairs(device_ir.graphs, device_ir.root_ids)
                 == expected
             )
 
         with patch.object(
-            bound.env.backend, "rewrite_codegen_graphs", side_effect=_pin_slots
+            bound.env.backend, "rewrite_codegen_graphs", side_effect=_annotate_slots
         ):
-            code_pinned = bound.to_code(cfg)
+            code_annotated = bound.to_code(cfg)
 
-        assert code_pinned == code_baseline
+        assert code_annotated == code_baseline
 
 
 @skipUnlessBackends(["triton"])
@@ -456,7 +418,7 @@ def test_split_for_loop_carry_slot() -> None:
             from helion._compiler.device_ir import DeviceIR
 
             assert isinstance(device_ir, DeviceIR)
-            slots = snapshot_memory_op_slots(device_ir)
+            annotate_memory_op_slots(device_ir)
             root_info = device_ir.graphs[device_ir.root_ids[0]]
             parent_graph = root_info.graph
             loop_node = next(
@@ -467,84 +429,36 @@ def test_split_for_loop_carry_slot() -> None:
             body_info = device_ir.graphs[loop_node.args[0]]
             assert isinstance(body_info, ForLoopGraphInfo)
             body_graph = body_info.graph
-            carries = iter_for_loop_carry_slots(loop_node, body_info)
-            assert len(carries) == 2
-            arg_idx, slot_idx, init_node, ph_node, ret_node = carries[0]
-            # Read-only captured `bv` precedes `s` in loop_node.args[3] (arg_idx=1, slot_idx=0).
-            assert arg_idx == 1
-            assert slot_idx == 0
-
-            # Mismatched _phi(other_init, gi) must be rejected by analyze_for_loop_carry_slot.
-            gi_node = next(
-                u
-                for u in loop_node.users
-                if u.op == "call_function"
-                and u.target is operator.getitem
-                and u.args[1] == slot_idx
-            )
+            carry, trailing = iter_for_loop_carries(loop_node, body_info)
+            # The read-only capture `bv` precedes `s` in the input list only.
+            assert (carry.arg_idx, carry.slot_idx) == (1, 0)
+            (gi_node,) = carry.getitems
             with parent_graph.inserting_after(gi_node):
                 bogus_phi = parent_graph.call_function(
-                    _tracing_ops._phi, (carries[1][2], gi_node)
+                    _tracing_ops._phi, (trailing.initial, gi_node)
                 )
-            assert (
-                analyze_for_loop_carry_slot(
-                    bound.env,
-                    parent_graph,
-                    loop_node,
-                    body_info,
-                    slot_idx,
-                    init_node,
-                    ph_node,
-                    ret_node,
-                    0,
-                    128,
-                    arg_idx=arg_idx,
-                )
-                is None
-            )
+            assert iter_for_loop_carries(loop_node, body_info) == [trailing]
             parent_graph.erase_node(bogus_phi)
 
-            iface = analyze_for_loop_carry_slot(
-                bound.env,
-                parent_graph,
-                loop_node,
-                body_info,
-                slot_idx,
-                init_node,
-                ph_node,
-                ret_node,
-                0,
-                128,
-                arg_idx=arg_idx,
-            )
+            iface = analyze_for_loop_carry_slot(bound.env, carry, 0, 128)
             assert iface is not None
-            assert iface.arg_idx == 1
-            assert iface.slot_idx == 0
             assert len(iface.post_loop_stores) == 1
+            update = analyze_slice(bound.env, carry.update, 0, 128, iface.s_roots)
+            assert update is not None
 
             def _body_rewriter(
                 sliced_phs: list[torch.fx.Node], sliced_svars: list[torch.fx.Node]
             ) -> list[torch.fx.Node]:
                 out_rets: list[torch.fx.Node] = []
-                with body_graph.inserting_before(ret_node):
+                with body_graph.inserting_before(carry.update):
                     for idx, start in enumerate((0, 64)):
                         s_map = {
                             iface.s_var: sliced_svars[idx],
-                            ph_node: sliced_phs[idx],
+                            carry.placeholder: sliced_phs[idx],
                         }
                         out_rets.append(
-                            clone_sliced_node(
-                                bound.env,
-                                body_graph,
-                                ret_node,
-                                0,
-                                128,
-                                start,
-                                start + 64,
-                                rdim_64,
-                                s_map,
-                                {},
-                                slots,
+                            update.emit(
+                                bound.env, start, start + 64, rdim_64, s_map, {}
                             )
                         )
                 return out_rets
@@ -552,17 +466,10 @@ def test_split_for_loop_carry_slot() -> None:
             split_for_loop_carry_slot(
                 bound.env,
                 device_ir,
-                parent_graph,
-                loop_node,
-                body_info,
-                slot_idx,
-                init_node,
-                ph_node,
                 iface,
                 64,
                 rdim_64,
                 _body_rewriter,
-                slots,
             )
             # Second carry's getitem index must have shifted from 1 -> 2.
             getitem_indices = sorted(
@@ -571,6 +478,17 @@ def test_split_for_loop_carry_slot() -> None:
                 if u.op == "call_function" and u.target is operator.getitem
             )
             assert getitem_indices == [0, 1, 2]
+            first, second, shifted = iter_for_loop_carries(loop_node, body_info)
+            assert (first.arg_idx, second.arg_idx) == (1, 2)
+            assert shifted.arg_idx == trailing.arg_idx + 1
+            assert shifted.slot_idx == trailing.slot_idx + 1
+            assert shifted.placeholder is trailing.placeholder
+            assert shifted.update is trailing.update
+            for current in (first, second, shifted):
+                assert (
+                    body_info.placeholder_to_outer_arg(current.placeholder)
+                    is current.initial
+                )
 
             sliced_stores = [
                 n
@@ -580,17 +498,16 @@ def test_split_for_loop_carry_slot() -> None:
                 and SLICE_RDIM_BLOCK_IDS_META in n.meta
             ]
             assert len(sliced_stores) == 2
-            orig_pstore = iface.post_loop_stores[0]
+            orig_pstore = iface.post_loop_stores[0].store
             for store in sliced_stores:
                 assert store.meta[SLICE_RDIM_BLOCK_IDS_META] == {
                     orig_pstore.slice_pos: rdim_64.block_id
                 }
                 assert (
                     store.meta[MEMORY_OP_SLOT_OVERRIDE_META]
-                    == slots[orig_pstore.store_node]
+                    == orig_pstore.node.meta[MEMORY_OP_SLOT_OVERRIDE_META]
                 )
 
-            attach_untouched_memory_op_slots(device_ir, slots)
             finalize_rewritten_graphs(device_ir, [root_info, body_info])
 
         with (
@@ -609,6 +526,49 @@ def test_split_for_loop_carry_slot() -> None:
 
         assert "tl.store" in code
         assert "bias" in code
+
+
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("tests FX slicing plans")
+def test_deep_pointwise_slice_plan() -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(_fresh_tensor_kernel, static_shapes=True),
+            (torch.empty(32, 64),),
+        )
+        with bound.env:
+            graph = torch.fx.Graph()
+            root = graph.placeholder("root")
+            value = root
+            val = torch.empty(32, 64)
+            root.meta["val"] = val
+            for _ in range(1200):
+                value = graph.call_function(torch.ops.aten.neg.default, (value,))
+                value.meta["val"] = val
+            plan = analyze_slice(bound.env, value, 1, 64, {root})
+            assert plan is not None and len(plan.steps) == 1201
+
+
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("tests FX slicing plans")
+def test_broadcast_store_slice_axis() -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(_fresh_tensor_kernel, static_shapes=True),
+            (torch.empty(32, 64),),
+        )
+        with bound.env:
+            graph = torch.fx.Graph()
+            dst = graph.placeholder("dst")
+            dst.meta["val"] = torch.empty(2, 64, 64)
+            src = graph.placeholder("src")
+            src.meta["val"] = torch.empty(64, 64)
+            store = graph.call_function(
+                memory_ops.store, (dst, [slice(None)] * 3, src, None)
+            )
+            for axis in (0, 1):
+                plan = analyze_store(bound.env, store, axis, 64, {src})
+                assert plan is not None and plan.slice_pos == axis + 1
 
 
 @skipUnlessBackends(["triton"])
@@ -634,8 +594,10 @@ def test_safety_freshness_and_dominance() -> None:
             b_ok.env, b_ok.host_function, ir_ok, "fresh", fresh_store
         )
         with b_ok.env, b_ok.host_function:
-            assert can_slice_store(b_ok.env, fresh_store, 1, 64) == (1, 0)
-            cone_loads = collect_cloned_loads(b_ok.env, fresh_store.args[2], 1, set())
+            store = analyze_store(b_ok.env, fresh_store, 1, 64)
+            assert store is not None
+            assert (store.slice_pos, store.start_base) == (1, 0)
+            cone_loads = store.value.loads
         assert has_intervening_impure_ops(g_ok, fresh_store, out_store, set()) is False
         assert (
             has_intervening_impure_ops(g_ok, out_store, fresh_store, set()) is True
@@ -670,8 +632,7 @@ def test_safety_freshness_and_dominance() -> None:
 
         with b_ok.env:
             g = torch.fx.Graph()
-            # Square            # 4. Square [D, D] pre-sliced node: s + s.T flips axis and must be rejected,
-            #    while double transpose s + (s.T).T preserves sliced_axis and succeeds.
+            # For square inputs the shape alone cannot distinguish the slicing axes.
             with b_ok.env.fake_mode:
                 sq_val = torch.empty(64, 64, dtype=torch.float32)
             sq = g.placeholder("sq")
@@ -702,39 +663,57 @@ def test_safety_freshness_and_dominance() -> None:
                 assert can_slice_elementwise_step(b_ok.env, good_sym, 1, 64, {sq})
                 # Pre-sliced along axis 0 (`sliced_axis=0`): `sq.T` is sliceable
                 # along axis 1, whereas `sq + sq.T` is not.
-                assert can_slice_node(b_ok.env, sq_t, 1, 64, {sq}, sliced_axis=0)
+                transpose = analyze_slice(b_ok.env, sq_t, 1, 64, {sq}, sliced_axis=0)
+                assert transpose is not None
                 assert not can_slice_elementwise_step(
                     b_ok.env, bad_sym, 1, 64, {sq}, sliced_axis=0
                 )
-                assert (
-                    collect_cloned_loads(b_ok.env, sq_t, 1, {sq}, sliced_axis=0) == []
-                )
+                assert not transpose.loads
                 rdim_32 = allocate_private_subtile_rdim(b_ok.env, 32)
                 with b_ok.env.fake_mode:
                     sq_sub = g.placeholder("sq_sub")
                     sq_sub.meta["val"] = torch.empty(
                         rdim_32.var, 64, dtype=torch.float32
                     )
-                cloned_sq_t = clone_sliced_node(
-                    b_ok.env,
-                    g,
-                    sq_t,
-                    1,
-                    64,
-                    0,
-                    32,
-                    rdim_32,
-                    {sq: sq_sub},
-                    {},
-                    sliced_axis=0,
-                )
+                cloned_sq_t = transpose.emit(b_ok.env, 0, 32, rdim_32, {sq: sq_sub}, {})
                 assert tuple(cloned_sq_t.meta["val"].shape) == (64, rdim_32.var)
                 with b_ok.env.fake_mode:
                     col_val = torch.empty(64, 1, dtype=torch.float32)
                 col = g.placeholder("col")
                 col.meta["val"] = col_val
-                bad_bcast = g.call_function(torch.ops.aten.add.Tensor, (sq, col))
+                x = g.call_function(memory_ops.load, (sq, [slice(None), slice(None)]))
+                x.meta["val"] = sq_val
+                bad_bcast = g.call_function(torch.ops.aten.add.Tensor, (x, col))
                 bad_bcast.meta["val"] = sq_val
-                assert not can_slice_node(
-                    b_ok.env, bad_bcast, 1, 64, {col}, sliced_axis=0
+                assert (
+                    analyze_slice(b_ok.env, bad_bcast, 1, 64, {col}, sliced_axis=0)
+                    is None
                 )
+
+                # Both uses of x share one slice, but x.T needs a second axis.
+                # The broadcast load stays in place and must not be checked as moved.
+                bias = g.call_function(
+                    memory_ops.load, (col, [slice(None), slice(None)])
+                )
+                bias.meta["val"] = col_val
+                xt = g.call_function(torch.ops.aten.permute.default, (x, [1, 0]))
+                xt.meta["val"] = sq_val
+                pair = g.call_function(torch.ops.aten.add.Tensor, (x, xt))
+                pair.meta["val"] = sq_val
+                reused = g.call_function(torch.ops.aten.add.Tensor, (pair, x))
+                reused.meta["val"] = sq_val
+                result = g.call_function(torch.ops.aten.add.Tensor, (reused, bias))
+                result.meta["val"] = sq_val
+                plan = analyze_slice(b_ok.env, result, 1, 64)
+                assert plan is not None and plan.loads == (x, x)
+                assert plan.elementwise_region == {result, reused, pair, x, xt}
+                transposed = analyze_slice(b_ok.env, xt, 1, 64)
+                assert transposed is not None
+                assert transposed.elementwise_region == {xt}
+                assert transposed.loads == (x,)
+                piece = plan.emit(b_ok.env, 32, 64, rdim_32, {}, {})
+                assert piece.args[1] is bias
+                added, x_piece = piece.args[0].args
+                assert added.args[0] is x_piece
+                assert x_piece.args[1] == [slice(None), slice(32, 64)]
+                assert added.args[1].args[0].args[1] == [slice(32, 64), slice(None)]

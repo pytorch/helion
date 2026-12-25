@@ -26,6 +26,7 @@ from helion._compiler.device_function import MemoryOpSlotOverride
 from helion._compiler.device_ir import MEMORY_OP_FACT_META
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import GraphInfo
+from helion._compiler.device_ir import annotate_memory_op_slots
 from helion._compiler.device_ir import codegen_memory_op_fact_pairs
 from helion._compiler.device_ir import iter_memory_op_slots
 from helion._testing import DEVICE
@@ -117,16 +118,21 @@ def test_backend_rewrite_preserves_logical_memory_slots() -> None:
 
     def rewrite(ir: DeviceIR, config: helion.Config) -> None:
         visits = list(iter_memory_op_slots(ir.graphs, ir.root_ids))
-        for order, (_, node, slot) in enumerate(visits):
-            node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = MemoryOpSlotOverride(
-                slot, None, None, order
-            )
+        annotate_memory_op_slots(ir)
         (_, x, _), (_, y, _), _ = visits
         # Physical order: y, x, x, store. Logical order: x, y, store.
         y.append(x)
         with x.graph.inserting_after(x):
-            x.graph.node_copy(x)
+            clone = x.graph.node_copy(x)
         x.graph.lint()
+        (override,) = x.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+        clone.meta[MEMORY_OP_SLOT_OVERRIDE_META] = override
+        assert MemoryOpSlotOverride.for_visit(clone, {}) is override
+        assert not annotate_memory_op_slots(ir)
+        with patch.dict(clone.meta):
+            del clone.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+            with pytest.raises(AssertionError, match=f"Missing .* on {clone.name}"):
+                annotate_memory_op_slots(ir)
 
     with cpu_render_target():
         bound = cpu_bind(

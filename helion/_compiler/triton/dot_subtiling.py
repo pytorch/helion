@@ -17,7 +17,7 @@ runs in two phases across all Triton targets without mutating bind-time
 2. **Per-config codegen rewrite** (:func:`apply_dot_subtiling`):
    Triggered from :meth:`TritonBackend.rewrite_codegen_graphs` when
    ``config.dot_subtile_size`` is set, rewriting the per-config copied graphs
-   while pinning pre-rewrite memory-op config list slots.
+   while preserving pre-rewrite memory-op config list slots.
 """
 
 from __future__ import annotations
@@ -33,28 +33,23 @@ from ...language import _tracing_ops
 from ...language import matmul_ops
 from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
-from ..device_ir import snapshot_memory_op_slots
+from ..device_ir import annotate_memory_op_slots
+from ..device_ir import clear_memory_op_slot_annotations
 from ..fx_side_effects import is_impure_node
 from ._fx_slicing import allocate_private_subtile_rdim
-from ._fx_slicing import attach_untouched_memory_op_slots
+from ._fx_slicing import analyze_slice
+from ._fx_slicing import analyze_store
 from ._fx_slicing import call_fx_function
 from ._fx_slicing import can_slice_elementwise_step
-from ._fx_slicing import can_slice_node
-from ._fx_slicing import can_slice_store
-from ._fx_slicing import clone_sliced_node
-from ._fx_slicing import collect_cloned_loads
 from ._fx_slicing import concrete_int
 from ._fx_slicing import consumer_dot_supports_subtile_accum
 from ._fx_slicing import copy_node_meta
 from ._fx_slicing import dim_hint
 from ._fx_slicing import emit_dot
-from ._fx_slicing import emit_sliced_store
 from ._fx_slicing import emit_subtiled_consumer_dot
 from ._fx_slicing import finalize_rewritten_graphs
 from ._fx_slicing import has_intervening_impure_ops
-from ._fx_slicing import is_broadcast_invariant_along
 from ._fx_slicing import is_fresh_non_aliasing_host_tensor
-from ._fx_slicing import is_sliceable_elementwise
 from ._fx_slicing import loads_safe_to_relocate_to
 from ._fx_slicing import node_tensor_val
 from ._fx_slicing import reachable_graph_infos
@@ -62,7 +57,8 @@ from ._fx_slicing import replace_shape_dim
 from ._fx_slicing import store_operands_dominate
 from ._loop_partition import ForLoopCarrySlotInterface
 from ._loop_partition import analyze_for_loop_carry_slot
-from ._loop_partition import iter_for_loop_carry_slots
+from ._loop_partition import iter_for_loop_carries
+from ._loop_partition import iter_for_loops
 from ._loop_partition import split_for_loop_carry_slot
 from .search_surface import search_subtile_sizes
 from .state import triton_env_state
@@ -70,14 +66,14 @@ from .state import triton_env_state
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
-    from collections.abc import Sequence
 
     from ...runtime.config import Config
     from ..compile_environment import BlockSizeInfo
-    from ..device_function import MemoryOpSlotOverride
     from ..device_ir import DeviceIR
-    from ..device_ir import ForLoopGraphInfo
     from ..host_function import HostFunction
+    from ._fx_slicing import SlicePlan
+    from ._fx_slicing import StorePlan
+    from ._loop_partition import ForLoopCarry
 
 log: logging.Logger = logging.getLogger(__name__)
 
@@ -160,89 +156,170 @@ def _is_low_precision_2d_dot(dot_node: torch.fx.Node) -> bool:
     )
 
 
-# ---------------------------------------------------------------------------
-# Topology 1: Direct dot pair
-# ---------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class ProducerPlan:
+    dot: torch.fx.Node
+    sliced_input: SlicePlan
+    other_input: torch.fx.Node
+    accumulator: SlicePlan | None
+
+    @property
+    def loads(self) -> tuple[torch.fx.Node, ...]:
+        return self.sliced_input.loads + (
+            self.accumulator.loads if self.accumulator is not None else ()
+        )
+
+    def emit(
+        self,
+        env: CompileEnvironment,
+        start: int,
+        stop: int,
+        rdim: BlockSizeInfo,
+        state: Mapping[torch.fx.Node, torch.fx.Node],
+        cache: dict[tuple[torch.fx.Node, int], torch.fx.Node],
+        output: torch.Tensor,
+    ) -> torch.fx.Node:
+        sliced = self.sliced_input.emit(env, start, stop, rdim, {}, cache)
+        acc = (
+            self.accumulator.emit(env, start, stop, rdim, state, cache)
+            if self.accumulator is not None
+            else None
+        )
+        lhs, rhs = (
+            (sliced, self.other_input)
+            if self.sliced_input.axis == 0
+            else (self.other_input, sliced)
+        )
+        dtype = self.dot.args[3] if len(self.dot.args) > 3 else None
+        return emit_dot(self.dot.graph, self.dot, lhs, rhs, acc, dtype, output)
 
 
-@dataclasses.dataclass
-class _DirectDotPairMatch:
-    prod_dot: torch.fx.Node
-    split_axis: int
+@dataclasses.dataclass(frozen=True)
+class ConsumerPlan:
+    dot: torch.fx.Node
+    state: SlicePlan
+    other_input: SlicePlan
+
+    @property
+    def loads(self) -> tuple[torch.fx.Node, ...]:
+        return self.state.loads + self.other_input.loads
+
+    def emit(
+        self,
+        env: CompileEnvironment,
+        pieces: Iterator[tuple[torch.fx.Node, torch.fx.Node]],
+    ) -> torch.fx.Node:
+        return emit_subtiled_consumer_dot(
+            env, self.dot.graph, self.dot, self.state.axis, pieces
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class DotPairPlan:
     full_d: int
-    consumer_dot: torch.fx.Node
-    consumer_s_op: torch.fx.Node
-    store_node: torch.fx.Node | None
-    prod_sliced_op: torch.fx.Node
-    prod_other_op: torch.fx.Node
-    prod_acc: torch.fx.Node | None
-    cons_other_op: torch.fx.Node
+    producer: ProducerPlan
+    consumer: ConsumerPlan
+    store: StorePlan | None
+
+    @property
+    def split_axis(self) -> int:
+        return self.producer.sliced_input.axis
+
+    def piece_value(self, env: CompileEnvironment, rdim: BlockSizeInfo) -> torch.Tensor:
+        val = node_tensor_val(self.producer.dot)
+        assert val is not None
+        return replace_shape_dim(env, val, self.split_axis, rdim.var)
 
 
-def _trace_producer_uses(
+def _plan_producer(
     env: CompileEnvironment,
-    prod_dot: torch.fx.Node,
-    split_axis: int,
+    dot: torch.fx.Node,
+    axis: int,
     full_d: int,
-) -> (
-    tuple[
-        torch.fx.Node,
-        torch.fx.Node,
-        torch.fx.Node | None,
-        set[torch.fx.Node],
-    ]
-    | None
-):
-    """Verify all transitive users of ``prod_dot`` terminate exclusively in one
-    ``consumer_dot`` and at most one sliceable ``memory_ops.store``.
-    """
-    consumer_dot: torch.fx.Node | None = None
-    consumer_s_operand: torch.fx.Node | None = None
-    store_node: torch.fx.Node | None = None
-    chain_nodes: set[torch.fx.Node] = set()
+    roots: frozenset[torch.fx.Node] = frozenset(),
+) -> ProducerPlan | None:
+    sliced, other = dot.args[axis], dot.args[1 - axis]
+    if not isinstance(sliced, torch.fx.Node) or not isinstance(other, torch.fx.Node):
+        return None
+    operand = analyze_slice(env, sliced, axis, full_d)
+    if operand is None:
+        return None
+    acc = dot.args[2] if len(dot.args) > 2 else None
+    accumulator = None
+    if acc is not None:
+        if not isinstance(acc, torch.fx.Node):
+            return None
+        accumulator = analyze_slice(env, acc, axis, full_d, roots)
+        if accumulator is None:
+            return None
+    return ProducerPlan(dot, operand, other, accumulator)
 
-    worklist: list[torch.fx.Node] = [prod_dot]
-    visited: set[torch.fx.Node] = {prod_dot}
-    expected_arg_idx = 1 if split_axis == 0 else 0
 
+def _trace_state_uses(
+    env: CompileEnvironment,
+    producer: ProducerPlan,
+    full_d: int,
+    root: torch.fx.Node,
+    roots: frozenset[torch.fx.Node],
+    update_nodes: frozenset[torch.fx.Node] = frozenset(),
+) -> tuple[DotPairPlan, set[torch.fx.Node]] | None:
+    """Trace the state to one consumer and at most one store, excluding carry updates."""
+    axis = producer.sliced_input.axis
+    consumer = None
+    store = None
+    visited = set(roots)
+    worklist = [root]
     while worklist:
         cur = worklist.pop()
-        if not cur.users:
+        if root is producer.dot and not cur.users:
             return None
         for user in cur.users:
+            if user in update_nodes:
+                continue
+            if user is producer.dot:
+                if (
+                    producer.accumulator is None
+                    or cur is not producer.accumulator.root
+                    or cur is producer.sliced_input.root
+                    or cur is producer.other_input
+                ):
+                    return None
+                continue
             if user.op != "call_function":
                 return None
             if user.target is matmul_ops.dot:
                 if (
-                    len(user.args) < 2
-                    or user.args[expected_arg_idx] is not cur
-                    or user.args[1 - expected_arg_idx] is cur
+                    consumer is not None
+                    or not _is_low_precision_2d_dot(user)
+                    or not consumer_dot_supports_subtile_accum(user)
+                    or user.args[1 - axis] is not cur
+                    or user.args[axis] is cur
                     or (len(user.args) > 2 and user.args[2] is cur)
-                    or consumer_dot is not None
                 ):
                     return None
-                consumer_dot = user
-                consumer_s_operand = cur
+                other = user.args[axis]
+                if not isinstance(other, torch.fx.Node):
+                    return None
+                operand = analyze_slice(env, other, 1 - axis, full_d)
+                state = analyze_slice(env, cur, axis, full_d, roots)
+                if operand is None or state is None:
+                    return None
+                consumer = ConsumerPlan(user, state, operand)
             elif user.target is memory_ops.store:
-                if (
-                    len(user.args) < 3
-                    or user.args[2] is not cur
-                    or store_node is not None
-                    or can_slice_store(env, user, split_axis, full_d) is None
-                ):
+                if store is not None or len(user.args) < 3 or user.args[2] is not cur:
                     return None
-                store_node = user
-            elif can_slice_elementwise_step(env, user, split_axis, full_d, visited):
+                store = analyze_store(env, user, axis, full_d, roots)
+                if store is None:
+                    return None
+            elif can_slice_elementwise_step(env, user, axis, full_d, visited):
                 if user not in visited:
                     visited.add(user)
-                    chain_nodes.add(user)
                     worklist.append(user)
             else:
                 return None
-
-    if consumer_dot is None or consumer_s_operand is None:
+    if consumer is None:
         return None
-    return consumer_dot, consumer_s_operand, store_node, chain_nodes
+    return DotPairPlan(full_d, producer, consumer, store), visited
 
 
 def _match_direct_dot_pair(
@@ -253,7 +330,7 @@ def _match_direct_dot_pair(
     prod_dot: torch.fx.Node,
     excluded: set[torch.fx.Node],
     requested_subtile: int | None,
-) -> _DirectDotPairMatch | None:
+) -> DotPairPlan | None:
     if prod_dot in excluded or prod_dot.graph is not graph:
         return None
     if not _is_low_precision_2d_dot(prod_dot):
@@ -266,17 +343,20 @@ def _match_direct_dot_pair(
         full_d = _split_extent(env, prod_val, split_axis, requested_subtile)
         if full_d is None:
             continue
-        traced = _trace_producer_uses(env, prod_dot, split_axis, full_d)
+        producer = _plan_producer(env, prod_dot, split_axis, full_d)
+        if producer is None:
+            continue
+        traced = _trace_state_uses(
+            env, producer, full_d, prod_dot, frozenset({prod_dot})
+        )
         if traced is None:
             continue
-        consumer_dot, consumer_s_op, store_node, chain_nodes = traced
-        if (
-            consumer_dot in excluded
-            or not _is_low_precision_2d_dot(consumer_dot)
-            or not consumer_dot_supports_subtile_accum(consumer_dot)
-        ):
+        pair, chain_nodes = traced
+        consumer_dot = pair.consumer.dot
+        if consumer_dot in excluded:
             continue
 
+        store_node = pair.store.node if pair.store is not None else None
         allowed = {store_node} if store_node is not None else set()
         if has_intervening_impure_ops(graph, prod_dot, consumer_dot, allowed):
             continue
@@ -309,68 +389,46 @@ def _match_direct_dot_pair(
                 if has_intervening_impure_ops(
                     graph, consumer_dot, store_node, allowed_after_consumer
                 ) or not store_operands_dominate(
-                    node_pos, store_node, consumer_dot, chain_nodes | {prod_dot}
+                    node_pos, store_node, consumer_dot, chain_nodes
                 ):
                     continue
 
-        prod_sliced_op = prod_dot.args[0 if split_axis == 0 else 1]
-        prod_other_op = prod_dot.args[1 if split_axis == 0 else 0]
-        prod_acc = prod_dot.args[2] if len(prod_dot.args) > 2 else None
-        cons_other_op = consumer_dot.args[0 if split_axis == 0 else 1]
-
-        if not (
-            isinstance(prod_sliced_op, torch.fx.Node)
-            and isinstance(prod_other_op, torch.fx.Node)
-            and isinstance(cons_other_op, torch.fx.Node)
-        ):
-            continue
-        if not can_slice_node(env, prod_sliced_op, split_axis, full_d, set()):
-            continue
-        if prod_acc is not None and (
-            not isinstance(prod_acc, torch.fx.Node)
-            or not can_slice_node(env, prod_acc, split_axis, full_d, set())
-        ):
-            continue
-        if not can_slice_node(env, cons_other_op, 1 - split_axis, full_d, set()):
-            continue
-
-        cone_loads = [
-            *collect_cloned_loads(env, prod_sliced_op, split_axis, set()),
-            *collect_cloned_loads(env, cons_other_op, 1 - split_axis, set()),
-            *(
-                collect_cloned_loads(env, prod_acc, split_axis, set())
-                if prod_acc is not None
-                else []
-            ),
-            *collect_cloned_loads(env, consumer_s_op, split_axis, {prod_dot}),
-            *(
-                collect_cloned_loads(
-                    env,
-                    cast("torch.fx.Node", store_node.args[2]),
-                    split_axis,
-                    {prod_dot},
-                )
-                if store_node is not None
-                else []
-            ),
-        ]
-        if not loads_safe_to_relocate_to(graph, cone_loads, consumer_dot, allowed):
-            continue
-
-        return _DirectDotPairMatch(
-            prod_dot=prod_dot,
-            split_axis=split_axis,
-            full_d=full_d,
-            consumer_dot=consumer_dot,
-            consumer_s_op=consumer_s_op,
-            store_node=store_node,
-            prod_sliced_op=prod_sliced_op,
-            prod_other_op=prod_other_op,
-            prod_acc=prod_acc,
-            cons_other_op=cons_other_op,
-        )
-
+        loads = producer.loads + pair.consumer.loads
+        if pair.store is not None:
+            loads += pair.store.value.loads
+        if loads_safe_to_relocate_to(graph, loads, consumer_dot, allowed):
+            return pair
     return None
+
+
+def _direct_pieces(
+    env: CompileEnvironment,
+    pair: DotPairPlan,
+    width: int,
+    rdim: BlockSizeInfo,
+) -> Iterator[tuple[torch.fx.Node, torch.fx.Node]]:
+    output = pair.piece_value(env, rdim)
+    consumer = pair.consumer
+    graph = consumer.dot.graph
+    tensor_override = None
+    if pair.store is not None:
+        tensor = cast("torch.fx.Node", pair.store.node.args[0])
+        if tensor >= consumer.dot:
+            tensor_override = call_fx_function(
+                graph, _tracing_ops._host_tensor, (tensor.args[0],)
+            )
+            tensor_override.meta = copy_node_meta(tensor, node_tensor_val(tensor))
+
+    for start in range(0, pair.full_d, width):
+        stop = start + width
+        cache: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
+        piece = pair.producer.emit(env, start, stop, rdim, {}, cache, output)
+        state = {pair.producer.dot: piece}
+        intermediate = consumer.state.emit(env, start, stop, rdim, state, cache)
+        if pair.store is not None:
+            value = pair.store.value.emit(env, start, stop, rdim, state, cache)
+            pair.store.emit(start, stop, rdim, value, tensor_override=tensor_override)
+        yield consumer.other_input.emit(env, start, stop, rdim, {}, cache), intermediate
 
 
 def _rewrite_direct_dot_pairs(
@@ -380,7 +438,6 @@ def _rewrite_direct_dot_pairs(
     graph: torch.fx.Graph,
     requested_subtile: int,
     rdim: BlockSizeInfo,
-    slot_overrides: Mapping[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]],
 ) -> bool:
     changed = False
     candidates = [
@@ -401,157 +458,15 @@ def _rewrite_direct_dot_pairs(
         if m is None:
             continue
 
-        prod_val = node_tensor_val(m.prod_dot)
-        assert prod_val is not None
-        store_slice_info = (
-            can_slice_store(env, m.store_node, m.split_axis, m.full_d)
-            if m.store_node is not None
-            else None
-        )
-        prod_out_dtype = m.prod_dot.args[3] if len(m.prod_dot.args) > 3 else None
-        sub_prod_val = replace_shape_dim(env, prod_val, m.split_axis, rdim.var)
-
-        node_pos = {n: i for i, n in enumerate(graph.nodes)}
-        store_tensor_override: torch.fx.Node | None = None
-        with graph.inserting_before(m.consumer_dot):
-            if m.store_node is not None:
-                orig_h = cast("torch.fx.Node", m.store_node.args[0])
-                if node_pos[orig_h] >= node_pos[m.consumer_dot]:
-                    store_tensor_override = call_fx_function(
-                        graph, _tracing_ops._host_tensor, (orig_h.args[0],)
-                    )
-                    store_tensor_override.meta = copy_node_meta(
-                        orig_h, node_tensor_val(orig_h)
-                    )
-
-            def _stream_direct_subtiles(
-                match: _DirectDotPairMatch = m,
-                sub_rdim: BlockSizeInfo = rdim,
-                p_out_dtype: object = prod_out_dtype,
-                p_sub_val: torch.Tensor = sub_prod_val,
-                s_info: tuple[int, int] | None = store_slice_info,
-                s_tensor_ov: torch.fx.Node | None = store_tensor_override,
-            ) -> Iterator[tuple[torch.fx.Node, torch.fx.Node]]:
-                for start in range(0, match.full_d, requested_subtile):
-                    stop = start + requested_subtile
-                    cache: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
-                    op_p_j = clone_sliced_node(
-                        env,
-                        graph,
-                        match.prod_sliced_op,
-                        match.split_axis,
-                        match.full_d,
-                        start,
-                        stop,
-                        sub_rdim,
-                        {},
-                        cache,
-                        slot_overrides,
-                    )
-                    acc_p_j = (
-                        clone_sliced_node(
-                            env,
-                            graph,
-                            match.prod_acc,
-                            match.split_axis,
-                            match.full_d,
-                            start,
-                            stop,
-                            sub_rdim,
-                            {},
-                            cache,
-                            slot_overrides,
-                        )
-                        if match.prod_acc is not None
-                        else None
-                    )
-                    lhs_p_j, rhs_p_j = (
-                        (op_p_j, match.prod_other_op)
-                        if match.split_axis == 0
-                        else (match.prod_other_op, op_p_j)
-                    )
-                    s_j = emit_dot(
-                        graph,
-                        match.prod_dot,
-                        lhs_p_j,
-                        rhs_p_j,
-                        acc_p_j,
-                        p_out_dtype,
-                        p_sub_val,
-                    )
-                    s_map = {match.prod_dot: s_j}
-                    phi_j = clone_sliced_node(
-                        env,
-                        graph,
-                        match.consumer_s_op,
-                        match.split_axis,
-                        match.full_d,
-                        start,
-                        stop,
-                        sub_rdim,
-                        s_map,
-                        cache,
-                        slot_overrides,
-                    )
-                    if match.store_node is not None:
-                        assert s_info is not None
-                        s_pos, s_base = s_info
-                        store_val_node = cast("torch.fx.Node", match.store_node.args[2])
-                        psi_j = clone_sliced_node(
-                            env,
-                            graph,
-                            store_val_node,
-                            match.split_axis,
-                            match.full_d,
-                            start,
-                            stop,
-                            sub_rdim,
-                            s_map,
-                            cache,
-                            slot_overrides,
-                        )
-                        emit_sliced_store(
-                            graph,
-                            match.store_node,
-                            s_pos,
-                            s_base,
-                            start,
-                            stop,
-                            psi_j,
-                            sub_rdim,
-                            tensor_override=s_tensor_ov,
-                            slot_overrides=slot_overrides,
-                        )
-                    op_c_j = clone_sliced_node(
-                        env,
-                        graph,
-                        match.cons_other_op,
-                        1 - match.split_axis,
-                        match.full_d,
-                        start,
-                        stop,
-                        sub_rdim,
-                        {},
-                        cache,
-                        slot_overrides,
-                    )
-                    yield op_c_j, phi_j
-
-            acc = emit_subtiled_consumer_dot(
-                env,
-                graph,
-                m.consumer_dot,
-                m.split_axis,
-                _stream_direct_subtiles(),
-            )
-
-        m.consumer_dot.replace_all_uses_with(acc)
-        if m.store_node is not None:
-            graph.erase_node(m.store_node)
-            erased.add(m.store_node)
-        graph.erase_node(m.consumer_dot)
-        erased.add(m.consumer_dot)
-        erased.add(m.prod_dot)
+        consumer = m.consumer.dot
+        with graph.inserting_before(consumer):
+            acc = m.consumer.emit(env, _direct_pieces(env, m, requested_subtile, rdim))
+        consumer.replace_all_uses_with(acc)
+        if m.store is not None:
+            graph.erase_node(m.store.node)
+            erased.add(m.store.node)
+        graph.erase_node(consumer)
+        erased.update((consumer, prod_dot))
         changed = True
 
     if changed:
@@ -564,521 +479,152 @@ def _rewrite_direct_dot_pairs(
 # ---------------------------------------------------------------------------
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class _LoopCarryMatch:
     interface: ForLoopCarrySlotInterface
-    split_axis: int
-    full_d: int
-    consumer_dot: torch.fx.Node
-    consumer_s_op: torch.fx.Node
-    consumer_other_op: torch.fx.Node
-    producer_dot: torch.fx.Node
-    producer_sliced_op: torch.fx.Node
-    producer_other_op: torch.fx.Node
-    producer_acc: torch.fx.Node | None
-    store_node: torch.fx.Node | None
-    store_slice_info: tuple[int, int] | None
-
-
-def _find_unique_producer_dot_in_update(
-    env: CompileEnvironment,
-    ret_node: torch.fx.Node,
-    s_roots: frozenset[torch.fx.Node],
-    split_axis: int,
-    full_d: int,
-) -> torch.fx.Node | None:
-    """Walk backward from ``ret_node`` through pure sliceable elementwise ops
-    and return the unique ``ProducerDot`` producing the updated carry state.
-    """
-    found_dot: torch.fx.Node | None = None
-    visited: set[torch.fx.Node] = set()
-
-    def walk(node: torch.fx.Node) -> bool:
-        nonlocal found_dot
-        if node in s_roots or node in visited:
-            return True
-        visited.add(node)
-        if node.op != "call_function":
-            return False
-        if node.target is matmul_ops.dot:
-            if found_dot is not None and found_dot is not node:
-                return False
-            found_dot = node
-            return True
-        if is_sliceable_elementwise(node):
-            val = node_tensor_val(node)
-            if (
-                val is None
-                or val.ndim != 2
-                or concrete_int(env, val.size(split_axis)) != full_d
-            ):
-                return False
-            if any(
-                isinstance(v, torch.fx.Node)
-                and (
-                    v in s_roots or not is_broadcast_invariant_along(env, v, split_axis)
-                )
-                for v in node.kwargs.values()
-            ):
-                return False
-            for arg in node.args:
-                if arg in s_roots:
-                    continue
-                if is_broadcast_invariant_along(env, arg, split_axis):
-                    continue
-                if not isinstance(arg, torch.fx.Node) or not walk(arg):
-                    return False
-            return True
-        return False
-
-    if not walk(ret_node) or found_dot is None:
-        return None
-    return found_dot
+    pair: DotPairPlan
+    update: SlicePlan
 
 
 def _match_loop_carry_slot(
     env: CompileEnvironment,
-    parent_graph: torch.fx.Graph,
-    loop_node: torch.fx.Node,
-    body_info: ForLoopGraphInfo,
-    arg_idx: int,
-    slot_idx: int,
-    init_node: torch.fx.Node,
-    ph: torch.fx.Node,
-    ret_node: torch.fx.Node,
+    carry: ForLoopCarry,
     requested_subtile: int | None = None,
 ) -> _LoopCarryMatch | None:
-    ph_val = node_tensor_val(ph)
+    ph_val = node_tensor_val(carry.placeholder)
     if ph_val is None or ph_val.ndim != 2:
         return None
 
-    body_graph = body_info.graph
+    body_graph = carry.body.graph
+    ret_node = carry.update
     for split_axis in (0, 1):
         full_d = _split_extent(env, ph_val, split_axis, requested_subtile)
         if full_d is None:
             continue
 
-        iface = analyze_for_loop_carry_slot(
-            env,
-            parent_graph,
-            loop_node,
-            body_info,
-            slot_idx,
-            init_node,
-            ph,
-            ret_node,
-            split_axis,
-            full_d,
-            arg_idx=arg_idx,
-        )
+        iface = analyze_for_loop_carry_slot(env, carry, split_axis, full_d)
         if iface is None:
             continue
-        s_var = iface.s_var
-        s_roots = iface.s_roots
-
-        prod_dot = _find_unique_producer_dot_in_update(
-            env, ret_node, s_roots, split_axis, full_d
+        roots = iface.s_roots
+        update = analyze_slice(
+            env, ret_node, split_axis, full_d, roots, pointwise_until=matmul_ops.dot
         )
-        if prod_dot is None or not _is_low_precision_2d_dot(prod_dot):
+        if update is None:
             continue
-        prod_val = node_tensor_val(prod_dot)
+        dots = update.substitutions - roots
+        if len(dots) != 1:
+            continue
+        (dot,) = dots
+        val = node_tensor_val(dot)
         if (
-            prod_val is None
-            or prod_val.ndim != 2
-            or concrete_int(env, prod_val.size(split_axis)) != full_d
+            not _is_low_precision_2d_dot(dot)
+            or val is None
+            or val.ndim != 2
+            or concrete_int(env, val.size(split_axis)) != full_d
         ):
             continue
-
-        # Collect nodes belonging to the carry-update expression (ret_node &
-        # prod_dot.acc) so they are separated from consumer uses of s_var.
-        update_nodes: set[torch.fx.Node] = set()
-        prod_acc = (
-            cast("torch.fx.Node | None", prod_dot.args[2])
-            if len(prod_dot.args) > 2
-            else None
-        )
-        if prod_acc is not None:
-            if not can_slice_node(env, prod_acc, split_axis, full_d, s_roots):
-                continue
-            stack = [prod_acc]
-            while stack:
-                cur = stack.pop()
-                if cur in update_nodes or cur in s_roots:
-                    continue
-                update_nodes.add(cur)
-                if is_sliceable_elementwise(cur):
-                    for a in cur.args:
-                        if isinstance(a, torch.fx.Node) and (
-                            a in s_roots
-                            or not is_broadcast_invariant_along(env, a, split_axis)
-                        ):
-                            stack.append(a)
-        if ret_node is not prod_dot:
-            stack = [ret_node]
-            while stack:
-                cur = stack.pop()
-                if cur in update_nodes or cur is prod_dot or cur in s_roots:
-                    continue
-                update_nodes.add(cur)
-                for a in cur.args:
-                    if isinstance(a, torch.fx.Node) and (
-                        a in s_roots
-                        or not is_broadcast_invariant_along(env, a, split_axis)
-                    ):
-                        stack.append(a)
-
-        # Trace non-update transitive uses of s_var: must terminate exclusively
-        # in one ConsumerDot and at most one sliceable Store(H).
-        expected_arg_idx = 1 if split_axis == 0 else 0
-        consumer_dot: torch.fx.Node | None = None
-        consumer_s_op: torch.fx.Node | None = None
-        store_node: torch.fx.Node | None = None
-        store_slice_info: tuple[int, int] | None = None
-        visited: set[torch.fx.Node] = set(s_roots)
-        worklist: list[torch.fx.Node] = [s_var]
-        trace_ok = True
-
-        while worklist and trace_ok:
-            cur = worklist.pop()
-            for user in cur.users:
-                if user in update_nodes:
-                    continue
-                if user is prod_dot:
-                    if (
-                        cur is prod_acc
-                        and cur is not prod_dot.args[0]
-                        and cur is not prod_dot.args[1]
-                    ):
-                        continue
-                    trace_ok = False
-                    break
-                if user.op != "call_function":
-                    trace_ok = False
-                    break
-                if user.target is matmul_ops.dot:
-                    if (
-                        len(user.args) < 2
-                        or user.args[expected_arg_idx] is not cur
-                        or user.args[1 - expected_arg_idx] is cur
-                        or (len(user.args) > 2 and user.args[2] is cur)
-                        or consumer_dot is not None
-                    ):
-                        trace_ok = False
-                        break
-                    consumer_dot = user
-                    consumer_s_op = cur
-                elif user.target is memory_ops.store:
-                    if (
-                        len(user.args) < 3
-                        or user.args[2] is not cur
-                        or store_node is not None
-                    ):
-                        trace_ok = False
-                        break
-                    sinfo = can_slice_store(env, user, split_axis, full_d)
-                    if sinfo is None:
-                        trace_ok = False
-                        break
-                    store_node = user
-                    store_slice_info = sinfo
-                elif can_slice_elementwise_step(env, user, split_axis, full_d, visited):
-                    if user not in visited:
-                        visited.add(user)
-                        worklist.append(user)
-                else:
-                    trace_ok = False
-                    break
-
-        if (
-            not trace_ok
-            or consumer_dot is None
-            or consumer_s_op is None
-            or not _is_low_precision_2d_dot(consumer_dot)
-            or not consumer_dot_supports_subtile_accum(consumer_dot)
-        ):
+        producer = _plan_producer(env, dot, split_axis, full_d, roots)
+        if producer is None:
             continue
 
-        # Verify ProducerDot and update_nodes have no external side-uses.
-        allowed_update_users = update_nodes | {prod_dot}
+        # Only the pointwise update and its immediate inputs must be private.
+        # Loads behind a transpose still participate in relocation checks.
+        update_nodes = update.elementwise_region
+        if producer.accumulator is not None:
+            update_nodes.update(producer.accumulator.elementwise_region)
         if any(
-            u not in allowed_update_users
-            and not (prod_dot is ret_node and u.op == "output")
-            for u in prod_dot.users
+            operand in update_nodes or operand in roots
+            for operand in (producer.sliced_input.root, producer.other_input)
         ):
             continue
+        private = update_nodes | {dot}
         if any(
-            u not in allowed_update_users
-            and not (unode is ret_node and u.op == "output")
-            for unode in update_nodes
-            for u in unode.users
+            user not in private and not (node is ret_node and user.op == "output")
+            for node in private
+            for user in node.users
         ):
             continue
 
-        prod_sliced_op = prod_dot.args[0 if split_axis == 0 else 1]
-        prod_other_op = prod_dot.args[1 if split_axis == 0 else 0]
-        cons_other_op = consumer_dot.args[0 if split_axis == 0 else 1]
-        if not (
-            isinstance(prod_sliced_op, torch.fx.Node)
-            and isinstance(prod_other_op, torch.fx.Node)
-            and isinstance(cons_other_op, torch.fx.Node)
-        ):
-            continue
-        if (
-            prod_sliced_op in update_nodes
-            or prod_sliced_op in s_roots
-            or prod_other_op in update_nodes
-            or prod_other_op in s_roots
-        ):
-            continue
-        if not can_slice_node(env, prod_sliced_op, split_axis, full_d, set()):
-            continue
-        if not can_slice_node(env, cons_other_op, 1 - split_axis, full_d, set()):
-            continue
-
-        # Verify relocated loads in body_graph do not cross impure ops.
-        if store_node is not None:
-            store_val_loads = collect_cloned_loads(
-                env, cast("torch.fx.Node", store_node.args[2]), split_axis, s_roots
-            )
-            if not loads_safe_to_relocate_to(
-                body_graph, store_val_loads, store_node, set()
-            ):
-                continue
-        cons_loads = [
-            *collect_cloned_loads(env, cons_other_op, 1 - split_axis, set()),
-            *collect_cloned_loads(env, consumer_s_op, split_axis, s_roots),
-        ]
-        if not loads_safe_to_relocate_to(body_graph, cons_loads, consumer_dot, set()):
-            continue
-        prod_loads = [
-            *collect_cloned_loads(env, prod_sliced_op, split_axis, set()),
-            *(
-                collect_cloned_loads(env, prod_acc, split_axis, s_roots)
-                if prod_acc is not None
-                else []
-            ),
-            *(
-                collect_cloned_loads(env, ret_node, split_axis, s_roots | {prod_dot})
-                if ret_node is not prod_dot
-                else []
-            ),
-        ]
-        if not loads_safe_to_relocate_to(body_graph, prod_loads, ret_node, set()):
-            continue
-
-        return _LoopCarryMatch(
-            interface=iface,
-            split_axis=split_axis,
-            full_d=full_d,
-            consumer_dot=consumer_dot,
-            consumer_s_op=consumer_s_op,
-            consumer_other_op=cons_other_op,
-            producer_dot=prod_dot,
-            producer_sliced_op=prod_sliced_op,
-            producer_other_op=prod_other_op,
-            producer_acc=prod_acc,
-            store_node=store_node,
-            store_slice_info=store_slice_info,
+        traced = _trace_state_uses(
+            env, producer, full_d, iface.s_var, roots, frozenset(update_nodes)
         )
-
+        if traced is None:
+            continue
+        pair, _ = traced
+        if pair.store is not None and not loads_safe_to_relocate_to(
+            body_graph, pair.store.value.loads, pair.store.node, set()
+        ):
+            continue
+        if not loads_safe_to_relocate_to(
+            body_graph, pair.consumer.loads, pair.consumer.dot, set()
+        ):
+            continue
+        if not loads_safe_to_relocate_to(
+            body_graph, producer.loads + update.loads, ret_node, set()
+        ):
+            continue
+        return _LoopCarryMatch(iface, pair, update)
     return None
 
 
 def _apply_loop_carry_rewrite(
     env: CompileEnvironment,
     device_ir: DeviceIR,
-    parent_graph: torch.fx.Graph,
-    loop_node: torch.fx.Node,
-    body_info: ForLoopGraphInfo,
-    slot_idx: int,
-    init_node: torch.fx.Node,
-    ph: torch.fx.Node,
-    ret_node: torch.fx.Node,
     m: _LoopCarryMatch,
     width: int,
     rdim: BlockSizeInfo,
-    slot_overrides: Mapping[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]],
 ) -> None:
-    body_graph = body_info.graph
+    carry = m.interface.carry
+    body_graph = carry.body.graph
+    ph = carry.placeholder
+    ret_node = carry.update
     s_var = m.interface.s_var
+    pair = m.pair
+    consumer = pair.consumer
+    output = pair.piece_value(env, rdim)
 
     def _rewrite_body(
         sliced_phs: list[torch.fx.Node], sliced_svars: list[torch.fx.Node]
     ) -> list[torch.fx.Node]:
-        if m.store_node is not None:
-            assert m.store_slice_info is not None
-            s_pos, s_base = m.store_slice_info
-            store_val_node = cast("torch.fx.Node", m.store_node.args[2])
-            with body_graph.inserting_before(m.store_node):
-                for piece_idx, start in enumerate(range(0, m.full_d, width)):
-                    stop = start + width
-                    s_map = {s_var: sliced_svars[piece_idx], ph: sliced_phs[piece_idx]}
-                    psi_j = clone_sliced_node(
-                        env,
-                        body_graph,
-                        store_val_node,
-                        m.split_axis,
-                        m.full_d,
-                        start,
-                        stop,
-                        rdim,
-                        s_map,
-                        {},
-                        slot_overrides,
-                    )
-                    emit_sliced_store(
-                        body_graph,
-                        m.store_node,
-                        s_pos,
-                        s_base,
-                        start,
-                        stop,
-                        psi_j,
-                        rdim,
-                        slot_overrides=slot_overrides,
-                    )
+        def pieces() -> Iterator[tuple[int, int, dict[torch.fx.Node, torch.fx.Node]]]:
+            for i, start in enumerate(range(0, pair.full_d, width)):
+                yield start, start + width, {s_var: sliced_svars[i], ph: sliced_phs[i]}
 
-        with body_graph.inserting_before(m.consumer_dot):
+        if pair.store is not None:
+            with body_graph.inserting_before(pair.store.node):
+                pair.store.emit_pieces(env, rdim, pieces())
 
-            def _iter_consumer_subtiles() -> Iterator[
-                tuple[torch.fx.Node, torch.fx.Node]
-            ]:
-                for piece_idx, start in enumerate(range(0, m.full_d, width)):
-                    stop = start + width
-                    cache: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
-                    op_c_j = clone_sliced_node(
-                        env,
-                        body_graph,
-                        m.consumer_other_op,
-                        1 - m.split_axis,
-                        m.full_d,
-                        start,
-                        stop,
-                        rdim,
-                        {},
-                        cache,
-                        slot_overrides,
-                    )
-                    s_map = {s_var: sliced_svars[piece_idx], ph: sliced_phs[piece_idx]}
-                    phi_j = clone_sliced_node(
-                        env,
-                        body_graph,
-                        m.consumer_s_op,
-                        m.split_axis,
-                        m.full_d,
-                        start,
-                        stop,
-                        rdim,
-                        s_map,
-                        cache,
-                        slot_overrides,
-                    )
-                    yield op_c_j, phi_j
+        def consumer_pieces() -> Iterator[tuple[torch.fx.Node, torch.fx.Node]]:
+            for start, stop, state in pieces():
+                cache: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
+                other = consumer.other_input.emit(env, start, stop, rdim, {}, cache)
+                yield other, consumer.state.emit(env, start, stop, rdim, state, cache)
 
-            acc = emit_subtiled_consumer_dot(
-                env,
-                body_graph,
-                m.consumer_dot,
-                m.split_axis,
-                _iter_consumer_subtiles(),
-            )
-        prod_out_dtype = (
-            m.producer_dot.args[3] if len(m.producer_dot.args) > 3 else None
-        )
-        prod_val = node_tensor_val(m.producer_dot)
-        assert prod_val is not None
-        sub_prod_val = replace_shape_dim(env, prod_val, m.split_axis, rdim.var)
-
+        with body_graph.inserting_before(consumer.dot):
+            acc = consumer.emit(env, consumer_pieces())
         sliced_rets: list[torch.fx.Node] = []
         with body_graph.inserting_before(ret_node):
-            for piece_idx, start in enumerate(range(0, m.full_d, width)):
-                stop = start + width
-                s_map = {s_var: sliced_svars[piece_idx], ph: sliced_phs[piece_idx]}
-                cache_p: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
-                op_p_j = clone_sliced_node(
-                    env,
-                    body_graph,
-                    m.producer_sliced_op,
-                    m.split_axis,
-                    m.full_d,
-                    start,
-                    stop,
-                    rdim,
-                    {},
-                    cache_p,
-                    slot_overrides,
+            for start, stop, state in pieces():
+                cache: dict[tuple[torch.fx.Node, int], torch.fx.Node] = {}
+                state[pair.producer.dot] = pair.producer.emit(
+                    env, start, stop, rdim, state, cache, output
                 )
-                acc_p_j = (
-                    clone_sliced_node(
-                        env,
-                        body_graph,
-                        m.producer_acc,
-                        m.split_axis,
-                        m.full_d,
-                        start,
-                        stop,
-                        rdim,
-                        s_map,
-                        cache_p,
-                        slot_overrides,
-                    )
-                    if m.producer_acc is not None
-                    else None
-                )
-                lhs_p_j, rhs_p_j = (
-                    (op_p_j, m.producer_other_op)
-                    if m.split_axis == 0
-                    else (m.producer_other_op, op_p_j)
-                )
-                prod_j = emit_dot(
-                    body_graph,
-                    m.producer_dot,
-                    lhs_p_j,
-                    rhs_p_j,
-                    acc_p_j,
-                    prod_out_dtype,
-                    sub_prod_val,
-                )
-                ret_j = (
-                    prod_j
-                    if ret_node is m.producer_dot
-                    else clone_sliced_node(
-                        env,
-                        body_graph,
-                        ret_node,
-                        m.split_axis,
-                        m.full_d,
-                        start,
-                        stop,
-                        rdim,
-                        {**s_map, m.producer_dot: prod_j},
-                        cache_p,
-                        slot_overrides,
-                    )
-                )
-                sliced_rets.append(ret_j)
+                sliced_rets.append(m.update.emit(env, start, stop, rdim, state, cache))
 
-        if m.store_node is not None:
-            body_graph.erase_node(m.store_node)
-        # The new producer tiles may also use the original consumer directly.
-        m.consumer_dot.replace_all_uses_with(acc)
-        body_graph.erase_node(m.consumer_dot)
+        if pair.store is not None:
+            body_graph.erase_node(pair.store.node)
+        # Producer tiles can also reference the original consumer directly.
+        consumer.dot.replace_all_uses_with(acc)
+        body_graph.erase_node(consumer.dot)
         return sliced_rets
 
     split_for_loop_carry_slot(
         env,
         device_ir,
-        parent_graph,
-        loop_node,
-        body_info,
-        slot_idx,
-        init_node,
-        ph,
         m.interface,
         width,
         rdim,
         _rewrite_body,
-        slot_overrides,
     )
 
 
@@ -1087,69 +633,25 @@ def _rewrite_loop_carried_dot_pairs(
     device_ir: DeviceIR,
     requested_subtile: int,
     rdim: BlockSizeInfo,
-    slot_overrides: Mapping[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]],
     modified_graphs: set[int],
 ) -> bool:
-    from ..device_ir import ForLoopGraphInfo
-
     changed = False
     for parent_info in reachable_graph_infos(device_ir):
-        parent_graph = parent_info.graph
-        loop_nodes = [
-            n
-            for n in parent_graph.nodes
-            if n.op == "call_function" and _tracing_ops.is_for_loop_target(n.target)
-        ]
-        for loop_node in loop_nodes:
-            body_id = cast("int", loop_node.args[0])
-            body_info = device_ir.graphs[body_id]
-            if not isinstance(body_info, ForLoopGraphInfo):
-                continue
-
+        for loop_node, body_info in list(iter_for_loops(device_ir, parent_info.graph)):
+            # Each split shifts both the input and output positions of later carries.
             while True:
-                rewrote_slot = False
-                for (
-                    arg_idx,
-                    slot_idx,
-                    init_node,
-                    ph,
-                    ret_node,
-                ) in iter_for_loop_carry_slots(loop_node, body_info):
-                    candidate = _match_loop_carry_slot(
-                        env,
-                        parent_graph,
-                        loop_node,
-                        body_info,
-                        arg_idx,
-                        slot_idx,
-                        init_node,
-                        ph,
-                        ret_node,
-                        requested_subtile,
-                    )
+                for carry in iter_for_loop_carries(loop_node, body_info):
+                    candidate = _match_loop_carry_slot(env, carry, requested_subtile)
                     if candidate is None:
                         continue
                     _apply_loop_carry_rewrite(
-                        env,
-                        device_ir,
-                        parent_graph,
-                        loop_node,
-                        body_info,
-                        slot_idx,
-                        init_node,
-                        ph,
-                        ret_node,
-                        candidate,
-                        requested_subtile,
-                        rdim,
-                        slot_overrides,
+                        env, device_ir, candidate, requested_subtile, rdim
                     )
                     modified_graphs.add(parent_info.graph_id)
                     modified_graphs.add(body_info.graph_id)
                     changed = True
-                    rewrote_slot = True
                     break
-                if not rewrote_slot:
+                else:
                     break
 
     return changed
@@ -1168,8 +670,6 @@ def analyze_dot_pairs(
     Pre-allocates private non-rollable subtile reduction dimensions and records
     ``DotPairFact`` metadata without mutating ``device_ir.graphs``.
     """
-    from ..device_ir import ForLoopGraphInfo
-
     env = CompileEnvironment.current()
     if env.backend_name != "triton":
         return None
@@ -1186,70 +686,36 @@ def analyze_dot_pairs(
     reachable = reachable_graph_infos(device_ir)
 
     def _register_candidate(
-        full_d: int,
-        split_axis: int,
-        is_loop_carried: bool,
-        orig_dims: Sequence[object],
+        pair: DotPairPlan, carry: ForLoopCarry | None = None
     ) -> None:
+        claimed_dots.update((pair.producer.dot, pair.consumer.dot))
+        full_d = pair.full_d
+        split_axis = pair.split_axis
         widths = legal_subtile_sizes(full_d)
         search_sizes.update(search_subtile_sizes(full_d, widths))
-        for dim in orig_dims:
-            _collect_dim_rdim_id(env, dim, reserved_rdim_ids)
+        for node, axis in (
+            (carry.placeholder if carry is not None else pair.producer.dot, split_axis),
+            (pair.producer.sliced_input.root, split_axis),
+            (pair.consumer.other_input.root, 1 - split_axis),
+        ):
+            val = node_tensor_val(node)
+            assert val is not None
+            _collect_dim_rdim_id(env, val.size(axis), reserved_rdim_ids)
         for width in widths:
             rdim = state.dot_subtile_rdims.get(width)
             if rdim is None:
                 rdim = allocate_private_subtile_rdim(env, width)
                 state.dot_subtile_rdims[width] = rdim
             reserved_rdim_ids.add(rdim.block_id)
-        state.dot_pair_facts.append(DotPairFact(full_d, split_axis, is_loop_carried))
+        state.dot_pair_facts.append(DotPairFact(full_d, split_axis, carry is not None))
 
     # 1. Scan loop-carried dot pairs first (same precedence as apply).
     for parent_info in reachable:
-        parent_graph = parent_info.graph
-        for loop_node in parent_graph.nodes:
-            if loop_node.op != "call_function" or not _tracing_ops.is_for_loop_target(
-                loop_node.target
-            ):
-                continue
-            body_id = cast("int", loop_node.args[0])
-            body_info = device_ir.graphs[body_id]
-            if not isinstance(body_info, ForLoopGraphInfo):
-                continue
-            for (
-                arg_idx,
-                slot_idx,
-                init_node,
-                ph,
-                ret_node,
-            ) in iter_for_loop_carry_slots(loop_node, body_info):
-                m = _match_loop_carry_slot(
-                    env,
-                    parent_graph,
-                    loop_node,
-                    body_info,
-                    arg_idx,
-                    slot_idx,
-                    init_node,
-                    ph,
-                    ret_node,
-                )
-                if m is None:
-                    continue
-                claimed_dots.add(m.producer_dot)
-                claimed_dots.add(m.consumer_dot)
-                ph_val = node_tensor_val(ph)
-                assert ph_val is not None
-                orig_dims: list[object] = [ph_val.size(m.split_axis)]
-                if (psv := node_tensor_val(m.producer_sliced_op)) is not None:
-                    orig_dims.append(psv.size(m.split_axis))
-                if (cov := node_tensor_val(m.consumer_other_op)) is not None:
-                    orig_dims.append(cov.size(1 - m.split_axis))
-                _register_candidate(
-                    full_d=m.full_d,
-                    split_axis=m.split_axis,
-                    is_loop_carried=True,
-                    orig_dims=orig_dims,
-                )
+        for loop_node, body_info in iter_for_loops(device_ir, parent_info.graph):
+            for carry in iter_for_loop_carries(loop_node, body_info):
+                m = _match_loop_carry_slot(env, carry)
+                if m is not None:
+                    _register_candidate(m.pair, carry)
 
     # 2. Scan direct dot pairs among the remaining unclaimed dots.
     for ginfo in reachable:
@@ -1260,23 +726,8 @@ def analyze_dot_pairs(
             m_dir = _match_direct_dot_pair(
                 env, func, device_ir, graph, node, claimed_dots, None
             )
-            if m_dir is None:
-                continue
-            claimed_dots.add(m_dir.prod_dot)
-            claimed_dots.add(m_dir.consumer_dot)
-            prod_val = node_tensor_val(m_dir.prod_dot)
-            assert prod_val is not None
-            orig_dims_dir: list[object] = [prod_val.size(m_dir.split_axis)]
-            if (psv := node_tensor_val(m_dir.prod_sliced_op)) is not None:
-                orig_dims_dir.append(psv.size(m_dir.split_axis))
-            if (cov := node_tensor_val(m_dir.cons_other_op)) is not None:
-                orig_dims_dir.append(cov.size(1 - m_dir.split_axis))
-            _register_candidate(
-                full_d=m_dir.full_d,
-                split_axis=m_dir.split_axis,
-                is_loop_carried=False,
-                orig_dims=orig_dims_dir,
-            )
+            if m_dir is not None:
+                _register_candidate(m_dir)
 
     if not search_sizes:
         return None
@@ -1300,7 +751,7 @@ def apply_dot_subtiling(
     if rdim is None:
         return False
 
-    slot_overrides = snapshot_memory_op_slots(device_ir)
+    annotated = annotate_memory_op_slots(device_ir)
     modified_graph_ids: set[int] = set()
 
     changed = _rewrite_loop_carried_dot_pairs(
@@ -1308,7 +759,6 @@ def apply_dot_subtiling(
         device_ir,
         requested_subtile,
         rdim,
-        slot_overrides,
         modified_graph_ids,
     )
     for ginfo in reachable_graph_infos(device_ir):
@@ -1319,13 +769,11 @@ def apply_dot_subtiling(
             ginfo.graph,
             requested_subtile,
             rdim,
-            slot_overrides,
         ):
             modified_graph_ids.add(ginfo.graph_id)
             changed = True
 
     if changed:
-        attach_untouched_memory_op_slots(device_ir, slot_overrides)
         by_id = {g.graph_id: g for g in device_ir.graphs}
         modified_graphs = [
             by_id[gid] for gid in sorted(modified_graph_ids) if gid in by_id
@@ -1336,4 +784,6 @@ def apply_dot_subtiling(
             requested_subtile,
             len(modified_graphs),
         )
+    else:
+        clear_memory_op_slot_annotations(annotated)
     return changed

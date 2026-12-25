@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -22,14 +23,14 @@ from ..ast_extension import LoopType
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import ReductionLoopBlockSizeSource
 from ..device_function import MEMORY_OP_SLOT_OVERRIDE_META
-from ..device_function import MemoryOpSlotOverride
 from ..device_ir import MEMORY_OP_FACT_META
 from ..epilogue_subtiling import _PYTHON_POINTWISE_TARGETS
 from ..fx_side_effects import is_impure_node
 from ..indexing_strategy import SLICE_RDIM_BLOCK_IDS_META
-from ..indexing_strategy import is_block_size_index
+from ..indexing_strategy import value_dim_positions
 from ..loop_dependency_checker import _is_fresh_allocation
 from ..utils import compute_slice_size
+from ..utils import indexed_dims
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -108,6 +109,7 @@ def copy_node_meta(src: torch.fx.Node, val: object) -> dict[str, Any]:
         "source_fn_stack",
         "nn_module_stack",
         MEMORY_OP_FACT_META,
+        MEMORY_OP_SLOT_OVERRIDE_META,
     ):
         if key in src.meta:
             meta[key] = src.meta[key]
@@ -208,17 +210,6 @@ def reachable_graph_infos(device_ir: DeviceIR) -> list[GraphInfo]:
     for root_id in device_ir.root_ids:
         _visit(root_id)
     return ordered
-
-
-def attach_untouched_memory_op_slots(
-    device_ir: DeviceIR,
-    slots: Mapping[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]],
-) -> None:
-    """Pin pre-rewrite slots onto all surviving untouched memory operations."""
-    for ginfo in reachable_graph_infos(device_ir):
-        for node in ginfo.graph.nodes:
-            if node in slots and MEMORY_OP_SLOT_OVERRIDE_META not in node.meta:
-                node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = slots[node]
 
 
 def finalize_rewritten_graphs(
@@ -359,175 +350,237 @@ def map_logical_axis_to_subscript_slice(
     """Map output dim ``logical_axis`` to ``(index_pos, start_base)`` if it is a
     contiguous unit-step static slice of length ``full_d``.
     """
-    in_dim = 0
-    out_dim = 0
-    for pos, idx in enumerate(index):
-        if idx is None:
-            if out_dim == logical_axis:
-                return None
-            out_dim += 1
-        elif isinstance(idx, int):
-            in_dim += 1
-        elif isinstance(idx, slice):
-            if in_dim >= tensor.ndim:
-                return None
-            dim_size = tensor.size(in_dim)
-            in_dim += 1
-            if out_dim == logical_axis:
-                if idx.step not in (None, 1):
-                    return None
-                start_base = 0 if idx.start is None else idx.start
-                if not isinstance(start_base, int) or start_base < 0:
-                    return None
-                if idx.stop is None:
-                    stop_bound = concrete_int(env, dim_size)
-                elif isinstance(idx.stop, int):
-                    stop_bound = idx.stop
-                else:
-                    return None
-                if (
-                    stop_bound is None
-                    or stop_bound < 0
-                    or stop_bound - start_base != full_d
-                ):
-                    return None
-                span = concrete_int(env, compute_slice_size(idx, dim_size))
-                if span != full_d:
-                    return None
-                return pos, start_base
-            out_dim += 1
-        elif isinstance(idx, torch.fx.Node):
-            ival = idx.meta.get("val")
-            if isinstance(ival, torch.SymInt):
-                in_dim += 1
-                if is_block_size_index(ival):
-                    if out_dim == logical_axis:
-                        return None
-                    out_dim += 1
-            elif isinstance(ival, int):
-                in_dim += 1
-            elif isinstance(ival, torch.Tensor):
-                in_dim += 1
-                if out_dim <= logical_axis < out_dim + ival.ndim:
-                    return None
-                out_dim += ival.ndim
-            else:
-                return None
-        else:
-            return None
-    return None
+    # Index expressions can consume and produce different numbers of axes.
+    # Only a slice (not a tensor index or an inserted axis) can be split.
+    if any(isinstance(k, torch.fx.Node) and "val" not in k.meta for k in index):
+        return None
+    positions = value_dim_positions(index)
+    if not -len(positions) <= logical_axis < len(positions):
+        return None
+    pos = positions[logical_axis]
+    idx = index[pos]
+    if not isinstance(idx, slice) or idx.step not in (None, 1):
+        return None
+    dim = indexed_dims(tensor.ndim, index)[pos]
+    if dim is None or dim >= tensor.ndim:
+        return None
+    start_base = 0 if idx.start is None else idx.start
+    if not isinstance(start_base, int) or start_base < 0:
+        return None
+    dim_size = tensor.size(dim)
+    stop_bound = concrete_int(env, dim_size) if idx.stop is None else idx.stop
+    if not isinstance(stop_bound, int) or stop_bound - start_base != full_d:
+        return None
+    if concrete_int(env, compute_slice_size(idx, dim_size)) != full_d:
+        return None
+    return pos, start_base
 
 
-def can_slice_node(
+_SliceKey = tuple[torch.fx.Node, int]
+
+
+@dataclasses.dataclass(frozen=True)
+class _SliceStep:
+    key: _SliceKey
+    inputs: tuple[tuple[int, _SliceKey], ...] = ()
+    load_slice: tuple[int, int] | None = None
+    substitute: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class SlicePlan:
+    """Steps in dependency order, valid only for the FX graph being matched."""
+
+    steps: tuple[_SliceStep, ...]
+
+    @property
+    def root(self) -> torch.fx.Node:
+        return self.steps[-1].key[0]
+
+    @property
+    def axis(self) -> int:
+        return self.steps[-1].key[1]
+
+    @property
+    def loads(self) -> tuple[torch.fx.Node, ...]:
+        return tuple(step.key[0] for step in self.steps if step.load_slice is not None)
+
+    @property
+    def substitutions(self) -> frozenset[torch.fx.Node]:
+        return frozenset(step.key[0] for step in self.steps if step.substitute)
+
+    @property
+    def elementwise_region(self) -> set[torch.fx.Node]:
+        """Include boundary nodes, but not their inputs or substituted values."""
+        pending = {self.steps[-1].key}
+        region: set[torch.fx.Node] = set()
+        for step in reversed(self.steps):
+            if step.key not in pending or step.substitute:
+                continue
+            node = step.key[0]
+            region.add(node)
+            if is_sliceable_elementwise(node):
+                pending.update(key for _, key in step.inputs)
+        return region
+
+    def emit(
+        self,
+        env: CompileEnvironment,
+        start: int,
+        stop: int,
+        rdim: BlockSizeInfo,
+        sliced_map: Mapping[torch.fx.Node, torch.fx.Node],
+        cache: dict[_SliceKey, torch.fx.Node],
+    ) -> torch.fx.Node:
+        """Emit one piece, sharing clones only within the same piece and insertion site."""
+        for step in self.steps:
+            node, axis = step.key
+            if step.substitute:
+                cache[step.key] = sliced_map[node]
+                continue
+            if step.key in cache:
+                continue
+            args: list[object] = list(node.args)
+            for pos, key in step.inputs:
+                args[pos] = cache[key]
+            if step.load_slice is not None:
+                pos, base = step.load_slice
+                index = list(cast("Sequence[object]", node.args[1]))
+                index[pos] = slice(base + start, base + stop)
+                args[1] = index
+            elif node.target is creation_ops.full:
+                shape = list(cast("Sequence[object]", node.args[0]))
+                shape[axis] = stop - start
+                args[0] = shape
+            clone = call_fx_function(
+                node.graph, node.target, tuple(args), dict(node.kwargs)
+            )
+            val = node_tensor_val(node)
+            assert val is not None
+            clone.meta = copy_node_meta(
+                node, replace_shape_dim(env, val, axis, rdim.var)
+            )
+            if step.load_slice is not None:
+                clone.meta[SLICE_RDIM_BLOCK_IDS_META] = {
+                    **node.meta.get(SLICE_RDIM_BLOCK_IDS_META, {}),
+                    step.load_slice[0]: rdim.block_id,
+                }
+            cache[step.key] = clone
+        return cache[self.steps[-1].key]
+
+
+def analyze_slice(
     env: CompileEnvironment,
-    node: torch.fx.Node,
+    root: torch.fx.Node,
     axis: int,
     full_d: int,
-    already_sliced: Collection[torch.fx.Node],
-    memo: dict[tuple[torch.fx.Node, int], bool] | None = None,
+    already_sliced: Collection[torch.fx.Node] = (),
     *,
     sliced_axis: int | None = None,
-) -> bool:
-    """Return True if ``node``'s 2D cone can be sliced along ``axis``.
+    pointwise_until: object | None = None,
+) -> SlicePlan | None:
+    """Plan a 2D slice without changing the graph or crossing pre-sliced inputs.
 
-    Nodes in ``already_sliced`` are assumed to be sliced along ``sliced_axis``
-    (which defaults to the initial ``axis`` of the top-level call and is
-    preserved across 2D transposes so ``s.T`` on a square ``[D, D]`` ``s``
-    does not falsely match).
+    With ``pointwise_until``, also substitute nodes of that target and only
+    accept pointwise steps leading to the substitutions.
     """
     if sliced_axis is None:
         sliced_axis = axis
-    if memo is None:
-        memo = {}
-    key = (node, axis)
-    if key in memo:
-        return memo[key]
-    memo[key] = False  # cycle guard
 
-    if node in already_sliced:
-        ok = axis == sliced_axis
-        memo[key] = ok
-        return ok
-
-    val = node_tensor_val(node)
-    if val is None or val.ndim != 2:
-        return False
-    if concrete_int(env, val.size(axis)) != full_d:
-        return False
-
-    if node.op != "call_function":
-        return False
-
-    target = node.target
-    if target is memory_ops.load:
-        tensor_node = node.args[0]
-        index = node.args[1]
-        extra_mask = node.args[2] if len(node.args) > 2 else None
-        if extra_mask is not None and not is_broadcast_invariant_along(
-            env, extra_mask, axis
+    def plan_step(key: _SliceKey) -> _SliceStep | None:
+        node, dim = key
+        if node in already_sliced or (
+            pointwise_until is not None and node.target is pointwise_until
         ):
-            return False
-        tval = node_tensor_val(tensor_node)
-        if tval is None or not isinstance(index, (list, tuple)):
-            return False
-        ok = (
-            map_logical_axis_to_subscript_slice(env, tval, index, axis, full_d)
-            is not None
-        )
-        memo[key] = ok
-        return ok
-
-    if is_transpose_2d(node):
-        src = node.args[0]
-        ok = isinstance(src, torch.fx.Node) and can_slice_node(
-            env, src, 1 - axis, full_d, already_sliced, memo, sliced_axis=sliced_axis
-        )
-        memo[key] = ok
-        return ok
-
-    if target is creation_ops.full:
-        shape_arg = node.args[0]
-        if not isinstance(shape_arg, (list, tuple)) or len(shape_arg) != 2:
-            return False
-        fill_val = node.args[1]
+            # A transpose can change the requested axis even for a square tensor.
+            if dim != sliced_axis:
+                return None
+            return _SliceStep(key, substitute=True)
+        val = node_tensor_val(node)
         if (
-            isinstance(fill_val, torch.fx.Node)
-            and node_tensor_val(fill_val) is not None
+            node.op != "call_function"
+            or val is None
+            or val.ndim != 2
+            or concrete_int(env, val.size(dim)) != full_d
         ):
-            return False
-        memo[key] = True
-        return True
+            return None
 
-    if target is _tracing_ops._new_var:
-        src = node.args[0]
-        ok = isinstance(src, torch.fx.Node) and can_slice_node(
-            env, src, axis, full_d, already_sliced, memo, sliced_axis=sliced_axis
-        )
-        memo[key] = ok
-        return ok
-
-    if is_sliceable_elementwise(node):
-        if any(
-            isinstance(v, torch.fx.Node)
-            and (v in already_sliced or not is_broadcast_invariant_along(env, v, axis))
-            for v in node.kwargs.values()
-        ):
-            return False
-        for arg in node.args:
-            if isinstance(arg, torch.fx.Node) and arg in already_sliced:
-                if axis != sliced_axis:
-                    return False
-                continue
-            if is_broadcast_invariant_along(env, arg, axis):
-                continue
-            if not isinstance(arg, torch.fx.Node) or not can_slice_node(
-                env, arg, axis, full_d, already_sliced, memo, sliced_axis=sliced_axis
+        inputs: list[tuple[int, _SliceKey]] = []
+        load_slice = None
+        if pointwise_until is not None and not is_sliceable_elementwise(node):
+            return None
+        if node.target is memory_ops.load:
+            tensor = node_tensor_val(node.args[0])
+            index = node.args[1]
+            mask = node.args[2] if len(node.args) > 2 else None
+            if (
+                tensor is None
+                or not isinstance(index, (list, tuple))
+                or not is_broadcast_invariant_along(env, mask, dim)
             ):
-                return False
-        memo[key] = True
-        return True
+                return None
+            load_slice = map_logical_axis_to_subscript_slice(
+                env, tensor, index, dim, full_d
+            )
+            if load_slice is None:
+                return None
+        elif node.target is creation_ops.full:
+            shape, fill = node.args[:2]
+            if (
+                not isinstance(shape, (list, tuple))
+                or len(shape) != 2
+                or node_tensor_val(fill) is not None
+            ):
+                return None
+        elif node.target is _tracing_ops._new_var or is_transpose_2d(node):
+            src = node.args[0]
+            src_dim = dim if node.target is _tracing_ops._new_var else 1 - dim
+            if not isinstance(src, torch.fx.Node):
+                return None
+            inputs.append((0, (src, src_dim)))
+        elif is_sliceable_elementwise(node):
+            if any(
+                isinstance(v, torch.fx.Node)
+                and (
+                    v in already_sliced or not is_broadcast_invariant_along(env, v, dim)
+                )
+                for v in node.kwargs.values()
+            ):
+                return None
+            for pos, arg in enumerate(node.args):
+                if not isinstance(arg, torch.fx.Node):
+                    continue
+                if arg not in already_sliced and is_broadcast_invariant_along(
+                    env, arg, dim
+                ):
+                    continue
+                inputs.append((pos, (arg, dim)))
+        else:
+            return None
+        return _SliceStep(key, tuple(inputs), load_slice)
 
-    return False
+    # Postorder without Python recursion: finish each step only after its
+    # inputs. A shared input can be requested on more than one axis.
+    steps: dict[_SliceKey, _SliceStep] = {}
+    visiting: set[_SliceKey] = set()
+    pending: list[_SliceKey | _SliceStep] = [(root, axis)]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, _SliceStep):
+            visiting.remove(item.key)
+            steps[item.key] = item
+            continue
+        if item in steps:
+            continue
+        if item in visiting:
+            return None
+        step = plan_step(item)
+        if step is None:
+            return None
+        visiting.add(item)
+        pending.append(step)
+        pending.extend(key for _, key in reversed(step.inputs))
+    return SlicePlan(tuple(steps.values()))
 
 
 def can_slice_elementwise_step(
@@ -539,193 +592,68 @@ def can_slice_elementwise_step(
     *,
     sliced_axis: int | None = None,
 ) -> bool:
-    """Return True if ``node`` is a 2D elementwise user sliceable along ``axis``
-    given ``already_sliced`` upstream nodes (sliced along ``sliced_axis``).
-    """
-    if sliced_axis is None:
-        sliced_axis = axis
-    if not is_sliceable_elementwise(node):
-        return False
-    uval = node_tensor_val(node)
-    if uval is None or uval.ndim != 2 or concrete_int(env, uval.size(axis)) != full_d:
-        return False
-    if any(
-        isinstance(v, torch.fx.Node)
-        and (v in already_sliced or not is_broadcast_invariant_along(env, v, axis))
-        for v in node.kwargs.values()
-    ):
-        return False
-    for arg in node.args:
-        if arg in already_sliced:
-            if axis != sliced_axis:
-                return False
-            continue
-        if is_broadcast_invariant_along(env, arg, axis):
-            continue
-        if not isinstance(arg, torch.fx.Node) or not can_slice_node(
-            env, arg, axis, full_d, already_sliced, sliced_axis=sliced_axis
-        ):
-            return False
-    return True
-
-
-def clone_sliced_node(
-    env: CompileEnvironment,
-    graph: torch.fx.Graph,
-    node: torch.fx.Node,
-    axis: int,
-    full_d: int,
-    start: int,
-    stop: int,
-    rdim: BlockSizeInfo,
-    sliced_map: Mapping[torch.fx.Node, torch.fx.Node],
-    cache: dict[tuple[torch.fx.Node, int], torch.fx.Node],
-    slot_overrides: Mapping[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]]
-    | None = None,
-    *,
-    sliced_axis: int | None = None,
-) -> torch.fx.Node:
-    """Clone ``node``'s cone for ``[start:stop]`` along ``axis``."""
-    if sliced_axis is None:
-        sliced_axis = axis
-    key = (node, axis)
-    if key in cache:
-        return cache[key]
-    if node in sliced_map:
-        assert axis == sliced_axis, (
-            f"Pre-sliced node {node} was sliced along axis {sliced_axis}, "
-            f"cannot substitute along axis {axis}"
+    return (
+        is_sliceable_elementwise(node)
+        and analyze_slice(
+            env, node, axis, full_d, already_sliced, sliced_axis=sliced_axis
         )
-        cache[key] = sliced_map[node]
-        return sliced_map[node]
+        is not None
+    )
 
-    val = node_tensor_val(node)
-    assert val is not None and val.ndim == 2
-    target = node.target
 
-    if target is memory_ops.load:
-        tensor_node = node.args[0]
-        index = list(cast("Sequence[object]", node.args[1]))
-        tval = node_tensor_val(tensor_node)
-        assert tval is not None
-        mapped = map_logical_axis_to_subscript_slice(env, tval, index, axis, full_d)
-        assert mapped is not None
-        pos, start_base = mapped
-        index[pos] = slice(start_base + start, start_base + stop, None)
-        new_args = (tensor_node, index, *node.args[2:])
-        new_node = call_fx_function(graph, target, new_args, dict(node.kwargs))
-        new_node.meta = copy_node_meta(
-            node, replace_shape_dim(env, val, axis, rdim.var)
+@dataclasses.dataclass(frozen=True)
+class StorePlan:
+    node: torch.fx.Node
+    value: SlicePlan
+    slice_pos: int
+    start_base: int
+
+    def emit_pieces(
+        self,
+        env: CompileEnvironment,
+        rdim: BlockSizeInfo,
+        pieces: Iterable[tuple[int, int, Mapping[torch.fx.Node, torch.fx.Node]]],
+    ) -> None:
+        # The destination may overlap inputs of a later piece. Preserve
+        # the original store's read-before-write ordering across all pieces.
+        values = [
+            (start, stop, self.value.emit(env, start, stop, rdim, state, {}))
+            for start, stop, state in pieces
+        ]
+        for start, stop, value in values:
+            self.emit(start, stop, rdim, value)
+
+    def emit(
+        self,
+        start: int,
+        stop: int,
+        rdim: BlockSizeInfo,
+        value: torch.fx.Node,
+        *,
+        tensor_override: torch.fx.Node | None = None,
+    ) -> torch.fx.Node:
+        index = list(cast("Sequence[object]", self.node.args[1]))
+        index[self.slice_pos] = slice(self.start_base + start, self.start_base + stop)
+        tensor = tensor_override if tensor_override is not None else self.node.args[0]
+        store = call_fx_function(
+            self.node.graph, memory_ops.store, (tensor, index, value, None)
         )
-        new_node.meta[SLICE_RDIM_BLOCK_IDS_META] = {
-            **node.meta.get(SLICE_RDIM_BLOCK_IDS_META, {}),
-            pos: rdim.block_id,
+        store.meta = copy_node_meta(self.node, None)
+        store.meta[SLICE_RDIM_BLOCK_IDS_META] = {
+            **self.node.meta.get(SLICE_RDIM_BLOCK_IDS_META, {}),
+            self.slice_pos: rdim.block_id,
         }
-        if slot_overrides is not None and node in slot_overrides:
-            new_node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = slot_overrides[node]
-        cache[key] = new_node
-        return new_node
-
-    if is_transpose_2d(node):
-        src = cast("torch.fx.Node", node.args[0])
-        sliced_src = clone_sliced_node(
-            env,
-            graph,
-            src,
-            1 - axis,
-            full_d,
-            start,
-            stop,
-            rdim,
-            sliced_map,
-            cache,
-            slot_overrides,
-            sliced_axis=sliced_axis,
-        )
-        new_args = (sliced_src, *node.args[1:])
-        new_node = call_fx_function(graph, target, new_args, dict(node.kwargs))
-        new_node.meta = copy_node_meta(
-            node, replace_shape_dim(env, val, axis, rdim.var)
-        )
-        cache[key] = new_node
-        return new_node
-
-    if target is creation_ops.full:
-        shape_arg = list(cast("Sequence[object]", node.args[0]))
-        shape_arg[axis] = stop - start
-        new_args = (shape_arg, *node.args[1:])
-        new_node = call_fx_function(graph, target, new_args, dict(node.kwargs))
-        new_node.meta = copy_node_meta(
-            node, replace_shape_dim(env, val, axis, rdim.var)
-        )
-        cache[key] = new_node
-        return new_node
-
-    if target is _tracing_ops._new_var:
-        src = cast("torch.fx.Node", node.args[0])
-        sliced_src = clone_sliced_node(
-            env,
-            graph,
-            src,
-            axis,
-            full_d,
-            start,
-            stop,
-            rdim,
-            sliced_map,
-            cache,
-            slot_overrides,
-            sliced_axis=sliced_axis,
-        )
-        new_node = call_fx_function(graph, target, (sliced_src,), dict(node.kwargs))
-        new_node.meta = copy_node_meta(
-            node, replace_shape_dim(env, val, axis, rdim.var)
-        )
-        cache[key] = new_node
-        return new_node
-
-    assert is_sliceable_elementwise(node), f"Unexpected target in slice clone: {target}"
-    new_args_list: list[object] = []
-    for arg in node.args:
-        if isinstance(arg, torch.fx.Node) and arg in sliced_map:
-            assert axis == sliced_axis, (
-                f"Pre-sliced node {arg} was sliced along axis {sliced_axis}, "
-                f"cannot substitute along axis {axis}"
-            )
-            new_args_list.append(sliced_map[arg])
-        elif is_broadcast_invariant_along(env, arg, axis):
-            new_args_list.append(arg)
-        else:
-            assert isinstance(arg, torch.fx.Node)
-            new_args_list.append(
-                clone_sliced_node(
-                    env,
-                    graph,
-                    arg,
-                    axis,
-                    full_d,
-                    start,
-                    stop,
-                    rdim,
-                    sliced_map,
-                    cache,
-                    slot_overrides,
-                    sliced_axis=sliced_axis,
-                )
-            )
-    new_node = call_fx_function(graph, target, tuple(new_args_list), dict(node.kwargs))
-    new_node.meta = copy_node_meta(node, replace_shape_dim(env, val, axis, rdim.var))
-    cache[key] = new_node
-    return new_node
+        return store
 
 
-def can_slice_store(
+def analyze_store(
     env: CompileEnvironment,
     store_node: torch.fx.Node,
     axis: int,
     full_d: int,
-) -> tuple[int, int] | None:
-    """Return ``(subscript_pos, start_base)`` if ``store_node`` can be sliced along ``axis``."""
+    already_sliced: Collection[torch.fx.Node] = (),
+) -> StorePlan | None:
+    """Plan both the sliced value and its destination subscript."""
     if store_node.op != "call_function" or store_node.target is not memory_ops.store:
         return None
     if len(store_node.args) < 3:
@@ -735,9 +663,11 @@ def can_slice_store(
         return None
     tval = node_tensor_val(store_node.args[0])
     index = store_node.args[1]
-    val = node_tensor_val(store_node.args[2])
+    source = store_node.args[2]
+    val = node_tensor_val(source)
     if (
         tval is None
+        or not isinstance(source, torch.fx.Node)
         or val is None
         or val.ndim != 2
         or not isinstance(index, (list, tuple))
@@ -745,40 +675,14 @@ def can_slice_store(
         return None
     if concrete_int(env, val.size(axis)) != full_d:
         return None
-    return map_logical_axis_to_subscript_slice(env, tval, index, axis, full_d)
-
-
-def emit_sliced_store(
-    graph: torch.fx.Graph,
-    store_node: torch.fx.Node,
-    pos: int,
-    start_base: int,
-    start: int,
-    stop: int,
-    sliced_val: torch.fx.Node,
-    rdim: BlockSizeInfo,
-    *,
-    tensor_override: torch.fx.Node | None = None,
-    slot_overrides: Mapping[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]]
-    | None = None,
-) -> torch.fx.Node:
-    """Emit a ``[start:stop]`` slice of ``store_node`` preserving its config slots."""
-    index = list(cast("Sequence[object]", store_node.args[1]))
-    index[pos] = slice(start_base + start, start_base + stop, None)
-    tensor_node = tensor_override if tensor_override is not None else store_node.args[0]
-    new_node = call_fx_function(
-        graph,
-        memory_ops.store,
-        (tensor_node, index, sliced_val, None),
+    # Stores broadcast the value against the trailing destination axes.
+    dest = map_logical_axis_to_subscript_slice(
+        env, tval, index, axis - val.ndim, full_d
     )
-    new_node.meta = copy_node_meta(store_node, None)
-    new_node.meta[SLICE_RDIM_BLOCK_IDS_META] = {
-        **store_node.meta.get(SLICE_RDIM_BLOCK_IDS_META, {}),
-        pos: rdim.block_id,
-    }
-    if slot_overrides is not None and store_node in slot_overrides:
-        new_node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = slot_overrides[store_node]
-    return new_node
+    if dest is None:
+        return None
+    value = analyze_slice(env, source, axis, full_d, already_sliced)
+    return StorePlan(store_node, value, *dest) if value is not None else None
 
 
 def consumer_dot_supports_subtile_accum(consumer_dot: torch.fx.Node) -> bool:
@@ -902,52 +806,6 @@ def has_intervening_impure_ops(
         ):
             return True
     return True
-
-
-def collect_cloned_loads(
-    env: CompileEnvironment,
-    root: torch.fx.Node,
-    axis: int,
-    stop_nodes: Collection[torch.fx.Node],
-    *,
-    sliced_axis: int | None = None,
-) -> list[torch.fx.Node]:
-    """Collect all ``memory_ops.load`` nodes that :func:`clone_sliced_node` will
-    clone when slicing ``root`` along ``axis`` with ``stop_nodes`` replaced.
-    """
-    if sliced_axis is None:
-        sliced_axis = axis
-    loads: list[torch.fx.Node] = []
-    seen: set[tuple[torch.fx.Node, int]] = set()
-    stack: list[tuple[torch.fx.Node, int]] = [(root, axis)]
-    while stack:
-        cur, cur_axis = stack.pop()
-        key = (cur, cur_axis)
-        if key in seen or (cur in stop_nodes and cur_axis == sliced_axis):
-            continue
-        seen.add(key)
-        if cur.op != "call_function":
-            continue
-        if cur.target is memory_ops.load:
-            loads.append(cur)
-        elif is_transpose_2d(cur):
-            src = cur.args[0]
-            if isinstance(src, torch.fx.Node):
-                stack.append((src, 1 - cur_axis))
-        elif cur.target is _tracing_ops._new_var:
-            src = cur.args[0]
-            if isinstance(src, torch.fx.Node):
-                stack.append((src, cur_axis))
-        elif cur.target is creation_ops.full:
-            continue
-        elif is_sliceable_elementwise(cur):
-            for arg in cur.args:
-                if isinstance(arg, torch.fx.Node) and (
-                    arg in stop_nodes
-                    or not is_broadcast_invariant_along(env, arg, cur_axis)
-                ):
-                    stack.append((arg, cur_axis))
-    return loads
 
 
 def loads_safe_to_relocate_to(
