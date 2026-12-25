@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 import torch
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
@@ -209,10 +210,12 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
     the stores on that proof.  It is a proof over the fake tensors the
     kernel is compiled against, which have one storage per argument: a
     caller passing one tensor (or two views of one buffer) under two names
-    is only visible at launch, where the guard refuses it.
+    is only visible at launch. For views with holes the guard can check
+    the bytes within the span if the launch matches the baked layout.
     """
     names: list[str] = []
     stored: list[bool] = []
+    views = {}
     for access in program.accesses:
         name = df.tensor_arg(access.fake, prefer_name=access.name).name
         is_store = _is_call(access.node, memory_ops.store)
@@ -222,6 +225,11 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
             continue
         names.append(name)
         stored.append(is_store)
+        shape = tuple(access.fake.shape)
+        if all(
+            isinstance(n, int) for n in shape
+        ) and not is_non_overlapping_and_dense_or_false(access.fake):
+            views[name] = (shape, access.strides, access.dtype.itemsize)
     for fake, prefer in program.side_tensors:
         # (The index tables and the scalar reductions' inputs are read
         # ahead of the stores as well.)
@@ -229,7 +237,14 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
         if name not in names:
             names.append(name)
             stored.append(False)
-    return {"kind": ALIAS_KIND, "tensor_names": names, "stored": stored}
+    plan: dict[str, object] = {
+        "kind": ALIAS_KIND,
+        "tensor_names": names,
+        "stored": stored,
+    }
+    if views:
+        plan["strided_views"] = views
+    return plan
 
 
 class WarpMmaDagEmitter(MmaDagEmitterBase):

@@ -90,6 +90,7 @@ from .cp_async_operand import Tcgen05CpAsyncALayout
 from .cp_async_operand import Tcgen05CpAsyncAPlan
 from .cp_async_operand import tcgen05_cp_async_a_operand_layout
 from .cute_epilogue import _ZERO_ARG_TARGETS
+from .cute_epilogue import TCGEN05_STORE_DTYPES
 from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
 from .cute_epilogue import find_tcgen05_grouped_tail_epilogue_for_mma
 from .cute_reshape import thread_moving_split
@@ -9251,6 +9252,10 @@ class _CuteMmaNode(_CuteMmaTarget):
     output_store_analysis: _MmaOutputStoreAnalysis | None
     explicit_epi_tile_compatible: bool
     output_column_major: bool
+    # A store that no analysis describes but the emitter writes: of the
+    # accumulator's own tile without a common TMA major, e.g. out[:, ::2],
+    # or the masked store of a grouped tail.
+    direct_stores_only: bool = False
     requires_fragment_epilogue: bool = False
     # The accumulation chains of the members loop this MMA belongs to
     # (``_mma_member_chains``), ``()`` for a loop of one chain.
@@ -9925,6 +9930,7 @@ def analyze_cute_mma_node(
     output_store_analysis = (
         cached if isinstance(cached, _MmaOutputStoreAnalysis) else None
     )
+    direct_stores_only = False
     needs_output_store_analysis = operands.has_leading_passthrough or (
         operands.lhs.source_to_logical_order is not None
         and operands.rhs.source_to_logical_order is not None
@@ -10029,12 +10035,14 @@ def analyze_cute_mma_node(
                             graphs=device_ir.graphs,
                         )
             else:
-                output_store_analysis = _analyze_mma_output_stores(
+                stores = _analyze_mma_output_stores(
                     node,
                     operands,
                     graphs=device_ir.graphs,
                     shifted_loops=bool(device_ir.noncanonical_task_origin_block_ids),
                 )
+                direct_stores_only = stores == "direct"
+                output_store_analysis = None if stores == "direct" else stores
             node.meta[_MMA_OUTPUT_STORE_ANALYSIS_META_KEY] = output_store_analysis
         if (
             needs_output_store_analysis
@@ -10081,6 +10089,7 @@ def analyze_cute_mma_node(
         chained_addmm=target.chained_addmm,
         operands=operands,
         output_store_analysis=output_store_analysis,
+        direct_stores_only=direct_stores_only,
         explicit_epi_tile_compatible=(
             operands.lhs_tma_major_supported
             and operands.rhs.matrix_major in ("row", "col")
@@ -17427,14 +17436,6 @@ def _trace_mma_to_store_dtypes(
         fake = tensor_node.meta.get("val")
         if not isinstance(fake, torch.Tensor):
             return None
-        if fake.dtype is torch.bool:
-            val_node = store.args[2] if len(store.args) > 2 else None
-            if not (
-                isinstance(val_node, Node)
-                and val_node.op == "call_function"
-                and val_node.target is torch.ops.prims.convert_element_type.default
-            ):
-                return None
         discovered.add(fake.dtype)
     return frozenset(discovered)
 
@@ -17867,7 +17868,7 @@ def _analyze_mma_output_stores(
     *,
     graphs: list[GraphInfo],
     shifted_loops: bool,
-) -> _MmaOutputStoreAnalysis | None:
+) -> _MmaOutputStoreAnalysis | Literal["direct"] | None:
     from ..compile_environment import CompileEnvironment
 
     env = CompileEnvironment.current()
@@ -17983,6 +17984,7 @@ def _analyze_mma_output_stores(
     off_its_begin = off_its_begin or _stores_a_batch_off_its_begin(
         analysis, [store for store, _chain in analyzed_stores]
     )
+    direct_only = False
     explicit_epi_tile_compatible = True
     output_column_major: bool | None = None
     store_transposed_flag: bool | None = None
@@ -18019,23 +18021,29 @@ def _analyze_mma_output_stores(
         # subscript form, a mask, several stores) is the planner's to judge.
         # A refused hierarchical layout or store major below is a fact about
         # the destination, which keeps the generic store lowering.
-        if not isinstance(tensor_fake, torch.Tensor) or tensor_fake.dtype not in (
-            *_MMA_SUPPORTED_DTYPES,
-            torch.bool,
+        if (
+            not isinstance(tensor_fake, torch.Tensor)
+            or tensor_fake.dtype not in TCGEN05_STORE_DTYPES
         ):
             return fragment_epilogue()
-        if tensor_fake.dtype is torch.bool:
-            val_node = store.args[2] if len(store.args) > 2 else None
-            if not (
-                isinstance(val_node, Node)
-                and val_node.op == "call_function"
-                and val_node.target is torch.ops.prims.convert_element_type.default
-            ):
-                return fragment_epilogue()
         subscripts = store.args[1] if len(store.args) > 1 else None
         if not isinstance(subscripts, (list, tuple)):
             return fragment_epilogue()
         if len(store.args) > 3 and store.args[3] is not None:
+            # A grouped tail can store where(valid, acc, out[m, n])
+            # as a masked store. Ask the grouped emitter's matcher before
+            # treating the mask as an ordinary per-element predicate.
+            safe = analysis.rhs.rhs_safe_group
+            if safe is not None and analysis.rhs.rhs_group_index is not None:
+                tail = find_tcgen05_grouped_tail_epilogue_for_mma(
+                    mma_node,
+                    graphs,
+                    safe_group_node=safe.safe_group,
+                    safe_group_layout_load_node=safe.group_load,
+                )
+                if tail is not None and tail.store_node is store:
+                    direct_only = True
+                    continue
             return fragment_epilogue()
         expected_out_block_ids = (
             (
@@ -18099,12 +18107,19 @@ def _analyze_mma_output_stores(
             else "row"
         )
         if store_major is None:
-            return None
+            direct_only = True
+            continue
         store_column_major = store_major == "col"
         if output_column_major is None:
             output_column_major = store_column_major
         elif output_column_major != store_column_major:
-            return None
+            direct_only = True
+    if direct_only:
+        # Keep checking every chain before admitting just the direct
+        # stores. out[m, n] together with out2[p, m, n] needs the lane
+        # indices for the second store even when the first has no major.
+        # A transposed store needs its reversal recorded in the plan.
+        return None if store_transposed_flag else "direct"
     if radix_store is not None:
         assert radix_layout is not None
         accept_radix_store_layout(radix_store, radix_layout)
@@ -20506,6 +20521,17 @@ class Tcgen05PipelinePlan:
         )
 
     @property
+    def tmem_load_dtype(self) -> str:
+        # get_tmem_load_op(..., Float64, Float32, ...) is invalid.
+        # Widen the loaded fragment in registers before staging the store.
+        if (
+            self.epi_elem_dtype is not None
+            and self.epi_elem_dtype.itemsize > torch.float32.itemsize
+        ):
+            return self.acc_dtype_str
+        return self.epi_elem_dtype_str
+
+    @property
     def tcgen05_subtile_count(self) -> int:
         """UMMA subtiles per work tile (M- or N-paired: 2; else 1), each with
         its own TMEM accumulator stage."""
@@ -22367,15 +22393,14 @@ def plan_tcgen05_pipeline(
     # `BackendUnsupported` if the runtime D-tensor is wider than the matmul
     # plan's assumption.
     epi_elem_dtype: torch.dtype | None = None
-    _epi_dtype_map = {**_dtype_map, torch.bool: "cutlass.Uint8"}
     if fx_node is not None:
         epi_elem_dtype = _tcgen05_epilogue_tile_dtype(
             _trace_mma_to_store_dtypes(fx_node, cg.codegen_graphs),
             input_dtype,
-            _epi_dtype_map,
+            TCGEN05_STORE_DTYPES,
         )
     epi_elem_dtype_str = (
-        _epi_dtype_map[epi_elem_dtype]
+        TCGEN05_STORE_DTYPES[epi_elem_dtype]
         if epi_elem_dtype is not None
         else input_dtype_str
     )
@@ -32698,7 +32723,7 @@ def _emit_mma_pipeline(
             explicit_epi_tile_n=tcgen05_explicit_epi_tile_n,
             nm_explicit_store_wave=nm_explicit_store_wave and plan.row_profile is None,
             tmem_load_output_dtype_str=(
-                plan.epi_elem_dtype_str
+                plan.tmem_load_dtype
                 if plan.output_column_major
                 and plan.tcgen05_is_two_cta
                 and not plan.tcgen05_nm_orientation
@@ -34679,12 +34704,7 @@ def _emit_mma_pipeline(
         and tcgen05_matmul_plan is not None
         and tcgen05_matmul_plan.one_shot_role_scheduler
     )
-    epi_elem_bytes = {
-        "cutlass.Float8E4M3FN": 1,
-        "cutlass.Float16": 2,
-        "cutlass.BFloat16": 2,
-        "cutlass.Float32": 4,
-    }.get(plan.epi_elem_dtype_str, 4)
+    epi_elem_bytes = (plan.epi_elem_dtype or plan.input_dtype).itemsize
     input_elem_bytes = plan.lhs_operand.source_fake.dtype.itemsize
     tcgen05_last_tile_staging = (
         (tcgen05_last_tile_staging_shape or tcgen05_one_shot_single_c_staging)
@@ -40566,7 +40586,7 @@ def _emit_mma_pipeline(
                     bk=plan.bk,
                     epi_threads=32 * tcgen05_epi_warps_per_group_value,
                     c_layout="cutlass.utils.layout.LayoutEnum.ROW_MAJOR",
-                    c_dtype=plan.epi_elem_dtype_str,
+                    c_dtype=plan.tmem_load_dtype,
                     barrier_id=TCGEN05_SPLIT_K_BARRIER_ID,
                     workspace=tcgen05_split_k_workspace,
                     idx=tcgen05_split_k_idx,

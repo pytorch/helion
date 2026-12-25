@@ -1405,6 +1405,17 @@ def _codegen_cute_store_tcgen05_tile(
     def _cast_to_target(expr: str) -> str:
         if d_is_bool_storage and not d_bool_source_is_boolean:
             return f"(({expr}).to(cutlass.Float32) != 0.0).to({target_dtype})"
+        # Narrow an integer word to preserve wrapping, e.g. 128.0 -> -128
+        # in int8. A direct floating-to-i8 conversion is out of range.
+        if (
+            not tensor.dtype.is_floating_point
+            and not d_is_bool_storage
+            and tensor.dtype.itemsize < torch.int32.itemsize
+        ):
+            # PyTorch converts a float to an unsigned byte through
+            # int64, e.g. (2**32 + 512.).to(uint8) is in range of int64.
+            word = "cutlass.Int32" if tensor.dtype.is_signed else "cutlass.Int64"
+            return f"({expr}).to({word}).to({target_dtype})"
         return f"({expr}).to({target_dtype})"
 
     # Every store of the accumulator walks the matmul plan's subtiles
@@ -5686,6 +5697,13 @@ def _codegen_cute_store_tcgen05_tile(
             f"({coord}[1] // {vector}) * {vector} + {vector} > {n_size}"
         )
 
+    # get_tmem_load_op rejects a wider destination than the accumulator.
+    # For acc.double() load the FP32 fragment, then use the original
+    # FP64 descriptor for the register-to-shared copy and TMA store.
+    tmem_desc = kernel_desc
+    if tensor.dtype.itemsize > torch.float32.itemsize:
+        tmem_desc = f"type('Tcgen05Load', (type({kernel_desc}),), {{'c_dtype': cutlass.Float32}})()"
+
     def store_common_setup(
         gmem_tensor: str,
         *,
@@ -5698,7 +5716,15 @@ def _codegen_cute_store_tcgen05_tile(
         if rank3_mnl_tensor is None:
             rank3_mnl_tensor = d_tma_uses_rank3_mnl_tensor
         store_bm = tcgen05_tma_store_bm if tma_store else tcgen05_bm
-        store_bn = tcgen05_tma_store_bn if tma_store else tcgen05_bn
+        # Two products share a 64-column accumulator, but each output
+        # gets its own 32-column tile. local_tile(out, (128, 64), (i, j))
+        # with j = offset_n // 32 would skip alternate tiles and write
+        # past N. Use the member's width for SIMT as well as TMA stores.
+        store_bn = (
+            tcgen05_tma_store_bn
+            if tma_store or tcgen05_value.member_count > 1
+            else tcgen05_bn
+        )
         epi_tile_expr = tcgen05_store_epi_tile_expr
         static_setup = [
             (
@@ -6738,7 +6764,7 @@ def _codegen_cute_store_tcgen05_tile(
         (
             f"{tiled_copy_t2r}, {ttr_tacc_base}, {ttr_racc} = "
             "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
-            f"{kernel_desc}, {tcgen05_value.epi_tidx}, {tacc}, {tcgc_planned}, {epi_tile}, {tcgen05_lifecycle.is_two_cta!s})"
+            f"{tmem_desc}, {tcgen05_value.epi_tidx}, {tacc}, {tcgc_planned}, {epi_tile}, {tcgen05_lifecycle.is_two_cta!s})"
         ),
         f"{thr_copy_t2r} = {tiled_copy_t2r}.get_slice({tcgen05_value.epi_tidx})",
         f"{tcgc_epi} = cute.flat_divide({tcgc_planned}, {epi_tile})",
@@ -9050,7 +9076,7 @@ def _codegen_cute_store_tcgen05_tile(
             (
                 f"{tiled_copy_t2r}, {ttr_tacc_base}, {ttr_racc} = "
                 "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
-                f"{kernel_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
+                f"{tmem_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
                 f"{tcgc_planned}, {epi_tile}, {tcgen05_lifecycle.is_two_cta!s})"
             ),
             *(
@@ -9887,7 +9913,7 @@ def _codegen_cute_store_tcgen05_tile(
                 exchange = tcgen05_value.split_k_exchange.replace(
                     SPLIT_K_STORE_T2R_PARTITION,
                     "cutlass.utils.gemm.sm100.epilogue_tmem_copy_and_partition("
-                    f"{kernel_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
+                    f"{tmem_desc}, {tcgen05_aux_epi_tidx}, {tacc}, "
                     f"{SPLIT_K_SLAB_PARTITION}, {epi_tile}, "
                     f"{tcgen05_lifecycle.is_two_cta!s})",
                 )

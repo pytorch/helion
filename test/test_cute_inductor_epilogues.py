@@ -220,8 +220,10 @@ def test_where_needs_a_tensor_condition(condition: str) -> None:
     else:
         column = torch.empty((4096, 1), dtype=torch.bfloat16).expand(4096, 2048)
         bound = _column_condition_mm._bind_isolated((a, b, column, out))
-    with pytest.raises(exc.BackendUnsupported, match="non-whitelisted"):
-        bound.to_code(bound.config_spec.default_config())
+    spec = bound.config_spec
+    assert not spec.tcgen05.search_enabled
+    for config in (spec.default_config(), spec.compiler_seed_configs[0]):
+        assert "out.iterator" in bound.to_code(config)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

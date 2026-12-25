@@ -978,6 +978,20 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             mma_candidates = [
                 item for item in mma_candidates if item[3] not in interleaved_partners
             ]
+        # A tcgen05 launch drops the lane indices for the whole kernel. In
+        #     out[tile_y, tile_x] = a @ b
+        #     scaled[tile_y, tile_x] = (c @ d) * tile_x.index
+        # dropping only the second candidate would leave one product, whose
+        # tcgen05 default the second store refuses. Drop both. Check the
+        # products left after merging interleaved partners.
+        if any(
+            candidate.output_store_analysis is None
+            and not candidate.direct_stores_only
+            and candidate.dual_b is None
+            and not candidate.member_chains
+            for candidate, _, _, _ in mma_candidates
+        ):
+            mma_candidates.clear()
         gemm_body = one_gemm_body()
         if cast_candidates and not gemm_body:
             # Only the register-MMA family lowers a cast operand, and only

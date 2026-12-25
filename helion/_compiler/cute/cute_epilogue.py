@@ -29,10 +29,9 @@ classifier that produces a renderable inline expression over per-thread
   :class:`_RuntimeScalarExpr` tile-uniform scalars.
 - Position-remapping ops (``flip``, ``transpose``, ``roll``, ``gather``),
   coordinate-dependent ``index_expr`` (``mi.index``, ``ni.index``), RNG ops,
-  non-floating store destinations (``bool``, integer outputs), ``float64`` /
-  ``int64`` intermediates, and unsupported auxiliary load shapes still bail to
-  ``None`` so ``fragment_epilogue`` or the loud-failure diagnostic handles
-  them.
+  ``float64`` / ``int64`` intermediates, and unsupported auxiliary loads still
+  bail to ``None`` so ``fragment_epilogue`` or the loud-failure diagnostic
+  handles them.
 
 The classifier is intentionally side-effect-free; the splice site in
 ``_codegen_cute_store_tcgen05_tile`` is responsible for substituting the
@@ -71,6 +70,8 @@ from .cute_fx_walk import aux_tensor_load_kind
 from .cute_fx_walk import build_inner_outputs_index
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import walk_carrier_to_tcgen05_matmul
+from .dtypes import CUTLASS_POINTER_DTYPE_NAME
+from .dtypes import FP8_DTYPES
 from .dtypes import narrow_common_dtype
 from .dtypes import round_scalar
 from .gelu_tanh_approx import FAST_MATH_UNARY_OPS
@@ -79,6 +80,7 @@ from .gelu_tanh_approx import gelu_tanh_cute_template
 from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import float_literal
 from .tcgen05.pointwise_epilogue import PointwiseInputSpec
+from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
 from .tcgen05.pointwise_epilogue import lower_pointwise_to_tensorssa
 from .tcgen05.pointwise_epilogue import silu_div_step_template
 from .tcgen05_constants import Tcgen05RowvecAuxRow
@@ -128,6 +130,18 @@ _FLOAT_CAST_TYPES = {
     torch.float16: "cutlass.Float16",
     torch.bfloat16: "cutlass.BFloat16",
     torch.float32: "cutlass.Float32",
+}
+
+
+# A final cast is performed after the FP32 accumulator has been read.
+# The storage type sizes the shared-memory ring and the TMA descriptor.
+# Float64 is valid here even though the pointwise engine cannot compute
+# in it. A torch.bool destination uses a byte, not a one-bit predicate.
+TCGEN05_STORE_DTYPES = {
+    dtype: name
+    for dtype, name in CUTLASS_POINTER_DTYPE_NAME.items()
+    if dtype in (*_FLOAT_CAST_TYPES, torch.float64, torch.float8_e4m3fn)
+    or (not dtype.is_floating_point and is_tensorssa_dtype(dtype))
 }
 
 
@@ -4068,8 +4082,8 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
     integer/bool/FP8 casts — lowers through :func:`_classify_carrier_dag` and
     :mod:`tcgen05.pointwise_epilogue`. Unsupported aux load shapes (3-D
     collapsed loads, mismatched indices, leading-axis rank-1 ``bias[tile_m]``),
-    index-remapping ops, coordinate-dependent ops, non-floating store
-    destinations, and unsupported dtypes (``float64``/``int64``) return
+    index-remapping ops, coordinate-dependent ops, and unsupported
+    intermediate dtypes (``float64``/``int64``) return
     ``None`` so ``fragment_epilogue`` or the loud-failure backstop handles them.
 
     Intermediate FP16/BF16/FP32 casts remain explicit steps whose rendered value
@@ -4122,18 +4136,17 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
     if not isinstance(chain_input, torch.fx.Node):
         return None
 
-    # Reject non-floating final store destinations (e.g., bare boolean
-    # comparisons or integer outputs), except explicit floating -> torch.bool
-    # terminal casts supported by tcgen05 uint8/bool TMA store staging.
+    if value_dtype is not None and value_dtype not in TCGEN05_STORE_DTYPES:
+        return None
+    # Bool stores stage predicates as 0 or 1 and test floating values
+    # for nonzero, e.g. out[tm, tn] = x <= 0 or x.to(torch.bool).
     if value_dtype is not None and not value_dtype.is_floating_point:
-        chain_src_dtype = _node_tensor_dtype(chain_input)
-        if not (
-            value_dtype is torch.bool
-            and stripped_terminal_cast
-            and chain_src_dtype is not None
-            and chain_src_dtype.is_floating_point
-        ):
+        if value_dtype is not torch.bool and not stripped_terminal_cast:
             return None
+        if stripped_terminal_cast and value_dtype is torch.bool:
+            src = _node_tensor_dtype(chain_input)
+            if src is None or not src.is_floating_point:
+                return None
 
     if inner_outputs_by_graph_id is None:
         if state is None:
@@ -4178,19 +4191,36 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
         carrier_tile_index_nodes = store_index_nodes
 
     steps: list[_AuxiliaryTensorExprStep] = []
-    # When a trailing float cast converted a bool, integer, or FP8 TensorSSA to
-    # a different floating destination dtype, widen to Float32 first so
-    # ``store_epilogue`` always casts from Float32 to ``target_dtype``.
+    # Convert predicates and FP8 values through Float32 before the
+    # final store, including FP8 converted to a narrow integer.
     chain_input_dtype = _node_tensor_dtype(chain_input)
-    if (
-        stripped_terminal_cast
-        and chain_input_dtype is not None
-        and chain_input_dtype not in _FLOAT_CAST_TYPES
-        and chain_input_dtype is not value_dtype
+    direct_bool = value_dtype is torch.bool and not stripped_terminal_cast
+    # An integer cast to a different integer or to FP64 must not widen
+    # through FP32. int32(16777217).double() must preserve the low bit.
+    if chain_input_dtype is not None and (
+        direct_bool
+        or (
+            stripped_terminal_cast
+            and chain_input_dtype not in _FLOAT_CAST_TYPES
+            and chain_input_dtype is not value_dtype
+            and value_dtype is not None
+            and (
+                (value_dtype.is_floating_point and value_dtype is not torch.float64)
+                or chain_input_dtype is torch.bool
+                or chain_input_dtype.is_floating_point
+            )
+        )
     ):
         widen_step = (
             _BOOL_TO_FLOAT_STEP if chain_input_dtype is torch.bool else _TO_FLOAT32_STEP
         )
+        if value_dtype in FP8_DTYPES and not chain_input_dtype.is_floating_point:
+            # As in dtypes._integer_as_float32_text, keep MLIR from
+            # folding i8 -> f32 -> fp8 into a bit reinterpretation.
+            # The plus zero is exact: int8(49) goes to 48, not 0.5625.
+            widen_step = dataclasses.replace(
+                widen_step, template=f"({widen_step.template} + cutlass.Float32(0.0))"
+            )
         steps.append(
             _AuxiliaryTensorExprStep(
                 expr=_UnaryTensorExpr(

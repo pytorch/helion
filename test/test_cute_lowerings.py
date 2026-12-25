@@ -6771,7 +6771,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_residual_transposed.bind((x, y, residual)).set_config(
+            bound = cute_matmul_residual_transposed.bind((x, y, residual))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7483,7 +7487,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_colvec.bind((x, y, colvec)).set_config(
+            bound = cute_matmul_colvec.bind((x, y, colvec))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7604,7 +7612,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported),
             patch_cute_mma_support(),
         ):
-            cute_matmul_bias_strided.bind((x, y, bias)).set_config(
+            bound = cute_matmul_bias_strided.bind((x, y, bias))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7659,7 +7671,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_residual_masked.bind((x, y, residual, mask)).set_config(
+            bound = cute_matmul_residual_masked.bind((x, y, residual, mask))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -7710,7 +7726,11 @@ class TestCuteLowerings(unittest.TestCase):
             self.assertRaises(exc.BackendUnsupported) as cm,
             patch_cute_mma_support(),
         ):
-            cute_matmul_residual_3d.bind((x, y, residual3d)).set_config(
+            bound = cute_matmul_residual_3d.bind((x, y, residual3d))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
+            bound.set_config(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],
                     pid_type="persistent_interleaved",
@@ -23479,7 +23499,12 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
             ),
             patch_cute_mma_support(),
         ):
-            bound = _cute_matmul_rebound_epilogue_into_atomic.bind((x, y, residual))
+            bound = _cute_matmul_rebound_epilogue_into_atomic._bind_isolated(
+                (x, y, residual)
+            )
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
             # A flat pid: beside persistent warp roles the atomic is refused
             # before the drain runs.
             bound.to_code(_make_tcgen05_persistent_config(block_sizes=[128, 128, 32]))
@@ -23533,7 +23558,10 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
             ),
             patch_cute_mma_support(),
         ):
-            bound = _cute_matmul_transposed_accumulator_store.bind((x, y))
+            bound = _cute_matmul_transposed_accumulator_store._bind_isolated((x, y))
+            self.assertFalse(bound.config_spec.tcgen05.search_enabled)
+            # Force tcgen05 past search to exercise the emitter's diagnostic.
+            bound.config_spec.tcgen05.search_enabled = True
             bound.to_code(
                 _make_tcgen05_persistent_config(
                     block_sizes=[128, 128, 32],

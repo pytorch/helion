@@ -2295,6 +2295,46 @@ def check_max_pool_gradient_written_indices(
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
+    @needs_native_matmul
+    def test_matmul_terminal_cast(self):
+        # The second term moves values over rounding and saturation
+        # boundaries without making the FP32 dot order-dependent.
+        a = torch.zeros((257, 128), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros((128, 512), dtype=a.dtype, device=DEVICE)
+        a[:, :2] = 1
+        b[0] = torch.arange(-256, 256, device=DEVICE)
+        b[1] = 0.75
+
+        def quantize(a, b):
+            return (a @ b * 0.5).round().clamp(-128, 127).to(torch.int8)
+
+        self.compile(quantize, a, b, backend="cute", expected=quantize(a, b), tol=0)
+        for dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.float64):
+            with self.subTest(dtype=dtype):
+
+                def cast(a, b, target=dtype):
+                    return (a @ b).to(target)
+
+                # A widening final cast sees the FP32 accumulator. Integer
+                # destinations have an explicit BF16 round trip before the cast.
+                expected = None if dtype == torch.float64 else cast(a, b)
+                self.compile(cast, a, b, backend="cute", expected=expected, tol=0)
+
+    @needs_native_matmul
+    def test_matmul_boolean_store(self):
+        def fn(a, b, bias):
+            y = torch.addmm(bias, a, b).relu()
+            return y, y <= 0
+
+        a = torch.randint(-1, 2, (117, 96), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.randint(-1, 2, (96, 192), dtype=a.dtype, device=DEVICE)
+        bias = torch.randint(-1, 2, (192,), dtype=a.dtype, device=DEVICE)
+        (source,) = self.compile(
+            fn, a, b, bias, backend="cute", expected=fn(a, b, bias), tol=0
+        )
+        self.assertIn("torch.addmm(", source)
+        self.assertIn(" <= ", source)
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_reduction(self):
@@ -3038,6 +3078,31 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         first, second = self.compile(fn, a, b, c, backend="cute")
         self.assertEqual(first.count("torch.relu("), 2)
         self.assertNotIn("torch.relu(", second)
+
+    @needs_native_matmul
+    def test_stacked_matmul_outputs(self):
+        def fn(a, b, w):
+            return torch.stack([a @ w, b @ w], -1)
+
+        # Both products are exact in BF16 and store to alternating elements.
+        a = randn(512, 256).sign()
+        b = randn(512, 256).sign()
+        w = randn(256, 384).sign()
+        (source,) = self.compile(
+            fn, a, b, w, backend="cute", expected=fn(a, b, w), tol=0
+        )
+        self.assertEqual(source.count("torch.addmm("), 2)
+
+        # With a shared left operand tcgen05 stacks both products in
+        # one accumulator. Each SIMT store advances by one member tile.
+        def shared_left(x, w0, w1):
+            return torch.stack([x @ w0, x @ w1], -1)
+
+        w1 = -w
+        (source,) = self.compile(
+            shared_left, a, w, w1, backend="cute", expected=shared_left(a, w, w1), tol=0
+        )
+        self.assertEqual(source.count("torch.addmm("), 2)
 
     @needs_native_matmul
     def test_bmm_sliced_operands(self):

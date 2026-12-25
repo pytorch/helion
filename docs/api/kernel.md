@@ -118,13 +118,19 @@ it. An error that is raised ahead of this check, such as
 `helion.exc.InvalidConfig` from the validation of a config, is raised as
 before. The one
 such store that a worklist keeps is the product's into its left operand, where
-the product's load is the kernel's only load of that tensor. The comparison is
-the one that CuTe's MMA DAG kernels (the `cute_mma_dag` family) run at each
-launch. Inside a function
+the product's load is the kernel's only load of that tensor. Inside a function
 compiled by `torch.compile` the binding sees example tensors in place of the
 function's buffers, so there a launch also runs the comparison where the
 output is neither a tensor that the kernel allocates nor a copy that the
 compiled function makes of an argument for the call.
+
+CuTe MMA DAG kernels (`cute_mma_dag`) also compare byte spans. When two
+strided views match their compiled static layouts, the Python launcher can
+prove that they touch separate bytes within intersecting spans. For example,
+`torch.stack([a @ w, b @ w], -1)` can write both products into alternating
+elements of one output. If the launcher cannot prove the views disjoint, it
+raises `helion.exc.BackendUnsupported`. Standalone and C exports continue to
+reject intersecting spans.
 
 A CuTe kernel with a grouped layout, bound under static shapes with 32-bit
 row indices, can be planned from the sizes and strides of its trace. Where a

@@ -4652,7 +4652,7 @@ def _try_splice_tcgen05_unary_epilogue(
     ``torch.Tensor``, and the chain analyzer accepts the value chain
     (returning ``(chain, anchor)`` for a non-empty chain rooted at
     a tcgen05 matmul). Chains the analyzer declines (unsupported aux
-    load shapes, reductions, index remapping, non-floating store
+    load shapes, reductions, index remapping, unsupported store
     destinations, etc.) leave the analyzer returning ``None`` and the
     splice does not fire — the loud-failure backstop then catches them.
     """
@@ -4704,7 +4704,14 @@ def _try_splice_tcgen05_unary_epilogue(
     if analyzed is None:
         return None
     chain, anchor = analyzed
-    if not chain.steps:
+    # A terminal conversion alone can have a non-name scalar lowering,
+    # e.g. Uint8(Int64(acc)). The fragment cast belongs to the store even
+    # when there are no pointwise steps before it.
+    if (
+        not chain.steps
+        and unwrapped_value_node.target
+        is not torch.ops.prims.convert_element_type.default
+    ):
         return None
     if is_store_transposed and chain.auxiliary_tensor_loads:
         return None

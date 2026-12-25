@@ -41,6 +41,7 @@ from helion._testing.cute_radix_store import transposed_head_merge_bmm
 from helion._testing.cute_radix_store import transposed_store_mm
 from helion._testing.cute_radix_store import wrapped_constant_mm
 from helion.exc import BackendUnsupported
+from helion.exc import InvalidConfig
 from helion.language import memory_ops
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -213,7 +214,9 @@ def test_box_crossing_runs_and_fanout_are_refused():
     fanout = fanout_head_split_mm._bind_isolated(
         (a, b, torch.empty((a.shape[0], b.shape[1]), dtype=torch.bfloat16), out)
     )
-    with pytest.raises(BackendUnsupported, match="fused epilogues"):
+    assert not fanout.config_spec.tcgen05.search_enabled
+    fanout.to_code(fanout.config_spec.default_config())
+    with pytest.raises(InvalidConfig, match="tcgen05-enabled"):
         fanout.to_code(ONE_CTA_CONFIG)
     stores = [
         node
