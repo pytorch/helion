@@ -72,6 +72,7 @@ from ....utils import normalize_slice
 from ... import flat_gather_lane
 from ... import jam_grid_lanes
 from ... import target_facts
+from ...analysis.elementwise_kernel import computes_each_element
 from ...analysis.match_common import node_tensor
 from ...cutedsl_compat import cp_async_supported
 from ...cutedsl_compat import tcgen05_runtime_n_ptx_compatible
@@ -2362,8 +2363,14 @@ def _slice_reduction_blocks(
     env: CompileEnvironment, fake: torch.Tensor, dim: int, subscript: object
 ) -> tuple[object, list[int]] | None:
     """``(extent, reduction blocks of that extent)`` of ``subscript``, a
-    unit-step slice of ``fake``'s ``dim``; ``None`` for any other subscript."""
-    if not isinstance(subscript, slice) or subscript.step not in (None, 1):
+    unit-step slice of ``fake``'s ``dim``; ``None`` for any other subscript and
+    for a bound that the kernel computes."""
+    if (
+        not isinstance(subscript, slice)
+        or subscript.step not in (None, 1)
+        or isinstance(subscript.start, torch.fx.Node)
+        or isinstance(subscript.stop, torch.fx.Node)
+    ):
         return None
     size = compute_slice_size(subscript, fake.shape[dim])
     return size, _reduction_blocks_of_extent(env, size)
@@ -2402,6 +2409,67 @@ def _cute_persistent_contiguous_block(
     if not isinstance(numel, (int, sympy.Integer)):
         return None
     return block_id, dtype, int(numel)
+
+
+def _reads_a_slice(node: Node) -> bool:
+    """Whether ``node`` is computed from a load of a slice."""
+    pending, seen = [node], {node}
+    while pending:
+        node = pending.pop()
+        if node.target is language_load and any(
+            isinstance(index, slice) for index in cast("list[object]", node.args[1])
+        ):
+            return True
+        pending += {*node.all_input_nodes} - seen
+        seen.update(node.all_input_nodes)
+    return False
+
+
+def _row_slices(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> dict[int, tuple[int, int]] | None:
+    """The slices of a row that a kernel moves along the stride-1 dims of its tensors,
+    where they are several blocks: the parts that a concatenation joins or a split
+    gives.  Of each block the static extent and the itemsize of its widest access.
+
+    Beside them a row may read single elements (the slot it is written to), if those
+    are few bytes.  None for any other kernel: one that takes a second slice of a
+    tensor needs threads for it too, and so does one whose indices span a slice."""
+    if not computes_each_element(device_ir):
+        return None
+    slices: dict[int, tuple[int, int]] = {}
+    single = moved = 0
+    for access in _memory_accesses(device_ir):
+        if access is None:
+            return None
+        fake, subscripts = access
+        if len(subscripts) != fake.ndim or any(
+            isinstance(index, Node) and _reads_a_slice(index) for index in subscripts
+        ):
+            return None
+        itemsize = fake.dtype.itemsize
+        dims = [dim for dim, index in enumerate(subscripts) if isinstance(index, slice)]
+        if not dims:
+            single += itemsize
+            continue
+        dim = dims[0]
+        stride = fake.stride(dim)
+        if len(dims) > 1 or not isinstance(stride, int) or stride > 1:
+            return None
+        if stride == 0:
+            # One element for the whole slice.
+            continue
+        sliced = _slice_reduction_blocks(env, fake, dim, subscripts[dim])
+        if sliced is None or len(sliced[1]) != 1:
+            return None
+        (block_id,) = sliced[1]
+        numel = env.block_sizes[block_id].numel
+        if not isinstance(numel, (int, sympy.Integer)):
+            return None
+        widest = max(itemsize, slices.get(block_id, (0, 0))[1])
+        slices[block_id] = int(numel), widest
+        moved += int(numel) * itemsize
+    return slices if len(slices) > 1 and single * 16 <= moved else None
 
 
 def _wide_rows_outweigh_tile(
@@ -15825,6 +15893,10 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     bounded slice held by a persistent block (rope's ``q[tile_b, :, tile_t,
     :half]``), ``_persistent_seed_configs`` seeds the one-vector persistent
     lane with ``cute_vloop_sink`` instead of the tile hoist.
+
+    A kernel that moves several slices of each row, such as a concatenation, has
+    the seeds of ``_row_slice_seed_configs`` alone: every slice on the threads of
+    the row.
     """
 
     name = "cute_pointwise_vec"
@@ -16227,6 +16299,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             )
         if not spec.block_sizes:
             return []
+        slices = _row_slices(env, device_ir)
+        if slices and (seeds := cls._row_slice_seed_configs(env, slices)):
+            return seeds
         if not fact.contig_block_ids:
             # No tiled axis is contiguous: the stride-1 dim is a full or
             # bounded slice (rope's ``q[tile_b, :, tile_t, :half]``) held by
@@ -17745,6 +17820,84 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     # 32-thread CTAs (rope s1: 3.7 us against 2.7 us with four rows per CTA).
     PERSISTENT_MIN_THREADS = 128
 
+    # The threads that the slices of a row share, and how many of these counts are
+    # seeded (``_row_slice_seed_configs``).
+    ROW_SLICE_THREADS = (32, 16, 64, 8, 4)
+    ROW_SLICE_SEEDS = 3
+
+    @classmethod
+    def _row_slice_seed_configs(
+        cls, env: CompileEnvironment, slices: Mapping[int, tuple[int, int]]
+    ) -> list[Config]:
+        """Rows whose slices (``_row_slices``) share the threads of the row.
+
+        Slices that spell one thread count walk their lanes on one thread axis
+        (``plan_axis_partner``).  With an axis each, every thread of one repeats the
+        loads and stores of the others.  Each seed asks for packets as wide as a
+        thread's share of a slice allows (a slice that the threads walk whole on
+        another's axis is loaded in packets only where one packet is the share), and
+        for the rows that fill the CTA."""
+        spec = env.config_spec
+        widths = spec.cute_vector_widths
+        if not set(slices) <= {*spec.num_threads.valid_block_ids()} & {
+            *widths.valid_block_ids()
+        }:
+            return []
+        choices = {
+            block_id: cast(
+                "tuple[int, ...]",
+                widths.block_id_lookup(block_id)._fragment(spec).choices,
+            )
+            for block_id in slices
+        }
+        row = spec.block_sizes[-1].block_id
+        seeds: list[Config] = []
+        for threads in cls.ROW_SLICE_THREADS:
+            rows = cls._rows_per_cta(spec, threads, cls.NT)
+            if rows is None or any(size % threads for size, _ in slices.values()):
+                continue
+            packets = {
+                block_id: max(
+                    width
+                    for width in choices[block_id]
+                    if width * itemsize <= PACKET_BYTES and size // threads % width == 0
+                )
+                for block_id, (size, itemsize) in slices.items()
+            }
+            seed: dict[str, Any] = {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes,
+                    {**{item.block_id: 1 for item in spec.block_sizes}, row: rows},
+                ),
+                "num_threads": _seq_config_list(
+                    spec.num_threads, {row: rows, **dict.fromkeys(slices, threads)}
+                ),
+                "cute_vector_widths": _seq_config_list(widths, packets),
+            }
+            if spec.supports_config_key("cute_lane_unroll"):
+                seed["cute_lane_unroll"] = 4
+            seeds.append(Config(**seed))
+        return seeds[: cls.ROW_SLICE_SEEDS]
+
+    @classmethod
+    def _rows_per_cta(cls, spec: ConfigSpec, threads: int, budget: int) -> int | None:
+        """The elements of the innermost tile that ``budget`` threads hold with
+        ``threads`` on each, fewer where the grid would not fill the GPU, and at least
+        the tile's lowest size; None where ``threads`` pass the budget or that size
+        passes the highest one."""
+        fragment = spec.block_sizes[-1]._fragment(spec)
+        tile = budget // threads
+        if tile < 1:
+            return None
+        # The grid holds ``prod(extents) / tile`` CTAs: cap the inner tile so
+        # at least ``PERSISTENT_MIN_CTAS_PER_SM`` CTAs per SM remain.
+        grid_elements = math.prod(item.size_hint for item in spec.block_sizes)
+        ctas_wanted = cls.PERSISTENT_MIN_CTAS_PER_SM * max(spec.num_sm, 1)
+        tile_cap = max(1, 1 << max(0, (grid_elements // ctas_wanted).bit_length() - 1))
+        min_tile = -(-cls.PERSISTENT_MIN_THREADS // threads)
+        tile = max(min(tile, fragment.high, max(tile_cap, min_tile)), fragment.low)
+        return tile if tile <= fragment.high else None
+
     @classmethod
     def _persistent_seed_configs(
         cls,
@@ -17787,13 +17940,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             key=lambda pair: -pair[1],
         )
         tiled = [item.block_id for item in spec.block_sizes]
-        fragments = {item.block_id: item._fragment(spec) for item in spec.block_sizes}
         inner = tiled[-1]
-        # The grid holds ``prod(extents) / tile`` CTAs: cap the inner tile so
-        # at least ``PERSISTENT_MIN_CTAS_PER_SM`` CTAs per SM remain.
-        grid_elements = math.prod(item.size_hint for item in spec.block_sizes)
-        ctas_wanted = cls.PERSISTENT_MIN_CTAS_PER_SM * max(spec.num_sm, 1)
-        tile_cap = max(1, 1 << max(0, (grid_elements // ctas_wanted).bit_length() - 1))
         reduction_loops = (
             _seq_config_list(spec.reduction_loops, {vec_block: None})
             if vec_block in {item.block_id for item in spec.reduction_loops}
@@ -17815,23 +17962,14 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                         continue
                 elif slice_threads != 1:
                     continue
-                tile = budget // (vec_threads * slice_threads)
-                if tile < 1:
-                    continue
-                min_tile = -(
-                    -cls.PERSISTENT_MIN_THREADS // (vec_threads * slice_threads)
-                )
-                tile = max(
-                    min(tile, fragments[inner].high, max(tile_cap, min_tile)),
-                    fragments[inner].low,
-                )
-                if tile > fragments[inner].high:
+                tile = cls._rows_per_cta(spec, vec_threads * slice_threads, budget)
+                if tile is None:
                     continue
                 blocks = dict.fromkeys(tiled, 1)
                 blocks[inner] = tile
                 # Every other slice axis the count divides shares one thread
-                # axis (``CutePersistentReductionEmitter.plan_axis_partner``);
-                # the rest walk their whole extent per thread.
+                # axis (``plan_axis_partner``); the rest walk their whole
+                # extent per thread.
                 threads: dict[int, int] = {vec_block: vec_threads}
                 for block_id, size in others:
                     threads[block_id] = (
