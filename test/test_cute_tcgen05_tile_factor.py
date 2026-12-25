@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import re
 
 import pytest
 import torch
@@ -11,9 +12,56 @@ from helion._compiler.cute.tcgen05_config import seeds as tcgen05_seeds
 from helion._compiler.cute.tcgen05_config import surface as tc_surface
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import group_maximum
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize("m,n", [(16, 512), (64, 384), (128, 512), (144, 384)])
+def test_staged_search_on_partial_m_tiles(m: int, n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((m, 256), dtype=torch.bfloat16)
+        w = torch.empty((n, 256), dtype=x.dtype).mT
+        stats = torch.empty((m, n // 128))
+        bound = _lse_per_strip128_overalloc_cpu._bind_isolated(
+            (x, w, stats, torch.empty_like(stats))
+        )
+        spec = bound.config_spec
+        # N=512 admits widening across two 128-column strips. N=384
+        # exercises the same epilogue without tile-factor widening.
+        assert spec.tcgen05.staged_epilogue
+        assert (spec.tcgen05.tile_factor is not None) == (n == 512)
+        # An untuned one-CTA 64-row tile gives each row to two lanes.
+        # The staged epilogue needs one owner per row, even with M < 128.
+        default = spec.default_config()
+        assert default.block_sizes[0] >= 128
+        assert "tcgen05_acc_pipeline" in bound.to_code(default)
+        generation = spec.create_config_generation()
+        # A saved seed without a persistence model is projected before
+        # validation. Reject an empty tile without taking M % 0 or K % 0.
+        for blocks in ([0, 64], [128, 0]):
+            invalid = helion.Config(block_sizes=blocks, pid_type="persistent_blocked")
+            assert generation.transfer_seed(invalid) is None
+        _, seed = generation.seed_flat_config_pairs()[0]
+        sample = helion.Config.from_dict(
+            dict(
+                seed.config,
+                pid_type="persistent_blocked",
+                tcgen05_persistence_model="static_persistent",
+            )
+        )
+        pair = generation.transfer_seed(sample)
+        assert pair is not None and pair[1] == seed
+        assert bound.env.backend.autotune_config_is_viable(spec, seed)
+        code = bound.to_code(seed)
+        assert "tcgen05_acc_pipeline" in code
+        assert "_helion_tcgen05_persistent_total_tiles" not in code
+        if m == 128:
+            assert seed.config["pid_type"] == "persistent_blocked"
+        else:
+            assert seed.config["pid_type"] == "flat"
+            assert seed.config["tcgen05_persistence_model"] == "non_persistent"
 
 
 @pytest.mark.parametrize("mode", ["per_strip_128", "head_pair"])
@@ -156,6 +204,26 @@ def _q_proj_qknorm_rope_cpu(
     return out4
 
 
+@pytest.mark.parametrize("width", [16, 32, 64, 128])
+@pytest.mark.parametrize("n", [256, 248])
+def test_group_maximum_store(width: int, n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((n, 256), dtype=x.dtype).mT
+        # A destination of n // width columns has none for a short group.
+        for cols in {helion.cdiv(n, width), n // width}:
+            sf = torch.empty((512, cols))
+            bound = group_maximum._bind_isolated((x, wt, sf, width))
+            code = bound.to_code(bound.config_spec.default_config())
+            (guard,) = re.findall(r"if (.*):\n +sf\[tcgen05_st_row,", code)
+            short = f"// cutlass.Int32({width}) < cutlass.Int32({cols})" in guard
+            assert short == (cols * width < n)
+            if n % width:
+                assert f"< cutlass.Int32({n}) else cutlass.Float32(float('-inf'))" in (
+                    code
+                )
+
+
 def test_tile_factor_subgroup_mxfp8_cpu() -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty(512, 256, dtype=torch.bfloat16)
@@ -196,6 +264,8 @@ def test_tile_factor_col_stats_and_strip_128_cpu() -> None:
         assert tf_c is not None
         assert tf_c.mode == "per_cta_128"
         assert tf_c.allowed_factors == (1, 2)
+        # The sum over the fixed 128 rows has no block size to search.
+        assert tf_c.block_id in bk_c.config_spec.cute_inactive_tile_block_ids
         code_c = bk_c.to_code(
             helion.Config(
                 block_sizes=[128, 64],
@@ -219,6 +289,7 @@ def test_tile_factor_col_stats_and_strip_128_cpu() -> None:
         assert tf_s is not None
         assert tf_s.mode == "per_strip_128"
         assert tf_s.allowed_factors == (1, 2)
+        assert tf_s.block_id in bk_s.config_spec.cute_inactive_tile_block_ids
         code_s = bk_s.to_code(
             helion.Config(
                 block_sizes=[128, 64],

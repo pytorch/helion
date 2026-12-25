@@ -10,6 +10,7 @@ import helion
 from helion._compiler.cute.tcgen05_config import repair
 from helion._testing import DEVICE
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 import helion.language as hl
@@ -423,3 +424,95 @@ def test_full_width_sum_of_bf16_exp() -> None:
     got = _narrow_exp_sum(x, w.T)
     # The exponential rounds to BF16 before the FP32 sum.
     torch.testing.assert_close(got, torch.full_like(got, 31.3671875), atol=0, rtol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _staged_topk(
+    x: torch.Tensor, w: torch.Tensor, softmax: hl.constexpr, renorm: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(0)
+    vals = torch.empty((m, 4), device=x.device, dtype=torch.float32)
+    ids = torch.empty((m, 4), device=x.device, dtype=torch.int32)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[:, tk].T)
+        if softmax:
+            v, i = torch.topk(torch.softmax(acc, -1), 4, -1)
+        else:
+            v, i = torch.topk(acc, 4, -1)
+        if renorm:
+            v = v / v.sum(-1, keepdim=True)
+        vals[tm, :] = v
+        ids[tm, :] = i.to(torch.int32)
+    return vals, ids
+
+
+# Exercise the three store paths (raw logits, probabilities and renormalized
+# picks) with a single 8-column fragment, a partial warp and a full warp.
+# Invalid lanes must never win, even when all real scores are -inf or NaN.
+@pytest.mark.parametrize(
+    ("softmax", "renorm"), [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("n", [8, 24, 32])
+def test_staged_topk_keeps_valid_columns(n: int, softmax: bool, renorm: bool) -> None:
+    _requires_sm100()
+    x = torch.zeros(512, 256, device=DEVICE, dtype=torch.bfloat16)
+    w = torch.zeros(n, 256, device=DEVICE, dtype=torch.bfloat16)
+    x[:, 0] = 1
+    cfg = helion.Config(
+        block_sizes=[128, 64],
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    args = (x, w, softmax, renorm)
+    bound = _staged_topk.bind(args)
+    assert "tcgen05_st_tkv_" in bound.to_code(cfg)
+    launch = bound.compile_config(cfg)
+    # The first product supplies each logit exactly, including infinities.
+    # For k=4, a row with only two finite logits needs two distinct -inf
+    # columns. Empty slots used to supply index zero repeatedly.
+    for first in (
+        [-torch.inf] * 4,
+        [1.0, 0.0, -torch.inf, -torch.inf],
+        [1.0, torch.inf, torch.nan, torch.nan],
+        [torch.nan] * n,
+        [0.0] * (n - 1) + [torch.nan],
+        [torch.inf, 1.0, 0.0, -1.0],
+        [0.0] * 4,
+    ):
+        w[:, 0] = -torch.inf
+        w[-len(first) :, 0] = torch.tensor(first, device=DEVICE, dtype=w.dtype)
+        scores = w[:, 0].float()
+        if softmax:
+            scores = scores.softmax(-1)
+        values, ids = launch(*args)
+        assert ((ids >= 0) & (ids < n)).all()
+        assert (ids.sort(-1).values.diff(dim=-1) != 0).all()
+        # Torch does not specify the index order within ties.
+        for expected in (scores.topk(4).values.expand_as(values), scores[ids.long()]):
+            if renorm:
+                expected = expected / expected.sum(-1, keepdim=True)
+            torch.testing.assert_close(values, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("n, dtype", [(80, torch.bfloat16), (72, torch.float16)])
+def test_staged_epilogue_exact_subtiles(n: int, dtype: torch.dtype) -> None:
+    _requires_sm100()
+    # Tensor memory keeps the last kernel's values. The first product fills
+    # the columns after the 80-column accumulator on every SM, so a sum that
+    # reads past it changes. With 72 columns the tile's padding is masked too.
+    # The dots and FP32 sums are exact.
+    m, k = 1024, 256
+    for rows, cols in ((40 * m, 256), (m, n)):
+        x = torch.zeros((rows, k), device=DEVICE, dtype=dtype)
+        w = torch.zeros((cols, k), device=DEVICE, dtype=dtype)
+        x[:, 0] = torch.arange(rows, device=DEVICE) // 128 % 8 + 1
+        w[:, 0] = torch.arange(cols, device=DEVICE) // 16 + 1
+        out = torch.empty((rows, cols), device=DEVICE, dtype=dtype)
+        scale_by_row_sum(x, w, out)
+    y = (x @ w.T).float()
+    torch.testing.assert_close(out, (y * y.sum(1)[:, None]).to(dtype), atol=0, rtol=0)

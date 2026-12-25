@@ -23,6 +23,7 @@ guarded by warp 0 (``warp_idx == 0``) so all 32 lanes enter
 
 from __future__ import annotations
 
+import math
 import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
@@ -225,7 +226,11 @@ def _emit_aux_leaf_loads(
                 else row_expr
             )
             raw_v = f"{tname}[{safe_row}]"
-            if aux.int64_col_target:
+            if aux.node.target is torch.ops.aten.remainder.Scalar:
+                per_row_lines.append(
+                    f"{v} = cutlass.Int32(_cute_python_mod(cutlass.Int64({raw_v}), cutlass.Int64({n_size})))"
+                )
+            elif aux.int64_col_target:
                 raw_i64 = df.new_var("tcgen05_st_raux64")
                 per_row_lines.extend(
                     [
@@ -499,6 +504,7 @@ def _emit_topk_insert(
     k_top: int,
     tk_vals: list[str],
     tk_idxs: list[str],
+    softmax_fused: bool,
     sub_coords_var: str,
     n_size: int,
     indent: str = "",
@@ -509,11 +515,21 @@ def _emit_topk_insert(
         f"_tk_v = {val_rmem}[_st_ti] if _tk_col < cutlass.Int32({n_size}) else cutlass.Float32(-float('inf'))",
         "_tk_i = _tk_col",
     ]
+    # A plain topk ranks NaNs above +inf. For topk(softmax(x)), one
+    # NaN in x makes every probability NaN, so all columns tie. We can
+    # omit the per-slot NaN test while still filling k distinct slots.
+    nan_term = "" if softmax_fused else " | (_tk_v != _tk_v)"
     for slot in range(k_top):
         v_s, i_s = tk_vals[slot], tk_idxs[slot]
+        # Empty slots and padding are (-inf, i >= n). Both yield to a
+        # real -inf, and neither can displace it. Test the slot index
+        # alone to avoid tie-breaking every equal pair of real values.
         inner.extend(
             [
-                f"_tk_gt = _tk_v > {v_s}",
+                (
+                    f"_tk_gt = (_tk_v > {v_s}){nan_term} | "
+                    f"({i_s} >= cutlass.Int32({n_size}))"
+                ),
                 f"_tk_nv = cutlass.select_(_tk_gt, {v_s}, _tk_v)",
                 f"_tk_ni = cutlass.select_(_tk_gt, {i_s}, _tk_i)",
                 f"{v_s} = cutlass.select_(_tk_gt, _tk_v, {v_s})",
@@ -538,6 +554,13 @@ def codegen_tcgen05_staged_epilogue(
     df = state.device_function
     env = CompileEnvironment.current()
     ownership = epilogue_ownership(value)
+    # This walk waits on and releases exactly one accumulator. A paired
+    # tile commits two and would stall at the next producer_acquire().
+    mma = df.cute_state.tcgen05.matmul_plan
+    if mma is not None and (mma.m_subtile_count > 1 or mma.n_subtile_count > 1):
+        raise exc.BackendUnsupported(
+            "cute", "staged epilogue requires one accumulator per work tile"
+        )
     if value.epi_warp_groups != 1:
         raise exc.BackendUnsupported(
             "cute", "staged epilogue requires tcgen05_epi_warp_groups=1"
@@ -666,6 +689,11 @@ def codegen_tcgen05_staged_epilogue(
         parts = value.epi_tile.strip("() ").split(",")
         if len(parts) == 2 and parts[1].strip().isdigit():
             epi_tile_n = int(parts[1].strip())
+    # flat_divide(tAcc, (128, 32)) over 80 columns gives three subtiles.
+    # The last one has 16 columns past the accumulator, which a sum of the
+    # row would add. Subtiles of 16 columns end with it.
+    if ownership == "thread":
+        epi_tile_n = math.gcd(epi_tile_n, bn)
     epi_tile_expr = f"({epi_tile_m}, {epi_tile_n})"
     store_bn = bn // 2 if is_half_width_store else bn
     store_epi_tile_n = epi_tile_n // 2 if is_half_width_store else epi_tile_n
@@ -1554,7 +1582,7 @@ def codegen_tcgen05_staged_epilogue(
                     pathb_lines.extend(
                         [
                             f"{v_s} = cutlass.Float32(-float('inf'))",
-                            f"{i_s} = cutlass.Int32(0)",
+                            f"{i_s} = cutlass.Int32({plan.n_size})",
                         ]
                     )
                 tk_vals_by_red[i] = tk_vs
@@ -1700,6 +1728,7 @@ def codegen_tcgen05_staged_epilogue(
                     k_top=r.k_top,
                     tk_vals=tk_vals_by_red[i],
                     tk_idxs=tk_idxs_by_red[i],
+                    softmax_fused=r.softmax_fused,
                     sub_coords_var=sub_coords_var,
                     n_size=plan.n_size,
                 )
@@ -1875,21 +1904,21 @@ def codegen_tcgen05_staged_epilogue(
                         f"if {store_row_guard}:\n    {tname}[{row_var}] = {val_v}"
                     )
                     continue
-                if strip_count > 1:
-                    col_expr = f"({n_off} // cutlass.Int32({logical_strip_n}) + cutlass.Int32(_st_strip))"
-                    st_cols = int(st.tensor.shape[1])
-                    logical_total_cols = (
-                        plan.n_size + logical_strip_n - 1
-                    ) // logical_strip_n
-                    col_guard = (
-                        f" and ({col_expr}) < cutlass.Int32({st_cols})"
-                        if (col_guard_needed or st_cols < logical_total_cols)
-                        and st_cols > 0
-                        else ""
-                    )
-                else:
-                    col_expr = f"{n_off} // cutlass.Int32({bn})"
-                    col_guard = ""
+                col_expr = (
+                    f"({n_off} // cutlass.Int32({logical_strip_n}) + cutlass.Int32(_st_strip))"
+                    if strip_count > 1
+                    else f"{n_off} // cutlass.Int32({bn})"
+                )
+                st_cols = int(st.tensor.shape[1])
+                groups = -(-plan.n_size // logical_strip_n)
+                # 240 columns in groups of 32 have eight groups. With
+                # sf = torch.empty([m, n // 32]) the store of the last one,
+                # sf[row, 7], is sf[row + 1, 0].
+                col_guard = (
+                    f" and ({col_expr}) < cutlass.Int32({st_cols})"
+                    if st_cols < groups or (strip_count > 1 and col_guard_needed)
+                    else ""
+                )
                 pathb_lines.append(
                     f"if {store_row_guard}{col_guard}:\n"
                     f"    {tname}[{row_var}, {col_expr}] = {val_v}"
@@ -1904,16 +1933,17 @@ def codegen_tcgen05_staged_epilogue(
                 tk_is = tk_idxs_by_red[r_idx]
                 if st.kind == "topk_values":
                     out_vs = list(tk_vs)
-                    if (
-                        r_tk.softmax_fused
-                        and r_tk.softmax_lse_pair_index is not None
-                        and r_tk.softmax_lse_pair_index < len(plan.online_lse_pairs)
-                    ):
+                    if r_tk.softmax_lse_pair_index is not None:
                         pair = plan.online_lse_pairs[r_tk.softmax_lse_pair_index]
                         m_v = red_vars[pair.max_reduction_index]
                         l_v = red_vars[pair.sum_reduction_index]
+                        scale = (
+                            f"* (cutlass.Float32(1.0) / {l_v})"
+                            if r_tk.softmax_reciprocal
+                            else f"/ {l_v}"
+                        )
                         out_vs = [
-                            f"(cute.math.exp({v} - {m_v}, fastmath={fast_math_flag}) / {l_v})"
+                            f"(cute.math.exp({v} - {m_v}, fastmath={fast_math_flag}) {scale})"
                             for v in out_vs
                         ]
                     if st.topk_renormalize:

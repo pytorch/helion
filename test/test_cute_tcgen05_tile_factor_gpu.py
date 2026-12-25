@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 import helion
 from helion._testing import DEVICE
+from helion._testing.cute_dense_tcgen05 import group_maximum
 import helion.language as hl
 
 
@@ -121,6 +122,28 @@ def _q_proj_qknorm_rope_gpu(
         out4[tile_h.begin, tile_m, :, 0] = (x1 * c - x2 * s).to(x.dtype)
         out4[tile_h.begin, tile_m, :, 1] = (x2 * c + x1 * s).to(x.dtype)
     return out4
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("n", "width", "cols"), [(256, 32, 8), (248, 16, 16), (240, 32, 8), (240, 32, 7)]
+)
+def test_group_maximum_store_gpu(n: int, width: int, cols: int) -> None:
+    _requires_sm100()
+    x = torch.ones((512, 256), dtype=torch.bfloat16, device=DEVICE)
+    # All products are negative, so zero padding changes the last maximum.
+    row = -(torch.arange(n, device=DEVICE) // 4 % 8 + 1) / x.size(1)
+    wt = row[:, None].expand(n, x.size(1)).to(x.dtype).contiguous().mT
+    # One more row takes a store past the last column of the last row.
+    buffer = torch.full((x.size(0) + 1, cols), -999.0, device=DEVICE)
+    y = group_maximum(x, wt, buffer[:-1], width)
+    acc = x.float() @ wt.float()
+    padded = F.pad(acc, (0, -n % width), value=-torch.inf)
+    peaks = padded.unflatten(1, (-1, width)).amax(-1)
+    ref = (acc - peaks.repeat_interleave(width, 1)[:, :n]).to(x.dtype)
+    assert torch.equal(buffer[:-1], peaks[:, :cols])
+    assert torch.equal(buffer[-1], torch.full_like(buffer[-1], -999.0))
+    assert torch.equal(y, ref)
 
 
 @pytest.mark.cuda
@@ -343,6 +366,27 @@ def _lse_widened_strip128_gpu(
         pmax[tile_m, tile_n.id] = mx
         psum[tile_m, tile_n.id] = torch.sum(torch.exp(acc - mx[:, None]), 1)
     return logits, pmax, psum
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("m,n", [(144, 512), (16, 384)])
+def test_staged_partial_m_search_gpu(m: int, n: int) -> None:
+    _requires_sm100()
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    x = torch.randn((m, 256), dtype=torch.bfloat16, device=device) * 0.25
+    wt = (torch.randn((n, 256), dtype=x.dtype, device=device) * 0.25).mT
+    bound = _lse_widened_strip128_gpu.bind((x, wt))
+    generation = bound.config_spec.create_config_generation()
+    _, seed = generation.seed_flat_config_pairs()[0]
+    logits, pmax, psum = bound.compile_config(seed)(x, wt)
+    acc = x.float() @ wt.float()
+    strips = acc.reshape(m, n // 128, 128)
+    hi = strips.amax(2)
+    total = (strips - hi[:, :, None]).exp().sum(2)
+    torch.testing.assert_close(logits, acc.to(x.dtype), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pmax, hi, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(psum, total, atol=2e-1, rtol=2e-2)
 
 
 @pytest.mark.cuda

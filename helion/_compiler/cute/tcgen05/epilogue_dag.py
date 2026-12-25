@@ -183,6 +183,7 @@ class EpilogueReduction:
     # For ``op == "topk"``: top-k count (``k <= 8``) and optional fused softmax.
     k_top: int | None = None
     softmax_fused: bool = False
+    softmax_reciprocal: bool = False
     # Index into ``Tcgen05StagedEpilogue.online_lse_pairs`` when fused with a
     # softmax (decomposed or direct ``aten._softmax``).
     softmax_lse_pair_index: int | None = None
@@ -497,45 +498,60 @@ def _classify_aux_leaf(
             return EpilogueAuxInput(node=node, kind="tile_col_index", dtype=torch.int32)
         return None
 
+    # A column normalized before indexing (take_along_dim). Preserve
+    # the full int64 value until after its signed remainder, including
+    # for negative inputs and inputs outside the int32 range.
+    wrapped = (
+        tgt is torch.ops.aten.remainder.Scalar
+        and len(node.args) == 2
+        and type(node.args[1]) is int
+        and node.args[1] == n_size
+    )
+    load = node.args[0] if wrapped else node
     # Tensor loads: 0-D scalar, row aux, col aux, or 2-D row-col pair aux.
     if (
-        tgt is memory_ops.load
-        and not _load_has_extra_mask(node)
-        and len(node.args) >= 2
+        isinstance(load, Node)
+        and load.target is memory_ops.load
+        and not _load_has_extra_mask(load)
+        and len(load.args) >= 2
     ):
-        host_node = node.args[0]
-        indices = node.args[1]
+        host_node = load.args[0]
+        indices = load.args[1]
         if not isinstance(host_node, Node) or not isinstance(indices, (list, tuple)):
             return None
         host_val = host_node.meta.get("val")
-        load_val = node.meta.get("val")
+        load_val = load.meta.get("val")
         if not isinstance(host_val, torch.Tensor) or not isinstance(
             load_val, torch.Tensor
         ):
             return None
-        # Special case: 1-D ``torch.int64`` row target (e.g. ``target[tile_m]``)
-        # compared solely against ``tile_n.index`` (clamped to ``Int32`` with
-        # out-of-range ``-1`` so every 64-bit value matches exact semantics).
-        if (
-            load_val.dtype is torch.int64
-            and load_val.ndim == 1
+        row_load = (
+            load_val.ndim == 1
             and host_val.ndim == 1
             and len(indices) == 1
             and _sym_block_id(indices[0]) == m_block_id
             and host_val.shape[0] == m_size
+        )
+        # Only a column comparison can use Int32 for an Int64 row load.
+        # Emit Int32(target % n) for wrapped columns. A direct comparison
+        # maps out-of-range columns to -1, so 2**32 never matches column 0.
+        int64_col_target = (
+            row_load
+            and load_val.dtype is torch.int64
             and n_size < (1 << 31)
             and _only_compared_to_col_index(node, n_block_id)
-        ):
+        )
+        if not int64_col_target and (wrapped or not is_tensorssa_dtype(load_val.dtype)):
+            return None
+        if row_load:
             return EpilogueAuxInput(
                 node=node,
                 kind="row_aux",
-                dtype=torch.int32,
+                dtype=torch.int32 if int64_col_target else load_val.dtype,
                 tensor=host_val,
                 host_tensor_node=host_node,
-                int64_col_target=True,
+                int64_col_target=int64_col_target,
             )
-        if not is_tensorssa_dtype(load_val.dtype):
-            return None
         # 0-D scalar load (e.g. ``scale[()]`` or ``norm[idx]`` with literal idx).
         if load_val.ndim == 0:
             if host_val.ndim == 0 and len(indices) == 0:
@@ -563,21 +579,6 @@ def _classify_aux_leaf(
                     zero_dim_index=int(indices[0]),
                 )
             return None
-        # 1-D row aux load strictly ``t[tile_m]`` on a 1-D tensor.
-        if (
-            load_val.ndim == 1
-            and host_val.ndim == 1
-            and len(indices) == 1
-            and _sym_block_id(indices[0]) == m_block_id
-            and host_val.shape[0] == m_size
-        ):
-            return EpilogueAuxInput(
-                node=node,
-                kind="row_aux",
-                dtype=load_val.dtype,
-                tensor=host_val,
-                host_tensor_node=host_node,
-            )
         # 1-D col aux load: ``t[tile_n]``, ``t[tile_n, slot]``, ``t[None, tile_n]``,
         # ``t[:]``, ``t[None, :]``, or ``t[None, :, slot]``.
         non_none_indices = [ix for ix in indices if ix is not None]
@@ -1302,7 +1303,12 @@ def analyze_tcgen05_staged_epilogue(
             and not isinstance(n_src.value, bool)
         ):
             p_scale = 2 if paired_even_odd else 1
-            if n_src.value * p_scale in (16, 32):
+            # The subgroup path reduces whole groups without a column mask.
+            # With 240 columns in groups of 32, the last amax would read 16
+            # columns of zero padding, and sf[row, tile_n.id] has eight
+            # columns where that path stores 240 // 32. The row reduction
+            # masks the tail.
+            if n_src.value * p_scale in (16, 32) and n_size % n_src.value == 0:
                 fixed_n_subgroup = int(n_src.value) * p_scale
 
     reachable: list[Node] = []
@@ -1380,6 +1386,7 @@ def analyze_tcgen05_staged_epilogue(
                 return None
             inp = rnode.args[0]
             softmax_fused = False
+            reciprocal = False
             if (
                 inp.op == "call_function"
                 and inp.target is torch.ops.aten._softmax.default
@@ -1391,17 +1398,28 @@ def analyze_tcgen05_staged_epilogue(
                 inp = cast("Node", inp.args[0])
             elif (
                 inp.op == "call_function"
-                and inp.target is torch.ops.aten.div.Tensor
+                and inp.target in (torch.ops.aten.div.Tensor, torch.ops.aten.mul.Tensor)
                 and len(inp.args) >= 2
                 and isinstance(inp.args[0], Node)
                 and isinstance(inp.args[1], Node)
                 and inp.args[0].op == "call_function"
                 and inp.args[0].target is torch.ops.aten.exp.default
             ):
-                sum_node = _unwrap_views(inp.args[1])
+                # exp(x) * w stays a pointwise input to topk. Only a
+                # reciprocal can supply the denominator in the mul form.
+                rhs = _unwrap_views(inp.args[1])
+                sum_node = rhs if inp.target is torch.ops.aten.div.Tensor else None
+                if (
+                    inp.target is torch.ops.aten.mul.Tensor
+                    and rhs.target is torch.ops.aten.reciprocal.default
+                    and len(rhs.args) == 1
+                    and isinstance(rhs.args[0], Node)
+                ):
+                    sum_node = _unwrap_views(rhs.args[0])
                 exp_arg = _unwrap_views(cast("Node", inp.args[0].args[0]))
                 if (
-                    sum_node in reduction_nodes
+                    sum_node is not None
+                    and sum_node in reduction_nodes
                     and exp_arg.op == "call_function"
                     and exp_arg.target is torch.ops.aten.sub.Tensor
                     and not exp_arg.kwargs
@@ -1412,6 +1430,7 @@ def analyze_tcgen05_staged_epilogue(
                     max_node = _unwrap_views(exp_arg.args[1])
                     if max_node in reduction_nodes:
                         softmax_fused = True
+                        reciprocal = inp.target is torch.ops.aten.mul.Tensor
                         inp = exp_arg.args[0]
                         topk_decomposed_softmax[rnode] = (sum_node, max_node)
             reductions.append(
@@ -1423,6 +1442,7 @@ def analyze_tcgen05_staged_epilogue(
                     input_node=inp,
                     k_top=k_top,
                     softmax_fused=softmax_fused,
+                    softmax_reciprocal=reciprocal,
                 )
             )
             reduction_nodes.add(rnode)
