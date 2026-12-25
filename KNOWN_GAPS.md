@@ -4233,7 +4233,17 @@ these labelled lines.
      8 x 12 and `t` of 4 x 12, or `x` of 64 x 16, the last two are
      refused (`AutodiffNotSupported: ... scan-based autodiff failed
      during AOT differentiation: Attempting to broadcast a dimension
-     ...`).
+     ...`). A whole load is read without its `None` as well:
+
+     ```python
+     for tile in hl.tile(x.size(0)):
+         out[tile] = (x[tile].unsqueeze(1) > t[None, :].sum(0)).sum(1) * x[tile]
+     ```
+
+     sums the `None` axis in the forward and all of `t` in the backward,
+     so with ones for `x` and five zero thresholds the gradient of `x` is
+     1 where autograd gives 5 (in eager reference mode on CPU, on `main`
+     at 44d8a87be and with #4494).
   2. `IndexError: tuple index out of range` out of `backward()`.
      `GraphAnalyzer._subscript_tile_dim` returns the position of the
      scanned tile, and `_emit_scan_form_reshape` reads the host's shape
@@ -4299,8 +4309,13 @@ these labelled lines.
   main at ebd2f0080 and the commit that adds this entry give the same
   numbers. The review of #4494 measured `t` as long as `x.size(0)` wrong as
   well, with Triton on a B200: the emitted
-  `torch.gt(x_tile[:, :, None], t_tile)` is compiled wrong there, a
-  lowering defect of its own, not this one.
+  `torch.gt(x_tile[:, :, None], t_tile)` is compiled wrong there, which
+  matches the placement that
+  `lower-rank-operand-placed-at-the-first-dim-of-its-size` records, not
+  this defect. The same review measured `t[:].unsqueeze(0)` of that length
+  right on `main` and with #4494, as the kernel's own unsqueeze becomes a
+  reshape that compiles right (`test_2d_whole_loaded_input_is_rejected`
+  holds that spelling).
 - Since: on `main` when this entry was added.
 - Why deferred: the backward models a whole input by its host shape and
   matches its dims to the loop's by size; the axis of the forward that the
