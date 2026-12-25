@@ -573,6 +573,175 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             grad_shape=(128, 32),
         )
 
+    def test_row_broadcast_with_a_shape_only_operand(self):
+        # github #5155: the higher-rank input only shapes the output, so the
+        # iteration tensor is the row vector and grad_out outranks it. The
+        # backward must slice grad_out along the broadcast axis and reduce it
+        # out of grad_w instead of indexing both with one shared tile.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = w[None, :] * 2.0
+            return out
+
+        x = torch.randn(64, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        g = torch.randn(64, 32, device=DEVICE)
+        kernel(x, w)
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, (g * 2.0).sum(0))
+        torch.testing.assert_close(dx, torch.zeros_like(x))
+
+    def test_column_broadcast_with_a_shape_only_operand(self):
+        # The same failure with the broadcast axis on the other side: grad_out
+        # is sliced with ':' on the trailing axis and reduced there.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(n):
+                out[:, tile_n] = w[:, None] * 3.0
+            return out
+
+        x = torch.randn(64, 32, device=DEVICE)
+        w = torch.randn(64, device=DEVICE)
+        g = torch.randn(64, 32, device=DEVICE)
+        kernel(x, w)
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, (g * 3.0).sum(1))
+        torch.testing.assert_close(dx, torch.zeros_like(x))
+
+    def test_square_row_and_column_broadcast_with_a_shape_only_operand(self):
+        # Equal-size axes make the broadcast axis ambiguous by shape alone;
+        # the forward's ':' subscripts must decide it (github #5155).
+        @helion.kernel(autotune_effort="none")
+        def row_kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            n = x.size(1)
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(n):
+                out[tile_n, :] = w[None, :] * 2.0
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def col_kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            n = x.size(0)
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(n):
+                out[:, tile_n] = w[:, None] * 3.0
+            return out
+
+        x = torch.randn(32, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        g = torch.randn(32, 32, device=DEVICE)
+        row_kernel(x, w)
+        _, dw = helion.experimental.backward(row_kernel, g, x, w)
+        torch.testing.assert_close(dw, (g * 2.0).sum(0))
+        col_kernel(x, w)
+        _, dw = helion.experimental.backward(col_kernel, g, x, w)
+        torch.testing.assert_close(dw, (g * 3.0).sum(1))
+
+    def test_3d_broadcast_with_a_shape_only_operand(self):
+        # The first and last axes tie in size; the stored value's own extents
+        # must pick the axis the weight spans.
+        @helion.kernel(autotune_effort="none")
+        def trailing_axis(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k, n = x.size()
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :, :] = w[None, None, :] * 2.0
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def leading_axis(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k, n = x.size()
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :, :] = w[:, None, None] * 3.0
+            return out
+
+        x = torch.randn(32, 16, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        g = torch.randn(32, 16, 32, device=DEVICE)
+        trailing_axis(x, w)
+        _, dw = helion.experimental.backward(trailing_axis, g, x, w)
+        torch.testing.assert_close(dw, (g * 2.0).sum((0, 1)))
+        leading_axis(x, w)
+        _, dw = helion.experimental.backward(leading_axis, g, x, w)
+        torch.testing.assert_close(dw, (g * 3.0).sum((1, 2)))
+
+    def test_all_singleton_broadcast_with_a_shape_only_operand(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, n = x.size()
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(m):
+                out[tile_m, :] = w[None, :] * 2.0
+            return out
+
+        x = torch.ones(1, 1, device=DEVICE)
+        w = torch.ones(1, device=DEVICE)
+        g = torch.full((1, 1), 3.0, device=DEVICE)
+        kernel(x, w)
+        dx, dw = helion.experimental.backward(kernel, g, x, w)
+        torch.testing.assert_close(dw, (g * 2.0).sum(0))
+        torch.testing.assert_close(dx, torch.zeros_like(x))
+
+    def test_multi_output_with_a_broadcast_and_a_tiled_store(self):
+        # The sibling gradient of a second, untiled output must not inherit
+        # the broadcast store's reduction.
+        @helion.kernel(autotune_effort="none")
+        def kernel(
+            x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            n = x.size(0)
+            out = torch.empty_like(x)
+            aux = torch.empty_like(v)
+            for tile in hl.tile(n):
+                out[tile, :] = w[None, :] * 2.0
+                aux[tile] = v[tile] * 3.0
+            return out, aux
+
+        x = torch.randn(32, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        v = torch.randn(32, device=DEVICE)
+        g_out = torch.randn(32, 32, device=DEVICE)
+        g_aux = torch.randn(32, device=DEVICE)
+        kernel(x, w, v)
+        _, grad_w, grad_v = helion.experimental.backward(
+            kernel, (g_out, g_aux), x, w, v
+        )
+        torch.testing.assert_close(grad_w, (g_out * 2.0).sum(0))
+        torch.testing.assert_close(grad_v, g_aux * 3.0)
+
+    def test_two_broadcast_outputs_with_shape_only_operands(self):
+        # Each broadcast gradient must reduce against the grad_out it reads,
+        # not the last one the load loop saw.
+        @helion.kernel(autotune_effort="none")
+        def kernel(
+            x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            n = x.size(0)
+            out = torch.empty_like(x)
+            aux = torch.empty_like(x)
+            for tile in hl.tile(n):
+                out[tile, :] = w[None, :] * 2.0
+                aux[tile, :] = v[None, :] * 3.0
+            return out, aux
+
+        x = torch.randn(32, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        v = torch.randn(32, device=DEVICE)
+        g_out = torch.randn(32, 32, device=DEVICE)
+        g_aux = torch.randn(32, 32, device=DEVICE)
+        kernel(x, w, v)
+        _, grad_w, grad_v = helion.experimental.backward(
+            kernel, (g_out, g_aux), x, w, v
+        )
+        torch.testing.assert_close(grad_w, (g_out * 2.0).sum(0))
+        torch.testing.assert_close(grad_v, (g_aux * 3.0).sum(0))
+
     def test_split_gradient_combines_before_a_scale_and_squeeze(self):
         @helion.kernel(autotune_effort="none")
         def kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:

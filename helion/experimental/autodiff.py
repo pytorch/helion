@@ -3285,6 +3285,7 @@ class FXToHelionConverter:
         grad_out_shapes: tuple[tuple[int, ...], ...],
         forward_reduce_dims: tuple[int, ...] = (),
         forward_full_slice_dims: tuple[int, ...] = (),
+        forward_store_value_axes: tuple[int, ...] | None = None,
         forward_untiled_inputs: frozenset[str] = frozenset(),
         has_root_matmul: bool = False,
         bw_module: torch.fx.GraphModule | None = None,
@@ -3324,6 +3325,7 @@ class FXToHelionConverter:
 
         self.forward_reduce_dims = forward_reduce_dims
         self.forward_full_slice_dims = forward_full_slice_dims
+        self._forward_value_axes = forward_store_value_axes
         self.forward_untiled_inputs = forward_untiled_inputs
         self._has_root_matmul = has_root_matmul
 
@@ -3889,6 +3891,7 @@ class FXToHelionConverter:
 
         self._partial_sum_nodes = self._partial_sums(output_node, iter_shape)
         self._sum_tails: dict[str, tuple[str, torch.dtype, list[Node]]] = {}
+        self._grad_value_nodes: dict[str, Node] = {}
         computation_lines, node_to_var = self._generate_computation(
             computations, placeholders
         )
@@ -4287,6 +4290,118 @@ class FXToHelionConverter:
         if len(shape) == len(iter_shape):
             return any(shape[d] != iter_shape[d] for d in self._tiled_dims)
         return shape != tuple(iter_shape[d] for d in self._tiled_dims)
+
+    def _broadcast_param_mapping(
+        self, param_name: str, iter_shape: tuple[int, ...]
+    ) -> list[int | None]:
+        """Map the dims of a param that outranks the iteration shape to iter
+        dims, ``None`` for broadcast axes the store reduction folds away.
+
+        The stored values' own extents from the forward graph are the only
+        witness of which output axes the body value spans — dim sizes cannot
+        tell a row broadcast from a column broadcast on a square output, so
+        an unprovable mapping raises instead of guessing.
+        """
+        p_shape = self._param_shape(param_name)
+        axes = self._forward_value_axes
+        if (
+            axes is not None
+            and all(size == 1 for size in iter_shape)
+            and all(size == 1 for size in p_shape)
+        ):
+            # Every axis is a singleton, so any alignment computes the same
+            # one element; trailing-align like torch broadcasting would.
+            mapping = [None] * len(p_shape)
+            for iter_dim, param_dim in enumerate(
+                range(len(p_shape) - len(iter_shape), len(p_shape))
+            ):
+                mapping[param_dim] = iter_dim
+            return mapping
+        if (
+            axes is not None
+            and len(axes) == len(iter_shape)
+            and all(
+                dim < len(p_shape) and p_shape[dim] == size
+                for dim, size in zip(axes, iter_shape, strict=True)
+            )
+        ):
+            mapping: list[int | None] = [None] * len(p_shape)
+            for iter_dim, param_dim in enumerate(axes):
+                mapping[param_dim] = iter_dim
+            return mapping
+        raise exc.AutodiffNotSupported(
+            f"cannot prove how {param_name} with shape {p_shape} maps onto the "
+            f"iteration shape {iter_shape}: the forward's stored values span "
+            f"axes {axes}"
+        )
+
+    def _grad_value_origin(
+        self, out_node: Node, broadcast_params: dict[str, tuple[int, ...]]
+    ) -> tuple[bool, str | None]:
+        """(unreduced, consumed broadcast param) for a gradient terminal.
+
+        ``unreduced``: no reduction op sits between the terminal and its
+        producers — the value still carries every axis its grad_out tile
+        supplied. ``consumed``: the grad_out param this chain reads that
+        outranks the iteration tensor, so its broadcast axes are the ones to
+        fold; a gradient of a separate output must not inherit them.
+        """
+        stack, seen = [out_node], set()
+        unreduced, consumes = True, None
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if node.op == "placeholder":
+                name = self._get_var_name(node.name).removesuffix("_tile")
+                if name in broadcast_params:
+                    consumes = name
+                continue
+            if node.op != "call_function":
+                continue
+            if getattr(node.target, "_opname", None) in self._REDUCTION_OPS:
+                unreduced = False
+            stack.extend(node.all_input_nodes)
+        return unreduced, consumes
+
+    def _store_reduced_value(
+        self,
+        grad_name: str,
+        var_name: str,
+        broadcast_params: dict[str, tuple[int, ...]],
+    ) -> str:
+        """Sum broadcast axes out of a gradient value before a plain store.
+
+        A kernel like ``out[tile_m, :] = w[None, :] * 2.0`` broadcasts the
+        body value over the store's rows. The backward graph stops at the
+        body shape (the elided views hide the rank change), so the value
+        still carries those axes — supplied at runtime by the ``':'`` slices
+        of ``grad_out`` — while the gradient drops them. The forward's
+        stored-value axes say which ones to fold; the shared-tile path has
+        no partial buffers to do it across tiles.
+        """
+        axes = self._forward_value_axes
+        grad_shape = self.tensor_shapes.get(self._grad_target(grad_name))
+        out_node = self._grad_value_nodes.get(grad_name)
+        if (
+            not broadcast_params
+            or axes is None
+            or grad_shape is None
+            or out_node is None
+            or grad_name in self._sum_tails
+        ):
+            return var_name
+        unreduced, consumed = self._grad_value_origin(out_node, broadcast_params)
+        if not unreduced or consumed is None:
+            return var_name
+        param_shape = broadcast_params[consumed]
+        if len(grad_shape) >= len(param_shape):
+            return var_name
+        reduce_dims = sorted(set(range(len(param_shape))) - set(axes))
+        if not reduce_dims:
+            return var_name
+        return f"torch.sum({var_name}, {reduce_dims})"
 
     def _sum_source(self, out_node: Node) -> tuple[Node, Node, list[Node]]:
         """Trace views and final value operations back to a possible sum."""
@@ -4848,6 +4963,7 @@ class FXToHelionConverter:
                     "FX Node or None); cannot generate gradient assignment"
                 )
             var_name = node_to_var.get(out_node.name, self._get_var_name(out_node.name))
+            self._grad_value_nodes[grad_name] = out_node
             # A narrow cast or scale of a completed gradient cannot run
             # on its separate partials. Keep the variable before that
             # operation for a split store and emit the tail on the host.
@@ -5235,11 +5351,27 @@ class FXToHelionConverter:
                 )
             )
         else:
-            # All inputs have iter_ndim — single shared `tile` indexer.
+            # All inputs have iter_ndim — single shared `tile` indexer. A
+            # param that outranks the iteration tensor (grad_out when the
+            # only body operand was a broadcast row/column vector) instead
+            # gets ':' on its broadcast axes so the value keeps the extent
+            # the store reduction below folds away.
+            broadcast_params: dict[str, tuple[int, ...]] = {}
             for p in input_params:
-                if any(
+                p_shape = self._param_shape(p)
+                if len(p_shape) > iter_ndim:
+                    broadcast_params[p] = p_shape
+                    mapped = self._broadcast_param_mapping(p, iter_shape)
+                    parts = [
+                        ":"
+                        if mapped[dim] is None
+                        else ("tile" if iter_ndim == 1 else f"tile[{mapped[dim]}]")
+                        for dim in range(len(p_shape))
+                    ]
+                    index = ", ".join(parts)
+                elif any(
                     size == 1 and iter_shape[dim] == 1
-                    for dim, size in enumerate(self._param_shape(p)[:iter_ndim])
+                    for dim, size in enumerate(p_shape[:iter_ndim])
                 ):
                     tiles = (
                         ["tile"]
@@ -5256,7 +5388,8 @@ class FXToHelionConverter:
                 loop_body.append(parse_stmt(line))
 
             for grad_name, var_name in output_assignments:
-                loop_body.append(parse_stmt(f"{grad_name}[tile] = {var_name}"))
+                value = self._store_reduced_value(grad_name, var_name, broadcast_params)
+                loop_body.append(parse_stmt(f"{grad_name}[tile] = {value}"))
 
             body.append(
                 ast.For(
@@ -5431,6 +5564,48 @@ def _collect_reduce_dims(
                 dim % iter_ndim if iter_ndim is not None else dim for dim in dims
             )
     return reduce_dims
+
+
+def _extract_store_value_axes(forward_graph: torch.fx.Graph) -> tuple[int, ...] | None:
+    """Dims of the max-ndim store targets the stored value spans itself.
+
+    Right-aligns each store value's fake shape against the subscript and
+    marks a dim real when the value's extent there is not 1. The result is
+    the intersection across those stores. This is the witness that tells a
+    row broadcast from a column broadcast on a square output apart, which
+    dim sizes cannot. ``None`` when no store yields a usable shape.
+    """
+    max_ndim = 0
+    stores: list[Node] = []
+    for node in forward_graph.nodes:
+        if (
+            node.op != "call_function"
+            or getattr(node.target, "__name__", "") != "store"
+        ):
+            continue
+        sub = node.args[1]
+        if isinstance(sub, (list, tuple)):
+            stores.append(node)
+            max_ndim = max(max_ndim, len(sub))
+    axes: set[int] | None = None
+    for node in stores:
+        sub = node.args[1]
+        if not isinstance(sub, (list, tuple)) or len(sub) != max_ndim:
+            continue
+        value = node.args[2] if len(node.args) > 2 else None
+        if not isinstance(value, Node):
+            # A literal float or SymInt store carries no axis information.
+            continue
+        val = value.meta.get("val")
+        if not isinstance(val, torch.Tensor):
+            continue
+        shape = tuple(val.shape)
+        if len(shape) > max_ndim:
+            return None
+        offset = max_ndim - len(shape)
+        this_axes = {j + offset for j, size in enumerate(shape) if size != 1}
+        axes = this_axes if axes is None else axes & this_axes
+    return tuple(sorted(axes)) if axes is not None else None
 
 
 def _extract_forward_full_slice_dims(forward_graph: torch.fx.Graph) -> tuple[int, ...]:
@@ -6812,6 +6987,7 @@ def backward(
             )
         forward_reduce_dims = _extract_forward_reduce_dims(fwd_graph)
         forward_full_slice_dims = _extract_forward_full_slice_dims(fwd_graph)
+        forward_store_value_axes = _extract_store_value_axes(fwd_graph)
         forward_untiled_inputs = _extract_forward_untiled_inputs(fwd_graph)
         has_root_matmul = _forward_has_root_matmul(fwd_graph)
 
@@ -7058,6 +7234,7 @@ def backward(
             grad_out_shapes=tuple(g.shape for g in grad_outs),
             forward_reduce_dims=forward_reduce_dims,
             forward_full_slice_dims=forward_full_slice_dims,
+            forward_store_value_axes=forward_store_value_axes,
             forward_untiled_inputs=forward_untiled_inputs,
             has_root_matmul=has_root_matmul,
             bw_module=bw_module,
