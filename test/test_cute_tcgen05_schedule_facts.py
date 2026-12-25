@@ -2728,6 +2728,70 @@ def test_unaligned_rows_store_through_the_staged_tile(
         assert "_staged_col = cutlass.Int32(_staged_c * 32) + " in source
 
 
+@pytest.mark.parametrize("column_major", [False, True])
+def test_pair_stores_through_an_unaligned_output(column_major: bool) -> None:
+    """Both orientations of the same physical destination. A T2R thread
+    owns a row, so only row-major stores need the warp transpose in SMEM."""
+    a, b, out = bf16_mm_args(1024, 515, 512)
+    args = (b.T, a.T, out.T) if column_major else (a, b, out)
+    config = helion.Config(
+        block_sizes=[256, 256, 128],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+        tcgen05_ab_stages=3,
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = plain_mm_into._bind_isolated(args).to_code(config)
+    assert "CtaGroup.TWO" in code
+    if column_major:
+        full, edge = full_and_edge_store_bodies(code)
+        assert "cute.copy(tcgen05_simt_atom, tcgen05_tTR_rD" in full
+        assert "num_bits_per_copy=cutlass.BFloat16.width" in edge
+        assert "tcgen05_edge_dst, pred=tcgen05_edge_pred)" in edge
+        assert "tcgen05_tTR_rD[_edge_i]" not in edge
+        assert "tcgen05_staged_tile" not in code
+    else:
+        # Three AB stages leave room for one 128x64 fragment per CTA.
+        assert "tcgen05_staged_tile" in code
+        assert "cute.make_layout((128, 64), stride=(72, 1))" in code
+        assert "tcgen05_staged_bounds" in code
+        assert "cute.make_identity_tensor((1024, 515))" in code
+        assert "tcgen05_staged_barrier.arrive_and_wait()" in code
+
+
+def test_swapped_tma_packet_bounds() -> None:
+    a = torch.empty(4096, 512, dtype=torch.bfloat16)
+    b = torch.empty(1004, 512, dtype=a.dtype).T
+    out = torch.empty(4096, 1024, dtype=a.dtype)[:, :1004]
+    config = helion.Config(
+        block_sizes=[256, 256, 64],
+        pid_type="persistent_blocked",
+        tcgen05_cluster_m=2,
+        tcgen05_tile_n=224,
+        tcgen05_swap_ab=True,
+        tcgen05_ab_stages=4,
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = plain_mm_into._bind_isolated((a, b, out)).to_code(config)
+    assert "'d_extents': [4096, 1004]" in code
+    assert "'d_tma_extents': [4096, 1000]" in code
+    assert "_coord[0] >= 1000 and cute.elem_less(_coord, (1004, 4096))" in code
+
+
+def test_a_persistent_auxiliary_store_stages_unaligned_rows() -> None:
+    a, b, out = bf16_mm_args(1024, 515, 512)
+    bias = torch.empty(515, dtype=out.dtype)
+    config = helion.Config(
+        block_sizes=[128, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_ab_stages=2,
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = bias_mm_into._bind_isolated((a, b, bias, out)).to_code(config)
+    assert "tcgen05_staged_tile" in code
+    assert "tcgen05_staged_bounds" in code
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _two_output_mm_into(
     a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, out2: torch.Tensor

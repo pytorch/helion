@@ -107,9 +107,7 @@ def append_epilogue_tma_wrapper(
     # output takes ``(arg2_shape1, arg2_shape0, 1):(arg2_stride1,
     # arg2_stride0, 0)``, its column-major D tile then landing row-major.
     swap_view = worklist_nm_store or transposed
-    assert not transposed or (
-        rank3_mnl_tensor and not bounded_output_shift and extents is None
-    )
+    assert not transposed or (rank3_mnl_tensor and not bounded_output_shift)
     d_store_layout = (
         "cutlass.utils.layout.LayoutEnum.COL_MAJOR"
         if worklist_nm_store or column_major
@@ -257,6 +255,16 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     c_stage_count = ctx.plan_int("c_stage_count")
     output_dtype = str(plan["output_dtype"])
     kernel_args = [str(arg) for arg in cast("list[object]", plan["kernel_args"])]
+    # The launch checks d_extents, including any tail written directly by
+    # the epilogue. Only the TensorMap stops at the last whole packet.
+    d_extents = cast("list[int] | None", plan.get("d_extents"))
+    tma_extents = cast("list[int] | None", plan.get("d_tma_extents", d_extents))
+    if plan.get("d_transposed") and tma_extents is not None:
+        # Launch checks use argument order. Both the descriptor and its
+        # coordinate tensor use the transposed (N, M) tile order.
+        assert d_extents is not None
+        d_extents = d_extents[::-1]
+        tma_extents = tma_extents[::-1]
     d_bool_storage = bool(plan.get("d_bool_storage"))
     # PyTorch stores ``torch.bool`` as 1-byte values (0/1), whereas CuTe DSL
     # treats ``cutlass.Boolean`` as 1-bit; recast the GMEM pointer to
@@ -337,7 +345,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             if d_lp_count == 2
             else ((0, 2, 1) if d_batch_dim == 1 else (1, 2, 0))
         )
-        if (d_extents := plan.get("d_extents")) is None:
+        if tma_extents is None:
             if d_bool_storage:
                 shape_expr = ", ".join(f"arg{d_idx}_shape{a}" for a in d_order)
                 stride_expr = ", ".join(f"arg{d_idx}_stride{a}" for a in d_order)
@@ -353,7 +361,7 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             # stops at the GEMM's (M, N), as a rank-2 one's does below. Keep
             # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
             # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
-            rows, cols = cast("list[int]", d_extents)
+            rows, cols = tma_extents
             rows_expr = _dynamic_size_one_extent(rows)
             cols_expr = _dynamic_size_one_extent(cols)
             batch_shapes = ", ".join(f"arg{d_idx}_shape{a}" for a in d_order[2:])
@@ -380,12 +388,12 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
             f"(arg{d_idx}_shape0, arg{d_idx}_shape2), "
             f"stride=(arg{d_idx}_stride0, arg{d_idx}_stride2)))"
         )
-    elif (d_extents := plan.get("d_extents")) is not None:
+    elif tma_extents is not None and not plan.get("rank3_mnl_tensor"):
         # A destination larger than the GEMM: the TensorMap clips the edge
         # tiles at the GEMM's (M, N), not at the destination's shape. Keep
         # size-1 extents dynamic (``cutlass.Int32(1)``) so CuTe does not
         # collapse the coordinate mode on SM100 CtaGroup.TWO TMA stores.
-        rows, cols = cast("list[int]", d_extents)
+        rows, cols = tma_extents
         rows_expr = _dynamic_size_one_extent(rows)
         cols_expr = _dynamic_size_one_extent(cols)
         d_tensor_name = f"{kernel_args[0]}_d_view"
@@ -420,13 +428,22 @@ def emit_d_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         column_major=bool(plan.get("d_column_major")),
         transposed=bool(plan.get("d_transposed")),
         bounded_output_shift=bool(plan.get("bounded_output_shift")),
-        extents=(
-            None
-            if (d_extents := plan.get("d_extents")) is None
-            else cast("tuple[int, int]", tuple(cast("list[int]", d_extents)))
-        ),
+        extents=None if tma_extents is None else (tma_extents[0], tma_extents[1]),
         bool_storage=d_bool_storage,
     )
+    if tma_extents != d_extents:
+        # For 259 columns stored in tiles of 256, a 256-column coordinate
+        # tensor divides into one tile with stride zero. Tile 1 would then
+        # write over tile 0. Span the original tile grid so tile 1 starts
+        # at column 256 and the descriptor clips every store in it.
+        assert d_extents is not None
+        rows_expr, cols_expr = map(_dynamic_size_one_extent, d_extents)
+        coords = kernel_args[1]
+        ctx.body.append(
+            f"    {coords} = cute.make_tensor({coords}.iterator, "
+            f"cute.make_layout(({rows_expr}, {cols_expr}, *{coords}.shape[2:]), "
+            f"stride={coords}.stride))"
+        )
 
 
 def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:

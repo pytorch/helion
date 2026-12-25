@@ -2318,6 +2318,16 @@ def test_region_launches_store_partial_tiles_through_tma(
         config = _region_edge_config(bound, merge=merge, block_n=block_n)
         stages = stage_sources(_render(bound, helion.Config.from_dict(config)))
         assert len(stages) == (1 if merge else 2)
+        # Padding and storage following a view look alike. Let the
+        # descriptor write only whole packets in either case.
+        for n in ns:
+            if n % 8:
+                prefix = n - n % 8
+                assert any(
+                    f"'d_tma_extents': [8192, {prefix}]" in stage
+                    and f"_coord[1] >= {prefix}" in stage
+                    for stage in stages
+                )
         for stage in stages:
             assert "tcgen05_tma_store_atom" in stage
             assert "cute.nvgpu.CopyR2GOp()" not in stage
