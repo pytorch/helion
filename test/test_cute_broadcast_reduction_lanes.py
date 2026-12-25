@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from helion._compiler.cute.analysis import broadcast_axis
 from helion._compiler.cute.analysis.broadcast_axis import explicitly_replicated_axis
@@ -21,6 +22,8 @@ from helion._compiler.tile_strategy import _live_lane_setup
 from helion._testing import cpu_render_target
 from helion._testing.cute_broadcast_reduction import BROADCAST_PHYSICAL_CONFIGS
 from helion._testing.cute_broadcast_reduction import broadcast_count
+from helion._testing.cute_broadcast_reduction import max_after_masking_first_positive
+from helion._testing.cute_broadcast_reduction import row_tile_config
 from helion._testing.cute_codegen import cpu_bind
 
 pytestmark = pytest.mark.cpu_only
@@ -228,3 +231,32 @@ def test_reexpanded_reduction_keeps_its_synthetic_owner(reexpand: int) -> None:
         and node.target.id.startswith("synthetic_lane_")
         for node in ast.walk(ast.parse(source))
     )
+
+
+def test_expand_and_view_do_not_guard_on_an_unknown_size() -> None:
+    rows = ShapeEnv().create_unbacked_symint()
+    meta = torch.device("meta")
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    source.meta["val"] = torch.empty((rows, 8), device=meta)
+    expanded = graph.call_function(torch.ops.aten.expand.default, (source, [16, 8]))
+    expanded.meta["val"] = torch.empty((16, 8), device=meta)
+    reshaped = graph.call_function(torch.ops.aten.view.default, (source, [8, -1]))
+    reshaped.meta["val"] = torch.empty((8, rows), device=meta)
+    # Both 1 and 16 are possible for rows. Neither replication in the
+    # expand nor a singleton-only reshape has been proved.
+    assert not explicitly_replicated_axis(expanded, 0)
+    assert not explicitly_replicated_axis(reshaped, 1)
+
+
+def test_broadcast_reduction_keeps_tile_symbol_across_renders() -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            max_after_masking_first_positive, (torch.empty(512, 64), torch.empty(512))
+        )
+        # The 64-column iota broadcasts across a symbolic row tile. Its
+        # length coincides with the tile's hint, not its configured size.
+        config = row_tile_config(128)
+        first = bound.to_code(config, output_origin_lines=False)
+        bound.to_code(row_tile_config(16))
+        assert bound.to_code(config, output_origin_lines=False) == first

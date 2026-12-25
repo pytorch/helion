@@ -32,3 +32,18 @@ def broadcast_count(
             reduced = padded.sum(1).reshape(-1)
         output[tile] = reduced
     return output
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def max_after_masking_first_positive(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        values = x[row, :]
+        col = hl.arange(x.size(1))
+        first = torch.where(values > 0, col, x.size(1)).amin(-1)
+        out[row] = torch.where(col == first[:, None], 0.0, values).amax(-1)
+
+
+def row_tile_config(rows: int) -> helion.Config:
+    return helion.Config(
+        block_sizes=[rows], num_threads=[8, 16], cute_vector_widths=[4, 1]
+    )
