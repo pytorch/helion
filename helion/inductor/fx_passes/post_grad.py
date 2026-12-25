@@ -21,6 +21,7 @@ from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
+from .explicit_casts import restore_conversions
 from .online_softmax import online_softmax_patterns
 
 
@@ -138,11 +139,12 @@ def preserve_matmul_output_strides(graph: torch.fx.Graph) -> None:
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
-    before it (`inner`). For CuTe it sets the stride hint on matmul
-    epilogues. With cuda_backend "helion" before PyTorch 2.17 it
-    rewrites softmax to online softmax, as Inductor does for Triton:
-    torch.softmax(x, -1) is then one pass over each row for the max and the
-    sum of exps (online_softmax_reduce), and one that writes
+    before it (`inner`). It first restores the conversions that
+    explicit_casts.py kept apart (restore_conversions()). For CuTe it sets the
+    stride hint on matmul epilogues. With cuda_backend "helion" before
+    PyTorch 2.17 it rewrites softmax to online softmax, as Inductor does for
+    Triton: torch.softmax(x, -1) is then one pass over each row for the max and
+    the sum of exps (online_softmax_reduce), and one that writes
     exp(x - max) / sum, rather than three. From 2.17 on, Inductor's own
     pattern pass rewrites it, for HelionScheduling's feature ONLINE_SOFTMAX.
     A softmax over a cat is its parts' by then (HelionPostGradPrePass)."""
@@ -151,6 +153,8 @@ class HelionPostGradPass(CustomGraphModulePass):
         self.inner = inner
 
     def __call__(self, gm: torch.fx.GraphModule) -> None:
+        if inductor_config.cuda_backend == "helion":
+            restore_conversions(gm.graph)
         if self.inner is not None:
             self.inner(gm)
         # Choosing where to store the base also changes which kernel

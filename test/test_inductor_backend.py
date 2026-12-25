@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch._dynamo.utils import counters
+from torch._higher_order_ops.foreach_map import foreach_map
 from torch._inductor import config
 from torch._inductor import metrics
 from torch._inductor.choices import InductorChoices
@@ -786,6 +787,11 @@ class InductorBackendTestCase(TestCase):
         )
         self.assertIn("torch.amax(", source)
 
+        def through_complex(x):
+            return F.pad(torch.softmax(x, -1).to(torch.complex64).float(), [0, 2])
+
+        self.compile(through_complex, x, tol=1e-5, backend=backend)
+
     def check_two_step_variance(self, backend):
         def fn(x):
             return torch.var_mean(x, -1, correction=0)
@@ -1137,6 +1143,122 @@ class InductorBackendTestCase(TestCase):
         nan_r, nan_e = result.isnan(), expected.isnan()
         distance = torch.where(nan_r & nan_e, 0.0, distance)
         return torch.where(nan_r ^ nan_e, math.inf, distance)
+
+    def check_explicit_casts(self, backend):
+        """fx_passes.explicit_casts: a downcast that the program asks for
+        rounds as in eager, one of a decomposition as in stock Inductor."""
+
+        def narrow(x):
+            y = x.bfloat16()
+            return y, y.float() * 256.0, y.float() + x
+
+        def stored(x):
+            return x.bfloat16()
+
+        def function(x):
+            return torch.as_tensor(x, dtype=torch.bfloat16).float() * 256.0
+
+        def chained(x):
+            # Onto a bf16 midpoint, in some rows. pointless_convert drops the
+            # first of two adjacent conversions.
+            return x.half().bfloat16().float()
+
+        def split(x):
+            y = torch.cat([x, x[:, :1]], -1).bfloat16()
+            return (y.float() * 256.0).sum(-1)
+
+        def shared(x):
+            # reuse_dtype_conversions takes the softmax's conversion for both.
+            return F.softmax(x, -1, dtype=torch.bfloat16), x.bfloat16().float() * 256
+
+        def fallback(x):
+            with torch.fx.traceback.annotate({"fallback_to_eager": True}):
+                y = x.bfloat16()
+            return y.float() * 256.0
+
+        def through_cuda(x):
+            return (x.to(DEVICE).half().float() * 2).cpu()
+
+        def mapped(x):
+            x = x.to(DEVICE)
+            return foreach_map(lambda t: t.bfloat16().float() * 256.0, [x])[0].cpu()
+
+        def scales(x):
+            return x.view(torch.float8_e8m0fnu).half().float()
+
+        ones = torch.full((8, 100), 1.001, device=DEVICE)
+        ints = torch.full((8, 100), 257, dtype=torch.int32, device=DEVICE)
+        # Just above a bf16 midpoint, onto which fp32 would round it. Eager goes
+        # through fp32 in some nightlies, so the exact rounding is written out.
+        fp64 = torch.full((8, 100), 1.0, dtype=torch.float64, device=DEVICE)
+        fp64 += 2**-8 + 2**-30
+        exact = torch.full((8, 100), 1 + 2**-7, dtype=torch.bfloat16, device=DEVICE)
+        self.compile(stored, fp64, expected=exact, tol=0, backend=backend)
+        for fn, x in (
+            (narrow, ones),
+            (narrow, ints),
+            (function, ones),
+            (chained, torch.linspace(0.99, 1.01, 4096, device=DEVICE)),
+            (split, ones),
+            (shared, ones),
+            (through_cuda, ones.cpu()),
+            (mapped, ones),
+            (mapped, ones.cpu()),
+            (fallback, ones),
+        ):
+            # The FX cache ignores the annotation of fallback, whose graph is
+            # that of function without it.
+            with self.subTest(fn=fn.__name__, dtype=x.dtype), fresh_cache():
+                self.compile(fn, x, expected=fn(x), tol=0, backend=backend)
+        self.assertIn("torch.ops.prims.convert_element_type.default(", self.code)
+        if backend == "triton":
+            # Powers of two up to 2**127 and a NaN. CuTe refuses their bit cast.
+            x = torch.arange(256, dtype=torch.uint8, device=DEVICE)
+            self.compile(scales, x, expected=scales(x), tol=0, backend=backend)
+
+        # The same graph once decomposed, which the partitioner's CSE and the
+        # FX cache would merge.
+        def implicit(x):
+            return F.silu(x) + 2
+
+        def explicit(x):
+            a = x.float()
+            return (a / (torch.exp(-a) + 1)).bfloat16() + 2
+
+        def training(x):
+            return implicit(x.detach()), explicit(x.detach()), x + 1
+
+        x = torch.linspace(-6, 6, 4096, device=DEVICE, dtype=torch.bfloat16)
+        wide, rounded = self.stock_inductor(implicit, x), explicit(x)
+        self.assertFalse(torch.equal(wide, rounded))
+        with (
+            fresh_cache(),
+            config.patch(fx_graph_cache=True, force_disable_caches=False),
+        ):
+            self.compile(implicit, x, expected=wide, tol=0, backend=backend)
+            self.compile(explicit, x, expected=rounded, tol=0, backend=backend)
+        self.compile(
+            training,
+            x.requires_grad_(),
+            expected=(wide, rounded, x + 1),
+            tol=0,
+            backend=backend,
+        )
+        self.result[2].sum().backward()
+        self.assertEqual(x.grad, torch.ones_like(x))
+
+    def check_explicit_cast_in_attention(self, backend):
+        # 11 * half(1 / 11) * 1.75 rounds to 1.7490234375. Inductor's SDPA
+        # pattern would drop the cast, and cuDNN's SDPA returns 1.75.
+        def attention(q, k, v):
+            q, k, v = (t.permute(0, 2, 1, 3) for t in (q, k, v))
+            scores = q @ k.transpose(-2, -1) / 8.0
+            return torch.softmax(scores.float(), -1).half() @ v
+
+        q = torch.zeros((2, 11, 4, 64), device=DEVICE, dtype=torch.float16)
+        args = q, torch.zeros_like(q), torch.full_like(q, 1.75)
+        expected = attention(*args)
+        self.compile(attention, *args, expected=expected, tol=0, backend=backend)
 
     def check_emulated_pointwise(self, backend):
         """Under emulate_precision_casts each element of a bf16 or fp16
@@ -3177,7 +3299,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
         cl = torch.channels_last
         args = [randn(8, 32, 28, 28).to(memory_format=cl) for _ in range(2)]
-        first, *rest = self.compile(silu_backward, *args, tol=2e-2, backend="cute")
+        # The reference in bf16: with fp32 inputs .to(g.dtype) would not round.
+        first, *rest = self.compile(
+            silu_backward,
+            *args,
+            expected=silu_backward(*args),
+            tol=2e-2,
+            backend="cute",
+        )
         self.assertTrue(rest)
         self.assertRegex(first, r"out0\[[^\]]*tile_r[^\]]*\] = ")
         self.assertIn("acc = acc + torch.sum(", first)
@@ -3304,6 +3433,13 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # Swin's padded softmax as one kernel, compiled and run by the CuTe
         # backend.
         self.check_padded_softmax("cute")
+
+    def test_explicit_casts(self):
+        self.check_explicit_casts("cute")
+
+    @needs_native_matmul
+    def test_explicit_cast_in_attention(self):
+        self.check_explicit_cast_in_attention("cute")
 
     def test_emulated_pointwise(self):
         self.check_emulated_pointwise("cute")
@@ -5285,6 +5421,13 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # Triton backend.
         self.check_padded_softmax("triton")
 
+    def test_explicit_casts(self):
+        self.check_explicit_casts("triton")
+
+    @needs_native_matmul
+    def test_explicit_cast_in_attention(self):
+        self.check_explicit_cast_in_attention("triton")
+
     def test_emulated_pointwise(self):
         self.check_emulated_pointwise("triton")
 
@@ -5877,8 +6020,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # computed in the split's first kernel (reindex_onto_reduction()): the
         # pointwise node's loops follow the y (chunks), r and x the
         # first kernel reads, which then stores the output and sums it,
-        #     out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
-        #     acc = acc + torch.sum(tmp8, -2)
+        #     tmp10 = tmp9.to(torch.float32)  # tmp9 = tmp8.to(torch.bfloat16)
+        #     out0[tile_y, tile_r, tile_x] = tmp10.to(torch.bfloat16)
+        #     acc = acc + torch.sum(tmp10, -2)
         # instead of reading it back from a pointwise kernel of its own.
         self.enterContext(config.patch({"triton.mix_order_reduction": True}))
         cl = torch.channels_last
@@ -5927,7 +6071,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             ),
         ]
         for fn, *args in cases:
-            first, *rest = self.compile(fn, *args, tol=2e-2)
+            # The reference in bf16: with fp32 inputs .to(g.dtype) would not
+            # round.
+            first, *rest = self.compile(fn, *args, expected=fn(*args), tol=2e-2)
             self.assertTrue(rest, fn.__name__)
             self.assertRegex(first, r"out0\[[^\]]*tile_r[^\]]*\] = ")
             self.assertIn("acc = acc + torch.sum(", first)
