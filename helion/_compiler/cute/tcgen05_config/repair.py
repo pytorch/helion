@@ -9794,6 +9794,20 @@ def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -
         blocks[mi] = limit
 
 
+def _partial_m_needs_flat(state: CuteTcgen05Config, bm: int) -> bool:
+    """Whether a persistent single-CTA tile of `bm` rows would leave rows of
+    the last M tile, which such a tile cannot clip."""
+    extents = state.matmul_compile_time_static_extents
+    return (
+        extents is not None
+        and type(extents[0]) is int
+        and extents[0] % bm != 0
+        and not state.matmul_has_leading_passthrough
+        and state.grouped_worklist_smem_facts is None
+        and state.member_count <= 1
+    )
+
+
 def _fix_cluster_m1_persistent_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -9809,6 +9823,17 @@ def _fix_cluster_m1_persistent_search_config(
     config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
         _fix_staged_one_cta_m(state, config)
+        # A fixed N (block_size=[None, 128]) leaves the tile read-only.
+        # Check M after clamping. At M=144 the last 16 rows would hit
+        # "if _helion_tcgen05_persistent_total_tiles > 1: raise ...".
+        if state.staged_epilogue and "flat" in state.allowed_pid_types:
+            tiles = facts._matmul_config_view(state, config)
+            extents = state.matmul_compile_time_static_extents
+            if tiles is not None and extents is not None and extents[0] is not None:
+                blocks, mi, _, _ = tiles
+                bm = blocks[mi]
+                if type(bm) is int and bm > 0 and _partial_m_needs_flat(state, bm):
+                    config["pid_type"] = "flat"
         return
     block_sizes, m_index, n_index, k_index = config_view
     if (
@@ -9856,6 +9881,14 @@ def _fix_cluster_m1_persistent_search_config(
         # Narrowed to 128 columns, the sample runs the TMA K-tail kernel.
         block_sizes[n_index] = k_tail_n
     bn, bk = block_sizes[n_index], block_sizes[k_index]
+    if (
+        type(bm) is not int
+        or type(bn) is not int
+        or type(bk) is not int
+        or min(bm, bn, bk) <= 0
+    ):
+        # Seed transfer can reach this projection before validation.
+        return
     extents = state.matmul_compile_time_static_extents
     batched_one_cta_ragged_ok = (
         state.batched_one_cta_ragged_persistent
@@ -9869,9 +9902,6 @@ def _fix_cluster_m1_persistent_search_config(
         and type(extents[0]) is int
         and type(extents[1]) is int
         and type(extents[2]) is int
-        and type(bm) is int
-        and type(bn) is int
-        and type(bk) is int
         and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
         and bn >= 64
         and extents[1] % bn == 0
@@ -9885,19 +9915,11 @@ def _fix_cluster_m1_persistent_search_config(
         and extents[1] > 0
         and type(extents[2]) is int
         and extents[2] > 0
-        and type(bm) is int
-        and type(bn) is int
-        and type(bk) is int
         and not batched_one_cta_ragged_ok
         and (
             extents[2] < bk
             or (extents[2] % bk != 0 and (extents[0] % bm != 0 or extents[1] % bn != 0))
-            or (
-                extents[0] % bm != 0
-                and not state.matmul_has_leading_passthrough
-                and state.grouped_worklist_smem_facts is None
-                and state.member_count <= 1
-            )
+            or _partial_m_needs_flat(state, bm)
             or (
                 state.batched_one_cta_ragged_persistent
                 and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
@@ -9922,9 +9944,6 @@ def _fix_cluster_m1_persistent_search_config(
     )
     if (
         (state.output_edge_persistent_admitted or skinny_lt64_swap)
-        and isinstance(bm, int)
-        and isinstance(bn, int)
-        and isinstance(bk, int)
         and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_small_grid_n_edge_shape(state, bm=bm, bn=bn, bk=bk)

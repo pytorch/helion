@@ -2809,20 +2809,24 @@ def enable_cute_tcgen05_search(
             max_search_k = min(max_search_k, 128)
     if dual_b_count > 1:
         max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
-        if (
-            static_m is not None
-            and static_m < 128
-            and static_k is not None
-            and static_k >= 128
-            and _n_block_admits(env, lhs.shape[-2], 128)
-        ):
-            # Dual-B decode/small-M kernels (M < 128) run bm=128 CtaGroup.TWO
-            # (64 rows per CTA, 1 B TMA per CTA), matching QuACK/qk 128x{64,128}c2x1.
-            max_search_m = max(max_search_m, 128)
-            with contextlib.suppress(KeyError):
-                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
-                m_block_spec.allow_overshoot(128)
-                m_block_spec.pads_unit_extent = True
+    if (
+        static_m is not None
+        and static_m < TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and (
+            (spec.tcgen05.staged_epilogue and fixed_n_width is None)
+            or (dual_b_count > 1 and static_k is not None and static_k >= 128)
+        )
+        and _n_block_admits(env, lhs.shape[-2], TCGEN05_ONE_CTA_MAX_BLOCK_M)
+    ):
+        # Dual-B decode uses 128 rows across a CTA pair. A staged epilogue
+        # on one CTA also needs 128 rows: the 64-row default assigns two
+        # lanes per row and fails the staged epilogue ownership check.
+        # A full-width wt[t, :] operand has a working 64-row scalar path.
+        max_search_m = max(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        with contextlib.suppress(KeyError):
+            m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+            m_block_spec.allow_overshoot(TCGEN05_ONE_CTA_MAX_BLOCK_M)
+            m_block_spec.pads_unit_extent = True
     if static_m is not None and static_m < plan.min_search_m:
         # The frontend left the M search ceiling at the extent; the tcgen05
         # tile needs ``min_search_m`` rows (TMA zero-fills the rows past M

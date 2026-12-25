@@ -5578,7 +5578,20 @@ def _(state: CodegenState) -> ast.AST:
             finish_tcgen05_store()
         return ast.Constant(value=None)
 
-    if isinstance(value, ast.Name):
+    # A scalar accumulator name may also stand for a narrowed then
+    # widened tile. The plain store below only converts once (to the
+    # output dtype), losing the first cast in
+    #     scores[z.begin, y, x] = acc.to(torch.bfloat16).float()
+    # Let the epilogue classifier handle the inner cast for both the
+    # returned scores and any tile reductions that share their store.
+    round_trip = (
+        value_node is not None
+        and value_node.target is torch.ops.prims.convert_element_type.default
+        and isinstance(inner := value_node.args[0], torch.fx.Node)
+        and inner.target is torch.ops.prims.convert_element_type.default
+        and inner.args[1] != value_node.args[1]
+    )
+    if isinstance(value, ast.Name) and not round_trip:
         rewritten_stmt = _codegen_cute_store_tcgen05_tile(
             state,
             tensor,
