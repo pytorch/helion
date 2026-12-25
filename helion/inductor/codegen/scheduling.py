@@ -43,6 +43,7 @@ from ..support import ONLINE_SOFTMAX
 from ..support import UPCAST_TO_FP32
 from ..support import dot_layouts
 from ..support import factory_names_rdim
+from ..support import is_native_matmul
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
@@ -165,7 +166,7 @@ def backend_ops(backend: str) -> OrderedSet[str]:
 def has_dot(node: BaseSchedulerNode) -> bool:
     """Whether `node` holds a native matmul, which only HelionChoices lowers with
     cuda_backend "helion"."""
-    return any(snode.is_native_matmul() for snode in node.get_nodes())
+    return any(map(is_native_matmul, node.get_nodes()))
 
 
 class Unsupported(RuntimeError):
@@ -504,7 +505,7 @@ class HelionScheduling(SIMDScheduling):
         # also returning y, asks for a store over [tile_y, tile_r, tile_x]
         # for a [tile_y, tile_r] value. Keep a separate producer.
         if any(shape for _, shape in layouts) and any(
-            sn.is_native_matmul()
+            is_native_matmul(sn)
             and sn.used_buffer_names() & node1.get_buffer_names()
             and not all(
                 node1.scheduler.can_buffer_be_removed_through_fusion(

@@ -2381,6 +2381,38 @@ class TestInductorCute(InductorBackendTestCase):
         self.assertEqual(out, torch.full_like(out, 25.6), atol=0, rtol=0)
 
     @needs_native_matmul
+    def test_matmul_views(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def row_groups(a, b, v):
+            y = (a @ b).view(4096, 8, -1)
+            return y.flatten(1), y.float().sum((1, 2))
+
+        def column_groups(a, b, v):
+            y = a @ b
+            return y, y.unflatten(0, (4, -1)).transpose(1, 2).float().sum((0, 2))
+
+        # The add reads v[tile_x.index // 128], which the dot cannot load.
+        def group_bias(a, b, v):
+            return (a @ b).view(4096, 8, -1) + v.view(1, 8, 1)
+
+        def values(*shape):
+            return torch.randint(-1, 2, shape, dtype=torch.bfloat16, device=DEVICE)
+
+        args = values(4096, 64), values(64, 1024), values(8)
+        for fn, partials in (
+            (row_groups, True),
+            (column_groups, True),
+            (group_bias, False),
+        ):
+            with self.subTest(fn=fn.__name__):
+                dot, _ = self.compile(
+                    fn, *args, expected=fn(*args), backend="cute", tol=0
+                )
+                self.assertEqual("return ws" in dot, partials)
+
+    @needs_native_matmul
     @skipIfRefEager("ref mode does not trace Helion template kernels")
     def test_matmul_epilogue_feeds_template(self):
         # The next SchedulerNode wraps a template, not a native matmul.
