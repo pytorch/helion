@@ -966,10 +966,8 @@ def memory_op_slots(
     ]
 
 
-def snapshot_memory_op_slots(
-    device_ir: DeviceIR,
-) -> dict[torch.fx.Node, tuple[MemoryOpSlotOverride, ...]]:
-    """Capture all reachable visits, reusing slots pinned by an earlier pass."""
+def annotate_memory_op_slots(device_ir: DeviceIR) -> tuple[torch.fx.Node, ...]:
+    """Annotate reachable visits and return only nodes annotated by this pass."""
     from ..language import memory_ops
     from .device_function import MEMORY_OP_SLOT_OVERRIDE_META
     from .device_function import MemoryOpSlotOverride
@@ -980,16 +978,17 @@ def snapshot_memory_op_slots(
     load_modifiers = itertools.count()
     store_modifiers = itertools.count()
     ops = iter_memory_op_slots(device_ir.graphs, device_ir.root_ids, unreached=False)
+    annotated = False
     for order, (_, node, slot) in enumerate(ops):
         if MEMORY_OP_SLOT_OVERRIDE_META in node.meta:
-            # The logical iterator skips sibling pieces. A subsequent rewrite
-            # needs the physical nodes as well, including their cache slots.
-            return {
-                n: n.meta[MEMORY_OP_SLOT_OVERRIDE_META]
-                for info in device_ir.graphs
-                for n in info.graph.nodes
-                if MEMORY_OP_SLOT_OVERRIDE_META in n.meta
-            }
+            # Keep physical cache slots assigned by an earlier epilogue split.
+            if slots:
+                missing = next(iter(slots))
+                raise AssertionError(f"Missing memory-op slot annotation on {missing}")
+            annotated = True
+            continue
+        if annotated:
+            raise AssertionError(f"Missing memory-op slot annotation on {node}")
         evict = modifier = None
         if node.target is memory_ops.load:
             if _load_needs_eviction_tunable(node):
@@ -1000,7 +999,17 @@ def snapshot_memory_op_slots(
         slots.setdefault(node, []).append(
             MemoryOpSlotOverride(slot, evict, modifier, order)
         )
-    return {node: tuple(overrides) for node, overrides in slots.items()}
+    for node, overrides in slots.items():
+        node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = tuple(overrides)
+    return tuple(slots)
+
+
+def clear_memory_op_slot_annotations(nodes: tuple[torch.fx.Node, ...]) -> None:
+    """Undo this pass's annotations when no rewrite matched."""
+    from .device_function import MEMORY_OP_SLOT_OVERRIDE_META
+
+    for node in nodes:
+        del node.meta[MEMORY_OP_SLOT_OVERRIDE_META]
 
 
 def codegen_memory_op_fact_pairs(
@@ -2840,9 +2849,8 @@ class DeviceIR:
             for block_id, size in configured_block_sizes.items()
         }
         descriptor_outputs: set[torch.fx.Node] = set()
-        slots = snapshot_memory_op_slots(self)
-        for node, overrides in slots.items():
-            node.meta[MEMORY_OP_SLOT_OVERRIDE_META] = overrides
+        annotated = annotate_memory_op_slots(self)
+        for node in annotated:
             if node.target is memory_ops.load:
                 continue
             indexing = (
@@ -2853,12 +2861,12 @@ class DeviceIR:
             if any(
                 visit.indexing_index is not None
                 and _indexing_uses_tensor_descriptor(indexing, visit.indexing_index)
-                for visit in overrides
+                for visit in node.meta[MEMORY_OP_SLOT_OVERRIDE_META]
             ):
                 descriptor_outputs.add(node)
 
         changed = False
-        reachable = {node.graph for node in slots}
+        reachable = {node.graph for node in annotated}
         for graph_info in self.graphs:
             # Leave unused reduction alternatives intact: they have no pinned visits.
             if graph_info.graph not in reachable:
@@ -2871,8 +2879,7 @@ class DeviceIR:
                 configured_extents,
             )
         if not changed:
-            for node in slots:
-                del node.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+            clear_memory_op_slot_annotations(annotated)
             return
 
         # Store pieces share indexing but consume cache modifiers in
