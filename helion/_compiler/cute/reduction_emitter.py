@@ -1460,6 +1460,9 @@ class CutePersistentReductionEmitter(
                 f"synthetic_lane_{block_index}",
                 dce=False,
             )
+            fn.cute_state.lanes.full_slice_lanes[strategy._synthetic_cute_lane_var] = (
+                block_index
+            )
             strategy._synthetic_cute_lane_extent = lane_extent
             if strategy._cute_resident_reduction:
                 width = _configured_block_entry(
@@ -1615,6 +1618,9 @@ class CutePersistentReductionEmitter(
             strategy._thread_count = int(numel) // width
         strategy._synthetic_cute_lane_var = fn.new_var(
             f"synthetic_lane_{block_index}", dce=False
+        )
+        fn.cute_state.lanes.full_slice_lanes[strategy._synthetic_cute_lane_var] = (
+            block_index
         )
         strategy._synthetic_cute_lane_extent = lanes
         strategy._cute_unrolled_masked_row = True
@@ -3299,6 +3305,9 @@ class CuteLoopedReductionEmitter(
                         f"reduction_vec_lane_{block_index}",
                         dce=False,
                     )
+                    strategy.fn.cute_state.lanes.full_slice_lanes[vec_lane_var] = (
+                        block_index
+                    )
                     context.base_index_var = strategy.fn.new_var(
                         f"reduction_lane_base_{block_index}",
                         dce=False,
@@ -3333,6 +3342,9 @@ class CuteLoopedReductionEmitter(
                     # per-element tail.
                     context.chunk_full_var = strategy.fn.new_var(
                         f"reduction_chunk_full_{block_index}", dce=True
+                    )
+                    strategy.fn.cute_state.lanes.whole_chunk_flags.add(
+                        context.chunk_full_var
                     )
                     chunk_mask_stmts.append(
                         statement_from_string(

@@ -827,9 +827,40 @@ def _peel_vector_tails(s: _DeviceBodyState) -> None:
     )
 
 
+def _copied_rows(s: _DeviceBodyState) -> frozenset[str]:
+    """The lanes of the full slices that nothing reduces, scans or contracts.
+
+    None in a binding whose code an unversioned AOT bundle may hold
+    (``ConfigSpec.unversioned_aot_code``): the bundle launches the code for
+    inputs at any base residue, and its export has no import of the packet
+    stores."""
+    from ...matmul_utils import matmul_contraction_block_ids
+    from ..reduction_coordinates import reduced_block_ids
+
+    env = s.ctx.env
+    spec = env.config_spec
+    if spec.unversioned_aot_code:
+        return frozenset()
+    combined = {
+        env.canonical_block_id(block_id)
+        for block_id in (
+            *reduced_block_ids(s.fn.codegen),
+            *spec.cute_user_reduce_block_ids,
+            *spec.cute_scanned_block_ids,
+            *matmul_contraction_block_ids(),
+        )
+    }
+    return frozenset(
+        lane
+        for lane, block_id in s.fn.cute_state.lanes.full_slice_lanes.items()
+        if env.canonical_block_id(block_id) not in combined
+    )
+
+
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import vectorize_affine_tile_lanes
 
+    copied_rows = _copied_rows(s)
     store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     # ``cute_pointer_packets`` acts in a kernel with static shapes and
     # ``index_dtype=torch.int32`` only (``register_search_surface`` offers
@@ -869,6 +900,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             device_pointers=device_pointers,
             inline_asm=inline_asm,
             masked_packets=masked_packets,
+            copied_rows=copied_rows,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -881,6 +913,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             device_pointers=device_pointers,
             inline_asm=inline_asm,
             masked_packets=masked_packets,
+            copied_rows=copied_rows,
         )
 
 

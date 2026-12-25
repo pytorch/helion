@@ -13283,7 +13283,11 @@ these labelled lines.
   fragment packet routes (`cute_fragment_vector_io`,
   `cute_fragment_packet_loads`, the direct MMA pair store, the warp carry
   and its row dot) test the launched pointer alignment and are not
-  affected.
+  affected. Nor are the packets that `vectorize_affine_tile_lanes` forms
+  over the lanes of a full slice which a kernel copies or fills, but for
+  two forms: those of `pure_lane_packets.py`, which a pointwise kernel
+  tries first (a row addressed by its own tile, in one vector per
+  thread), and those of a binding that an unversioned AOT bundle may hold.
 - What is wrong: the wrapper computes with each call's tensors, while a
   static-shape trace reads them on stand-ins at storage offset 0
   (`tensor-storage-property-taken-at-trace-time`). Take a fresh allocation
