@@ -31,6 +31,7 @@ from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import stage_sources
 from helion._testing.cute_codegen import tcgen05_target as _target
 from helion._testing.cute_fragment_arena import (
     resident_while_recurrence as _resident_while_recurrence,
@@ -48,6 +49,7 @@ from helion._testing.cute_repeated_axes import full_slice_row_sum
 from helion._testing.cute_repeated_axes import grid_full_slice_add
 from helion._testing.cute_scan_kernels import computed_scan as _computed_scan
 from helion._testing.tunable_fragments import load_host_function
+from helion.autotuner import EnumFragment
 import helion.language as hl
 from helion.language._tracing_ops import _mask_to
 from helion.runtime.ref_mode import RefMode
@@ -7420,3 +7422,112 @@ def test_scan_of_tile_index_values_takes_the_extent_of_loaded_values():
         values = x * 2 + (torch.arange(37) if with_index else 0)
         expected = torch.cat([values[:32].cumsum(0), values[32:].cumsum(0)])
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_columns(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The columns of each matrix of ``x`` weighted by the sums of the rows of
+    ``x + 1``, and in a second launch their scaled totals."""
+    columns = torch.empty([x.size(0), x.size(2)], dtype=x.dtype, device=x.device)
+    total = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for i in hl.grid(x.size(0)):
+        weight = (x[i, :, :] + 1.0).sum(1)
+        for tile in hl.tile(x.size(2)):
+            columns[i, tile] = (x[i, :, tile] * weight[:, None]).sum(0)
+    hl.barrier()
+    for tile in hl.tile(x.size(0)):
+        scale = hl.register_tunable("scale", EnumFragment((2, 4.5)))
+        total[tile] = columns[tile, :].sum(1) * scale
+    return columns, total
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _part_sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of the parts of 64 elements of each row of ``x``, and in a second
+    launch their totals."""
+    parts = torch.empty([x.size(0), x.size(1) // 64], dtype=x.dtype, device=x.device)
+    total = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for row, part in hl.grid(parts.size()):
+        parts[row, part] = x[row, part * 64 + hl.arange(64)].sum()
+    hl.barrier()
+    for tile in hl.tile(x.size(0)):
+        total[tile] = parts[tile, :].sum(1)
+    return parts, total
+
+
+def _staged_config(bound, fields, chunk):
+    config = bound.config_spec.default_config()
+    loops = [chunk] * len(config.config["reduction_loops"])
+    config.config.update(fields, pid_type="flat", reduction_loops=loops)
+    return config
+
+
+_STAGED_SUMS = [
+    # The lanes of a warp hold a captured ``weight`` of up to 32 elements if
+    # their number is a power of two. A sum over 48 needs a fragment under any
+    # config, one over 4 only where an option of a fragment asks for it.
+    (48, {}),
+    (4, {"cute_fragment_threads": 64}),
+    (4, {"cute_fragment_reduction": "warp"}),
+    # A tunable of the other stage, chosen with another type than its default.
+    (4, {"cute_fragment_threads": 64, "scale": 4.5}),
+]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("rows", "fields"), _STAGED_SUMS, ids=str)
+@pytest.mark.parametrize("chunk", [8, 32])
+def test_a_fragment_of_a_stage_sums_whole_rows(rows, fields, chunk):
+    """The stages of ordered launches share graphs whose reductions are already
+    rolled into chunks. A fragment that took the loop of chunks for one of the
+    kernel's started the sum again in each."""
+    x = (torch.arange(2 * rows * 64).reshape(2, rows, 64) % 7).float()
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(_scaled_columns, (x,))
+        code = stage_sources(bound.to_code(_staged_config(bound, fields, chunk)))
+    assert "fragment_smem" in code[0]
+    assert f"for fragment_reduce_tile in range(0, 64, {chunk}):" in code[0]
+    columns = torch.full((2, 64), -99.0)
+    threads = fields.get("cute_fragment_threads", 128)
+    _simulate_fragment_warp_reduction(
+        code[0], {"x": x}, {"columns": columns}, 2, threads
+    )
+    expected = (x * (x + 1).sum(2, keepdim=True)).sum(1)
+    torch.testing.assert_close(columns, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_a_stage_sums_over_a_free_iota():
+    """Only a fragment has a rolled sum over an untiled ``hl.arange``, which a
+    stage has to see in the graphs from before it was rolled."""
+    x = (torch.arange(2 * 32 * 64).reshape(2, -1) % 7).float()
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(_part_sums, (x,))
+        code = stage_sources(bound.to_code(_staged_config(bound, {}, 16)))
+    assert "for fragment_reduce_tile in range(0, 64, 16):" in code[0]
+    parts = torch.full((2, 32), -99.0)
+    _simulate_independent_fragment(code[0], {"x": x}, {"parts": parts}, 64)
+    expected = x.reshape(2, 32, 64).sum(2)
+    torch.testing.assert_close(parts, expected, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize(("rows", "fields"), _STAGED_SUMS, ids=str)
+def test_a_fragment_of_a_stage_sums_whole_rows_native_values(rows, fields):
+    x = (torch.arange(3 * rows * 64, device=DEVICE).reshape(3, rows, 64) % 7).float()
+    bound = _scaled_columns.bind((x,))
+    columns, total = bound.compile_config(_staged_config(bound, fields, 16))(x)
+    expected = (x * (x + 1).sum(2, keepdim=True)).sum(1)
+    torch.testing.assert_close(columns, expected, rtol=0, atol=0)
+    scale = fields.get("scale", 2)
+    torch.testing.assert_close(total, expected.sum(1) * scale, rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+def test_a_stage_sums_over_a_free_iota_native_values():
+    x = (torch.arange(3 * 32 * 64, device=DEVICE).reshape(3, -1) % 7).float()
+    bound = _part_sums.bind((x,))
+    parts, total = bound.compile_config(_staged_config(bound, {}, 16))(x)
+    expected = x.reshape(3, 32, 64).sum(2)
+    torch.testing.assert_close(parts, expected, rtol=0, atol=0)
+    torch.testing.assert_close(total, expected.sum(1), rtol=0, atol=0)

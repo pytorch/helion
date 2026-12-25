@@ -517,9 +517,13 @@ def _prove_source(
 
 
 def specialize_selected_tunable_types(
-    func: HostFunction, graphs: Sequence[GraphInfo], config: Config
+    func: HostFunction,
+    originals: Sequence[GraphInfo],
+    graphs: Sequence[GraphInfo],
+    config: Config,
 ) -> None:
-    """Retype only copied nodes; never change the bound graph or its search space."""
+    """Retype the nodes of ``graphs``, copies of ``originals``; never change the
+    bound graph or its search space."""
     from .device_ir import NodeArgsGraphInfo
     from .device_ir import control_flow_child_graph_ids
 
@@ -573,7 +577,7 @@ def specialize_selected_tunable_types(
     # Rebind those links only in this config-local view.
     copies = {
         old: new
-        for original, copied in zip(func.device_ir.graphs, graphs, strict=True)
+        for original, copied in zip(originals, graphs, strict=True)
         for old, new in zip(original.graph.nodes, copied.graph.nodes, strict=True)
     }
     for graph in graphs:
