@@ -745,7 +745,19 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # A K-split cluster's N lanes take one output tile (the virtual pid
         # already collapses them, ``_tcgen05_linear_virtual_pid_expr``), so
         # the grouped decode sees whole tiles: 1 N tile per cluster box.
-        return self._tcgen05_cluster_n() // self._tcgen05_cluster_split_k()
+        width = self._tcgen05_cluster_n() // self._tcgen05_cluster_split_k()
+        if width > 1 and self._tcgen05_scheduler_axes(cluster_n=width) == (1, 0):
+            # With (N, M) PIDs, cluster peers are consecutive on the
+            # first axis. The box decode instead pairs the second axis.
+            # With 80 N tiles and 3 M tiles, group 2 moves (2, 1) to
+            # (0, 3), leaving (40, 1) unwritten. Use plain grouping on
+            # unpaired rows: the N count and group width are even, so
+            # consecutive peers stay together even in the final group.
+            # Keep the existing box order on complete grids.
+            rows = self.pid_info[1].static_num_pids()
+            if rows is None or rows % width:
+                return 1
+        return width
 
     def _tcgen05_l2_swizzle_size(self) -> int:
         """Return the L2 tile-scheduler swizzle size (Quack ``max_swizzle_size``).
