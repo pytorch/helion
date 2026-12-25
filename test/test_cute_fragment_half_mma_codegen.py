@@ -96,8 +96,9 @@ def test_chunks_that_divide_the_steps_use_the_tensor_cores(
         args = fast_weights_operands(dtype, 32, 16, torch.device("cpu"), steps)
         bound = cpu_bind(fast_weights, args)
         mode = {KEY: True} if dtype == torch.bfloat16 else {"cute_fp32_dot": "tf32_mma"}
+        # (The default of whole chunks is a register-MMA program.)
         config = dict(bound.config_spec.default_config()) | mode
-        code = bound.to_code(helion.Config.from_dict(config))
+        code = bound.to_code(helion.Config.from_dict(config | {"cute_mma_dag": "off"}))
     # One product contracts the keys, the other the steps of a chunk; the last
     # chunk of 250 steps is partial.
     kind = "bf16" if dtype == torch.bfloat16 else "tf32"

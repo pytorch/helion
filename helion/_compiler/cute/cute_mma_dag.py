@@ -2011,10 +2011,12 @@ class Carry:
 @dataclasses.dataclass(frozen=True)
 class VecCarry:
     """A loop-carried fp32 vector (``[1, C]``, varying along one axis) in
-    vector slot ``slot``: a scalar fill at entry, or an earlier loop's vector
-    (``init_vec``) carried on.  An ``identity`` carry passes through the
-    loop unchanged (a gradient accumulator of a decay mode the kernel does
-    not run) and needs no registers (``slot`` is -1)."""
+    vector slot ``slot``: a scalar fill at entry, an earlier loop's vector
+    (``init_vec``) carried on, or a vector from memory (``init_value``: a bias
+    that a fast-weight recurrence steps beside its matrix), a pointwise value
+    over the loads ``init_aux`` evaluated per register.  An ``identity`` carry
+    passes through the loop unchanged (a gradient accumulator of a decay mode
+    the kernel does not run) and needs no registers (``slot`` is -1)."""
 
     slot: int
     placeholder: Node
@@ -2024,6 +2026,8 @@ class VecCarry:
     identity: bool
     init_vec: Node | None = None
     init_fill: float = 0.0
+    init_value: Node | None = None
+    init_aux: tuple[Access, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2521,6 +2525,9 @@ class MmaDagProgram:
             if carry.init is not None:
                 result.append(carry.init)
             result.extend(carry.init_aux)
+        for loop in self.loops:
+            for vec_carry in loop.vec_carries:
+                result.extend(vec_carry.init_aux)
         for dot in self.dots:
             for operand in (dot.a, dot.b):
                 if operand.load is not None:
@@ -7008,40 +7015,19 @@ class _Matcher:
     def is_frag_leaf(self, node: object) -> bool:
         return isinstance(node, torch.fx.Node) and self.resolve(node) in self.frag_slots
 
-    def is_tile_id(self, subscript: object) -> bool:
-        """A ``tile.id`` symbol (or the ``tile.begin`` of a leading tile,
-        whose block size is one): a scalar coordinate, not a tile."""
-        from ..host_function import HostFunction
-        from ..variable_origin import TileBeginOrigin
-        from ..variable_origin import TileIdOrigin
-
-        if not isinstance(subscript, torch.fx.Node):
-            return False
-        val = subscript.meta.get("val")
-        if not isinstance(val, torch.SymInt):
-            return False
-        expr = val._sympy_()
-        info = HostFunction.current().expr_to_origin.get(expr)
-        if info is None:
-            return False
-        if isinstance(info.origin, TileIdOrigin):
-            return True
-        return isinstance(info.origin, TileBeginOrigin) and self.is_lead_block(
-            info.origin.block_id
-        )
-
-    def is_lead_block(self, block_id: int) -> bool:
-        axis = self.axes.get(self.canonical(block_id))
-        return axis is not None and axis.kind == AXIS_LEAD
-
     def lead_coordinate(self, origin: object) -> bool:
         """Whether a symbol of ``origin`` is a leading tile's coordinate (its
         id, or its begin: lead tiles have block size one); ``_NotMine`` for
         the id or begin of any other tile."""
+        from ..variable_origin import GridOrigin
         from ..variable_origin import TileBeginOrigin
         from ..variable_origin import TileIdOrigin
 
-        if not isinstance(origin, (TileIdOrigin, TileBeginOrigin)):
+        if not isinstance(origin, GridOrigin) or type(origin) not in (
+            GridOrigin,
+            TileBeginOrigin,
+            TileIdOrigin,
+        ):
             return False
         if self.axis_of_block(origin.block_id).kind != AXIS_LEAD:
             raise _NotMine
@@ -7311,6 +7297,19 @@ class _Matcher:
             loops.add(region)
         return tuple(sorted(loops))
 
+    def indexes_loop(self, axis: Axis, loop: int) -> bool:
+        """Whether the iteration index of tile loop ``loop`` is the index of its
+        tile along ``axis``: each other axis of the loop is a single tile."""
+        others = (
+            self.axis_of_block(block_id)
+            for block_id, of_loop in self.loop_blocks.items()
+            if of_loop == loop
+        )
+        return all(
+            other is axis or (other.size is not None and other.extent <= other.size)
+            for other in others
+        )
+
     def uniform_sym(
         self, expr: object, *, root_coordinates: bool = False
     ) -> tuple[sympy.Expr, tuple[int, ...]]:
@@ -7392,7 +7391,7 @@ class _Matcher:
                 # known statically only for a fixed-size tile loop.
                 loop = self.loop_blocks[self.canonical(origin.block_id)]
                 axis = self.axis_of_block(origin.block_id)
-                if axis.size is None:
+                if axis.size is None or not self.indexes_loop(axis, loop):
                     raise _NotMine
                 known = self.loop_symbols.setdefault(
                     loop,
@@ -7407,7 +7406,10 @@ class _Matcher:
                 )
                 if loop not in loops:
                     loops.append(loop)
-            elif type(origin) is GridOrigin:
+            elif (
+                type(origin) is GridOrigin
+                and self.canonical(origin.block_id) not in self.root_block_ids
+            ):
                 raise _NotMine
             elif isinstance(origin, BlockSizeOrigin):
                 # Every selected block size is uniform across the launch.
@@ -8483,6 +8485,7 @@ class _Matcher:
     def _ordinary_access(self, node: Node) -> Access:
         """Decode a load / store site; ``_NotMine`` for unsupported indexing."""
         from ...language import memory_ops
+        from ..indexing_strategy import is_tile_subscript
         from ..indexing_strategy import subscript_tile_info
         from .fx_matcher import _host_tensor_ref
 
@@ -8568,7 +8571,9 @@ class _Matcher:
             if isinstance(index, slice):
                 raise _NotMine
             tile = (
-                None if self.is_tile_id(index) else subscript_tile_info(self.env, index)
+                subscript_tile_info(self.env, index)
+                if is_tile_subscript(index)
+                else None
             )
             if tile is not None and self.canonical(tile.block_id) in self.step_blocks:
                 # (The tile of a loop over a runtime range has no axis.)
@@ -10532,7 +10537,7 @@ class _Matcher:
                         raise _NotMine
                     small.append(VecCarry(-1, placeholder, init, out, phi, True))
                     continue
-                init_vec, vslot, init_fill = self._vec_carry_init(
+                init_vec, vslot, init_fill, vec_aux = self._vec_carry_init(
                     init, node, placeholder, phi, dims[0] if dims else None
                 )
                 self.vec_leaves[placeholder] = vslot
@@ -10541,7 +10546,16 @@ class _Matcher:
                 self.region_of[phi] = parent
                 small.append(
                     VecCarry(
-                        vslot, placeholder, init, out, phi, False, init_vec, init_fill
+                        vslot,
+                        placeholder,
+                        init,
+                        out,
+                        phi,
+                        False,
+                        init_vec,
+                        init_fill,
+                        init_value=init if vec_aux else None,
+                        init_aux=vec_aux,
                     )
                 )
                 build.vec_carries.append(small[-1])
@@ -10649,10 +10663,11 @@ class _Matcher:
         placeholder: Node,
         phi: Node,
         axis: Axis | None,
-    ) -> tuple[Node | None, int, float]:
-        """A vector carry's init: a scalar fill (a fresh slot) or a vector of the
+    ) -> tuple[Node | None, int, float, tuple[Access, ...]]:
+        """A vector carry's init: a scalar fill (a fresh slot), a vector of the
         enclosing region (its slot when nothing else reads it after the
-        loop starts, else a fresh slot it is copied into)."""
+        loop starts, else a fresh slot it is copied into), or a pointwise value
+        over loads along the vector's axis (those loads, and a fresh slot)."""
         from ...language import creation_ops
 
         if _is_call(init, creation_ops.full):
@@ -10672,20 +10687,30 @@ class _Matcher:
                 None,
                 self.new_vec_slot(axis, "pending" if axis is not None else "scalar"),
                 float(fill),
+                (),
             )
         source = self.resolve(init)
         if source not in self.vec_leaves:
-            raise _NotMine
+            aux: list[Access] = []
+            self.aux_dag(init, aux, set())
+            if (
+                not aux
+                or self.tile_dims(init) != (() if axis is None else (axis,))
+                or init.meta["val"].dtype != torch.float32
+            ):
+                raise _NotMine
+            slot = self.new_vec_slot(axis, "pending" if axis is not None else "scalar")
+            return None, slot, 0.0, tuple(aux)
         source_slot = self.vec_leaves[source]
         if self.vec_slot_list[source_slot].axis is not axis:
             raise _NotMine
         # The carry takes over the vector's registers when nothing else reads
         # them once the loop starts (its own placeholder and phi read nothing).
         if self.dies_at(source, loop_node, skip=(placeholder, phi)):
-            return source, source_slot, 0.0
+            return source, source_slot, 0.0, ()
         slot = self.new_vec_slot(axis, self.vec_slot_list[source_slot].orient)
         self.link_vecs(source_slot, slot)
-        return source, slot, 0.0
+        return source, slot, 0.0, ()
 
     def _reduce(self, node: Node, loop: int) -> Reduce:
         """A sum or maximum of a pointwise value over one fragment leaf
@@ -10885,10 +10910,16 @@ class _Matcher:
                 slot = self.new_vec_slot(None, "scalar")
             else:
                 orient = next(
-                    self.vec_slot_list[self.vec_leaves[leaf]].orient
-                    for leaf in vecs
-                    if self.vec_slot_list[self.vec_leaves[leaf]].axis is axis
+                    (
+                        self.vec_slot_list[self.vec_leaves[leaf]].orient
+                        for leaf in vecs
+                        if self.vec_slot_list[self.vec_leaves[leaf]].axis is axis
+                    ),
+                    None,
                 )
+                if orient is None:
+                    # Scalars broadcast along a loaded vector: no lane map.
+                    raise _NotMine
                 slot = self.new_vec_slot(axis, orient)
         for leaf in vecs:
             self.link_vecs(slot, self.vec_leaves[leaf])
@@ -11328,10 +11359,17 @@ class _Matcher:
             # A vector / scalar store: a vector value along the stored axis
             # (scalars broadcast), or a scalar value.
             if (
-                access.dtype != torch.float32
+                access.dtype not in _STORE_DTYPES
                 or self.tile_dims(value) != access.tile_dims
             ):
                 raise _NotMine
+            if access.dtype != torch.float32:
+                # The store rounds one fp32 vector, as the conversion does.
+                if not _is_call(value, torch.ops.prims.convert_element_type.default):
+                    raise _NotMine
+                value = cast("Node", value.args[0])
+                if self.resolve(value) not in self.vec_leaves:
+                    raise _NotMine
             axis = access.tile_dims[0] if access.tile_dims else None
             vecs = self.vec_sources(value)
             if not vecs or any(
@@ -12007,8 +12045,12 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
     min_blocks = ragged_min_blocks(program, ragged)
     tails = tail_root_axes(program)
     grid_blocks = 1
+    grid_steps = env.config_spec.literal_root_grid_steps
     for axis in program.lead_axes:
-        grid_blocks *= axis.extent // (axis.size or 1)
+        # (A grid root runs one program for each step of its range, and none
+        # where the step leads away from its end.)
+        step = grid_steps.get(axis.block_id) or axis.size or 1
+        grid_blocks *= max(0, -(-axis.extent // step))
     tiles: list[TileFacts] = []
     seen: set[tuple[object, ...]] = set()
     # Exchange-tile keys numbered as ``mma_dag_frag_edges`` numbers them.
