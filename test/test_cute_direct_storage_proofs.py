@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import cache
+from itertools import combinations
 import operator
 from types import SimpleNamespace
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +19,7 @@ from helion._compiler import runtime_tensor_guards as guards
 from helion._compiler.cute.fragment_dot import FragmentDotEmitter
 from helion._compiler.cute.register_loads import has_opaque_inline_asm
 from helion._compiler.cute.register_loads import host_load_is_readonly
+from helion._compiler.cute.register_snapshots import snapshot_chains
 from helion._compiler.cute.selection.topk import CuteTopKPlan
 from helion._compiler.cute.selection.topk import topk_tensors_are_proven_disjoint
 from helion._compiler.device_ir import GraphInfo
@@ -31,6 +35,53 @@ from helion.language.memory_ops import load
 from helion.language.memory_ops import store
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _sum_inputs(a, b, c, d, out):
+    for x in hl.tile(out.size(0)):
+        out[x] = a[x] + b[x] + c[x] + d[x]
+
+
+@forbid_cuda_work()
+def test_storage_matrix_checked_once_per_pair_set():
+    kernel = helion.kernel(_sum_inputs, backend="cute", static_shapes=True)
+    backing = torch.empty(12)
+    args = (torch.empty(8), backing[:8], torch.empty(8), backing[4:], torch.empty(8))
+    values = dict(zip(("a", "b", "c", "d", "out"), args, strict=True))
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(kernel, args)
+    env, host = bound.env, bound.host_function
+    with env, host, env.use_runtime_arg_values(values):
+        guards.register_tensor_alias_specializations(env)
+        key = guards._TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
+        descriptor = env.runtime_input_specializations[key]
+        env.bound_runtime_input_specialization_results[key] = descriptor.classifier(
+            args
+        )
+        classify = Mock(wraps=descriptor.classifier)
+        env.runtime_input_specializations[key] = replace(
+            descriptor, classifier=classify
+        )
+        tensors = {name: host.local_types[name].fake_value for name in reversed(values)}
+        expected = {frozenset(pair) for pair in combinations(values, 2)}
+        expected.remove(frozenset(("b", "d")))
+        assert (
+            guards.tensor_pairs_with_proven_disjoint_storage(env, tensors) == expected
+        )
+        assert classify.call_count == 1
+        # The next query must notice a new overlap even for an unrelated pair.
+        with env.use_runtime_arg_values({**values, "a": values["c"]}):
+            assert not guards.tensor_pairs_with_proven_disjoint_storage(env, tensors)
+        assert classify.call_count == 2
+
+        # Checking each rank-one load against out[x] is one read-only query.
+        classify.reset_mock()
+        graphs = host.device_ir.graphs
+        assert len(snapshot_chains(graphs, env)) == 4
+        assert classify.call_count == 1
+        with env.use_runtime_arg_values({**values, "out": values["c"]}):
+            assert not snapshot_chains(graphs, env)
+        assert classify.call_count == 2
 
 
 def _opaque_replace(left, right):

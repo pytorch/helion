@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Hashable
+from contextlib import contextmanager
+from contextvars import ContextVar
 import dataclasses
+from functools import cached_property
 import itertools
 from typing import TYPE_CHECKING
 from typing import TypeVar
@@ -28,6 +31,7 @@ from .compile_environment import _symint_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -609,24 +613,84 @@ def runtime_tensor_sources_are_proven_disjoint(
     """
     if left_source == right_source:
         return False
-    from .host_function import HostFunction
+    query = _storage_query(env, allow_unbound)
+    if not query.valid_source(left_source) or not query.valid_source(right_source):
+        return False
+    if query.matrix is None:
+        return False
+    indices, facts = query.matrix
+    if left_source not in indices or right_source not in indices:
+        return False
+    i, j = sorted((indices[left_source], indices[right_source]))
+    # itertools.combinations emits rows of length n-1, n-2, ... .
+    offset = i * (2 * len(indices) - i - 1) // 2
+    return facts[offset + j - i - 1] is True
 
-    # Input-span guards describe arguments at entry, not their storage after a
-    # host mutation. Explicit Sources (including duplicate argument aliases)
-    # must not bypass the tensor-level invalidation check above.
-    for source in (left_source, right_source):
+
+@dataclasses.dataclass
+class _StorageQuery:
+    env: CompileEnvironment
+    allow_unbound: bool
+    _valid: dict[Source, bool] = dataclasses.field(default_factory=dict, init=False)
+
+    @cached_property
+    def input_storages(self) -> dict[torch.UntypedStorage, torch.Tensor]:
+        return {t.untyped_storage(): t for t in self.env.input_sources}
+
+    @cached_property
+    def matrix(self) -> tuple[dict[Source, int], tuple[bool, ...]] | None:
+        return _validated_storage_matrix(self.env, self.allow_unbound)
+
+    def valid_source(self, source: Source) -> bool:
+        if source in self._valid:
+            return self._valid[source]
+        from .host_function import HostFunction
+
+        # Input-span guards describe arguments at entry, not their storage
+        # after a host mutation. Check registered aliases too.
         tensor = _replay_tensor_input_source(
             source, HostFunction.current().params.arguments
         )
-        if isinstance(tensor, torch.Tensor) and not env.tensor_storage_provenance(
-            tensor
-        ):
-            return False
-        if any(
-            registered_source == source and not env.tensor_storage_provenance(value)
-            for value, registered_source in env.input_sources.items()
-        ):
-            return False
+        env = self.env
+        valid = not (
+            isinstance(tensor, torch.Tensor)
+            and not env.tensor_storage_provenance(tensor)
+        ) and not any(
+            registered == source and not env.tensor_storage_provenance(value)
+            for value, registered in env.input_sources.items()
+        )
+        self._valid[source] = valid
+        return valid
+
+
+_QUERY: ContextVar[_StorageQuery | None] = ContextVar("storage_query", default=None)
+
+
+@contextmanager
+def storage_query(env: CompileEnvironment, *, allow_unbound: bool) -> Iterator[None]:
+    """Share checks through backend callbacks for one read-only scan.
+
+    For out[i] = a[i] + b[i] + c[i] + ..., rebuilding the whole input
+    matrix for each pair is quartic. Revalidate on the next scan, even on
+    the same bound kernel, since its arguments may now alias.
+    """
+    token = _QUERY.set(_StorageQuery(env, allow_unbound))
+    try:
+        yield
+    finally:
+        _QUERY.reset(token)
+
+
+def _storage_query(env: CompileEnvironment, allow_unbound: bool) -> _StorageQuery:
+    query = _QUERY.get()
+    if query is not None and query.env is env and query.allow_unbound == allow_unbound:
+        return query
+    return _StorageQuery(env, allow_unbound)
+
+
+def _validated_storage_matrix(
+    env: CompileEnvironment, allow_unbound: bool
+) -> tuple[dict[Source, int], tuple[bool, ...]] | None:
     specialization = env.runtime_input_specializations.get(
         _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
     )
@@ -638,7 +702,7 @@ def runtime_tensor_sources_are_proven_disjoint(
         != ("storage_span_disjoint_matrix_v1", tuple(map(repr, sources)))
         or specialization.reusable_tensor_properties != frozenset(("storage_span",))
     ):
-        return False
+        return None
     # This immutable matrix was recorded from the bound kernel's dispatch key.
     # Recompilation may outlive its construction tensors, which are held only
     # weakly. Missing live arguments do not invalidate a cache-specialized fact.
@@ -662,7 +726,7 @@ def runtime_tensor_sources_are_proven_disjoint(
         or len(facts) != len(sources) * (len(sources) - 1) // 2
         or any(type(fact) is not bool for fact in facts)
     ):
-        return False
+        return None
     live = tuple(
         isinstance(value, torch.Tensor) and not isinstance(value, FakeTensor)
         for value in runtime_values
@@ -675,12 +739,8 @@ def runtime_tensor_sources_are_proven_disjoint(
             itertools.combinations(live, 2), live_facts, facts, strict=True
         )
     ):
-        return False
-    wanted = frozenset((left_source, right_source))
-    for pair, fact in zip(itertools.combinations(sources, 2), facts, strict=True):
-        if frozenset(pair) == wanted:
-            return fact is True
-    return False
+        return None
+    return {source: i for i, source in enumerate(sources)}, facts
 
 
 def tensors_have_proven_disjoint_storage(
@@ -707,7 +767,7 @@ def tensors_have_proven_disjoint_storage(
         return env.fresh_allocation_is_disjoint_from_input(
             left, right
         ) or env.fresh_allocation_is_disjoint_from_input(right, left)
-    input_storages = {tensor.untyped_storage(): tensor for tensor in env.input_sources}
+    input_storages = _storage_query(env, allow_unbound).input_storages
     for (left_storage, left_fresh), (right_storage, right_fresh) in itertools.product(
         left_origins, right_origins
     ):
@@ -764,12 +824,18 @@ def tensor_pairs_with_proven_disjoint_storage(
         root = origin.root_rw_name() if origin is not None else None
         if root is not None:
             roots[key] = root
-    result = set()
-    for (left, left_root), (right, right_root) in itertools.combinations(
-        roots.items(), 2
-    ):
-        if left_root != right_root and tensors_have_proven_disjoint_storage(
-            env, tensors[left], tensors[right], runtime_proof=disjoint_inputs
-        ):
-            result.add(frozenset((left, right)))
-    return result
+    with storage_query(env, allow_unbound=allow_unbound):
+        return {
+            frozenset((left, right))
+            for (left, left_root), (right, right_root) in itertools.combinations(
+                roots.items(), 2
+            )
+            if left_root != right_root
+            and tensors_have_proven_disjoint_storage(
+                env,
+                tensors[left],
+                tensors[right],
+                allow_unbound=allow_unbound,
+                runtime_proof=disjoint_inputs,
+            )
+        }
