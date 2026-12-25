@@ -18,12 +18,14 @@ _CONFIGS = {
     1024: {
         **_COMMON,
         "block_sizes": [1, 256, 128, 64],
-        "cute_min_blocks_per_mp": 0,
-        "indexing": ['pointer', 'pointer', 'pointer', 'pointer'],
+        "cute_min_blocks_per_mp": 1,
+        "indexing": ["pointer", "pointer", "pointer", "pointer"],
+        "load_eviction_policies": ["streaming", "streaming", ""],
         "pid_type": "persistent_blocked",
         "tcgen05_ab_stages": 8,
         "tcgen05_aux_load_placement": "pre_acc_wait",
         "tcgen05_cta_group": "two",
+        "tcgen05_epi_subtile_n": 32,
     },
     2048: {
         **_COMMON,
