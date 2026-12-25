@@ -3461,17 +3461,17 @@ class FXToHelionConverter:
     def _iter_tensor_name(self) -> str:
         """Prefer a full operand over one broadcast across its tiled axis.
 
-        An input the forward reads whole does not span the iteration shape,
-        so it gives way to an input of the same rank that the forward reads
-        per tile. Preserve input order when shapes tie or neither covers the
-        other. A matmul's iteration tensor is still the left operand.
+        A 1-D input the forward reads whole does not span the iteration
+        shape, so it gives way to the other inputs; only the 1-D loops load
+        such an input whole. Preserve input order when shapes tie or neither
+        covers the other. A matmul's iteration tensor is still the left
+        operand.
         """
-        rank = max(len(self.tensor_shapes[name]) for name in self.grad_input_order)
         names = [
             name
             for name in self.grad_input_order
             if name not in self.forward_whole_inputs
-            and len(self.tensor_shapes[name]) == rank
+            or len(self.tensor_shapes[name]) != 1
         ] or self.grad_input_order
         best = max(names, key=lambda name: len(self.tensor_shapes[name]))
         if self._has_root_matmul:

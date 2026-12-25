@@ -2479,6 +2479,13 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[:, tile_n] = x[:, :] + y[tile_n]
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def mul_whole_by_row(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(x.size(1), block_size=32):
+                out[:, tile_n] = x[:, :] * y[:, tile_n]
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(64, device=DEVICE)
         t = torch.randn(5, device=DEVICE)
@@ -2492,8 +2499,8 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         # still read t whole. A 2-D loop keeps its per-tile loads of a weight
         # that the forward reads whole along the loop's own axes, also when a
         # squeeze drops an axis that its subscript inserts, after a rank-0
-        # scale or other whole reads join it. An input read whole that has a
-        # higher rank than the tiled ones still sets the iteration shape.
+        # scale or other whole reads join it. An input read whole with more
+        # than one axis still sets the iteration shape.
         cases = (
             ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
             (
@@ -2533,6 +2540,15 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 add_whole_rows,
                 (torch.randn(8, 32, device=DEVICE), torch.randn(32, device=DEVICE)),
                 operator.add,
+            ),
+            (
+                "1d_loop_whole_2d_input_by_int_row",
+                mul_whole_by_row,
+                (
+                    torch.randn(8, 32, device=DEVICE),
+                    torch.randint(1, 4, (1, 32), dtype=torch.int32, device=DEVICE),
+                ),
+                operator.mul,
             ),
         )
         for case, kernel, args, reference in cases:
