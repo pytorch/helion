@@ -10,6 +10,7 @@ the DSL."""
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -21,6 +22,7 @@ import unittest
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from cutlass._mlir import ir
 from cutlass.base_dsl import env_manager as cute_dsl_env
 from cutlass.base_dsl.common import DSLUserCodeError
 import pytest
@@ -30,6 +32,7 @@ from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute.cute_mma_dag import MMA_DAG_HINTED_CP_ASYNC_CHECK
 from helion._testing.cute_sass import skip_unless_cute_dsl_dumps_sass
 from helion._testing.cute_sass import skip_unless_nvdisasm_runs
+from helion.runtime.cute import compile_cache
 from helion.runtime.cute import sass_check
 
 if TYPE_CHECKING:
@@ -290,6 +293,24 @@ def test_elf_images_come_out_of_a_fat_binary_sized_by_their_headers() -> None:
     assert sass_check.assembler(second) is None
 
 
+def test_a_global_that_cannot_be_read_fails_the_search_for_cubins() -> None:
+    def module(*attributes: object) -> SimpleNamespace:
+        globals_ = [
+            SimpleNamespace(name="llvm.mlir.global", attributes=a) for a in attributes
+        ]
+        return SimpleNamespace(
+            operation=SimpleNamespace(walk=lambda visit: [visit(g) for g in globals_])
+        )
+
+    cubin = _elf(_PRODUCER)
+    with ir.Context():  # pyrefly: ignore[missing-attribute]
+        value = ir.StringAttr.get(cubin)  # pyrefly: ignore[missing-attribute]
+    readable = {"value": value}
+    assert sass_check._cubin_blobs(module(readable, {})) == [cubin]
+    with pytest.raises(RuntimeError, match="TypeError: "):
+        sass_check._cubin_blobs(module(readable, None))
+
+
 def test_verify_compiled_fails_closed() -> None:
     compiled = SimpleNamespace(ir_module=object())
     checks = (sass_check.HINTED_CP_ASYNC_CHECK,)
@@ -359,6 +380,238 @@ def test_verify_compiled_fails_closed() -> None:
                 "k", "hinted_cp_async", f"{found} (assembled by {_PRODUCER.decode()})"
             )
         )
+
+
+# The entry code of one kernel at two configs, assembled by the 13.4.59 of
+# cutlass-dsl 4.8.1 at -O3 (the kernel of ``cute-ptxas-o3-tile-loop-miscompile``
+# in KNOWN_GAPS.md), as ``nvdisasm -c -plr -lrm narrow`` prints it, without
+# some of the instructions and the columns right of the general registers.  In
+# both a register pair that the program never sets is live from the start.
+_EARLY_INDEX = """
+	.section	.text.k,"ax",@progbits
+                                                              // |  # 0123456789012345678901234567890123456789012345  |
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;    // |  4  ^            :                 ::              |
+        /*0020*/                   LOP3.LUT R30, R14, 0x1f, RZ, 0xc0, !PT ; // |  7  :            v     ::        ^ ::              |
+        /*0070*/                   S2R R2, SR_TID.X ;         // | 10  :^           :   : ::        ::::              |
+        /*00e0*/              @!P1 VIADD R0, R0, 0x8 ;        // | 12 x:            : ::: ::        ::::              |
+        /*0150*/                   IMAD.WIDE.U32 R16, R14, 0x4, R16 ; // | 14 ::            v xx: ::::      ::::              |
+        /*0160*/                   S2R R14, SR_TID.X ;        // | 14 ::            ^ ::: ::::      ::::              |
+"""
+_INDEX_IN_ORDER = """
+	.section	.text.k,"ax",@progbits
+                                                              // |  # 012345678901234567890123456789012345678901234567890123  |
+        /*0000*/                   LDC R1, c[0x0][0x37c] ;    // |  3  ^                                    ::                |
+        /*0010*/                   S2R R9, SR_TID.X ;         // |  4  :       ^                            ::                |
+        /*00f0*/                   LOP3.LUT R0, R9.reuse, 0x1f, RZ, 0xc0, !PT ; // | 12 ^:       v::   :::::                  ::                |
+        /*0140*/                   IMAD.WIDE.U32 R10, R9.reuse, 0x4, R10 ; // | 12  :       vxx   :::::                  :::               |
+"""
+
+
+def test_a_use_of_a_thread_index_ahead_of_its_load_is_found() -> None:
+    found = sass_check.early_special_register_use(_EARLY_INDEX)
+    assert found == (
+        "LOP3.LUT R30, R14, 0x1f, RZ, 0xc0, !PT uses R14 ahead of S2R R14, SR_TID.X"
+    )
+    assert sass_check.early_special_register_use(_INDEX_IN_ORDER) is None
+    # Each function is read apart from the one ahead of it.
+    assert (
+        sass_check.early_special_register_use(_INDEX_IN_ORDER + _EARLY_INDEX) == found
+    )
+
+
+def _listing(*rows: str) -> str:
+    """A listing of one function from ``instruction|marks of R0 to R2``."""
+    listing = ['\t.section\t.text.k,"ax",@progbits', "    // |  # 012  |"]
+    for offset, row in enumerate(rows):
+        text, marks = row.split("|")
+        where = "" if text.startswith(".L") else f"        /*{16 * offset:04x}*/  "
+        listing.append(f"{where}{text}  // |  3 {marks:3}  |")
+    return "\n".join(listing)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # An undefined value saved around a spill, or half of one merged.
+        ("STL [R1+0x8], R2 ;|  v", "S2R R2, SR_TID.X ;|  ^"),
+        ("PRMT R0, R0, 0x7610, R2 ;|x v", "S2R R2, SR_TID.X ;|  ^"),
+        # The register had another value in between, or takes one there.
+        ("MOV R0, R2 ;|^ v", "MOV R2, R0 ;|v ^", "S2R R2, SR_TID.X ;|: ^"),
+        ("IADD3 R2, R2, 0x1, RZ ;|  x", "S2R R2, SR_TID.X ;|  ^"),
+        ("LDC R2, c[0x0][0x37c] ;|  ^", "S2R R2, SR_TID.X ;|  ^"),
+        # A register that no S2R loads.
+        ("MOV R0, R2 ;|^ v", "LDC R2, c[0x0][0x37c] ;|: ^"),
+    ],
+    ids=["spill", "half", "reassigned", "updated", "unused", "constant"],
+)
+def test_an_unassigned_register_alone_is_no_finding(rows: tuple[str, ...]) -> None:
+    assert sass_check.early_special_register_use(_listing(*rows)) is None
+
+
+def test_the_search_ends_at_the_first_label() -> None:
+    """The block that assigns R2 runs first here, although it stands below."""
+    rows = (
+        "BRA `(.L_x_1) ;|",
+        ".L_x_0:|  :",
+        "MOV R0, R2 ;|^ v",
+        "EXIT ;|",
+        ".L_x_1:|",
+        "S2R R2, SR_TID.X ;|  ^",
+        "BRA `(.L_x_0) ;|  :",
+    )
+    assert sass_check.early_special_register_use(_listing(*rows)) is None
+    entry = tuple(row for row in rows if not row.startswith(".L"))
+    assert sass_check.early_special_register_use(_listing(*entry)) == (
+        "MOV R0, R2 uses R2 ahead of S2R R2, SR_TID.X"
+    )
+
+
+def _code(*instructions: tuple[int, int, int, int, int]) -> bytes:
+    """Instructions of (opcode, destination, first, second, third operand)."""
+    return b"".join(
+        struct.pack("<QQ", op | d << 16 | a << 24 | b << 32, c)
+        for op, d, a, b, c in instructions
+    )
+
+
+_RZ = 255
+_S2R_R19 = (0x919, 19, _RZ, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("instructions", "suspect"),
+    [
+        # IMAD R0, R0, 4, R19 and ISETP on R19 ahead of the load.
+        ([(0x824, 0, 0, 4, 19), _S2R_R19], True),
+        ([(0x80C, 0, 19, 0x1F, _RZ), _S2R_R19], True),
+        ([_S2R_R19, (0x824, 0, 0, 4, 19)], False),
+        # UMOV UR19 writes no R19, and neither does R2UR.
+        ([(0x882, 19, 0, 0, 0), (0x824, 0, 0, 4, 19), _S2R_R19], True),
+        ([(0x2CA, 19, 5, 0, 0), (0x824, 0, 0, 4, 19), _S2R_R19], True),
+        # MOV R19 does; its value was used there.
+        ([(0x202, 19, 0, 5, 0), (0x824, 0, 0, 4, 19), _S2R_R19], False),
+        # The second operand 19 is a constant, then a register.
+        ([(0x810, 0, 5, 19, _RZ), _S2R_R19], False),
+        ([(0x210, 0, 5, 19, _RZ), _S2R_R19], True),
+        # IMAD.WIDE reads the pair R18 and R19, a 128-bit STG R16 to R19, and
+        # so may an operation that the filter does not know.
+        ([(0x825, 4, 2, 4, 18), _S2R_R19], True),
+        ([(0x986, 0, 2, 16, 0), _S2R_R19], True),
+        ([(0x23F, 0, 16, 40, 44), _S2R_R19], True),
+        ([(0x810, 0, 16, 4, _RZ), _S2R_R19], False),
+        # PLOP3 and BSSY keep something else in the byte of the destination.
+        ([(0x81C, 19, 0, 0, 0), (0x812, 30, 19, 0x1F, _RZ), _S2R_R19], True),
+        ([(0x945, 19, 0, 0, 0), (0x812, 30, 19, 0x1F, _RZ), _S2R_R19], True),
+        # That of a 256-bit STG holds its second source.
+        ([(0x97F, 16, 2, 4, 4), _S2R_R19], True),
+        # STSM and BAR name one there in forms where arithmetic has a constant.
+        ([(0x844, 0, 14, 16, 0), _S2R_R19], True),
+        ([(0x51D, 0, 0, 19, 0), _S2R_R19], True),
+        # A constant load and NOP name no R0 in their zeros; ISETP writes none.
+        ([(0xB82, 1, _RZ, 0, 0), (0x918, 0, 0, 0, 0), (0x919, 0, _RZ, 0, 0)], False),
+        ([(0x80C, 0, 0, 0x1F, _RZ), (0x919, 0, _RZ, 0, 0)], True),
+    ],
+)
+def test_the_bytes_tell_most_kernels_need_no_disassembler(
+    instructions: list[tuple[int, int, int, int, int]], suspect: bool
+) -> None:
+    assert sass_check.may_use_special_register_early(_code(*instructions)) is suspect
+
+
+def _cubin(code: bytes) -> bytes:
+    """An ELF image of one function: a name table and its ``.text`` section."""
+    names = b"\0.text.k\0"
+    section = struct.Struct("<IIQQQQIIQQ")
+    header = struct.pack(
+        "<4s28xQQ4x6H", b"\x7fELF", 0, 64, 64, 0, 0, section.size, 2, 0
+    )
+    body = 64 + 2 * section.size
+    table = section.pack(0, 3, 0, 0, body, len(names), 0, 0, 1, 0)
+    table += section.pack(1, 1, 0, 0, body + len(names), len(code), 0, 0, 1, 0)
+    return header + table + names + code
+
+
+def test_every_kernel_is_held_to_the_order_of_its_special_registers(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    compiled = SimpleNamespace(ir_module=object())
+    suspect = _cubin(_code((0x824, 0, 0, 4, 19), _S2R_R19))
+    ordered = _cubin(_code(_S2R_R19, (0x824, 0, 0, 4, 19)))
+
+    def verify(cubin: bytes, disassemble: MagicMock) -> bool:
+        with (
+            patch.object(sass_check, "_cubin_blobs", return_value=[cubin]),
+            patch.object(sass_check, "disassemble", disassemble),
+        ):
+            return sass_check.verify_compiled(compiled, (), "k")
+
+    with pytest.raises(
+        exc.CuteSassCheckFailed, match=r"order refused kernel 'k'.*R14 ahead of S2R"
+    ):
+        verify(suspect, MagicMock(return_value=_EARLY_INDEX))
+    assert verify(suspect, MagicMock(return_value=_INDEX_IN_ORDER))
+    never = MagicMock(side_effect=AssertionError("disassembled"))
+    assert verify(ordered, never)
+    # A kernel that cannot be judged launches, as it declared no check, and
+    # the first one is reported.
+    monkeypatch.setattr(sass_check, "_UNJUDGED_WARNED", False)
+    with caplog.at_level(logging.INFO, logger=sass_check.__name__):
+        assert not verify(suspect, MagicMock(side_effect=FileNotFoundError("none")))
+        assert not verify(suspect, MagicMock(side_effect=RuntimeError("count")))
+        # A listing without the life ranges says nothing either.
+        plain = _EARLY_INDEX.replace("// |", "")
+        for listing in ("", plain):
+            assert not verify(suspect, MagicMock(return_value=listing))
+    (record,) = caplog.records
+    assert "kernel k may use a thread index" in record.getMessage()
+    assert "could not be checked: none." in record.getMessage()
+    for blobs in ({"side_effect": RuntimeError("walk")}, {"return_value": []}):
+        with patch.object(sass_check, "_cubin_blobs", **blobs):
+            assert not sass_check.verify_compiled(compiled, (), "k")
+    # Any other failure to find the cubin is a defect of the search for it.
+    with (
+        patch.object(sass_check, "_cubin_blobs", side_effect=TypeError("walk")),
+        pytest.raises(TypeError, match="walk"),
+    ):
+        sass_check.verify_compiled(compiled, (), "k")
+
+
+def test_a_kernel_that_could_not_be_judged_is_checked_when_it_is_reloaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    context, parse = ir.Context, ir.Module.parse  # pyrefly: ignore[missing-attribute]
+    with context():
+        module = parse("module {}")
+    compiled = MagicMock(ir_module=module, function_name="k", has_gpu_module=True)
+    compiles = MagicMock(return_value=compiled)
+    suspect = _cubin(_code((0x824, 0, 0, 4, 19), _S2R_R19))
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(compile_cache, "compile_with_options", compiles)
+    monkeypatch.setattr(sass_check, "_cubin_blobs", lambda _: [suspect])
+    launcher = compile_cache.CompiledCuteLauncher
+    monkeypatch.setattr(
+        launcher, "_jit_cuda_dialect_function", lambda *_, **__: compiled
+    )
+
+    def start(disassemble: MagicMock) -> tuple[int, int]:
+        """The compiles and launches after a new process called the kernel."""
+        monkeypatch.setattr(sass_check, "disassemble", disassemble)
+        launcher(object(), None, cache_key="key", kernel_name="k")()
+        return compiles.call_count, compiled.call_count
+
+    # Without a disassembler the kernel launches, from the disk cache as well.
+    missing = MagicMock(side_effect=FileNotFoundError("nvdisasm"))
+    assert start(missing) == (1, 1)
+    assert start(missing) == (1, 2)
+    # With one, a hit does not get past the check, and neither does the kernel
+    # compiled in its place.
+    with pytest.raises(exc.CuteSassCheckFailed, match="uses R14 ahead of"):
+        start(MagicMock(return_value=_EARLY_INDEX))
+    assert (compiles.call_count, compiled.call_count) == (2, 2)
+    # A module that passes is stored as verified, and not checked again.
+    assert start(MagicMock(return_value=_INDEX_IN_ORDER)) == (2, 3)
+    never = MagicMock(side_effect=AssertionError("disassembled"))
+    assert start(never) == (2, 4)
 
 
 def test_disassemble_needs_the_disassembler() -> None:

@@ -4,7 +4,7 @@ For tests that read the instructions ptxas emitted
 (``test/test_cute_exact_division.py``'s load and MUFU.EX2 counts,
 ``test/test_cute_mma_dag.py``'s hinted-decode checks).  The SASS checker
 itself (``helion.runtime.cute.sass_check``) enters the disk-cache key of every
-kernel that declares a check, so these test-only readers live here.
+kernel, so these test-only readers live here.
 """
 
 from __future__ import annotations

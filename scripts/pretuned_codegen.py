@@ -1737,14 +1737,14 @@ def cute_keyed_modules(
     ``helion.runtime.cute.compile_cache``), found as it finds them:
 
     - the sources that ``helion.runtime.cute.source_dependencies`` lists for
-      every kernel (the launcher and the host wrapper emitters among them,
-      which write the ``@cute.jit`` wrapper) and for the kinds of this one:
-      those of its wrapper plans and helper kinds, and those under which a
-      helper module that it reaches registers an external device kernel;
+      every kernel (among them the launcher and the host wrapper emitters,
+      which write the ``@cute.jit`` wrapper, and the SASS checker) and for the
+      kinds of this one: those of its wrapper plans and helper kinds, and
+      those under which a helper module that it reaches registers an external
+      device kernel;
     - the helper modules that the kernel's globals (``values``, what the
       source imports) and its wrappers' namespaces reach
-      (``referenced_helper_sources``);
-    - the SASS checker, for a kernel that declares checks.
+      (``referenced_helper_sources``).
 
     The key also holds what the runtime works out for the launch (the
     compile options with its defaults, the shared memory to reserve, how the
@@ -1784,14 +1784,6 @@ def cute_keyed_modules(
     keyed = source_dependencies.wrapper_source_dependencies(kinds)
     assert keyed is not None, "a source that the runtime keys on is missing"
     modules.update(_module_name(relative) for relative, _fingerprint in keyed)
-    if any(
-        checks
-        for source in sources
-        for checks in _assigned(source, "_helion_cute_sass_checks")
-    ):
-        checker = source_dependencies.sass_check_source_dependencies()
-        assert checker is not None, "the SASS checker has no source"
-        modules.update(_module_name(relative) for relative, _fingerprint in checker)
     modules.add(compile_cache.__name__)
     modules.update(
         name

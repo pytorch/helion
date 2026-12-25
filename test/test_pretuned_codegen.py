@@ -650,7 +650,7 @@ def test_a_cute_launch_depends_on_what_the_runtime_keys_its_kernel_on() -> None:
     assert pretuned_codegen.launch_dependencies(
         REPO_ROOT, "import helion.exc\n", "triton"
     ) == ["helion.exc"]
-    # The kinds that the source declares for its kernels, and its checks.
+    # The kinds that the source declares for its kernels.
     table = source_dependencies.wrapper_dependencies()
     kind = next(
         kind
@@ -668,10 +668,8 @@ def test_a_cute_launch_depends_on_what_the_runtime_keys_its_kernel_on() -> None:
     )
     assert keyed > common
     assert dependencies(declared) == keyed
-    assert dependencies("k._helion_cute_sass_checks = ()\n") == common
-    assert dependencies("k._helion_cute_sass_checks = ('a rule',)\n") == common | {
-        "helion.runtime.cute.sass_check"
-    }
+    # The checks a kernel is held to, whether it declares any or not.
+    assert "helion.runtime.cute.sass_check" in common
     # A kernel in a module that the source loads declares them as well.
     loaded = (
         "from torch._inductor.codecache import PyCodeCache\n"

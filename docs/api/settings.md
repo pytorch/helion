@@ -180,9 +180,12 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    launcher's compile options); ``None`` (the default) keeps ptxas's own
    ``-O3``. ``HELION_CUTE_PTXAS_OPT_LEVEL`` applies one to every kernel.
    helion.inductor sets ``2`` on the kernels that store the parts of a complex
-   output: ptxas ``-O3`` of CUDA 13.0 miscompiles some configs of such kernels,
-   which fault or write wrong values in some processes and not in others
-   (``KNOWN_GAPS.md``, ``cute-ptxas-o3-tile-loop-miscompile``).
+   output: at ``-O3`` the assembler of cutlass-dsl 4.8.1 (13.4.59) miscompiles
+   some configs of such kernels, which fault or write wrong values in some
+   processes and not in others (``KNOWN_GAPS.md``,
+   ``cute-ptxas-o3-tile-loop-miscompile``). The launcher refuses the form of
+   this that it knows with ``helion.exc.CuteSassCheckFailed``, and autotuning
+   drops such a config; ``2`` is the way to run one.
 
 .. autoattribute:: Settings.cute_exact_division
 

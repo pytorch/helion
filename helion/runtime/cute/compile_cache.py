@@ -11,9 +11,9 @@ unloaded: :func:`patch_cutlass_jit_shutdown_unload` keeps the DSL's finalizer
 from calling the driver at interpreter shutdown or inside a CUDA graph
 capture, and :meth:`CompiledCuteLauncher.release_kernel` unloads at a point
 its caller chooses.  Leaf module of the launcher: it imports
-``source_dependencies``, ``launch_descriptor`` and ``launch_caches`` only,
-and, to compile, the standalone launcher's ``_standalone_compile``
-(``compile_with_options``).
+``source_dependencies``, ``launch_descriptor``, ``launch_caches`` and
+``sass_check`` only, and, to compile, the standalone launcher's
+``_standalone_compile`` (``compile_with_options``).
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ from .launch_caches import outside_captures
 from .launch_descriptor import cooperative
 from .launch_descriptor import preferred_smem_carveout
 from .launch_descriptor import use_pdl
+from .sass_check import verify_compiled
 from .source_dependencies import referenced_helper_sources
-from .source_dependencies import sass_check_source_dependencies
 from .source_dependencies import wrapper_source_dependencies
 
 if TYPE_CHECKING:
@@ -197,7 +197,8 @@ class CompiledCuteLauncher:
     process, skipping recompilation.  ``cute.compile`` forces the CuTe DSL's
     own ``no_cache=True`` path, so Helion drives the on-disk cache itself: it
     writes the post-pass ``ir_module`` bytecode (plus a small JSON sidecar
-    holding the mangled entry symbol) and, on a hit, reconstructs a runnable
+    holding the mangled entry symbol and whether the SASS checks judged the
+    module) and, on a hit, reconstructs a runnable
     ``CudaDialectJitCompiledFunction`` by JIT-loading the stored module.
     Any failure in the cache layer falls back to a plain ``cute.compile``.
     """
@@ -212,6 +213,7 @@ class CompiledCuteLauncher:
         "_kernel_name",
         "_launch_devices",
         "_sass_checks",
+        "_verified",
     )
 
     def __init__(
@@ -237,10 +239,14 @@ class CompiledCuteLauncher:
         self._capi_compiled: object = None
         self._cache_key = cache_key
         # The kernel's ``_helion_cute_sass_checks``: run on the cubin of a
-        # fresh compile before it is persisted or launched (a disk-cache hit
-        # was verified by the process that wrote it, under the checker whose
-        # source ``disk_cache_key`` folded into the key).
+        # fresh compile before it is persisted or launched.
         self._sass_checks = sass_checks
+        # Whether the checks judged the compiled module. One that they could
+        # not judge launches and is stored as such, and a disk-cache hit
+        # verifies it again. Any other hit was verified by the process that
+        # wrote it, under the checker whose source ``disk_cache_key`` folded
+        # into the key.
+        self._verified = False
         self._kernel_name = kernel_name
         # Indices of the CUDA devices this launcher launched on
         # (``unload_libraries`` waits for them).
@@ -399,10 +405,9 @@ class CompiledCuteLauncher:
                     self._jit_func, args, self._compile_options
                 )
                 _disable_mlir_multithreading(getattr(compiled, "ir_module", None))
-                if self._sass_checks:
-                    from .sass_check import verify_compiled
-
-                    verify_compiled(compiled, self._sass_checks, self._kernel_name)
+                self._verified = verify_compiled(
+                    compiled, self._sass_checks, self._kernel_name
+                )
                 if self._cache_key is not None:
                     self._persist_to_disk(compiled)
             self._compiled = compiled
@@ -464,6 +469,7 @@ class CompiledCuteLauncher:
                         "has_gpu_module": bool(
                             getattr(compiled, "has_gpu_module", True)
                         ),
+                        "verified": self._verified,
                     },
                     f,
                 )
@@ -495,13 +501,22 @@ class CompiledCuteLauncher:
                 asBytecode=True,
                 bytecode_reader=read_bytecode_and_check_crc32,
             )
-            return self._jit_cuda_dialect_function(
+            compiled = self._jit_cuda_dialect_function(
                 module,
                 function_name,
                 has_gpu_module=bool(metadata.get("has_gpu_module", True)),
             )
+            self._verified = bool(metadata.get("verified"))
+            if not self._verified:
+                self._verified = verify_compiled(
+                    compiled, self._sass_checks, self._kernel_name
+                )
+                if self._verified:
+                    self._persist_to_disk(compiled)
+            return compiled
         except Exception:
-            # Any cutlass-internal change or corrupt artifact -> recompile.
+            # Any cutlass-internal change or corrupt artifact -> recompile,
+            # and a module that its check refuses now, which raises there.
             return None
 
     def _jit_cuda_dialect_function(
@@ -697,9 +712,7 @@ def disk_cache_key(
     (``_cute_resident_clusters``): it varies with the GPC floorsweeping of
     same-SM-count devices, so it joins the key where it is not ``None`` (the
     other kernels' keys are unchanged).  A kernel that declares SASS checks
-    (``_helion_cute_sass_checks``) adds them and the checker's source
-    fingerprint (``sass_check_source_dependencies``): a cache hit is trusted
-    on its writer's verification, so a stricter rule must re-verify.
+    (``_helion_cute_sass_checks``) adds them.
     """
     source_hash = getattr(cute_kernel, "_helion_cute_source_hash", None)
     if source_hash is None:
@@ -725,12 +738,7 @@ def disk_cache_key(
     sass_checks = tuple(
         getattr(cast("Any", cute_kernel), "_helion_cute_sass_checks", ())
     )
-    checker: tuple[object, ...] = ()
-    if sass_checks:
-        checker_sources = sass_check_source_dependencies()
-        if checker_sources is None:
-            return None
-        checker = ((sass_checks, checker_sources),)
+    checker = (sass_checks,) if sass_checks else ()
     try:
         import cutlass
 

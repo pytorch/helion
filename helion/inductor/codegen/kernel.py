@@ -2867,8 +2867,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             after_fast_math=after_fast_math,
         )
         code.writelines(imports)
-        # ptxas -O3 (CUDA 13.0) miscompiles some configs of a kernel that
-        # stores a complex output's parts, a GoogleFnet layer's LayerNorm with
+        # At -O3 the assembler of cutlass-dsl 4.8.1 miscompiles some configs of
+        # a kernel that stores a complex output's parts, a GoogleFnet layer's
+        # LayerNorm with
         #     out1[tile_x, :, 0] = tmp20
         #     out1[tile_x, :, 1] = torch.zeros_like(tmp20)
         # at four rdims a CTA in a runtime loop (block 4 on 64 threads): it

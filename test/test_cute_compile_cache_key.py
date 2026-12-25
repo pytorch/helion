@@ -131,7 +131,9 @@ def test_the_kernels_of_one_module_have_keys_of_their_own(
     monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
     _cache_dir, mlir, meta = fill._cache_file_paths()
     Path(mlir).write_bytes(b"the fill kernel's module")
-    Path(meta).write_text(json.dumps({"function_name": "the fill kernel's entry"}))
+    Path(meta).write_text(
+        json.dumps({"function_name": "the fill kernel's entry", "verified": True})
+    )
     with (
         patch("cutlass.base_dsl.cache_helpers.load_ir", lambda *a, **k: (None, mlir)),
         patch.object(

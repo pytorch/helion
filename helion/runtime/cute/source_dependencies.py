@@ -49,6 +49,9 @@ _COMMON_DEPENDENCIES = (
     "runtime/cute/occupancy.py",
     "runtime/cute/plan_facts.py",
     "runtime/cute/register_tensor.py",
+    # The checks a compiled kernel passes before it is persisted as verified:
+    # a disk-cache hit is trusted on them, so a stricter one has to recompile.
+    "runtime/cute/sass_check.py",
     "_compiler/cute/reduce_helpers.py",
     "_compiler/cute/reduce_routing.py",
     "_compiler/cute/cluster_helpers.py",
@@ -124,20 +127,6 @@ def wrapper_source_dependencies(
     for kind in kinds:
         paths.update(table.get(kind, ()))
     return _fingerprints(sorted(paths))
-
-
-# The launcher's SASS checks (``helion.runtime.cute.sass_check``) admit a
-# kernel that declares ``_helion_cute_sass_checks`` before it is persisted;
-# a disk-cache hit is trusted on its writer's verification, so the key of
-# such a kernel covers the checker's source: a stricter rule re-verifies
-# (recompiles) the entries persisted under the old one.
-_SASS_CHECK_DEPENDENCIES = ("runtime/cute/sass_check.py",)
-
-
-def sass_check_source_dependencies() -> tuple[tuple[str, str], ...] | None:
-    """Fingerprint the SASS checker's source for a kernel that declares
-    checks; None (disabling disk reuse) when it cannot be read."""
-    return _fingerprints(_SASS_CHECK_DEPENDENCIES)
 
 
 def _fingerprints(

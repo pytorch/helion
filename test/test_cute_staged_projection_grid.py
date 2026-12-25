@@ -194,6 +194,7 @@ def test_racing_first_compiles_each_probe_the_callable_that_runs():
     wrapper = compile_cache.CompiledCuteLauncher(object(), None, expected_grid_x=11)
     with (
         patch.object(compile_cache, "compile_with_options", side_effect=compile_image),
+        patch.object(compile_cache, "verify_compiled"),
         patch.object(residency, "stream_resources", return_value=(19, 8)),
         patch.object(residency, "check_cooperative_residency", side_effect=check),
         ThreadPoolExecutor(max_workers=2) as pool,

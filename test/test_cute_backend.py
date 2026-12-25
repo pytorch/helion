@@ -17304,6 +17304,7 @@ class TestCuteBackend(TestCase):
             return FakeCompiled()
 
         with (
+            patch("helion.runtime.cute.compile_cache.verify_compiled"),
             patch(
                 "helion.runtime.cute.launcher._create_cute_wrapper",
                 return_value="jit-wrapper",
@@ -17523,6 +17524,7 @@ class TestCuteBackend(TestCase):
             return FakeCompiled()
 
         with (
+            patch("helion.runtime.cute.compile_cache.verify_compiled"),
             patch(
                 "helion.runtime.cute.launcher._create_cute_wrapper",
                 return_value="jit-wrapper",
@@ -18542,6 +18544,7 @@ class TestCuteBackend(TestCase):
                 return ("launched", args)
 
         with (
+            patch("helion.runtime.cute.compile_cache.verify_compiled"),
             patch(
                 "helion.runtime.cute.launcher._build_cute_schema_and_args",
                 return_value=_launch_entry((("scalar", "int"),), ("launch-arg",)),
@@ -18617,6 +18620,7 @@ class TestCuteBackend(TestCase):
             return f"jit-wrapper-{len(created_schema_keys)}"
 
         with (
+            patch("helion.runtime.cute.compile_cache.verify_compiled"),
             patch(
                 "helion.runtime.cute.launcher._create_cute_wrapper",
                 side_effect=fake_create_wrapper,
