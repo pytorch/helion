@@ -188,7 +188,7 @@ class _TunedElsewhere(BaseAutotuner):
             return autotuner.autotune()
         search = _tuner_process()
         try:
-            return search.run(
+            config = search.run(
                 autotuner,
                 self.bound_kernel,
                 self.args,
@@ -204,6 +204,10 @@ class _TunedElsewhere(BaseAutotuner):
                 error,
             )
             return autotuner.autotune(skip_cache=skip_cache)
+        # (the tuner process saved it for the search it ran, and does not see
+        # this process's mark of a search that stands in for another)
+        autotuner._save_for_replaced_search(config)
+        return config
 
 
 class _CannotSend(Exception):

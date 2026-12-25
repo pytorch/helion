@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import gc
+import json
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 import weakref
 
 import pytest
 import torch
 
+import helion
 from helion import exc
 from helion._compat import requires_torch_version
 
@@ -22,12 +25,18 @@ if not requires_torch_version("2.16"):
 from torch._inductor.codegen.wrapper import CommentLine
 from torch._inductor.codegen.wrapper import KernelDefinitionLine
 
+from helion._testing import cpu_render_target
+from helion._testing import skipUnlessBackends
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import stock_inductor_fusion
+from helion.autotuner import local_cache
+from helion.autotuner.base_cache import AutotuneCacheBase
+from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
+from helion.autotuner.benchmark_prelude import alone_in_place_of
 from helion.autotuner.benchmark_prelude import is_followed_in_sequence
 from helion.inductor import kernel_sequence
 from helion.inductor import tuner
@@ -38,8 +47,18 @@ from helion.inductor.codegen.sequence import note_definition
 from helion.inductor.codegen.sequence import predecessor
 from helion.inductor.kernel_sequence import GraphKernels
 from helion.inductor.kernel_sequence import in_sequence
+import helion.language as hl
+from helion.runtime import settings
+from helion.runtime.kernel import BoundKernel
 from helion.runtime.ref_mode import RefMode
 from helion.runtime.settings import default_autotuner_fn
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+    from helion.autotuner.base_search import BaseAutotuner
+    from helion.runtime.settings import AutotunerFunction
 
 pytestmark = pytest.mark.cpu_only
 
@@ -329,6 +348,115 @@ def test_a_search_that_fails_behind_the_prelude_is_tuned_alone(
     assert torch.equal(out, torch.full([4], 6.0))
     preludes = second.kernel.preludes  # pyrefly: ignore [missing-attribute]
     assert len(preludes) == 2 and preludes[0] is not None and preludes[1] is None
+
+
+def _add_one(x: torch.Tensor, out: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        out[i] = x[i] + 1
+
+
+def _search_elsewhere(
+    bound: BoundKernel[object], args: Sequence[object], **kwargs: object
+) -> BaseAutotuner:
+    """``tuner.autotuner_fn`` for arguments on a GPU, which these stand for."""
+    cache = default_autotuner_fn(bound, args, **kwargs)
+    assert isinstance(cache, AutotuneCacheBase)
+    return tuner._TunedElsewhere(cache, bound, args, kwargs, torch.device("cuda:0"))
+
+
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize("autotuner_fn", [default_autotuner_fn, _search_elsewhere])
+@pytest.mark.parametrize("failure", [PreludeSearchFailed, PreludeRefused])
+def test_the_next_process_finds_the_config_of_a_kernel_tuned_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: type[Exception],
+    autotuner_fn: AutotunerFunction,
+) -> None:
+    """The second kernel's search behind the first kernel's call fails, and
+    the kernel is tuned alone. The next process looks behind that call
+    first: it finds the config there without a search, also where a miss is
+    an error, and HELION_FORCE_AUTOTUNE searches behind the call again. Both
+    with the search in this process and, simulated in it, in the tuner
+    process."""
+    searches: list[str] = []
+
+    def search(self: BaseSearch, *, skip_cache: bool = False) -> helion.Config:
+        if self._benchmark_prelude is not None:
+            searches.append("behind")
+            raise failure("no reading")
+        searches.append("alone")
+        # The forced search's winner is another config than the first one's.
+        block = 2 if self.settings.force_autotune else 4
+        default = self.config_spec.default_config()
+        return helion.Config(**{**default.config, "block_sizes": [block]})
+
+    def tuner_process(
+        self: tuner._TunerProcess,
+        cache: AutotuneCacheBase,
+        bound: BoundKernel[object],
+        args: Sequence[object],
+        kwargs: dict[str, object],
+        device: torch.device,
+        skip_cache: bool,
+    ) -> helion.Config:
+        # (it gets this process's prelude, and not the mark of a search that
+        # stands in for another)
+        with alone_in_place_of(None):
+            return cache.autotune(skip_cache=skip_cache)
+
+    monkeypatch.setattr(BaseSearch, "autotune", search)
+    monkeypatch.setattr(tuner._TunerProcess, "run", tuner_process)
+    monkeypatch.setattr(settings, "_default_searches", [_search_elsewhere])
+    # The binding, the config space, the cache and its keys are the real ones.
+    # Only the device that a key names is a stand-in (it has none for the CPU),
+    # and the compiled kernel.
+    monkeypatch.setattr(local_cache, "extract_device", lambda args: torch.device("mps"))
+    monkeypatch.setattr(local_cache, "get_device_name", lambda device: "a GPU")
+    monkeypatch.setattr(
+        BoundKernel,
+        "compile_config",
+        lambda self, config=None, **kwargs: lambda x, out: out.copy_(x + 1),
+    )
+    monkeypatch.setenv("HELION_CACHE_DIR", str(tmp_path))
+    for name in ("SKIP_CACHE", "FORCE_AUTOTUNE", "ASSERT_CACHE_HIT"):
+        monkeypatch.delenv(f"HELION_{name}", raising=False)
+
+    def first_run(value: float) -> list[str]:
+        """The searches of the first run of a graph of two kernels in a
+        process of its own; the first kernel's call takes ``value``."""
+        searches.clear()
+        kernel = helion.kernel(
+            _add_one,
+            static_shapes=True,
+            autotune_effort="quick",
+            autotune_cache="LocalAutotuneCache",
+            autotuner_fn=autotuner_fn,
+            ref_mode=RefMode.OFF,
+        )
+        module: dict[str, object] = {}
+        module["first"] = in_sequence(_Kernel(fill), module, "first")  # pyrefly: ignore
+        module["second"] = in_sequence(kernel, module, "second", after="first")
+        buffer, out = torch.zeros(4), torch.zeros(4)
+        module["first"](buffer, value)  # pyrefly: ignore [not-callable]
+        module["second"](buffer, out)  # pyrefly: ignore [not-callable]
+        assert torch.equal(out, torch.full([4], value + 1))
+        return list(searches)
+
+    with cpu_render_target():
+        # Behind another call the search alone is a cache hit.
+        for value, ran in ((3.0, ["behind", "alone"]), (5.0, ["behind"])):
+            assert first_run(value) == ran
+            with monkeypatch.context() as patched:
+                patched.setenv("HELION_ASSERT_CACHE_HIT", "1")
+                assert first_run(value) == []
+        monkeypatch.setenv("HELION_FORCE_AUTOTUNE", "1")
+        assert first_run(3.0) == ["behind", "alone"]
+    # The forced winner replaced the entry alone and the one behind the call
+    # with 3.0; the one behind the call with 5.0 is the first winner's.
+    entries = [json.loads(path.read_text()) for path in tmp_path.glob("*.best_config")]
+    configs = [json.loads(entry["config"]) for entry in entries]
+    assert sorted(config["block_sizes"] for config in configs) == [[2], [2], [4]]
 
 
 @pytest.mark.parametrize(

@@ -35,7 +35,10 @@ The prelude is the one call before, not every earlier call: a kernel's search
 replays its prelude before each timed call, so a longer one would make the
 searches of a long graph's last kernels slower without changing the state
 they find much. A search behind a prelude caches its winner under the
-prelude's fingerprint (``local_cache._search_policy_hash``).
+prelude's fingerprint (``local_cache._search_policy_hash``). Where such a
+search finds none (the prelude's copies do not fit on the GPU), the kernel is
+tuned alone, and its config is saved under both keys: the next process looks
+behind the prelude first (``benchmark_prelude.alone_in_place_of``).
 
 A kernel timed behind the call before searches in the cycle regime
 (``autotune_prelude_regime="cycle"``): back-to-back cycles of that call and
@@ -63,6 +66,7 @@ from ..autotuner.benchmark_prelude import KernelSequence
 from ..autotuner.benchmark_prelude import PreludeRefused
 from ..autotuner.benchmark_prelude import PreludeSearchFailed
 from ..autotuner.benchmark_prelude import PreludeUnsupported
+from ..autotuner.benchmark_prelude import alone_in_place_of
 from ..autotuner.benchmark_prelude import followed_in_sequence
 from ..autotuner.benchmark_prelude import timed_behind
 from ..autotuner.benchmark_provider import benchmark_prelude_unsupported
@@ -218,7 +222,9 @@ class GraphKernels:
             # refused the prelude (it cannot reach the benchmark worker), or
             # the prelude failed there and left the search without a config
             # (out of memory with its arguments). The kernel is tuned alone,
-            # as without the sequence. Any other failure is the kernel's own.
+            # as without the sequence, and its config saved for this lookup
+            # behind the call before too, where the next process finds it.
+            # Any other failure is the kernel's own.
             log.warning(
                 "Tuning %s alone: its search behind the kernel before it "
                 "failed (%s: %s)",
@@ -226,7 +232,7 @@ class GraphKernels:
                 type(error).__name__,
                 error,
             )
-            with followed_in_sequence(has_successor):
+            with followed_in_sequence(has_successor), alone_in_place_of(prelude):
                 output = kernel(*args)
         self.launched += 1
         # This call is kept for a prelude only while a kernel may still be
