@@ -2196,11 +2196,23 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1) * scale[()]
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def scaled_whole(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0), block_size=64):
+                out[tile] = x[:] * scale[()]
+            return out
+
         x = torch.randn(64, device=DEVICE)
         w = torch.randn(5, device=DEVICE)
         scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
-        # The rank-0 input moves the loop onto the broadcast path.
-        for kernel, args in ((weighted_sum, (x, w)), (scaled_sum, (x, w, scale))):
+        # The rank-0 input moves the loop onto the broadcast path, and does
+        # not take the loop over from an x that the forward reads whole.
+        for kernel, args in (
+            (weighted_sum, (x, w)),
+            (scaled_sum, (x, w, scale)),
+            (scaled_whole, (x, scale)),
+        ):
             with self.subTest(kernel=kernel.fn.__name__):
                 kernel(*args)
                 with self.assertRaisesRegex(
@@ -2406,6 +2418,21 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile_m, :] = x[tile_m, :] * w[:, None].reshape(1, w.size(0))
             return out
 
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_view_chain(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[None, :, None].squeeze(-1).unsqueeze(-1).squeeze(-1)
+                out[tile_m, :] = x[tile_m, :] * v
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_squeeze_all(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None].squeeze().unsqueeze(0)
+            return out
+
         torch.manual_seed(0)
         x = torch.randn(16, 32, device=DEVICE)
         w = torch.randn(32, device=DEVICE)
@@ -2422,6 +2449,8 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             ),
             (mul_weight_trailing_squeeze, operator.mul),
             (mul_weight_reshape, operator.mul),
+            (mul_weight_view_chain, operator.mul),
+            (mul_weight_squeeze_all, operator.mul),
         ):
             kernel(x, w)
             grad_x, grad_w = helion.experimental.backward(kernel, grad_out, x, w)
@@ -2508,6 +2537,13 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             return out
 
         @helion.kernel(autotune_effort="none")
+        def scan_whole_compare(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0), block_size=64):
+                out[tile] = torch.cumsum((x[tile] > t[None, :]).squeeze(0) * x[tile], 0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
         def mul_whole_by_row(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             out = torch.empty_like(x)
             for tile_n in hl.tile(x.size(1), block_size=32):
@@ -2546,7 +2582,8 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
         # that the forward reads whole along the loop's own axes, also when a
         # squeeze drops an axis that its subscript inserts, after a rank-0
         # scale, other whole reads or a reduction with keepdim. An input read
-        # whole with more than one axis still sets the iteration shape.
+        # whole with more than one axis still sets the iteration shape, and a
+        # scan with no tiled axis reads every input whole.
         cases = (
             ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
             (
@@ -2607,6 +2644,12 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 mul_row_weight_normalized,
                 (rows, w),
                 lambda x, w: x * (w / w.abs().sum(-1, keepdim=True)),
+            ),
+            (
+                "1d_scan_whole_input",
+                scan_whole_compare,
+                (x, torch.randn(64, device=DEVICE)),
+                lambda x, t: torch.cumsum((x > t) * x, 0),
             ),
         )
         for case, kernel, args, reference in cases:

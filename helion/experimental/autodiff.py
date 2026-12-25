@@ -3462,17 +3462,19 @@ class FXToHelionConverter:
         """Prefer a full operand over one broadcast across its tiled axis.
 
         A 1-D input the forward reads whole does not span the iteration
-        shape, so it gives way to the other inputs; only the 1-D loops load
-        such an input whole. Preserve input order when shapes tie or neither
-        covers the other. A matmul's iteration tensor is still the left
-        operand.
+        shape, so it gives way to a 1-D input read per tile; only the 1-D
+        loops load such an input whole. Preserve input order when shapes tie
+        or neither covers the other. A matmul's iteration tensor is still the
+        left operand.
         """
         names = [
             name
             for name in self.grad_input_order
             if name not in self.forward_whole_inputs
             or len(self.tensor_shapes[name]) != 1
-        ] or self.grad_input_order
+        ]
+        if not any(len(self.tensor_shapes[name]) == 1 for name in names):
+            names = self.grad_input_order
         best = max(names, key=lambda name: len(self.tensor_shapes[name]))
         if self._has_root_matmul:
             return best
@@ -5002,10 +5004,11 @@ class FXToHelionConverter:
                     # A shared mask or weight has its own axes. Any
                     # gradient accumulates across the tile loop.
                     load_expr = f"{p}[{', '.join([':'] * tensor_ndim)}]"
-                elif self._is_extra_axis_whole_input(p, iter_ndim):
+                elif n_tiled and self._is_extra_axis_whole_input(p, iter_ndim):
                     # A whole-loaded input introducing an extra axis beyond the
                     # loop's rank (e.g. ``t[None, None, :]`` or ``t[None, :, :]``)
                     # cannot be mapped onto loop dims without silently slicing it.
+                    # Without a tiled dim every input is loaded whole.
                     raise exc.AutodiffNotSupported(
                         f"{p!r}, which the forward loads whole, would be "
                         "tile-indexed along a tiled dimension here"
@@ -5841,7 +5844,7 @@ def _broadcast_whole_axes(operands: list[_WholeAxes]) -> _WholeAxes | None:
 
 
 def _replayed_axes(node: Node, axes: _WholeAxes) -> tuple[_WholeAxes | None, bool]:
-    """Axes of a squeeze or a reduction over dims of one value.
+    """Axes of a squeeze, an unsqueeze or a reduction over dims of one value.
 
     The replay applies the op's dims to its own axes. Returns the result's
     axes, ``None`` where they are not known, and whether the replay computes
@@ -5849,6 +5852,14 @@ def _replayed_axes(node: Node, axes: _WholeAxes) -> tuple[_WholeAxes | None, boo
     """
     fwd, bare = axes
     target, args = node.target, node.args
+    if target is torch.ops.aten.squeeze.default:
+        return (tuple(w for w in fwd if w), tuple(w for w in bare if w)), True
+    if target is torch.ops.aten.unsqueeze.default:
+        dim = args[1]
+        if not isinstance(dim, int) or not -len(bare) - 1 <= dim <= len(bare):
+            return None, True
+        f, b = dim % (len(fwd) + 1), dim % (len(bare) + 1)
+        return ((*fwd[:f], False, *fwd[f:]), (*bare[:b], False, *bare[b:])), True
     if target in (torch.ops.aten.squeeze.dim, torch.ops.aten.squeeze.dims):
         f_idx = _axis_indices(args[1], len(fwd))
         b_idx = _axis_indices(args[1], len(bare))
@@ -5890,8 +5901,9 @@ def _whole_value_axes(
 ) -> tuple[dict[Node, _WholeAxes | None], set[Node]]:
     """Values computed from whole loads alone, with their axes (``_WholeAxes``).
 
-    Pointwise ops and casts broadcast their operands' axes, and squeezes and
-    reductions over dims replay their dims (``_replayed_axes``). A reshape
+    Pointwise ops and casts broadcast their operands' axes, and squeezes,
+    unsqueezes and reductions over dims replay their dims
+    (``_replayed_axes``). A reshape
     gives the forward's axes, and so does another op on values that the
     replay reads as the forward does; after another op, a value whose replay
     lacks axes maps to ``None``, as its axes are no longer known. Rank-0
@@ -5924,8 +5936,10 @@ def _whole_value_axes(
             result = _broadcast_whole_axes(known)
             matches = result is not None
         elif len(known) == 1 and node.target in (
+            torch.ops.aten.squeeze.default,
             torch.ops.aten.squeeze.dim,
             torch.ops.aten.squeeze.dims,
+            torch.ops.aten.unsqueeze.default,
             *_AXIS_REDUCTIONS,
         ):
             result, matches = _replayed_axes(node, known[0])
