@@ -94,6 +94,7 @@ from .memory_ops import is_raw_e4m3fn_load_value
 from .state import cute_codegen_state
 from .synthetic_axes import allocate_arange_coord
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
+from .uniform_comparison import match_uniform_magnitude
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -218,6 +219,12 @@ def codegen_where_cute(ctx: LoweringContext, node: Node) -> object:
     output = node.meta.get("val")
     x_ast = ensure_ast(x)
     y_ast = ensure_ast(y)
+    if match_uniform_magnitude(node) is not None:
+        # ``y`` fits int32: flip its bits where the sign bit is set, two int32
+        # instructions for a comparison, two subtractions and a select of int64.
+        return expr_from_string(
+            "cutlass.Int64(cutlass.Int32({y}) ^ (cutlass.Int32({y}) >> 31))", y=y_ast
+        )
     if isinstance(output, torch.Tensor):
         from .handler_ops import unsigned_word_numeric_type
 

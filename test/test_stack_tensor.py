@@ -810,6 +810,10 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
                     mask = active[:, None, None].expand(-1, disabled.size(1), -1)
                 elif mode == "numeric":
                     mask = (codes[0, :, None] * 3 % 5) < 3
+                elif mode == "folded":
+                    signed = codes[0, :, None].long() - 2
+                    signed = ((signed + 2**31) & 0xFFFFFFFF) - 2**31
+                    mask = torch.where(signed < 0, -signed - 1, signed) < 1
                 elif mode == "fp8":
                     mask = codes[0, :, None].float() < 0.0
                 elif mode == "indexed":
@@ -844,7 +848,7 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
         active = torch.tensor([True, False], device=DEVICE)
         codes = torch.tensor([[4, 1], [7, 1]], dtype=torch.int32, device=DEVICE)
         values = torch.stack(members).view(2, 2, 4)[:, :, 2]
-        for mode in ("row", "numeric", "snapshot", "indexed", "ramp", "fp8"):
+        for mode in ("row", "numeric", "folded", "snapshot", "indexed", "ramp", "fp8"):
             disabled = torch.tensor([[False, True], [True, False]], device=DEVICE)
             backing = torch.full((2, 2, 34), -73, dtype=torch.int32, device=DEVICE)
             input_codes = codes
@@ -857,6 +861,9 @@ class TestStackTensor(RefEagerTestDisabled, TestCase):
                 mask = active[:, None]
             elif mode == "numeric":
                 mask = (codes[:1] * 3 % 5) < 3
+            elif mode == "folded":
+                signed = codes[:1] - 2
+                mask = torch.where(signed < 0, -signed - 1, signed) < 1
             elif mode == "indexed":
                 indices = torch.where(~disabled[0], codes[1], 0).long() % 2
                 mask = ~disabled[:1].index_select(1, indices)

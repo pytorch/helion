@@ -7,6 +7,7 @@ from typing import Annotated
 import torch
 
 import helion
+from helion._compiler.rng_utils import philox_rand4x_ref
 import helion.language as hl
 
 
@@ -163,3 +164,46 @@ def rounded_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     step = (at + 16777217) - 16777217.0
     index = (step * 1500000000.0).to(torch.int64)
     return index, (((x & 1) - 1) * 3000000000).to(torch.float32)
+
+
+@helion.kernel(static_shapes=True)
+def uniforms(out: torch.Tensor, seed: int) -> torch.Tensor:
+    """out [n, 4]: the four numbers that ``hl.rand4x`` draws for each row."""
+    for row in hl.tile(out.size(0)):
+        a, b, c, d = hl.rand4x(seed, offsets=row.index.to(torch.int64))
+        out[row, 0] = a
+        out[row, 1] = b
+        out[row, 2] = c
+        out[row, 3] = d
+    return out
+
+
+def uniforms_reference(out: torch.Tensor, seed: int) -> torch.Tensor:
+    rows = torch.arange(out.size(0), device=out.device)
+    return torch.stack(philox_rand4x_ref(seed, rows), dim=1)
+
+
+@helion.kernel(static_shapes=True)
+def folded_ranks(x: torch.Tensor, k: int) -> torch.Tensor:
+    """The columns of the ``k`` greatest values of each row, counted from the ninth,
+    as magnitudes: the sign fold of a random word, in a register top-k."""
+    k = hl.specialize(k)
+    out = torch.empty((x.size(0), k), dtype=torch.int64, device=x.device)
+    for row in hl.tile(x.size(0)):
+        _, index = torch.topk(x[row, :], k, dim=-1)
+        signed = ((index - 9 + 2**31) & 0xFFFFFFFF) - 2**31
+        out[row, :] = torch.where(signed < 0, -signed - 1, signed)
+    return out
+
+
+FOLDED_RANKS_CONFIG = {
+    "block_sizes": [1],
+    "cute_topk_lanes_per_row": 4,
+    "cute_topk_rows_per_block": 4,
+    "cute_topk_vector_width": 8,
+    "cute_topk_output_vector_width": 4,
+    "cute_topk_selection_layout": "distributed",
+    "cute_topk_sort_network": "compact_pruned",
+    "cute_topk_value_mode": "decode",
+    "cute_topk_rank_mode": "ordinal",
+}
