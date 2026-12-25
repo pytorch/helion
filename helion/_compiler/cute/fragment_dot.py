@@ -160,7 +160,13 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         self.held.append(value)
         padded = self.allocate(Fragment(padded_shape, value.dtype, lambda _: "0"))
         view = Fragment(
-            shape, value.dtype, padded.read, True, (padded,), padded.storage
+            shape,
+            value.dtype,
+            padded.read,
+            True,
+            (padded,),
+            padded.storage,
+            tile_reads=padded.tile_reads,
         )
         self.copy(value, view)
         self.held.pop()

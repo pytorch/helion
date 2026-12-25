@@ -33,6 +33,7 @@ from .fragment_context import Fragment
 from .fragment_context import FragmentContext
 from .fragment_context import HostTensor
 from .fragment_context import _resolve
+from .fragment_context import subscript_reads
 from .fragment_indexing import memory_index_coordinates
 from .fragment_slab_loads import uniform_integer_expr
 from .fragment_vector_io import copy_atom
@@ -453,6 +454,15 @@ class FragmentMemoryEmitter(FragmentContext):
             self.emit(f"if {live}:\n    {result} = {value}")
             return result
 
+        window = offset if extent is None else slice(offset, offset + extent)
+        items = [
+            window
+            if dim == group.window_dim
+            else 0
+            if kind in ("const", "uniform")
+            else slice(None)
+            for dim, (kind, _) in enumerate(group.descriptors)
+        ]
         # A padded member's read emits its guard at the consumer's coordinate.
         # Mark it nonresident so a scan materializes its input before the
         # backedge, while an elementwise sum can read both windows in place.
@@ -466,6 +476,7 @@ class FragmentMemoryEmitter(FragmentContext):
             original.logical_domain,
             cheap=not padded,
             physical_row=None if padded else slab.physical_row,
+            tile_reads=None if padded else subscript_reads(slab, items),
         )
 
     def load_slab(self, group: SlabGroup) -> Fragment:

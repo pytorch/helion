@@ -2,21 +2,30 @@
 
 ``cute_fragment_padded_rows`` (bank-conflict-free row strides),
 ``cute_fragment_unrolled_loops`` (constexpr element walks), the in-place
-read of a whole-tile tf32 ``mma`` operand from staged leaves, the readonly
-proof for loads beside a freshly allocated output, and the fp32-dot seed by
-total multiply-adds.  The CPU tests pin the search surface and the generated
-code; the GPU tests check the numerics against torch.
+read of a whole-tile tf32 ``mma`` operand from staged leaves, the diagonal
+walk of a copy that reads a tile by columns, the readonly proof for loads
+beside a freshly allocated output, and the fp32-dot seed by total
+multiply-adds.  The CPU tests pin the search surface and the generated code;
+the GPU tests check the numerics against torch.
 """
 
 from __future__ import annotations
 
+import itertools
+import math
 import re
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute.fragment_context import Fragment
+from helion._compiler.cute.fragment_context import FragmentContext
+from helion._compiler.cute.fragment_context import TileRead
+from helion._compiler.cute.fragment_context import broadcast_reads
+from helion._compiler.cute.fragment_context import subscript_reads
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
@@ -29,8 +38,12 @@ from helion._testing.cute_fragment_kernels import gram_inputs
 from helion.autotuner.config_fragment import BooleanFragment
 import helion.language as hl
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 PAD = "cute_fragment_padded_rows"
 UNROLL = "cute_fragment_unrolled_loops"
+THREADS = "cute_fragment_threads"
 PACKETS = "cute_fragment_packet_loads"
 DOT = "cute_fp32_dot"
 MMA = "_helion_fragment_mma.mma_tf32("
@@ -80,6 +93,32 @@ def _sliced_gram_adjoint_reference(
     dk[:, 16:32, :] += (dA_b @ kg) * erow
     dk[:, 0:16, :] += (dA_b.transpose(-2, -1) @ kgr) * ecol
     return dk
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _transposed_products(
+    k: torch.Tensor, v: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    """The softmax of ``(k.T * w) @ v.exp() + k.T @ v`` for each block.  Both products
+    copy the staged tile of ``k`` by columns, into rows of an operand."""
+    blocks, _, m = k.shape
+    out = torch.empty([blocks, m, v.size(2)], dtype=torch.float32, device=k.device)
+    for block in hl.grid(blocks):
+        key, value = k[block, :, :], v[block, :, :]
+        weighted = key.T * w[block, :][None, :]
+        total = hl.dot(weighted, value.exp(), out_dtype=torch.float32)
+        total = total + hl.dot(key.T, value, out_dtype=torch.float32)
+        out[block, :, :] = torch.softmax(total, dim=-1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _running_totals(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        total = hl.cumsum(x[row, :] + 1, dim=-1)
+        out[row, :] = total + total[:, None, :].amax(1) + total.sum(-1)[:, None]
+    return out
 
 
 @pytest.fixture
@@ -205,6 +244,156 @@ def test_a_partial_tile_keeps_the_staged_operands(_cpu_only: None) -> None:
     assert MMA in tf32
     assert "fragment_mma_c)" in tf32.split("for fragment_mma_tile")[1]
     assert tf32.count("sync_threads") - simt.count("sync_threads") == 1
+
+
+@pytest.mark.parametrize("shape", [(6, 4), (5, 8), (3, 16, 64)])
+def test_a_skewed_walk_visits_every_element_once(shape: tuple[int, ...]) -> None:
+    elements = sorted(itertools.product(*map(range, shape)))
+    for skew in (0, 1, 2, 4, 8, 16):
+        walk = FragmentContext.walk_coordinates("step", shape, skew)
+        steps = [
+            tuple(eval(axis, {"step": step}) for axis in walk)
+            for step in range(math.prod(shape))
+        ]
+        assert sorted(steps) == elements
+        assert (steps == elements) == (skew % shape[-2] == 0)
+
+
+def _tile(shape: tuple[int, ...], *strides: Sequence[int] | None) -> Fragment:
+    """A recipe over staged tiles whose axes are ``strides`` bytes apart."""
+    reads = None
+    if None not in strides:
+        reads = frozenset(
+            TileRead(f"tile_{i}", 0, tuple(by)) for i, by in enumerate(strides)
+        )
+    return Fragment(shape, torch.float32, lambda _: "0", tile_reads=reads)
+
+
+def test_a_copy_walks_diagonally_where_columns_share_a_bank() -> None:
+    skew = FragmentContext.copy_skew
+    dense = _tile((64, 64), (256, 4))
+    # Rows of 64 words: 32 lanes along a row of the transpose read one bank.
+    columns = _tile((64, 64), (4, 256))
+    assert skew(columns, dense) == 1
+    assert skew(_tile((64, 64), (4, 256), (0, 4)), _tile((64, 64), (272, 4))) == 1
+    # Every lane has a bank of its own along the rows of a tile, and down its columns
+    # when a row takes 65 words.
+    assert skew(dense, dense) == 0
+    assert skew(_tile((64, 64), (4, 260)), dense) == 0
+    # Host memory has no banks, one row has no diagonal, and an empty tile no lanes.
+    assert skew(_tile((64, 64), None), dense) == 0
+    assert skew(_tile((1, 64), (4, 256)), _tile((1, 64), (256, 4))) == 0
+    assert skew(_tile((0, 64), (4, 256)), _tile((0, 64), (256, 4))) == 0
+
+
+def test_a_window_of_a_narrow_tile_starts_inside_a_word() -> None:
+    # Every other element of the rows of a bf16 tile, 95 elements wide.  A column of them
+    # has a bank for each of its 32 rows when it starts at the second element, and not
+    # when it starts at the first.
+    tile = _tile((32, 95), (190, 2))
+    for first, slope in ((0, 1), (1, 0)):
+        reads = subscript_reads(tile, [slice(None), slice(first, first + 64, 2)])
+        assert reads == {TileRead("tile_0", 2 * first, (190, 4))}
+        assert reads is not None
+        (read,) = reads
+        columns = frozenset({read._replace(strides=read.strides[::-1])})
+        source = Fragment((32, 32), torch.float32, lambda _: "0", tile_reads=columns)
+        target = _tile((32, 32), (128, 4))
+        assert FragmentContext.copy_skew(source, target) == slope
+    # A position that is not known here may lie anywhere.
+    assert subscript_reads(tile, [slice(None), "column"]) is None
+    assert subscript_reads(tile, ["row"]) is None
+
+
+def test_a_window_that_a_recipe_reads_twice_counts_once() -> None:
+    recipe = tile = _tile((64, 64), (4, 256))
+    for _ in range(12):
+        reads = broadcast_reads((recipe, recipe), 2)
+        recipe = Fragment((64, 64), torch.float32, lambda _: "0", tile_reads=reads)
+    assert recipe.tile_reads == tile.tile_reads
+    # Four windows of one tile are four reads.  A slope of one row would suit the
+    # transposed tile and one of them best.
+    columns = Fragment(
+        (32, 32),
+        torch.float32,
+        lambda _: "0",
+        tile_reads=frozenset({TileRead("columns", 0, (4, 144))}),
+    )
+    rows = _tile((128, 33), (132, 4))
+    for count, slope in ((1, 1), (4, 2)):
+        windows = [
+            Fragment(
+                (32, 32),
+                torch.float32,
+                lambda _: "0",
+                tile_reads=subscript_reads(
+                    rows, [slice(first, first + 32), slice(0, 32)]
+                ),
+            )
+            for first in range(0, 32 * count, 32)
+        ]
+        reads = broadcast_reads([columns, *windows], 2)
+        assert reads is not None and len(reads) == 1 + count
+        source = Fragment((32, 32), torch.float32, lambda _: "0", tile_reads=reads)
+        target = _tile((32, 32), (128, 4))
+        assert FragmentContext.copy_skew(source, target) == slope
+
+
+def test_an_empty_narrow_tile_can_be_subscripted(_cpu_only: None) -> None:
+    for columns in (0, 5):
+        bound = cpu_bind(_running_totals, (torch.empty(4, columns, dtype=torch.half),))
+        assert "fragment_buffer" in bound.to_code(bound.config_spec.default_config())
+
+
+def test_operands_from_a_transposed_tile_are_copied_diagonally(_cpu_only: None) -> None:
+    args = (torch.empty(8, 64, 64), torch.empty(8, 64, 32), torch.empty(8, 64))
+    bound = cpu_bind(_transposed_products, args)
+    code = bound.to_code(_config(bound, **{DOT: "tf32_mma"}))
+    copies = re.findall(r"^ *(fragment_buffer\w*)\[(.*?)\] = (.*)$", code, re.MULTILINE)
+    diagonal = r"\((fragment_index\w*) // 64 \+ \1 // 1 % 64 \* 1\) % 64 \* 68"
+    # Both products stage ``k.T`` with rows of 68 words.  ``v`` keeps its row order.
+    walks = [
+        bool(re.match(diagonal, index)) for _, index, _ in copies if "* 68 " in index
+    ]
+    assert walks == [True, True]
+    rows = r"(?:0 \* \d+ \+ )?fragment_index\w* // 32 % 64 \* 40 \+ fragment_index\w* // 1 % 32"
+    assert [bool(re.match(rows, i)) for _, i, _ in copies if "* 40 " in i] == [True] * 2
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("unroll", [False, True])
+def test_a_diagonal_copy_gives_the_same_bits(
+    unroll: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch.manual_seed(0)
+    k, v = (torch.randn(8, 64, n, device=DEVICE) * 0.2 for n in (64, 32))
+    w = torch.rand(8, 64, device=DEVICE)
+    results = []
+    for diagonal in (True, False):
+        if not diagonal:
+            monkeypatch.setattr(FragmentContext, "copy_skew", lambda *_: 0)
+        kernel = helion.kernel(
+            _transposed_products.fn, backend="cute", static_shapes=True
+        )
+        bound = kernel.bind((k, v, w))
+        # (A thread's 16 elements of a copy are few enough to unroll with 256 threads.)
+        config = _config(
+            bound, **{DOT: "tf32_mma", UNROLL: unroll, THREADS: 256 if unroll else 128}
+        )
+        code = bound.to_code(config)
+        assert (") % 64 * 68" in code) == diagonal
+        # The innermost loop around each copy of ``k.T``.
+        inside = r"\(.*\n(?: (?! *for ).*\n)*? .*% 64 \* 68"
+        loops = re.findall(rf"in (\S*range\S*){inside}", code)
+        assert loops and all(("constexpr" in loop) == unroll for loop in loops)
+        results.append(bound.compile_config(config)(k, v, w))
+    assert torch.equal(*results)
+    left = k.mT.double() * w.double()[:, None, :]
+    expected = left @ v.double().exp() + k.mT.double() @ v.double()
+    torch.testing.assert_close(
+        results[0].double(), expected.softmax(-1), rtol=2e-2, atol=1e-4
+    )
 
 
 @pytest.mark.cuda
