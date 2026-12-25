@@ -21,13 +21,17 @@ from torch._inductor.virtualized import ops
 
 from .. import config as helion_config
 from ..choices import HelionChoices
+from ..choices import realize_dot_operand
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
+from ..support import HALF_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 aten = torch.ops.aten
+
+ADDMM = (aten.addmm.default, aten.baddbmm.default)
 
 
 def _addresses_storage(target: torch._ops.OpOverload) -> bool:
@@ -344,6 +348,90 @@ def register_mm() -> None:
         return None if previous is None else previous(mat1, mat2)
 
     _register_product(aten.mm, lower_mm)
+
+
+def computes_from_index(value: ir.IRNode) -> bool:
+    """Whether `value` is computed where it is read, with the index of each
+    element, as the masks of a pad or a cat are."""
+    storage = value.data if isinstance(value, ir.TensorBox) else value
+    while isinstance(storage, ir.BaseView):
+        storage = storage.data
+    source = storage.data if isinstance(storage, ir.StorageBox) else storage
+    return (
+        isinstance(source, ir.Pointwise)
+        and "index_expr" in source.inner_fn_opcount().used_ops
+    )
+
+
+def lowering_of_addmm(
+    op: torch._ops.OpOverload, replaced: Callable[..., Any] | None
+) -> Callable[..., Any]:
+    """Round the program's addmm once, after the bias, as eager does with a
+    vector bias and Inductor's templates do with any:
+
+        product = torch.mm(a, b, out_dtype=torch.float32)
+        h = (bias.float() + product).to(a.dtype)
+
+    Inductor writes a dot of the operands' dtype and an add, which it inlines
+    into whatever reads the addmm. In gelu(addmm(bias, a, b)) @ c the dot is
+    then rounded before the bias:
+
+        tmp2 = acc.to(torch.bfloat16).to(torch.float32)
+        tmp4 = in2[tile_x].to(torch.float32) + tmp2
+
+    acc = 256.5 and bias = -256 give 0 there and 0.5 in eager. With an fp32 dot
+    and a buffer for `h`, the value that is rounded is `h`:
+
+        tmp3 = in2[tile_x].to(torch.float32) + acc
+        tmp4 = tmp3.to(torch.bfloat16).to(torch.float32)
+
+    A kernel that computes `h` and all of its readers does not store it."""
+    multiply = lowerings[aten.mm if op is aten.addmm.default else aten.bmm]
+    convert = lowerings[torch.ops.prims.convert_element_type]
+
+    def lower(
+        inp: ir.IRNode,
+        mat1: ir.IRNode,
+        mat2: ir.IRNode,
+        *,
+        beta: float = 1,
+        alpha: float = 1,
+    ) -> Any:  # noqa: ANN401
+        if replaced is not None:
+            out = replaced(inp, mat1, mat2, beta=beta, alpha=alpha)
+            if out is not None:
+                return out
+        # Inductor also writes a @ b + r, which eager rounds twice, as an
+        # addmm. That one keeps the target of the add.
+        if not (
+            isinstance(V.choices, HelionChoices)
+            and inductor_config.cuda_backend == "helion"
+            and mat1.get_device_or_error().type == "cuda"
+            and V.graph.current_node.meta.get("original_aten") is op
+            and mat1.get_dtype() in HALF_DTYPES
+            and alpha
+            and beta
+            and V.choices.use_native_matmul(mat1, mat2)
+        ):
+            return None
+        # pad_mm pads a bias as cat([bias, zeros]). In the dot's kernel the
+        # two parts split the loop over columns, which no CuTe MMA runs:
+        #     for tile_y, tile_x in hl.tile([8832, 483]):
+        #     for tile_y, tile_x in hl.tile([8832, 5]):
+        # From a buffer of its own the dot reads it as in2[tile_x].
+        if helion_config.backend == "cute" and computes_from_index(inp):
+            realize_dot_operand(inp)
+        product = multiply(mat1, mat2, torch.float32)
+        if alpha != 1:
+            product = lowerings[aten.mul](alpha, product)
+        inp = convert(inp, torch.float32)
+        if beta != 1:
+            inp = lowerings[aten.mul](beta, inp)
+        out = convert(lowerings[aten.add](inp, product), mat1.get_dtype())
+        out.realize()
+        return out
+
+    return lower
 
 
 def register_bmm() -> None:

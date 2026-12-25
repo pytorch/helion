@@ -2514,6 +2514,104 @@ class TestMatmulFusion(TestCase):
                 self.assertEqual("in2[" in dot, not with_row)
                 self.assertEqual(" + " in row, with_row)
 
+    def test_addmm_keeps_its_bias(self):
+        # addmm(bias, a, b) is rounded once, after the bias. The kernel that
+        # takes the residual reads that value and not a rounded product.
+        def addmm(a, b, bias, residual):
+            h = torch.addmm(bias, a, b) + residual
+            return h, h.float().square().mean(-1)
+
+        def linear(a, b, bias, residual):
+            h = torch.nn.functional.linear(a, b.mT, bias).mT + residual.mT
+            return h.mT, h.float().square().mean(0)
+
+        def baddbmm(a, b, bias, residual):
+            h = torch.baddbmm(bias, a[None], b[None]) + residual
+            return h.squeeze(0), h.float().square().mean(-1)
+
+        def scaled(a, b, bias, residual):
+            h = torch.addmm(bias, a, b) * residual
+            return h, h.float().square().mean(-1)
+
+        def halves(*shape):
+            return cuda_tensor(*shape, dtype=torch.bfloat16)
+
+        args = halves(1000, 512), halves(1024, 512).mT
+        bias, residual = halves(1024), halves(1000, 1024)
+        for fn in (addmm, linear, baddbmm, scaled):
+            with self.subTest(fn=fn.__name__):
+                dot, row = helion_sources(fn, *args, bias, residual)
+                self.assertIn("in2[tile_x].to(torch.float32)", dot)
+                self.assertNotIn("in3", dot)
+                self.assertNotIn("acc.to(", dot)
+                self.assertIn("in_out0[tile_x, :]", row)
+                self.assertNotIn("[:]", row)
+
+        # A stored product of eight columns takes all of K in one tile. This
+        # one accumulates in fp32, which only a loop over K does on an MMA.
+        a, b = halves(1000, 512), halves(8, 512).mT
+        (code,) = helion_sources(torch.addmm, halves(8), a, b)
+        self.assertIn("for tile_r in hl.tile(512):", code)
+        self.assertIn(" + acc", code)
+
+        # One kernel for the bias and its reader needs no store between them.
+        # The next dot reads h, so the sums round where eager rounds them.
+        def chained(a, b, bias, residual, c):
+            return (torch.addmm(bias, a, b) + residual) @ c
+
+        def activated(a, b, bias, residual, c):
+            return F.gelu(torch.addmm(bias, a, b)) @ c
+
+        for fn in (chained, activated):
+            with self.subTest(fn=fn.__name__):
+                first, _ = helion_sources(fn, *args, bias, residual, halves(1024, 256))
+                self.assertEqual(first.count("out0["), 1)
+                self.assertNotIn("acc.to(", first)
+                self.assertIn("tmp3 = tmp2 + acc", first)
+                self.assertIn("tmp3.to(torch.bfloat16).to(torch.float32)", first)
+
+        # The dot also takes the partial sums of the rounded h.
+        dot, fold = helion_sources(
+            lambda a, b, bias: (h := torch.addmm(bias, a, b), h.float().sum(-1)),
+            halves(4096, 512),
+            halves(512, 1024),
+            bias,
+        )
+        self.assertIn("tmp4 = tmp3.to(torch.bfloat16)", dot)
+        self.assertIn("ws[tile_y, tile_x.id] = torch.sum(tmp5, -1)", dot)
+        self.assertNotIn("in1", fold)
+
+        # A sum over rows is split, and its first kernel could take the bias
+        # and leave the dot to store the product in fp32.
+        for backend in ("cute", "triton"):
+            with self.subTest(backend=backend):
+                dot, *_ = helion_sources(
+                    lambda a, b, bias: torch.addmm(bias, a, b).float().sum(0),
+                    halves(512, 2048),
+                    halves(2048, 1000),
+                    halves(1000),
+                    backend=backend,
+                )
+                self.assertIn("out0[tile_y, tile_x] = tmp3.to(torch.bfloat16)", dot)
+
+        # pad_mm pads the bias as well. Its parts would split the dot's loop.
+        def padded(a, b, bias):
+            return torch.addmm(torch.cat([bias, bias.new_zeros(5)]), a, b)
+
+        bias_kernel, dot = helion_sources(padded, *args, halves(1019))
+        self.assertNotIn("torch.addmm(", bias_kernel)
+        self.assertIn("for tile_y, tile_x in hl.tile([1000, 1024]):", dot)
+        self.assertIn("in2[tile_x].to(torch.float32)", dot)
+
+        # The residual cannot leave torch.addmm(residual, a, b).
+        dot, row = helion_sources(
+            lambda a, b, r: (h := torch.addmm(r, a, b), h.float().square().mean(-1)),
+            *args,
+            residual,
+        )
+        self.assertIn("in2[tile_y, tile_x]", dot)
+        self.assertNotIn(" + ", row)
+
     def test_keep_side_output_rounding(self):
         def fp16(a, b, r):
             h = a @ b + r

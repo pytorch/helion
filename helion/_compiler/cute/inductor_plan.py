@@ -107,8 +107,16 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         return MatmulPlan(**plan)
     if native:
         small_n = facts.rank == 2 and tcgen05_small_n_zero_fills(m, n, k, facts.dtype)
-        plan["keep_k_loop"] = not tcgen05_shape_rejected(
-            m, n, k, facts.dtype, small_n_supported=small_n
+        # A product read in fp32 (that of an addmm, or torch.mm with
+        # out_dtype) is no stored torch.mm(in0[tile_y, :], in1[:, tile_x]).
+        # With K in one block it accumulates in the threads:
+        #     acc = torch.addmm(acc, in0[tile_y, :], in1[:, tile_x])
+        # Only the loop over K reaches an MMA.
+        plan["keep_k_loop"] = (
+            facts.out_dtype != facts.dtype
+            or not tcgen05_shape_rejected(
+                m, n, k, facts.dtype, small_n_supported=small_n
+            )
         )
         # Asked without the batch: however many small matrices a batch holds,
         # the stored product runs them.

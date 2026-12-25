@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import functools
 from typing import TYPE_CHECKING
+from typing import TypeGuard
 
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import Pointwise
+from torch._inductor.ir import Reduction
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import last_power_of_2
@@ -29,11 +32,55 @@ if TYPE_CHECKING:
     import sympy
     from torch._inductor.scheduler import BaseSchedulerNode
 
-MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+HALF_DTYPES = OrderedSet([torch.float16, torch.bfloat16])
+MATMUL_DTYPES = OrderedSet([*HALF_DTYPES, torch.float32])
 
 
 def python_wrapper() -> bool:
     return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
+
+
+def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
+    """Whether `node` is one native matmul. A group can also start with a
+    template: in add_kernel(x, y).relu(), where the program calls a
+    @helion.kernel, nodes[0].node is a HelionTemplateBuffer, for which
+    SchedulerNode.is_native_matmul() raises
+        AssertionError: type(self.node)=<class '...HelionTemplateBuffer'>"""
+    return (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ComputedBuffer)
+        and node.is_native_matmul()
+    )
+
+
+def unrounded_product(value: object) -> ComputedBuffer | None:
+    """The bf16 or fp16 dot whose fp32 results the pointwise buffer `value`
+    rounds, such as the product to which an addmm adds its bias
+    (lowering_of_addmm()). What reads `value` treats it as the dot's result."""
+    if not isinstance(value, ComputedBuffer) or not isinstance(value.data, Pointwise):
+        return None
+    for name in value.data.get_read_names():
+        buffer = V.graph.try_get_buffer(name)
+        if (
+            isinstance(buffer, ComputedBuffer)
+            and isinstance(dot := buffer.data, Reduction)
+            and dot.reduction_type == "dot"
+            and dot.src_dtype in HALF_DTYPES
+            and (dot.src_dtype, torch.float32) == (value.get_dtype(), dot.dtype)
+        ):
+            return buffer
+    return None
+
+
+def rounded_dot(node: object) -> SchedulerNode | None:
+    """The scheduler node of the dot that `node` rounds (unrounded_product())."""
+    if not isinstance(node, SchedulerNode):
+        return None
+    product = unrounded_product(node.node)
+    if product is None:
+        return None
+    dot = node.scheduler.name_to_buf[product.get_name()].defining_op
+    return dot if is_native_matmul(dot) else None
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.
