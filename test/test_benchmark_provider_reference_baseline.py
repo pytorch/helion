@@ -38,11 +38,14 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import AccuracyCheck
+from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner import config_generation
+from helion.autotuner.accuracy import RoundoffLimits
 from helion.autotuner.accuracy import _chunked_assert_close
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import entirely_nan
+from helion.autotuner.accuracy import roundoff_limits
 from helion.autotuner.accuracy import same_values
 from helion.autotuner.benchmark_provider import _MAX_REFERENCE_BASELINE_ATTEMPTS
 from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_ATTEMPTS
@@ -174,6 +177,7 @@ def _provider(
     provider = object.__new__(LocalBenchmarkProvider)
     provider.kernel = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
         compile_config=compile_config,
+        host_function=SimpleNamespace(rng_seed_slot_count=0),
         # The baseline runs poison the device's cached memory first (CUDA only).
         env=SimpleNamespace(process_group_name=None, device=torch.device("cpu")),
         format_kernel_decorator=lambda config, settings: f"@helion.kernel({config})",
@@ -1762,6 +1766,8 @@ def test_a_baseline_holding_only_nans_is_warned_about() -> None:
                 "autotune_precompile": None,
                 "autotune_baseline_fn": None,
                 "autotune_baseline_accuracy_check_fn": None,
+                "autotune_baseline_atol": None,
+                "autotune_baseline_rtol": None,
                 **settings,
             }
         )
@@ -1802,9 +1808,211 @@ def _baseline_of(kernel: Any, *args: torch.Tensor) -> tuple[list[int], list[str]
         autotune_precompile=None,
         autotune_baseline_fn=None,
         autotune_baseline_accuracy_check_fn=None,
+        autotune_baseline_atol=None,
+        autotune_baseline_rtol=None,
     )
     _output, mutated_arg_idxs, _post_args = provider._compute_baseline()
     return list(mutated_arg_idxs), warnings
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_roundoff_requires_both_limits(dtype: torch.dtype) -> None:
+    expected = torch.ones(32, 256, dtype=dtype).T
+    expected[0, :3] = torch.tensor([torch.nan, torch.inf, 16], dtype=dtype)
+    actual = expected.clone()
+    actual[-1, -1] += 1 / 32
+    check = functools.partial(
+        assert_close, actual, expected, 0.01, 0.01, atol_scale="rms"
+    )
+    with pytest.raises(AssertionError):
+        check()
+    # The final chunk alone exceeds unit roundoff. The norm is global.
+    limits = roundoff_limits(expected)
+    _chunked_assert_close(actual, expected, 0.01, 0.01, 511, "rms", limits[0])
+    actual[:, 1:] += 1 / 32
+    with pytest.raises(AssertionError):
+        check(roundoff=limits)
+    actual.copy_(expected)
+    for value in (0, 2, -1, torch.nan, torch.inf):
+        actual[-1, -1] = value
+        with pytest.raises(AssertionError):
+            check(roundoff=limits)
+    actual.copy_(expected)
+    actual[0, 1] = -torch.inf
+    with pytest.raises(AssertionError):
+        check(roundoff=limits)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_roundoff_uses_one_ulp_at_the_peak_with_a_cap(dtype: torch.dtype) -> None:
+    expected = torch.ones(1 << 17, dtype=dtype)
+    actual = expected.clone()
+    actual[0] += 1 / 32
+    check = functools.partial(
+        assert_close, actual, expected, 0.01, 0.01, atol_scale="rms"
+    )
+    # At 1 the excess over 0.02 exceeds one ULP in either format.
+    with pytest.raises(AssertionError):
+        check(roundoff=roundoff_limits(expected))
+    actual[-1] = expected[-1] = 16
+    check(roundoff=roundoff_limits(expected))
+    # At 128 the excess fits an ULP but exceeds eight times scaled atol.
+    actual[-1] = expected[-1] = 128
+    actual[0] = 1 + 7 / 64
+    with pytest.raises(AssertionError):
+        check(roundoff=roundoff_limits(expected))
+
+
+def test_roundoff_rejects_one_misplaced_row() -> None:
+    expected = torch.ones(1 << 17, 2, dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[0] = 0
+    actual[1] = 2
+    # Relative L2 is only 1/256. The peak catches the wrong destination.
+    with pytest.raises(AssertionError):
+        assert_close(actual, expected, 0.01, 0.01, roundoff=roundoff_limits(expected))
+
+
+def test_roundoff_is_per_leaf() -> None:
+    ref = torch.ones(32, dtype=torch.bfloat16)
+    expected = (ref, ref, torch.arange(3))
+    noisy = ref.clone()
+    noisy[0] = 1.25
+    actual = (noisy, *expected[1:])
+    limits = roundoff_limits(expected, actual)
+    assert set(limits) == {0, 1}
+    check = functools.partial(
+        assert_close, expected=expected, atol=0.01, rtol=0.01, roundoff=limits
+    )
+    check(actual)
+    with pytest.raises(AssertionError):
+        check((noisy, noisy, expected[2]))
+    with pytest.raises(AssertionError):
+        check((noisy, ref, expected[2] + 1))
+    noisy[0] = 2
+    with pytest.raises(AssertionError):
+        check(actual)
+
+
+def test_calibration_also_measures_variation_within_the_static_limits() -> None:
+    ref = torch.ones(32, dtype=torch.bfloat16)
+    ref[0] = 0.5
+    repeat = ref.clone()
+    repeat[0] += 5 / 256
+    # Both errors are below their static bounds but exceed half of them.
+    excess, l2 = roundoff_limits(ref, repeat)[0]
+    assert excess == pytest.approx(2 * (5 / 256 - 0.015) * 128)
+    assert l2 == pytest.approx(2 * (5 / 256) / 31.25**0.5)
+
+
+def test_calibration_stays_below_the_error_of_all_zeros() -> None:
+    ref = torch.ones(32, dtype=torch.bfloat16)
+    limits = roundoff_limits(ref, ref * 1.25)
+    assert limits == {0: (2 * (0.25 - 0.02) * 128, 0.5)}
+    with pytest.raises(AssertionError):
+        assert_close(torch.zeros_like(ref), ref, 0.01, 0.01, roundoff=limits)
+    assert roundoff_limits(ref, ref * 0.5) == roundoff_limits(ref)
+    assert roundoff_limits(ref, torch.zeros_like(ref)) == roundoff_limits(ref)
+
+
+def test_roundoff_staged_worker_keeps_argument_positions() -> None:
+    ref = (torch.ones(2048, dtype=torch.bfloat16),) * 2
+    limits = RoundoffLimits(args=roundoff_limits(ref, slots=[1]))
+    job = benchmark_job.AccuracyCheckJob(
+        Mock(), "", "", 0.01, 0.01, scale_atol=True, roundoff=limits
+    )
+    changed = ref[0].clone()
+    changed[0] += 3 / 128
+    with patch.object(benchmark_job, "_staged_post_args", return_value=ref):
+        with pytest.raises(AssertionError):
+            job._check_post_args((changed, ref[1]), "", torch.device("cpu"))
+        job._check_post_args((ref[0], changed), "", torch.device("cpu"))
+
+
+def test_roundoff_repeat_uses_fresh_arguments_and_respects_overrides() -> None:
+    cfg = {"block_sizes": [8]}
+    provider, _, _ = _provider(_Spec(cfg, cfg), lambda config: True)
+    original = torch.zeros(32, dtype=torch.bfloat16)
+    provider.args = (original,)
+    provider._last_baseline_config = helion.Config()
+    provider.settings = Settings(autotune_accuracy_check=True)
+    baseline = torch.ones_like(original)
+    clones = []
+
+    def run(x: torch.Tensor) -> torch.Tensor:
+        clones.append(weakref.ref(x))
+        if len(clones) == 2:
+            raise torch.OutOfMemoryError
+        if len(clones) == 3:
+            raise _FrozenLaunchError("Triton Error [CUDA]: out of memory")
+        return x.fill_(1.25)
+
+    with (
+        patch.object(
+            provider, "_kernel_baseline", return_value=(baseline, (baseline,))
+        ),
+        patch.object(provider.kernel, "compile_config", return_value=run),
+        patch.object(provider, "_precompile_pool_enabled", return_value=True),
+        patch.object(provider, "_run_baseline_precompile") as precompile,
+    ):
+        for field, value in (
+            ("autotune_baseline_atol", 0.01),
+            ("autotune_baseline_rtol", 0.01),
+            ("autotune_baseline_accuracy_check_fn", Mock()),
+            ("autotune_accuracy_check", False),
+        ):
+            with patch.object(provider.settings, field, value):
+                provider._compute_baseline()
+            assert provider._roundoff == RoundoffLimits()
+        for owner, field, value in (
+            (provider.kernel.host_function, "rng_seed_slot_count", 1),
+            (provider, "_output_shape_block_indices", (0,)),
+        ):
+            with patch.object(owner, field, value):
+                provider._compute_baseline()
+            assert provider._roundoff.outputs == {0: (1, 2**-8)}
+        assert not clones
+        provider._compute_baseline()
+        limits = provider._roundoff
+        assert limits.args == limits.outputs == {0: (2 * (0.25 - 0.02) * 128, 0.5)}
+        for _ in range(2):
+            provider._compute_baseline()
+            limits = provider._roundoff
+            assert limits.args == limits.outputs == {0: (1, 2**-8)}
+        precompile.assert_not_called()
+        assert not original.any() and all(ref() is None for ref in clones)
+
+
+@pytest.mark.parametrize("measures", [False, True])
+@pytest.mark.parametrize("writes", [False, True])
+def test_the_repeat_and_what_follows_it_see_no_cyclic_clone(
+    monkeypatch: pytest.MonkeyPatch, writes: bool, measures: bool
+) -> None:
+    cfg = {"block_sizes": [8]}
+    provider, _, _ = _provider(_Spec(cfg, cfg), lambda config: True)
+    provider.settings = Settings(autotune_precompile=None)
+    record = _Record(torch.zeros(4, dtype=torch.bfloat16))
+    record.callback = lambda: record
+    provider.args = (record.tensor, record.callback)
+    clones = []
+
+    def run(x: torch.Tensor, callback: object) -> torch.Tensor:
+        clones.append(weakref.ref(x))
+        if writes:
+            x.add_(1)
+        return x + 1
+
+    def limits(expected: object, repeat: object = None, *slots: Any) -> Any:
+        if repeat is not None and not measures:
+            raise torch.OutOfMemoryError
+        return roundoff_limits(expected, repeat, *slots)
+
+    monkeypatch.setattr(benchmark_provider_module, "roundoff_limits", limits)
+    provider.kernel.compile_config = lambda *args, **kwargs: run
+    alive = _clones_alive_at_each_clone(monkeypatch, provider._compute_baseline)
+    # The run, the snapshot of what it wrote, and the repeat beside that.
+    assert alive == [0, 1, int(writes)]
+    assert [clone() for clone in clones] == [None, None]
 
 
 def test_an_input_holding_nans_is_compared_but_not_warned_about() -> None:

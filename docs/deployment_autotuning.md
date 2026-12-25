@@ -429,11 +429,16 @@ and checks those operands after each call. Shared closure cells remain shared
 within each private copy and across serialization to the benchmark worker,
 including callbacks connected only through those cells. Unrelated callbacks
 retain their identity during private copying. This version applies even with
-a custom accuracy checker; `AccuracyCheck` itself uses version 3.
+a custom accuracy checker. `AccuracyCheck` versions its policy separately.
 Alias-preserving copies use the callback's original argument position before
 creating input banks. AOT users may need to regenerate their tuning data. Saved
 `Config` syntax, equality and loading remain unchanged, as do explicitly fixed
 configurations and the timing/search policy itself.
+
+The fp16 and bf16 roundoff check preserves default cache keys and AOT shape
+identifiers. Collect mode re-tunes shapes for searches with explicit accuracy
+tolerances, custom baselines or custom checks that the identifier did not name
+before. Deployed heuristics keep working.
 
 Benchmark argument files are private, trusted worker messages. The parent and
 worker must use matching Helion versions for the cell records in new payloads.
