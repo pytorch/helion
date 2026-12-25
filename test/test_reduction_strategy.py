@@ -1339,9 +1339,12 @@ def test_the_cpu_interpreter_runs_a_looped_reduction_past_int32(
 
 
 def _without_locations(ir: str) -> str:
-    """``ir`` without its source locations, which name the file and column."""
+    """``ir`` without its source locations, which name the file and column.  An
+    argument inlined from a Triton function prints as ``loc(callsite(#loc1 at #loc78))``
+    in some versions."""
+    location = re.compile(r" loc\((?:#loc\d*|callsite\(#loc\d* at #loc\d*\))\)")
     return "\n".join(
-        re.sub(r" loc\(#loc\d*\)", "", line)
+        location.sub("", line)
         for line in ir.splitlines()
         if not line.startswith("#loc")
     )
