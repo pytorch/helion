@@ -19,6 +19,8 @@ import pytest
 import torch
 
 import helion
+from helion._compat import target_device_capability
+from helion._compiler.cute.exact_int8_products import _TARGETS
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
@@ -448,7 +450,9 @@ def test_int8_dots_off_the_byte_paths(case: str) -> None:
     tile rows (16-bit ``ldmatrix.trans``), a K block of 16 (half an int8
     step), an int8 tile under a chain (the in-place pass writes 16-bit
     packets), a register-converted operand over a partial trip (its rows past
-    the extent are not zero) or from a source off whole packets."""
+    the extent are not zero) or from a source off whole packets.  Where int8
+    operands are multiplied in BF16 (``exact_int8_products``), the warp mode
+    takes the first and the third, exactly too."""
     fn, args, block_sizes, expected = _off_byte_path_case(case)
     args = tuple(x.to(DEVICE) if isinstance(x, torch.Tensor) else x for x in args)
     bound = helion.kernel(
@@ -465,6 +469,10 @@ def test_int8_dots_off_the_byte_paths(case: str) -> None:
         "cute_mma_dag_warps": 4,
         "cute_mma_dag_stages": 1,
     }
+    if case in ("k_rows", "int8_source") and target_device_capability() in _TARGETS:
+        _, kernel = _compile(fn, args, warp)
+        torch.testing.assert_close(kernel(*args).cpu(), expected, rtol=0, atol=0)
+        return
     with pytest.raises((helion.exc.InvalidConfig, helion.exc.BackendUnsupported)):
         _compile(fn, args, warp)
 

@@ -4,10 +4,17 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute import exact_int8_products
 from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 import helion.language as hl
+
+
+@pytest.fixture(autouse=True)
+def _products_stay_int8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are of the int8 and int32 lowerings, on every target."""
+    monkeypatch.setattr(exact_int8_products, "_TARGETS", ())
 
 
 def _int8_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

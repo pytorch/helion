@@ -5524,6 +5524,9 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # raised this block's, ``None`` where it did not
         # (``drop_occupancy_floor``).
         self.occupancy_floor: tuple[int, int] | None = None
+        # The longest tile of any config, a provided one included (``cap``);
+        # ``None`` where only the search has a ceiling.
+        self.cap_size: int | None = None
         self.data_dependent: bool = data_dependent
         # Set by a lowering whose tile overshoots an extent of one (the
         # tcgen05 GEMM's zero-filled MMA tile over a single row): the
@@ -5572,6 +5575,8 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             return pin
         if result < self.min_size:
             result = self.min_size
+        if self.cap_size is not None:
+            result = min(result, self.cap_size)
         return result
 
     def drop_occupancy_floor(self) -> None:
@@ -5642,6 +5647,18 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             if self.declared_max_size is None
             else min(self.declared_max_size, clamped)
         )
+
+    def cap(self, value: int) -> None:
+        """Hold the block size of every config to *value*, a power of two.
+
+        ``update_max`` bounds the search alone, and a provided config may name a
+        longer tile.  This is for a block whose loop the compiler ran in ranges of
+        *value*: a longer tile would reach into the next range, so it is lowered to
+        the range.
+        """
+        self.update_max(value)
+        value = assert_integer_power_of_two(value)
+        self.cap_size = value if self.cap_size is None else min(self.cap_size, value)
 
     def allow_overshoot(self, ceiling: int) -> None:
         """Raise the autotuner search ceiling above the dimension size.
