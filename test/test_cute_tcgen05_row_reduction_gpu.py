@@ -20,6 +20,7 @@ from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
 from helion._testing.cute_row_reduction import mm_acc_stats
+from helion._testing.cute_row_reduction import mm_independent_rounded_sum
 from helion._testing.cute_row_reduction import mm_relu_rowsum
 from helion._testing.cute_row_reduction import mm_res_ln_stats
 from helion._testing.cute_row_reduction import mm_row_stats
@@ -755,3 +756,24 @@ def test_xy_partials_mask_the_last_tiles(dtype: torch.dtype, kind: str) -> None:
             [reduce(t, dim=dim) for t in out.float().split(128, dim=dim)], dim=dim
         )
         torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+@pytest.mark.parametrize("case", ("thread", "thread_pair_edges"))
+def test_independent_sum_rounds_before_reducing(case: str, dtype: torch.dtype) -> None:
+    (m, n, k), overrides = _STATS_CASES[case]
+    x = torch.zeros(m, k, dtype=dtype, device=DEVICE)
+    w = torch.zeros(n, k, dtype=dtype, device=DEVICE).T
+    # A single nonzero term puts every accumulator exactly halfway
+    # between two representable values. Summing before rounding differs.
+    x[:, 0] = 1.0 + torch.finfo(dtype).eps
+    w[0, :] = 1.5
+    part = torch.empty(m, helion.cdiv(n, 128), device=DEVICE)
+    bound = mm_independent_rounded_sum._bind_isolated((x, w, part))
+    bound.set_config(configured(bound, overrides))
+    result = bound(x, w, part)
+    acc = x[:, :1].float() * w[:1, :].float()
+    expected = reference_partials(acc.to(dtype).float(), 128, "sum")
+    assert not torch.equal(expected, reference_partials(acc, 128, "sum"))
+    torch.testing.assert_close(result, acc.square().to(dtype), atol=0, rtol=0)
+    torch.testing.assert_close(part, expected, atol=0, rtol=0)

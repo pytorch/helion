@@ -190,6 +190,7 @@ class Tcgen05RowReductionRide:
     # any elementwise transform of the stored output).
     post_store_dag: LoweredFxDag | None = None
     post_store_input: Node | None = None
+    vector_partial: bool = False
 
 
 def _node_reaches(root: Node, target: Node) -> bool:
@@ -313,10 +314,10 @@ def tcgen05_row_reduction_rides(
     for sink in sinks:
         # A sink of the stored value rides its store (bf16 8192x1024x1024
         # row sums of the rounded output on the 256x256 CTA pair, GB300:
-        # 19.8 us riding, 21.1 walking, 19.0 without the sums); one of
-        # another chain of the accumulator walks: folding the store's
-        # accumulator load cost more (bf16 4096x4096x512 relu + row sums of
-        # the accumulator: 25.0 us riding, 19.0 walking, 18.8 without).
+        # 19.8 us riding, 21.1 walking, 19.0 without the sums). Independent
+        # chains generally walk. Folding the store's accumulator load
+        # cost more for bf16 4096x4096x512 relu + row sums of
+        # the accumulator: 25.0 us riding, 19.0 walking, 18.8 without.
         ride = _ride_of(sink.value, stored)
         if ride is not None and ride.store.graph is sink.store.graph:
             rides[sink.store] = ride
@@ -369,12 +370,37 @@ def tcgen05_row_reduction_rides(
             ),
             same_graph[0],
         )
-        if sink.chain.auxiliary_tensor_loads or sink.axis == 2:
+        # For an independent sum of acc.to(dtype).float(), share the
+        # store's TMEM load but round the original accumulator, e.g.
+        # out = (acc * acc).to(dtype)
+        # partial += acc.to(dtype).float()
+        # Keep one vector of partials until the end of the store loop.
+        # Folding each subtile to a scalar serializes the store behind
+        # its reduction tree. Multiple sums would keep more vectors live.
+        # Only use this with one store, where we measured the register
+        # tradeoff. A bf16 4096x4096x512 GEMM on the 256x256 CTA pair
+        # (GB300) with a rounded sum took 15.30 us with the vector,
+        # 15.44 us with scalar partials and 15.46 us with a second walk.
+        rounded_sum = (
+            len(sinks) == len(tile_stores) == 1
+            and sink.axis == 1
+            and sink.reduction_type == "sum"
+            and not sink.per_strip_128
+            and not sink.is_atomic
+            and len(sink.chain.steps) == 1
+            and sink.value.target is torch.ops.prims.convert_element_type.default
+            and sink.value.args[1] is torch.float32
+            and isinstance(narrow := sink.value.args[0], torch.fx.Node)
+            and narrow.target is torch.ops.prims.convert_element_type.default
+            and narrow.args[1] in (torch.float16, torch.bfloat16)
+        )
+        if sink.chain.auxiliary_tensor_loads or sink.axis == 2 or rounded_sum:
             rides[sink.store] = Tcgen05RowReductionRide(
                 store=primary,
                 suffix=(),
                 stored_dtype=torch.float32,
                 from_stored=False,
+                vector_partial=rounded_sum,
             )
     stores_with_rides = {ride.store for ride in rides.values()}
     for sink in sinks:

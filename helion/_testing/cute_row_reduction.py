@@ -286,3 +286,19 @@ def bmm_xy_partials(
             s = v.sum(0)
             y[z.begin, i.id, j] = s.relu() if post == "relu" else s
     return out, x, y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_independent_rounded_sum(
+    x: torch.Tensor, w: torch.Tensor, part: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_y, tile_x in hl.tile([m, n]):
+        acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_y, tile_r], w[tile_r, tile_x])
+        part[tile_y, tile_x.id] = torch.sum(acc.to(x.dtype).float(), dim=-1)
+        out[tile_y, tile_x] = (acc * acc).to(x.dtype)
+    return out
