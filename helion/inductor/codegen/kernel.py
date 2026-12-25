@@ -161,178 +161,6 @@ def scope_shape(axes: Iterable[str], scope: Sequence[str]) -> TileShape:
     return tuple(TILE_NAMES[axis] if axis in present else 1 for axis in scope[start:])
 
 
-# The ops of an Inductor loop body whose result jumps where an operand
-# crosses a threshold (HelionKernel.round_fused_reads()): comparisons,
-# roundings to an integral value, the sign and finiteness tests, and the
-# integral parts of a division.
-DISCONTINUOUS_OPS = frozenset(
-    [
-        *("lt", "le", "gt", "ge", "eq", "ne"),
-        *("floor", "ceil", "round", "trunc", "sign", "signbit"),
-        *("floor_to_int", "ceil_to_int", "round_to_int", "trunc_to_int"),
-        *("isinf", "isnan", "logical_not"),
-        *("floordiv", "truncdiv", "remainder", "fmod", "frexp"),
-    ]
-)
-
-
-def _same_body_expr(a: object, b: object) -> bool:
-    """Whether two Inductor loop-body FX nodes compute the same pure expression
-    within one graph (used to recognize `x == x` / `x != x` NaN checks when
-    Inductor emits separate load/arithmetic subgraphs for each operand)."""
-    if a is b:
-        return True
-    if not isinstance(a, torch.fx.Node) or not isinstance(b, torch.fx.Node):
-        return a == b
-    if (
-        a.graph is not b.graph
-        or a.op != b.op
-        or a.target != b.target
-        or len(a.args) != len(b.args)
-        or a.kwargs.keys() != b.kwargs.keys()
-    ):
-        return False
-    if a.op == "call_module" and a.target != "get_index":
-        return False
-    if a.target in ("rand", "randn", "randint64", "load_seed", "reduction"):
-        return False
-    return all(
-        itertools.starmap(_same_body_expr, zip(a.args, b.args, strict=True))
-    ) and all(_same_body_expr(a.kwargs[k], b.kwargs[k]) for k in a.kwargs)
-
-
-def _finite_constant(node: object) -> float | None:
-    if (
-        isinstance(node, torch.fx.Node)
-        and node.target == "constant"
-        and len(node.args) >= 2
-        and isinstance(node.args[1], (int, float))
-        and not isinstance(node.args[1], bool)
-        and math.isfinite(node.args[1])
-    ):
-        return float(node.args[1])
-    return None
-
-
-def _preserves_bf16_finiteness(node: torch.fx.Node, operand: torch.fx.Node) -> bool:
-    """Whether loop-body `node` preserves finiteness and NaN-ness of `operand`
-    without moving finite bf16 thresholds into overflow or NaN: widening or
-    same-range float casts, `neg`, `abs`, multiplication by a finite non-zero
-    constant of magnitude <= 1, or division by a finite constant of magnitude
-    >= 1."""
-    if node.target in ("neg", "abs"):
-        return True
-    if node.target == "to_dtype" and len(node.args) >= 3:
-        return node.args[2] in (torch.bfloat16, torch.float32, torch.float64)
-    if node.target == "mul" and len(node.args) == 3:
-        _, lhs, rhs = node.args
-        other = rhs if lhs is operand else lhs
-        scale = _finite_constant(other)
-        return scale is not None and 0.0 < abs(scale) <= 1.0
-    if node.target == "truediv" and len(node.args) == 3:
-        _, lhs, rhs = node.args
-        if lhs is not operand:
-            return False
-        divisor = _finite_constant(rhs)
-        return divisor is not None and abs(divisor) >= 1.0
-    return False
-
-
-def _is_inf_constant(node: object) -> bool:
-    return (
-        isinstance(node, torch.fx.Node)
-        and node.target == "constant"
-        and len(node.args) >= 2
-        and isinstance(node.args[1], float)
-        and math.isinf(node.args[1])
-    )
-
-
-def _is_finiteness_test(node: torch.fx.Node) -> bool:
-    """Whether loop-body `node` tests only NaN/Inf (`isnan`, `isinf`, `x == x`,
-    `x != x`, or a comparison against `+-inf`, such as `abs(x) != inf`)."""
-    if node.target in ("isnan", "isinf"):
-        return True
-    if node.target in ("eq", "ne") and len(node.args) == 3:
-        _, lhs, rhs = node.args
-        return (
-            _same_body_expr(lhs, rhs) or _is_inf_constant(lhs) or _is_inf_constant(rhs)
-        )
-    if node.target in ("lt", "le", "gt", "ge") and len(node.args) == 3:
-        _, lhs, rhs = node.args
-        return _is_inf_constant(lhs) or _is_inf_constant(rhs)
-    return False
-
-
-def reads_discontinuously(
-    node: SchedulerNode,
-    names: Sequence[str],
-    dtype: torch.dtype | None = None,
-) -> bool:
-    """Whether the loop body of `node` (including `ops.masked` subblocks)
-    computes, from a value it loads from one of the buffers `names`, an op
-    discontinuous in it (DISCONTINUOUS_OPS), a conversion to an integer or
-    bool, or the key of an argmax or argmin, directly or through other ops:
-    le(load(name), 0.0) of a hardtanh's backward, ge(sub(load(name), 6.0),
-    0.0), isinf(load(name)) of an fp16 value that overflows only when stored,
-    as HelionKernel.round_fused_reads() asks. Arithmetic between the load and
-    such an op moves the threshold, not the jump.
-
-    When `dtype` is torch.bfloat16 (same 8-bit exponent range as float32),
-    pure finiteness tests (_is_finiteness_test()) reached only through
-    finiteness-preserving ops (_preserves_bf16_finiteness(): float casts to
-    bf16/fp32/fp64, neg, abs, scaling by |c| <= 1, dividing by |c| >= 1) do
-    not count as discontinuous: bf16 agrees with float32 on NaN everywhere
-    and on Inf everywhere below the top 0.2% of float32's max exponent
-    (3.396e38..3.403e38), matching stock Inductor's fused persistent kernels;
-    finiteness tests after arithmetic that can shift finite values into NaN or
-    Inf (such as sqrt(y - 6) or exp(y)), and all fp16 finiteness tests, still
-    round."""
-    body = node._body
-    callers: dict[torch.fx.Graph, list[torch.fx.Node]] = {}
-    if body.subblocks:
-        for caller in body.get_nodes():
-            if (
-                caller.op == "call_module"
-                and (block := body.subblocks.get(str(caller.target))) is not None
-            ):
-                callers.setdefault(block.graph, []).append(caller)
-    skip_finiteness = dtype == torch.bfloat16
-    worklist: list[tuple[torch.fx.Node, torch.fx.Node, bool]] = [
-        (user, loaded, True)
-        for loaded in body.get_nodes()
-        if loaded.target == "load" and loaded.args[1] in names
-        for user in loaded.users
-    ]
-    seen: set[tuple[torch.fx.Node, bool]] = set()
-    while worklist:
-        user, prev, preserves = worklist.pop()
-        if (user, preserves) in seen:
-            continue
-        seen.add((user, preserves))
-        if user.op == "output":
-            for caller in callers.get(user.graph, ()):
-                worklist.append((caller, user, False))
-            continue
-        if skip_finiteness and preserves and _is_finiteness_test(user):
-            # Do not walk past a skipped finiteness test into boolean ops
-            # such as logical_not.
-            continue
-        if user.target in DISCONTINUOUS_OPS or (
-            user.target == "reduction" and user.args[3] in ARG_REDUCTIONS
-        ):
-            return True
-        if (
-            user.target == "to_dtype"
-            and not cast("torch.dtype", user.args[2]).is_floating_point
-        ):
-            return True
-        next_preserves = preserves and _preserves_bf16_finiteness(user, prev)
-        for nxt in user.users:
-            worklist.append((nxt, user, next_preserves))
-    return False
-
-
 def feeds_only_dots(node: torch.fx.Node | None) -> bool:
     """Whether the value of loop-body `node` only reaches dots, through casts.
     Such a value keeps its dtype, since a dot reads bf16 operands as bf16; any
@@ -532,13 +360,28 @@ class HelionCSEProxy(CSEProxy):
     def load(self, name: str, index: sympy.Expr) -> CSEVariable:
         value = super().load(name, index)
         kernel = cast("HelionKernel", self.kernel)
+        node = V.interpreter.current_node
+        stored = V.graph.get_dtype(name)
         if (
-            (entry := kernel.rounded_stores.get(name)) is not None
-            and entry[0] is value
-            and kernel.current_node in entry[2]
+            inductor_config.emulate_precision_casts
+            and value.dtype == upcast_compute_type(stored) != stored
+            and kernel.upcast_loads.get(value.name) != stored
+            and kernel.rounded_values.get(value.name) != stored
+            and node is not None
+            and any(u.target != "to_dtype" or u.args[2] != stored for u in node.users)
         ):
-            return entry[1]
-        if value.dtype is None or feeds_only_dots(V.interpreter.current_node):
+            # Under this config an elementwise op rounds what it reads, and most
+            # round their result. torch.addcmul does not, and a reduction reads
+            # its input as it is, so the argmax of a bf16 z would take the 257 of
+            # an element that z holds as 256:
+            #     tmp3 = torch.addcmul(tmp0, tmp1, tmp2)
+            #     out0[tile_x, :] = tmp3.to(torch.bfloat16)
+            #     tmp4 = tmp3.to(torch.bfloat16)
+            #     tmp5 = tmp4.to(torch.float32)
+            #     tmp7 = torch.amax(tmp5, -1)
+            rounded = self.to_dtype(value, stored, use_compute_types=False)
+            return self.to_dtype(rounded, stored)
+        if value.dtype is None or feeds_only_dots(node):
             return value
         dtype = upcast_compute_type(value.dtype)
         if dtype == value.dtype:
@@ -1238,8 +1081,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # (HelionCSEProxy.to_dtype()).
         self.cast_sources: dict[str, CSEVariable] = {}
         # Float32 values already rounded to a 16-bit float dtype (widened from
-        # bf16/fp16 or rounded by rounds_narrow_casts()), keyed by var name;
-        # round_fused_reads() skips re-rounding them to the same dtype.
+        # bf16/fp16 or rounded by rounds_narrow_casts()), keyed by var name.
         self.rounded_values: dict[str, torch.dtype] = {}
         # The 16-bit float of each load upcast to the compute type, by the
         # load's name (load()), and of each select whose values all are such
@@ -1271,15 +1113,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.dot_results: OrderedSet[CSEVariable] = OrderedSet()
         # Values stored outside the current reduction loop; see disable_reduction().
         self.outer_stores: dict[str, CSEVariable] = {}
-        # The 16-bit-rounded copy of each stored float32 value that a later
-        # node reads discontinuously (round_fused_reads()): buffer name to
-        # (unrounded, rounded, nodes) so HelionCSEProxy.load() serves `rounded`
-        # to the discontinuous nodes, their consumers, and the names-dependent
-        # producers of buffers those nodes read, while independent continuous
-        # sibling nodes keep the unrounded float32 value.
-        self.rounded_stores: dict[
-            str, tuple[CSEVariable, CSEVariable, OrderedSet[SchedulerNode]]
-        ] = {}
         # Whether an indirect index needs a bounds check; see check_bounds().
         self.needs_bounds_check = False
         # The ops only emitting the kernel finds it cannot express (randint64
@@ -2836,12 +2669,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.body.splice(self.stores)
             # Values from the loop cannot be carried to the next top-level loop.
             self.cse.invalidate(self.outer_vars)
-            for key, (raw, rounded, _) in [*self.rounded_stores.items()]:
-                if raw not in self.outer_vars or rounded not in self.outer_vars:
-                    del self.rounded_stores[key]
-                    if self.cse.store_cache.get(key) is raw:
-                        del self.cse.store_cache[key]
-                        self.cse.invalidated_stores.add(key)
         else:
             self.body.splice(self.loads)
             self.body.splice(self.compute)
@@ -3531,10 +3358,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     name, f"{arg.ref}[{', '.join(coordinates)}] = {value_code}"
                 )
             )
-            # Leave the original value available to ordinary pointwise users.
-            rounded = self.rounded_store_value(buffer_code, stored, dtype)
-            self.outer_vars.add(rounded)
-            self.round_fused_reads(name, value, dtype, buffer_code, rounded)
+            # Other nodes that read the product keep `value` as computed.
+            compute = upcast_compute_type(dtype)
+            rounded = self.cse.generate(
+                buffer_code, f"{stored}.to({compute})", dtype=compute, shape=value.shape
+            )
             self.store_matmul_reduction(buffer_code, epilogue, rounded, dtype)
             return
         if mode == "atomic_add":
@@ -3554,21 +3382,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             line = f"{arg.ref}[{', '.join(coordinates)}] = {value_code}"
         # DeferredLine, so that remove_kernel_local_buffers() can drop it.
         buffer_code.writeline(DeferredLine(name, line))
-        if mode is None and cast_suffix and not complex_parts:
-            # A reduction's result is stored after its loop over tile_r
-            # (store_reduction() clears in_reduction): its rounding goes after
-            # the loop with the store. Any other value's goes with the code
-            # that computes it, ahead of the nodes that read it.
-            current = self.current_node
-            after_loop = (
-                not self.in_reduction
-                and self.rolled_reduction()
-                and isinstance(current, SchedulerNode)
-                and current.is_reduction()
-            )
-            self.round_fused_reads(
-                name, value, dtype, self.stores if after_loop else self.compute
-            )
 
     def store_matmul_reduction(
         self,
@@ -3647,158 +3460,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             for node in self.features.scheduler_nodes()
             for dep in node.read_writes.reads
         }
-
-    def rounded_store_value(
-        self, buffer: IndentedBuffer, value: CSEVariable, dtype: torch.dtype
-    ) -> CSEVariable:
-        """A fused read with the same casts as a store to dtype and a load."""
-        compute = upcast_compute_type(dtype)
-        store = str(value) if value.dtype == dtype else f"{value}.to({dtype})"
-        return self.cse.generate(
-            buffer, f"{store}.to({compute})", dtype=compute, shape=value.shape
-        )
-
-    def round_fused_reads(
-        self,
-        name: str,
-        value: CSEVariable,
-        dtype: torch.dtype,
-        buffer: IndentedBuffer,
-        rounded: CSEVariable | None = None,
-    ) -> None:
-        """Record a 16-bit-rounded copy of `value`, stored to the 16-bit float
-        buffer `name`, for the later nodes in this kernel connected to a
-        discontinuous read of `name` (reads_discontinuously(): a comparison, a
-        rounding or conversion to an integer, a sign test, the key of an
-        argmax, an fp16 finiteness test, or a bf16 finiteness test behind
-        non-finiteness-preserving arithmetic): each discontinuous node, its
-        consumers, and any earlier `name`-dependent producer of a buffer those
-        nodes read. A fused load is served from the CSE store cache
-        (CSEProxy.load()), which keeps `value` as computed.
-
-        MobileNetV2's BatchNorm backward recomputes y = bn(x) in bf16 and
-        masks the gradient where y <= 0 or y >= 6 (hardtanh's backward);
-        fused, its first kernel stored y and compared the float32 value:
-            out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
-            tmp10 = tmp8 <= tmp9
-            tmp12 = tmp8 >= tmp11
-        so a y of 5.99998, which bf16 rounds to 6.0, kept a gradient that eager
-        masks: the channel sums were 6.08 and 19.7 off where stock Inductor,
-        which reads y back from memory, is 0.0001 and 0.0005 off. With the
-        rounding:
-            out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
-            tmp9 = tmp8.to(torch.bfloat16).to(torch.float32)
-            tmp11 = tmp9 <= tmp10
-
-        Closing the rounded set both forward (consumers) and backward
-        (`name`-dependent producers of buffers read by rounded nodes) keeps
-        guards and guarded expressions consistent whether a branch is computed
-        before or after the guard (e.g. `branch = y - 6; cond = y >= 6;
-        where(cond, branch, 0)` reads the same rounded y in both `cond` and
-        `branch`), while independent continuous sibling nodes keep the
-        unrounded float32 `value` (the downcast-upcast pair Inductor elides
-        when config.emulate_precision_casts is off). For bf16, pure finiteness
-        checks (`isnan`, `isinf`, `x == x`, `abs(x) != inf`) reached only
-        through finiteness-preserving ops do not trigger rounding (bf16 shares
-        float32's 8-bit exponent range), so kernels such as softmax finiteness
-        guards keep `value` unrounded across every node, matching stock
-        Inductor's persistent kernels."""
-        if value.dtype != upcast_compute_type(dtype):
-            return
-        # A value loaded directly from `dtype` or widened/rounded from `dtype`
-        # already holds a value representable in `dtype`; rounding it to `dtype`
-        # and back is a no-op.
-        if (
-            self.upcast_loads.get(value.name) == dtype
-            or self.rounded_values.get(value.name) == dtype
-        ):
-            return
-        nodes = [
-            node
-            for node in self.features.node_schedule
-            if isinstance(node, SchedulerNode)
-        ]
-        current = self.current_node
-        if not isinstance(current, SchedulerNode) or current not in nodes:
-            return
-        # The names CSEProxy._update_store_cache() gave `value`, whose loads it
-        # serves: the buffer and the buffers it mutates.
-        names = [name, *current.get_output(name).get_mutations()]
-        name_set = set(names)
-        later = nodes[nodes.index(current) + 1 :]
-        node_reads = {
-            node: {
-                loaded.args[1]
-                for loaded in node._body.get_nodes()
-                if loaded.target == "load"
-            }
-            for node in later
-        }
-        node_writes = {
-            node: {
-                buf
-                for output in node.get_outputs()
-                for buf in (output.get_name(), *output.get_mutations())
-            }
-            for node in later
-        }
-        # Track later nodes that depend (directly or transitively) on `names`,
-        # so backward taint pulls in only earlier producers of `names`-derived
-        # buffers (e.g. a materialized `branch = y - 6` read by a later
-        # `where(cond, branch, 0)`), without pulling in unrelated shared inputs.
-        depends_on_names: OrderedSet[SchedulerNode] = OrderedSet()
-        derived_buffers: set[str] = set(name_set)
-        for node in later:
-            if not node_reads[node].isdisjoint(derived_buffers):
-                depends_on_names.add(node)
-                derived_buffers.update(node_writes[node])
-        # The epilogue can now feed a second dot. For a bf16 product
-        # of 257, (a @ b).float() - 256 must read 256 and return zero.
-        # Subtracting from the fp32 accumulator directly returns one.
-        # Keep the cast of the materialized product before its first use:
-        #     tmp2 = acc.to(torch.bfloat16).to(torch.float32)
-        #     tmp3 = tmp2 - 256.0
-        rounded_nodes: OrderedSet[SchedulerNode] = (
-            depends_on_names.copy()
-            if value in self.dot_results
-            and any(
-                isinstance(user.node, SchedulerNode)
-                and isinstance(user.node.node, ComputedBuffer)
-                and user.node.is_native_matmul()
-                for node in depends_on_names
-                for output in node.get_outputs()
-                for user in output.users
-            )
-            else OrderedSet(
-                node for node in later if reads_discontinuously(node, names, dtype)
-            )
-        )
-        if not rounded_nodes:
-            return
-        tainted_writes: set[str] = set()
-        needed_reads: set[str] = set()
-        for node in rounded_nodes:
-            tainted_writes.update(node_writes[node])
-            needed_reads.update(node_reads[node] - name_set)
-        changed = True
-        while changed:
-            changed = False
-            for node in later:
-                if node in rounded_nodes:
-                    continue
-                if not node_reads[node].isdisjoint(tainted_writes) or (
-                    node in depends_on_names
-                    and not node_writes[node].isdisjoint(needed_reads)
-                ):
-                    rounded_nodes.add(node)
-                    tainted_writes.update(node_writes[node])
-                    needed_reads.update(node_reads[node] - name_set)
-                    changed = True
-        if rounded is None:
-            rounded = self.rounded_store_value(buffer, value, dtype)
-        for key in names:
-            if self.cse.store_cache.get(key) is value:
-                self.rounded_stores[key] = (value, rounded, rounded_nodes)
 
     @staticmethod
     def index_list(coordinates: Sequence[str]) -> str:
@@ -4045,7 +3706,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.cse.reduction_cache.clear()
         self.outer_vars.clear()
         self.outer_stores.clear()
-        self.rounded_stores.clear()
 
     @contextlib.contextmanager
     def pointwise_segment(self, start: int, end: int | None = None) -> Iterator[None]:

@@ -74,8 +74,8 @@ def trace_conversion(a: torch.Tensor, dtype: torch.dtype) -> object:
     """The decomposition of prims.convert_element_type. A downcast of the
     program becomes aten._to_copy, which Inductor decomposes everywhere else.
 
-    Only Dynamo's source tells the casts apart, and only another op keeps them
-    apart. As prims, (a / (torch.exp(-a) + 1)).bfloat16() + 2 with a =
+    Only the source of an op tells the casts apart, and only another op keeps
+    them apart. As prims, (a / (torch.exp(-a) + 1)).bfloat16() + 2 with a =
     b.float() is the graph of F.silu(b) + 2 for a bf16 b, and the partitioner's
     CSE and the FX cache, which ignore the source, would give both one kernel.
     Inductor also drops the first of two adjacent conversions
@@ -83,8 +83,15 @@ def trace_conversion(a: torch.Tensor, dtype: torch.dtype) -> object:
     partitioner recomputes aten._to_copy in the backward as it does the prim,
     where it would save the result of an op it does not know."""
     meta = fx_traceback.current_meta
-    source = (meta.get("source_fn_stack") or [("", "")])[-1][1]
-    if source is FOREACH_MAP:
+    source: object = ""
+    if meta.get("source_fn_stack"):
+        source = meta["source_fn_stack"][-1][1]
+    elif meta.get("from_node"):
+        # A graph that Dynamo did not trace, such as make_fx's, is the program
+        # itself: "aten._to_copy.default" is a cast. (A backward has neither.)
+        target = meta["from_node"][-1].target
+        source = target.removeprefix("aten.").removeprefix("prims.")
+    if source in (FOREACH_MAP, "foreach_map"):
         # The source of each op in its body. ATen's op tells the cast of
         # t.half() ("_to_copy") from the one that ends F.silu(t) ("silu").
         source = meta.get("original_aten")
