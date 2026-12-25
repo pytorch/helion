@@ -45,7 +45,6 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
-from helion._testing import skipIfXPU
 from helion._testing.search_harness import mock_search
 from helion.autotuner import AccuracyCheck
 from helion.autotuner import DifferentialEvolutionSearch
@@ -3056,7 +3055,6 @@ class TestAutotuneIgnoreErrors(TestCase):
     # Four real searches (finite, random, pattern, differential evolution).
     @pytest.mark.slow
     @skipIfRefEager("Autotuning not supported in ref eager mode")
-    @skipIfXPU("maxnreg parameter not supported on XPU backend")
     def test_autotune_log_started_completed(self):
         """Test started/completion logging with all autotuning algorithms."""
         configs = [
@@ -3092,7 +3090,6 @@ class TestAutotuneIgnoreErrors(TestCase):
                 self._run_autotuner_and_check_logging(factory)
 
     @skipIfRefEager("Autotuning not supported in ref eager mode")
-    @skipIfXPU("maxnreg parameter not supported on XPU backend")
     def test_autotune_skips_restricted_search(self):
         """A run restricted to user-pinned configs (``configs=[...]`` without
         ``force_autotune``) is a biased slice excluded from the dataset: even

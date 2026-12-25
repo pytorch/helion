@@ -44,9 +44,9 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessCuteAvailable
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_job
@@ -6415,16 +6415,13 @@ class TestSubprocessBenchmarkIntegration(RefEagerTestDisabled, unittest.TestCase
     test of a small kernel timed and checked in the worker."""
 
     @pytest.mark.slow
-    @skipIfXPU("matmul config space includes maxnreg, unsupported on XPU")
+    @onlyOn(["cuda", "rocm", "xpu"])
     def test_autotune_continues_when_subprocess_reports_inf(self) -> None:
         # Patches _benchmark_function_subprocess to return inf for a
         # fraction of configs, simulating BenchmarkTimeout / worker death;
         # autotune must still pick a best config from the rest. The other two
         # thirds of the configs run the real worker path, so this is also the
         # happy-path search through the worker.
-        if not torch.cuda.is_available():
-            self.skipTest("requires CUDA")
-
         original = LocalBenchmarkProvider._benchmark_function_subprocess
         call_count = [0, 0]  # [total, simulated_failures]
 

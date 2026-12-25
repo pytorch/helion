@@ -571,7 +571,6 @@ class TestMisc(RefEagerTestBase, TestCase):
                 self._assert_eagers_bits(result, expected)
 
     @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
-    @skipIfXPU("XPU 16-bit remainder results differ from XPU eager")
     def test_pointwise_in_place_methods_match_eager(self):
         # ``x.fmod_(y)``, ``x.eq_(y)``, the clamps, the square, the conjugate
         # and the other pointwise methods are their functional forms too; a
@@ -1220,7 +1219,6 @@ class TestMisc(RefEagerTestBase, TestCase):
                 )
 
     @skipIfTileIR("TileIR fails to compile libdevice.fmod (PassManager::run)")
-    @skipIfXPU("XPU 16-bit remainder results differ from XPU eager")
     def test_remainder_and_fmod_match_eager_bit_exactly(self):
         # Eager converts a Python number operand to the tensor's dtype, computes
         # in fp32, and takes the divisor's sign (remainder) or the dividend's
@@ -3403,7 +3401,6 @@ class TestMisc(RefEagerTestBase, TestCase):
         if _get_backend() == "triton":
             self.assertIn("tl.associative_scan", code)
 
-    @skipIfXPU("Triton topk produces incorrect values on XPU")
     def test_torch_topk_in_kernel(self):
         """Test that torch.topk works inside Helion kernels.
 
@@ -3434,7 +3431,6 @@ class TestMisc(RefEagerTestBase, TestCase):
             # Uses tl.topk for largest=True
             self.assertIn("tl.topk", code)
 
-    @skipIfXPU("Triton sort produces incorrect values on XPU")
     def test_torch_topk_smallest(self):
         """Test torch.topk with largest=False (k smallest elements)."""
 
