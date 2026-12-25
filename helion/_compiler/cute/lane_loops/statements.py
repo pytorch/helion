@@ -56,6 +56,7 @@ from .._ast_pass_utils import is_vloop
 from ..access_regions import access_address
 from ..address_maps import Load
 from ..cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from ..packet_access import match_packet_access
 from ..reduce_call import CLUSTER_REDUCES
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import _find_lane_reduce_call
@@ -621,21 +622,34 @@ def _address_base(address: ast.AST) -> ast.AST:
     return address
 
 
+def _plain_accesses(node: ast.AST) -> Iterator[tuple[ast.Call, ast.AST]]:
+    """The loads and the plain stores in ``node``, each with its address."""
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call):
+            access = match_packet_access(call)
+            address = _store_address(call) if access is None else access.pointer
+            if address is not None:
+                yield call, address
+
+
 _STATEMENT_LISTS = ("body", "handlers", "orelse", "finalbody", "cases")
 
 
 def _held_pointer_tensors(
     statements: list[ast.AST],
     writes: Callable[[ast.AST], Collection[str]] | None = None,
+    renames: Mapping[str, str] | None = None,
 ) -> dict[int, frozenset[str]]:
-    """The tensors of the stores in ``statements`` through a pointer held in
-    a name that an assignment ahead of the store in ``statements``, on every
-    path to it, binds directly from a tensor's iterator
-    (``ptr = buf.iterator + offset`` names ``buf``), by the id of the store
+    """The tensors of the loads and stores in ``statements`` through a pointer
+    held in a name that an assignment ahead of the access in ``statements``, on
+    every path to it, binds directly from a tensor's iterator
+    (``ptr = buf.iterator + offset`` names ``buf``), by the id of the
     call.  A pointer of any other origin (``cute.make_ptr`` of an address,
     a name bound outside ``statements``) is not followed.  ``writes`` gives
-    a statement's ``ReadWrites`` writes where the caller has them."""
+    a statement's ``ReadWrites`` writes where the caller has them.  Names that
+    ``renames`` merges later are one."""
     result: dict[int, frozenset[str]] = {}
+    renames = renames or {}
 
     def walk(statements: list[ast.AST], bound: dict[str, frozenset[str]]) -> None:
         bound = dict(bound)
@@ -645,6 +659,7 @@ def _held_pointer_tensors(
                 if writes is None
                 else writes(statement)
             )
+            written = {renames.get(name, name) for name in written}
             lists = [
                 children
                 for field in _STATEMENT_LISTS
@@ -658,11 +673,12 @@ def _held_pointer_tensors(
                 for children in lists:
                     walk(children, inner)
             else:
-                for call in _memory_write_calls(statement):
-                    address = _store_address(call)
-                    base = None if address is None else _address_base(address)
-                    if isinstance(base, ast.Name) and base.id in bound:
-                        result[id(call)] = bound[base.id]
+                for call, address in _plain_accesses(statement):
+                    base = _address_base(address)
+                    if isinstance(base, ast.Name):
+                        pointer = renames.get(base.id, base.id)
+                        if pointer in bound:
+                            result[id(call)] = bound[pointer]
             for name in written:
                 bound.pop(name, None)
             if (
@@ -673,8 +689,9 @@ def _held_pointer_tensors(
                 base = _address_base(statement.value)
                 if isinstance(base, ast.Attribute) and base.attr == "iterator":
                     tensors = frozenset(_addressed_tensors(base))
+                    pointer = statement.targets[0].id
                     if tensors:
-                        bound[statement.targets[0].id] = tensors
+                        bound[renames.get(pointer, pointer)] = tensors
 
     walk(statements, {})
     return result
