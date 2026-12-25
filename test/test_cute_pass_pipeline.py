@@ -140,6 +140,8 @@ KERNEL_DEF_PASS_NAMES = [
     # A check of the finished kernel (``cute_mixed_tile_order``): no reader of
     # the block index outside the grid's coordinates.
     "check_mixed_tile_order",
+    # Last, over final names: the sine and the cosine of one value.
+    "share_sincos",
 ]
 
 
