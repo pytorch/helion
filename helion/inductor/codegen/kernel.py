@@ -53,6 +53,7 @@ from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
+from ..support import is_native_matmul
 from ..support import names_rdim
 from ..support import rounded_dot
 from ..support import split_k_reduction
@@ -1366,7 +1367,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
         shared = None
         for node in schedule:
-            if not isinstance(node, SchedulerNode) or not node.is_native_matmul():
+            if not is_native_matmul(node):
                 return False
             body = node._body
             loads = body.memory_usage[MemoryUsageType.LOAD]

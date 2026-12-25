@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING
 from typing import TypeGuard
+from typing import cast
 
 import torch
 from torch._inductor import config
@@ -274,13 +275,10 @@ def dot_layouts(
     """
     layouts: OrderedSet[tuple[bool, tuple[sympy.Expr, ...]]] = OrderedSet()
     for snode in node.get_nodes():
-        if not (
-            isinstance(snode, SchedulerNode)
-            and isinstance(snode.node, ComputedBuffer)
-            and snode.is_native_matmul()
-        ):
+        if not is_native_matmul(snode):
             continue
-        size = snode.node.get_size()
+        product = cast("ComputedBuffer", snode.node)
+        size = product.get_size()
         if 1 in size[-2:]:
             shape = size[1:] if len(size) == 3 and size[0] == 1 else size
             layouts.add((False, tuple(shape)))
@@ -289,7 +287,7 @@ def dot_layouts(
         pointwise = list(body.var_ranges)[: len(snode._sizes[0])]
         (store,) = body.memory_usage[MemoryUsageType.STORE_REDUCTION]
         index = body.indexing_exprs[store.index_name]
-        row_stride = snode.node.get_layout().stride[-2]
+        row_stride = product.get_layout().stride[-2]
         rows_on_x = len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride
         layouts.add((rows_on_x, ()))
     return layouts
