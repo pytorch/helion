@@ -3484,6 +3484,46 @@ class TestExamples(RefEagerTestBase, TestCase):
             num_warps=4,
             num_stages=3,
         )
+        labels = torch.randint(0, 4096, (1024,), device=DEVICE, dtype=LONG_INT_TYPE)
+        labels[::4] = -100
+        check_example(
+            "jsd",
+            (*args[:2], labels),
+            (expected(*args[:2], labels), None),
+            fn_name="jsd_forward",
+            emit_code=False,
+            block_sizes=[1, 4096],
+            num_warps=4,
+            num_stages=3,
+        )
+
+    @pytest.mark.slow
+    def test_jsd_gradient(self):
+        gen = torch.Generator().manual_seed(0)
+        log_q = torch.randn([8, 512], generator=gen).log_softmax(-1).to(DEVICE)
+        log_p = torch.randn([8, 512], generator=gen).log_softmax(-1).to(DEVICE)
+        labels = torch.randint(0, 512, (8,), generator=gen).to(DEVICE, LONG_INT_TYPE)
+        labels[::3] = -100
+
+        mod = import_path(EXAMPLES_DIR / "jsd.py")
+        _, dx = mod.jsd_forward(log_q, log_p, labels, 0.0, -100)
+
+        assert dx.shape == log_q.shape
+        assert (dx[labels == -100] == 0).all()
+        # At beta=0 the kernel computes the forward KL, whose per-element
+        # gradient in the student logit is exactly -P / n_non_ignore; the
+        # eager baseline does not reproduce the beta=0 endpoint convention,
+        # so the reference here is the formula.
+        n_non_ignore = int((labels != -100).sum())
+        ref = torch.where(
+            (labels != -100)[:, None], -log_p.exp() / n_non_ignore, torch.zeros_like(dx)
+        )
+        torch.testing.assert_close(dx, ref, rtol=1e-5, atol=1e-7)
+
+        _, dx_unlabeled = mod.jsd_forward(log_q, log_p, None, 0.0, -100)
+        torch.testing.assert_close(
+            dx_unlabeled, -log_p.exp() / log_q.shape[0], rtol=1e-5, atol=1e-7
+        )
 
     def test_kl_div(self):
         args = (
