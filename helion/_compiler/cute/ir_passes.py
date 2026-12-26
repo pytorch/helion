@@ -306,6 +306,17 @@ def canonicalize_traced_graphs_pass(
         promote_cute_root_graph_host_tensors(device_ir.graphs, promotions)
 
 
+def multiply_int8_exactly_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Sum int8 products on the BF16 tensor cores where fp32 holds every sum."""
+    from .exact_int8_products import multiply_int8_in_bf16
+
+    assert func is not None
+    if replaced := multiply_int8_in_bf16(func, device_ir):
+        _remap_node_args(device_ir, replaced)
+
+
 def promote_partitioned_outputs_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -1054,7 +1065,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
         select_random_stream_pass,
     ),
     DeviceIRStage.BEFORE_GRAPH_LOWERINGS: (canonicalize_traced_graphs_pass,),
-    DeviceIRStage.AFTER_GRAPH_LOWERINGS: (),
+    DeviceIRStage.AFTER_GRAPH_LOWERINGS: (multiply_int8_exactly_pass,),
     DeviceIRStage.AFTER_WARP_SPECIALIZE_PINNING: (
         key_host_values_pass,
         promote_partitioned_outputs_pass,

@@ -24,6 +24,7 @@ from ...language import creation_ops
 from ...language import matmul_ops
 from ...language import tile_ops
 from ...language.memory_ops import load as language_load
+from ...language.memory_ops import store as language_store
 from ..ast_extension import expr_from_string
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import ast_rename
@@ -39,6 +40,8 @@ from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from ._ast_pass_utils import _bound_names
 from ._ast_pass_utils import _fresh_prefix
+from ._ast_pass_utils import live_in
+from .analysis.match_common import node_tensor
 from .collective_operand_packet import plan_collective_operand_packet
 from .collective_tcgen05 import CollectiveOperandSmem
 from .collective_tcgen05 import CollectiveTcgen05Plan
@@ -252,6 +255,10 @@ def has_collective_native_seed_candidate(
     return False
 
 
+# What ``collective_register_chain`` stores (``_validate_sites``).
+REGISTER_CHAIN_OUTPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
 def has_register_chain_seed_candidate(
     env: CompileEnvironment, device_ir: DeviceIR
 ) -> bool:
@@ -263,9 +270,17 @@ def has_register_chain_seed_candidate(
     entry accumulator through ``_has_scalar_recipe`` (a chained K-loop's entry
     seed comes from the preceding contraction's accumulator), while still
     rejecting shared K-loops carrying multiple contractions (which fail
-    ``_mma_loop_is_exclusive`` and never form collective MMA sites).
+    ``_mma_loop_is_exclusive`` and never form collective MMA sites), and outputs
+    of a dtype that the chain's epilogue does not store.
     """
     graphs = device_ir.graphs
+    if any(
+        (stored := node_tensor(store.args[0])) is None
+        or stored.dtype not in REGISTER_CHAIN_OUTPUT_DTYPES
+        for graph in graphs
+        for store in graph.graph.find_nodes(op="call_function", target=language_store)
+    ):
+        return False
     total = 0
     for graph in graphs:
         for node in graph.graph.nodes:
@@ -1978,7 +1993,8 @@ def _lower_site(
         if not _is_scalar_carry_alias(marker.args[3], result_name, carry_prefix):
             reject("reduction does not directly carry its accumulator")
         k_writes = set(ReadWrites.from_ast(k_loop).writes)
-        live_after = set(ReadWrites.from_list(list(k_parent[k_index + 1 :])).reads)
+        # A later K loop that writes these names before it reads them needs none.
+        live_after = live_in(k_parent[k_index + 1 :], ())
         if (k_writes & live_after) - {result_name}:
             reject("additional reduction-loop live-outs")
     emitted_statement_ids = df.cute_state.lanes.collective_mma_emitted_stmt_ids

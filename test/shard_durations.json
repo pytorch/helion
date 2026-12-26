@@ -131,6 +131,7 @@
  "test/test_cute_epilogue_compare_gpu.py": 1.3,
  "test/test_cute_epilogue_runtime_scalars.py": 2.0,
  "test/test_cute_exact_division.py": 84.1,
+ "test/test_cute_exact_int8_products_cuda.py": 32.6,
  "test/test_cute_extra_mask_vector_loads.py": 6.0,
  "test/test_cute_fallback_tile.py": 4.3,
  "test/test_cute_fast_relaunch.py": 0.5,

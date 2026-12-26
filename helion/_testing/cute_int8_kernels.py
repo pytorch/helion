@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from . import DEVICE
+import helion
 import helion.language as hl
 
 
@@ -207,3 +208,77 @@ def nibble_operands(
     qdata = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=generator)
     scale = (2.0 ** -torch.randint(4, 9, (n, k // 256), generator=generator)).half()
     return codes.to(device), qdata.to(device), scale.to(device)
+
+
+@helion.kernel(static_shapes=True)
+def int8_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a`` [M, K] by ``b`` [K, N], both int8, in int32."""
+    m, k = a.shape
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+    for rows, columns in hl.tile([m, n]):
+        total = hl.zeros([rows, columns], dtype=torch.int32)
+        for depth in hl.tile(k):
+            total = hl.dot(a[rows, depth], b[depth, columns], acc=total)
+        out[rows, columns] = total
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def int8_gemm_scaled(
+    a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """``int8_gemm`` with a scale for each column, rounded back to int8."""
+    m, k = a.shape
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.int8, device=a.device)
+    for rows, columns in hl.tile([m, n]):
+        total = hl.zeros([rows, columns], dtype=torch.int32)
+        for depth in hl.tile(k):
+            total = hl.dot(a[rows, depth], b[depth, columns], acc=total)
+        scaled = total.to(torch.float32) * scale[None, columns]
+        out[rows, columns] = scaled.round().clamp(-128, 127).to(torch.int8)
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def crumb_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a`` [M, 4 Q] int8 by 2-bit weights in -1..2, in int32: ``b`` [Q, N] uint8
+    holds row ``p Q + q`` of the weights, plus one, in the bits ``2 p`` and
+    ``2 p + 1`` of its row ``q``."""
+    m = a.size(0)
+    q, n = b.shape
+    parts = a.view(m, 4, q)
+    out = torch.empty([m, n], dtype=torch.int32, device=a.device)
+    for rows, columns in hl.tile([m, n]):
+        total = hl.zeros([rows, columns], dtype=torch.int32)
+        for depth in hl.tile(q):
+            packed = b[depth, columns]
+            for part in hl.static_range(4):
+                weights = ((packed >> (2 * part)) & 3).to(torch.int8) - 1
+                total = hl.dot(parts[rows, part, depth], weights, acc=total)
+        out[rows, columns] = total
+    return out
+
+
+def crumb_reference(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    weights = torch.cat([(b >> (2 * part)) & 3 for part in range(4)])
+    return (a.double() @ (weights.double() - 1)).to(torch.int32)
+
+
+@helion.kernel(static_shapes=True)
+def int8_row_statistics(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The sum, the maximum and a scaled fp32 sum of each row of ``a @ b``.  Every
+    thread walks all columns, so the sums are reduced over its lanes."""
+    m, k = a.shape
+    total = torch.empty([m], dtype=torch.int64, device=a.device)
+    largest = torch.empty([m], dtype=torch.int32, device=a.device)
+    scaled = torch.empty([m], dtype=torch.float32, device=a.device)
+    for rows in hl.tile(m):
+        product = hl.zeros([rows, b.size(1)], dtype=torch.int32)
+        for depth in hl.tile(k):
+            product = hl.dot(a[rows, depth], b[depth, :], acc=product)
+        total[rows] = product.sum(-1)
+        largest[rows] = product.amax(-1)
+        scaled[rows] = (product.to(torch.float32) * 0.25).sum(-1)
+    return total, largest, scaled
