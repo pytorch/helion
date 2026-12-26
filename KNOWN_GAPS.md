@@ -7004,90 +7004,48 @@ these labelled lines.
 
 ## where-arms-of-two-dtypes-selected-in-the-device-languages-promotion
 
-- Area: compiled kernels, the lowering of `torch.where` that Triton,
-  Pallas, Metal and FlyDSL share (`codegen_where`,
-  `helion/_compiler/aten_lowering.py`): a where whose two arms have
-  different dtypes. CuTe's lowering (`codegen_where_cute`) converts both
-  arms to the where's dtype and is not reached. In Triton's uniform
-  pointwise callbacks traced on scalars, reductions and 1-D scans
-  convert tensor arms to the traced dtype before selection.
-- What is wrong: the trace types the where as PyTorch does: it promotes
-  the two arms (an Int8 beside a UInt8 is an Int16), and a 0-d tensor does
-  not raise a tile's dtype within its category (an Int64 element beside an
-  Int8 tile is an Int8; a Float32 element beside a Float16 tile is a
-  Float16). The lowering writes the arms as they are
-  (`where = tl.where(v_1, load_1, load_2)`), and the device language
-  selects in its own promotion of the two: Triton makes an Int8 beside a
-  UInt8 a UInt8 and takes the wider of two integers or floats; JAX
-  promotes a 0-d array with a tile as NumPy does. What reads the where
-  converts it afterwards, which is too late.
+- Area: mixed-dtype `torch.where` in the common lowering on Triton,
+  Gluon, TileIR and Pallas outside the supported dataflow below. Metal and FlyDSL continue
+  to use device promotion. CuTe converts both arms in its own lowering.
+- What is wrong: an Int8 tile beside a UInt8 tile should select in Int16.
+  Triton instead selects in UInt8. For example, in a tile over three
+  elements, with Int8 `a = [-3, -5, -7]`, UInt8 `b = [201, 202, 203]`,
+  Int32 `y = [4, 100, 0]` and an Int64 output, this still stores
+  `[202, 252, 204]` for eager's `[202, -4, 204]` on a B200:
 
   ```python
-  for t in hl.tile(out.size(0)):                  # a Int8, b UInt8, out Int64
-      out[t] = torch.where(y[t] > 50, a[t], b[t])
+  for t in hl.tile(y.size(0), block_size=4):
+      out[t] = torch.where(y[t] > 50, a[t], b[t]) + 1
   ```
 
-  Where the where takes `a[t]` of -3, Triton's code stores 253 and eager
-  has -3. With a 0-d second arm, `torch.where(y[t] > 50, b[0], a[t])`:
-  an Int64 `b[0]` of 300 beside the Int8 tile stores 300 where eager has
-  44, and a Float32 `b[0]` of 0.3 beside a Float16 tile stores
-  0.30000001192092896 where eager has 0.300048828125.
+  A 0-d tensor beside a tile of the same category can likewise
+  select in the wider device dtype where eager keeps the tile's
+  dtype. A Float32 element of 0.3 beside an 8-bit float tile selected
+  0.3 for eager's 0.3125 on Triton. Four 8-bit float cases failed to
+  compile in its CPU interpreter. The original Float16 tile and Float32
+  element probes with a wider store now pass.
 
-  Measured over 30 cases of `torch.where(y[t] > 50, A, OTHER)` on a tile
-  of three elements, each arm order, read by a store into an Int64 or
-  Float64 tensor and by a sum over the padded tile (120 cells), eager
-  PyTorch on the whole tensors the reference. A is a tile's load; OTHER a
-  tile of another dtype, a 0-d element, a number, an int or float
-  argument, the tile's index tensor, or another where.
-  Triton, in its CPU interpreter: 20 cells are not eager's: an Int8 beside
-  a UInt8 tile (4), the where of a where of them (4), an Int8 tile with
-  an Int64 element (4) and with a UInt8 element (4), a Float16 tile with
-  a Float32 element (2) and a Float32 tile with a Float64 element (2); 2
-  more are of an 8-bit float tile with a Float32 element (0.3 where eager
-  rounds to 0.3125), and 4 of an 8-bit float where do not compile. 84
-  are eager's, and 10 have no eager value (eager raises). On a B200 the
-  same 22 are not eager's (and one sum of Float32 values, whose adds a
-  device orders otherwise than eager).
-  Pallas, in its interpreter flavour with 32-bit readers: 6 cells are not
-  eager's (a UInt8 element beside an Int8 tile, 4; a Float32 element
-  beside a Float16 tile, 2), 74 are, 8 have no eager value and 32 are
-  refused (a 64-bit tensor).
-  Metal writes the arms as they are in the 60 cells it renders (60 are
-  refused); its code was not run, and neither was FlyDSL's.
-- Since: on `main` when the entry was added (reproduced at 1b187725a).
-- Why deferred: the fix is a conversion of each arm to the where's dtype
-  in `codegen_where`, and it is right only with two proofs that the
-  lowering does not have. Of the arms: a conversion by the traced dtype is
-  eager's only where the generated code holds the arm in that dtype, and
-  it does not for a tile's index, which is traced with the kernel's index
-  dtype and held in at least 32 bits
-  (`tile-index-traced-narrower-than-widened-root`), or for an integer
-  element with a symbolic integer, which is held in Int64
-  (`integer-element-with-a-symbolic-int-computed-in-int64`): the
-  conversion wraps a coordinate of 32768 under a UInt8 index dtype, which
-  is Python's today. Of the readers: a converted where is narrower than
-  the device language's promotion made it, and a reader that still
-  selects by that promotion gets another result. With
-  `inner = torch.where(c1[t], a[t], b[0])` of an Int8 tile and an Int64
-  element, `torch.where(c2[t], inner, u[t] + 0)` with a UInt8 `u` stores
-  eager's -3 today, in Int64; with the inner where converted to its Int8
-  and the outer one left alone (its second arm is an operation's result,
-  of which the lowering does not know what the code holds) it stores 253.
-  A conversion of the wheres whose two arms are loads was measured: it
-  makes the 20 cells above eager's on Triton and the 6 on Pallas, changes
-  the where line of 64 of the 120 cells on each, and turns that outer
-  where from right to wrong, in the interpreter and on a B200. Closing
-  both sides is a pass over what the code holds for every operand and
-  what every reader of a where assumes, on each backend, with tables and
-  device runs of its own.
-- Pinned by: `test/test_where_device_promotion.py`, in Triton's CPU
-  interpreter:
-  `test_an_int8_arm_beside_a_uint8_arm_is_selected_as_a_uint8`,
-  `test_an_int64_element_beside_an_int8_tile_is_not_wrapped` and
-  `test_a_float32_element_beside_a_float16_tile_is_not_rounded` hold
-  today's values beside eager's;
-  `test_a_where_of_a_wider_where_and_a_uint8_is_eagers` holds the reader
-  of "Why deferred", which is eager's today.
+  The Triton lowerings and Pallas convert mixed byte arms, fp16/bf16
+  pairs and scalar/tile pairs within the integer (signed types and UInt8) or floating
+  (fp16, bf16, fp32 and fp64) category in chains of selections over loads
+  and simple integer arithmetic on a load with a literal. Readers
+  must be covered selections, stores, conversions or sums, including
+  padding masks before a sum. Triton's scalar callbacks for reductions
+  and 1-D scans also promote the arms.
+- Since: reproduced at `1b187725a`. The example with the addition
+  reproduced on a B200 before and after the load and reader checks.
+- Why deferred: an arbitrary operand may be held wider than its
+  traced dtype, including a tile index or an integer element used
+  with a symbolic integer. Narrowing a coordinate of 32768 to a
+  UInt8 index dtype loses the coordinate. A reader may also rely on
+  the wider value. Narrowing an Int64 to Int8 inside a select without
+  also handling an outer select with a UInt8 turns -3 into 253.
+  More general support needs the representation of each operation
+  and the promotion of each downstream reader on each backend.
+- Pinned by: `test/test_where_device_promotion.py` covers mixed loads,
+  integer wrapping, a nested reader and a padded sum on Triton.
+  `test_where_rounds_scalar_before_widening` covers Pallas. None for
+  the remaining arithmetic reader.
 
 ## dynamic-size-of-zero-declared-positive
 
@@ -8177,7 +8135,10 @@ these labelled lines.
   `torch.amax`, and for the value of `torch.max` and `torch.min` over a
   dim of a bfloat16 row.
   The interpreter variants of scan and reduction combines widen
-  explicit bf16-to-fp32 casts through their storage words.
+  explicit bf16-to-fp32 casts through their storage words. The mixed
+  selections promoted by `codegen_where` also widen bfloat16 operands
+  through their storage words, as do the covered conversions, sums
+  and outer selections that read their bfloat16 results.
 - What is wrong: the interpreter converts a bfloat16 subnormal to the
   wrong fp32 value (`cast_impl` and `_convert_float` in
   `triton/runtime/interpreter.py`), where eager keeps its value. One
@@ -8210,8 +8171,9 @@ these labelled lines.
   `test/test_triton_ldexp.py` leaves bfloat16 subnormals out of its
   interpreter runs for this reason.
 - Since: on `main` when this entry was added.
-- Why deferred: the combine variants and the extrema and argreduce
-  helpers widen storage words themselves. Other generated casts still
+- Why deferred: the combine variants, the covered selections, and the
+  extrema and argreduce helpers widen storage words themselves.
+  Other generated casts still
   use the interpreter's conversion. A fix in
   Helion replaces each conversion of a bfloat16 value to fp32 that the
   Triton backend emits, its own and those of Inductor's lowerings (the

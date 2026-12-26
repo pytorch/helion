@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable
 import dataclasses
+import functools
 import math
 from operator import getitem
 import sys
@@ -27,7 +28,9 @@ from ..language.creation_ops import full
 from ..language.matmul_ops import MATMUL_DIM_BLOCK_IDS_META
 from ..language.matmul_ops import MATMUL_FACT_ID_META
 from ..language.matmul_ops import enforce_dot_requirements
+from ..language.memory_ops import is_tile_index_load
 from ..language.memory_ops import load
+from ..language.memory_ops import store
 from .ast_extension import expr_from_string
 from .compile_environment import CompileEnvironment
 from .compile_environment import _to_sympy
@@ -47,6 +50,10 @@ if TYPE_CHECKING:
 class LoweringContext:
     cg: CodegenInterface
     env: dict[Node, Argument]
+
+    @functools.cached_property
+    def where_components(self) -> dict[Node, bool]:
+        return {}
 
     def to_ast(self, value: object) -> ast.AST:
         raise NotImplementedError
@@ -385,6 +392,125 @@ scalar_tensor_lowering = register_lowering(
 where_lowering = register_lowering(torch.ops.aten.where.self)
 
 
+# A tile index may be held wider than its FX dtype, as may arithmetic on
+# symbolic integers. Only select in the traced dtype for values whose
+# representation is known, and change a chain of selections together.
+_WHERE_INTS = frozenset(
+    {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}
+)
+_WHERE_FLOATS = frozenset({torch.float16, torch.bfloat16, torch.float32, torch.float64})
+
+
+def _integer_load_arithmetic(node: Node) -> bool:
+    # The low bits of a sum, difference or product with a literal are
+    # independent of the device's choice of intermediate width. Recover
+    # those bits in the input's dtype before widening to the where's.
+    if (
+        node.target
+        not in (
+            torch.ops.aten.add.Tensor,
+            torch.ops.aten.sub.Tensor,
+            torch.ops.aten.mul.Tensor,
+        )
+        or node.kwargs
+    ):
+        return False
+    left, right = node.args
+    return (
+        isinstance(left, Node)
+        and left.target is load
+        and not is_tile_index_load(left)
+        and type(right) is int
+        and left.meta["val"].dtype in _WHERE_INTS
+        and left.meta["val"].dtype == node.meta["val"].dtype
+    )
+
+
+def _where_loads_and_readers(
+    node: Node, seen: set[Node], cache: dict[Node, bool]
+) -> bool:
+    """Can the whole connected set of selections use PyTorch's dtypes?
+
+    Narrowing just an inner where from Int64 to Int8 can turn a surrounding
+    where with a UInt8 operand into a UInt8 selection, losing negative
+    values. Walk both ways, stopping at a typed read, never at a coordinate
+    or an operation whose device promotion we do not know.
+    """
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if current in cache:
+            return cache[current]
+        if current in seen:
+            continue
+        seen.add(current)
+        if current.target is torch.ops.aten.where.self:
+            category = (
+                _WHERE_FLOATS
+                if current.meta["val"].dtype.is_floating_point
+                else _WHERE_INTS
+            )
+            for arm in current.args[1:]:
+                if not isinstance(arm, Node):
+                    return False
+                value = arm.meta.get("val")
+                if not isinstance(value, torch.Tensor) or value.dtype not in category:
+                    return False
+                if arm.target is torch.ops.aten.where.self:
+                    pending.append(arm)
+                elif arm.target is load:
+                    if is_tile_index_load(arm):
+                        return False
+                elif not _integer_load_arithmetic(arm):
+                    return False
+        for user in current.users:
+            if (
+                user.target is torch.ops.aten.where.self
+                and current.target is not _mask_to
+                or user.target is _mask_to
+                and user.args[0] is current
+            ):
+                pending.append(user)
+            elif user.target is store and user.args[2] is current:
+                continue
+            elif user.target not in (
+                torch.ops.prims.convert_element_type.default,
+                torch.ops.aten.sum.default,
+                torch.ops.aten.sum.dim_IntList,
+            ):
+                return False
+    return True
+
+
+def _where_promotion(ctx: LoweringContext, node: Node) -> torch.dtype | None:
+    left, right = node.args[1:]
+    if not isinstance(left, Node) or not isinstance(right, Node):
+        return None
+    a, b = left.meta.get("val"), right.meta.get("val")
+    if (
+        not isinstance(a, torch.Tensor)
+        or not isinstance(b, torch.Tensor)
+        or a.dtype == b.dtype
+    ):
+        return None
+    # PyTorch selects the byte pair in Int16 and the two half formats
+    # in Float32. A scalar beside a tile may narrow to the tile's dtype.
+    if (
+        (a.ndim == 0) == (b.ndim == 0)
+        and {a.dtype, b.dtype} != {torch.int8, torch.uint8}
+        # Even when device promotion agrees, a bf16 operand requires
+        # exact widening if this selection is a reader of another one.
+        and torch.bfloat16 not in (a.dtype, b.dtype)
+    ):
+        return None
+    cache = ctx.where_components
+    if node not in cache:
+        seen: set[Node] = set()
+        eligible = _where_loads_and_readers(node, seen, cache)
+        cache.update(dict.fromkeys(seen, eligible))
+    return node.meta["val"].dtype if cache[node] else None
+
+
 @where_lowering.register_codegen("common")
 def codegen_where(ctx: LoweringContext, node: Node) -> object:
     env = CompileEnvironment.current()
@@ -397,11 +523,26 @@ def codegen_where(ctx: LoweringContext, node: Node) -> object:
             return expr_from_string(constant_repr(value))
         raise AssertionError(f"unsupported where operand: {type(value)!r}")
 
+    x_ast, y_ast = ensure_ast(x), ensure_ast(y)
+    if (
+        env.codegen_name in ("triton", "pallas")
+        and (dtype := _where_promotion(ctx, node)) is not None
+    ):
+        left, right = node.args[1:]
+        assert isinstance(left, Node) and isinstance(right, Node)
+
+        def promote(source: Node, expr: ast.AST) -> ast.AST:
+            original = source.meta["val"].dtype
+            if _integer_load_arithmetic(source):
+                expr = env.backend.cast_ast(expr, original)
+            return env.backend.cast_where_arm(expr, original, dtype)
+
+        x_ast, y_ast = promote(left, x_ast), promote(right, y_ast)
     return expr_from_string(
         env.backend.where_expr("{cond}", "{x}", "{y}"),
         cond=ensure_ast(cond),
-        x=ensure_ast(x),
-        y=ensure_ast(y),
+        x=x_ast,
+        y=y_ast,
     )
 
 

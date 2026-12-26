@@ -1090,6 +1090,32 @@ class TritonBackend(Backend):
             return f"tl.load({tensor_name})"
         return f"tl.load({tensor_name} + {index_expr})"
 
+    def cast_where_arm(
+        self, value: ast.AST, original: torch.dtype, dtype: torch.dtype
+    ) -> ast.AST:
+        if self.name != "triton" or torch.bfloat16 not in (original, dtype):
+            return super().cast_where_arm(value, original, dtype)
+
+        from ..device_function import DeviceFunction
+        from ..inductor_lowering import CodegenState
+        from .scan_ops import _bfloat16_unary
+        from .scan_ops import _bfloat16_widen
+
+        state = CodegenState(DeviceFunction.current().codegen, None)
+
+        def helper(name: str, arg: ast.AST) -> ast.AST:
+            # Preserve the reserved identifier marker through AST formatting.
+            return expr_from_string(
+                "{fn}({arg})", fn=ast.Name(name, ast.Load()), arg=arg
+            )
+
+        if dtype is torch.bfloat16:
+            if original is torch.bfloat16:
+                return value
+            return helper(_bfloat16_unary(state, negate=False), value)
+        widened = helper(_bfloat16_widen(state), value)
+        return widened if dtype is torch.float32 else self.cast_ast(widened, dtype)
+
     def where_expr(self, mask: str, true_val: str, false_val: str) -> str:
         return f"tl.where({mask}, {true_val}, {false_val})"
 

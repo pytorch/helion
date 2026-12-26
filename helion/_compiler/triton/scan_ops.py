@@ -544,7 +544,18 @@ def _bfloat16_unary(state: CodegenState, *, negate: bool) -> str:
         # The discarded low half rounds the bf16 significand to nearest
         # even. Handle NaN separately so a payload cannot round to infinity.
         body = (
-            "        bits = value.to(tl.float32).to(tl.uint32, bitcast=True)\n"
+            "        single = value.to(tl.float32)\n"
+            "        bits = single.to(tl.uint32, bitcast=True)\n"
+            # Only an fp32 value exactly at a bf16 midpoint can round
+            # twice. Move one bit toward the original magnitude there.
+            "        if tl.constexpr(value.dtype == tl.float64 or value.dtype == tl.int32 or value.dtype == tl.uint32 or value.dtype == tl.int64 or value.dtype == tl.uint64):\n"
+            "            tie = (bits & 65535) == 32768\n"
+            # The midpoint itself fits back into the input type. A rounded
+            # integer endpoint (e.g. 2**63) might not, so clear non-ties.
+            "            exact = tl.where(tie, single, 0.0).to(value.dtype)\n"
+            "            down = tl.where(value < 0, value > exact, value < exact)\n"
+            "            up = tl.where(value < 0, value < exact, value > exact)\n"
+            "            bits = bits - (tie & down).to(tl.uint32) + (tie & up).to(tl.uint32)\n"
             "        high = bits >> 16\n"
             "        rounded = high + (((bits & 65535) + 32767 + (high & 1)) >> 16)\n"
             "        word = tl.where((bits & 0x7fffffff) > 0x7f800000, 0x7fc0, rounded)\n"

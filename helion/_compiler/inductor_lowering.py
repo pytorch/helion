@@ -1137,6 +1137,22 @@ class InductorLowering(Lowering):
                 ast_val = backend.numeric_pointwise_operand(
                     ast_val, fake_val.dtype, node.target, device_function
                 )
+                # Keep the selected bf16 bits for a direct store. Only
+                # materialize their exact numeric value when widening:
+                # Triton's interpreter loses subnormals on a plain cast.
+                if (
+                    fake_val.dtype is torch.bfloat16
+                    and node.target
+                    in (
+                        torch.ops.prims.convert_element_type.default,
+                        torch.ops.aten.sum.default,
+                        torch.ops.aten.sum.dim_IntList,
+                    )
+                    and ctx.where_components.get(n)
+                ):
+                    ast_val = backend.cast_where_arm(
+                        ast_val, torch.bfloat16, torch.float32
+                    )
                 # Don't expand scalars (0-D tensors) - let Triton handle broadcasting naturally
                 # Expanding scalars with [None, None] creates incorrect broadcast shapes
                 # The expands_broadcast_dims() check lets FlyDSL skip the
@@ -1859,7 +1875,16 @@ class ReductionLowering(InductorLowering):
         # Non-looped reductions compute the value inline; cast now to ensure the
         # result dtype matches torch.* semantics reflected in meta["val"].dtype.
         desired_dtype = node.meta["val"].dtype
-        return CompileEnvironment.current().backend.cast_ast(result_ast, desired_dtype)
+        if (
+            desired_dtype is torch.bfloat16
+            and reduction.reduction_type == "sum"
+            and isinstance(operand := node.args[0], torch.fx.Node)
+            and ctx.where_components.get(operand)
+        ):
+            # Use the matching rounding operation for the sum's fp32
+            # accumulator. A plain interpreter cast can drop a subnormal.
+            return env.backend.cast_where_arm(result_ast, torch.float32, desired_dtype)
+        return env.backend.cast_ast(result_ast, desired_dtype)
 
     def get_masked_value(self, node: torch.fx.Node) -> float | bool | None:
         # reduction types that preserve zeroness
