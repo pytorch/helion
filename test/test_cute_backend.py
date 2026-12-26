@@ -12451,8 +12451,10 @@ class TestCuteBackend(TestCase):
             [torch.erfc(x), torch.expm1(x), torch.log1p(x), torch.exp2(x)]
         )
         torch.testing.assert_close(out, expected, rtol=1e-6, atol=0, equal_nan=True)
-        for name in ("erfc", "expm1", "log1p", "exp2"):
+        for name in ("erfc", "expm1", "exp2"):
             self.assertIn(f"cute.math.{name}(", code)
+        # On sm_100 the log1p of two lanes pairs by default.
+        self.assertTrue("cute.math.log1p(" in code or "_cute_log1p_f32x2(" in code)
 
     def test_pointwise_hypot_is_eagers(self) -> None:
         # The CUDA math library's hypotf and hypot, eager's: the operands are

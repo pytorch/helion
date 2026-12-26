@@ -115,7 +115,7 @@ from ...memory_ops import cute_reduction_vector_layout_aligned
 from ...memory_ops import cute_vector_strides_aligned
 from ...mma_support import cute_fp32_dot_uses_tf32
 from ...packed_matmul import contraction_axis_for_fact
-from ...pair_lane_math import has_pairable_exps_or_divisions
+from ...pair_lane_math import has_pairable_calls
 from ...pdl_release import CUTE_PDL_SPREAD_KEY
 from ...pdl_release import resident_ctas_per_sm
 from ...ragged_k_gemm_config import ragged_k_facts_of
@@ -17574,9 +17574,9 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         under 8 heads), and that softmax's normalize ran 5.7x slower than its
         autotuned config.  The seed is the layout and CTAs-per-SM hint that
         cold full autotunes of repvgg's BatchNorm epilogue converged on.  When
-        the kernel also has pairable fp32 exp/division math on SM100+
-        (``spec.cute_pair_lane_math_sites`` and
-        ``has_pairable_exps_or_divisions``), a second sibling seed is appended
+        the kernel also has pairable fp32 exp, log1p or division math on
+        SM100+ (``spec.cute_pair_lane_math_sites`` and
+        ``has_pairable_calls``), a second sibling seed is appended
         with ``cute_pair_lane_math=True``, half the per-thread row unroll, and
         uncapped ``cute_min_blocks_per_mp`` so live fp32 intermediates do not
         spill; the first seed then sets ``cute_pair_lane_math=False``, since
@@ -17697,7 +17697,7 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         if loop_orders is not None:
             values["loop_orders"] = loop_orders
         seeds = [Config(**values)]
-        if spec.cute_pair_lane_math_sites and has_pairable_exps_or_divisions(
+        if spec.cute_pair_lane_math_sites and has_pairable_calls(
             device_ir, exact_division=env.settings.cute_exact_division
         ):
             # The seed above is the scalar-lane layout, so here it says so:
@@ -17706,11 +17706,11 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             # kernel offers the knob (its ``cute_pair_lane_math_sites``), so
             # the seed keeps the key.
             seeds = [Config(**values, cute_pair_lane_math=False)]
-            # Paired fp32 exp/division math (e.g. BN + SiLU/GELU) holds more
-            # live fp32 intermediates in the unrolled inner loop; halving the
-            # per-thread row unroll from 8 to 4 and dropping the forced
-            # min_blocks_per_mp cap avoids register spills while keeping all
-            # broadcast operands and rsqrt hoisted in fragments.
+            # Paired fp32 exp, log1p or division math (e.g. BN + SiLU/GELU)
+            # holds more live fp32 intermediates in the unrolled inner loop;
+            # halving the per-thread row unroll from 8 to 4 and dropping the
+            # forced min_blocks_per_mp cap avoids register spills while keeping
+            # all broadcast operands and rsqrt hoisted in fragments.
             half_rows_per_thread = max(1, cls.HOIST_ROWS_PER_THREAD // 2)
             half_rows = row_threads * half_rows_per_thread
             if half_rows >= row_bound_low:

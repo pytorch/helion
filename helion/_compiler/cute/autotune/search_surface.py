@@ -8066,7 +8066,7 @@ def cute_flat_fields(
             # identical forms, see ``_normalize_cute_exact_div_form``.
             fields["cute_exact_div_form"] = EnumFragment(choices=CUTE_EXACT_DIV_FORMS)
         if config_spec.cute_pair_lane_math_sites:
-            # Packed fp32 exps, exact divisions and arithmetic over vector
+            # Packed fp32 exps, log1ps, exact divisions and arithmetic over vector
             # lanes; bitwise identical, fewer instructions against more
             # registers. On unless a config says otherwise, also where it
             # leaves the knob out (``register_pair_lane_math_coverage`` has
