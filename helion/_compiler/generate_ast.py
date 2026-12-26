@@ -52,6 +52,7 @@ from .variable_origin import TensorSizeOrigin
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
 
@@ -291,6 +292,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # codegen is done (``Backend.after_device_codegen``).
         self.suppressed_lane_names: set[str] = set()
         self.divergent_control_flow_depth = 0
+        # For each loop around the statements being generated, innermost last:
+        # the names that the values it carries have ahead of it (``carrying``).
+        self.carried_initials: list[frozenset[str]] = []
         self.current_root_graph_info: GraphInfo | None = None
         self.max_thread_block_dims = [1, 1, 1]
         self.root_thread_block_dims = [1, 1, 1]
@@ -883,6 +887,15 @@ class GenerateAST(NodeVisitor, CodegenInterface):
 
     def _record_active_thread_axis_sizes(self) -> None:
         self._record_thread_axis_sizes(self._current_active_thread_axis_sizes())
+
+    @contextlib.contextmanager
+    def carrying(self, initials: Iterable[str]) -> Iterator[None]:
+        """Generate the body of a loop that carries the values with the names ``initials`` ahead of it (``carried_initials``)."""
+        self.carried_initials.append(frozenset(initials))
+        try:
+            yield
+        finally:
+            self.carried_initials.pop()
 
     @contextlib.contextmanager
     def divergent_control_flow(self) -> Iterator[None]:

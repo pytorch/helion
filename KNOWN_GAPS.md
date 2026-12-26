@@ -17392,10 +17392,8 @@ these labelled lines.
   bits is a remainder by 256, which the proof knows, but every sum of such
   values wraps too, and the proof would have to tell which sums are ones of
   8 bits. Unknown values instead are no way out, as was seen when remainders
-  were tried as such: a statement that only stores lost its barrier (an
-  unknown index counts as a scatter, whose order the program leaves open),
-  and lanes that work today were refused, for the same unknown value in both
-  indices counts as two.
+  were tried as such: lanes that work today were refused, for the same
+  unknown value in both indices counts as two.
 - Pinned by: none.
 
 ## cute-lane-loop-runs-accesses-lane-by-lane

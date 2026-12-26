@@ -480,7 +480,9 @@ class AddressMaps:
     through its definition), ``loads`` the loads among the definitions by
     the name each defines, ``written`` the tensors any statement in view
     writes or may write, ``constants`` the values of the block-size
-    constants and ``axis_sizes`` the launch thread count along each axis.
+    constants, ``axis_sizes`` the launch thread count along each axis and
+    ``carried`` the names whose value a loop around the body carries, which
+    their definition ahead of the loop does not give.
     """
 
     def __init__(
@@ -496,8 +498,10 @@ class AddressMaps:
         outer_loops: Sequence[ast.For] = (),
         loads: Mapping[str, Load] | None = None,
         written: Iterable[str] = (),
+        carried: Iterable[str] = (),
     ) -> None:
         self.axis_sizes = dict(axis_sizes)
+        self.carried = frozenset(carried)
         self.renames = renames
         self.loaded = frozenset(loaded)
         self.loads = dict(loads or {})
@@ -790,8 +794,10 @@ class AddressMaps:
         step are integers whatever its start (a cluster split's chunk walk
         starts at its CTA's slice, one chunk long); None otherwise."""
         arguments = self._loop_arguments(loop, _Local(loop.iter, self.renames))
-        if arguments is None or len(arguments) < 2:
+        if arguments is None:
             return None
+        if len(arguments) == 1:
+            arguments = [sympy.Integer(0), *arguments]
         start, stop, *rest = arguments
         step = rest[0] if rest else sympy.Integer(1)
         if start is None or stop is None or step is None:
@@ -1028,6 +1034,8 @@ class AddressMaps:
             # The variable of a loop around the body: one value within an
             # iteration, whatever defined the name before the loop.
             return uniform
+        if name in self.carried:
+            return None
         if name in self.loaded:
             # A loaded value: an unknown, unless every thread and lane loads
             # the same element before the body runs.

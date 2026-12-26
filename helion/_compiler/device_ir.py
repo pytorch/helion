@@ -843,9 +843,12 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                 self, state, device_loop
             )
             initials = self._carried_initials(state)
-            with state.codegen.add_device_loop(
-                device_loop,
-                needs_barrier_before=self.needs_barrier_before,
+            with (
+                state.codegen.carrying(initials.values()),
+                state.codegen.add_device_loop(
+                    device_loop,
+                    needs_barrier_before=self.needs_barrier_before,
+                ),
             ):
                 outputs = [
                     *codegen_call_with_graph(
@@ -1561,9 +1564,11 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
         )
 
         body_statements: list[ast.AST] = []
+        initials = self._carried_initials(state)
         with (
             state.codegen.divergent_control_flow(),
             state.codegen.set_statements(body_statements),
+            state.codegen.carrying(initials.values()),
         ):
             # The body reads copies of its inputs, as a for loop's body does:
             # the merges after the loop give an input's name to its updated
@@ -1571,7 +1576,7 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             # input.
             outputs = [*codegen_call_with_graph(state.codegen, self.graph, args)]
             CompileEnvironment.current().backend.finish_while_loop_body(
-                state, outputs, self._carried_initials(state)
+                state, outputs, initials
             )
             loop_condition_update: list[ast.AST] = []
             cond_expr_loop = emit_condition(loop_condition_update)
