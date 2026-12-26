@@ -238,7 +238,8 @@ def canonicalize_traced_graphs_pass(
     SM120 NVFP4, SM120 W4A8), affine-reduction factoring under ``fast_math`` and
     the half-precision atomic output promotion (a host-AST rewrite as well as a
     graph one).  The nested graphs' arguments follow the values the rewrites
-    replace (``_remap_node_args``)."""
+    replace (``_remap_node_args``).  Last, the conversions between fp32 and int64
+    go through int32 where the values fit it."""
     from .bf16_kv_attention import expose_bf16_kv_attention
     from .block_scaled_dot import expose_scaled_dot
     from .canonicalize_reductions import canonicalize_reductions
@@ -250,6 +251,7 @@ def canonicalize_traced_graphs_pass(
     from .fuse_native_s2f6 import fuse_native_s2f6
     from .fuse_u32_multiply import fuse_u32_multiply
     from .mxfp8_mma import expose_mxfp8
+    from .narrow_int64_casts import narrow_int64_casts
     from .nvfp4_attention_sm120 import expose_nvfp4_attention_sm120
     from .nvfp4_sm120 import expose_nvfp4_sm120
     from .scaled_contraction import expose_scaled_contractions
@@ -290,6 +292,7 @@ def canonicalize_traced_graphs_pass(
             replaced.update(factor_affine_reductions(graph_info.graph, fast_math=True))
     if replaced:
         _remap_node_args(device_ir, replaced)
+    narrow_int64_casts(device_ir)
     promotions = (
         collect_cute_half_atomic_output_promotions(device_ir.graphs)
         if CompileEnvironment.current().settings.cute_promote_half_atomic_outputs

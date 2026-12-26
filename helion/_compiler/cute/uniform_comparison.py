@@ -99,7 +99,12 @@ def match_uniform_float_gt(node: torch.fx.Node) -> torch.fx.Node | None:
     conversion = _args(converted, (_CONVERT,), torch.float32)
     if conversion is None or conversion[1] is not torch.float32:
         return None
-    magnitude = _args(conversion[0], (torch.ops.aten.where.self,), torch.int64, 3)
+    source = conversion[0]
+    # ``narrow_int64_casts`` converts the magnitude, which fits int32, through it.
+    narrowed = _args(source, (_CONVERT,), torch.int32)
+    if narrowed is not None and narrowed[1] is torch.int32:
+        source = narrowed[0]
+    magnitude = _args(source, (torch.ops.aten.where.self,), torch.int64, 3)
     if magnitude is None:
         return None
     condition, negative, signed = magnitude

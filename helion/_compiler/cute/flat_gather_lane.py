@@ -493,7 +493,7 @@ class _PrefixBounds:
         target, args = node.target, node.args
         result: _Interval | None = None
         if target is tile_ops.tile_index:
-            result = self._tile_interval(value)
+            result = tile_index_interval(self._env, self._noncanonical, value)
         elif (
             _adds_unit_dims(node)
             if target in (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
@@ -559,31 +559,30 @@ class _PrefixBounds:
             return None
         return result
 
-    def _tile_interval(self, value: torch.Tensor) -> _Interval | None:
-        """``[0, extent)`` for the index of a tile (``value``) every loop over
-        whose block starts at 0, over a static extent."""
-        if value.ndim != 1 or not isinstance(size := value.shape[0], torch.SymInt):
+
+def tile_index_interval(
+    env: CompileEnvironment, noncanonical: Collection[int], value: torch.Tensor
+) -> _Interval | None:
+    """``[0, extent)`` for the index of a tile (``value``) every loop over
+    whose block starts at 0 (none is in ``noncanonical``), over a static extent."""
+    if value.ndim != 1 or not isinstance(size := value.shape[0], torch.SymInt):
+        return None
+    expr = size._sympy_()
+    # Blocks of one size symbol (a reduction dim allocated over an active
+    # tile's range, a block size fixed to another one's) are one tile
+    # here: the widest extent bounds the one whose index this is.
+    extents: list[int] = []
+    for block_id, info in enumerate(env.block_sizes):
+        if not (isinstance(info.var, torch.SymInt) and info.var._sympy_() == expr):
+            continue
+        extent = info.size
+        if isinstance(extent, torch.SymInt):
+            resolved = env.specialize_expr(sympy.sympify(extent))
+            extent = int(resolved) if isinstance(resolved, sympy.Integer) else None
+        if block_id in noncanonical or not isinstance(extent, int) or extent < 1:
             return None
-        expr = size._sympy_()
-        # Blocks of one size symbol (a reduction dim allocated over an active
-        # tile's range, a block size fixed to another one's) are one tile
-        # here: the widest extent bounds the one whose index this is.
-        extents: list[int] = []
-        for block_id, info in enumerate(self._env.block_sizes):
-            if not (isinstance(info.var, torch.SymInt) and info.var._sympy_() == expr):
-                continue
-            extent = info.size
-            if isinstance(extent, torch.SymInt):
-                resolved = self._env.specialize_expr(sympy.sympify(extent))
-                extent = int(resolved) if isinstance(resolved, sympy.Integer) else None
-            if (
-                block_id in self._noncanonical
-                or not isinstance(extent, int)
-                or extent < 1
-            ):
-                return None
-            extents.append(extent)
-        return (0, max(extents) - 1) if extents else None
+        extents.append(extent)
+    return (0, max(extents) - 1) if extents else None
 
 
 def _mentions(value: object, node: Node) -> bool:
