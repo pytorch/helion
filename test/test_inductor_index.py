@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import itertools
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import pytest
 import sympy
@@ -24,11 +26,13 @@ from torch.utils._sympy.value_ranges import ValueRanges
 
 import helion
 from helion._compat import requires_torch_version
+from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import skipIfFn
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
+import helion.language as hl
 
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
@@ -40,8 +44,10 @@ from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import inductor_names_z0
+from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion._testing.inductor_cpu import symbolic_size
 from helion.inductor.codegen.kernel import HelionKernel
+from helion.inductor.codegen.kernel import misplaces_a_term
 from helion.inductor.codegen.unroll_runs import unroll_runs
 
 pytestmark = pytest.mark.cpu_only
@@ -124,6 +130,72 @@ class TestIndexWidening(TestCase):
                     kernel.index_tensor_expr(index, ["x"]),
                     "((tile_x.index.to(torch.int64) + 4*tmp0) % 100)",
                 )
+
+
+class TestMisplacesATerm(TestCase):
+    @skipUnlessBackends(["triton"])
+    def test_finds_the_terms_that_helion_misplaces(self):
+        """The sum of each two operands over four tiles, against the dims where
+        Helion puts the operand of the lower rank."""
+        place = TileStrategyDispatch.broadcast_expand_dims
+        scope = ("z0_", "y", "r0_", "x")
+        found = []
+
+        def place_all(dispatch, source, tiles):
+            for i, j in itertools.product(range(1, 16), repeat=2) if not found else ():
+                higher, lower = ([k for k in range(4) if n >> k & 1] for n in (i, j))
+                top, first = higher[0], lower[0]
+                if top >= first:
+                    continue
+                shape = tuple(tiles[k] if k in lower else 1 for k in range(first, 4))
+                total = tuple(
+                    tiles[k] if k in higher or k in lower else 1 for k in range(top, 4)
+                )
+                parts = place(dispatch, shape, total) or [":"] * len(total)
+                dims = [top + k for k, part in enumerate(parts) if part == ":"]
+                misplaced = any(dims[k - first] != k for k in lower)
+                a, b = sympy.symbols("a b")
+                term_axes = {
+                    a: [scope[k] for k in higher],
+                    b: [scope[k] for k in lower],
+                }
+                self.assertEqual(
+                    misplaces_a_term(a + 8 * b, term_axes, scope), misplaced, term_axes
+                )
+                found.append(misplaced)
+            return place(dispatch, source, tiles)
+
+        @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+        def shifted(x: torch.Tensor, out: torch.Tensor) -> None:
+            for tiles in hl.tile(out.shape):
+                out[tiles] = x[tiles] + tiles[3].index
+
+        with patch.object(TileStrategyDispatch, "broadcast_expand_dims", place_all):
+            x = torch.zeros(4, 4, 4, 4)
+            shifted.bind((x, x.clone())).to_triton_code()
+        self.assertEqual((len(found), sum(found)), (70, 4))
+
+    def test_terms_join_in_the_order_of_the_printer(self):
+        z, y, r, x = sympy.symbols("z y r x")
+        scope = ("z0_", "y", "r0_", "x")
+        term_axes = {
+            symbol: [axis] for symbol, axis in zip((z, y, r, x), scope, strict=True)
+        }
+        # The coefficients order the terms.
+        for index, misplaced in (
+            (z + 8 * r + 64 * x + 512 * y, True),
+            (r + 8 * x + 64 * y + 512 * z, False),
+            (z + 8 * y + 64 * r + 512 * x, False),
+            (z + 8 * x + 64 * r + 512 * y, True),
+            # The last axis has no 1 behind it.
+            (z + 8 * x + 64 * y + 512 * r, False),
+            # A quotient or a remainder is a sum of its own.
+            (x + 8 * FloorDiv(z + 7 * r, 2) + 64 * y, True),
+            (x + 8 * ModularIndexing(z + 7 * r, 1, 4) + 64 * y, True),
+            (x + 8 * FloorDiv(z + 7 * y, 2) + 64 * r, False),
+        ):
+            with self.subTest(index=str(index)):
+                self.assertEqual(misplaces_a_term(index, term_axes, scope), misplaced)
 
 
 @z0_axis
@@ -1125,6 +1197,42 @@ class TestPersistentLoad(TestCase):
             "tmp0 = hl.load(__arg0__, [tile_x, slice(None)],"
             " extra_mask=mask.reshape([tile_x, 1]))\n",
         )
+
+    @z0_axis
+    def test_an_index_that_skips_an_axis_has_the_full_rank_for_triton_alone(self):
+        # The column sums of x + z.t() over 1025 rows, which Inductor splits
+        # into 5 x 205 rows and those into 103 and 102 for a loop over tile_r
+        # (with triton.mix_order_reduction, stock_inductor_fusion()). The index
+        # of in0 sums the terms of z, r, x and y in this order, so that Helion
+        # would put the 1 of reshape([tile_r, 1]) at tile_y's dim
+        # (misplaces_a_term()). That of in1 sums r, x, y and z, and stays.
+        def column_sums(x, z):
+            return (x + z.t()).sum(0)
+
+        args = (
+            cuda_tensor(1025, 128, dtype=torch.bfloat16),
+            cuda_tensor(128, 1025, dtype=torch.bfloat16),
+        )
+        for backend, r, y in (
+            ("triton", "[1, 1, tile_r, 1]", "[1, tile_y, 1, 1]"),
+            ("cute", "[tile_r, 1]", "[tile_y, 1, 1]"),
+        ):
+            with self.subTest(backend=backend), stock_inductor_fusion():
+                sources = helion_sources(column_sums, *args, backend=backend)
+                (source,) = [source for source in sources if "in1" in source]
+                self.assertIn("for tile_r in hl.tile(103):", source)
+                self.assertIn(
+                    "hl.load(in0, [tile_z.index.reshape([tile_z, 1, 1, 1])"
+                    f" + 128*tile_r.index.reshape({r}) + 13184*tile_x.index"
+                    f" + 26240*tile_y.index.reshape({y})]",
+                    source,
+                )
+                self.assertIn(
+                    "hl.load(in1, [tile_r.index.reshape([tile_r, 1])"
+                    " + 103*tile_x.index + 205*tile_y.index.reshape([tile_y, 1, 1])"
+                    " + 1025*tile_z.index.reshape([tile_z, 1, 1, 1])]",
+                    source,
+                )
 
     @skipUnlessBackends(["cute"])
     @skipUnlessCuteAvailable("the refused configs are the CuTe backend's")

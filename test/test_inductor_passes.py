@@ -26,7 +26,6 @@ from torch._inductor import lowering as inductor_lowering
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
-from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
@@ -111,6 +110,8 @@ from helion.inductor.lowering.reduction_order import memory_order_permutation
 from helion.inductor.lowering.softmax_division import DIV
 from helion.inductor.lowering.transposed_pads import PAD
 from helion.inductor.lowering.transposed_pads import lowering_of_pads
+from helion.inductor.support import MIX_ORDER_FINISHES
+from helion.inductor.support import MIX_ORDER_LAYOUTS
 from helion.inductor.support import split_k_reduction
 from helion.runtime.cute.structural_config import select_structural_policy
 from helion.runtime.ref_mode import RefMode
@@ -3859,7 +3860,7 @@ class TestMixOrderPartialsSum(TestCase):
         ]
 
     @unittest.skipUnless(
-        hasattr(SIMDKernel, "mix_order_partial_finishes"),
+        MIX_ORDER_FINISHES,
         "this PyTorch's mix-order codegen asks no kernel for its finishes",
     )
     def test_partials_are_summed_by_a_helion_kernel(self):
@@ -3880,6 +3881,103 @@ class TestMixOrderPartialsSum(TestCase):
         self.assertIn("for tile_r in hl.tile(128):", searched)
         self.assertIn("for tile_x in hl.tile(512):", searched)
         self.assertIn("dtype=torch.float64", searched)
+
+    # A sum over x beside one over the rest of t. The kernel runs over the rest
+    # as t is stored, and so do its partials.
+    @staticmethod
+    def two_sums(read, transposed=True):
+        def fn(x, w, b):
+            t = x * w + b
+            s = (t.transpose(1, 2) if transposed else t).sum(0)
+            return read(s, w), t.sum((1, 2))
+
+        return fn
+
+    @staticmethod
+    def finished(code, total):
+        """The sum over x that the wrapper makes of partials that add up to
+        `total`, by running its statements on the CPU."""
+        body = code[code.index("def call(") : code.index("del workspace_0")]
+        partials = torch.stack([total.flatten() - 1, torch.ones(total.numel())])
+        (splits,) = set(re.findall(r"\.view\((\d+), \d+\)", body))
+        partials = torch.nn.functional.pad(partials, (0, 0, 0, int(splits) - 2))
+        scope = {
+            "torch": torch,
+            "workspace_0": partials.flatten(),
+            "empty_strided_cuda": lambda size, stride, dtype: torch.empty_strided(
+                size, stride, dtype=dtype
+            ),
+            "reinterpret_tensor": torch.as_strided,
+            "helion_partials_sum_1": lambda partials: partials.sum(0),
+        }
+        for line in map(str.strip, body.splitlines()):
+            if re.match(r"buf\d+(\.copy_| = )|reinterpret_tensor\(buf", line):
+                exec(line, scope)
+                last = re.search(r"buf\d+", line)
+        return scope[last.group()]
+
+    @unittest.skipUnless(MIX_ORDER_FINISHES, "such a pair is not mixed")
+    def test_a_sum_over_x_has_the_order_of_its_buffer(self):
+        # Inductor stores a sum that the caller or cat takes in the order of
+        # its dims, and one that a scan, a kernel or a matmul reads as t is
+        # stored, for the last two with rows of 1056 values.
+        def matmul(s, w):
+            return s.double() @ (w if s.shape == (1030, 12) else w.T).double()
+
+        for read, transposed, strides in (
+            (lambda s, w: s, True, (12, 1)),
+            (lambda s, w: torch.cat((s, s + 1)), True, (12, 1)),
+            (lambda s, w: s.cumsum(0), True, (1, 1030)),
+            (lambda s, w: s.relu(), True, (1, 1056)),
+            (matmul, True, (1, 1056)),
+            (matmul, False, (1056, 1)),
+            (lambda s, w: s, False, (1030, 1)),
+        ):
+            # Searched, a Helion kernel reduces the partials.
+            for effort in ("none", "quick") if strides == (12, 1) else ("none",):
+                code = helion_output_code(
+                    self.two_sums(read, transposed),
+                    cuda_tensor(4096, 12, 1030),
+                    *[cuda_tensor(12, 1030)] * 2,
+                    autotune_effort=effort,
+                    **{"triton.mix_order_reduction": True},
+                )
+                total = torch.arange(12.0 * 1030).view(12, 1030)
+                result = self.finished(code, total)
+                self.assertTrue(torch.equal(result, total.T if transposed else total))
+                self.assertEqual(result.stride(), strides)
+
+    @unittest.skipIf(MIX_ORDER_LAYOUTS, "Inductor orders the partials itself")
+    def test_a_sum_over_x_without_the_finish_hook(self):
+        # PyTorch 2.16 only gives the reduced partials the shape of the result.
+        def three_sums(x, w, b):
+            t = x * w + b
+            return x.sum(0), x.sum((1, 2)), t.transpose(1, 2).sum(0)
+
+        args = [cuda_tensor(4096, 12, 1030), *[cuda_tensor(12, 1030)] * 2]
+        options = {"triton.mix_order_reduction": True}
+        with patch("helion.inductor.choices.MIX_ORDER_FINISHES", False):
+            for transposed in (False, True):
+                fn = self.two_sums(lambda s, w: s, transposed)
+                sources = helion_sources(fn, *args, **options)
+                mixes = any("ws[" in source for source in sources)
+                self.assertEqual(mixes, not transposed)
+            # Nor does it join a pair, which this limit forms first.
+            options["max_fusion_buffer_group_pairwise_attempts"] = 1
+            pair, _ = helion_sources(three_sums, *args, **options)
+            self.assertIn("ws[0, tile_y, :]", pair)
+            self.assertNotIn("ws[1,", pair)
+
+            # A symbolic extent has no order to compare, in a pair or in a sum
+            # that would join one.
+            mode, r = symbolic_size(1536, (1280, 2048))
+            x, y = (cuda_tensor(8192, size, mode=mode) for size in (1536, r))
+            for fn in (
+                lambda x, y: (y.sum(0), y.sum(1)),
+                lambda x, y: (x.sum(0), x.sum(1), (x[:, :1] + y).sum(0)),
+            ):
+                with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+                    helion_sources(fn, x, y, split_reductions=False, **options)
 
     def test_mix_order_extension_with_prologue(self):
         # The first two sums form a pair. Adding the sum of y to the

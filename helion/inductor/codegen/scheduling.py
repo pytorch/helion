@@ -38,6 +38,8 @@ from ..choices import HelionChoices
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
 from ..support import DTYPE_SHAPE_PROPAGATION
+from ..support import MIX_ORDER_FINISHES
+from ..support import MIX_ORDER_LAYOUTS
 from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
 from ..support import UPCAST_TO_FP32
@@ -51,6 +53,7 @@ from .kernel import REDUCTIONS
 from .kernel import HelionKernel
 from .kernel import MatmulReduction
 from .kernel import masked_parts
+from .kernel import partial_order
 from .kernel import partials_sum_source
 from .overrides import HelionOverrides
 from .sequence import module_key
@@ -275,6 +278,8 @@ class HelionScheduling(SIMDScheduling):
     def __init__(self, scheduler: Scheduler | None) -> None:
         super().__init__(scheduler)
         self._template_scheduling = TritonScheduling(scheduler)
+        # For HelionKernel.partial_orders, by codegen_mix_order_reduction().
+        self.partial_orders: dict[str, list[int]] = {}
 
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
@@ -660,6 +665,13 @@ class HelionScheduling(SIMDScheduling):
         split = mix_order_split(int(numel), device)
         if split is None:
             raise AssertionError(f"no split of an x of {numel}")
+        # The kernel no longer sees where the reductions over x store.
+        if MIX_ORDER_FINISHES and not MIX_ORDER_LAYOUTS:
+            self.partial_orders = {
+                term.get_outputs()[0].node.get_name(): partial_order(term)
+                for term in node.node2.get_nodes()
+                if isinstance(term, SchedulerNode) and term.is_reduction()
+            }
         with config.patch({"triton.mix_order_reduction_split_size": split}):
             super().codegen_mix_order_reduction(node)
 
@@ -704,6 +716,7 @@ class HelionScheduling(SIMDScheduling):
         # where a node reads an earlier one's part of the segment through the
         # CSE store cache. The first runs them; the others run within it.
         helion_kernel = cast("HelionKernel", kernel)
+        helion_kernel.partial_orders = self.partial_orders
         group = [
             node
             for node in node_schedule
