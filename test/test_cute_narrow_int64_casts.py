@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import ast
+import re
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
 import helion
+from helion._testing.cute_cast_kernels import FOLDED_RANKS_CONFIG
 from helion._testing.cute_cast_kernels import casts
+from helion._testing.cute_cast_kernels import folded_ranks
 from helion._testing.cute_cast_kernels import masked
 from helion._testing.cute_cast_kernels import nearest
 from helion._testing.cute_cast_kernels import nearest_2d
 from helion._testing.cute_cast_kernels import rounded
 from helion._testing.cute_cast_kernels import shifted
+from helion._testing.cute_cast_kernels import uniforms
 from helion._testing.cute_cast_kernels import window_mean
 from helion._testing.cute_codegen import cpu_bind as _cpu_bind
 from helion._testing.cute_codegen import with_index_type
@@ -193,14 +198,33 @@ def test_what_a_mask_keeps_is_converted_from_int32() -> None:
     assert _conversions(bound) == [(wide, narrow), (narrow, fp32)] * 2
 
 
-def test_random_words_are_converted_from_int32() -> None:
-    @helion.kernel(static_shapes=True)
-    def uniform(out: torch.Tensor, seed: int) -> torch.Tensor:
-        for tile in hl.tile(out.size(0)):
-            samples = hl.rand4x(seed, offsets=tile.index.to(torch.int64))
-            out[tile] = samples[0] + samples[3]
-        return out
-
-    conversions = _conversions(cpu_bind(uniform, (torch.zeros(64), 7)))
+def test_random_words_are_folded_and_converted_in_int32() -> None:
+    bound = cpu_bind(uniforms, (torch.zeros(64, 4), 7))
+    conversions = _conversions(bound)
     assert (torch.int32, torch.float32) in conversions
     assert (torch.int64, torch.float32) not in conversions
+    # Each signed word is flipped where it is negative, without a select.
+    module = ast.parse(bound.to_code(bound.config_spec.default_config()))
+    (device,) = (
+        node
+        for node in module.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_helion_uniforms"
+    )
+    fold = re.compile(r"cutlass\.Int32\((\w+)\) \^ \(?cutlass\.Int32\(\1\) >> 31\)?")
+    xors = [
+        ast.unparse(node)
+        for node in ast.walk(device)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitXor)
+    ]
+    assert len([text for text in xors if fold.fullmatch(text)]) == 4
+    assert not any(isinstance(node, ast.IfExp) for node in ast.walk(device))
+
+
+def test_the_register_emitter_folds_a_sign_in_int32() -> None:
+    # It lowers a node from the values of its own operands alone.
+    bound = cpu_bind(folded_ranks, (torch.empty((5, 64), dtype=torch.bfloat16), 8))
+    source = bound.to_code(helion.Config.from_dict(FOLDED_RANKS_CONFIG))
+    assert "row_selected_indices" in source and "sort_rank" not in source
+    assert re.search(
+        r"cutlass\.Int32\((.+?)\) \^ \(?cutlass\.Int32\(\1\) >> 31", source
+    )

@@ -70,6 +70,32 @@ def _constant_rhs(
     return None
 
 
+def match_sign_fold(node: object) -> torch.fx.Node | None:
+    """The int64 ``x`` of ``node``, a ``torch.where(x < 0, -x - 1, x)``."""
+    select = _args(node, (torch.ops.aten.where.self,), torch.int64, 3)
+    if select is None:
+        return None
+    condition, negative, signed = select
+    sign_test = _args(condition, _LT, torch.bool)
+    # (``x < 0.0`` is the same test of an int64.)
+    if sign_test is None or sign_test[0] is not signed or sign_test[1] != 0:
+        return None
+    negation = _constant_rhs(negative, _SUB, 1)
+    if _args(negation, (torch.ops.aten.neg.default,), torch.int64, 1) != (signed,):
+        return None
+    return cast("torch.fx.Node", signed)
+
+
+def match_uniform_magnitude(node: object) -> torch.fx.Node | None:
+    """The integer word whose low 32 bits ``node`` folds to a 31-bit magnitude.
+
+    ``random_ops._uint32_to_uniform_float`` reads the word as a signed 32-bit
+    ``x`` in int64 and folds the sign of ``x``."""
+    masked = _constant_rhs(match_sign_fold(node), _SUB, 1 << 31)
+    shifted = _constant_rhs(masked, _AND, (1 << 32) - 1)
+    return _constant_rhs(shifted, _ADD, 1 << 31)
+
+
 def match_uniform_float_gt(node: torch.fx.Node) -> torch.fx.Node | None:
     """Return the integer word for a proved FP32 uniform > scalar comparison."""
     comparison = _args(node, _GT, torch.bool)
@@ -104,24 +130,7 @@ def match_uniform_float_gt(node: torch.fx.Node) -> torch.fx.Node | None:
     narrowed = _args(source, (_CONVERT,), torch.int32)
     if narrowed is not None and narrowed[1] is torch.int32:
         source = narrowed[0]
-    magnitude = _args(source, (torch.ops.aten.where.self,), torch.int64, 3)
-    if magnitude is None:
-        return None
-    condition, negative, signed = magnitude
-    sign_test = _args(condition, _LT, torch.bool)
-    if not (
-        sign_test is not None
-        and sign_test[0] is signed
-        and type(sign_test[1]) is int
-        and sign_test[1] == 0
-    ):
-        return None
-    negation = _constant_rhs(negative, _SUB, 1)
-    if _args(negation, (torch.ops.aten.neg.default,), torch.int64, 1) != (signed,):
-        return None
-    masked = _constant_rhs(signed, _SUB, 1 << 31)
-    shifted = _constant_rhs(masked, _AND, (1 << 32) - 1)
-    return _constant_rhs(shifted, _ADD, 1 << 31)
+    return match_uniform_magnitude(source)
 
 
 class UniformComparisonLowering(Lowering):
