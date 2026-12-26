@@ -4474,7 +4474,17 @@ these labelled lines.
      8 x 12 and `t` of 4 x 12, or `x` of 64 x 16, the last two are
      refused (`AutodiffNotSupported: ... scan-based autodiff failed
      during AOT differentiation: Attempting to broadcast a dimension
-     ...`).
+     ...`). A whole load is read without its `None` as well:
+
+     ```python
+     for tile in hl.tile(x.size(0)):
+         out[tile] = (x[tile].unsqueeze(1) > t[None, :].sum(0)).sum(1) * x[tile]
+     ```
+
+     sums the `None` axis in the forward and all of `t` in the backward,
+     so with ones for `x` and five zero thresholds the gradient of `x` is
+     1 where autograd gives 5 (in eager reference mode on CPU, on `main`
+     at 44d8a87be and with #4494).
   2. `IndexError: tuple index out of range` out of `backward()`.
      `GraphAnalyzer._subscript_tile_dim` returns the position of the
      scanned tile, and `_emit_scan_form_reshape` reads the host's shape
@@ -4508,6 +4518,81 @@ these labelled lines.
   analysis (which dim of the value each entry makes), with the gradient
   checks of the experimental autodiff over its forms: a rework of the
   analysis, not a local correction.
+- Pinned by: none.
+
+## autodiff-whole-read-tiled-by-its-length
+
+- Area: `helion/experimental/autodiff.py` (`helion.experimental.backward`):
+  a forward loop over two axes, or over one beside a full slice, that reads
+  a 1-D input whole (`t[None, :]` or `t[:]`) and meets it with an axis that
+  the loop does not have. Every backend.
+- What is wrong: the backward places the whole input on the loop's axes by
+  its length (`_map_param_to_iter_dims`, `_match_dims`) and tiles it along
+  the axis of that length:
+
+  ```python
+  for tile_m in hl.tile(x.size(0)):
+      out[tile_m, :] = (x[tile_m, :].unsqueeze(2) > t[None, :]).sum(2) * x[
+          tile_m, :
+      ]
+  ```
+
+  With `x` of 16 x 32 and `t` of 32 elements the backward loads
+  `x_tile = x[:, tile_0]` and `t_tile = t[tile_0]`, so each tile of columns
+  counts only the elements of `t` in its own tile. The gradient of `x` is
+  wrong in 484 of 512 elements, and with `x` of 200 x 300 and 300 elements
+  in 59,953 of 60,000. `t[:]`, and the loop over both axes
+  (`x[tile_m, tile_n]`), give the same numbers. With `t` as long as
+  `x.size(0)` the backward loads `t_tile = t[:]` and the gradient is right.
+  Measured on CPU in eager reference mode: the forward and the generated
+  backward ran through `BoundKernel.run_ref`, with each `hl.tile` that
+  names no block size run in 16-wide tiles. `main` at 44d8a87be, upstream
+  main at ebd2f0080 and the commit that adds this entry give the same
+  numbers. The review of #4494 measured `t` as long as `x.size(0)` wrong as
+  well, with Triton on a B200: the emitted
+  `torch.gt(x_tile[:, :, None], t_tile)` is compiled wrong there, which
+  matches the placement that
+  `lower-rank-operand-placed-at-the-first-dim-of-its-size` records, not
+  this defect. The same review measured `t[:].unsqueeze(0)` of that length
+  right on `main` and with #4494, as the kernel's own unsqueeze becomes a
+  reshape that compiles right (`test_2d_whole_loaded_input_is_rejected`
+  holds that spelling).
+- Since: on `main` when this entry was added.
+- Why deferred: the backward models a whole input by its host shape and
+  matches its dims to the loop's by size; the axis of the forward that the
+  loaded value meets is not in that model. A fix carries the axes of a
+  loaded value from the forward graph to the backward's loads, with GPU
+  checks of the multi-axis paths: a rework of the analysis.
+  `t[None, None, :]` against a loop over two axes is refused instead
+  (`_is_extra_axis_whole_input`).
+- Pinned by: none.
+
+## autodiff-input-read-whole-and-per-tile
+
+- Area: `helion/experimental/autodiff.py` (`helion.experimental.backward`):
+  an input that a 1-D tile loop reads both per tile and whole. Every
+  backend.
+- What is wrong: the backward reads the input per tile only, and its tile
+  stands for the whole read as well:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = x[tile] * x[:].sum()
+  ```
+
+  gets a backward that loads `x_tile = x[tile]` and sums `x_tile` and
+  `grad_out_tile * x_tile`, where the gradient needs both sums over all of
+  `x`. With 64 or 200 elements in 16-wide tiles the gradient of `x` is
+  wrong in every element, and `x[tile] - x[:].mean()` is wrong the same
+  way. Measured as for `autodiff-whole-read-tiled-by-its-length`, with the
+  same numbers on both `main` commits and at the commit that adds this
+  entry.
+- Since: on `main` when this entry was added.
+- Why deferred: each tile's gradient needs sums over every tile, which the
+  backward's one tile loop cannot give: a fix keeps the whole read whole in
+  the backward and adds a pass over the input before the loop, or an
+  accumulation across tiles. For an input that a 1-D tile loop reads whole
+  only, a gradient that would need that sum is refused instead.
 - Pinned by: none.
 
 ## cute-free-range-matched-to-a-tile-by-size

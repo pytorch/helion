@@ -2114,6 +2114,578 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
             grad_shape=(64,),
         )
 
+    def test_compare_against_whole_loaded_input(self):
+        @helion.kernel(autotune_effort="none")
+        def x_first(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def t_first(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (t[None, :] < x[tile].unsqueeze(1)).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def step_slice(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[::1]).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def start_slice(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[0:]).sum(1) * x[tile]
+            return out
+
+        # Each count spans all of t, also when t is exactly as long as x, and
+        # the loop follows x even when the forward loads t first, which shows
+        # only when t has another length. t[::1] and t[0:] read all of t too.
+        for kernel, ns in (
+            (x_first, (5, 64)),
+            (t_first, (5, 64)),
+            (step_slice, (5,)),
+            (start_slice, (5,)),
+        ):
+            for n in ns:
+                with self.subTest(kernel=kernel.fn.__name__, n=n):
+                    torch.manual_seed(0)
+                    x = torch.randn(64, device=DEVICE)
+                    t = torch.randn(n, device=DEVICE)
+                    grad_out = torch.randn_like(x)
+                    kernel(x, t)
+                    grad_x, grad_t = helion.experimental.backward(
+                        kernel, grad_out, x, t
+                    )
+                    x_ref = x.clone().requires_grad_(True)
+                    ((x_ref.unsqueeze(1) > t[None, :]).sum(1) * x_ref).backward(
+                        grad_out
+                    )
+                    torch.testing.assert_close(grad_x, x_ref.grad)
+                    torch.testing.assert_close(grad_t, torch.zeros_like(t))
+
+    def test_grid_indexed_input(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i in hl.grid(x.size(0)):
+                out[i] = x[i] * 2
+            return out
+
+        self._check_backward(kernel, lambda x: x * 2, n_inputs=1, shape=(64,))
+
+    def test_gradient_of_whole_loaded_input_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def weighted_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def scaled_sum(
+            x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1) * scale[()]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def scaled_whole(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0), block_size=64):
+                out[tile] = x[:] * scale[()]
+            return out
+
+        x = torch.randn(64, device=DEVICE)
+        w = torch.randn(5, device=DEVICE)
+        scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
+        # The rank-0 input moves the loop onto the broadcast path, and does
+        # not take the loop over from an x that the forward reads whole.
+        for kernel, args in (
+            (weighted_sum, (x, w)),
+            (scaled_sum, (x, w, scale)),
+            (scaled_whole, (x, scale)),
+        ):
+            with self.subTest(kernel=kernel.fn.__name__):
+                kernel(*args)
+                with self.assertRaisesRegex(
+                    helion.exc.AutodiffNotSupported, "which the forward loads whole"
+                ):
+                    helion.experimental.backward(kernel, torch.ones_like(x), *args)
+
+    def test_inserted_axis_after_whole_slice_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (t[:, None] < x[tile].unsqueeze(0)).sum(0) * x[tile]
+            return out
+
+        # Squeezing the leading None keeps the inserted one.
+        @helion.kernel(autotune_effort="none")
+        def squeezed_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                t_col = t[None, :, None].squeeze(0)
+                out[tile] = (t_col < x[tile].unsqueeze(0)).sum(0) * x[tile]
+            return out
+
+        # w's inserted axis meets z's axis in an outer product, also after a
+        # squeeze of a leading None.
+        @helion.kernel(autotune_effort="none")
+        def outer_kernel(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[:, None] * z[None, :]).sum(0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def squeezed_outer_kernel(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                w_col = w[None, :, None].squeeze(0)
+                out[tile_m, :] = x[tile_m, :] * (w_col * z[None, :]).sum(0)
+            return out
+
+        # The sum over the inserted axis sums the row in the backward.
+        @helion.kernel(autotune_effort="none")
+        def summed_axis_kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None, :].sum(1)
+            return out
+
+        # Without the axis, equal lengths compare x and t pairwise.
+        x = torch.randn(64, device=DEVICE)
+        t = torch.randn(64, device=DEVICE)
+        rows = torch.randn(4, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        z = torch.randn(32, device=DEVICE)
+        for k, args in (
+            (kernel, (x, t)),
+            (squeezed_kernel, (x, t)),
+            (outer_kernel, (rows, w, z)),
+            (squeezed_outer_kernel, (rows, w, z)),
+            (summed_axis_kernel, (rows, w[None, :])),
+        ):
+            k(*args)
+            with self.assertRaisesRegex(
+                helion.exc.AutodiffNotSupported, "axis inserted after a sliced one"
+            ):
+                helion.experimental.backward(k, torch.ones_like(args[0]), *args)
+
+    def test_2d_whole_loaded_input_is_rejected(self):
+        @helion.kernel(autotune_effort="none")
+        def broadcast_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.shape):
+                out[tile_m, tile_n] = (
+                    x[tile_m, tile_n].unsqueeze(2) > t[None, None, :]
+                ).sum(2) * x[tile_m, tile_n]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def same_rank_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = (x[tile_m, :].unsqueeze(2) > t[None, :, :]).sum(2) * x[
+                    tile_m, :
+                ]
+            return out
+
+        x = torch.randn(16, 32, device=DEVICE)
+        t_1d = torch.randn(32, device=DEVICE)
+        broadcast_kernel(x, t_1d)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "which the forward loads whole"
+        ):
+            helion.experimental.backward(broadcast_kernel, torch.ones_like(x), x, t_1d)
+
+        t_2d = torch.randn(32, 5, device=DEVICE)
+        same_rank_kernel(x, t_2d)
+        with self.assertRaisesRegex(
+            helion.exc.AutodiffNotSupported, "which the forward loads whole"
+        ):
+            helion.experimental.backward(same_rank_kernel, torch.ones_like(x), x, t_2d)
+
+        # Only axes that the subscript inserts count: an unsqueeze after the
+        # load keeps the backward of main, which is right when t is as long
+        # as the rows.
+        @helion.kernel(autotune_effort="none")
+        def unsqueezed_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = (x[tile_m, :].unsqueeze(2) > t[:].unsqueeze(0)).sum(
+                    2
+                ) * x[tile_m, :]
+            return out
+
+        x_rows = torch.randn(200, 300, device=DEVICE)
+        t_rows = torch.randn(200, device=DEVICE)
+        grad_out = torch.randn_like(x_rows)
+        unsqueezed_kernel(x_rows, t_rows)
+        grad_x, grad_t = helion.experimental.backward(
+            unsqueezed_kernel, grad_out, x_rows, t_rows
+        )
+        x_ref = x_rows.clone().requires_grad_(True)
+        ((x_ref.unsqueeze(2) > t_rows).sum(2) * x_ref).backward(grad_out)
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_t, torch.zeros_like(t_rows))
+
+    def test_2d_iteration_axis_full_slice_input(self):
+        @helion.kernel(autotune_effort="none")
+        def mul_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_mask(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * mask[:]
+            return out
+
+        # The subscript is as long as the loop's rank: still an iteration axis.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_none(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[None, :]
+            return out
+
+        # The squeeze drops an inserted axis before w meets x.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[None, None, :].squeeze(0)
+            return out
+
+        # Every use of the squeezed weight counts, not only a single one.
+        @helion.kernel(autotune_effort="none")
+        def mul_add_weight_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[None, None, :].squeeze(0)
+                out[tile_m, :] = x[tile_m, :] * v + v
+            return out
+
+        # A value computed from w alone, also through two paths, is still w.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_square_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[None, None, :]
+                out[tile_m, :] = x[tile_m, :] * (v * v).squeeze(0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_gelu_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[None, None, :]
+                gelu = v * torch.sigmoid(1.702 * v)
+                out[tile_m, :] = x[tile_m, :] * gelu.squeeze(0)
+            return out
+
+        # A squeeze or a reshape removes an axis inserted after w's own.
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_trailing_squeeze(
+            x: torch.Tensor, w: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[None, :, None].squeeze(-1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_reshape(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None].reshape(1, w.size(0))
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_view_chain(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[None, :, None].squeeze(-1).unsqueeze(-1).squeeze(-1)
+                out[tile_m, :] = x[tile_m, :] * v
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_weight_squeeze_all(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None].squeeze().unsqueeze(0)
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(16, 32, device=DEVICE)
+        w = torch.randn(32, device=DEVICE)
+        grad_out = torch.randn_like(x)
+        for kernel, reference in (
+            (mul_weight, operator.mul),
+            (mul_weight_none, operator.mul),
+            (mul_weight_squeeze, operator.mul),
+            (mul_add_weight_squeeze, lambda x, w: x * w + w),
+            (mul_weight_square_squeeze, lambda x, w: x * (w * w)),
+            (
+                mul_weight_gelu_squeeze,
+                lambda x, w: x * (w * torch.sigmoid(1.702 * w)),
+            ),
+            (mul_weight_trailing_squeeze, operator.mul),
+            (mul_weight_reshape, operator.mul),
+            (mul_weight_view_chain, operator.mul),
+            (mul_weight_squeeze_all, operator.mul),
+        ):
+            kernel(x, w)
+            grad_x, grad_w = helion.experimental.backward(kernel, grad_out, x, w)
+            x_ref = x.clone().requires_grad_(True)
+            w_ref = w.clone().requires_grad_(True)
+            reference(x_ref, w_ref).backward(grad_out)
+            torch.testing.assert_close(grad_x, x_ref.grad)
+            torch.testing.assert_close(grad_w, w_ref.grad)
+
+        mask = torch.randint(0, 2, (32,), dtype=torch.int32, device=DEVICE)
+        mul_mask(x, mask)
+        grad_x_m, grad_mask = helion.experimental.backward(mul_mask, grad_out, x, mask)
+        x_ref_m = x.clone().requires_grad_(True)
+        (x_ref_m * mask).backward(grad_out)
+        torch.testing.assert_close(grad_x_m, x_ref_m.grad)
+        torch.testing.assert_close(grad_mask, torch.zeros_like(mask))
+
+    def test_whole_loaded_input_across_loop_paths(self):
+        @helion.kernel(autotune_effort="none")
+        def bin_count(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def bin_count_scaled(
+            x: torch.Tensor, t: torch.Tensor, scale: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (
+                    (x[tile].unsqueeze(1) > t[None, :]).sum(1) * x[tile] * scale[()]
+                )
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def add_row_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] + w[:, :]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_squeeze(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * w[:, None, :].squeeze(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_scaled_squeeze(
+            x: torch.Tensor, w: torch.Tensor, scale: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[:, None, :] * scale[()]).squeeze(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_joined_weights_squeeze(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                joined = w[:, None, :] * z[:, None, :] * w[:, None, :]
+                out[tile_m, :] = x[tile_m, :] * joined.squeeze(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_leading_weight_bias_squeeze(
+            x: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[None, :, :] * b[:]).squeeze(0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def add_whole_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(x.size(1), block_size=32):
+                out[:, tile_n] = x[:, :] + y[tile_n]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def scan_whole_compare(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0), block_size=64):
+                out[tile] = torch.cumsum((x[tile] > t[None, :]).squeeze(0) * x[tile], 0)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_whole_by_row(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_n in hl.tile(x.size(1), block_size=32):
+                out[:, tile_n] = x[:, :] * y[:, tile_n]
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_join(
+            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :] = x[tile_m, :] * (w[:, None, :] * z[:, :]).squeeze(1)
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def mul_row_weight_normalized(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                v = w[:, None, :]
+                v = v / v.abs().sum(-1, keepdim=True)
+                out[tile_m, :] = x[tile_m, :] * v.squeeze(1)
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(64, device=DEVICE)
+        t = torch.randn(5, device=DEVICE)
+        scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
+        row = torch.randn(1, 256, device=DEVICE)
+        rows = torch.randn(4, 256, device=DEVICE)
+        w = torch.randn(1, 256, device=DEVICE)
+        z = torch.randn(1, 256, device=DEVICE)
+        b = torch.randn(256, device=DEVICE)
+        # A rank-0 input sends the 1-D loop down the broadcast path, which must
+        # still read t whole. A 2-D loop keeps its per-tile loads of a weight
+        # that the forward reads whole along the loop's own axes, also when a
+        # squeeze drops an axis that its subscript inserts, after a rank-0
+        # scale, other whole reads or a reduction with keepdim. An input read
+        # whole with more than one axis still sets the iteration shape, and a
+        # scan with no tiled axis reads every input whole.
+        cases = (
+            ("1d", bin_count, (x, t), lambda x, t: (x.unsqueeze(1) > t).sum(1) * x),
+            (
+                "1d_rank0_input",
+                bin_count_scaled,
+                (x, t, scale),
+                lambda x, t, scale: (x.unsqueeze(1) > t).sum(1) * x * scale,
+            ),
+            ("2d_same_rank_weight", add_row_weight, (row, w), operator.add),
+            ("2d_squeezed_weight", mul_row_weight_squeeze, (row, w), operator.mul),
+            (
+                "2d_squeezed_weight_rows",
+                mul_row_weight_squeeze,
+                (rows, w),
+                operator.mul,
+            ),
+            (
+                "2d_scaled_squeezed_weight",
+                mul_row_weight_scaled_squeeze,
+                (rows, w, scale),
+                lambda x, w, scale: x * (w * scale),
+            ),
+            (
+                "2d_joined_squeezed_weights",
+                mul_joined_weights_squeeze,
+                (rows, w, z),
+                lambda x, w, z: x * (w * z * w),
+            ),
+            (
+                "2d_leading_axis_weight_and_bias",
+                mul_leading_weight_bias_squeeze,
+                (rows, w, b),
+                lambda x, w, b: x * (w * b),
+            ),
+            (
+                "1d_loop_whole_2d_input",
+                add_whole_rows,
+                (torch.randn(8, 32, device=DEVICE), torch.randn(32, device=DEVICE)),
+                operator.add,
+            ),
+            (
+                "1d_loop_whole_2d_input_by_int_row",
+                mul_whole_by_row,
+                (
+                    torch.randn(8, 32, device=DEVICE),
+                    torch.randint(1, 4, (1, 32), dtype=torch.int32, device=DEVICE),
+                ),
+                operator.mul,
+            ),
+            (
+                "2d_inserted_axis_beside_row",
+                mul_row_weight_join,
+                (rows, w, z),
+                lambda x, w, z: x * (w * z),
+            ),
+            (
+                "2d_keepdim_normalized_weight",
+                mul_row_weight_normalized,
+                (rows, w),
+                lambda x, w: x * (w / w.abs().sum(-1, keepdim=True)),
+            ),
+            (
+                "1d_scan_whole_input",
+                scan_whole_compare,
+                (x, torch.randn(64, device=DEVICE)),
+                lambda x, t: torch.cumsum((x > t) * x, 0),
+            ),
+        )
+        for case, kernel, args, reference in cases:
+            with self.subTest(case=case):
+                grad_out = torch.randn_like(args[0])
+                kernel(*args)
+                grads = helion.experimental.backward(kernel, grad_out, *args)
+                refs = [a.clone().requires_grad_(a.is_floating_point()) for a in args]
+                reference(*refs).backward(grad_out)
+                for grad, ref in zip(grads, refs, strict=True):
+                    expected = torch.zeros_like(ref) if ref.grad is None else ref.grad
+                    torch.testing.assert_close(grad, expected)
+
+    def test_unassigned_tiled_input_grad_is_zero(self):
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = (x[tile] > y[tile]) * x[tile]
+            return out
+
+        torch.manual_seed(0)
+        x = torch.randn(64, device=DEVICE)
+        y = torch.randn(64, device=DEVICE)
+        grad_out = torch.randn_like(x)
+        kernel(x, y)
+        (grad_x, grad_y), code, _ = helion.experimental.backward(
+            kernel, grad_out, x, y, return_code=True
+        )
+        x_ref = x.clone().requires_grad_(True)
+        ((x_ref > y) * x_ref).backward(grad_out)
+        torch.testing.assert_close(grad_x, x_ref.grad)
+        torch.testing.assert_close(grad_y, torch.zeros_like(y))
+        # Fresh memory is often zero, so the values alone pass without the fix.
+        self.assertIn("grad_y = torch.zeros_like(y)", code)
+
     def test_softmax_3d_last_dim(self):
         @helion.kernel(autotune_effort="none")
         def kernel(x: torch.Tensor) -> torch.Tensor:
