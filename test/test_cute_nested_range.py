@@ -611,6 +611,34 @@ def test_nested_tile_block_must_end_its_extent_inside_int32() -> None:
         )
 
 
+@pytest.mark.parametrize("single_step", [False, True])
+def test_grid_step_is_not_a_coordinate_for_an_independent_range(
+    single_step: bool,
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def gather(
+        x: torch.Tensor, out: torch.Tensor, end: hl.constexpr, step: hl.constexpr
+    ) -> torch.Tensor:
+        for rows in hl.tile(x.size(0)):
+            acc = hl.zeros([rows, 32], dtype=x.dtype)
+            for start in hl.grid(0, end, step):
+                acc = acc + x[rows, hl.arange(32) * 8 + start]
+            out[rows, hl.arange(32)] = acc
+        return out
+
+    x = torch.arange(8 * 512, dtype=torch.float32).view(8, 512)
+    out = torch.zeros_like(x)
+    # The extent matches the range in one case, the step is a multiple
+    # of the range in the other.
+    end, step = (32, 32) if single_step else (512, 256)
+    code = cpu_bind(gather, (x, out, end, step)).to_code(helion.Config(block_sizes=[8]))
+    actual, _ = execute_pointwise_thread_program(
+        code, (x, out, end, step), expected_writes=8 * 32
+    )
+    expected = x[:, :256:8] if single_step else x[:, :256:8] + x[:, 256::8]
+    torch.testing.assert_close(actual[:, :32], expected)
+
+
 def test_gather_widens_a_static_range_whose_last_increment_passes_int32() -> None:
     """The range that an ordinary nested loop is refused for compiles around
     a gather, which gives its loop an Int64 counter."""
