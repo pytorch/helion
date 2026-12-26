@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import contextlib
 from dataclasses import dataclass
+from functools import cached_property
 import itertools
 import math
 import re
@@ -592,6 +593,14 @@ class HelionCSEProxy(CSEProxy):
         kernel = cast("HelionKernel", self.kernel)
         kwargs = {"src_dtype": src_dtype, "use_compute_types": use_compute_types}
         node = V.interpreter.current_node
+        if (
+            not use_compute_types
+            and dtype in (torch.bfloat16, torch.float16)
+            # An fp64 value would reach the store through fp32 and round twice.
+            and x.dtype != torch.float64
+            and kernel.store_rounds(node, dtype)
+        ):
+            return x
         if use_compute_types and x.dtype == dtype and feeds_only_dots(node):
             # A bf16 or fp16 value that only reaches dots keeps its dtype. Upcast,
             # as in
@@ -1217,6 +1226,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # not a tensor; see as_tensor().
         self.numbers: OrderedSet[str] = OrderedSet()
         self.load_masks: list[CSEVariable] = []
+        # The loop-body nodes of the ops.masked() calls being computed, whose
+        # bodies are graphs of their own; see store_rounds().
+        self.masked_calls: list[torch.fx.Node] = []
         # The index or integer each CSE variable of index_expr() or constant()
         # holds, and the bounds on tiles each mask of them proves; see
         # note_predicate().
@@ -3597,6 +3609,44 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 "tile_y.id, tile_x" if epilogue.axis == "y" else "tile_y, tile_x.id"
             )
             code.writeline(f"ws[{indices}] = {total}")
+
+    def store_rounds(self, node: torch.fx.Node | None, dtype: torch.dtype) -> bool:
+        """Whether the cast `node` to the 16-bit float `dtype` only reaches a
+        store in `dtype`, directly or as a value that a where() selects:
+            tmp4 = torch.where(tmp2, tmp0, tmp3)
+            out0[tile_x] = tmp4.to(torch.bfloat16)
+        rounds torch.where(x > 0, x.bfloat16(), -1.0) as well as casting tmp0
+        first, and keeps the source that saved configs are keyed by. A node
+        that reads out0 back gets tmp4 from the CSE store cache, so the cast
+        stays for it: y = x.bfloat16(); return y, y.float().sum(0) over 32
+        copies of 1 - 2**-10 would return 31.96875, not 32."""
+        calls = [*self.masked_calls]
+        while node is not None and len(node.users) == 1:
+            (user,) = node.users
+            if user.target == "store":
+                name = cast("str", user.args[1])
+                output = cast("SchedulerNode", self.current_node).get_output(name)
+                return V.graph.get_dtype(name) == dtype and self.fused_reads.isdisjoint(
+                    [name, *output.get_mutations()]
+                )
+            if user.op == "output":
+                user = calls.pop()
+            elif not (
+                (user.target == "to_dtype" and user.args[2] == dtype)
+                or (user.target == "where" and user.args[1] is not node)
+            ):
+                break
+            node = user
+        return False
+
+    @cached_property
+    def fused_reads(self) -> set[str]:
+        """The buffers the kernel's nodes read."""
+        return {
+            dep.name
+            for node in self.features.scheduler_nodes()
+            for dep in node.read_writes.reads
+        }
 
     def rounded_store_value(
         self, buffer: IndentedBuffer, value: CSEVariable, dtype: torch.dtype

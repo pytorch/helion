@@ -62,6 +62,8 @@ from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops
 
+from ..fx_passes.explicit_casts import is_explicit
+from ..fx_passes.explicit_casts import round_to
 from .softmax_division import divides_by_softmax_sum
 from .softmax_division import normalize
 from .softmax_division import reciprocal_applies
@@ -340,7 +342,10 @@ def padded_softmax(x: object) -> object:
     else:
         probs = lowerings[region.div.target](exps, total)
     for convert in region.converts:
-        probs = lowerings[CONVERT](probs, *convert.args[1:])
+        # Not by the user lowering of the prim, which lays a complex result out in
+        # the strides of `convert`, those of the unpadded probabilities.
+        lower = round_to if is_explicit(convert) else lowerings[CONVERT]
+        probs = lower(probs, cast("torch.dtype", convert.args[1]))
     return _select_inside(probs, pairs, float(cast("float", value)))
 
 

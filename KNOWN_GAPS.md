@@ -18525,3 +18525,28 @@ these labelled lines.
   its contribution with the reduction's identity, across the reduction
   emitters; either changes or refuses kernels that compile today.
 - Pinned by: none.
+
+## integer-to-bf16-above-2-24-rounds-once
+
+- Area: conversions of integers to bf16 on Triton and CuTe, and so in the
+  kernels of helion.inductor.
+- What is wrong: eager converts an integer to fp32 and that to bf16, so
+  16842753 rounds to 16842752 and then, a tie, to 16777216. Both backends
+  round once, to 16908288, also where the kernel spells out both steps:
+
+      @helion.kernel(autotune_effort="none")
+      def narrow(x: torch.Tensor) -> torch.Tensor:
+          y = torch.empty_like(x, dtype=torch.float32)
+          for tile_x in hl.tile(x.size(0)):
+              t = x[tile_x].to(torch.float32)
+              y[tile_x] = t.to(torch.bfloat16).to(torch.float32)
+          return y
+
+      narrow(torch.full((128,), 16842753, device="cuda"))
+
+  Integers up to 2**24 are exact in fp32 and round as in eager.
+- Since: reproduced on main at d357bab86.
+- Why deferred: the compilers of both backends fold the two conversions into
+  one. Keeping them apart takes a barrier in each, in every kernel that
+  converts an integer.
+- Pinned by: none.

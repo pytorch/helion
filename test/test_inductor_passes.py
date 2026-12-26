@@ -19,6 +19,7 @@ import sympy
 import torch
 from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
+from torch._higher_order_ops.foreach_map import foreach_map
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
@@ -854,6 +855,116 @@ class TestComplexOutputs(TestCase):
             self.assertNotIn("[(), ", code)
 
 
+class TestExplicitCasts(TestCase):
+    @staticmethod
+    def sources(fn, x, **options):
+        # Through Dynamo, which records the source of each op, where the make_fx
+        # of helion_sources() alone leaves every cast an implicit one.
+        gm = torch._dynamo.export(fn)(torch.empty(x.shape, dtype=x.dtype)).graph_module
+        with torch.fx.traceback.preserve_node_meta():
+            return helion_sources(torch.fx.Interpreter(gm).run, x, **options)
+
+    def test_every_spelling_rounds(self):
+        dtype = torch.bfloat16
+        explicit = {
+            "to": lambda x: x.to(dtype),
+            "type": lambda x: x.type(dtype),
+            "as_tensor": lambda x: torch.as_tensor(x, dtype=dtype),
+            "asarray": lambda x: torch.asarray(x, dtype=dtype),
+            "tensor": lambda x: torch.tensor(x, dtype=dtype),
+            "overload": lambda x: torch.ops.aten.to.dtype(x, dtype),
+            "packet": lambda x: torch.ops.prims.convert_element_type(x, dtype),
+        }
+        implicit = {
+            "softmax": lambda x: torch.softmax(x, -1, dtype=dtype),
+            "sum": lambda x: torch.sum(x, -1, dtype=dtype),
+        }
+        for name, fn in {**explicit, **implicit}.items():
+            with self.subTest(name):
+                (code,) = self.sources(
+                    lambda x, fn=fn: fn(x).float() * 256.0, cuda_tensor(32, 128)
+                )
+                self.assertEqual(".to(torch.bfloat16)" in code, name in explicit, code)
+
+    def test_the_body_of_a_foreach_map_rounds(self):
+        # The cast in the body, not the conversion that ends its silu.
+        for fn in (lambda t: t.half() * 2, lambda t: F.silu(t.half()) * 2):
+            (code,) = self.sources(
+                lambda x, fn=fn: torch.isinf(foreach_map(fn, [x])[0]), cuda_tensor(32)
+            )
+            self.assertEqual(code.count(".to(torch.float16)"), 1, code)
+
+    def test_a_power_of_two_scale_rounds_to_fp16(self):
+        # (on Triton: CuTe refuses the bit cast that decodes it)
+        (code,) = self.sources(
+            lambda x: x.view(torch.float8_e8m0fnu).half().float(),
+            cuda_tensor(32, dtype=torch.uint8),
+            backend="triton",
+        )
+        self.assertEqual(code.count(".to(torch.float16)"), 1, code)
+
+    def test_a_store_rounds_the_cast(self):
+        def direct(x):
+            return x.bfloat16()
+
+        def select(x):
+            return torch.where(x > 0, x.bfloat16(), -1.0)
+
+        def pad(x):
+            return F.pad(x.bfloat16().T, (0, 3))
+
+        def summed(x):
+            y = x.bfloat16()
+            return y, y.float().sum(0)
+
+        def returned(x):
+            y = x.bfloat16()
+            return y, y.float()
+
+        # HelionKernel.store_rounds(): the store rounds, unless another node
+        # of the kernel reads what it stores.
+        x = cuda_tensor(32, 128)
+        for fn, casts in (direct, 0), (select, 0), (pad, 0), (summed, 1), (returned, 1):
+            with self.subTest(fn=fn.__name__):
+                (code,) = self.sources(fn, x)
+                cast = r"tmp\d+ = tmp\d+\.to\(torch\.bfloat16\)\n"
+                self.assertEqual(len(re.findall(cast, code)), casts, code)
+                self.assertRegex(code, r"out0\[.+\] = tmp\d+\.to\(torch\.bfloat16\)")
+
+    def test_a_cast_to_an_integer_stays(self):
+        # Under emulation Inductor lowers x.to(torch.int32) for a bf16 x as it
+        # does a downcast. Left to the store, torch.where(m, x, y) would round
+        # an int32 y of 16777217 to fp32.
+        (code,) = helion_sources(
+            lambda x, m, y: torch.where(m, x.to(torch.int32), y),
+            cuda_tensor(32, dtype=torch.bfloat16),
+            cuda_tensor(32, dtype=torch.bool),
+            cuda_tensor(32, dtype=torch.int32),
+            emulate_precision_casts=True,
+        )
+        self.assertRegex(code, r"tmp\d+ = tmp\d+\.to\(torch\.int32\)")
+
+    def test_a_pad_fuses_into_the_cast(self):
+        # restore_conversions(): the sum and the padded sum, no kernel for the
+        # pad's zeros.
+        sources = self.sources(
+            lambda x: F.pad(x.sum(0), (0, 3)).bfloat16(), cuda_tensor(32, 128)
+        )
+        self.assertEqual(len(sources), 2)
+
+    def test_another_copy_calls_aten(self):
+        # lower_to_copy() is in Inductor's table for the compiles of every
+        # backend. No decomposition replaces this copy.
+        def copy(x):
+            channels_last = torch.channels_last
+            return torch.ops.aten._to_copy.default(x, memory_format=channels_last)
+
+        x = torch.randn(2, 3, 4, 5)
+        result = compile_fx(make_fx(copy)(x), [x], decompositions={})(x)
+        self.assertTrue(torch.equal(result, x))
+        self.assertTrue(result.is_contiguous(memory_format=torch.channels_last))
+
+
 class TestPaddedSoftmax(TestCase):
     """A padded softmax compiled on the CPU
     (helion.inductor.lowering.padded_softmax): one kernel over the padded
@@ -896,6 +1007,17 @@ class TestPaddedSoftmax(TestCase):
     def shared(x):
         p = torch.softmax(x, -1)
         return F.pad(p, [0, 2]), p * 2
+
+    def test_a_complex_conversion_has_the_strides_of_the_pad(self):
+        # With those of the unpadded probabilities, (24, 8, 1), the two padded
+        # elements of a row would be the first two of the next one.
+        def fn(x):
+            p = torch.softmax(x, -1).to(torch.complex64).to(torch.float32)
+            return F.pad(p, [0, 2])
+
+        code = helion_output_code(fn, cuda_tensor(2, 3, 8))
+        buffer = "empty_strided_cuda((2, 3, 10), (30, 10, 1), torch.complex64)"
+        self.assertIn(buffer, code)
 
     def test_declines(self):
         # A crop (negative pad), a softmax over another dim than the last,
