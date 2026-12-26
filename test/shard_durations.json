@@ -423,6 +423,7 @@
  "test/test_cute_scheduler_snapshot.py": 12.3,
  "test/test_cute_scratch_forwarding_cuda.py": 11.0,
  "test/test_cute_sdg_attention_numerics.py": 23.3,
+ "test/test_cute_share_sincos.py": 13.3,
  "test/test_cute_shared_block_loops.py": 7.3,
  "test/test_cute_shared_block_queries.py": 8.5,
  "test/test_cute_shared_rhs_grouped.py": 10.4,

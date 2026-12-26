@@ -1923,6 +1923,12 @@ def _check_mixed_tile_order(s: _KernelDefState) -> None:
     )
 
 
+def _share_sincos(s: _KernelDefState) -> None:
+    from ..share_sincos import share_sincos
+
+    share_sincos(s.definition.body)
+
+
 def _predicate_element_loads(s: _KernelDefState) -> None:
     from ..predicated_element_loads import predicate_element_loads
     from ..scalar_integer import integer_address_parameter_kinds
@@ -2869,6 +2875,14 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _check_mixed_tile_order,
         # A check of the finished kernel: after every pass that could add a
         # reader of the block index.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "share_sincos",
+        _always,
+        _share_sincos,
+        # Last: every pass before it reads a sine and a cosine as two ordinary
+        # calls, and names are variables only after the renames.
         requires=(RENAMED,),
     ),
 )
