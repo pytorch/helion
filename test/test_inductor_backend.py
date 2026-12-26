@@ -571,192 +571,49 @@ class InductorBackendTestCase(TestCase):
                 atol=float(torch.finfo(torch.float32).eps * expected.abs().max()),
             )
 
-    def check_fused_comparison_rounding(self, backend):
-        """HelionKernel.round_fused_reads(): y = 2x + 1, stored as bf16 by the
-        kernel that sums the gradient where 0 < y < 6 (a hardtanh's backward),
-        is compared as bf16 holds it. An x of 2.495 gives a float32 y of 5.99,
-        which bf16 rounds to 6.0 and eager masks; compared unrounded, those
-        gradients stayed in the sums (each channel off by about one gradient
-        per such element), as in MobileNetV2's BatchNorm backward."""
-        x = torch.rand(97, 61, device=DEVICE) * 8 - 1
-        x[::3, ::2] = 2.495
-        g = torch.randn(97, 61, device=DEVICE, dtype=torch.bfloat16)
+    def check_implicit_values(self, backend):
+        """A value that no cast of the program rounds keeps its fp32 value for
+        the readers in its kernel, as where a stock kernel takes it from a
+        register (its second pass over a row of 8192 reads it from memory)."""
 
-        def fn(x, g):
-            y = (x * 2.0 + 1.0).to(torch.bfloat16)
-            return y, torch.where((y <= 0) | (y >= 6), 0.0, g.float()).sum(0)
-
-        # tol: sums of up to 97 terms of magnitude 1 in another order than
-        # eager's, where one masked gradient kept would be off by about 1.
-        self.compile(fn, x, g, expected=fn(x, g), tol=1e-3, backend=backend)
-        # Other readers whose result jumps where the rounding moves y: the
-        # finiteness of an fp16 y, which overflows to inf only as stored
-        # (x = 40000: y = 80001), and the argmax of a bf16 y whose largest
-        # values round to one (2 and 2 + 2**-7 give a y of 5 and 5.015625,
-        # the midpoint of bf16's 5.0 and 5.03125, which ties to even, 5.0),
-        # where eager takes the first.
-        x = torch.rand(64, 33, device=DEVICE)
-        x[::5, 7] = 40000.0
-
-        def finite(x):
-            y = (x * 2.0 + 1.0).to(torch.float16)
-            return y, torch.isinf(y)
-
-        self.compile(finite, x, expected=finite(x), backend=backend)
-        x = torch.rand(64, 33, device=DEVICE)
-        x[:, 3] = 2.0
-        x[:, 20] = 2.0 + 2**-7
-
-        def first_max(x):
-            y = (x * 2.0 + 1.0).to(torch.bfloat16)
-            return y, torch.argmax(y, -1)
-
-        self.compile(first_max, x, expected=first_max(x), backend=backend)
-        # A reduction's result, stored after its loop over tile_r and compared
-        # in the same kernel, rounded after the loop: 35 values of 170/1024
-        # and one of 186/1024 (all bf16 values) sum exactly, in any order, to
-        # 6136/1024 = 5.9921875, which bf16 rounds to 6.0.
-        x = torch.full((3, 16, 12), 170 / 1024, device=DEVICE, dtype=torch.bfloat16)
-        x[0, 1::2, 0] = 186 / 1024
-        x[:, ::2] = torch.rand(3, 8, 12, device=DEVICE, dtype=torch.bfloat16)
-
-        def sum_at_threshold(x):
+        def threshold(x):
             y = x.sum((0, 2))
             return y, y >= 6
 
-        self.compile(sum_at_threshold, x, expected=sum_at_threshold(x), backend=backend)
-        # A bf16 matmul's result read by leaky_relu's comparison, rounded after
-        # the loop over k.
-        a = torch.randn(40, 72, device=DEVICE, dtype=torch.bfloat16)
-        b = torch.randn(72, 136, device=DEVICE, dtype=torch.bfloat16)
+        # 35 values of 170/1024 and one of 186/1024 (all bf16 values) sum
+        # exactly, in any order, to 5.9921875, which bf16 rounds to 6.0.
+        x = torch.full((3, 16, 12), 170 / 1024, device=DEVICE, dtype=torch.bfloat16)
+        x[0, :, 0] = 186 / 1024
+        expected = torch.full_like(x[0, :, 0], 6), torch.zeros_like(x[0, :, 0]).bool()
+        self.assertEqual(self.stock_inductor(threshold, x), expected)
+        self.compile(threshold, x, expected=expected, tol=0, backend=backend)
 
-        def mm_leaky(a, b):
-            return F.leaky_relu(a @ b)
+        # The scale of the largest value, 7.015625, keeps the product of that
+        # value within 448. Of the stored 7, it would be 64 and give 449.
+        def scale(x, y):
+            z = x + y
+            m = z.abs().amax(-1, keepdim=True)
+            s = (448.0 / m.float()).log2().floor().exp2()
+            return z, z.float() * s
 
-        self.compile(mm_leaky, a, b, expected=mm_leaky(a, b), tol=1e-2, backend=backend)
-        # Mixed finiteness check + continuous amax of a stored bf16 buffer:
-        # bf16 shares float32's 8-bit exponent range, so the kernel keeps the
-        # unrounded float32 sum (7.46875 + 0.015625 = 7.484375, the midpoint of
-        # bf16 7.46875 and 7.5), matching stock Inductor's persistent kernel.
-        a = torch.full((16, 64), 7.46875, device=DEVICE, dtype=torch.bfloat16)
-        b = torch.full((16, 64), 0.015625, device=DEVICE, dtype=torch.bfloat16)
+        for r in (128, 8192):
+            x = torch.full((64, r), 7.0, device=DEVICE, dtype=torch.bfloat16)
+            expected = x, torch.full_like(x, 224.5, dtype=torch.float32)
+            y = torch.full_like(x, 1 / 64)
+            self.compile(scale, x, y, expected=expected, tol=0, backend=backend)
 
-        def finiteness_and_amax(x, y):
-            s = (x + y).to(x.dtype)
-            sf = s.float()
-            finite = torch.isfinite(sf * 0.125).all(-1)
-            return s, finite, sf.amax(-1)
+        # Under emulate_precision_casts a reader takes the value as stored, also
+        # from an op that Inductor lowers without rounding its result. 257, which
+        # bf16 rounds to 256, is no maximum.
+        def first_max(a, b, c):
+            z = torch.addcmul(a, b, c)
+            return z, torch.argmax(z, -1)
 
-        stock_s, stock_finite, stock_amax = self.stock_persistent(
-            finiteness_and_amax, a, b
-        )
-        self.compile(
-            finiteness_and_amax,
-            a,
-            b,
-            expected=(stock_s, stock_finite, stock_amax),
-            tol=0,
-            backend=backend,
-        )
-        # Same kernel in fp16 where 40000 + 40000 = 80000 overflows fp16 to
-        # inf: the finiteness check still sees the fp16-rounded inf, while the
-        # independent continuous amax keeps the unrounded float32 sum.
-        a16 = torch.ones((16, 64), device=DEVICE, dtype=torch.float16)
-        b16 = torch.ones((16, 64), device=DEVICE, dtype=torch.float16)
-        a16[::3, 7] = 40000.0
-        b16[::3, 7] = 40000.0
-        eager_s, eager_finite, _ = finiteness_and_amax(a16, b16)
-        self.compile(
-            finiteness_and_amax,
-            a16,
-            b16,
-            expected=(eager_s, eager_finite, (a16.float() + b16.float()).amax(-1)),
-            tol=0,
-            backend=backend,
-        )
-        # Guard and guarded expression stay consistent (both read the rounded
-        # value, in one node, with an earlier guard node, and with an earlier
-        # materialized branch node): float32 -5e-9 * 2 = -1e-8 rounds to fp16
-        # -0.0, passing `y >= 0`, so `sqrt(y)` must also read -0.0 (not -1e-8,
-        # which would produce NaN); and bf16 2.498046875 * 2 + 1 = 5.99609375
-        # rounds to 6.0, giving 0 rather than -0.00390625.
-        neg_tiny = torch.full((32, 32), -5e-9, device=DEVICE)
-
-        def guarded_sqrt(x):
-            y = (x * 2.0).to(torch.float16)
-            return y, torch.where(y >= 0, torch.sqrt(y.float()), 0.0)
-
-        def split_guarded_sqrt(x):
-            y = (x * 2.0).to(torch.float16)
-            cond = y >= 0
-            return y, cond, torch.where(cond, torch.sqrt(y.float()), 0.0)
-
-        for fn in (guarded_sqrt, split_guarded_sqrt):
-            self.compile(fn, neg_tiny, expected=fn(neg_tiny), tol=0, backend=backend)
-
-        near_six = torch.full((32, 32), 2.498046875, device=DEVICE)
-
-        def guarded_sub(x):
-            y = (x * 2.0 + 1.0).to(torch.bfloat16)
-            return y, torch.where(y >= 6, y.float() - 6, 0.0)
-
-        def earlier_branch_where(x):
-            y = (x * 2.0 + 1.0).to(torch.bfloat16)
-            branch = y.float() - 6.0
-            cond = y >= 6
-            return y, branch, cond, torch.where(cond, branch, 0.0)
-
-        for fn in (guarded_sub, earlier_branch_where):
-            self.compile(fn, near_six, expected=fn(near_six), tol=0, backend=backend)
-
-        # bf16 finiteness after arithmetic that shifts finite values into NaN
-        # or Inf (`sqrt(y - 6)` at 5.99609375 -> 6.0, `exp(y)` at 88.74 ->
-        # 88.5) still rounds before the finiteness test.
-        def isnan_of_sqrt(x):
-            y = (x * 2.0 + 1.0).to(torch.bfloat16)
-            return y, torch.isnan(torch.sqrt(y.float() - 6.0))
-
-        self.compile(
-            isnan_of_sqrt,
-            near_six,
-            expected=isnan_of_sqrt(near_six),
-            tol=0,
-            backend=backend,
-        )
-        near_exp_ovf = torch.full((32, 32), 43.87, device=DEVICE)
-
-        def isinf_of_exp(x):
-            y = (x * 2.0 + 1.0).to(torch.bfloat16)
-            return y, torch.isinf(torch.exp(y.float()))
-
-        self.compile(
-            isinf_of_exp,
-            near_exp_ovf,
-            expected=isinf_of_exp(near_exp_ovf),
-            tol=0,
-            backend=backend,
-        )
-        # Masked subblock read of a stored bf16 buffer (slice_scatter src)
-        # compared in the parent graph: 2.495 * 2 + 1 = 5.99 rounds to bf16
-        # 6.0, so the comparison in the masked slice must see 6.0.
-        x_sc = torch.full((16, 64), 2.495, device=DEVICE)
-        b_sc = torch.ones(64, device=DEVICE)
-        z_sc = torch.zeros((16, 64), device=DEVICE, dtype=torch.bfloat16)
-
-        def slice_scatter_cmp(x, b, z):
-            y = (x * 2.0 + b).to(torch.bfloat16)
-            s = torch.slice_scatter(z, y[:, :8], dim=-1, start=0, end=8)
-            return y, s >= 6
-
-        self.compile(
-            slice_scatter_cmp,
-            x_sc,
-            b_sc,
-            z_sc,
-            expected=slice_scatter_cmp(x_sc, b_sc, z_sc),
-            tol=0,
-            backend=backend,
-        )
+        a = torch.full((64, 128), 256.0, device=DEVICE, dtype=torch.bfloat16)
+        b, c = torch.zeros_like(a), torch.ones_like(a)
+        b[:, 1] = 1
+        result, _ = self.under_emulation(first_max, a, b, c, backend=backend)
+        self.assertEqual(result, first_max(a, b, c))
 
     def check_padded_softmax(self, backend):
         """Swin's windowed attention pads the softmax of its scores, a bias
@@ -1186,6 +1043,22 @@ class InductorBackendTestCase(TestCase):
         def scales(x):
             return x.view(torch.float8_e8m0fnu).half().float()
 
+        def jumps(x):
+            # y = 5.99 and 5.991 round to 6.0, which moves every other result.
+            # All of them read y in the kernel that stores it.
+            y = (x * 2.0 + 1.0).bfloat16()
+            part = torch.slice_scatter(torch.zeros_like(y), y[:, :8], -1, 0, 8)
+            masked = torch.where((y <= 0) | (y >= 6), 0.0, x).sum(-1)
+            branch = y.float() - 6.0
+            guarded = torch.where(y >= 6, branch.sqrt(), 1.0)
+            return y, part >= 6, masked, torch.argmax(y, -1), branch, guarded
+
+        def overflows(x):
+            y = (x * 2.0 + 1.0).half()
+            return y, torch.isinf(y)
+
+        near_six = torch.full((64, 33), 2.495, device=DEVICE)
+        near_six[:, 20] = 2.4955
         ones = torch.full((8, 100), 1.001, device=DEVICE)
         ints = torch.full((8, 100), 257, dtype=torch.int32, device=DEVICE)
         # Just above a bf16 midpoint, onto which fp32 would round it. Eager goes
@@ -1204,6 +1077,8 @@ class InductorBackendTestCase(TestCase):
             (through_cuda, ones.cpu()),
             (mapped, ones),
             (mapped, ones.cpu()),
+            (jumps, near_six),
+            (overflows, torch.full((64, 33), 40000.0, device=DEVICE)),
             (fallback, ones),
         ):
             # The FX cache ignores the annotation of fallback, whose graph is
@@ -2544,32 +2419,22 @@ class TestInductorCute(InductorBackendTestCase):
         self.compile(squeeze, *args, expected=squeeze(*args), backend="cute", tol=1e-4)
 
     @needs_native_matmul
-    def test_product_rounding_before_epilogue(self):
-        def fn(base, wide, a, b, c):
-            y = torch.mm(a, b, out_dtype=torch.float32) if wide else a @ b
-            return (y.float() - base).to(a.dtype) @ c
-
-        # The first column is base + 1, halfway between base and base + 2.
-        # Reading the fp32 accumulator directly gives one instead of zero.
+    def test_product_feeds_its_epilogue_as_computed(self):
+        # The product base + 1 rounds to base in the dtype of a and b.
         for dtype, base in ((torch.bfloat16, 256), (torch.float16, 2048)):
             a = torch.zeros((64, 128), device=DEVICE, dtype=dtype)
             b = torch.zeros((128, 64), device=DEVICE, dtype=dtype)
             c = torch.zeros((64, 64), device=DEVICE, dtype=dtype)
-            a[:, 0] = base
-            a[:, 1] = 1
+            a[:, 0], a[:, 1] = base, 1
             b[:2, 0] = 1
             c[0, :] = 1
-            for wide in (False, True):
-                with self.subTest(dtype=dtype, wide=wide):
-                    self.compile(
-                        functools.partial(fn, base, wide),
-                        a,
-                        b,
-                        c,
-                        expected=torch.full_like(c, int(wide)),
-                        tol=0,
-                        backend="cute",
-                    )
+
+            def fn(a, b, c, base=base):
+                return ((a @ b).float() - base).to(a.dtype) @ c
+
+            with self.subTest(dtype=dtype):
+                expected = torch.ones_like(c)
+                self.compile(fn, a, b, c, expected=expected, tol=0, backend="cute")
 
     @needs_native_matmul
     def test_singleton_returned_operand(self):
@@ -3470,8 +3335,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         torch.testing.assert_close(wide, x.float().erf(), rtol=1e-6, atol=0)
         self.assertEqual(narrow, wide.half(), atol=0, rtol=0)
 
-    def test_fused_comparison_rounding(self):
-        self.check_fused_comparison_rounding("cute")
+    def test_implicit_values(self):
+        self.check_implicit_values("cute")
 
     @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
@@ -5443,8 +5308,8 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
     def test_emulated_unary_ops(self):
         self.check_emulated_unary_ops("triton")
 
-    def test_fused_comparison_rounding(self):
-        self.check_fused_comparison_rounding("triton")
+    def test_implicit_values(self):
+        self.check_implicit_values("triton")
 
     @skipIfRefEager("compile_config not supported in ref eager mode")
     def test_partials_sum(self):
