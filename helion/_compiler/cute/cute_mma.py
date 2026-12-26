@@ -2757,6 +2757,30 @@ def _tcgen05_tma_operand_is_aligned(
     return _tcgen05_tma_tensor_is_aligned(env, operand.source_fake)
 
 
+def _tcgen05_tma_pair_aligned(
+    env: CompileEnvironment,
+    lhs_operand: _MmaOperandInfo,
+    rhs_operand: _MmaOperandInfo,
+    prologue_match: OperandPrologueMatch | None = None,
+) -> bool:
+    """Check the base and outer strides of the tensors the producer reads.
+
+    A prologue checks its own source tensors. The grouped A producer
+    supplies its tile directly, without a descriptor for its result.
+    """
+    lhs_aligned = lhs_operand.grouped_a_prologue_root is not None or (
+        prologue_match.tensors_base_aligned(env)
+        if prologue_match is not None and prologue_match.side == "A"
+        else _tcgen05_tma_operand_is_aligned(env, lhs_operand)
+    )
+    rhs_aligned = (
+        prologue_match.tensors_base_aligned(env)
+        if prologue_match is not None and prologue_match.side == "B"
+        else _tcgen05_tma_operand_is_aligned(env, rhs_operand)
+    )
+    return lhs_aligned and rhs_aligned
+
+
 def _tcgen05_tma_tensor_is_aligned(
     env: CompileEnvironment, tensor: torch.Tensor
 ) -> bool:
@@ -17135,8 +17159,7 @@ def _tcgen05_batched_ab_tma(
         _tcgen05_tma_dtype(analysis.lhs.logical_fake.dtype)
         and analysis.lhs_tma_major_supported
         and analysis.rhs.matrix_major in ("row", "col")
-        and _tcgen05_tma_operand_is_aligned(env, analysis.lhs)
-        and _tcgen05_tma_operand_is_aligned(env, analysis.rhs)
+        and _tcgen05_tma_pair_aligned(env, analysis.lhs, analysis.rhs)
     )
 
 
@@ -18274,6 +18297,13 @@ def _tcgen05_fp32_lowering_blocked(
     """
     if not (
         lhs_operand.matrix_major == "row" and rhs_operand.matrix_major in ("row", "col")
+    ):
+        return True
+    # A shifted base or an unaligned row stride precludes TMA. The
+    # universal fallback reads the root lanes' indices and masks, so
+    # decide before removing the loops that define them.
+    if not _tcgen05_tma_pair_aligned(
+        CompileEnvironment.current(), lhs_operand, rhs_operand
     ):
         return True
     # Grouped/worklist/rank-3 forms are validated 16-bit/fp8 families only. A
@@ -20985,10 +21015,7 @@ def _tcgen05_padded_operand_planned(
         if op.padded_extent is not None
     ):
         return False
-    if not (
-        _tcgen05_tma_operand_is_aligned(env, lhs)
-        and _tcgen05_tma_operand_is_aligned(env, rhs)
-    ):
+    if not _tcgen05_tma_pair_aligned(env, lhs, rhs):
         return False
     if (
         _choose_mma_impl(
@@ -22430,17 +22457,9 @@ def plan_tcgen05_pipeline(
     # without A's descriptor.
     prologue_match = analysis.prologue if analysis is not None else None
     tcgen05_cp_async_a_layout: Tcgen05CpAsyncALayout | None = None
-    lhs_aligned = lhs_operand.grouped_a_prologue_root is not None or (
-        prologue_match.tensors_base_aligned(env)
-        if prologue_match is not None and prologue_match.side == "A"
-        else _tcgen05_tma_operand_is_aligned(env, lhs_operand)
-    )
-    rhs_aligned = (
-        prologue_match.tensors_base_aligned(env)
-        if prologue_match is not None and prologue_match.side == "B"
-        else _tcgen05_tma_operand_is_aligned(env, rhs_operand)
-    )
-    if (tcgen05_use_tma_a or tcgen05_use_tma_b) and not (lhs_aligned and rhs_aligned):
+    if (tcgen05_use_tma_a or tcgen05_use_tma_b) and not _tcgen05_tma_pair_aligned(
+        env, lhs_operand, rhs_operand, prologue_match
+    ):
         if (
             (plain_gemm or batched_gemm)
             and _lhs_major == "col"

@@ -247,6 +247,27 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
             ]
         )
 
+    def test_tf32_tma_fallback_keeps_edge_lanes(self) -> None:
+        # A 33-column edge needs a mask. An unaligned row stride or a
+        # shifted first row of B prevents TMA, so the fallback still needs
+        # the lanes that define the mask.
+        x = torch.empty(65, 64, dtype=torch.float32)
+        out = torch.empty(65, 33, dtype=torch.float32)
+        with _gb300():
+            for stride, offset in ((33, 0), (36, 1), (36, 0)):
+                with self.subTest(stride=stride, offset=offset):
+                    y = torch.empty(64, stride, dtype=torch.float32)
+                    y = y[:, offset : offset + 33]
+                    bound = _gemm._bind_isolated((x, y, out))
+                    code = bound.to_code(bound.config_spec.default_config())
+                    if stride == 36 and offset == 0:
+                        self.assertIn("tcgen05.Field.ACCUMULATE", code)
+                    else:
+                        self.assertIn("MmaUniversalOp", code)
+                        for axis in (0, 1):
+                            self.assertIn(f"for lane_{axis} in ", code)
+                            self.assertIn(f"mask_{axis} = indices_{axis} <", code)
+
     def test_declined_tcgen05_fallback_preserves_reduction_launch_dims(self) -> None:
         """When a tcgen05-predicted config declines tcgen05 and falls back to
         universal lowering with a root reduction, the launcher must preserve
