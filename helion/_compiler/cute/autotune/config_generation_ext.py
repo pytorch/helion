@@ -251,6 +251,9 @@ class _LevelLaunch(NamedTuple):
     limits: list[int]
     # The launch axis each takes, or None.
     positions: list[int | None]
+    # The threads the planner counts for each: an axis past the launch's last
+    # runs on one, but keeps its count.
+    planned: list[int]
 
 
 def _plan_tile(
@@ -441,7 +444,7 @@ def _lay_out_path(
     the axes past its last (``axis_limit``) run on one thread.  A packed
     grid axis (``packed``) takes a launch axis on one thread per tile.  The
     reductions fit beside ``tile_threads``, the tiles of every path the
-    launch runs (``_pack_fits``), or beside this path's own.
+    launch runs (``_launch_fits``), or beside this path's own.
     """
     pack = 1 if packed is None else packed[1]
     plans = _plan_path(
@@ -478,8 +481,32 @@ def _lay_out_path(
                         if position < len(extent_limits):
                             limits[i] = extent_limits[position]
                     position += 1
-        launches.append(_LevelLaunch(path_level.axes, launched, limits, positions))
+        launches.append(
+            _LevelLaunch(path_level.axes, launched, limits, positions, threads)
+        )
     return launches
+
+
+def _axis_threads(launch: _LevelLaunch) -> dict[int, int]:
+    """The threads on each launch axis that the level takes."""
+    on_axis: dict[int, int] = {}
+    for threads, position in zip(launch.threads, launch.positions, strict=True):
+        if position is not None:
+            on_axis[position] = on_axis.get(position, 1) * threads
+    return on_axis
+
+
+def _threads_fit(
+    launches: Sequence[_LevelLaunch], packed: tuple[int, int] | None
+) -> bool:
+    """Whether the threads of ``launches``, sharing each launch axis at the
+    widest, times the pack fit in a block."""
+    extents: dict[int, int] = {}
+    for launch in launches:
+        for position, threads in _axis_threads(launch).items():
+            extents[position] = max(extents.get(position, 1), threads)
+    pack = 1 if packed is None else packed[1]
+    return pack * math.prod(extents.values()) <= MAX_THREADS_PER_BLOCK
 
 
 def _axis_limit(backend: Backend) -> int:
@@ -1381,6 +1408,14 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
     def shrink_for_threads(
         self, flat_config: FlatConfig, max_elements_per_thread: int
     ) -> None:
+        """Bound the elements per thread of a random or mutated config
+        (``_shrink_tile``) and close the thread counts that it draws open."""
+        self._shrink_tile(flat_config, max_elements_per_thread)
+        self._repair_thread_layouts(flat_config, drawn=True)
+
+    def _shrink_tile(
+        self, flat_config: FlatConfig, max_elements_per_thread: int
+    ) -> None:
         """Halve a tile's block sizes until each thread walks at most
         ``max_elements_per_thread`` of its elements: the tile's elements over
         the threads it runs on with its loop path laid out on the launch
@@ -1758,13 +1793,15 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
     def _normalized(self, flat_config: FlatConfig) -> tuple[Config | None, FlatConfig]:
         """The config ``unflatten`` makes of ``flat_config`` (repaired and
         normalized) and its flat form, or only the repaired copy when
-        normalization rejects it."""
+        normalization rejects it. The thread counts are closed as those of a
+        draw (``shrink_for_threads``)."""
+        closed = _copy_config_structure(flat_config)
+        self._repair_thread_layouts(closed, drawn=True)
         try:
-            counted, config = self.generation.canonicalize_flat(flat_config)
+            counted, config = self.generation.canonicalize_flat(closed)
         except InvalidConfig:
-            repaired = copy.deepcopy(flat_config)
-            self.repair_flat_config(repaired)
-            return None, repaired
+            self.repair_flat_config(closed)
+            return None, closed
         return config, counted
 
     def _repair_packet_prefetch(self, flat_config: FlatConfig) -> None:
@@ -1903,8 +1940,18 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         # Last: it reads the vector widths the other repairs leave.
         self._repair_store_policy(flat_config)
 
-    def _repair_thread_layouts(self, flat_config: FlatConfig) -> None:
-        """Keep CuTe launch-thread choices compatible with tuned block sizes."""
+    def _repair_thread_layouts(
+        self, flat_config: FlatConfig, *, drawn: bool = False
+    ) -> None:
+        """Keep CuTe launch-thread choices compatible with tuned block sizes.
+
+        A row stands for a config, and the planner fits the counts that a
+        config leaves open (0). Blocks of 16 x 16 x 16 launch ``block=(8, 8,
+        16)``, or ``block=(16, 16, 1)`` where the last one is a loop inside
+        the tile: it runs on one thread. Both would be [8, 8, 0] below, where
+        each element gets a thread and the counts halve until 1,024 are left,
+        so the second row would be another kernel. The counts that a search
+        draws are closed that way all the same (``drawn``)."""
         slots = self._threads
         if not slots.num_thread_block_pairs:
             return
@@ -1921,6 +1968,14 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                 continue
             flat_config[num_threads_idx] = fit_thread_count(num_threads, block_size)
         self._repair_collective_thread_layouts(flat_config)
+
+        config_spec = self.generation.config_spec
+        tile_loops = config_spec.cute_tile_loop_paths and not config_spec.matmul_facts
+        if tile_loops and not drawn:
+            kept = [*flat_config]
+            if self._keeps_threads(kept, self._fit_tiles_per_block(kept)):
+                flat_config[:] = kept
+                return
 
         for flatten_idx, block_ids in slots.flatten_loop_groups:
             if flat_config[flatten_idx] is not True:
@@ -1970,8 +2025,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                 )
                 thread_product = (thread_product // resolved_threads) * next_threads
 
-        config_spec = self.generation.config_spec
-        if config_spec.cute_tile_loop_paths and not config_spec.matmul_facts:
+        if tile_loops:
             self._repair_tile_loop_threads(flat_config)
             return
 
@@ -2084,21 +2138,21 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                 threads // 2
             )
 
-    def _fit_tiles_per_block(self, flat_config: FlatConfig) -> None:
+    def _fit_tiles_per_block(self, flat_config: FlatConfig) -> tuple[int, int] | None:
         """Pack only as many grid tiles into a CTA (``cute_tiles_per_block``)
         as fit in one block beside the threads each tile launches.
 
         Every packed tile runs on threads of its own, so the pack halves
         until the tiles' threads times the pack fit in one block
-        (``_pack_fits``); the tiles keep the layout they were drawn with,
+        (``_launch_fits``); the tiles keep the layout they were drawn with,
         since packing serves tiles too small to fill a CTA.  A pack that
         packs no grid axis (``tile_packing.packed_grid_block``) is left to
         normalization.  Kernels with matmul facts get no
         ``cute_tiles_per_block`` (``search_surface``), so their thread repair
-        has no pack to fit."""
+        has no pack to fit.  Returns the pack that is left, if any."""
         layout = self.generation._key_to_flat_indices
         if "cute_tiles_per_block" not in layout:
-            return
+            return None
         values: dict[str, object] = {}
         for key in (
             "cute_tiles_per_block",
@@ -2116,29 +2170,60 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         config_spec = self.generation.config_spec
         packed = packed_grid_block(config_spec, values)
         if packed is None:
-            return
+            return None
         drawn = packed[1]
-        while packed is not None and not self._pack_fits(flat_config, packed):
+        while packed is not None and not self._launch_fits(flat_config, packed):
             values["cute_tiles_per_block"] = packed[1] // 2
             packed = packed_grid_block(config_spec, values)
         fitted = 1 if packed is None else packed[1]
         if fitted != drawn:
             ((index,), _) = layout["cute_tiles_per_block"]
             flat_config[index] = fitted
+        return packed
 
-    def _pack_fits(self, flat_config: FlatConfig, packed: tuple[int, int]) -> bool:
-        """Whether the grid tiles ``packed`` (``(block_id, tiles_per_block)``)
-        packs into a CTA fit in one block: with every loop path laid out on
-        the launch as the planner lays it out (``_lay_out_path``), sibling
-        paths sharing its axes at the widest of each, the threads of each
-        packed tile times the pack fit in a block.  The reductions count by
+    def _keeps_threads(
+        self, flat_config: FlatConfig, packed: tuple[int, int] | None
+    ) -> bool:
+        """Whether the planner launches the thread counts of ``flat_config``
+        as they are, with the grid tiles ``packed`` packs into a CTA.  Beside
+        ``_launch_fits``, it refuses a tile whose counts multiply to more than
+        a block with those of the axes past the launch's last, and a count
+        past what its launch axis takes (64 on CUDA's z)."""
+        launches = self._launches(flat_config, packed)
+        for launch in launches:
+            if math.prod(launch.planned) > MAX_THREADS_PER_BLOCK:
+                return False
+            on_axis = _axis_threads(launch)
+            for limit, position in zip(launch.limits, launch.positions, strict=True):
+                if position is not None and 0 < limit < on_axis[position]:
+                    return False
+        return _threads_fit(launches, packed)
+
+    def _launch_fits(
+        self, flat_config: FlatConfig, packed: tuple[int, int] | None
+    ) -> bool:
+        """Whether the launch fits in one block, with the grid tiles
+        ``packed`` (``(block_id, tiles_per_block)``) packs into a CTA: with
+        every loop path laid out on the launch as the planner lays it out
+        (``_lay_out_path``), sibling paths sharing its axes at the widest of
+        each, the threads of a tile times the pack.  The reductions count by
         their extents: the repair has no normalized config to read their
         loops from.  An explicit count past what its launch axis takes (64 on
         CUDA's z) is the shrink's to cut (``shrink_for_threads``)."""
+        return _threads_fit(self._launches(flat_config, packed), packed)
+
+    def _launches(
+        self, flat_config: FlatConfig, packed: tuple[int, int] | None
+    ) -> list[_LevelLaunch]:
+        """The levels of every loop path on the launch, as ``_launch_fits``
+        counts them."""
         config_spec = self.generation.config_spec
         paths_axes = [
             self._path_axes(
-                flat_config, path, config_spec.cute_tile_fixed_block_sizes, packed[0]
+                flat_config,
+                path,
+                config_spec.cute_tile_fixed_block_sizes,
+                None if packed is None else packed[0],
             )
             for path in config_spec.cute_tile_loop_paths
         ]
@@ -2159,10 +2244,11 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                 fillvalue=1,
             )
         )
-        extents: dict[int, int] = {}
-        for path, path_axes in zip(
-            config_spec.cute_tile_loop_paths, paths_axes, strict=True
-        ):
+        return [
+            launch
+            for path, path_axes in zip(
+                config_spec.cute_tile_loop_paths, paths_axes, strict=True
+            )
             for launch in self._lay_out(
                 flat_config,
                 None,
@@ -2171,18 +2257,8 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                 packed=packed,
                 budget=budget,
                 tile_threads=tile_threads,
-            ):
-                level_extents: dict[int, int] = {}
-                for threads, position in zip(
-                    launch.threads, launch.positions, strict=True
-                ):
-                    if position is not None:
-                        level_extents[position] = (
-                            level_extents.get(position, 1) * threads
-                        )
-                for position, threads in level_extents.items():
-                    extents[position] = max(extents.get(position, 1), threads)
-        return packed[1] * math.prod(extents.values()) <= MAX_THREADS_PER_BLOCK
+            )
+        ]
 
     # -- flash structural coverage ---------------------------------------------
 

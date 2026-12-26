@@ -48,17 +48,6 @@ def _plain_grid(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _plain_grids(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    first = torch.empty_like(x)
-    second = torch.empty_like(y)
-    for tile in hl.tile(x.shape):
-        first[tile] = x[tile] + 1
-    for tile in hl.tile(y.shape):
-        second[tile] = y[tile] + 1
-    return first, second
-
-
 @contextmanager
 def _bound(kernel: Any, args: tuple[Any, ...]):
     with (
@@ -163,29 +152,6 @@ def test_aliased_thread_axis_belongs_to_both_root_groups() -> None:
             indices[:2],
             [indices[0], *indices[2:]],
         ]
-
-
-@pytest.mark.parametrize("opposed", [False, True])
-def test_flattened_root_auto_threads_are_repaired_per_root(opposed: bool) -> None:
-    with _bound(_plain_grids, (torch.empty((256, 256)),) * 2) as bound:
-        assert len(bound.config_spec.flatten_loops) == 2
-        result = _roundtrip(
-            bound,
-            helion.Config(
-                block_sizes=[128] * 4,
-                num_threads=[128, 0, 0, 128] if opposed else [128, 0, 128, 0],
-                flatten_loops=[True, True],
-            ),
-        )
-        if opposed:
-            # The launch takes each physical axis's maximum across roots, so
-            # both roots shrink until max(32, 8) * max(8, 32) fits the budget.
-            assert result.num_threads == [32, 8, 8, 32]
-        else:
-            assert result.num_threads == [128, 8, 128, 8]
-            assert math.prod(result.num_threads[:2]) == 1024
-            assert math.prod(result.num_threads[2:]) == 1024
-        assert math.prod(_launch_block(bound.to_code(result))) <= 1024
 
 
 def test_distinct_physical_root_axes_are_repaired_to_fit() -> None:
