@@ -27,17 +27,18 @@ from torch.fx import Node
 from ...language import _tracing_ops
 from ...language import memory_ops
 from ...language import tile_ops
+from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..device_ir import control_flow_parent_entries
 from ..inductor_lowering import ReductionLowering
+from ..matmul_utils import matmul_contraction_block_ids
 from .matmul_utils import SHAPE_QUERY_TARGETS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from ..compile_environment import CompileEnvironment
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
 
@@ -49,6 +50,22 @@ def reduced_block_ids(codegen: GenerateAST) -> set[int]:
         for graph in codegen.codegen_graphs
         for node in graph.graph.nodes
         if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    }
+
+
+def combined_block_ids(codegen: GenerateAST) -> set[int]:
+    """The blocks that the kernel reduces, scans or contracts, by canonical id.
+    A full slice over any other one is a row that it only copies or fills."""
+    env = CompileEnvironment.current()
+    spec = env.config_spec
+    return {
+        env.canonical_block_id(block_id)
+        for block_id in (
+            *reduced_block_ids(codegen),
+            *spec.cute_user_reduce_block_ids,
+            *spec.cute_scanned_block_ids,
+            *matmul_contraction_block_ids(),
+        )
     }
 
 

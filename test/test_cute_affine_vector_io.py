@@ -668,6 +668,36 @@ def test_reassigned_induction_variable_loses_alignment_fact(replacement: str) ->
     assert after["vector_stores"] == 0
 
 
+@pytest.mark.parametrize("where", ["address", "mask", "bound"])
+def test_names_that_grow_too_large_are_not_proven(where: str) -> None:
+    # Each definition is small enough to be spelled out, and what reads the last
+    # one twice is not.
+    doublings = [f"q{index + 1} = q{index} + q{index}" for index in range(10)]
+    if where == "bound":
+        source = _SOURCE.replace(
+            "    for tile_offset_1 in range(0, cutlass.Int32(length), 16):",
+            "\n".join(f"    {line}" for line in ["q0 = start", *doublings])
+            + "\n    for tile_offset_1 in"
+            " range(q10 - q10, cutlass.Int32(length), 16):",
+        )
+    else:
+        source = _SOURCE.replace(
+            "                mask_1 =",
+            "\n".join(f"                {q}" for q in ["q0 = vec_lane_1", *doublings])
+            + "\n                mask_1 =",
+        )
+        old, new = {
+            "address": ("cutlass.Int32(address)", "cutlass.Int32(address + q10 - q10)"),
+            "mask": ("if mask_1 else", "if mask_1 and q10 - q10 < 1 else"),
+        }[where]
+        source = source.replace(old, new)
+    assert source != _SOURCE
+    tree, changed = _rewrite(source)
+    # The packets test their addresses, wherever the tile's loop starts.
+    assert changed == (where == "bound")
+    assert _execute(tree, 0, 30)[0] == _execute(ast.parse(source), 0, 30)[0]
+
+
 def test_loop_carried_offset_does_not_reuse_outer_definition() -> None:
     source = (
         _SOURCE.replace(

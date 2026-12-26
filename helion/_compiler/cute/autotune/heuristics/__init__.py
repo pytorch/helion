@@ -1331,6 +1331,28 @@ def register_guarded_lanes_coverage(env: CompileEnvironment) -> None:
     )
 
 
+def register_indexed_packets_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_indexed_packets`` on the first compiler seeds that have
+    vector lanes.
+
+    The knob is off by default, so every seed renders as before.  It acts on
+    kernels with vector lanes, and a load becomes a packet only where its
+    index and mask are proven one's at the seed's widths: a witness that
+    renders its carrier's code is a source alias, which the search drops
+    ahead of the timing.  Not offered to a kernel without such a load
+    (``cute_flat_fields``), where nothing is registered.
+    """
+    key = "cute_indexed_packets"
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.indexed_packets",
+        carries=lambda seed: (
+            seed.config.get(key) is not True and _has_vector_lanes(seed)
+        ),
+    )
+
+
 def register_predicated_element_loads_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_predicated_element_loads``: by the compiler seeds that
     set it, or else on the first seeds that do not.
@@ -1702,6 +1724,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_defer_tile_reduce_coverage(env)
     register_tail_peel_coverage(env)
     register_guarded_lanes_coverage(env)
+    register_indexed_packets_coverage(env)
     register_predicated_element_loads_coverage(env)
     register_early_sweep_loads_coverage(env)
     register_cached_gathers_coverage(env)

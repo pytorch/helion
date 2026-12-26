@@ -204,6 +204,7 @@ class Config(Mapping[str, object]):
         cute_uniform_lane_compares: bool | None = None,
         cute_tail_peel: bool | None = None,
         cute_guarded_lanes: bool | None = None,
+        cute_indexed_packets: bool | None = None,
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
         cute_early_sweep_loads: bool | None = None,
@@ -599,6 +600,24 @@ class Config(Mapping[str, object]):
                 half-precision instructions.  Off by default;
                 offered to the autotuner on kernels without a matmul that
                 have a load through a computed or gathered coordinate or
+                with an ``extra_mask``, and elsewhere rejected (an explicit
+                False is dropped).
+            cute_indexed_packets: Load a packet instead of single elements
+                wherever the lowered index is proven to step by one over a
+                vector's lanes from a multiple of its width, whatever the
+                index is made of: a transposed row
+                (``x[64 * (r // 32) + r % 32]``), a row at a loaded base
+                (``x[1024 * idx[tile_y][:, None] + r]``, also where a
+                negative ``idx`` wraps), and a part of a cat, whose mask
+                (``r < 4096``, ``r // 256 < 16``) is one value for the
+                packet.  Rolled and persistent rows and tiles alike; a rolled
+                packet under such a mask loads predicated with
+                ``cute_guarded_lanes``.  The same elements are read, so every
+                value is unchanged.  A packet that is mostly masked off (one
+                small part of a wide cat) can cost more than the elements it
+                replaces, which the branch around each of them skips.  Off by
+                default; offered to the autotuner on kernels without a matmul
+                that have a load through a computed or gathered coordinate or
                 with an ``extra_mask``, and elsewhere rejected (an explicit
                 False is dropped).
             cute_fmnmx_extrema: Lower an fp32 ``torch.maximum`` /
@@ -1379,6 +1398,7 @@ class Config(Mapping[str, object]):
             "cute_uniform_lane_compares": cute_uniform_lane_compares,
             "cute_tail_peel": cute_tail_peel,
             "cute_guarded_lanes": cute_guarded_lanes,
+            "cute_indexed_packets": cute_indexed_packets,
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
             "cute_early_sweep_loads": cute_early_sweep_loads,

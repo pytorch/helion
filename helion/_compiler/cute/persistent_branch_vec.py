@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from contextlib import suppress
 import dataclasses
 from functools import cache
 from functools import partial
@@ -29,6 +30,9 @@ from ..ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import binding_names
 from ._ast_pass_utils import COMPARISON_CALLS
+from ._ast_pass_utils import BoundedExpansion
+from ._ast_pass_utils import ExpansionTooLarge
+from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_written
@@ -38,6 +42,7 @@ from ._ast_pass_utils import replace_call
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
+from .chunk_lanes import LaneChunk
 from .chunk_lanes import chunk_uniform_compare
 from .emitters.lane_packets import _CUTE_BYTE_PACK_TYPE
 from .emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
@@ -178,24 +183,10 @@ def _freeze_definition(
 ) -> ast.expr | None:
     """Inline known values so a definition keeps assignment-time semantics."""
 
-    class _TooLarge(Exception):
-        pass
-
-    class _FreezeNames(ast.NodeTransformer):
+    class _FreezeNames(BoundedExpansion):
         def __init__(self) -> None:
             super().__init__()
             self.expanding: set[str] = set()
-            self.remaining = 4096
-
-        def visit(self, node: ast.AST) -> ast.AST | list[ast.stmt] | None:
-            # Repeated scalar arithmetic can encode an exponentially large
-            # expression DAG. Callers must decline the entire proof when this
-            # budget is exceeded: omitting a definition could hide its lane
-            # dependence and make an aliased address appear injective.
-            self.remaining -= 1
-            if self.remaining < 0:
-                raise _TooLarge
-            return super().visit(node)
 
         def visit_Name(self, node: ast.Name) -> ast.AST:
             if not isinstance(node.ctx, ast.Load) or node.id in self.expanding:
@@ -211,7 +202,7 @@ def _freeze_definition(
 
     try:
         result = _FreezeNames().visit(_clone_expr(node))
-    except _TooLarge:
+    except ExpansionTooLarge:
         return None
     assert isinstance(result, ast.expr)
     return result
@@ -357,7 +348,10 @@ def _plain_arithmetic(node: ast.expr) -> bool:
 
 
 def _dominating_definitions(
-    preceding: list[ast.stmt], loop: ast.For, rename_groups: Mapping[str, str]
+    preceding: list[ast.stmt],
+    loop: ast.For,
+    rename_groups: Mapping[str, str],
+    whole: bool = False,
 ) -> dict[str, ast.expr]:
     """The definitions of the names ``loop`` reads that the split emitted in
     the tail before it: the statements of ``preceding``, the earlier ones of
@@ -373,19 +367,35 @@ def _dominating_definitions(
     (``rename_groups``: a write of any name of a phi group ends a definition
     reading another), and only plain arithmetic (``_plain_arithmetic``) that
     does not read the name it assigns is recorded (``n = n * 8`` leaves
-    ``n``'s value unspelled)."""
-    tail: list[ast.stmt] = []
-    for index in range(len(preceding) - 1, -1, -1):
-        if any(
-            isinstance(node, ast.For)
-            and isinstance(node.target, ast.Name)
-            and _SYNTHETIC_LANE_RE.fullmatch(node.target.id)
-            for node in ast.walk(preceding[index])
-        ):
-            tail = preceding[index + 1 :]
-            break
-    else:
-        return {}
+    ``n``'s value unspelled).
+
+    With ``whole``, all of ``preceding`` is read, for a list's first lane loop
+    too.  With register reloads a row's one loading loop is the first, and the
+    constants its index and mask read stand in front of it::
+
+        v_0 = 256
+        c = cutlass.Int64(16)
+        for synthetic_lane_1 in cutlass.range_constexpr(16):
+            v_1 = (indices_1 - 0) // v_0
+            v_6 = operator.lt(cutlass.Int64(v_1), c)
+
+    ``v_6`` is one value for the chunk only where ``v_0`` is known to be a
+    multiple of its width."""
+    tail = preceding
+    if not whole:
+        lane_loops = [
+            index
+            for index, statement in enumerate(preceding)
+            if any(
+                isinstance(node, ast.For)
+                and isinstance(node.target, ast.Name)
+                and _SYNTHETIC_LANE_RE.fullmatch(node.target.id)
+                for node in ast.walk(statement)
+            )
+        ]
+        if not lane_loops:
+            return {}
+        tail = preceding[lane_loops[-1] + 1 :]
     statements = [
         rename_names(cast("ast.stmt", clone_ast(statement)), rename_groups)
         for statement in [*tail, loop]
@@ -1434,7 +1444,7 @@ def _store_accesses_are_iteration_independent(
     )
 
 
-class _ExpandLocalAliases(ast.NodeTransformer):
+class _ExpandLocalAliases(BoundedExpansion):
     def __init__(
         self,
         definitions: dict[str, ast.expr],
@@ -1482,6 +1492,20 @@ def _and_terms(node: ast.expr) -> list[ast.expr]:
     return [node]
 
 
+def _as_compare(term: ast.expr | None) -> ast.expr | None:
+    """``operator.lt(r, 512)``, how a user's mask spells a comparison, as
+    ``r < 512``."""
+    if (
+        isinstance(term, ast.Call)
+        and len(term.args) == 2
+        and not term.keywords
+        and (op := COMPARISON_CALLS.get(call_path_str(term.func) or "")) is not None
+    ):
+        left, right = term.args
+        return ast.Compare(left=left, ops=[op()], comparators=[right])
+    return term
+
+
 def _uniform_guard(
     mask: ast.expr | None,
     definitions: dict[str, ast.expr],
@@ -1490,15 +1514,15 @@ def _uniform_guard(
     local_writes: set[str],
     canonical: Callable[[str], str],
     first_lane: int = 0,
-    chunk_index: str | None = None,
+    chunk: LaneChunk | None = None,
 ) -> tuple[bool, ast.expr | None]:
     """Whether ``mask`` admits the fragment of ``width`` lanes starting at
     ``first_lane`` as a whole, and the guard that decides it outside the
     loop (None when every lane is live).  ``local_writes`` holds canonical
     names (``canonical``).
 
-    ``chunk_index`` names the lane's index in a lane loop of V-aligned chunks
-    of ``width`` lanes (an unrolled masked row's).  There the guard holds
+    ``chunk`` is the V-aligned chunk of ``width`` lanes that a lane loop of
+    packets walks (an unrolled masked row's).  There the guard holds
     exactly when every lane of the fragment is live and fails exactly when
     none is: each lane-dependent term must be one value for the whole chunk,
     as its two endpoints spell the same expression (``lane // V * stride``)
@@ -1511,14 +1535,14 @@ def _uniform_guard(
     terms = _and_terms(expanded)
     # The same terms with the chunk's index left unexpanded.
     index_terms: list[ast.expr | None] = [None] * len(terms)
-    if chunk_index is not None:
+    if chunk is not None:
         partial = _and_terms(
             _expand(
                 mask,
                 {
                     name: value
                     for name, value in definitions.items()
-                    if name != chunk_index
+                    if name != chunk.index
                 },
                 lane_var,
             )
@@ -1530,6 +1554,8 @@ def _uniform_guard(
     for term, index_term in zip(terms, index_terms, strict=True):
         reads = set(ReadWrites.from_ast(term).reads)
         if lane_var in reads:
+            if chunk is not None and chunk.indexed:
+                term, index_term = _as_compare(term), _as_compare(index_term)
             if not isinstance(term, ast.Compare):
                 return False, None
             # Prove the complete contiguous fragment is live by checking both
@@ -1545,12 +1571,14 @@ def _uniform_guard(
                 ast.Constant(value=first_lane + width - 1),
             )
             endpoints: tuple[ast.expr, ...] = (first, last)
-            if chunk_index is not None:
+            if chunk is not None:
                 if ast.dump(
                     _fold_int_constants(first), include_attributes=False
                 ) == ast.dump(_fold_int_constants(last), include_attributes=False) or (
                     isinstance(index_term, ast.Compare)
-                    and chunk_uniform_compare(index_term, chunk_index, width)
+                    # The proof knows a lane by the chunk's index alone.
+                    and lane_var not in names_read(index_term)
+                    and chunk_uniform_compare(index_term, chunk)
                 ):
                     endpoints = (first,)
                 else:
@@ -1711,7 +1739,7 @@ def _chunk_guards_and_bases(
     local_writes: set[str],
     canonical: Callable[[str], str],
     guarded_bases: bool,
-    chunk_index: str | None = None,
+    lanes: LaneChunk | None = None,
 ) -> tuple[list[ast.expr | None], list[ast.expr | None]]:
     """Each chunk's packet guard and base pointer, decided at its first lane
     (``chunk * width``): its packet of ``width`` lanes is live as a whole
@@ -1721,7 +1749,8 @@ def _chunk_guards_and_bases(
     packet); otherwise it is formed unguarded (a store's flush tests the
     guard itself).  Each chunk substitutes its first lane into
     ``lane // V * stride + lane % V``; with more than one chunk, the literal
-    arithmetic of every chunk's guard and base is folded."""
+    arithmetic of every chunk's guard and base is folded.  Raises
+    ``ExpansionTooLarge``."""
     guards: list[ast.expr | None] = []
     bases: list[ast.expr | None] = []
     for chunk in range(chunks):
@@ -1735,7 +1764,7 @@ def _chunk_guards_and_bases(
                 local_writes,
                 canonical,
                 first_lane=first_lane,
-                chunk_index=chunk_index,
+                chunk=lanes,
             )
             if isinstance(mask, (ast.expr, type(None)))
             else (False, None)
@@ -1820,8 +1849,9 @@ class _HoistedPacket:
     loop that loads the same packet."""
 
     name: str
-    # Tensors the packet reads (None: unresolved) and the names that its
-    # address and its guard read.
+    # Tensors the packet reads (None: unresolved) and names its address and its
+    # guard read, as they stand and as its key spells them: a write to ``k``
+    # ends the packet at ``a`` where ``a = 8 * k``.
     roots: frozenset[str] | None
     names: frozenset[str]
     # Whether one of them reads an element of a name (``offs[0]``; a layout's
@@ -1839,6 +1869,9 @@ class _BranchLocalPersistentVectorizer:
         rename_groups: Mapping[str, str] | None = None,
         chunked_lanes: Mapping[str, int] | None = None,
         predicated_lanes: Mapping[str, str] | None = None,
+        integers: frozenset[str] = frozenset(),
+        integer_tensors: frozenset[str] = frozenset(),
+        indexed_lanes: frozenset[str] = frozenset(),
     ) -> None:
         self.name_counts = Counter(
             node.id
@@ -1859,6 +1892,9 @@ class _BranchLocalPersistentVectorizer:
         # Lane loops whose guarded packets load predicated, by lane variable:
         # the lane's index (``vectorize_branch_local_persistent_fragments``).
         self.predicated_lanes = dict(predicated_lanes or {})
+        self.integers = integers
+        self.integer_tensors = integer_tensors
+        self.indexed_lanes = indexed_lanes
         # Packets hoisted earlier in the statement list being transformed,
         # by (block, width, dtype, address): the consume loop of a split
         # persistent reduction reads the packet its accumulate loop loaded.
@@ -2196,16 +2232,36 @@ class _BranchLocalPersistentVectorizer:
                 local_writes=all_local_writes,
                 canonical=self._canonical,
                 guarded_bases=guarded,
-                chunk_index=self.predicated_lanes.get(lane_var),
+                lanes=None
+                if (index := self.predicated_lanes.get(lane_var)) is None
+                else LaneChunk(
+                    index,
+                    width,
+                    integers=self.integers,
+                    integer_tensors=self.integer_tensors,
+                    indexed=lane_var in self.indexed_lanes,
+                ),
             )
-            result = decide(definitions=definitions)
-            if (
-                all(base is not None for base in result[1])
-                or lane_var not in self.predicated_lanes
-                or not outer_definitions()
-            ):
-                return result
-            return decide(definitions={**outer_definitions(), **definitions})
+            try:
+                result = decide(definitions=definitions)
+                if (
+                    all(base is not None for base in result[1])
+                    or lane_var not in self.predicated_lanes
+                    or not outer_definitions()
+                ):
+                    return result
+                return decide(definitions={**outer_definitions(), **definitions})
+            except ExpansionTooLarge:
+                return [None] * chunks, [None] * chunks
+
+        def spelled(address: ast.expr) -> ast.expr:
+            # The last sweep of a masked row spells an address through the
+            # names assigned before it (``n * 1048576``) that an earlier one
+            # computes in its lanes: one packet serves both.
+            if lane_var in self.indexed_lanes:
+                with suppress(ExpansionTooLarge):
+                    return _expand(address, outer_definitions(), lane_var)
+            return address
 
         before: list[ast.stmt] = []
         after: list[ast.stmt] = []
@@ -2300,14 +2356,15 @@ class _BranchLocalPersistentVectorizer:
                             assert base is not None
                             if not predicated:
                                 guard = None
+                            read = [base] if guard is None else [base, guard]
+                            spelling = [spelled(part) for part in read]
                             key = (
                                 block_id,
                                 marker_width,
                                 dtype,
-                                ast.unparse(base)
-                                if guard is None
-                                else f"{ast.unparse(base)} if {ast.unparse(guard)}",
+                                " if ".join(map(ast.unparse, spelling)),
                             )
+                            read += spelling
                             hoisted = self.hoisted.get(key)
                             if hoisted is not None:
                                 # Nothing since the earlier loop's packet was
@@ -2365,20 +2422,19 @@ class _BranchLocalPersistentVectorizer:
                             #     for synthetic_lane_1 in ...: ...
                             #     keep = operator.ge(indices_0, 2)
                             #     for synthetic_lane_1 in ...: ...
-                            reads = [base] if guard is None else [base, guard]
                             self.hoisted[key] = _HoistedPacket(
                                 vec_name,
                                 self._pointer_roots(base),
                                 frozenset(
                                     self._canonical(name)
-                                    for read in reads
-                                    for name in names_read(read)
+                                    for part in read
+                                    for name in names_read(part)
                                 ),
                                 any(
                                     isinstance(node, ast.Subscript)
                                     and isinstance(node.value, ast.Name)
-                                    for read in reads
-                                    for node in ast.walk(read)
+                                    for part in read
+                                    for node in ast.walk(part)
                                 ),
                             )
                         packet, element_index = (
@@ -2714,6 +2770,7 @@ class _BranchLocalPersistentVectorizer:
                             body[:position],
                             stmt,
                             self.rename_groups,
+                            stmt.target.id in self.indexed_lanes,
                         ),
                     )
                     result.extend(before)
@@ -2751,6 +2808,9 @@ def vectorize_branch_local_persistent_fragments(
     rename_groups: Mapping[str, str] | None = None,
     chunked_lanes: Mapping[str, int] | None = None,
     predicated_lanes: Mapping[str, str] | None = None,
+    integers: frozenset[str] = frozenset(),
+    integer_tensors: frozenset[str] = frozenset(),
+    indexed_lanes: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Vectorize marked exact fragments and erase every unhandled marker.
 
@@ -2761,10 +2821,13 @@ def vectorize_branch_local_persistent_fragments(
     variable -> V), which take one packet per V-wide chunk.  The packets of
     a guarded load in a lane loop of ``predicated_lanes`` (an unrolled
     masked row's or a vector row's, lane variable -> the lane's index) load
-    predicated, zeros
-    where the guard fails, instead of reading the tensor's first packet
-    there, and their guards test a comparison that is one value for the
-    chunk at its first lane (``_uniform_guard``)."""
+    predicated, zeros where the guard fails, instead of reading the tensor's
+    first packet there, and their guards test a comparison that is one value
+    for the chunk at its first lane (``_uniform_guard``), which reads the
+    names and the tensors of integers: ``integers``, ``integer_tensors``.
+    In the ``indexed_lanes`` among them (``cute_indexed_packets``) a guard may
+    compare two values that no lane changes and the sweeps share a packet whose
+    address they spell through different names."""
     if not any(
         isinstance(node, ast.Name) and node.id in (_LOAD_MARKER, _STORE_MARKER)
         for stmt in body
@@ -2782,6 +2845,9 @@ def vectorize_branch_local_persistent_fragments(
         rename_groups,
         chunked_lanes,
         predicated_lanes,
+        integers,
+        integer_tensors,
+        indexed_lanes,
     )
     transformed = vectorizer.transform_body(body)
     # Most kernels have no persistent-fragment load markers.  Avoid running an

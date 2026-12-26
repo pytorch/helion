@@ -29,7 +29,7 @@ def _merged_heads_sum(
     # The heads merge of a [16, 128, 64] attention output (4 images of 4
     # heads) beside its split sum over the 512 rows of 4 x 128 positions in
     # 16 chunks of 32: the copy reindexed onto the split's first kernel.
-    for tile_z, tile_y, tile_x in hl.tile([16, 4, 64]):
+    for tile_z, tile_y, tile_x in hl.tile([16, 4, partials.size(2)]):
         acc = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
         for tile_r in hl.tile(32):
             # helion.inductor's flat subscript, the column tile's index last.
@@ -68,22 +68,27 @@ def _scaled_lane_sum(
         partials[tile_z, tile_y, tile_x] = acc
 
 
-def _args(numel: int) -> tuple[torch.Tensor, ...]:
-    out = torch.empty_strided((16, 4, 32, 64), (8192, 64, 256, 1), dtype=torch.bfloat16)
-    return (torch.empty(numel, dtype=torch.bfloat16), out, torch.empty(16, 4, 64))
+def _args(numel: int, columns: int = 64) -> tuple[torch.Tensor, ...]:
+    out = torch.empty_strided(
+        (16, 4, 32, columns), (8192, 64, 256, 1), dtype=torch.bfloat16
+    )
+    partials = torch.empty(16, 4, columns)
+    return (torch.empty(numel, dtype=torch.bfloat16), out, partials)
 
 
-def test_a_gathered_split_column_sum_takes_the_packet_seed() -> None:
+@pytest.mark.parametrize("columns", [64, 48])
+def test_a_gathered_split_column_sum_takes_the_packet_seed(columns: int) -> None:
     with cpu_render_target(reduction_smem_budget_bytes=232448):
-        bound = cpu_bind(_merged_heads_sum, _args(131072))
+        bound = cpu_bind(_merged_heads_sum, _args(131072, columns))
         spec = bound.config_spec
         assert "cute_gathered_split_column" in spec.autotuner_heuristics
         (seed,) = CuteGatheredSplitColumnHeuristic.get_seed_configs(
             bound.env, bound.host_function.device_ir
         )
         # One split per CTA (below the search's floor of the split axis),
-        # the 64 columns as 8 threads of 8-element bf16 packets, 16 row
-        # threads over the split's 32 rows.
+        # a tile of 64 columns as 8 threads of 8-element bf16 packets, 16 row
+        # threads over the split's 32 rows.  A tile of 32 columns would want
+        # 64 row threads.
         seed = spec.normalized_config(seed)
         assert seed.config["block_sizes"] == [1, 1, 64, 32]
         assert seed.config["num_threads"] == [1, 1, 8, 16]
@@ -165,6 +170,53 @@ def test_a_seed_wider_than_the_sinks_packets_is_declined() -> None:
         )
         assert CuteGatheredSplitColumnHeuristic.get_seed_configs(env, device_ir) == []
     assert "cute_gathered_split_column" not in bound.config_spec.autotuner_heuristics
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _masked_split_sum(
+    x: torch.Tensor, keep: torch.Tensor, partials: torch.Tensor
+) -> None:
+    # 16 splits of 1024 rows of a [16384, 8, 16] tensor, whose rows lie 256
+    # elements apart, beside a mask of ``[16384, 8]`` rows that every column
+    # shares: ``keep``'s index has no term along ``tile_x``.
+    for tile_z, tile_y, tile_x in hl.tile([16, 8, 16]):
+        acc = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
+        for tile_r in hl.tile(1024):
+            z = tile_z.index.reshape([tile_z, 1, 1, 1])
+            y = tile_y.index.reshape([tile_y, 1, 1])
+            r = tile_r.index.reshape([tile_r, 1])
+            value = x[16 * y + 256 * r + 262144 * z + tile_x.index]
+            kept = keep[
+                tile_y.index.reshape([tile_y, 1])
+                + 8 * tile_r.index
+                + 8192 * tile_z.index.reshape([tile_z, 1, 1])
+            ].to(torch.float32)
+            acc = acc + torch.sum(value * kept.reshape([tile_z, tile_y, tile_r, 1]), -2)
+        partials[tile_z, tile_y, tile_x] = acc
+
+
+def test_columns_narrower_than_the_packet_seed_take_more_row_threads() -> None:
+    args = (
+        torch.empty(4194304),
+        torch.empty(131072, dtype=torch.bool),
+        torch.empty(16, 8, 16),
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_masked_split_sum, args)
+        seeds = CuteGatheredSplitColumnHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+        # The 16 columns are 4 packets of fp32, a thread each, over 64 row
+        # threads.
+        (seed,) = seeds
+        assert seed.config["block_sizes"] == [1, 1, 16, 256]
+        assert seed.config["num_threads"] == [1, 1, 4, 64]
+        assert seed.config["cute_defer_tile_reduce"] is True
+        code = bound.to_code(bound.config_spec.normalized_config(seed))
+    # The packets of ``x`` sink; the mask, the same for a packet's columns, is
+    # one load beside them, for each of the 4 rows of a thread.
+    assert "_vsink_vec" in code
+    assert code.count("keep.iterator") == 4
 
 
 def test_a_gather_without_a_unit_lane_takes_no_seed() -> None:

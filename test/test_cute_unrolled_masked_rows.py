@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 from itertools import starmap
 import logging
+import re
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
@@ -41,10 +42,14 @@ from helion._compiler.cute.autotune.search_surface import (
     cute_config_forms_unrolled_masked_row,
 )
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.cute.chunk_lanes import LaneChunk
 from helion._compiler.cute.chunk_lanes import chunk_constant
-from helion._compiler.cute.chunk_lanes import chunk_lane_form
 from helion._compiler.cute.chunk_lanes import chunk_uniform_compare
+from helion._compiler.cute.chunk_lanes import lane_form
 from helion._compiler.cute.chunk_lanes import reads_name
+from helion._compiler.cute.chunk_lanes import wraps_between_lanes
+from helion._compiler.cute.memory_ops import _cute_lane_uniform_compare
+from helion._compiler.cute.memory_ops import _CuteLaneIndexFacts
 from helion._compiler.cute.persistent_branch_vec import (
     vectorize_branch_local_persistent_fragments,
 )
@@ -888,6 +893,7 @@ def _vectorized(
     mask: str,
     renames: dict[str, str] | None = None,
     lane_body: Sequence[str] = (),
+    integers: frozenset[str] = frozenset({"k", "n"}),
 ) -> str:
     """An unrolled masked row's consume loop, two 8-element chunks per
     thread, after an earlier sweep and the ``tail``, as the branch-local
@@ -906,6 +912,7 @@ def _vectorized(
         chunked_lanes={"synthetic_lane_1": 8},
         predicated_lanes={"synthetic_lane_1": "idx"},
         rename_groups=renames or {},
+        integers=integers,
     )
     return "\n".join(map(ast.unparse, out))
 
@@ -926,6 +933,9 @@ def test_a_phi_write_in_the_tail_ends_the_definitions_reading_it() -> None:
     # the packets do not read ``k`` after the branch.
     address, mask = "(idx + addr)", "idx + addr < 4096"
     assert "k * 56 < 4096" in _vectorized(["addr = k * 56"], address, mask)
+    # A ``k`` that may be 0.5 proves nothing.
+    unknown = _vectorized(["addr = k * 56"], address, mask, integers=frozenset())
+    assert "_cute_load_v16b_if" not in unknown
     branch = ["addr = k * 56", "if c:\n    k_1 = k + 1"]
     assert "_cute_load_v16b_if" not in _vectorized(branch, address, mask, {"k_1": "k"})
 
@@ -1002,6 +1012,62 @@ def _assign_rows(values: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     for row in hl.tile(values.size(0)):
         out[row, :] = values[row, :]
     return out
+
+
+_SPELLED_SWEEP = """
+{name} = 8 * k
+for synthetic_lane_1 in cutlass.range_constexpr(8):
+    idx = base + synthetic_lane_1
+    v = _helion_persistent_branch_vec_load(
+        1, 8, "cutlass.BFloat16", "", x.iterator + {address}, {scalar})
+"""
+
+
+@pytest.mark.parametrize(
+    ("address", "mask"),
+    [("{name} + idx", None), ("idx", "idx < {name}")],
+    ids=["address", "mask"],
+)
+@pytest.mark.parametrize("between", ["k = k + 1", "pass"])
+def test_a_write_to_a_name_that_spells_a_packet_ends_it(
+    address: str, mask: str | None, between: str
+) -> None:
+    # Both sweeps spell the packet by ``8 * k``: they share it unless ``k``
+    # changes between them, though neither ``a`` nor ``b`` is written again.
+    body: list[ast.stmt] = []
+    for name in ("a", "b"):
+        at = address.format(name=name)
+        load = f"(x.iterator + {at}).load()"
+        if mask is not None:
+            load += f" if {mask.format(name=name)} else cutlass.BFloat16(0)"
+        source = _SPELLED_SWEEP.format(name=name, address=at, scalar=load)
+        body += [*ast.parse(source).body, *ast.parse(between).body]
+    out = vectorize_branch_local_persistent_fragments(
+        body,
+        predicated_lanes={"synthetic_lane_1": "idx"},
+        integers=frozenset({"k", "base"}),
+        indexed_lanes=frozenset({"synthetic_lane_1"}),
+    )
+    code = "\n".join(map(ast.unparse, out))
+    packets = re.findall(r"_persistent_branch_vec_\d+ = ", code)
+    assert len(packets) == (1 if between == "pass" else 2), code
+    assert ".load()" not in code
+
+
+@pytest.mark.parametrize("between", ["keep = not keep", "pass"])
+def test_a_write_to_a_packets_guard_ends_it(between: str) -> None:
+    # Without ``cute_indexed_packets`` too: the zeros of a packet that ``keep``
+    # masked off are not the elements of the next sweep.
+    load = "(x.iterator + idx).load() if keep else cutlass.BFloat16(0)"
+    sweep = _SPELLED_SWEEP.format(name="a", address="idx", scalar=load)
+    out = vectorize_branch_local_persistent_fragments(
+        ast.parse(f"{sweep}{between}{sweep}").body,
+        predicated_lanes={"synthetic_lane_1": "idx"},
+        integers=frozenset({"k", "base"}),
+    )
+    code = "\n".join(map(ast.unparse, out))
+    packets = re.findall(r"_persistent_branch_vec_\d+ = ", code)
+    assert len(packets) == (1 if between == "pass" else 2), code
 
 
 def test_short_pointwise_rows_use_only_the_live_packets() -> None:
@@ -1575,24 +1641,28 @@ def _expr(source: str) -> ast.expr:
     ("source", "form"),
     [
         # The lane's index negated, and a negated form that is none.
-        ("-i", (-1, 0)),
+        ("-i", (-1, 0, 8)),
         ("-(i * i)", None),
         # Any call but the integer casts and the Python remainder.
         ("abs(i)", None),
+        # A cast wraps where an aligned chunk begins, inside another one.
+        ("cutlass.Int32(i + 8)", (1, 0, 8)),
+        ("cutlass.Int32(i + 2147483641)", None),
+        ("8 * cutlass.Int32(i + n) - 7 * i", None),
         # A product of two lane-dependent factors, or by an unknown scale.
         ("i * i", None),
         ("i * n", None),
         # A product of known residues.
-        ("3 * 5", (0, 7)),
+        ("3 * 5", (0, 7, 8)),
         # A remainder of a chunk value by a multiple of the width keeps its
         # residue, by another divisor loses it; of a scaled index, no form.
-        ("_cute_python_mod(24, 16)", (0, 0)),
-        ("_cute_python_mod(24, 12)", (0, None)),
+        ("_cute_python_mod(24, 16)", (0, 0, 8)),
+        ("_cute_python_mod(24, 12)", (0, 0, 4)),
         ("_cute_python_mod(2 * i, 16)", None),
         # A quotient of the index by a multiple of the width is one value per
         # chunk; by another divisor, of a scaled index or by another operator
         # it is no form.
-        ("i // 16", (0, None)),
+        ("i // 16", (0, 0, 1)),
         ("i // 12", None),
         ("(2 * i) // 16", None),
         ("i << 1", None),
@@ -1603,6 +1673,9 @@ def _expr(source: str) -> ast.expr:
         "negated",
         "negated-none",
         "other-call",
+        "cast-aligned",
+        "cast-unaligned",
+        "cast-unknown",
         "two-varying",
         "unknown-scale",
         "known-residues",
@@ -1616,9 +1689,10 @@ def _expr(source: str) -> ast.expr:
         "cycle",
     ],
 )
-def test_chunk_lane_forms(source: str, form: tuple[int, int | None] | None) -> None:
+def test_chunk_lane_forms(source: str, form: tuple[int, int, int] | None) -> None:
     definitions = {"a": _expr("b + i"), "b": _expr("a")}
-    assert chunk_lane_form(_expr(source), "i", 8, definitions) == form
+    chunk = LaneChunk("i", 8, definitions, indexed=True)
+    assert lane_form(_expr(source), chunk) == form
 
 
 def test_chunk_constants_and_reads_stop_at_a_cycle() -> None:
@@ -1642,7 +1716,116 @@ def test_chunk_constants_and_reads_stop_at_a_cycle() -> None:
 def test_chunk_uniform_compares(source: str, uniform: bool) -> None:
     node = _expr(source)
     assert isinstance(node, ast.Compare)
-    assert chunk_uniform_compare(node, "i", 8) is uniform
+    assert chunk_uniform_compare(node, LaneChunk("i", 8)) is uniform
+
+
+# The sum wraps in the last lane, ahead of the 64-bit difference.
+_LATE_WRAP = "(i + 2147483641) - cutlass.Int64(i)"
+
+
+@pytest.mark.parametrize("call", ["abs", "cutlass.Int64", "cutlass.Uint64"])
+def test_a_call_does_not_hide_a_wrap_between_lanes(call: str) -> None:
+    # 2147483641 in lanes 0 to 6, and -2147483655 or what the call makes of it in
+    # lane 7.
+    node = _expr(f"{call}({_LATE_WRAP}) != 2147483641")
+    assert isinstance(node, ast.Compare)
+    assert not chunk_uniform_compare(node, LaneChunk("i", 8, indexed=True))
+    # One value where nothing wraps.
+    node = _expr(f"{call}((i + 8) - i) != 8")
+    assert isinstance(node, ast.Compare)
+    assert chunk_uniform_compare(node, LaneChunk("i", 8, indexed=True, high=1007))
+
+
+@pytest.mark.parametrize(
+    ("compare", "one_value"),
+    [
+        ("i - 8 < cutlass.Uint32(8 * n)", True),
+        ("i - 3 < cutlass.Uint32(8 * n + 5)", False),
+        # Nothing says that ``n`` is signed.
+        ("8 * n + 5 > i - 3", False),
+        ("i - 3 < 61", True),
+        ("cutlass.Uint64(i) - 3 < 61", False),
+    ],
+)
+def test_an_unsigned_side_makes_a_comparison_unsigned(
+    compare: str, one_value: bool
+) -> None:
+    # ``i - 3`` is -3 in the first lane: 2**32 - 3 beside an unsigned bound.
+    node = _expr(compare)
+    assert isinstance(node, ast.Compare)
+    lane = _CuteLaneIndexFacts(
+        "i",
+        "base",
+        "lane",
+        8,
+        True,
+        integer_vars=frozenset({"n"}),
+        indexed=True,
+        index_range=(0, 263),
+    )
+    assert (
+        _cute_lane_uniform_compare(
+            node.left, type(node.ops[0]), node.comparators[0], lane
+        )
+        is one_value
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "high", "wraps"),
+    [
+        # The index, and sums that step from a multiple of the width.
+        ("i", 2147483647, False),
+        ("i + 2147483640", 2147483647, False),
+        ("i + n", 2147483647, True),
+        # A literal off the grid: only a short loop keeps it in 32 bits.
+        ("i + 3", 1007, False),
+        ("i + 3", 2147483647, True),
+        ("i - 3", 2147483647, False),
+        ("i + 2147483641", 1007, True),
+        ("operator.add(i, 2147483641)", 1007, True),
+        ("3 * i", 1007, False),
+        ("3 * i", 2147483647, True),
+        # A 32-bit cast wraps an aligned sum as a whole again, a 64-bit one
+        # keeps the wrap of the part it widens.
+        ("cutlass.Int32(i + 2147483641 - 1)", 1007, False),
+        ("cutlass.Int64(i + 2147483641 - 1)", 1007, True),
+        # Two parts that cancel leave the wrap of either.
+        ("i + 2147483641 - i", 1007, True),
+        ("i - i", 2147483647, False),
+        # A quotient of a value that wraps for the chunk as a whole, and one by
+        # a divisor that wraps inside it, although the index cancels in it.
+        ("(i + 2147483640) // 16", 1007, False),
+        ("q // (i + 2147483641 + q - i)", 1007, True),
+        # A cast to 32 bits of a 64-bit index wraps too.
+        ("cutlass.Int32(i - 3)", 2147483647, False),
+        ("cutlass.Int32(i - 3)", 1 << 40, True),
+        ("a", 1007, True),
+    ],
+)
+def test_wraps_between_lanes(source: str, high: int, wraps: bool) -> None:
+    integers = frozenset({"q"})
+    chunk = LaneChunk("i", 8, {"a": _expr("a")}, integers=integers, low=0, high=high)
+    assert wraps_between_lanes(_expr(source), chunk) is wraps
+
+
+def test_a_wrap_inside_a_chunk_ends_the_forms_that_read_the_value() -> None:
+    # The index's form is that of its low 32 bits, the quotient's of its value.
+    chunk = LaneChunk("i", 8, integers=frozenset({"q"}), low=0)
+    split = "(i + 2147483641) + 8 * q - 1"
+    assert lane_form(_expr(split), chunk) == (1, 0, 8)
+    assert lane_form(_expr(f"({split}) // 16"), chunk) is None
+    assert lane_form(_expr(f"_cute_python_mod({split}, 16)"), chunk) is None
+    node = _expr(f"{split} < 0")
+    assert isinstance(node, ast.Compare)
+    assert not chunk_uniform_compare(node, chunk)
+
+
+def test_a_sum_that_wraps_is_no_nonnegative_dividend() -> None:
+    # CuTe's ``%`` of a negative value is not the floor remainder.
+    for high, form in ((1007, (1, 0, 8)), (2147483647, None)):
+        chunk = LaneChunk("i", 8, nonnegative=True, low=0, high=high, kind="tile")
+        assert lane_form(_expr("(i + 8) % 32"), chunk) == form
 
 
 # One flat index loads and stores a row of 672 elements.  Each kernel below

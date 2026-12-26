@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING
 from .affine_vector_io import _Access
 from .affine_vector_io import _accesses
 from .affine_vector_io import _Decline
+from .affine_vector_io import _expand
 from .affine_vector_io import _Vectorizer
 from .persistent_branch_vec import _binding_write_roots
-from .persistent_branch_vec import _expand
 from .persistent_branch_vec import _lane_scale_value
 from .persistent_branch_vec import _range_extent
 from .scalar_integer import _INTEGER_CASTS

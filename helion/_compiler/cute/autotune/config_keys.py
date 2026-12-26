@@ -282,6 +282,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_uniform_lane_compares",
     "cute_tail_peel",
     "cute_guarded_lanes",
+    "cute_indexed_packets",
     "cute_fmnmx_extrema",
     "cute_predicated_element_loads",
     "cute_early_sweep_loads",

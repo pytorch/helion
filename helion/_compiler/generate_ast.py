@@ -295,6 +295,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # For each loop around the statements being generated, innermost last:
         # the names that the values it carries have ahead of it (``carrying``).
         self.carried_initials: list[frozenset[str]] = []
+        # The variables that the loops being generated carry, with their FX
+        # values (``carried_values``).
+        self._carried: list[tuple[str, object]] = []
         self.current_root_graph_info: GraphInfo | None = None
         self.max_thread_block_dims = [1, 1, 1]
         self.root_thread_block_dims = [1, 1, 1]
@@ -908,6 +911,34 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             yield
         finally:
             self.divergent_control_flow_depth -= 1
+
+    @contextlib.contextmanager
+    def carried_values(self, values: Mapping[str, object]) -> Iterator[None]:
+        """Generate the body of a loop that updates the variables ``values``,
+        given with their FX values (``open_loop_names``)."""
+        depth = len(self._carried)
+        self._carried.extend(values.items())
+        try:
+            yield
+        finally:
+            del self._carried[depth:]
+
+    def open_loop_names(self) -> dict[str, object]:
+        """The names that a loop updates whose body is being generated, with the
+        FX value that says their shape and dtype: some of their assignments may
+        still be to come.  Such a variable gets a name per assignment, merged once
+        the loop is complete (``DeviceFunction.merged_values``)::
+
+            v_1 = 8
+            for tile_offset_1 in range(0, 16):
+                load = x[v_1 + r]  # 8, 11, 14, ...
+                v_8 = v_1 + 3  # one variable with v_1 after the loop
+        """
+        return {
+            alias: value
+            for name, value in self._carried
+            for alias in self.device_function.variable_aliases(name)
+        }
 
     def active_thread_axis_sizes(self) -> dict[int, int]:
         """The thread count along each launch axis the body being generated may

@@ -97,6 +97,7 @@ from .device_state import CuteVloopWrapperFact
 from .execution_plans import VloopSinkLayoutRefused
 from .fold_lane_reductions import fold_site_identity
 from .fold_lane_reductions import fold_site_key
+from .indexing import is_cute_unit_stride_iota_index
 from .integer_loop_reduction import defer_collective
 from .iota_utils import cute_arange_index_source
 from .iota_utils import cute_padded_range_length
@@ -113,6 +114,7 @@ from .matmul_fallback import _widen_lane_layout_for_barrier_phases
 from .reduce_call import ReduceCall
 from .reduce_call import ReduceScope
 from .reduce_call import runtime_lane_expr
+from .reduction_coordinates import combined_block_ids
 from .reduction_coordinates import reduced_block_ids
 from .reduction_lanes import WARP_THREADS
 from .reduction_lanes import fits_row_packets
@@ -508,15 +510,39 @@ def _block_loads_under_a_mask(fn: DeviceFunction, block_index: int) -> bool:
             node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask")
         )
         value = node.meta.get("val")
-        if extra_mask is None or not isinstance(value, torch.Tensor):
-            continue
-        for size in value.shape:
-            # A power-of-two rdim is a plain int (``padded_extent_dim``),
-            # which ``resolve_block_id`` matches to its reduction block.
-            block_id = None if env.known_equal(size, 1) else env.resolve_block_id(size)
-            if block_id is not None and env.canonical_block_id(block_id) == canonical:
+        if extra_mask is not None and isinstance(value, torch.Tensor):
+            if _spans_block(env, value, canonical):
                 return True
     return False
+
+
+def _spans_block(env: CompileEnvironment, value: torch.Tensor, canonical: int) -> bool:
+    """Whether a dim of ``value`` is the reduction block ``canonical``."""
+    for size in value.shape:
+        # A power-of-two rdim is a plain int (``padded_extent_dim``),
+        # which ``resolve_block_id`` matches to its reduction block.
+        block_id = None if env.known_equal(size, 1) else env.resolve_block_id(size)
+        if block_id is not None and env.canonical_block_id(block_id) == canonical:
+            return True
+    return False
+
+
+def _block_loads_by_index(fn: DeviceFunction, block_index: int) -> bool:
+    """Whether a load reads along ``block_index`` through an index tensor other
+    than the row's own index: a transposed row ``x[64 * (r // 32) + r % 32]``,
+    a row at a gathered base ``x[1024 * idx[tile_y][:, None] + r]``.  A
+    gathered row ``x[idx[tile_y], :]`` is the affine packet pass's."""
+    env = CompileEnvironment.current()
+    canonical = env.canonical_block_id(block_index)
+    return any(
+        isinstance(index, torch.fx.Node)
+        and isinstance(value := index.meta.get("val"), torch.Tensor)
+        and not is_cute_unit_stride_iota_index(index)
+        and _spans_block(env, value, canonical)
+        for node in _kernel_calls(fn, (memory_ops.load,))
+        if isinstance(node.args[1], (tuple, list))
+        for index in node.args[1]
+    )
 
 
 class CuteReductionEmitter(ReductionEmitter[S]):
@@ -1550,7 +1576,17 @@ class CutePersistentReductionEmitter(
             if (
                 strategy._cute_reduction_vec_width > 1
                 and mask_var is None
-                and _block_loads_under_a_mask(fn, block_index)
+                and (
+                    _block_loads_under_a_mask(fn, block_index)
+                    or (
+                        fn.config.config.get("cute_indexed_packets") is True
+                        and _block_loads_by_index(fn, block_index)
+                        # The affine packet pass takes a row that is only
+                        # copied or filled, its indexed stores as well.
+                        and CompileEnvironment.current().canonical_block_id(block_index)
+                        in combined_block_ids(fn.codegen)
+                    )
+                )
             ):
                 # A row of packets that pads nothing and loads a part of a
                 # cat under its channel range: its flat accesses take the

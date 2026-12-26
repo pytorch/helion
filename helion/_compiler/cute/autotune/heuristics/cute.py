@@ -7140,6 +7140,16 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
     (trace timer, kernel alone), against 7.50 for its best past search
     config and 7.3-8.6 for the split column heuristic's shapes (the commit
     that added it has the other kernels).
+
+    A tile of fewer than 8 packets holds none of that.  Columns that fit into
+    one take ``NARROW_THREADS`` threads over chunks of ``NARROW_ROWS`` rows
+    instead, a thread per packet of the columns and the rest along the rows,
+    and combine the carried sum once, after the row loop.  The per-head sums
+    ``(x * keep[:, :, None]).sum(0)`` over 131072 tokens in 64 splits (B200,
+    trace timer, cold L2, the first kernel alone, us; 16 row threads over 128
+    rows, then these): 8 heads of 16 fp32 42.6 and 15.7, 8 of 32 bf16 60.9 and
+    20.0, 16 of 16 bf16 20.1 and 17.8.  With 12 heads of 64 fp32, 16 packets,
+    the wide tile is the faster one, 65.9 against 69.9.
     """
 
     name = "cute_gathered_split_column"
@@ -7148,6 +7158,8 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
     COLUMN_THREADS = 8
     ROW_THREADS = 16
     ROWS = 128
+    NARROW_THREADS = 256
+    NARROW_ROWS = 256
 
     @classmethod
     def _match(
@@ -7231,7 +7243,11 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         column_block_id, reduced_block_id, source = match
         vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
         sunk = flat_gather_lane.flat_gather_sink_vec_width(
-            env, device_ir, {column_block_id}, {reduced_block_id}
+            env,
+            device_ir,
+            {column_block_id},
+            {reduced_block_id},
+            lane_invariant_loads=True,
         )
         # The sink proves one packet width for every gather of the loop (16
         # bytes of the widest dtype): a seed of other packets would not sink.
@@ -7248,10 +7264,27 @@ class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
         plan = cls._plan(env, device_ir)
         if plan is None:
             return []
+        spec = env.config_spec
+        column_block_id, reduced_block_id, source = plan
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        # The column tile rounds up: 48 columns of bf16 hold a tile of 64.
+        columns = next_power_of_2(max(1, block_specs[column_block_id].size_hint))
+        packets = columns // _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        if packets >= cls.COLUMN_THREADS:
+            return cls._shape_seeds(
+                spec, plan, ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),)
+            )
+        column_threads = max(1, packets)
+        knobs: dict[str, object] = {}
+        if reduced_block_id in spec.cute_carried_tile_sum_blocks:
+            knobs["cute_defer_tile_reduce"] = True
         return cls._shape_seeds(
-            env.config_spec,
+            spec,
             plan,
-            ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),),
+            ((column_threads, cls.NARROW_THREADS // column_threads, cls.NARROW_ROWS),),
+            vec=None,
+            blocks=None,
+            **knobs,
         )
 
 

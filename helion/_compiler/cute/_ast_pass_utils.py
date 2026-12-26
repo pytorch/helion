@@ -861,6 +861,27 @@ def rename_names(
     return tree
 
 
+class ExpansionTooLarge(Exception):
+    """See ``BoundedExpansion``."""
+
+
+class BoundedExpansion(ast.NodeTransformer):
+    """A rewrite that spells names out through their definitions, up to 4096
+    nodes.  Beyond them it raises ``ExpansionTooLarge``: of ``a1 = a0 + a0``,
+    ``a2 = a1 + a1``, ..., the last one of 27 reads ``a0`` 2**27 times.  The
+    caller then declines its whole proof: a name that is left as it is could
+    hide that it varies from lane to lane, and make an aliased address appear
+    injective."""
+
+    _remaining = 4096
+
+    def visit(self, node: ast.AST) -> ast.AST:
+        self._remaining -= 1
+        if self._remaining < 0:
+            raise ExpansionTooLarge
+        return super().visit(node)
+
+
 def expand_lane(tree: _A, lane_var: str, unroll: int, copy_index: int) -> _A:
     """``lane`` -> ``lane * unroll + copy_index`` in Load contexts."""
     expression = f"{lane_var} * {unroll} + {copy_index}"

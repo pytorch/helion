@@ -465,14 +465,22 @@ def test_long_unrelated_arithmetic_dag_does_not_expand_for_address_proof():
     assert _run(transformed, 0, 65)[0] == _run(original, 0, 65)[0]
 
 
-def test_oversized_address_dag_declines_entire_proof():
+@pytest.mark.parametrize("doublings", [24, 7])
+def test_oversized_address_dag_declines_entire_proof(doublings: int):
+    # The last name is too large to spell out, or only the load is, which reads
+    # it twice.
     statements = ["address_0 = cutlass.Int32(index)"]
-    for index in range(24):
+    for index in range(doublings):
         statements.append(f"address_{index + 1} = address_{index} + address_{index}")
+    last = f"address_{doublings}"
     source = _SOURCE.replace(
         "address = cutlass.Int32(start) + index",
-        "\n                ".join(statements)
-        + "\n                address = address_24",
+        "\n                ".join(
+            [*statements, "address = cutlass.Int32(start) + index"]
+        ),
+    ).replace(
+        "(src.iterator + cutlass.Int32(address))",
+        f"(src.iterator + cutlass.Int32(address + {last} - {last}))",
     )
     original = ast.parse(source.replace("WIDTH", "4"))
     transformed, changed = _rewrite(source)

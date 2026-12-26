@@ -2213,6 +2213,15 @@ def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
     return config_spec.cute_guarded_lane_sites and not config_spec.matmul_facts
 
 
+def indexed_packets_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_indexed_packets`` is offered: a kernel without a matmul
+    that loads through an index tensor or under an ``extra_mask``
+    (``guarded_lanes.has_guarded_lane_sites``).  Structure only: whether an
+    index steps by one over a vector's lanes depends on the config's widths,
+    and a load that proves nothing loads elements with the knob too."""
+    return guarded_lanes_offered(config_spec)
+
+
 def pointwise_guarded_lane_sites(config_spec: ConfigSpec) -> bool:
     """A pointwise kernel (no reduction, matmul or atomic) with a load whose
     mask is more than its tiles' own or whose coordinate is computed or
@@ -6104,6 +6113,17 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_indexed_packets",
+        enabled=indexed_packets_offered(config_spec),
+        requirement=(
+            "a load through a computed or gathered coordinate or with an "
+            "extra_mask, in a kernel without a matmul"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_fmnmx_extrema",
         enabled=fmnmx_extrema_offered(config_spec),
         requirement=(
@@ -8244,6 +8264,10 @@ def cute_flat_fields(
             # extent) the pass leaves the code as it is (``guard_lanes``);
             # a padded packet still loads predicated.
             fields["cute_guarded_lanes"] = BooleanFragment()
+        if indexed_packets_offered(config_spec):
+            # Packets through an index, or under a mask, that is proven one
+            # packet's; the same elements and values.
+            fields["cute_indexed_packets"] = BooleanFragment()
         if fmnmx_extrema_offered(config_spec):
             # An fp32 maximum / minimum as one FMNMX.NaN instead of two
             # compares and a select; the same values but for the sign of a
