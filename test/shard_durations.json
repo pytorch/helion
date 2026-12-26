@@ -436,6 +436,7 @@
  "test/test_cute_single_token_rank1_recurrence.py": 32.5,
  "test/test_cute_singleton_reductions.py": 13.0,
  "test/test_cute_size_derived_range.py": 0.7,
+ "test/test_cute_slice_copies.py": 12.0,
  "test/test_cute_slice_indexing.py": 3.1,
  "test/test_cute_slice_resolver.py": 12.5,
  "test/test_cute_sm120_prepared.py": 0.1,
