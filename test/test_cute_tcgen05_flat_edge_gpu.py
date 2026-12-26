@@ -39,6 +39,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
+from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
@@ -928,6 +929,109 @@ class TestCuteTcgen05OneCtaNEdgeTmaStore(RefEagerTestDisabled, TestCase):
                     atol=1e-1,
                 )
                 self.assertTrue(bool((out[:, n:] == 7).all()))
+
+    def test_output_view_ending_inside_a_packet(self) -> None:
+        # A TMA store writes whole 16-byte packets. A run of 1004 BF16 values
+        # ends in the middle of one, so the store of the last tile also zeroed
+        # the four values after it.
+        for width in (1004, 259):
+            for column_major in (False, True):
+                with self.subTest(width=width, column_major=column_major):
+                    m, n = (width, 4096) if column_major else (4096, width)
+                    a = torch.randn(m, 512, device=DEVICE, dtype=torch.bfloat16)
+                    b = torch.randn(n, 512, device=DEVICE, dtype=torch.bfloat16).T
+                    buffer = torch.full((4096, 1024), 7.0, device=DEVICE, dtype=a.dtype)
+                    out = buffer[:, :width]
+                    args = (a, b, out.T if column_major else out)
+                    bound = plain_mm_into._bind_isolated(args)
+                    # 259 clips to a single 256-element packet-aligned tile.
+                    # The second tile must keep its coordinate on both axes.
+                    configs = [
+                        helion.Config(
+                            block_sizes=[256, 256, 64],
+                            tcgen05_cluster_m=2,
+                            pid_type="persistent_blocked",
+                            tcgen05_ab_stages=3,
+                        )
+                        if width == 259
+                        else bound.config_spec.default_config()
+                    ]
+                    if width == 1004 and not column_major:
+                        # Rounds can own the tail in slot 1. The last tile
+                        # staged in the A ring also needs its own tail.
+                        configs.extend(
+                            [
+                                helion.Config(
+                                    block_sizes=[256, 256, 64],
+                                    tcgen05_cluster_m=2,
+                                    pid_type="persistent_interleaved",
+                                    tcgen05_epi_round_subtiles=2,
+                                ),
+                                helion.Config(
+                                    block_sizes=[256, 256, 64],
+                                    tcgen05_cluster_m=2,
+                                    pid_type="persistent_blocked",
+                                    tcgen05_tile_n=224,
+                                    tcgen05_swap_ab=True,
+                                    tcgen05_ab_stages=4,
+                                ),
+                                aligned_n_bf16_config(
+                                    tcgen05_tile_n=176,
+                                    block_sizes=[256, 256, 64],
+                                    tcgen05_ab_stages=4,
+                                    pid_type="persistent_interleaved",
+                                ),
+                            ]
+                        )
+                    acc = a.float() @ b.float()
+                    for config in configs:
+                        buffer.fill_(7)
+                        out.fill_(float("nan"))
+                        bound.compile_config(config)(*args)
+                        torch.testing.assert_close(
+                            out,
+                            (acc.T if column_major else acc).to(out.dtype),
+                            rtol=1e-2,
+                            atol=1e-1,
+                        )
+                        self.assertTrue(bool((buffer[:, width:] == 7).all()))
+
+    def test_store_to_a_differently_sized_view(self) -> None:
+        # The product and the destination each bound one dimension. An
+        # 8-element vector fits in 264 columns, but only its first three
+        # elements belong to the last tile of the product.
+        a = torch.randn(4096, 256, device=DEVICE, dtype=torch.bfloat16)
+        # A smaller destination can omit whole tiles. The second
+        # 256-column tile must not wrap around to column zero.
+        for n, width, pitch in (
+            (259, 264, 264),
+            (259, 264, 265),
+            (512, 253, 256),
+            (512, 253, 255),
+        ):
+            with self.subTest(n=n, width=width, pitch=pitch):
+                b = torch.randn(n, 256, device=DEVICE, dtype=a.dtype).T
+                end = min(n, width)
+                expected = (a[:-1].float() @ b[:, :end].float()).to(a.dtype)
+                buf = torch.full((4096, pitch), 7.0, device=DEVICE, dtype=a.dtype)
+                out = buf[:-1, :width]
+                config = helion.Config(
+                    block_sizes=[256, 256, 64],
+                    pid_type="persistent_interleaved",
+                    tcgen05_cluster_m=2,
+                    tcgen05_ab_stages=3,
+                )
+                bound = plain_mm_into._bind_isolated((a, b, out))
+                fn = bound.compile_config(config)
+                fn(a, b, out)
+                torch.testing.assert_close(out[:, :end], expected, rtol=1e-2, atol=1e-1)
+                self.assertTrue(bool((buf[:, end:] == 7).all()))
+                self.assertTrue(bool((buf[-1] == 7).all()))
+                with self.assertRaisesRegex(
+                    helion.exc.BackendUnsupported,
+                    "kernel was compiled for cutlass.BFloat16",
+                ):
+                    fn(a, b, torch.empty_like(buf, dtype=torch.float16)[:-1, :width])
 
     def test_column_major_output_bias_stays_off_the_n_edge_tiles(self) -> None:
         # A column-major output with a bias row: the partial-output body's

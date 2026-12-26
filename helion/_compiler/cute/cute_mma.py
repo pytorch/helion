@@ -401,6 +401,7 @@ from .tcgen05_constants import tcgen05_swap_ab_block_ks
 from .tcgen05_constants import tcgen05_swap_ab_block_ms
 from .tcgen05_constants import tcgen05_swapped_prologue_padded_n
 from .tcgen05_constants import tcgen05_tma_l2_prefetch_kblocks
+from .tcgen05_constants import tcgen05_tma_store_extent
 from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 from .tcgen05_lifecycle import Tcgen05LifecycleContext
 from .tcgen05_prologue import floordiv_nonneg_expr
@@ -3005,7 +3006,69 @@ def _tcgen05_tma_destination_is_legal(
                 or not env.known_equal(tensor.shape[dim1], size1)
             ):
                 return False
+        elif bid_pair is not None:
+            # A smaller view can end in a packet even on a whole GEMM tile
+            # (e.g. out[:, :253] for a 256-column product). Its tile grid
+            # can be smaller on either axis. Use the predicated path for
+            # the whole output so coordinates cannot wrap at that grid.
+            for dim, block in zip((dim0, dim1), bid_pair, strict=True):
+                extent = env.block_sizes[block].size
+                if type(extent) is int and extent > tensor.shape[dim]:
+                    return False
     return True
+
+
+def _tcgen05_store_can_clip(
+    env: CompileEnvironment, store: Node, plan: Tcgen05PipelinePlan
+) -> bool:
+    """Whether a TensorMap can clip every tile, with a direct tail if needed.
+
+    A TMA store writes whole packets, also where its TensorMap clips a tile. A
+    row of 1004 BF16 columns ends in the middle of one, so
+
+        buf[:, :1004] = x @ w
+
+    would also write zeros to ``buf[:, 1004:1008]``. A symbolic run has to
+    reach the next one, which starts on a packet.
+    """
+    destination = store.args[0] if store.args else None
+    subscripts = store.args[1] if len(store.args) > 1 else None
+    if not isinstance(destination, Node) or not isinstance(subscripts, (list, tuple)):
+        return False
+    tensor = destination.meta["val"]
+    if len(subscripts) != tensor.ndim:
+        return False
+    if proven_radix_store_layout(store) is not None:
+        # _tcgen05_tma_destination_is_legal proved whole store boxes.
+        return True
+    run = next((i for i in reversed(range(tensor.ndim)) if tensor.stride(i) == 1), None)
+    if run is None:
+        return False
+    extent = tensor.shape[run]
+    if (blocks := exact_tile_block_ids(env, [subscripts[run]])) is not None:
+        loop = env.block_sizes[blocks[0]].size
+        if isinstance(loop, int) and isinstance(extent, int):
+            extent = min(loop, extent)
+    if not isinstance(extent, int):
+        return any(
+            env.known_equal(tensor.stride(i), extent)
+            for i in range(tensor.ndim)
+            if i != run
+        )
+    prefix = tcgen05_tma_store_extent(extent, tensor.element_size())
+    if prefix == extent:
+        return True
+    # A zero extent cannot form a TensorMap. The direct tail uses the
+    # dense matrix's tile coordinates. Packed or grouped stores can
+    # remap these coordinates.
+    return (
+        prefix > 0
+        and all(isinstance(size, int) for size in tensor.shape)
+        and exact_tile_block_ids(env, subscripts) is not None
+        and not plan.tcgen05_nm_orientation
+        and plan.tcgen05_grouped_plan is None
+        and plan.knobs.epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL
+    )
 
 
 def _tcgen05_tma_aux_tensor_is_legal(
@@ -30613,6 +30676,10 @@ def _emit_mma_pipeline(
             plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_use_output_edge_tma_store_for_full_tiles
             and not plan.tcgen05_static_output_tiles
+            and all(
+                _tcgen05_store_can_clip(env, store, plan)
+                for store in plan.tcgen05_traced_output_stores or ()
+            )
             and (
                 (
                     plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA

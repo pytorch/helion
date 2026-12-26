@@ -12,12 +12,38 @@ from helion._testing import DEVICE
 from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
+from helion._testing.cute_row_reduction import staged_row_sum_into
 import helion.language as hl
 
 
 def _requires_sm100() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("requires Blackwell (SM100+) GPU")
+
+
+@pytest.mark.parametrize("pitch", [128, 101, None])
+def test_staged_store_view(pitch: int | None) -> None:
+    _requires_sm100()
+    x = torch.randint(-1, 2, (1000, 64), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (97, 64), device=DEVICE).bfloat16()
+    shape = (1000, pitch) if pitch is not None else (97, 1024)
+    buf = torch.full(shape, torch.inf, dtype=x.dtype, device=DEVICE)
+    out = buf[:, :97] if pitch is not None else buf[:, :1000].T
+    bound = staged_row_sum_into._bind_isolated((x, w, out))
+    fn = bound.compile_config(bound.config_spec.default_config())
+    fn(x, w, out)
+    y = x.float() @ w.float().T
+    expected = (y - y.sum(1, keepdim=True)).bfloat16()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    padding = buf[:, 97:] if pitch is not None else buf[:, 1000:]
+    assert (padding == torch.inf).all()
+    half = torch.empty_strided(
+        out.shape, out.stride(), device=DEVICE, dtype=torch.float16
+    )
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="kernel was compiled for cutlass.BFloat16"
+    ):
+        fn(x, w, half)
 
 
 def test_staged_paired_ctas_preserve_rounded_sum() -> None:

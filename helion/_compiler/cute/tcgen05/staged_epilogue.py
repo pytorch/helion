@@ -39,6 +39,7 @@ from ..state import cute_codegen_state
 from ..strategies import tcgen05_two_cta_m128_epilogue_tile_expr
 from ..tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
+from ..tcgen05_constants import tcgen05_tma_store_extent
 from .epilogue_dag import stage2_safe_for_vector_s1b
 from .pointwise_epilogue import _TENSORSSA_DTYPE_STR
 from .pointwise_epilogue import LoweredFxDag
@@ -423,48 +424,6 @@ def _emit_aux_leaf_loads(
     return leaf_vars, subtile_lines_by_node
 
 
-def _emit_tma_store_subtile(
-    lines: list[str],
-    *,
-    val_ssa: str,
-    tile_dtype_str: str,
-    ttr_rout: str,
-    r2s: str,
-    trs_rd: str,
-    trs_sd: str,
-    c_buf: str,
-    c_stage_idx: str,
-    c_stages: int,
-    epi_bar: str,
-    epi_warp0: str,
-    tma_d_atom: str,
-    bsg_sd: str,
-    bsg_gd: str,
-    sub_var: str,
-    c_pipe: str,
-    needs_cast: bool,
-) -> None:
-    """Emit R2S + warp-0 TMA tile store for one epilogue subtile."""
-    out_val = f"({val_ssa}).to({tile_dtype_str})" if needs_cast else val_ssa
-    lines.extend(
-        [
-            f"{ttr_rout}.store({out_val})",
-            f"{c_buf} = {c_stage_idx} % cutlass.Int32({c_stages})",
-            f"{epi_bar}.arrive_and_wait()",
-            f"cute.copy({r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buf})])",
-            "cute.arch.fence_proxy(kind='async.shared', space='cta')",
-            f"{epi_bar}.arrive_and_wait()",
-            (
-                f"if {epi_warp0}:\n"
-                f"    cute.copy({tma_d_atom}, {bsg_sd}[(None, {c_buf})], "
-                f"{bsg_gd}[(None, cutlass.Int32({sub_var}))])\n"
-                f"    {c_pipe}.producer_commit()"
-            ),
-            f"{c_stage_idx} = {c_stage_idx} + cutlass.Int32(1)",
-        ]
-    )
-
-
 def _emit_scalar_tree_fold(
     lines: list[str],
     *,
@@ -688,12 +647,38 @@ def codegen_tcgen05_staged_epilogue(
     tma_d_atom = ""
     tma_d_tensor = ""
     d_flat_head_dim0 = False
-    if has_tile_store:
+    d_name = ""
+    tma_n = logical_full_n
+    different_rows = False
+    if tile_store is not None:
+        dest = tile_store.tensor
+        d_name = df.tensor_arg(dest).name
+        df.placeholder_args.add(d_name)
+        # An ordinary matrix has one output per accumulator coordinate. Packed
+        # pairs and head views use their own map of those coordinates below.
+        if dest.ndim == 2 and not is_half_width_store and not is_fp4_e2m1:
+            from ..cute_mma import _tcgen05_tma_matrix_major
+            from .store_epilogue import tcgen05_tma_store_destination_problems
+
+            # out[tile_m, :] binds the width, but the destination may have
+            # fewer or more rows than the GEMM. Clip to their intersection.
+            rows = dest.shape[0]
+            different_rows = not env.known_equal(rows, plan.m_size)
+            tma_n = (
+                tcgen05_tma_store_extent(logical_full_n, dest.element_size())
+                if _tcgen05_tma_matrix_major(dest) == "row"
+                and not tcgen05_tma_store_destination_problems(env, dest)
+                and (
+                    not different_rows
+                    or (isinstance(rows, int) and rows >= plan.m_size)
+                )
+                else 0
+            )
+    use_tma = has_tile_store and tma_n > 0
+    if use_tma:
         assert tile_store is not None
-        d_name = df.tensor_arg(tile_store.tensor).name
         tma_d_atom = value.tma_store_atom or df.new_var("tcgen05_st_tma_atom")
         tma_d_tensor = value.tma_store_tensor or df.new_var("tcgen05_st_tma_tensor")
-        df.placeholder_args.add(d_name)
         df.wrapper_only_params.extend([tma_d_atom, tma_d_tensor])
         d_plan: dict[str, object] = {
             "kind": "tcgen05_d_tma",
@@ -712,6 +697,10 @@ def codegen_tcgen05_staged_epilogue(
                 epi_tile_n=store_epi_tile_n,
                 d_store_box_n=store_epi_tile_n,
             )
+        if tma_n < logical_full_n or different_rows:
+            d_plan["d_extents"] = [plan.m_size, logical_full_n]
+        if tma_n < logical_full_n:
+            d_plan["d_tma_extents"] = [plan.m_size, tma_n]
         if is_fp4_e2m1:
             d_plan["d_fp4_storage"] = True
         if plan.head_block_id is not None and tile_store.tensor.ndim >= 3:
@@ -764,12 +753,16 @@ def codegen_tcgen05_staged_epilogue(
                 "contig_checks": [[1, 2, int(tile_store.tensor.shape[2])]],
             }
         cute_codegen_state(state.codegen).wrapper_plans.append(d_plan)
+    elif tile_store is not None:
+        # Without a D descriptor the launch still has to check the cast in
+        # rD.store(y.to(cutlass.BFloat16)) against the output's dtype.
+        df.cute_state.tcgen05.compiled_dtypes[d_name] = tile_dtype_str
 
     # 1. Kernel-scope SMEM allocations (sD, c_pipe, exchange buffer for warp_pair).
     prefix_lines: list[str] = []
     smem_d = c_pipe = epi_bar = c_stage_idx = ""
     exchange = ""
-    if has_tile_store:
+    if use_tma:
         smem_d_layout = df.new_var("tcgen05_st_sD_layout")
         smem_d_ptr = df.new_var("tcgen05_st_sD_ptr")
         smem_d = df.new_var("tcgen05_st_sD")
@@ -872,22 +865,23 @@ def codegen_tcgen05_staged_epilogue(
         )
     if has_tile_store:
         ttr_rout = df.new_var("tcgen05_st_rOut")
-        if is_half_width_store:
-            prelude_lines.extend(
-                [
-                    f"if {epi_warp0}:\n    cute.nvgpu.cpasync.prefetch_descriptor({tma_d_atom})",
-                    f"{ttr_rout} = cute.make_rmem_tensor(({store_epi_tile_n},), {tile_dtype_str})",
-                ]
+        if use_tma:
+            prelude_lines.append(
+                f"if {epi_warp0}:\n    cute.nvgpu.cpasync.prefetch_descriptor({tma_d_atom})"
             )
-        else:
+        out_shape = (
+            f"({store_epi_tile_n},)" if is_half_width_store else f"{ttr_racc}.shape"
+        )
+        prelude_lines.append(
+            f"{ttr_rout} = cute.make_rmem_tensor({out_shape}, {tile_dtype_str})"
+        )
+        if use_tma and not is_half_width_store:
             r2s = df.new_var("tcgen05_st_r2s")
             thr_r2s = df.new_var("tcgen05_st_thr_r2s")
             trs_rd = df.new_var("tcgen05_st_tRS_rD")
             trs_sd = df.new_var("tcgen05_st_tRS_sD")
             prelude_lines.extend(
                 [
-                    f"if {epi_warp0}:\n    cute.nvgpu.cpasync.prefetch_descriptor({tma_d_atom})",
-                    f"{ttr_rout} = cute.make_rmem_tensor({ttr_racc}.shape, {tile_dtype_str})",
                     (
                         f"{r2s} = cute.make_tiled_copy_D("
                         f"cutlass.utils.blackwell_helpers.get_smem_store_op("
@@ -939,7 +933,7 @@ def codegen_tcgen05_staged_epilogue(
         f"{subtile_count_var} = cutlass.const_expr(cute.size({ttr_tacc}.shape, mode=[3]))",
         f"{row_var} = {ttr_cc}[0][0]",
     ]
-    if has_tile_store:
+    if use_tma:
         g_c = df.new_var("tcgen05_st_gC")
         tcgc = df.new_var("tcgen05_st_tCgC")
         bsg_sd = df.new_var("tcgen05_st_bSG_sD")
@@ -1029,6 +1023,53 @@ def codegen_tcgen05_staged_epilogue(
     acc_root = plan.acc_root
     assert plan.stage1_dag is not None
 
+    def _store_subtile(lines: list[str], sub_var: str) -> None:
+        # On a BF16 view of 97 columns with a 128-element pitch, TMA writes
+        # columns 0..95. Each thread stores its value at column 96 only. If
+        # the pitch or base cannot be encoded, the same loop starts at 0.
+        if tma_n < logical_full_n:
+            coord = f"{sub_coords_var}[_st_d]"
+            guard = f"cute.elem_less({coord}, ({plan.m_size}, {logical_full_n}))"
+            if different_rows and not tma_n:
+                guard += f" and {coord}[0] < {d_name}.shape[0]"
+            if tma_n:
+                guard += f" and {coord}[1] >= cutlass.Int32({tma_n})"
+            direct = (
+                f"for _st_d in cutlass.range_constexpr(cute.size({ttr_rout})):\n"
+                f"    if {guard}:\n"
+                f"        {d_name}[{coord}[0], {coord}[1]] = {ttr_rout}[_st_d]"
+            )
+            if tma_n and logical_full_n > bn:
+                direct = (
+                    f"if {n_tile_coord_expr} == cutlass.Int32({tma_n // bn}):\n"
+                    + textwrap.indent(direct, "    ")
+                )
+            lines.append(direct)
+        if not use_tma:
+            return
+        r2s_copy_stmt = (
+            f"for _st_pj in cutlass.range_constexpr({store_epi_tile_n}):\n"
+            f"    {smem_d}[{value.epi_tidx}, cutlass.Int32(_st_pj), {c_buf}] = {ttr_rout}[_st_pj]"
+            if is_half_width_store
+            else f"cute.copy({r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buf})])"
+        )
+        lines.extend(
+            [
+                f"{c_buf} = {c_stage_idx} % cutlass.Int32({c_stages})",
+                f"{epi_bar}.arrive_and_wait()",
+                r2s_copy_stmt,
+                "cute.arch.fence_proxy(kind='async.shared', space='cta')",
+                f"{epi_bar}.arrive_and_wait()",
+                (
+                    f"if {epi_warp0}:\n"
+                    f"    cute.copy({tma_d_atom}, {bsg_sd}[(None, {c_buf})], "
+                    f"{bsg_gd}[(None, cutlass.Int32({sub_var}))])\n"
+                    f"    {c_pipe}.producer_commit()"
+                ),
+                f"{c_stage_idx} = {c_stage_idx} + cutlass.Int32(1)",
+            ]
+        )
+
     def _emit_load_acc_leaves(
         dst_lines: list[str], tag: str
     ) -> dict[torch.fx.Node, str]:
@@ -1054,7 +1095,7 @@ def codegen_tcgen05_staged_epilogue(
         groups_per_sub_expr = f"cutlass.const_expr({sub_n_var} // {g_width})"
         sf_store = next((s for s in plan.stores if s.kind == "sf_plain"), None)
         sub_lines: list[str] = []
-        if has_tile_store:
+        if use_tma:
             sub_lines.append(f"if {epi_warp0}:\n    {c_pipe}.producer_acquire()")
         sub_lines.extend(
             [
@@ -1459,28 +1500,7 @@ def codegen_tcgen05_staged_epilogue(
                     + textwrap.indent("\n".join(grp_lines), "    ")
                 )
         if tile_store is not None:
-            r2s_copy_stmt = (
-                f"for _st_pj in cutlass.range_constexpr({store_epi_tile_n}):\n"
-                f"    {smem_d}[{value.epi_tidx}, cutlass.Int32(_st_pj), {c_buf}] = {ttr_rout}[_st_pj]"
-                if is_half_width_store
-                else f"cute.copy({r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buf})])"
-            )
-            sub_lines.extend(
-                [
-                    f"{c_buf} = {c_stage_idx} % cutlass.Int32({c_stages})",
-                    f"{epi_bar}.arrive_and_wait()",
-                    r2s_copy_stmt,
-                    "cute.arch.fence_proxy(kind='async.shared', space='cta')",
-                    f"{epi_bar}.arrive_and_wait()",
-                    (
-                        f"if {epi_warp0}:\n"
-                        f"    cute.copy({tma_d_atom}, {bsg_sd}[(None, {c_buf})], "
-                        f"{bsg_gd}[(None, cutlass.Int32(_st_s))])\n"
-                        f"    {c_pipe}.producer_commit()"
-                    ),
-                    f"{c_stage_idx} = {c_stage_idx} + cutlass.Int32(1)",
-                ]
-            )
+            _store_subtile(sub_lines, "_st_s")
         body_lines.append(
             f"for _st_s in cutlass.range({subtile_count_var}):\n"
             + textwrap.indent("\n".join(sub_lines), "    ")
@@ -1573,7 +1593,7 @@ def codegen_tcgen05_staged_epilogue(
             p1_lines.append(
                 f"_st_s1 = _st_strip * cutlass.const_expr({subtile_count_var} // {strip_count}) + _st_ls"
             )
-        if p1_store is not None:
+        if p1_store is not None and use_tma:
             p1_lines.append(f"if {epi_warp0}:\n    {c_pipe}.producer_acquire()")
         p1_lines.extend(
             [
@@ -1613,26 +1633,11 @@ def codegen_tcgen05_staged_epilogue(
             else:
                 p1_val_ssa = s1_bound[p1_store.value_node]
                 p1_needs_cast = p1_spec.actual_dtype != p1_store.tensor.dtype
-            _emit_tma_store_subtile(
-                p1_lines,
-                val_ssa=p1_val_ssa,
-                tile_dtype_str=tile_dtype_str,
-                ttr_rout=ttr_rout,
-                r2s=r2s,
-                trs_rd=trs_rd,
-                trs_sd=trs_sd,
-                c_buf=c_buf,
-                c_stage_idx=c_stage_idx,
-                c_stages=c_stages,
-                epi_bar=epi_bar,
-                epi_warp0=epi_warp0,
-                tma_d_atom=tma_d_atom,
-                bsg_sd=bsg_sd,
-                bsg_gd=bsg_gd,
-                sub_var="_st_s1",
-                c_pipe=c_pipe,
-                needs_cast=p1_needs_cast,
+            p1_out = (
+                f"({p1_val_ssa}).to({tile_dtype_str})" if p1_needs_cast else p1_val_ssa
             )
+            p1_lines.append(f"{ttr_rout}.store({p1_out})")
+            _store_subtile(p1_lines, "_st_s1")
         # Fold Stage-1 reductions + single-pass online LSE + register top-k.
         fast_math_flag = "True" if env.settings.fast_math else "False"
         lse_max_handled: set[int] = set()
@@ -1968,7 +1973,7 @@ def codegen_tcgen05_staged_epilogue(
                 p2_lines.append(
                     f"_st_s2 = _st_strip * cutlass.const_expr({subtile_count_var} // {strip_count}) + _st_ls2"
                 )
-            if has_p2_tma:
+            if has_p2_tma and use_tma:
                 p2_lines.append(f"if {epi_warp0}:\n    {c_pipe}.producer_acquire()")
             p2_lines.extend(
                 [
@@ -2014,26 +2019,13 @@ def codegen_tcgen05_staged_epilogue(
                 else:
                     p2_val_ssa = s2_bound[p2_store.value_node]
                     p2_needs_cast = p2_spec.actual_dtype != p2_store.tensor.dtype
-                _emit_tma_store_subtile(
-                    p2_lines,
-                    val_ssa=p2_val_ssa,
-                    tile_dtype_str=tile_dtype_str,
-                    ttr_rout=ttr_rout,
-                    r2s=r2s,
-                    trs_rd=trs_rd,
-                    trs_sd=trs_sd,
-                    c_buf=c_buf,
-                    c_stage_idx=c_stage_idx,
-                    c_stages=c_stages,
-                    epi_bar=epi_bar,
-                    epi_warp0=epi_warp0,
-                    tma_d_atom=tma_d_atom,
-                    bsg_sd=bsg_sd,
-                    bsg_gd=bsg_gd,
-                    sub_var="_st_s2",
-                    c_pipe=c_pipe,
-                    needs_cast=p2_needs_cast,
+                p2_out = (
+                    f"({p2_val_ssa}).to({tile_dtype_str})"
+                    if p2_needs_cast
+                    else p2_val_ssa
                 )
+                p2_lines.append(f"{ttr_rout}.store({p2_out})")
+                _store_subtile(p2_lines, "_st_s2")
             elif p2_paired_even is not None and p2_paired_odd is not None:
                 if pe_bypass_src is not None and pe_bypass_src in s2_bound:
                     ye_cast = f"({s2_bound[pe_bypass_src]}).to({tile_dtype_str})"
@@ -2059,20 +2051,9 @@ def codegen_tcgen05_staged_epilogue(
                     [
                         f"cute.make_tensor({ttr_rout}.iterator, cute.make_layout(({half_n_var},), stride=(2,))).store({ye_cast})",
                         f"cute.make_tensor({ttr_rout}.iterator + 1, cute.make_layout(({half_n_var},), stride=(2,))).store({yo_cast})",
-                        f"{c_buf} = {c_stage_idx} % cutlass.Int32({c_stages})",
-                        f"{epi_bar}.arrive_and_wait()",
-                        f"cute.copy({r2s}, {trs_rd}, {trs_sd}[(None, None, None, {c_buf})])",
-                        "cute.arch.fence_proxy(kind='async.shared', space='cta')",
-                        f"{epi_bar}.arrive_and_wait()",
-                        (
-                            f"if {epi_warp0}:\n"
-                            f"    cute.copy({tma_d_atom}, {bsg_sd}[(None, {c_buf})], "
-                            f"{bsg_gd}[(None, cutlass.Int32(_st_s2))])\n"
-                            f"    {c_pipe}.producer_commit()"
-                        ),
-                        f"{c_stage_idx} = {c_stage_idx} + cutlass.Int32(1)",
                     ]
                 )
+                _store_subtile(p2_lines, "_st_s2")
             p2_loop_hdr = (
                 f"for _st_ls2 in cutlass.range(cutlass.const_expr({subtile_count_var} // {strip_count})):\n"
                 if strip_count > 1
@@ -2124,7 +2105,7 @@ def codegen_tcgen05_staged_epilogue(
         main_stmts = [*prefix_stmts, main_stmt]
     tma_tail = (
         f"if {lifecycle.epi_active}:\n    if {epi_warp0}:\n        {c_pipe}.producer_tail()"
-        if has_tile_store
+        if use_tma
         else ""
     )
     post_lines = list(
