@@ -7473,7 +7473,13 @@ class TestPointwiseGatheredSlab(TestCase):
                 False,
                 ([1, 1024], 8),
             ),
-            ("one-column table", _lookup, (ids, bf16(4096, 1)), False, ([64, 1], 1)),
+            (
+                "one-column table",
+                _lookup,
+                (ids, bf16(4096, 1)),
+                False,
+                ([256, 1], None),
+            ),
             # One element per id is no row either, whatever the layout: one
             # column of a wider table, a position of each picked row, a strided
             # 1-D view. The last two keep the 8 warps of the plain stream they
@@ -7483,7 +7489,7 @@ class TestPointwiseGatheredSlab(TestCase):
                 _lookup,
                 (ids, bf16(4096, 512)[:, :1]),
                 False,
-                ([64, 1], 1),
+                ([256, 1], None),
             ),
             (
                 "one position per picked row",
@@ -8097,6 +8103,67 @@ class TestPointwiseArchConstants(TestCase):
                     TritonPointwiseSeedHeuristic.min_waves_for(env),
                     TritonPointwiseSeedHeuristic.MIN_WAVES,
                 )
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("Compiler pointwise facts are not collected in ref eager mode")
+class TestPointwiseSizeOneDimSeed(TestCase):
+    """Size-1 dims carry stride 1 in PyTorch but never step in memory; they must
+    not be treated as competing contiguous axes in pointwise seed selection."""
+
+    def test_trailing_size_one_dims_keep_wide_tile(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile] + y[tile]
+            return out
+
+        cases = (
+            ((1 << 24,), (0,), [1024]),
+            ((1 << 24, 1), (0,), [1024, 1]),
+            ((1 << 24, 1, 1), (0,), [1024, 1, 1]),
+            ((1, 1 << 24, 1), (1,), [1, 1024, 1]),
+            ((4096, 4096, 1), (1,), [1, 1024, 1]),
+            ((1, 1), (), [1, 1]),
+        )
+        for shape, expected_contig, expected_blocks in cases:
+            with self.subTest(shape=shape):
+                x = torch.randn(shape, device=DEVICE, dtype=torch.float16)
+                bound = add.bind((x, x))
+                (fact,) = bound.config_spec.pointwise_facts
+                self.assertEqual(fact.contig_block_ids, expected_contig)
+                blocks, _ = _pointwise_seed(bound, HOPPER_HARDWARE, 132)
+                self.assertEqual(blocks, expected_blocks)
+
+    def test_real_transpose_still_uses_balanced_tile(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def copy_transposed(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(x.size(), dtype=x.dtype, device=x.device)
+            for tile in hl.tile(out.size()):
+                out[tile] = x[tile]
+            return out
+
+        x = torch.randn((1024, 1024), device=DEVICE, dtype=torch.float16).t()
+        bound = copy_transposed.bind((x,))
+        (fact,) = bound.config_spec.pointwise_facts
+        self.assertEqual(fact.contig_block_ids, (0, 1))
+        blocks, _ = _pointwise_seed(bound, HOPPER_HARDWARE, 132)
+        self.assertEqual(blocks, [128, 128])
+
+    def test_seed_block_sizes_ignores_unit_extent_contig_spec(self) -> None:
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1 << 24))
+        spec.block_sizes.append(BlockSizeSpec(block_id=1, size_hint=1))
+        self.assertEqual(
+            TritonPointwiseSeedHeuristic._seed_block_sizes(
+                spec,
+                target=1024,
+                contig_block_ids=(0, 1),
+                balance_cap=4096,
+            ),
+            [1024, 1],
+        )
 
 
 def _reduction_seed(
