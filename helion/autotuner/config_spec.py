@@ -1430,6 +1430,12 @@ class ConfigSpec:
         # row holds several packets per thread only where they fit
         # (``fits_row_packets``).
         self.cute_row_itemsizes: dict[int, int] = {}
+        # The full slices that threads can move in packets (``slices_in_packets``), in
+        # a kernel of one root loop that loads, computes elementwise and stores: no
+        # reduction combines the threads of a slice, and no view reads it through
+        # another dim, so any number of threads can take it, on an axis of its own or
+        # on that of another one of them (``plan_axis_partner``).
+        self.cute_packed_slices: frozenset[int] = frozenset()
         # Non-reduction tiles that execute simultaneously. Sibling loops and
         # separate roots reuse physical axes during CuTe launch planning.
         # Their paths (``cute_tile_loop_paths``), each with the reduction

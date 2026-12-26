@@ -25,6 +25,7 @@ from ...compile_environment import _symint_expr
 from ...host_function import HostFunction
 from ...indexing_strategy import TileWithOffsetInfo
 from ...indexing_strategy import _get_tile_with_offset_info
+from ...indexing_strategy import _loop_starts_below_zero
 from ...indexing_strategy import _scalar_tensor_index_ast
 from ...indexing_strategy import is_block_size_index
 from ...indexing_strategy import scalar_index_from_the_end
@@ -1105,8 +1106,9 @@ def _cute_access_regions(
     dimension, over every thread and lane: a tile's ``[begin, begin + block)``
     (its begin one symbol per block id, which a ``tile.begin`` index reads
     too), a slice's ``[start, start + size)``, a scalar's ``[k, k + 1)``; None
-    for a dimension indexed by a tensor or by a tile bound computed at run
-    time (``tile.end``).  The lane-loop distribution's barrier analysis
+    for a dimension indexed by a tensor, by a tile bound computed at run
+    time (``tile.end``) or by a scalar that may be negative, which then counts
+    from the dim's end.  The lane-loop distribution's barrier analysis
     (``cute/lane_loops/barriers.py``) needs no barrier between accesses
     whose regions are apart along some dimension.  None when the subscript
     does not resolve against the tensor's dimensions.
@@ -1152,6 +1154,64 @@ def _cute_access_regions(
         if expr is None:
             return None
         return substitute(expr)
+
+    def lowest(part: sympy.Expr, factor: int) -> int | None:
+        """The least value of ``factor * part``, a term of a scalar index; None where
+        no bound of it is known."""
+        if part == 1:
+            return factor
+        origin_info = HostFunction.current().expr_to_origin.get(part)
+        origin = None if origin_info is None else origin_info.origin
+        if isinstance(origin, BlockSizeOrigin) and factor > 0:
+            return factor
+        if type(origin) not in (GridOrigin, TileBeginOrigin, TileEndOrigin):
+            return None
+        assert isinstance(origin, GridOrigin)
+        # 1 where the loops over the block go up, and -1 where they go down.
+        directions = {
+            (step > 0) - (step < 0) if isinstance(step, int) else 0
+            for _begin, step in env.loop_starts.get(origin.block_id, ())
+        }
+        if directions not in ({1}, {-1}):
+            return None
+        (direction,) = directions
+        block_id = _cute_remap_block_id(state, origin.block_id)
+        values: list[int] = []
+        for loop in state.codegen.active_device_loops.get(block_id, ()):
+            bounds = loop.block_id_to_info[block_id]
+            bound, behind = bounds.begin_expr, 0
+            if factor * direction < 0:
+                # The loop's last index is short of its end.
+                bound, behind = bounds.end_expr, direction
+            if bound is not None and bound.is_Integer:
+                index = int(bound) - behind
+            elif factor > 0 and not _loop_starts_below_zero(
+                origin.block_id, frozenset()
+            ):
+                index = 0
+            else:
+                return None
+            # A tile begins at an index of the loop, and ends past one.
+            values.append(factor * (index + isinstance(origin, TileEndOrigin)))
+        return min(values, default=None)
+
+    def counts_from_the_end(index: torch.SymInt) -> bool:
+        """Whether a scalar index may be negative, by the literal bounds of the loops too.
+
+        The device code has its select wherever the signs of the loops' begins
+        alone do not rule that out (``scalar_index_may_be_negative``), so for
+        ``tile.begin - 1`` in a loop from 1 on as well.
+        """
+        expr = _symint_expr(index)
+        if expr is None or not scalar_index_may_be_negative(index):
+            return False
+        total = 0
+        for part, factor in expr.as_coefficients_dict().items():
+            least = lowest(part, int(factor)) if factor == int(factor) else None
+            if least is None:
+                return True
+            total += least
+        return total < 0
 
     def tile_end_interval(expr: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr] | None:
         """The bounds of a scalar index ``tile.end + k``.
@@ -1214,7 +1274,9 @@ def _cute_access_regions(
                 if expr is None
                 else HostFunction.current().expr_to_origin.get(expr)
             )
-            if expr is not None and (interval := tile_end_interval(expr)) is not None:
+            if counts_from_the_end(idx):
+                regions.append(None)
+            elif expr is not None and (interval := tile_end_interval(expr)) is not None:
                 regions.append(interval)
             elif (
                 origin_info is not None

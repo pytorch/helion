@@ -207,6 +207,12 @@ class PersistentReductionEmitter(ReductionEmitter["PersistentReductionStrategy"]
         of ``threads`` threads (asked while the strategy still chooses it)."""
 
     @abc.abstractmethod
+    def slice_packet_rounds(self, numel: object) -> int | None:
+        """The packets each thread takes of a full slice that no reduction
+        reduces, where the config asks for packets, whatever the thread count
+        (``plan_synthetic_lanes`` lays them out); None for any other."""
+
+    @abc.abstractmethod
     def plan_synthetic_lanes(
         self,
         lane_extent: int | None,
@@ -980,10 +986,15 @@ class PersistentReductionStrategy(ReductionStrategy):
             # the whole axis without a lane loop. Without this, a shrunk
             # graph-reduction dim only addresses the first ``thread_count``
             # elements (e.g. layer_norm_bwd's feature axis), leaving the
-            # remaining columns/partial sums uncomputed.
+            # remaining columns/partial sums uncomputed. Packets walk their
+            # elements in that loop on any number of threads.
             needs_synthetic = (
                 merged_tiled_extent
                 or not is_graph_reduction_dim
+                or (
+                    emitter is not None
+                    and emitter.slice_packet_rounds(numel) is not None
+                )
                 or (
                     self._thread_count < next_power_of_2(size_hint)
                     if max_threads is not None

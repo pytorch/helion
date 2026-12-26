@@ -41,8 +41,10 @@ whole row, the warp and the widths the one-warp row reads
 and the search leaves it a width that row reads. A row the code masks (its
 length is no power of two) reads no width when it is held whole, and names
 no fold; neither does a row of more than ``MAX_VECTOR_ROW_LANES`` lanes on
-a warp. The widths are the ones config normalization takes such a row to
-read (``_cute_reduction_plans``). Like it, they do not know the rows that
+a warp, nor a slice that threads move in packets (``takes_slice_packets``),
+which combine nothing and keep their count.
+The widths are the ones config normalization takes such a row to read
+(``_cute_reduction_plans``). Like it, they do not know the rows that
 keep their threads, which no config records: a resident row, which reads
 its width clamped to its lane loop (``ResidentReductionLayout``), a
 register tile's row, which walks scalar lanes, and a partner's, which reads
@@ -88,6 +90,7 @@ from ...._utils import next_power_of_2
 from ....autotuner.heuristic_policy import LoopAxis
 from ..reduction_lanes import WARP_THREADS
 from ..reduction_lanes import fits_row_packets
+from ..reduction_lanes import takes_slice_packets
 from ..reduction_lanes import whole_vector_lanes
 from ..thread_budget import MAX_THREADS_PER_BLOCK
 
@@ -181,7 +184,11 @@ def cute_loop_axes(config_spec: ConfigSpec) -> tuple[LoopAxis, ...]:
             thread_limit = row_threads
             thread_factors = (("cute_tiles_per_block", None),)
             widths = folded_row_widths(config_spec, block_id, extent)
-            if threads.size_hint == extent and widths:
+            if (
+                threads.size_hint == extent
+                and widths
+                and not takes_slice_packets(config_spec, block_id)
+            ):
                 # The largest chunk stands for the row held whole (a row no
                 # config rolls is always held so).
                 whole = (

@@ -185,7 +185,6 @@ from ._ast_pass_utils import _bound_names
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import statement_lists
-from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import LOAD_POLICY_KEYWORDS
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
@@ -194,6 +193,7 @@ from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .lane_invariant_division import LaunchExtents
 from .lane_invariant_division import uniform_load_predicates
 from .memory_ops import tensor_proven_base_alignment
+from .packet_access import match_packet_access
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
 from .persistent_branch_vec import _DTYPE_INFO
@@ -539,7 +539,8 @@ def _register_tensor_accesses(
 
 def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
     """The names of the immutable MLIR vectors that ``body`` loads, with those
-    loaded under a cache hint if ``hinted``."""
+    loaded under a cache hint or a predicate (zeros where it is false) if
+    ``hinted``."""
     tree = ast.Module(body=body, type_ignores=[])
     writes = Counter(
         node.id
@@ -553,44 +554,25 @@ def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
         and isinstance(node.ctx, (ast.Store, ast.Del))
         for name in _binding_write_roots(node)
     }
-    vectors: set[str] = set()
-    for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and writes[node.targets[0].id] == 1
-            and node.targets[0].id not in mutations
-            and isinstance(node.value, ast.Call)
-            # An L2-policy packet load (``_cute_load_l2_evict_last_8b``) has
-            # the call shape of ``cute.arch.load`` (cache_policy_loads.py).
-            and ast.unparse(node.value.func)
-            in {"cute.arch.load", *_CUTE_CACHE_LOAD_HELPER_NAMES}
-            and len(node.value.args) == 2
-            and (
-                not node.value.keywords
-                or hinted
-                and all(
-                    keyword.arg in LOAD_POLICY_KEYWORDS
-                    for keyword in node.value.keywords
-                )
+    kinds = {"packet", "hinted_packet"} | ({"masked_packet"} if hinted else set())
+    return {
+        node.targets[0].id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and writes[node.targets[0].id] == 1
+        and node.targets[0].id not in mutations
+        and (access := match_packet_access(node.value)) is not None
+        and access.kind in kinds
+        and access.width
+        and (
+            not access.keywords
+            or (
+                hinted and all(kw.arg in LOAD_POLICY_KEYWORDS for kw in access.keywords)
             )
-        ):
-            continue
-        vector_type = node.value.args[1]
-        if (
-            isinstance(vector_type, ast.Call)
-            and ast.unparse(vector_type.func) == "ir.VectorType.get"
-            and len(vector_type.args) == 2
-            and not vector_type.keywords
-            and isinstance(vector_type.args[0], ast.List)
-            and len(vector_type.args[0].elts) == 1
-            and isinstance(vector_type.args[0].elts[0], ast.Constant)
-            and type(vector_type.args[0].elts[0].value) is int
-            and vector_type.args[0].elts[0].value > 0
-        ):
-            vectors.add(node.targets[0].id)
-    return vectors
+        )
+    }
 
 
 def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
@@ -3854,6 +3836,20 @@ def _chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
     return extent, width, step, match.group(1)
 
 
+class _LaneQuotient(ast.NodeTransformer):
+    """``lane // width`` as the variable of the split loop that holds it: the mask of a
+    vector (``base + cutlass.Int32(lane // V * S) < extent``) then reads no lane."""
+
+    def __init__(self, lane: str, width: int, chunk: str) -> None:
+        self.quotient = ast.dump(ast.parse(f"{lane} // {width}", mode="eval").body)
+        self.chunk = chunk
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        if ast.dump(node) == self.quotient:
+            return ast.copy_location(ast.Name(id=self.chunk, ctx=ast.Load()), node)
+        return self.generic_visit(node)
+
+
 def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
     """Split each chunked lane loop of ``body`` (``_chunked_lane_mapping``) in
     place into a loop over its vectors around a vector loop of V lanes::
@@ -3909,7 +3905,9 @@ def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
                 f" + cutlass.Int32({vec})\n"
             ).body[0]
             assert isinstance(split, ast.For) and isinstance(split.body[0], ast.For)
-            split.body[0].body.extend(copy.body[1:])
+            split.body[0].body.extend(
+                _LaneQuotient(lane, width, chunk).visit(stmt) for stmt in copy.body[1:]
+            )
             for node in ast.walk(split):
                 if isinstance(node, (ast.stmt, ast.expr)):
                     ast.copy_location(node, stmt)
@@ -3946,28 +3944,16 @@ def _unsplit_chunked_lanes(
 def _moved_tensors(
     env: CompileEnvironment, device_function: DeviceFunction
 ) -> frozenset[str]:
-    """The tensors that a launch may have at another residue than the trace:
-    all but the wrapper's arguments and allocations, and these too if it does
-    more than read tensors.  It can place a view by numbers that a trace with
-    static shapes takes from its stand-ins."""
+    """The tensors that a launch may have at another residue than the trace
+    (``traced_base_test``)."""
     from ..device_function import TensorArg
-    from ..host_function import HostFunction
-    from .promote_output_axis import read_only_host
+    from .promote_output_axis import traced_base_test
 
-    only_reads = read_only_host(
-        HostFunction.current(), integer_metadata_calls=True, allow_barrier=True
-    )
+    stays = traced_base_test(env)
     return frozenset(
         argument.name
         for argument in device_function.arguments
-        if isinstance(argument, TensorArg)
-        and (
-            only_reads is None
-            or (
-                env.tensor_input_source(argument.fake_value) is None
-                and not env.allocation_is_non_overlapping(argument.fake_value)
-            )
-        )
+        if isinstance(argument, TensorArg) and not stays(argument.fake_value)
     )
 
 
