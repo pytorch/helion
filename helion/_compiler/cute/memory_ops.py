@@ -2934,6 +2934,24 @@ def _cute_affine_range_expr(
     return expr
 
 
+def _is_masked_load(node: torch.fx.Node) -> bool:
+    """Whether the load ``node`` has an ``extra_mask`` and reads zero where it is unset."""
+    return len(node.args) > 2 and node.args[2] is not None
+
+
+def _store_can_read_the_source(
+    state: CodegenState, load_node: torch.fx.Node, store_node: torch.fx.Node
+) -> bool:
+    """Whether the store of a loaded value finds the loaded elements when it reads
+    the source itself: no mask chose among them, and neither the store nor what
+    stands between the two writes the source."""
+    from .view_ops import _tensor_written_until
+
+    return not _is_masked_load(load_node) and not _tensor_written_until(
+        state.codegen, load_node, store_node
+    )
+
+
 def _codegen_cute_affine_range_store(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -2945,6 +2963,7 @@ def _codegen_cute_affine_range_store(
 ) -> ast.AST | None:
     from ..ast_extension import create
     from .indexing import CuteAffineRangeIndex
+    from .view_ops import _tensor_written_until
 
     affine_positions = [
         (pos, idx)
@@ -2968,6 +2987,8 @@ def _codegen_cute_affine_range_store(
     if index_expr is None:
         return None
     backend = env.backend
+    # What a thread does for each of its elements, one loop for each statement.
+    body: list[str] = []
     if (
         value_node is not None
         and value_node.op == "call_function"
@@ -3001,6 +3022,28 @@ def _codegen_cute_affine_range_store(
             return None
         source_name = state.device_function.tensor_arg(source_tensor).name
         value_expr = f"{source_name}[{source_index_expr}]"
+        storage_dtype = (
+            "cutlass.Uint8"
+            if source_tensor.dtype is torch.bool
+            else backend.dtype_str(source_tensor.dtype)
+        )
+        assert state.fx_node is not None
+        if _tensor_written_until(state.codegen, value_node, state.fx_node):
+            # The thread may store an element that it has yet to read: it reads all of
+            # its elements first.
+            held = state.device_function.new_var("affine_held", dce=False)
+            declaration = statement_from_string(
+                f"{held} = cute.make_rmem_tensor(({affine.factor},), {storage_dtype})"
+            )
+            grid = state.codegen.current_grid_state
+            if grid is None or grid.hoist_parent_statements is None:
+                state.add_statement(declaration)
+            else:
+                # Not in the body, where each loop over a thread's lanes would repeat it
+                # along with all that reads it.
+                grid.hoist_parent_statements.append(declaration)
+            body.append(f"{held}[{lane_var}] = {storage_dtype}({value_expr})")
+            value_expr = f"{held}[{lane_var}]"
         if source_tensor.dtype is torch.bool:
             value_expr = f"({value_expr} != cutlass.Uint8(0))"
     elif isinstance(value, CuteAffineRangeIndex):
@@ -3031,16 +3074,25 @@ def _codegen_cute_affine_range_store(
         f"{tensor_name}.__setitem__({_cute_index_tuple([index_expr])}, {value_expr})"
     )
     mask_var = _cute_active_mask_var(state, block_id)
-    if mask_var is not None:
+    if mask_var is not None and not body:
         store_expr = f"{store_expr} if {mask_var} else None"
-
+    body.append(store_expr)
+    loops = [
+        create(
+            ast.For,
+            target=create(ast.Name, id=lane_var, ctx=ast.Store()),
+            iter=expr_from_string(f"range({affine.factor})"),
+            body=[statement_from_string(statement)],
+            orelse=[],
+            type_comment=None,
+        )
+        for statement in body
+    ]
+    if len(loops) == 1:
+        return loops[0]
+    # One statement, which a loop over the lanes of the thread repeats as a whole.
     return create(
-        ast.For,
-        target=create(ast.Name, id=lane_var, ctx=ast.Store()),
-        iter=expr_from_string(f"range({affine.factor})"),
-        body=[create(ast.Expr, value=expr_from_string(store_expr))],
-        orelse=[],
-        type_comment=None,
+        ast.If, test=expr_from_string(mask_var or "True"), body=loops, orelse=[]
     )
 
 
@@ -3377,8 +3429,14 @@ def _is_cute_affine_range_load_for_store(
     subscript: list[object] | tuple[object, ...],
     ast_subscript: list[object] | tuple[object, ...],
 ) -> bool:
+    """Whether ``_codegen_cute_affine_range_store`` copies the loaded range of a tile
+    at every store of it, and the load needs no value.
+
+    Each thread copies several elements, which no one value stands for.  So a copy
+    whose load a mask or a store behind it sets apart from the source is refused."""
     from .indexing import CuteAffineRangeIndex
     from .indexing import match_cute_affine_range_iota
+    from .view_ops import _tensor_written_until
 
     def stores_affine_range(user: torch.fx.Node) -> bool:
         store_subscript = user.args[1]
@@ -3389,12 +3447,29 @@ def _is_cute_affine_range_load_for_store(
             and match_cute_affine_range_iota(store_subscript[0]) is not None
         )
 
-    return (
+    if not (
         _cute_load_only_feeds_stores(state, stores_affine_range)
         and len(subscript) == 1
         and len(ast_subscript) == 1
         and isinstance(ast_subscript[0], CuteAffineRangeIndex)
-    )
+    ):
+        return False
+    load_node = state.fx_node
+    assert load_node is not None
+    if _is_masked_load(load_node):
+        raise exc.BackendUnsupported(
+            "cute", "an extra_mask on the load of an hl.arange() range of a tile"
+        )
+    if any(
+        _tensor_written_until(state.codegen, load_node, user, store_counts=False)
+        for user in load_node.users
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a copy along an hl.arange() range of a tile whose source may be written "
+            "between the load and the store",
+        )
+    return True
 
 
 def _cute_positive_1d_slice_bounds(
@@ -3417,7 +3492,24 @@ def _is_cute_strided_slice_load_for_store(
     tensor: torch.Tensor,
     subscript: list[object] | tuple[object, ...],
 ) -> bool:
-    def stores_positive_1d_slice(user: torch.fx.Node) -> bool:
+    """Whether ``_codegen_cute_strided_slice_store`` copies the loaded slice at every
+    store of it, and the load needs no value.
+
+    It has the answer from the same arguments, those of the nodes: a bound that a node
+    computes is no number there, whatever its value.  The bounds are asked for last,
+    where all else holds: ``_cute_positive_1d_slice_bounds`` compiles the program for
+    the one size that a dynamic tensor has now.
+    """
+    load_node = state.fx_node
+    if load_node is None or tensor.ndim != 1 or len(subscript) != 1:
+        return False
+    source_subscript = load_node.args[1]
+    assert isinstance(source_subscript, (list, tuple))
+    if not isinstance(source_subscript[0], slice):
+        return False
+    slices: list[tuple[torch.Tensor, object]] = [(tensor, source_subscript[0])]
+
+    def stores_a_slice(user: torch.fx.Node) -> bool:
         target_node = user.args[0]
         if not isinstance(target_node, torch.fx.Node):
             return False
@@ -3425,19 +3517,24 @@ def _is_cute_strided_slice_load_for_store(
         if not isinstance(target_tensor, torch.Tensor) or target_tensor.ndim != 1:
             return False
         store_subscript = user.args[1]
-        return (
-            isinstance(store_subscript, (list, tuple))
-            and len(store_subscript) == 1
-            and _cute_positive_1d_slice_bounds(target_tensor, store_subscript[0])
-            is not None
-        )
+        if (
+            not isinstance(store_subscript, (list, tuple))
+            or len(store_subscript) != 1
+            or not isinstance(store_subscript[0], slice)
+        ):
+            return False
+        slices.append((target_tensor, store_subscript[0]))
+        return _store_can_read_the_source(state, load_node, user)
 
-    return (
-        _cute_load_only_feeds_stores(state, stores_positive_1d_slice)
-        and tensor.ndim == 1
-        and len(subscript) == 1
-        and _cute_positive_1d_slice_bounds(tensor, subscript[0]) is not None
-    )
+    if not _cute_load_only_feeds_stores(state, stores_a_slice):
+        return False
+    lengths = set()
+    for sliced, index in slices:
+        bounds = _cute_positive_1d_slice_bounds(sliced, index)
+        if bounds is None:
+            return False
+        lengths.add(bounds[3])
+    return len(lengths) == 1
 
 
 def _codegen_cute_strided_slice_store(
@@ -3478,6 +3575,9 @@ def _codegen_cute_strided_slice_store(
         if (
             not isinstance(source_subscript, (list, tuple))
             or len(source_subscript) != 1
+            or not isinstance(source_subscript[0], slice)
+            or state.fx_node is None
+            or not _store_can_read_the_source(state, value_node, state.fx_node)
         ):
             return None
         source_bounds = _cute_positive_1d_slice_bounds(
@@ -3535,11 +3635,6 @@ def _codegen_cute_store_loaded_index_trailing_slices(
 
     if value_node.target is not load or len(value_node.args) < 2:
         return None
-    if len(value_node.args) > 2 and value_node.args[2] is not None:
-        # The load's ``extra_mask`` reads zero where it is unset; the copy
-        # below masks the source by its index alone, so the regular store
-        # takes a masked load.
-        return None
     source_tensor_node = value_node.args[0]
     if not isinstance(source_tensor_node, torch.fx.Node):
         return None
@@ -3563,6 +3658,12 @@ def _codegen_cute_store_loaded_index_trailing_slices(
         return None
     trailing_store = subscript[indexer_value.ndim :]
     if not all(idx == slice(None) for idx in trailing_store):
+        return None
+    if state.fx_node is None or not _store_can_read_the_source(
+        state, value_node, state.fx_node
+    ):
+        # The copy below reads the source again and masks it by its index alone.
+        # The regular store takes what the load found.
         return None
     env = CompileEnvironment.current()
     # A trailing slice whose block a lane strategy holds (any full slice's

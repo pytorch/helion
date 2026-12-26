@@ -37,6 +37,7 @@ from .handler_ops import promoted_stack_operands
 from .target_facts import static_smem_budget
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from ..aten_lowering import LoweringContext
@@ -64,6 +65,43 @@ def _(state: CodegenState) -> ast.AST:
     return state.ast_arg(0)
 
 
+def _may_write_loaded_tensor(
+    node: torch.fx.Node,
+    load_node: torch.fx.Node,
+    runtime_proof: Callable[[torch.Tensor, torch.Tensor], bool] | None = None,
+) -> bool:
+    """Whether the operation ``node`` is a store or an atomic that can target the
+    tensor of ``load_node``.
+
+    Default-deny: a write counts unless every possible host-storage origin pair
+    is proved disjoint (``tensors_have_proven_disjoint_storage``, with its
+    ``runtime_proof``).  Fresh allocations and bound input-span guards are useful
+    only while their provenance remains valid; disjoint syntactic roots alone are
+    insufficient.  Any store through a stack tensor's pointer table counts, and
+    so does any write when the loaded value is not a host tensor.
+    """
+    from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
+
+    if node.op != "call_function" or not node.args:
+        return False
+    if node.target is not memory_ops.store and node.target not in ATOMIC_OPS:
+        return False
+    tensors = (load_node.args[0], node.args[0])
+    values = [
+        tensor.meta.get("val")
+        for tensor in tensors
+        if isinstance(tensor, torch.fx.Node) and tensor.target is _host_tensor
+    ]
+    loaded, written = values if len(values) == 2 else (None, None)
+    return not (
+        isinstance(loaded, torch.Tensor)
+        and isinstance(written, torch.Tensor)
+        and tensors_have_proven_disjoint_storage(
+            CompileEnvironment.current(), loaded, written, runtime_proof=runtime_proof
+        )
+    )
+
+
 def _tensor_written_anywhere(cg: GenerateAST, load_node: torch.fx.Node) -> bool:
     """True unless no store or atomic in the kernel can target the loaded tensor.
 
@@ -71,44 +109,58 @@ def _tensor_written_anywhere(cg: GenerateAST, load_node: torch.fx.Node) -> bool:
     load, at elements other threads loaded, so any write to the same storage
     (in this graph or a nested loop graph, before or after the load, by any
     thread) could change what they observe; be conservative and refuse the
-    re-read whenever the tensor may be written at all.  Default-deny: a write
-    counts unless every possible host-storage origin pair is proved disjoint.
-    Fresh allocations and bound input-span guards are useful only while their
-    provenance remains valid; disjoint syntactic roots alone are insufficient.
-    A loaded value that is not a host tensor is treated as written, and so is
-    any tensor when the kernel stores through a stack tensor's pointer table.
+    re-read whenever the tensor may be written at all
+    (``_may_write_loaded_tensor``).  A loaded value that is not a host tensor is
+    treated as written.
     """
-    from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
-
     tensor = load_node.args[0]
     if not (isinstance(tensor, torch.fx.Node) and tensor.target is _host_tensor):
         return True
+    return any(
+        _may_write_loaded_tensor(node, load_node)
+        for graph_info in cg.codegen_graphs
+        for node in graph_info.graph.nodes
+    )
 
-    def _storages_disjoint(left: torch.fx.Node, right: torch.fx.Node) -> bool:
-        left_val = left.meta.get("val")
-        right_val = right.meta.get("val")
-        return (
-            isinstance(left_val, torch.Tensor)
-            and isinstance(right_val, torch.Tensor)
-            and tensors_have_proven_disjoint_storage(
-                CompileEnvironment.current(), left_val, right_val
-            )
+
+def _tensor_written_until(
+    cg: GenerateAST,
+    load_node: torch.fx.Node,
+    store_node: torch.fx.Node,
+    *,
+    store_counts: bool = True,
+) -> bool:
+    """Whether anything between ``load_node`` and the store ``store_node`` of its graph
+    can change elements that another thread or lane loaded: a store or an atomic, also
+    one that a loop or a branch between the two runs, and with ``store_counts`` the
+    store itself.  A store that puts the loaded value back in its place changes none.
+
+    Code that asks no call which arguments share memory
+    (``CompileEnvironment.storage_facts_enforced``) takes any two of them as one."""
+    from ..device_ir import control_flow_child_graph_ids
+
+    env = CompileEnvironment.current()
+    proof = None if env.storage_facts_enforced else _no_call_is_asked
+
+    def writes(node: torch.fx.Node) -> bool:
+        if node.target is memory_ops.store and node.args[:3] == (
+            *load_node.args[:2],
+            load_node,
+        ):
+            return False
+        return _may_write_loaded_tensor(node, load_node, proof) or any(
+            writes(inner)
+            for graph_id in control_flow_child_graph_ids(node)
+            for inner in cg.get_graph(graph_id).graph.nodes
         )
 
-    for graph_info in cg.codegen_graphs:
-        for node in graph_info.graph.nodes:
-            if node.op != "call_function" or not node.args:
-                continue
-            if node.target is not memory_ops.store and node.target not in ATOMIC_OPS:
-                continue
-            target = node.args[0]
-            if not (
-                isinstance(target, torch.fx.Node) and target.target is _host_tensor
-            ):
-                return True
-            if not _storages_disjoint(tensor, target):
-                return True
-    return False
+    node = load_node.next
+    while node is not store_node:
+        assert node.op != "root"
+        if writes(node):
+            return True
+        node = node.next
+    return store_counts and writes(store_node)
 
 
 # What a kernel compiles that holds one of the two forms this backend takes

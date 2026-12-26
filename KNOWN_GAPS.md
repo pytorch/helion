@@ -728,6 +728,39 @@ these labelled lines.
   (the `make_ptr` case placed as above) and
   `test_a_store_of_unknown_origin_writes_every_tensor_where_origin_main_kept_the_nest`.
 
+## cute-standalone-module-reads-again-behind-an-alias
+
+- Area: the CuTe backend's lowerings that read a loaded tensor again behind
+  its load (`hl.split`, a reshape that moves elements between threads, a
+  matmul's serial K loop and its fold), in the standalone module that the
+  ahead-of-time cache writes without a structural policy
+  (`CompileEnvironment.storage_facts_enforced` is false).
+- What is wrong: they ask `_tensor_written_anywhere` whether a store of the
+  kernel can write the tensor, which takes two arguments for two memories
+  where the binding proved it. A bound kernel binds again for a call that
+  gives both one memory. The module asks no call and runs the same code:
+
+  ```
+  for rows in hl.tile(x.size(0)):  # x is n x 2
+      value = x[rows, :]
+      y[rows, :] = 0.0
+      left[rows], right[rows] = hl.split(value)
+  ```
+
+  The code generated under `without_storage_facts()` reads `x` again for both
+  halves, behind the store to `y`. Called with `y` for `x`, 1024 x 2 of fp32,
+  all 2,048 elements are wrong (`block_sizes=[8]`, `num_threads=[8, 2]`,
+  GB300, on `main` at ebd2f0080); with two memories they are right.
+- Since: on `main` when the entry was added.
+- Why deferred: without the binding's proof every argument that the kernel
+  stores into can be the loaded tensor, and most kernels store into one. Of 40
+  random configs of a product `c[rows, columns] = a[rows, :] @ b[:, columns]`
+  of 64 x 64 matrices that such a module has today, 9 in fp32 and 29 in int32
+  read an operand again and would be refused. A fix lets the module check its
+  calls, as the dependency-free export does (`_standalone_validate_aliases`),
+  or searches the config under the stricter proof.
+- Pinned by: none.
+
 ## cute-free-range-load-stored-along-a-symbolic-slice
 
 - Area: CuTe backend: the thread axis of a free `hl.arange` (one bound
