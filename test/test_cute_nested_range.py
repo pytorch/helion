@@ -639,6 +639,363 @@ def test_grid_step_is_not_a_coordinate_for_an_independent_range(
     torch.testing.assert_close(actual[:, :32], expected)
 
 
+def test_grid_accumulator_needs_the_full_range_before_a_rolled_sum() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def accumulate(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((x.size(0),), device=x.device, dtype=x.dtype)
+        for rows in hl.tile(x.size(0)):
+            acc = hl.zeros([rows, 32], dtype=x.dtype)
+            for start in hl.grid(0, x.size(1), 256):
+                acc = acc + x[rows, hl.arange(32) * 8 + start]
+            out[rows] = acc.sum(1)
+        return out
+
+    bound = cpu_bind(accumulate, (torch.empty(32, 1024),))
+
+    def render(rows: int, threads: int, chunk: int) -> str:
+        return bound.to_code(
+            helion.Config(
+                block_sizes=[rows], num_threads=[rows, threads], reduction_loops=[chunk]
+            )
+        )
+
+    # A single thread cannot hold the vector here. Eight would keep
+    # only the first chunk and add those same eight values four times.
+    for rows, threads, chunk in ((8, 1, 32), (8, 8, 8), (32, 8, 8)):
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="outside a rolled reduction"
+        ):
+            render(rows, threads, chunk)
+    # Even when the row tile also has 32 elements the range indexes
+    # columns. Both thread axes must survive launch simplification.
+    code = render(32, 32, 32)
+    assert "iota = cutlass.Int32(cute.arch.thread_idx()[0])" in code
+    assert "block=(32, 32, 1)" in code
+
+
+def test_mean_and_variance_of_a_grid_accumulator_keep_its_range() -> None:
+    """Each sums on an extra node, which has no ``dim`` of its own."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def spread(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((x.size(0),), device=x.device, dtype=x.dtype)
+        for rows in hl.tile(x.size(0)):
+            acc = hl.zeros([rows, 32], dtype=x.dtype)
+            for start in hl.grid(0, x.size(1), 256):
+                acc = acc + x[rows, hl.arange(32) * 8 + start]
+            out[rows] = acc.mean(1) + acc.var(1)
+        return out
+
+    bound = cpu_bind(spread, (torch.empty(32, 1024),))
+    for rows in (8, 32):
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[rows], num_threads=[rows, 32], reduction_loops=[32]
+            )
+        )
+        assert "iota = cutlass.Int32(cute.arch.thread_idx()[0])" in code
+
+
+def test_grid_range_survives_nested_and_successive_loops() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def maximum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((x.size(0),), device=x.device, dtype=x.dtype)
+        for rows in hl.tile(x.size(0)):
+            acc = hl.zeros([rows, 32], dtype=x.dtype)
+            for part in hl.grid(2):
+                for start in hl.grid(0, x.size(1), 256):
+                    acc = acc + x[rows, hl.arange(32) * 8 + start, part]
+            for offset in hl.grid(0, x.size(1), 256):
+                acc = acc + x[rows, hl.arange(32) * 8 + offset, 2]
+            out[rows] = acc.amax(1)
+        return out
+
+    bound = cpu_bind(maximum, (torch.empty(32, 1024, 3),))
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="outside a rolled reduction"
+    ):
+        bound.to_code(
+            helion.Config(block_sizes=[32], num_threads=[32, 8], reduction_loops=[8])
+        )
+    code = bound.to_code(
+        helion.Config(block_sizes=[32], num_threads=[32, 32], reduction_loops=[32])
+    )
+    assert code.count("= cutlass.Int32(cute.arch.thread_idx()[0])") >= 2
+    assert "iota = indices_0 - tile_offset_0" not in code
+
+
+@pytest.mark.parametrize("mask_axis", [0, 1])
+def test_grid_range_and_mask_inside_branch_follow_their_axes(mask_axis: int) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def gated(x: torch.Tensor, axis: hl.constexpr) -> torch.Tensor:
+        out = torch.empty((x.size(0),), dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            acc = hl.zeros([rows, 32], dtype=x.dtype)
+            for start in hl.grid(0, x.size(1), 256):
+                if start > 0:
+                    acc = acc + hl.load(
+                        x,
+                        [rows, hl.arange(32) * 8 + start],
+                        extra_mask=(hl.arange(1, 33) <= 16).unsqueeze(axis),
+                    )
+            out[rows] = acc.T.sum(0)
+        return out
+
+    bound = cpu_bind(gated, (torch.empty(32, 1024), mask_axis))
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="outside a rolled reduction"
+    ):
+        bound.to_code(
+            helion.Config(block_sizes=[32], num_threads=[32, 8], reduction_loops=[8])
+        )
+    code = bound.to_code(
+        helion.Config(block_sizes=[32], num_threads=[32, 32], reduction_loops=[32])
+    )
+    assert "iota = cutlass.Int32(cute.arch.thread_idx()[0])" in code
+    if mask_axis == 0:
+        assert "iota_1 = 1 + cutlass.Int32(cute.arch.thread_idx()[0])" in code
+    else:
+        assert "iota_1 = 1 + (indices_0 - tile_offset_0)" in code
+
+
+@pytest.mark.parametrize(
+    ("columns", "layout", "row_axis"),
+    [
+        (8, {"reduction_loops": [8]}, 1),
+        (1, {"reduction_loops": [8]}, 0),
+        (32, {}, 1),
+    ],
+    ids=["rolled", "one-thread", "persistent"],
+)
+def test_row_mask_beside_a_sum_of_its_length_keeps_the_row_axis(
+    columns: int, layout: dict[str, list[int]], row_axis: int
+) -> None:
+    """The reduction never reads this range, so its threads do not matter."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def masked(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for rows in hl.tile(x.size(0)):
+            total = x[rows, :].sum(1)
+            hl.store(out, [rows], total, extra_mask=hl.arange(32) < 16)
+        return out
+
+    bound = cpu_bind(masked, (torch.empty(64, 32), torch.empty(64)))
+
+    def render(rows: int) -> str:
+        return bound.to_code(
+            helion.Config(block_sizes=[rows], num_threads=[rows, columns], **layout)
+        )
+
+    assert f"iota = cutlass.Int32(cute.arch.thread_idx()[{row_axis}])" in render(32)
+    # A tile of 16 rows has no element for half of the mask.
+    with pytest.raises(helion.exc.BackendUnsupported, match="along a tile of 16"):
+        render(16)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_store_through_a_range_keeps_the_axis_of_the_range(masked: bool) -> None:
+    """The row sums move onto its lanes, which a mask of the range follows too."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def scattered(
+        x: torch.Tensor, out: torch.Tensor, masked: hl.constexpr
+    ) -> torch.Tensor:
+        for rows in hl.tile(x.size(0)):
+            bins = hl.arange(32)
+            mask = bins < 16 if masked else None
+            hl.store(out, [rows.begin + bins], x[rows, :].sum(1), extra_mask=mask)
+        return out
+
+    bound = cpu_bind(scattered, (torch.empty(64, 32), torch.empty(64), masked))
+    code = bound.to_code(helion.Config(block_sizes=[32], num_threads=[32, 32]))
+    assert "indices_1 = cutlass.Int32(cute.arch.thread_idx()[0])" in code
+    assert "bins = indices_1 - 0" in code
+    assert "= cutlass.Float32(rebind_smem[indices_1 - 0])" in code
+
+
+def test_row_mask_of_a_store_through_loaded_indices_keeps_the_row_axis() -> None:
+    """The tile sizes the index, so no lane stores the element of another."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def permuted(
+        x: torch.Tensor, perm: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        for rows in hl.tile(x.size(0)):
+            keep = hl.arange(32) < 16
+            hl.store(out, [perm[rows]], x[rows, :].sum(1), extra_mask=keep)
+        return out
+
+    args = (torch.empty(64, 32), torch.empty(64, dtype=torch.int64), torch.empty(64))
+    code = cpu_bind(permuted, args).to_code(
+        helion.Config(block_sizes=[32], num_threads=[32, 32])
+    )
+    assert "iota = cutlass.Int32(cute.arch.thread_idx()[1])" in code
+
+
+@pytest.mark.parametrize("second", ["load mask", "store index", "one of two indices"])
+def test_one_range_cannot_follow_rows_and_columns(second: str) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def shared(
+        x: torch.Tensor, out: torch.Tensor, wide: torch.Tensor, second: hl.constexpr
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for rows in hl.tile(x.size(0)):
+            lanes = hl.arange(32)
+            keep = lanes < 16
+            if second == "load mask":
+                row = hl.load(x, [rows, slice(None)], extra_mask=keep[None, :])
+            elif second == "store index":
+                row = x[rows, :]
+                hl.store(wide, [rows, lanes, 0], 1.0)
+            else:
+                row = x[rows, :]
+                layer = hl.zeros([1, 32], dtype=torch.int32)
+                hl.store(wide, [rows, lanes, layer], 1.0)
+            hl.store(out, [rows], row.sum(1), extra_mask=keep)
+        return out, wide
+
+    args = (torch.empty(64, 32), torch.empty(64), torch.empty(64, 32, 2))
+    bound = cpu_bind(shared, (*args, second))
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="along a tile and along another"
+    ):
+        bound.to_code(helion.Config(block_sizes=[32], num_threads=[32, 32]))
+
+
+def test_grid_accumulator_passed_through_an_if_keeps_its_range() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def reset(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty((x.size(0),), dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            acc = hl.zeros([rows, 32], dtype=x.dtype)
+            for start in hl.grid(0, x.size(1), 256):
+                acc = acc + x[rows, hl.arange(32) * 8 + start]
+                if start == 0:
+                    acc = hl.zeros([rows, 32], dtype=x.dtype)
+            out[rows] = acc.sum(1)
+        return out
+
+    bound = cpu_bind(reset, (torch.empty(32, 1024),))
+    code = bound.to_code(
+        helion.Config(block_sizes=[32], num_threads=[32, 32], reduction_loops=[32])
+    )
+    assert "iota = cutlass.Int32(cute.arch.thread_idx()[0])" in code
+
+
+def test_range_for_atomic_is_independent_of_rolled_sum() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def histogram(
+        x: torch.Tensor, hist: torch.Tensor, peak: torch.Tensor, first: hl.constexpr
+    ) -> torch.Tensor:
+        out = torch.empty((x.size(0),), device=x.device, dtype=x.dtype)
+        for row in hl.grid(x.size(0)):
+            total = x[row, :].sum()
+            out[row] = total
+            bins = hl.arange(first, first + 32).to(torch.int8).to(torch.int64)
+            hl.atomic_add(hist, [bins], total)
+            if row > 0:
+                hl.atomic_max(peak, [bins], total)
+        return out
+
+    def render(first: int) -> str:
+        args = (torch.empty(256, 32), torch.empty(288), torch.empty(288), first)
+        return cpu_bind(histogram, args).to_code(
+            helion.Config(block_sizes=[], reduction_loops=[8])
+        )
+
+    assert render(96).count(" in range(32)") == 2
+    # Int8 wraps these to 0..31, which the atomics' own loops would not do.
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="outside a rolled reduction"
+    ):
+        render(256)
+
+
+# The last index alone wraps in uint8.  In float16 both ends of the refused
+# range are exact and 2049 between them is not.
+@pytest.mark.parametrize(
+    ("first", "end", "dtype", "exact"),
+    [
+        (224, 256, torch.uint8, True),
+        (225, 257, torch.uint8, False),
+        (2016, 2049, torch.float16, True),
+        (2048, 2081, torch.float16, False),
+        (0, 2, torch.bool, True),
+        (0, 32, torch.bool, False),
+    ],
+)
+def test_atomic_counts_over_a_range_only_through_exact_casts(
+    first: int, end: int, dtype: torch.dtype, exact: bool
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def count(
+        hist: torch.Tensor, first: hl.constexpr, end: hl.constexpr, dtype: hl.constexpr
+    ) -> torch.Tensor:
+        for _ in hl.grid(1):
+            bins = hl.arange(first, end).to(dtype).to(torch.int64)
+            hl.atomic_add(hist, [bins], 1.0)
+        return hist
+
+    bound = cpu_bind(count, (torch.empty(4096), first, end, dtype))
+    config = helion.Config(block_sizes=[])
+    if exact:
+        code = bound.to_code(config)
+        assert f" in range({end - first})" in code
+        assert f"cutlass.Int32({first})" in code
+    else:
+        with pytest.raises(helion.exc.BackendUnsupported, match="requires an active"):
+            bound.to_code(config)
+
+
+@pytest.mark.parametrize(
+    ("first", "dtype", "value"),
+    [
+        (256, torch.int8, "cutlass.Int8(256 + (indices_1 - 0))"),
+        (
+            2**31 - 16,
+            torch.int64,
+            "cutlass.Int64(2147483632 + cutlass.Int64(indices_1 - 0))",
+        ),
+        (
+            2**32,
+            torch.int64,
+            "cutlass.Int64(4294967296 + cutlass.Int64(indices_1 - 0))",
+        ),
+    ],
+)
+def test_atomic_loop_does_not_stand_in_for_a_range_it_cannot_hold(
+    first: int, dtype: torch.dtype, value: str
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def leader(
+        hist: torch.Tensor, first: hl.constexpr, dtype: hl.constexpr
+    ) -> torch.Tensor:
+        for _ in hl.grid(1):
+            hl.atomic_add(hist, [hl.arange(first, first + 32, dtype=dtype)], 1.0)
+        return hist
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def per_thread(
+        x: torch.Tensor, hist: torch.Tensor, first: hl.constexpr, dtype: hl.constexpr
+    ) -> torch.Tensor:
+        out = torch.empty((x.size(0),), device=x.device, dtype=x.dtype)
+        for row in hl.grid(x.size(0)):
+            out[row] = x[row, :].sum()
+            bins = hl.arange(first, first + 32, dtype=dtype)
+            hl.atomic_add(hist, [bins], x[row, :])
+        return out
+
+    hist = torch.empty(1).expand(first + 32)
+    # One thread's loop counts in Int32 from ``first``: 256..287 where int8
+    # has wrapped to 0..31, and 0..31 where the index is past Int32.
+    with pytest.raises(helion.exc.BackendUnsupported, match="requires an active"):
+        _render(leader, hist, first, dtype)
+    # Where each thread holds one entry, it computes its own in ``dtype``.
+    code = _render(per_thread, torch.empty(8, 32), hist, first, dtype)
+    assert f"bins = {value}" in code
+    (pointer,) = [line for line in code.splitlines() if "crd2idx" in line]
+    assert "bins" in pointer
+
+
 def test_gather_widens_a_static_range_whose_last_increment_passes_int32() -> None:
     """The range that an ordinary nested loop is refused for compiles around
     a gather, which gives its loop an Int64 counter."""

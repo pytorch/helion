@@ -2609,7 +2609,7 @@ class TestReductions(RefEagerTestBase, TestCase):
                 return_value=False,
             ),
             self.assertRaisesRegex(
-                helion.exc.BackendUnsupported, "computed outside its loop"
+                helion.exc.BackendUnsupported, "needs one thread per element"
             ),
         ):
             bound.to_code(config)
