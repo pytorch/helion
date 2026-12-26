@@ -56,6 +56,7 @@ from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import _tighter
 from helion._compiler.cute.address_maps import uniform_symbol
+from helion._compiler.cute.address_maps import whole_quantities
 from helion._compiler.cute.block_uniform import block_uniform
 from helion._compiler.cute.lane_loops import barriers as lane_barriers
 from helion._compiler.cute.lane_loops import placement as lane_placement
@@ -3011,6 +3012,80 @@ def test_device_loop_accesses_moving_backwards_close_the_body(
     assert _kinds(items) == expected, [ast.unparse(s)[:60] for s in items]  # pyrefly: ignore [bad-argument-type]
 
 
+@pytest.mark.parametrize(
+    ("stride", "expected"),
+    [
+        pytest.param(8, ["stmt"], id="side_by_side"),
+        pytest.param(4, ["stmt", "sync"], id="overlapping"),
+    ],
+)
+def test_vectors_masked_by_their_first_element_are_one_threads(
+    stride: int, expected: list[str]
+) -> None:
+    # Each of four threads stores the eight elements from ``base`` on, under a
+    # mask of ``base`` alone.  The bound of ``base``, 1000, tells nothing beside
+    # the lane: another thread's base could lie one element further.  Its parts
+    # do: the threads' vectors lie side by side when their stride is eight, and
+    # the chunks when theirs is 32.  With a stride of four each thread stores in
+    # its last four lanes what the next thread stores in its first four, and the
+    # order of the lanes matters.
+    headers = ast.parse(
+        "for chunk in range(cutlass.Int32(0), cutlass.Int32(1000), cutlass.Int32(32)):\n"
+        "    for lane in cutlass.range_constexpr(8):\n"
+        "        pass"
+    ).body
+    assert isinstance(headers[0], ast.For)
+    lanes = headers[0].body[0]
+    assert isinstance(lanes, ast.For)
+    items: list[ast.AST | LanePlacement] = [
+        *ast.parse(f"if mask:\n    {_pointer('x', 'base + lane')}.store(c)").body
+    ]
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 4},
+        definitions=ast.parse(
+            f"base = chunk + cutlass.Int32(cute.arch.thread_idx()[0]) * {stride}\n"
+            "mask = base < 1000\n"
+        ).body,
+        masks=frozenset({"mask"}),
+        loop_variables=frozenset({"chunk", "lane", "base"}),
+        loop_body=items,
+        loop_headers=[headers[0], lanes],
+        lane_variables=frozenset({"lane"}),
+    )
+    assert _kinds(items) == expected, [ast.unparse(s)[:60] for s in items]  # pyrefly: ignore [bad-argument-type]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_rows(x: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> None:
+    wide = left.size(1)
+    for rows in hl.tile(x.size(0)):
+        left[rows, :] = x[rows, :wide]
+        right[rows, :] = x[rows, wide:]
+
+
+def test_a_rolled_slice_of_vectors_runs_beside_the_lanes_of_another_one() -> None:
+    """Without a barrier in its innermost loop, nothing holds the rolled slice inside
+    the other slice's lane loop, which would store it once per lane."""
+    x = torch.zeros(24, 1024, dtype=torch.int8)
+    code = _generate(
+        _split_rows,
+        (x, x[:, :1000].clone(), x[:, 1000:].clone()),
+        block_sizes=[1],
+        num_threads=[0, 4, 4],
+        reduction_loops=[256],
+        cute_vector_widths=[8, 8, 1],
+    )
+    function = _kernel_function(code)
+    assert not _barriers(function), code
+    assert "mask_1 = reduction_lane_base_1 < 1000" in code
+    (lanes,) = _loops(function, "synthetic_lane_2")
+    assert _accesses(lanes, "right") and not _accesses(lanes, "left"), code
+    assert _accesses(_loops(function, "roffset_1")[0], "left"), code
+
+
 def _inner_loop(column: str) -> str:
     return textwrap.dedent(
         f"""
@@ -3823,6 +3898,192 @@ def test_loads_at_a_loaded_offset_are_ahead_of_the_stores(
         and "x.iterator" in ast.unparse(node)
     )
     assert load < barrier.lineno < store, code
+
+
+# 126 times this rounds down as a double.
+_FAR = 2**53 + 33
+
+
+@pytest.mark.parametrize(
+    ("base", "below", "loop", "read", "stored", "meet"),
+    [
+        ("8 * tid", 500, "", "base + 500", "base", False),
+        # Thread 63 reads element 0 in the second pair, which thread 0 stores.
+        ("2 * tid", 127, "", f"(base - 128) * {_FAR}", f"base * {_FAR}", False),
+        ("2 * tid", 127, "", f"(base - 126) * {_FAR}", f"base * {_FAR}", True),
+        # Thread 62 stores element 496, which thread 0 reads where it loads -1, in the
+        # last but one iteration of a descending loop, and for the remainder of -1,
+        # which has the sign of the dividend.
+        ("8 * tid", 500, "", "base + 497 + offsets_of_tid", "base", True),
+        ("8 * tid", 500, "for k in range(2, -3, -1):", "base + 497 + k", "base", True),
+        ("8 * tid", 500, "", "497 + (base - 1) % 8", "base", True),
+        # -255 beside 1, for thread 1.
+        (
+            "256 + tid",
+            300,
+            "",
+            "base + tid % -256 - _cute_python_mod(tid, -256) - 224",
+            "base",
+            True,
+        ),
+        # The 288 of thread 32 is 32 in eight bits, and so is 2**32 + 32 in 32 bits.
+        (
+            "256 + tid",
+            300,
+            "",
+            "cutlass.Int32(cutlass.Uint8(base))",
+            "base - 224",
+            True,
+        ),
+        # The sum of two eight-bit numbers has eight bits: 32 again.
+        (
+            "256 + tid",
+            300,
+            "",
+            "base + cutlass.Int32(cutlass.Uint8(255) + cutlass.Uint8(33))",
+            "base",
+            True,
+        ),
+        (
+            f"cutlass.Int64(tid) + {2**32}",
+            2**32 + 44,
+            "",
+            "cutlass.Int32(base)",
+            f"base - {2**32 - 32}",
+            True,
+        ),
+        # Thread 63 stores the 504 that thread 0 reads for a half: the sum of two is
+        # one, also less twice the zero that one is.
+        (
+            "8 * tid",
+            511,
+            "",
+            "base + 505 - cutlass.Int32(half + half)",
+            "base - 2 * cutlass.Int32(half)",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "",
+            "base + 505 - cutlass.Int32(half + half - 2 * cutlass.Int32(half))",
+            "base",
+            True,
+        ),
+        # And in the second of the two iterations that a step of one makes, which is
+        # 2**32 + 1 in 32 bits.
+        (
+            "8 * tid",
+            511,
+            f"for k in range(0, 2, cutlass.Int32(cutlass.Int64({2**32 + 1}))):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "for k in range(0, 2, cutlass.Int32(65536) * cutlass.Int32(65536) + 1):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        # The same with a remainder and a quotient of numbers that wrap, and with a stop
+        # that wrapped before it got 64 bits: -2 in the second iteration there.
+        (
+            "8 * tid",
+            511,
+            f"for k in range(0, 2, cutlass.Int32(cutlass.Int64({2**32 + 1})) % 3):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "for k in range(0, 2, (cutlass.Int32(65536) * cutlass.Int32(65536) + 4) // 4):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "for k in range(0, cutlass.Int64(cutlass.Uint32(-1)) + 2, 2147483647):",
+            "base + 506 + cutlass.Int32(2 * cutlass.Int64(k))",
+            "base",
+            True,
+        ),
+        # A quotient of -2**31 for thread 32: it reads the 256 of thread 0.
+        (
+            "256 + tid",
+            300,
+            "",
+            f"base + 96 + (tid * cutlass.Int32({2**26})) // cutlass.Int32({2**24})",
+            "base",
+            True,
+        ),
+    ],
+)
+def test_what_the_parts_of_a_bounded_index_prove(
+    base: str, below: int, loop: str, read: str, stored: str, meet: bool
+) -> None:
+    """A thread stores what another one reads, or none does: 64 threads, each with
+    a ``base`` of its own under the guard ``base < below``.  The addresses have 64
+    bits."""
+    address = _pointer("x", "AT").replace("Int32", "Int64")
+    load = f"v = {address.replace('AT', read)}.load()"
+    items = _root_items(
+        f"if base < {below}:\n"
+        f"    offsets_of_tid = {_pointer('offsets', 'tid')}.load()\n"
+        + (f"    {loop}\n        {load}\n" if loop else f"    {load}\n")
+        + f"if base < {below}:\n"
+        f"    {address.replace('AT', stored)}.store(w)\n",
+        f"tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = {base}\n",
+        {0: 64},
+    )
+    assert items == (["stmt", "sync", "stmt"] if meet else ["stmt", "stmt"])
+
+
+def test_the_parts_of_an_index_do_not_rest_on_a_name_set_twice() -> None:
+    # Behind its loop ``k`` is 0 or 1, less than the 8 between two threads.  But it is
+    # 8: thread 0 reads what thread 1 stores.
+    items = _root_items(
+        f"if base < 500:\n    v = {_pointer('x', 'base + k')}.load()\n"
+        f"if base < 500:\n    {_pointer('x', 'base')}.store(w)\n",
+        "for k in range(2): pass\nk = 8\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = 8 * tid\n",
+        {0: 64},
+    )
+    assert "sync" in items, items
+
+
+def test_a_proof_is_not_reused_for_another_spelling() -> None:
+    """The model takes the value in eight bits for the value, 256 and up here."""
+    (statement, *definitions) = ast.parse(
+        "v = x[base]\ntid = cute.arch.thread_idx()[0]\nbase = 256 + tid\n"
+    ).body
+    maps = AddressMaps(
+        axis_sizes={0: 8},
+        loop_counts={},
+        leaves=[statement],
+        definitions=definitions,
+        renames={},
+        loaded=(),
+        constants={},
+    )
+    bounds = maps.bounds(statement, ["base < 264"])
+    quantities = whole_quantities(bounds)
+    ranges = maps.pair_ranges(bounds, bounds)
+    # The maps know an expression by the identity of its node: all of them live.
+    texts = ("base", "base - 255", "cutlass.Int32(cutlass.Uint8(base))")
+    base, behind, narrow = (ast.parse(text, mode="eval").body for text in texts)
+    whole = maps.translate(base, statement, quantities)
+    stored = maps.translate(behind, statement, quantities)
+    assert maps.same_thread([whole], [stored], ranges=ranges)
+    # Thread 1 has thread 0's element in eight bits.
+    assert maps.translate(narrow, statement, quantities) == whole
+    assert not maps.same_thread([whole], [stored], ranges=ranges)
 
 
 def test_unknown_call_rules() -> None:
