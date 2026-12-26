@@ -492,7 +492,10 @@ def test_pointwise_tables() -> None:
             )
             for op, (kernel, _) in entry.OPERATIONS.items():
                 select = getattr(table, f"autotune_{op}")
-                others = (x,) * (len(inspect.signature(kernel.fn).parameters) - 1)
+                others = [x] * (len(inspect.signature(kernel.fn).parameters) - 1)
+                if op == "where":
+                    assert select(x, x, x) is None  # the mask is not boolean
+                    others[0] = SimpleNamespace(**(vars(x) | {"dtype": torch.bool}))
                 assert select(*others, x)
                 for change in (
                     {"shape": (length // 2,)},
@@ -500,9 +503,11 @@ def test_pointwise_tables() -> None:
                     {"is_contiguous": lambda: False},
                     {"data_ptr": lambda: 4112},
                 ):
-                    assert (
-                        select(*others, SimpleNamespace(**(vars(x) | change))) is None
-                    )
+                    # Each argument is checked, the mask of ``where`` too.
+                    for i, arg in enumerate((*others, x)):
+                        args = [*others, x]
+                        args[i] = SimpleNamespace(**(vars(arg) | change))
+                        assert select(*args) is None
     with patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
         assert table.autotune_threshold(x) is None
 
@@ -3843,24 +3848,46 @@ class TestPretunedCuteCodegen(TestCase):
         _require_table_gpu(self, "sm103")
         entry = _import_pretuned_kernel_module("pointwise_cute")
         table = _import_pretuned_heuristic("pointwise_cute", "sm103")
+        # Each function has a config of its own for each type.
         for op, (kernel, reference) in entry.OPERATIONS.items():
             for dtype in entry.LENGTHS:
                 with self.subTest(operation=op, dtype=dtype):
                     args = entry.inputs(op, dtype)
-                    args[0][:6] = torch.tensor(
-                        [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 0.25],
+                    special = torch.tensor(
+                        [
+                            float("nan"),
+                            float("inf"),
+                            float("-inf"),
+                            0.0,
+                            -0.0,
+                            0.25,
+                            -0.5,
+                            -1.0,
+                            -2.0,
+                        ],
                         device=DEVICE,
                         dtype=dtype,
                     )
+                    if op == "where":
+                        mask, x, y = args
+                        mask[:9], mask[9:18] = True, False
+                        x[:9] = y[9:18] = special
+                    else:
+                        args[0][:9] = special
                     if op == "addcdiv":
-                        args[2][6:10] = torch.tensor(
+                        args[2][9:13] = torch.tensor(
                             [0.0, -0.0, float("inf"), float("nan")],
                             device=DEVICE,
                             dtype=dtype,
                         )
-                    actual = kernel(*args)
-                    expected = reference(*args)
-                    if op in ("heaviside", "threshold"):
+                    if op in entry.IN_PLACE:
+                        expected = reference(args[0].clone())
+                        actual = kernel(*args)
+                        self.assertEqual(actual.data_ptr(), args[0].data_ptr())
+                    else:
+                        actual = kernel(*args)
+                        expected = reference(*args)
+                    if op in ("heaviside", "threshold", "where"):
                         self.assertTrue(
                             torch.equal(
                                 actual.view(torch.uint8), expected.view(torch.uint8)
@@ -3868,6 +3895,12 @@ class TestPretunedCuteCodegen(TestCase):
                         )
                     else:
                         torch.testing.assert_close(actual, expected, equal_nan=True)
+                        zero = expected == 0
+                        self.assertTrue(
+                            torch.equal(
+                                actual[zero].signbit(), expected[zero].signbit()
+                            )
+                        )
                     saved = getattr(table, f"autotune_{op}")(*args)
                     self.assertTrue(saved)
                     bound = kernel.bind(args)
