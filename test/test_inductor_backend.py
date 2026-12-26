@@ -2464,6 +2464,74 @@ def check_max_pool_gradient_written_indices(
     test.assertIn("hl.atomic_add(", "\n".join(codes))
 
 
+@skipIfNotCUDA()
+@onlyBackends(["triton", "cute"])
+class TestStridedInputs(InductorBackendTestCase):
+    def test_views_that_leave_their_input(self):
+        def fn(one, two, i):
+            past = two.as_strided((3,), (2,))
+            return (
+                one.as_strided((3,), (1,)) + 1,
+                # Starts two elements before `one`.
+                one.as_strided((4,), (1,), 0) + 1,
+                torch.as_strided_copy(one, (3,), (2,)) + 1,
+                two.as_strided((2, 3), (3, 1)) + 1,
+                past.sum(),
+                one.as_strided((3,), (1,))[i],
+                torch.cat([past * 2, two]),
+                F.pad(past, (1, 2)) + 1,
+            )
+
+        data = torch.arange(1.0, 13.0, device=DEVICE)
+        one, two = data[2:3], data[4:6]
+        i = torch.tensor([2, 0, 1, 2], device=DEVICE)
+        with config.patch(assert_indirect_indexing=False):
+            self.compile(
+                fn, one, two, i, expected=fn(one, two, i), backend=_get_backend()
+            )
+
+    def test_a_dynamic_input_shorter_than_its_view(self):
+        def fn(x):
+            return x.as_strided((3,), (1,)).flip(0) + 1
+
+        data = torch.arange(6.0, device=DEVICE)
+        compiled = self.torch_compile(fn, fullgraph=True, dynamic=True)
+        for size in (6, 2, 4):
+            self.assertEqual(compiled(data[:size]), fn(data[:size]))
+
+    def test_a_view_at_a_dynamic_offset(self):
+        def fn(x, y, start):
+            n = y.size(0)
+            return x.as_strided((32,), (1,), n)[start - n : start + 3 - n] + 1
+
+        x, y = torch.arange(64, device=DEVICE)[24:25], torch.zeros(9, device=DEVICE)
+        for start in (7, 31):
+            # Before x and past it. From the second length on y is dynamic, and
+            # `start` would be, too, if Dynamo still knew the first one.
+            torch._dynamo.reset()
+            compiled = self.torch_compile(
+                functools.partial(fn, start=start), fullgraph=True
+            )
+            for size in (5, 7, 6):
+                got = compiled(x, y[:size]).tolist()
+                self.assertEqual(got, [start + 1, start + 2, start + 3])
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_a_view_at_an_offset_that_a_kernel_computes(self):
+        def fn(x):
+            y = x.flip(0) + 1
+            n = y[0].item()
+            torch._check(n >= 0)
+            torch._check(n <= 7)
+            return y, x.as_strided((16,), (1,), n)[7 - n : 10 - n] + 1
+
+        data = torch.arange(64, device=DEVICE)
+        for size in (1, 2):
+            torch._dynamo.reset()
+            got = self.torch_compile(fn, fullgraph=True)(data[:size])
+            self.assertEqual([t.tolist() for t in got], [[2, 1][-size:], [8, 9, 10]])
+
+
 # The CuTe lane, where CuTe DSL is installed, runs this.
 @skipIfNotCUDA()
 @onlyBackends(["cute"])

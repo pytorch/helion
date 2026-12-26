@@ -4,9 +4,9 @@ them).
 
 register_mm() and register_bmm() act where HelionChoices is the compile's
 choices, the lowerings of register_lowerings() where cuda_backend is
-"helion" on a CUDA device; each hands the op to the entry it replaced (a
-user's lowering, or none, which leaves the op to Inductor's own) wherever it
-declines."""
+"helion", on a CUDA device or, for as_strided, on any; each hands the op to
+the entry it replaced (a user's lowering, or none, which leaves the op to
+Inductor's own) wherever it declines."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ from .reduction_order import REDUCTIONS
 from .reduction_order import reduce_in_memory_order
 from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
+from .strided_inputs import AS_STRIDED
+from .strided_inputs import lowering_of_as_strided
 from .transposed_pads import PAD
 from .transposed_pads import lowering_of_pads
 
@@ -41,8 +43,9 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
     reduction of REDUCTIONS, of aten.constant_pad_nd, of
-    prims.convert_element_type, of foreach_map, of prepare_softmax_online and
-    of aten.div (Tensor, Tensor_mode, Scalar_mode) once. Registering again
+    prims.convert_element_type, of foreach_map, of prepare_softmax_online, of
+    as_strided and as_strided_copy and of aten.div (Tensor, Tensor_mode,
+    Scalar_mode) once. Registering again
     (helion.inductor._register() runs again in tests) keeps the one wrapper,
     where wrapping it would apply it twice (reduce_in_memory_order() would
     permute its input twice, which undoes a swap of two dims, the
@@ -66,6 +69,7 @@ def register_lowerings() -> None:
         (ONLINE, record_softmax_scores),
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),
+        *((op, lowering_of_as_strided) for op in AS_STRIDED),
     ]:
         current = inductor_lowering.user_lowerings.get(op)
         if not getattr(current, _WRAPPER, False):

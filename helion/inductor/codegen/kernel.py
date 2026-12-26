@@ -62,6 +62,7 @@ from ..support import factory_names_rdim
 from ..support import indexes_with_int32
 from ..support import names_rdim
 from ..support import split_k_reduction
+from ..support import storage_range
 from .overrides import HelionOverrides
 from .overrides import HelionPrinter
 from .overrides import number_constant
@@ -2389,13 +2390,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         )
         # The storage size can be symbolic, e.g. x[0] @ w with x [s, 40, 72] and a
         # dynamic s: end = 2879 < 2880 * s holds since s >= 2.
+        sizevars = V.graph.sizevars
+        first, stop = storage_range(buffer)
         if (
-            offset < 0
+            not sizevars.statically_known_geq(offset, first)
             or any(stride < 0 for stride in strides)
-            or not V.graph.sizevars.statically_known_lt(
-                end, buffer.get_layout().storage_size()
-            )
-            or not V.graph.sizevars.statically_known_equals(index, expected)
+            or not sizevars.statically_known_lt(end, stop)
+            or not sizevars.statically_known_equals(index, expected)
         ):
             return None
         return self.view(buffer, sizes, strides, offset)
@@ -2751,11 +2752,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             else list(reversed(scope))
         )
         itemsize = buffer.get_dtype().itemsize
-        size = buffer.get_layout().storage_size()
+        first, size = storage_range(buffer)
         # The symbolic storage of a dynamic buffer, as x[:16] of x [s0, 64]
         # rolled and summed in a kernel of static tiles: its flat index stays,
         # where int(size) below would fail "Cannot convert symbols to int".
-        if not isinstance(size, (int, sympy.Integer)):
+        # So does the index of a view that starts before its input: the spans
+        # start at 0 or later.
+        if not isinstance(size, (int, sympy.Integer)) or first != 0:
             return None
         sizevars = V.graph.sizevars
         for inner in candidates:
@@ -2921,11 +2924,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         although the segments' parts of the axis are disjoint and none reads
         another's writes. The second segment's out0[c + 784*tile_x.index +
         ...], c its start times the axis's stride, is out0[784*tile_x.index +
-        ...] of a view at c, a parameter of its own."""
+        ...] of a view at c, a parameter of its own.
+
+        For x = data[1:], x.as_strided((3,), (1,), 0).flip(0) starts one
+        element before x (storage_range()): in0[2 + (-1)*tile_x.index] of a view
+        at -1, not in0[1 + (-1)*tile_x.index] of x."""
         self.note_unit_strides(index, buffer.get_dtype().itemsize)
         self.note_axis_divisors(index, output, buffer.get_dtype().itemsize)
-        size = buffer.get_layout().storage_size()
-        offset = sympy.S.Zero
+        offset, end = storage_range(buffer)
+        flat = sympy.Add(index, sympy.Mul(-1, offset))
         if self.segment_loops and self.axis_segment is not None:
             # The view starts at the constant only where it holds every
             # element the rest of the index reaches: the constant below the
@@ -2940,16 +2947,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if (
                 isinstance(constant, sympy.Integer)
                 and constant > 0
-                and sizevars.statically_known_lt(constant, size)
+                and sizevars.statically_known_lt(constant, end)
                 and sizevars.statically_known_geq(
                     bound_sympy(rest, self.value_ranges(axes)).lower, 0
                 )
             ):
                 offset = constant
-                index = rest
-        operand = self.view(buffer, [size - offset], [sympy.S.One], offset)
+                flat = rest
+        size = sympy.Add(end, sympy.Mul(-1, offset))
+        operand = self.view(buffer, [size], [sympy.S.One], offset)
         arg = self.tensor_arg(operand, output=output)
-        return arg, [self.index_tensor_expr(index, axes)], self.value_shape(axes)
+        return arg, [self.index_tensor_expr(flat, axes)], self.value_shape(axes)
 
     def disable_reduction(self) -> contextlib.AbstractContextManager[None]:
         outside = super().disable_reduction()
@@ -4495,11 +4503,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         """Whether a direct `index` is within `buffer`'s storage on every lane."""
         bound = bound_sympy(index, self.value_ranges(self.symbols))
         sizevars = V.graph.sizevars
+        first, end = storage_range(buffer)
         return sizevars.statically_known_geq(
-            bound.lower, 0
-        ) and sizevars.statically_known_lt(
-            bound.upper, buffer.get_layout().storage_size()
-        )
+            bound.lower, first
+        ) and sizevars.statically_known_lt(bound.upper, end)
 
     def load_mask(
         self, axes: Sequence[str], unproven: bool
