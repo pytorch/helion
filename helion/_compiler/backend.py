@@ -3767,6 +3767,20 @@ class Backend(abc.ABC):
         """
         return
 
+    def rewrite_codegen_graphs(
+        self,
+        device_ir: DeviceIR,
+        config: Config,
+    ) -> None:
+        """Optionally rewrite the copied codegen graphs for ``config``.
+
+        Called from :meth:`DeviceIR.build_codegen_graphs` on a per-config copy
+        of ``device_ir`` after reduction rolling and epilogue subtiling.
+        Implementations must not mutate bind-time ``DeviceIR`` graphs or
+        ``ConfigSpec`` state shared across configs.
+        """
+        return
+
     def register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
     ) -> None:

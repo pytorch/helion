@@ -21,9 +21,14 @@ import torch
 
 import helion
 from helion._compiler.autotuner_heuristics.triton import TritonReductionHeuristic
+from helion._compiler.device_function import MEMORY_OP_SLOT_OVERRIDE_META
+from helion._compiler.device_function import MemoryOpSlotOverride
 from helion._compiler.device_ir import MEMORY_OP_FACT_META
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import GraphInfo
+from helion._compiler.device_ir import annotate_memory_op_slots
+from helion._compiler.device_ir import codegen_memory_op_fact_pairs
+from helion._compiler.device_ir import iter_memory_op_slots
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import onlyOn
@@ -100,6 +105,50 @@ def _evict_first_tensors(code: str, names: tuple[str, ...]) -> set[str]:
         if "evict_first" in line or "'first'" in line:
             found.update(name for name in names if re.search(rf"\b{name}\b", line))
     return found
+
+
+@skipUnlessBackends(["triton", "cute"])
+@helion._testing.skipIfRefEager("inspects config slots and code; ref mode has neither")
+def test_backend_rewrite_preserves_logical_memory_slots() -> None:
+    def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for i in hl.tile(x.size(0)):
+            out[i] = x[i] + y[i]
+        return out
+
+    def rewrite(ir: DeviceIR, config: helion.Config) -> None:
+        visits = list(iter_memory_op_slots(ir.graphs, ir.root_ids))
+        annotate_memory_op_slots(ir)
+        (_, x, _), (_, y, _), _ = visits
+        # Physical order: y, x, x, store. Logical order: x, y, store.
+        y.append(x)
+        with x.graph.inserting_after(x):
+            clone = x.graph.node_copy(x)
+        x.graph.lint()
+        (override,) = x.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+        clone.meta[MEMORY_OP_SLOT_OVERRIDE_META] = override
+        assert MemoryOpSlotOverride.for_visit(clone, {}) is override
+        assert not annotate_memory_op_slots(ir)
+        with patch.dict(clone.meta):
+            del clone.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+            with pytest.raises(AssertionError, match=f"Missing .* on {clone.name}"):
+                annotate_memory_op_slots(ir)
+
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(add, static_shapes=True), (torch.empty(64), torch.empty(64))
+        )
+        assert bound.host_function is not None
+        ir = bound.host_function.device_ir
+        with bound.env, bound.host_function:
+            expected = codegen_memory_op_fact_pairs(ir.graphs, ir.root_ids)
+            with patch.object(
+                bound.env.backend, "rewrite_codegen_graphs", side_effect=rewrite
+            ) as hook:
+                graphs = ir.build_codegen_graphs(bound.config_spec.default_config())
+            hook.assert_called_once()
+            assert codegen_memory_op_fact_pairs(graphs, ir.root_ids) == expected
+            assert codegen_memory_op_fact_pairs(ir.graphs, ir.root_ids) == expected
 
 
 @skipUnlessBackends(["triton", "cute"])
@@ -535,6 +584,64 @@ def test_a_subtiled_store_reads_its_own_descriptor_slot() -> None:
         ("offset_1", "offset_0", "0"),
         ("offset_1", "offset_0", "16"),
     ], code
+
+
+@skipUnlessBackends(["triton"])
+@helion._testing.skipIfTileIR("TileIR does not support descriptor atomics")
+@helion._testing.skipIfRefEager("inspects subtiled codegen graphs")
+def test_epilogue_pieces_share_indexing_but_not_store_cache_slots() -> None:
+    def kernel(
+        x: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out = torch.empty_like(x)
+        other = torch.empty_like(x)
+        for i in hl.tile(x.size(0)):
+            row = x[i, :]
+            out[i, :] = row * 2
+            hl.atomic_add(a, [i, slice(None)], row * 3)
+            other[i, :] = row * 4
+            hl.atomic_add(b, [i, slice(None)], row * 5)
+        return out, other
+
+    with (
+        cpu_render_target(fake_device_sm_count=148),
+        patch("helion._compat._supports_tensor_descriptor", return_value=True),
+    ):
+        bound = cpu_bind(
+            helion.kernel(kernel, static_shapes=True),
+            tuple(torch.empty(64, 64) for _ in range(3)),
+        )
+        cfg = helion.Config(
+            block_sizes=[16],
+            epilogue_subtile=2,
+            indexing="tensor_descriptor",
+            atomic_indexing=["pointer", "tensor_descriptor"],
+        )
+        assert bound.host_function is not None
+        ir = bound.host_function.device_ir
+        with bound.env, bound.host_function:
+            graphs = ir.build_codegen_graphs(cfg)
+            assert codegen_memory_op_fact_pairs(graphs, ir.root_ids) == (
+                codegen_memory_op_fact_pairs(ir.graphs, ir.root_ids)
+            )
+            pieces = [
+                node.meta[MEMORY_OP_SLOT_OVERRIDE_META][0]
+                for info in graphs
+                for node in info.graph.nodes
+                if "epilogue_subtile_group_id" in node.meta
+            ]
+        stores = [p for p in pieces if p.cache_modifier_index is not None]
+        atomics = [p for p in pieces if p.cache_modifier_index is None]
+        assert [(p.indexing_index, p.cache_modifier_index) for p in stores] == [
+            (1, 0),
+            (1, 1),
+            (2, 2),
+            (2, 3),
+        ]
+        assert [p.indexing_index for p in atomics] == [0, 0, 1, 1]
+        code = bound.to_code(cfg)
+        assert code.count("tl.atomic_add(") == 2
+        assert code.count("_desc.atomic_add(") == 2
 
 
 def _softmax_rows_then_double(x: torch.Tensor) -> torch.Tensor:
