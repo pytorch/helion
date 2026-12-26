@@ -191,24 +191,33 @@ def stride_one_dims(tensor: torch.Tensor) -> list[int]:
     return units
 
 
-def _tile_dims(fact: MemoryOpFact) -> tuple[int, int] | None:
-    """``(contiguous, other)``: the blocks of a rank-2 access indexed by two
-    tiles, the first on its stride-1 dim, else ``None``.  A scalar of a tile
-    (``y[tile_n, tile_m.begin]``: one column per tile) has the tile's block
-    in the fact and is no tile (``subscript_is_scalar``)."""
+def tile_blocks(fact: MemoryOpFact) -> tuple[int, ...] | None:
+    """The tiles of an access whose every dim a distinct tile indexes, else
+    ``None``.  The subscripts are then the tensor's dims in order.  A scalar
+    of a tile (``y[tile_n, tile_m.begin]``: one column per tile) has the
+    tile's block in the fact and is no tile (``subscript_is_scalar``).  This
+    reads the subscripts alone, no dtype, no stride and no extent: it holds
+    at every shape and dtype of a kernel's tensors or at none."""
     blocks = fact.subscript_block_ids
     if (
-        fact.ndim != 2
-        or len(blocks) != 2
-        or blocks[0] == blocks[1]
+        len(blocks) != fact.ndim
+        or None in blocks
+        or len(set(blocks)) != fact.ndim
         or any(fact.subscript_is_scalar)
     ):
         return None
-    first, second = blocks
-    if first is None or second is None or 0 in fact.subscript_strides:
+    return cast("tuple[int, ...]", blocks)
+
+
+def _tile_dims(fact: MemoryOpFact) -> tuple[int, int] | None:
+    """``(contiguous, other)``: the blocks of a rank-2 access indexed by two
+    tiles (``tile_blocks``), the first on its stride-1 dim, else ``None``."""
+    blocks = tile_blocks(fact)
+    if blocks is None or fact.ndim != 2 or 0 in fact.subscript_strides:
         # A broadcast dim (stride 0) reads one element for its whole tile:
         # nothing along it is laid out, let alone transposed.
         return None
+    first, second = blocks
     unit = [
         block
         for block, stride in zip(blocks, fact.subscript_strides, strict=True)
@@ -426,21 +435,8 @@ def _mask_reads_tile(
 
 def _batched_blocks(fact: MemoryOpFact) -> tuple[int, ...] | None:
     """The tiles of an access of rank 3 or more whose every dim a distinct
-    tile indexes, else ``None``.  The subscripts are then the tensor's dims
-    in order.  This reads the subscripts alone, no stride and no extent: it
-    holds at every shape of a kernel or at none."""
-    blocks = fact.subscript_block_ids
-    if (
-        fact.ndim < 3
-        or len(blocks) != fact.ndim
-        or len(set(blocks)) != fact.ndim
-        # A scalar of a tile is no tile, as in ``_tile_dims``.
-        or any(fact.subscript_is_scalar)
-    ):
-        return None
-    if None in blocks:
-        return None
-    return cast("tuple[int, ...]", blocks)
+    tile indexes (``tile_blocks``), else ``None``."""
+    return tile_blocks(fact) if fact.ndim >= 3 else None
 
 
 def _batched_tile_dims(fact: MemoryOpFact) -> tuple[int, tuple[int, ...]] | None:

@@ -873,7 +873,9 @@ these labelled lines.
 ## staged-load-offer-splits-autotune-multi-by-shape
 
 - Area: the CuTe search space (`cute_staged_load`, offered where
-  `helion/_compiler/cute/staged_loads.py`'s `transposed_load_sites` holds)
+  `helion/_compiler/cute/staged_loads.py`'s `transposed_load_sites` holds,
+  and `cute_matrix_transpose`, which also requires a full-tile load
+  feeding a full-tile pointwise store)
   and `Kernel.autotune_multi`, which tunes several bindings of a kernel
   together only when their structural fingerprints are equal; CuTe kernels
   with static shapes whose loads run along another tile than a store (a
@@ -907,7 +909,8 @@ these labelled lines.
   flat = cpu_bind(from_channels_last, (torch.empty(4, 1, 1, dtype=torch.bfloat16),))
   a = wide.config_spec.structural_fingerprint()
   b = flat.config_spec.structural_fingerprint()
-  print(a == b, [row[0] for row in a if row not in b])  # False ['cute_staged_load']
+  print(a == b, [row[0] for row in a if row not in b])
+  # False ['cute_staged_load', 'cute_matrix_transpose']
   ```
 
   `autotune_multi([(x_wide,), (x_flat,)])` on a GPU compares exactly these
@@ -918,7 +921,10 @@ these labelled lines.
   the ten kinds of `test/test_cute_transposed_store_seeds.py`'s
   `_SITE_SHAPES` (74 shapes), 26 of the 398 pairs of shapes of one kind
   differ, all by that entry (from channels last 16, NCHW to NHWC 9, from
-  channels last with its dim 2 expanded 1).
+  channels last with its dim 2 expanded 1). Repeating the CPU check with
+  `cute_matrix_transpose` in "[cutedsl] Read staged transposes in packets
+  along either axis", the same 26 pairs differ by both entries, as in the
+  example above; the other 372 pairs still have equal fingerprints.
 - Since: "[cutedsl] Stage a CTA's transposed loads in a swizzled
   shared-memory image" (#4945), which added the knob and its offer.
 - Why deferred: At `[4, 1, 1]` the strides cannot tell a transposed
@@ -940,8 +946,8 @@ these labelled lines.
   staged-load subsystem, and judging it takes measurements; a complete fix
   needs an admission that reads no strides at degenerate shapes.
 - Pinned by: none. `test/test_cute_transposed_store_seeds.py`'s
-  `_fingerprint`, which leaves the field out of the fingerprints that its
-  tests compare across shapes, names this entry.
+  `_fingerprint`, which leaves both staged-load fields out of the
+  fingerprints that its tests compare across shapes, names this entry.
 
 ## reference-mode-tile-index-narrow-index-dtype
 

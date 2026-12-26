@@ -264,6 +264,7 @@ from ..tcgen05_tma_rn import TMA_RN as CUTE_MMA_F32_TMA_RN
 from ..tcgen05_tma_rn import WARP_RAW as CUTE_MMA_F32_WARP_RAW
 from ..thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
+from ..transposed_stores import tile_blocks
 from ..unpadded_rows import unpadded_row_layout
 from ..warp_carry_packet import has_carry_packet
 from ..warp_carry_packet import uses_warp_carry
@@ -6059,6 +6060,21 @@ def normalize_knobs(
         fix_invalid=fix_invalid,
         fill=False,
     )
+    if "cute_matrix_transpose" in config:
+        _normalize_gated_boolean(
+            config,
+            "cute_matrix_transpose",
+            enabled=matrix_transpose_offered(config_spec),
+            requirement=(
+                "a full-tile load feeding a full-tile store in a static "
+                "pointwise kernel eligible for cute_staged_load"
+            ),
+            fix_invalid=fix_invalid,
+            fill=False,
+        )
+        # Without a shared image both settings emit the same global load.
+        if not config.get("cute_staged_load"):
+            config.pop("cute_matrix_transpose", None)
     _normalize_gated_boolean(
         config,
         "cute_staged_store",
@@ -7618,6 +7634,31 @@ def _fragment_register_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFr
     return fields
 
 
+def matrix_transpose_offered(spec: ConfigSpec) -> bool:
+    """A full-tile load feeding a full-tile pointwise store.
+
+    The broader ``cute_staged_load`` gate also admits kernels with
+    gathers or broadcast bias. Neither supplies the tile of elements
+    for a matrix read, nor does ``bias[y.begin, x]``: one row per tile.
+
+    Test the subscripts here, not the dtype, the packet sizes or whether
+    a seed fits: those can change between the bindings of one kernel, and
+    ``autotune_multi`` tunes bindings together only when they have the
+    same search layout. A bf16 and an fp32 transposing copy have it. The
+    pass reads fp16 and bf16 images in packets; the fp32 copy renders the
+    same code with the option on and off, which the search times once.
+    """
+    if not spec.cute_transposed_load_sites or not spec.pointwise_facts:
+        return False
+    blocks = set(spec.num_threads.valid_block_ids())
+    return len(blocks) >= 2 and any(
+        op.kind == "load"
+        and set(tile_blocks(op) or ()) == blocks
+        and any(set(store) == blocks for store in op.stores_fed)
+        for op in spec.memory_op_facts
+    )
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -8173,6 +8214,8 @@ def cute_flat_fields(
             # proven to read a box of rows per block (a masked load, a
             # gather) the code stays as it is (``staged_loads``).
             fields["cute_staged_load"] = BooleanFragment()
+            if matrix_transpose_offered(config_spec):
+                fields["cute_matrix_transpose"] = BooleanFragment()
         if (
             config_spec.cute_lane_gather_store_sites
             or config_spec.cute_staged_batched_store_sites

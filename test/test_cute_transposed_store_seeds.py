@@ -1162,6 +1162,7 @@ def _load_packet_seeds(bound: BoundKernel) -> list[dict[str, object]]:
         for seed in bound.config_spec.compiler_seed_configs
         if "loop_orders" in seed.config
         and "cute_lane_layouts" in seed.config
+        and not seed.config.get("cute_matrix_transpose")
         and not {"cute_lane_unroll", "cute_store_policy", "cute_min_blocks_per_mp"}
         & set(seed.config)
     ]
@@ -1700,9 +1701,9 @@ def test_a_literal_mask_counts_as_a_mask_of_the_load(mask: bool) -> None:
     mask tensor only, so no config of such a kernel renders and a seed would
     prove nothing about it).  A bf16 ``[1001, 256]`` copied transposed, into
     rows that no packet divides, keeps the heuristic and every seed of the
-    copy without a mask but the load-packet seed.  Reading the literal as a
-    node raised inside the guard that drops a heuristic, and the kernel lost
-    the heuristic's seeds without a word."""
+    copy without a mask but the load-packet and shared-strip seeds.  Reading
+    the literal as a node raised inside the guard that drops a heuristic, and
+    the kernel lost the heuristic's seeds without a word."""
     x = torch.empty(1001, 256, dtype=torch.bfloat16)
     with cpu_render_target():
         bound = cpu_bind(_transposed_copy_literal_mask, (x, mask))
@@ -1711,10 +1712,15 @@ def test_a_literal_mask_counts_as_a_mask_of_the_load(mask: bool) -> None:
         twin = cpu_bind(_transposed_copy_literal_mask, (x, None))
         (seed,) = _load_packet_seeds(twin)
         assert seed["cute_vector_widths"] == [1, 16]
+        (strip,) = [
+            s
+            for s in twin.config_spec.compiler_seed_configs
+            if s.get("cute_matrix_transpose")
+        ]
         assert [dict(s.config) for s in bound.config_spec.compiler_seed_configs] == [
             dict(s.config)
             for s in twin.config_spec.compiler_seed_configs
-            if dict(s.config) != seed
+            if dict(s.config) != seed and s != strip
         ]
 
 
@@ -2530,7 +2536,8 @@ def test_a_store_tile_without_a_packet_seeds_staged_loads_of_the_loads_packets()
     in the loop order and the others innermost first; the staged pass then
     images the statistic and relabels the threads for the stores.  A 3-D
     layout change whose whole power-of-two tiles leave fewer than a warp
-    (49 positions of 4 images) gets no such seed."""
+    (49 positions of 4 images) instead gets a strip seed: it allows a
+    partial tile along x and reads a packet at a time from shared memory."""
     with cpu_render_target():
         bound = cpu_bind(_fold_center, _fold_args())
         spec = bound.config_spec
@@ -2556,10 +2563,15 @@ def test_a_store_tile_without_a_packet_seeds_staged_loads_of_the_loads_packets()
         bound = cpu_bind(
             _from_channels_last, (torch.empty(4, 49, 96, dtype=torch.bfloat16),)
         )
-        assert not any(
-            seed.config.get("cute_staged_load")
+        # The direct load-packet seed needs a full tile. The shared strip
+        # instead predicates its fill at the ragged x boundary.
+        (strip,) = [
+            seed
             for seed in bound.config_spec.compiler_seed_configs
-        )
+            if seed.get("cute_staged_load")
+        ]
+        assert strip.get("cute_matrix_transpose")
+        assert "_cta_strip" in bound.to_code(bound.config_spec.normalized_config(strip))
 
 
 def test_a_staged_load_packet_seed_keeps_block_floors_and_three_thread_axes() -> None:
@@ -3149,15 +3161,22 @@ _NO_UNROLL = ("enum", "1", "2", "4", "8", "16", "search", "1")
 
 
 def _fingerprint(spec: ConfigSpec) -> tuple[tuple[str | int, ...], ...]:
-    """``spec``'s structural fingerprint without the entry of
-    ``cute_staged_load``, which is offered where a load runs along another
-    tile than a store (``transposed_load_sites``): that test reads the
+    """``spec``'s structural fingerprint without the two staged-load fields,
+    which both require a load running along another tile than a store
+    (``transposed_load_sites``): that test reads the
     extents, so where every dim inside the batch dims has extent 1 the knob
     is not offered, and ``autotune_multi`` refuses such a shape beside
     another (KNOWN_GAPS.md, ``staged-load-offer-splits-autotune-multi-by-shape``).
-    The fields the batched structure opens read none."""
+    The fields the batched structure opens read none.  A kernel of these
+    tests loads and stores its whole tile, so the two fields are there
+    together: a shape with one of them alone would be another split."""
+    fingerprint = spec.structural_fingerprint()
+    keys = {row[0] for row in fingerprint}
+    assert ("cute_matrix_transpose" in keys) == ("cute_staged_load" in keys)
     return tuple(
-        row for row in spec.structural_fingerprint() if row[0] != "cute_staged_load"
+        row
+        for row in fingerprint
+        if row[0] not in ("cute_staged_load", "cute_matrix_transpose")
     )
 
 
@@ -3180,7 +3199,7 @@ def test_a_batched_layout_change_offers_the_staged_store_at_every_shape() -> Non
     """The kernel's structure opens ``cute_staged_store`` and, for several
     packets of the load's tile per thread, ``cute_vloop_sink``, and leaves
     ``cute_lane_unroll`` as it was, with one search space at every shape
-    apart from ``cute_staged_load`` (``_fingerprint``)."""
+    apart from the staged-load fields (``_fingerprint``)."""
     with cpu_render_target():
         bounds = [
             cpu_bind(_from_channels_last, (torch.empty(shape, dtype=torch.bfloat16),))
@@ -3343,7 +3362,7 @@ def test_the_search_space_is_the_same_at_every_shape(kind: str) -> None:
     """``autotune_multi`` takes a kernel's shapes together only when their
     search spaces are equal (it compares ``structural_fingerprint``): every
     shape of ``_SITE_SHAPES`` is a site, with one fingerprint per kernel
-    apart from ``cute_staged_load`` (``_fingerprint``), whatever the strides
+    apart from the staged-load fields (``_fingerprint``), whatever the strides
     its tensors bind to there, a broadcast input's stride of 0 among them."""
     with cpu_render_target():
         fingerprints = set()
@@ -3580,9 +3599,9 @@ def test_a_layout_change_beside_other_loads_gets_the_knob_without_the_seed() -> 
             assert _staged_seeds(bound) == []
 
 
-def test_a_pure_layout_change_gets_the_staged_seed_last() -> None:
-    """The keys of ``pointwise_2db21af13668``: rows of 32 bf16 (64 bytes)
-    loaded, rows of 56 stored.  Four packet threads hold a row and two heads
+def test_a_pure_layout_change_keeps_the_staged_seed_before_matrix() -> None:
+    """Transpose padded keys: load rows of 32 bf16 values (64 bytes)
+    and store rows of 56. Four packet threads hold a row and two heads
     sit behind them on thread axis 1 (a cache line per row of eight
     threads); 16 token threads take four tokens each, strided, with the
     V-loop sunk under them; the batch tile has one element, under the
@@ -3592,7 +3611,8 @@ def test_a_pure_layout_change_gets_the_staged_seed_last() -> None:
         spec = bound.config_spec
         seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
         (seed,) = _staged_seeds(bound)
-        assert seeds[-1] == seed
+        assert seeds[-1]["cute_matrix_transpose"]
+        assert seeds[-2] == seed
         assert seed == {
             "block_sizes": [1, 2, 32, 64],
             "num_threads": [1, 2, 4, 16],
@@ -4583,7 +4603,8 @@ def test_rank2_staged_load_seed_emitted_and_renders_smem() -> None:
             for s in bound.config_spec.compiler_seed_configs
             if s.config.get("cute_staged_load") is True
         ]
-        assert len(staged_seeds) == 2
+        assert len(staged_seeds) == 3
+        assert staged_seeds[2].get("cute_matrix_transpose")
         assert staged_seeds[0].config["block_sizes"] == [256, 64]
         assert staged_seeds[0].config["num_threads"] == [64, 4]
         assert staged_seeds[0].config["cute_lane_layouts"] == ["strided", "strided"]
@@ -4607,16 +4628,19 @@ def test_rank2_staged_load_seed_emitted_and_renders_smem() -> None:
 
         # Small rank-2 transpose whose 256x64 and 128x64 grids fall below
         # `RANK2_STAGED_MIN_CTAS` (1500x384 -> 36 and 72 CTAs) declines so large
-        # 256-thread SMEM tiles do not underutilize the GPU.
+        # 256-thread SMEM tiles do not underutilize the GPU. The smaller
+        # matrix tile has 288 CTAs and stays in the search.
         in_small_r2 = torch.empty_strided((1500, 384), (1, 1500), dtype=torch.bfloat16)
         out_small_r2 = torch.empty_strided((1500, 384), (384, 1), dtype=torch.bfloat16)
         bound_small_r2 = cpu_bind(
             _rank2_pad_transpose, (in_small_r2, out_small_r2), capability=(10, 3)
         )
-        assert not any(
-            s.config.get("cute_staged_load") is True
+        (small,) = [
+            s
             for s in bound_small_r2.config_spec.compiler_seed_configs
-        )
+            if s.get("cute_staged_load")
+        ]
+        assert small.get("cute_matrix_transpose")
 
         # Sub-range tile loop (`hl.tile([128, 128])`) over a large (4096, 4096)
         # tensor: the 128-CTA cutoff counts the tiled loop range (2 CTAs), not

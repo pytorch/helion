@@ -213,6 +213,7 @@ class Config(Mapping[str, object]):
         cute_accumulate_stores: bool | None = None,
         cute_staged_store: bool | None = None,
         cute_staged_load: bool | None = None,
+        cute_matrix_transpose: bool | None = None,
         cute_wide_packet_hints: bool | None = None,
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
@@ -818,6 +819,19 @@ class Config(Mapping[str, object]):
                 than a store (bf16, fp16, fp32, int16 or int32 loads), without
                 a matmul, and elsewhere rejected (an explicit False is
                 dropped).
+            cute_matrix_transpose: With ``cute_staged_load``, read a strip
+                of an fp16 or bf16 tensor from shared memory as aligned
+                packets along the input axis or with ``ldmatrix`` along the
+                output axis. Also allows staging a contiguous plane as a box
+                of rows or a masked batch whose pitch is not a whole number
+                of rows. These boxes can use scalar shared reads when the
+                thread layout fits neither strip. Masks still apply per
+                element. Offered beside ``cute_staged_load`` when a full-tile
+                load feeds a full-tile pointwise store. The dtype does not
+                count there, so that ``autotune_multi`` can tune a bf16 and an
+                fp32 binding of a kernel together: a tensor of another dtype
+                is staged as without the option. Off when omitted or when
+                ``cute_staged_load`` is off.
             cute_wide_packet_hints: Carry the ``l2_last`` / ``l1_l2_first`` /
                 ``l1_l2_last`` load eviction policies onto 32-byte CuTe packets
                 (``cute_vector_widths`` 8 for fp32, 16 for bf16/fp16) through
@@ -1374,6 +1388,7 @@ class Config(Mapping[str, object]):
             "cute_accumulate_stores": cute_accumulate_stores,
             "cute_staged_store": cute_staged_store,
             "cute_staged_load": cute_staged_load,
+            "cute_matrix_transpose": cute_matrix_transpose,
             "cute_wide_packet_hints": cute_wide_packet_hints,
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,

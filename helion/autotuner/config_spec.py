@@ -744,9 +744,10 @@ class MemoryOpFact(NamedTuple):
     # tile's own size (``tile.begin``, ``tile.id``, a grid index, a kernel argument).
     # ``subscript_block_ids`` names the block such a scalar comes from, as it does for the block's
     # tile: a reader that needs the tile itself on a dim (its lanes) checks this. The transposed
-    # and batched layout readers (``transposed_stores._tile_dims``, ``_batched_blocks``) do; the
-    # other readers of the lanes of a dim read the block as before: the seed heuristics, and
-    # two rules of config normalization (``packet_store_policy.store_policy_reaches_a_packet``,
+    # and batched layout readers and the offer of ``cute_matrix_transpose`` do
+    # (``transposed_stores.tile_blocks``); the other readers of the lanes of a dim read the block
+    # as before: the seed heuristics, and two rules of config normalization
+    # (``packet_store_policy.store_policy_reaches_a_packet``,
     # ``search_surface.loads_take_packets`` through ``_reads_along``).
     subscript_is_scalar: tuple[bool, ...] = ()
     # Per subscript position: the length a step-1 slice (``:``, ``a:b``) reads

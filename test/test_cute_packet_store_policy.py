@@ -720,16 +720,24 @@ def test_random_flat_configs_are_normalized_as_generated() -> None:
         random.seed(20261118)
         with bound.env:
             generation = ConfigGeneration(spec)
-            policy = generation._key_to_flat_indices["cute_store_policy"][0][0]
+            slots = generation._key_to_flat_indices
+            policy = slots["cute_store_policy"][0][0]
+            staged = slots["cute_staged_load"][0][0]
+            matrix = slots["cute_matrix_transpose"][0][0]
             drawn = set()
+            reads = set()
             for _ in range(64):
                 for flat in (generation.random_flat(), generation.biased_random_flat()):
-                    config = generation.unflatten(flat)
+                    reads.add((flat[staged], flat[matrix]))
+                    # unflatten repairs its input in place. Check the draw itself.
+                    config = generation.unflatten(flat.copy())
                     assert generation.flatten(config) == flat
                     channel_width = config.config["cute_vector_widths"][1]
                     drawn.add((flat[policy], channel_width >= 8))
     finally:
         random.setstate(saved)
+    # Staged loads retain both read choices. A direct load has just one.
+    assert reads == {(False, False), (True, False), (True, True)}
     # Streaming survives exactly beside eight or more channel lanes.
     assert drawn == {("default", False), ("default", True), ("streaming", True)}
 

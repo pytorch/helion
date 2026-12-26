@@ -87,6 +87,163 @@ def _code(kernel: Any, args: tuple[object, ...], config: dict[str, object]) -> s
         )
 
 
+_STRIPS = {
+    "block_sizes": [1, 32, 32],
+    "num_threads": [1, 2, 32],
+    "loop_orders": [[2, 1, 0]],
+    "cute_vector_widths": [1, 1, 1],
+    "cute_lane_layouts": ["blocked"] * 3,
+    "cute_staged_load": True,
+}
+
+
+def test_matrix_transpose_reads_whole_shared_packets() -> None:
+    args = _transposed(y=56, x=67)
+    old = _code(copy3d, args, _STRIPS)
+    assert old == _code(copy3d, args, {**_STRIPS, "cute_matrix_transpose": False})
+    assert "_cta_image" in old and "_cta_strip" not in old
+    code = _code(copy3d, args, {**_STRIPS, "cute_matrix_transpose": True})
+    assert code.count("cute.arch.load(_cta_image +") == 2
+    assert code.index("sync_threads()") < code.index("_cta_strip")
+    assert ".bitcast(cutlass.BFloat16) if " in code
+    strided = _code(
+        copy3d,
+        args,
+        {
+            **_STRIPS,
+            "cute_matrix_transpose": True,
+            "cute_lane_layouts": ["blocked", "strided", "blocked"],
+        },
+    )
+    assert "_cta_strip" not in strided
+
+
+def test_matrix_transpose_declines_overlapping_storage() -> None:
+    src, dst = _transposed(y=64, x=65)
+    config = {**_STRIPS, "cute_matrix_transpose": True}
+    assert "_cta_strip" in _code(copy3d, (src, dst), config)
+    backing = torch.empty(src.numel() + 8, dtype=src.dtype)
+    src = backing[: src.numel()].view(2, 65, 64).mT
+    for offset in (0, 8):
+        dst = backing.narrow(0, offset, src.numel()).view(src.size())
+        assert "_cta_image" not in _code(copy3d, (src, dst), config)
+
+
+def test_matrix_transpose_search_is_the_same_at_every_extent_and_dtype() -> None:
+    # ``autotune_multi`` refuses two bindings of a kernel whose full
+    # fingerprints differ. Of these extents only the first can be seeded,
+    # and of these dtypes the pass reads fp16 and bf16 alone in packets.
+    fingerprints = {
+        _bound(
+            copy3d, _transposed(y=y, x=x, dtype=dtype)
+        ).config_spec.structural_fingerprint()
+        for y, x in ((64, 128), (53, 67))
+        for dtype in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+            torch.int32,
+            torch.int16,
+        )
+    }
+    (fingerprint,) = fingerprints
+    keys = {row[0] for row in fingerprint}
+    assert {"cute_staged_load", "cute_matrix_transpose"} <= keys
+
+    # It hands each config as the first binding normalizes it to the others:
+    # a bf16 copy reads strips behind an fp32 one, and the fp32 copy renders
+    # what it does without the option.
+    halves, words = _transposed(), _transposed(dtype=torch.float32)
+    requested = helion.Config.from_dict({**_STRIPS, "cute_matrix_transpose": True})
+    codes = []
+    for first, other in ((words, halves), (halves, words)):
+        spec = _bound(copy3d, first).config_spec
+        config = spec.normalized_config(requested).config
+        codes.append(_code(copy3d, other, config))
+    assert "_cta_strip" in codes[0]
+    assert "_cta_image" in codes[1]
+    assert codes[1] == _code(copy3d, words, _STRIPS)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def plane_plus_tile(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        out[tile_z, tile_y, tile_x] = (
+            a[None, tile_y, tile_x] + b[tile_z, tile_y, tile_x]
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def plane_plus_batch(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        out[tile_z, tile_y, tile_x] = (
+            a[None, tile_y, tile_x] + b[tile_z.begin, tile_y, tile_x][None, :]
+        )
+
+
+def test_matrix_transpose_needs_a_load_of_the_whole_tile() -> None:
+    # The transposed plane ``a`` opens ``cute_staged_load`` and is no tile of
+    # the store. ``b[tile_z, tile_y, tile_x]`` is one; ``tile_z.begin`` has
+    # the block of ``tile_z`` and reads one batch of it.
+    out = torch.empty(4, 128, 192, dtype=torch.bfloat16)
+    args = (torch.empty(192, 128, dtype=out.dtype).t(), torch.empty_like(out), out)
+    tile, batch = (
+        _bound(kernel, args).config_spec
+        for kernel in (plane_plus_tile, plane_plus_batch)
+    )
+    for spec, offered in ((tile, True), (batch, False)):
+        keys = {row[0] for row in spec.structural_fingerprint()}
+        assert "cute_staged_load" in keys
+        assert ("cute_matrix_transpose" in keys) is offered
+    config = helion.Config.from_dict({**_STRIPS, "cute_matrix_transpose": True})
+    tile.normalized_config(config)
+    with pytest.raises(
+        helion.exc.InvalidConfig, match="cute_matrix_transpose requires"
+    ):
+        batch.normalized_config(config)
+
+
+def test_matrix_transpose_is_one_config_without_a_staged_load() -> None:
+    spec = _bound(copy3d, _transposed()).config_spec
+    direct = {**_STRIPS, "cute_staged_load": False}
+    for matrix in (False, True):
+        cfg = helion.Config.from_dict({**direct, "cute_matrix_transpose": matrix})
+        assert spec.normalized_config(cfg) == spec.normalized_config(
+            helion.Config.from_dict(direct)
+        )
+
+
+def test_matrix_transpose_seed_for_unaligned_destination() -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(copy3d, _transposed(y=96, x=129))
+        with bound.env:
+            seeds = CuteTransposedStoreSeedsHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        (strip,) = [s for s in seeds if s.get("cute_matrix_transpose")]
+        assert "_cta_strip" in bound.to_code(bound.config_spec.normalized_config(strip))
+
+
+def test_matrix_transpose_seed_for_packet_destination() -> None:
+    src, dst = _transposed(y=52, x=72, dtype=torch.float16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(copy3d, (src, dst))
+        with bound.env:
+            seeds = CuteTransposedStoreSeedsHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        (seed,) = [s for s in seeds if s.get("cute_matrix_transpose")]
+        code = bound.to_code(bound.config_spec.normalized_config(seed))
+        assert code.index("sync_threads()") < code.index("_cta_matrix = ")
+        assert code.count("_cta_matrix.append(_cute_ldmatrix_x4_trans(") == 2
+        assert ".bitcast(cutlass.Float16) if " in code
+        assert "_cute_store_u16_vec(" in code
+        old = {**seed.config, "cute_matrix_transpose": False}
+        assert "_cta_matrix" not in _code(copy3d, (src, dst), old)
+        alias = src.mT.view(dst.size())
+        assert "_cta_image" not in _code(copy3d, (src, alias), seed.config)
+
+
 def test_a_transposing_copy_reads_its_footprint_through_a_swizzled_image() -> None:
     code = _code(copy3d, _transposed(), {**_STORE_SIDE, "cute_staged_load": True})
     # 64 rows of x by 64 contiguous y: the image of a CTA's footprint, filled
@@ -270,7 +427,8 @@ def test_the_transposed_store_seeds_plant_a_staged_load() -> None:
                 bound.env, bound.host_function.device_ir
             )
         staged = [seed for seed in seeds if seed.config.get("cute_staged_load")]
-        assert [dict(seed.config) for seed in staged] == [
+        assert len(staged) == 2 and staged[-1].get("cute_matrix_transpose")
+        assert [dict(seed.config) for seed in staged[:-1]] == [
             {
                 "block_sizes": [1, 64, 64],
                 "num_threads": [1, 16, 8],
@@ -324,6 +482,108 @@ def _captured_stage() -> tuple[tuple[ast.stmt, ...], dict[str, Any]]:
     return _capture_stage(
         copy3d, _transposed(), {**_STORE_SIDE, "cute_staged_load": True}
     )
+
+
+def _staged_body(source: str, threads: tuple[int, int, int]) -> str:
+    """``source``, a body that copies bf16 rows 32 elements apart from ``x``
+    to ``out``, as ``stage_cta_loads`` leaves it with
+    ``cute_matrix_transpose``.  The target of a nested loop carries no Store
+    context, as in a loop the code generator built itself."""
+    body = ast.parse(source).body
+    for statement in body:
+        for loop in ast.walk(statement):
+            if isinstance(loop, ast.For) and loop is not statement:
+                assert isinstance(loop.target, ast.Name)
+                loop.target.ctx = ast.Load()
+    names = itertools.count()
+    tensors = {name: torch.empty(64, 32, dtype=torch.bfloat16) for name in ("x", "out")}
+    assert staged_loads.stage_cta_loads(
+        body,
+        tensors=tensors,
+        parameters=set(tensors),
+        base_aligned=lambda tensor: True,
+        proven_disjoint_tensor_pairs={frozenset(tensors)},
+        proven_tensor_stride_values={},
+        constexpr_values={},
+        thread_block_dims=threads,
+        block_grid_dims=(1, 1, 1),
+        index_type="cutlass.Int32",
+        dtype_str=lambda dtype: "cutlass.BFloat16",
+        smem_budget=4096,
+        new_var=lambda name: f"{name}_{next(names)}",
+        packet_policies={},
+        matrix_transpose=True,
+    )
+    return ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+@pytest.mark.parametrize(
+    ("nest", "matrix"),
+    [
+        # Packet j under i = j, which picks regs[i].
+        ("for j in range(i, i + 1):", True),
+        # Both packets under i = 0, or i = 1: regs[i] is one of them twice.
+        ("for j in range(2 - 2 * i):", False),
+        ("for j in range(2 * i):", False),
+        # Packet j under i = 1 - j: regs[i] is the other one.
+        ("for j in range(1 - i, 2 - i):", False),
+        # i is 0 at every load: a nested loop binds it again.
+        ("for i in range(1):\n        pass\n    for j in range(k, k + 1):", False),
+    ],
+    ids=["own-trip", "first-trip", "second-trip", "other-trip", "bound-again"],
+)
+def test_a_matrix_packet_is_the_one_its_loop_variable_picks(
+    nest: str, matrix: bool
+) -> None:
+    """32 threads copy the 32 x 16 box as two packets of ``ldmatrix``: thread
+    t takes rows 8 * (t % 4) + v of columns t // 4 and t // 4 + 8. All of
+    these bodies load the same elements in packets of eight v's."""
+    source = f"""
+t = cutlass.Int32(cute.arch.thread_idx()[0])
+k = 0
+for i in range(2):
+    {nest}
+        for v in cutlass.range_constexpr(8):
+            row = t % 4 * 8 + v
+            col = t // 4 + j * 8
+            value = (x.iterator + row * 32 + col).load()
+            (out.iterator + col * 32 + row).store(value)
+    k = k + 1
+"""
+    code = _staged_body(source, (32, 1, 1))
+    assert code.count("_cute_ldmatrix_x4_trans(") == (2 if matrix else 0)
+    # Without the packets the loads read the image element by element.
+    assert ("value = (_cta_image_" in code) is not matrix
+
+
+@pytest.mark.parametrize(
+    ("nest", "col", "strip"),
+    [
+        ("", "i", True),
+        # i is 1 at every load, and the counter k takes the address on.
+        ("for i in range(2):\n        pass", "k", False),
+    ],
+    ids=["own-trip", "bound-again"],
+)
+def test_a_strip_lane_is_the_one_its_loop_variable_picks(
+    nest: str, col: str, strip: bool
+) -> None:
+    """32 x 2 threads copy a 32 x 32 box, sixteen columns a thread, which are
+    the lanes of two 16-byte packets."""
+    source = f"""
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+y_t = cutlass.Int32(cute.arch.thread_idx()[1])
+k = 0
+for i in range(16):
+    {nest or "pass"}
+    col = y_t * 16 + {col}
+    value = (x.iterator + x_t * 32 + col).load()
+    (out.iterator + col * 32 + x_t).store(value)
+    k = k + 1
+"""
+    code = _staged_body(source, (32, 2, 1))
+    assert ("_cta_strip_" in code) is strip
+    assert ("value = (_cta_image_" in code) is not strip
 
 
 def _stages(*extra: str, **overrides: Any) -> bool:
@@ -637,8 +897,13 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
             for s in bound6.config_spec.compiler_seed_configs
             if s.config.get("cute_staged_load")
         ]
-        assert floor0 > 1 and len(staged6) == 1
+        assert floor0 > 1 and len(staged6) == 2
         assert staged6[0]["block_sizes"][0] == floor0
+        # The matrix seed gets a single batch plane without changing the
+        # search floor or the older seed. Its tile spans the full y axis.
+        assert staged6[1]["cute_matrix_transpose"]
+        assert staged6[1]["block_sizes"][0] == 1
+        assert "_cta_matrix" in _code(copy3d, (x6, out6), staged6[1])
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

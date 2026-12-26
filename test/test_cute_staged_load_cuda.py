@@ -34,6 +34,104 @@ def _scaled(x: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         out[tile_z, tile_y, tile_x] = x[tile_z, tile_y, tile_x] * 2.0 + b[tile_x]
 
 
+def _padded_copy(x: torch.Tensor, out: torch.Tensor) -> None:
+    for y, x_tile in hl.tile(out.size()):
+        values = hl.load(x, [y, x_tile], extra_mask=x_tile.index[None, :] < x.size(1))
+        out[y, x_tile] = values.float() * 2.0 - 3.0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_matrix_transpose_keeps_tail_masks(dtype: torch.dtype) -> None:
+    # Poison the omitted input tail, the destination and its guard elements.
+    # A missing store leaves a NaN. A masked-off load must still produce 0
+    # so the pointwise expression writes -3 on the padded part.
+    source = torch.full((79, 64), torch.nan, device=DEVICE, dtype=dtype)
+    x = source[:67, :56].t()
+    x.normal_()
+    storage = torch.full((56, 83), torch.nan, device=DEVICE, dtype=dtype)
+    out = storage[:, :73]
+    kernel = helion.kernel(
+        _padded_copy,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config(
+            block_sizes=[32, 32],
+            num_threads=[2, 32],
+            loop_orders=[[1, 0]],
+            cute_vector_widths=[1, 1],
+            cute_lane_layouts=["blocked", "blocked"],
+            cute_staged_load=True,
+            cute_matrix_transpose=True,
+        ),
+    )
+    bound = kernel.bind((x, out))
+    code = bound.to_code(bound.config_spec.normalized_config(kernel.configs[0]))
+    assert "_cta_strip" in code
+    kernel(x, out)
+    expected = (torch.nn.functional.pad(x.float(), (0, 6)) * 2 - 3).to(dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert storage[:, 73:].isnan().all()
+
+
+def _padded_batched_copy(x: torch.Tensor, out: torch.Tensor) -> None:
+    for z, y, k in hl.tile(out.size()):
+        t = hl.load(x, [z, y, k], extra_mask=k.index[None, None, :] < x.size(2))
+        out[z, y, k] = t.float() * 2.0 - 3.0
+
+
+@pytest.mark.parametrize(
+    ("dtype", "height", "gap", "vector"),
+    [
+        (torch.float16, 56, 8, 8),
+        (torch.bfloat16, 52, 4, 16),
+        (torch.bfloat16, 52, 4, 4),
+    ],
+)
+def test_matrix_transpose_padded_batches(
+    dtype: torch.dtype, height: int, gap: int, vector: int
+) -> None:
+    if vector == 16 and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("32-byte stores require Blackwell")
+    # The input crop ends inside an output packet; its poison must not
+    # appear there. Each batch starts a few elements past a row boundary.
+    pitch = 96 * 64 + gap
+    source = torch.full((3, pitch), torch.nan, device=DEVICE, dtype=dtype)
+    x = source.as_strided((3, height, 67), (pitch, 1, 64))
+    x.normal_()
+    storage = torch.full((3, height, 112), torch.nan, device=DEVICE, dtype=dtype)
+    out = storage[:, :, 16:96]
+    kernel = helion.kernel(
+        _padded_batched_copy,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config(
+            block_sizes=[1, 32, vector * 4],
+            num_threads=[1, 16, 4],
+            loop_orders=[[0, 1, 2]],
+            cute_lane_layouts=["blocked", "strided", "blocked"],
+            cute_vector_widths=[1, 1, vector],
+            cute_staged_load=True,
+            cute_matrix_transpose=True,
+        ),
+    )
+    bound = kernel.bind((x, out))
+    code = bound.to_code(bound.config_spec.normalized_config(kernel.configs[0]))
+    if vector == 4:
+        # The padded batch can still be staged, but four x values per
+        # thread do not make an ldmatrix fragment. Read the image scalarly.
+        assert "_cta_image" in code
+        assert "_cta_matrix" not in code and "_cta_strip" not in code
+    else:
+        assert code.count("_cta_matrix.append(_cute_ldmatrix_x4_trans(") == 2 * (
+            vector // 8
+        )
+    kernel(x, out)
+    expected = (torch.nn.functional.pad(x.float(), (0, 13)) * 2 - 3).to(dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert storage[:, :, :16].isnan().all()
+    assert storage[:, :, 96:].isnan().all()
+
+
 def _config(dtype: torch.dtype) -> dict[str, object]:
     # 16-byte stores along x: 8 bf16 or 4 fp32 per thread.
     vec = 16 // dtype.itemsize

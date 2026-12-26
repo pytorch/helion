@@ -2212,6 +2212,7 @@ def _stage_cta_loads(s: _KernelDefState) -> None:
     renamed = s.ctx.rename_groups
     stage_cta_loads(
         s.definition.body,
+        matrix_transpose=bool(s.ctx.config.get("cute_matrix_transpose", False)),
         packet_policies={
             renamed.get(name, name): policy
             for name, policy in s.fn.cute_state.element_packet_policies.items()
