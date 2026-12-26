@@ -6,6 +6,20 @@ guard selects the vector path; partial tails retain the original scalar loop.
 Unknown effects, aliased stores, and non-unit lane mappings other than exact
 interleaved stride-2 load pairs are left intact.
 
+Copied rows (``copied_rows``).  A full slice is walked in the chunks of a
+rolled loop (``reduction_vec_lane_1``) or by lanes that hold it whole
+(``synthetic_lane_1``, in several vectors where a thread has more lanes than
+one).  The loads of both are packets before this pass; their stores were too
+only where the row's own tile dimensions address it.  A row that an index
+tensor places (``cache[index[rows], :] = keys[rows, :]``) stored one element at
+a time.  Here the lanes of such a row take the packets that a tile's lanes
+take, under the same guards and two more, if nothing reduces or scans along the
+row: a sum over it keeps its order of additions with its loop.  The arm tests
+the alignment of a pointer that the wrapper may have moved since the trace
+(``_moved_tensors``).  And where a packet of the row may cross the row's end,
+whose lanes then load their elements instead (``reduction_chunk_full_1``,
+``CuteLaneState.whole_chunk_flags``), the arm is for the whole chunks.
+
 Store tiers (``cute_store_packet_tiers``).  A store whose packet alignment
 is not proven is guarded at run time, and a fragment that fails the guard
 runs the scalar loop: one element per store and one scalar load per element.
@@ -224,6 +238,8 @@ _PLAIN_STAGED = "_helion_plain_staged"
 # unroll counts such packets as the element loads they replace: not at all
 # (``unroll_lane_loads._MAX_LIVE_PACKETS``).
 AFFINE_PACKET_NAME = "_helion_affine_load"
+# The same of the list that gathers the lanes of a packet store.
+_AFFINE_STORE_NAME = "_helion_affine_store"
 # Dtypes whose elements ``vectorize_affine_tile_lanes`` loads and stores in
 # packets; the search offers ``cute_store_packet_tiers`` on stores of the
 # same ones (``store_tier_blocks``).
@@ -430,10 +446,41 @@ def _device_pointer_root(node: ast.AST) -> ast.Call | None:
     return _device_pointer_call(node)
 
 
-def _affine_loop_candidate(loop: ast.For) -> bool:
+def _walks_copied_row(loop: ast.For, copied_rows: AbstractSet[str]) -> bool:
+    """Whether ``loop`` walks the lanes of a copied row, or those of one of its
+    vectors (``_split_chunked_lanes``)."""
     return (
         isinstance(loop.target, ast.Name)
-        and _LANE.fullmatch(loop.target.id) is not None
+        and loop.target.id.removesuffix("_v") in copied_rows
+    )
+
+
+def _take_whole_chunks(loop: ast.For, flags: AbstractSet[str]) -> set[str]:
+    """Take, in ``loop``, the packet of each load that reads its elements where
+    the packet crosses the row's end; those of ``flags`` that must hold for it."""
+    taken: set[str] = set()
+
+    class Take(ast.NodeTransformer):
+        def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+            self.generic_visit(node)
+            if isinstance(node.test, ast.Name) and node.test.id in flags:
+                taken.add(node.test.id)
+                return node.body
+            return node
+
+    Take().visit(loop)
+    return taken
+
+
+def _affine_loop_candidate(
+    loop: ast.For, copied_rows: AbstractSet[str] = frozenset()
+) -> bool:
+    return (
+        isinstance(loop.target, ast.Name)
+        and (
+            _LANE.fullmatch(loop.target.id) is not None
+            or _walks_copied_row(loop, copied_rows)
+        )
         and _range_extent(loop) in _LANE_EXTENTS
     )
 
@@ -490,13 +537,9 @@ def _register_tensor_accesses(
     )
 
 
-def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
-    """Recognize extracts from immutable, already loaded MLIR vectors.
-
-    These reads retain their lane order. The vector's global load remains at
-    its original location; only a later disjoint output store can be packed.
-    A rebound or mutated binding cannot establish this register value.
-    """
+def _loaded_vectors(body: list[ast.stmt], *, hinted: bool) -> set[str]:
+    """The names of the immutable MLIR vectors that ``body`` loads, with those
+    loaded under a cache hint if ``hinted``."""
     tree = ast.Module(body=body, type_ignores=[])
     writes = Counter(
         node.id
@@ -524,7 +567,14 @@ def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
             and ast.unparse(node.value.func)
             in {"cute.arch.load", *_CUTE_CACHE_LOAD_HELPER_NAMES}
             and len(node.value.args) == 2
-            and not node.value.keywords
+            and (
+                not node.value.keywords
+                or hinted
+                and all(
+                    keyword.arg in LOAD_POLICY_KEYWORDS
+                    for keyword in node.value.keywords
+                )
+            )
         ):
             continue
         vector_type = node.value.args[1]
@@ -540,14 +590,60 @@ def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
             and vector_type.args[0].elts[0].value > 0
         ):
             vectors.add(node.targets[0].id)
+    return vectors
+
+
+def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
+    """Recognize extracts from immutable, already loaded MLIR vectors.
+
+    These reads retain their lane order. The vector's global load remains at
+    its original location; only a later disjoint output store can be packed.
+    A rebound or mutated binding cannot establish this register value.
+    """
+    vectors = _loaded_vectors(body, hinted=False)
     return frozenset(
         ast.dump(node, include_attributes=False)
-        for node in ast.walk(tree)
+        for node in ast.walk(ast.Module(body=body, type_ignores=[]))
         if isinstance(node, ast.Subscript)
         and isinstance(node.ctx, ast.Load)
         and isinstance(node.value, ast.Name)
         and node.value.id in vectors
     )
+
+
+def _copied_row_register_reads(
+    body: list[ast.stmt], copied_rows: AbstractSet[str]
+) -> frozenset[str]:
+    """What the lanes of a copied row read of loaded vectors: also of one loaded
+    with a cache hint, and of one of several, ``(v0, v1)[lane // V][lane % V]``.
+    """
+    loops = [
+        stmt
+        for stmt in iter_statements(body)
+        if isinstance(stmt, ast.For) and _walks_copied_row(stmt, copied_rows)
+    ]
+    if not loops:
+        return frozenset()
+    vectors = _loaded_vectors(body, hinted=True)
+
+    def loaded(node: ast.expr) -> bool:
+        return isinstance(node, ast.Name) and node.id in vectors
+
+    reads: list[ast.expr] = []
+    for loop in loops:
+        for node in ast.walk(loop):
+            if not (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load)):
+                continue
+            chunk = node.value
+            if loaded(chunk):
+                reads.append(node)
+            elif (
+                isinstance(chunk, ast.Subscript)
+                and isinstance(chunk.value, ast.Tuple)
+                and all(map(loaded, chunk.value.elts))
+            ):
+                reads += node, chunk
+    return frozenset(ast.dump(node, include_attributes=False) for node in reads)
 
 
 def _has_dsl_scalar(node: ast.expr) -> bool:
@@ -889,6 +985,10 @@ def _conjunction(
         # element loop if a bounded Boolean tree cannot represent this guard.
         raise _Decline
     return ast.BoolOp(op=ast.And(), values=terms)
+
+
+# The terms of a flat ``and`` that ``_Vectorizer.in_parts`` leaves together.
+_GUARD_TERMS = 4
 
 
 def _disjunction(values: list[ast.expr]) -> ast.expr:
@@ -1487,8 +1587,14 @@ class _Vectorizer:
         masked_packets: bool = False,
         renames: Mapping[str, str] | None = None,
         integer_loads: frozenset[str] = frozenset(),
+        copied_rows: frozenset[str] = frozenset(),
+        whole_chunk_flags: AbstractSet[str] = frozenset(),
+        moved: frozenset[str] = frozenset(),
     ) -> None:
         self.store_tiers = store_tiers
+        self.copied_rows = copied_rows
+        self.whole_chunk_flags = whole_chunk_flags
+        self.moved = moved
         self._allow_partial_loads = False
         # ``integer_element_load_names``: the variables that only ever hold
         # a loaded integer element, integers on evidence (``integer_valued``).
@@ -1695,6 +1801,31 @@ class _Vectorizer:
             name += "_"
         self.used.add(name)
         return name
+
+    def in_parts(self, guard: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
+        """``guard`` with at most ``_GUARD_TERMS`` terms, and what runs ahead of it.
+
+        A longer flat ``and`` is computed in parts, each of which starts with
+        the one before.  The DSL evaluates it from left to right too, so every
+        term keeps its type and its place, whatever it is, but the parts ahead
+        of a term are a name where the DSL would repeat them four times
+        (``_conjunction``)."""
+        setup: list[ast.stmt] = []
+        while (
+            isinstance(guard, ast.BoolOp)
+            and isinstance(guard.op, ast.And)
+            and len(guard.values) > _GUARD_TERMS
+        ):
+            name = self.fresh(f"_helion_packet_guard_{len(setup)}")
+            first, rest = guard.values[:_GUARD_TERMS], guard.values[_GUARD_TERMS:]
+            part = ast.Assign(
+                targets=[ast.Name(name, ast.Store())],
+                value=ast.BoolOp(op=ast.And(), values=first),
+            )
+            # Located, as the assignments of ``_emit`` are.
+            setup.append(ast.fix_missing_locations(part))
+            guard = ast.BoolOp(op=ast.And(), values=[ast.Name(name, ast.Load()), *rest])
+        return setup, guard
 
     def accesses(self, body: list[ast.stmt]) -> list[_Access]:
         if not (
@@ -2051,7 +2182,7 @@ class _Vectorizer:
 
     def candidate_loop(self, loop: ast.For) -> bool:
         """Check necessary syntax before constructing definition snapshots."""
-        return _affine_loop_candidate(loop)
+        return _affine_loop_candidate(loop, self.copied_rows)
 
     def loop(
         self,
@@ -2138,7 +2269,7 @@ class _Vectorizer:
         subclass's broadened traversal), instead of the scalar loop."""
         # Subclasses can broaden traversal, but this emitter's intrinsic
         # preconditions also apply when called through super().loop().
-        if not _affine_loop_candidate(original):
+        if not _affine_loop_candidate(original, self.copied_rows):
             return None
         width = _range_extent(original)
         assert width is not None and isinstance(original.target, ast.Name)
@@ -2146,6 +2277,10 @@ class _Vectorizer:
         # Work on a private clone. A failed proof leaves the original intact.
         loop = ast.parse(ast.unparse(original)).body[0]
         assert isinstance(loop, ast.For)
+        copied_row = _walks_copied_row(original, self.copied_rows)
+        whole_chunks = (
+            _take_whole_chunks(loop, self.whole_chunk_flags) if copied_row else set()
+        )
         try:
             sites = self.accesses(loop.body)
             if not sites:
@@ -2246,7 +2381,11 @@ class _Vectorizer:
 
             before: list[ast.stmt] = []
             after: list[ast.stmt] = []
-            guards: list[ast.expr] = []
+            guards: list[ast.expr] = [
+                ast.Name(id=flag, ctx=ast.Load()) for flag in sorted(whole_chunks)
+            ]
+            # The packet bytes of each moved tensor that a copied row accesses.
+            launched: dict[str, int] = {}
             protect_addresses = False
             lane_bitwise_mask = False
             alignment_guards: list[ast.expr] = []
@@ -2255,7 +2394,7 @@ class _Vectorizer:
             stores: set[int] = set()
             vectors: dict[str, list[str]] = {}
             uniform_masks: list[ast.expr] = []
-            inactive_proven = True
+            inactive_proven = not whole_chunks
             # Whether a store whose alignment this tier checks at run time
             # has a narrower tier to fall back to.
             narrower_tier = False
@@ -2685,6 +2824,10 @@ class _Vectorizer:
                         inactive_proven = False
                         continue
                     raise
+                if copied_row and root in self.moved:
+                    inactive_proven = False
+                    size = memory_width * itemsize
+                    launched[root] = max(launched.get(root, size), size)
                 inactive_proven &= site_inactive_proven
                 narrower_tier |= site_narrower_tier
                 protect_addresses |= needs_mask
@@ -2740,7 +2883,7 @@ class _Vectorizer:
                 if memory_width == site_width:
                     whole[position] = site_width * itemsize
                 if site.store:
-                    values = self.fresh("_helion_affine_store")
+                    values = self.fresh(_AFFINE_STORE_NAME)
                     # Parsed, so that it has a location: ``ast.unparse`` reads
                     # an assignment's (for a type comment), and the affine
                     # vectorizer clones the packet vectorizer's result
@@ -2888,6 +3031,10 @@ class _Vectorizer:
 
             if not replacements:
                 raise _Decline
+            alignment_guards.extend(
+                ast.parse(f"{root}.iterator.toint() % {size} == 0", mode="eval").body
+                for root, size in launched.items()
+            )
 
             class Replace(ast.NodeTransformer):
                 def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -3046,6 +3193,12 @@ class _Vectorizer:
                 *overlap_guards,
             ]
             guard_setup: list[ast.stmt] = []
+
+            def in_parts(whole_guard: ast.expr) -> tuple[list[ast.stmt], ast.expr]:
+                # The guard of a tile's packets keeps its form: later passes
+                # find it by that.
+                return self.in_parts(whole_guard) if copied_row else ([], whole_guard)
+
             if protect_addresses and checks and guards:
                 # A dynamic ``and`` evaluates every operand. Only evaluate
                 # the checks after each masked address can be formed.
@@ -3053,11 +3206,15 @@ class _Vectorizer:
                 mask = _conjunction(guards, require_nested=lane_bitwise_mask)
                 check = _conjunction(checks, require_nested=lane_bitwise_mask)
                 assert mask is not None and check is not None
+                mask_setup, mask = in_parts(mask)
+                check_setup, check = in_parts(check)
                 guard_setup = [
+                    *mask_setup,
                     ast.parse(f"{name} = cutlass.Boolean(False)").body[0],
                     ast.If(
                         test=mask,
                         body=[
+                            *check_setup,
                             # Located, as the store buffer's assignment is:
                             # the affine vectorizer clones an enclosing loop
                             # through ``ast.unparse``, which reads it.
@@ -3066,7 +3223,7 @@ class _Vectorizer:
                                     targets=[ast.Name(name, ast.Store())],
                                     value=check,
                                 )
-                            )
+                            ),
                         ],
                         orelse=[],
                     ),
@@ -3076,6 +3233,8 @@ class _Vectorizer:
                 guard = _conjunction(
                     [*guards, *checks], require_nested=lane_bitwise_mask
                 )
+                if guard is not None:
+                    guard_setup, guard = in_parts(guard)
             if guard is not None and any(
                 _store_list_append(node) for node in ast.walk(original)
             ):
@@ -3759,19 +3918,57 @@ def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
     return originals
 
 
-def _unsplit_chunked_lanes(body: list[ast.stmt], originals: dict[int, ast.For]) -> None:
+def _unsplit_chunked_lanes(
+    body: list[ast.stmt],
+    originals: dict[int, ast.For],
+    copied_rows: AbstractSet[str] = frozenset(),
+) -> None:
     """Put back, in place, each split loop whose vector loop the vectorizer
-    left as it was: the split is kept only where it packs a load."""
+    left as it was: the split is kept only where it packs a load, or a store of
+    a copied row."""
 
     # Outer lists first: a split put back takes its inner splits with it.
     for stmts in statement_lists(body, outer_first=True):
         for index, stmt in enumerate(stmts):
             original = originals.get(id(stmt))
-            if original is not None and not any(
-                isinstance(node, ast.Name) and node.id.startswith(AFFINE_PACKET_NAME)
+            if original is None:
+                continue
+            packets: tuple[str, ...] = (AFFINE_PACKET_NAME,)
+            if _walks_copied_row(original, copied_rows):
+                packets += (_AFFINE_STORE_NAME,)
+            if not any(
+                isinstance(node, ast.Name) and node.id.startswith(packets)
                 for node in ast.walk(stmt)
             ):
                 stmts[index] = original
+
+
+def _moved_tensors(
+    env: CompileEnvironment, device_function: DeviceFunction
+) -> frozenset[str]:
+    """The tensors that a launch may have at another residue than the trace:
+    all but the wrapper's arguments and allocations, and these too if it does
+    more than read tensors.  It can place a view by numbers that a trace with
+    static shapes takes from its stand-ins."""
+    from ..device_function import TensorArg
+    from ..host_function import HostFunction
+    from .promote_output_axis import read_only_host
+
+    only_reads = read_only_host(
+        HostFunction.current(), integer_metadata_calls=True, allow_barrier=True
+    )
+    return frozenset(
+        argument.name
+        for argument in device_function.arguments
+        if isinstance(argument, TensorArg)
+        and (
+            only_reads is None
+            or (
+                env.tensor_input_source(argument.fake_value) is None
+                and not env.allocation_is_non_overlapping(argument.fake_value)
+            )
+        )
+    )
 
 
 def vectorize_affine_tile_lanes(
@@ -3789,6 +3986,7 @@ def vectorize_affine_tile_lanes(
     device_pointers: bool = False,
     inline_asm: bool = False,
     masked_packets: bool = False,
+    copied_rows: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
@@ -3798,7 +3996,9 @@ def vectorize_affine_tile_lanes(
     accesses through a device pointer take packets too, guarded at run time
     (see the module docstring).  ``inline_asm`` (``cute_asm_packets``):
     inline assembly proven to be scalar arithmetic does not keep a loop
-    from its packets (see the module docstring)."""
+    from its packets (see the module docstring).  ``copied_rows``: the lane
+    variables of the full slices that only copies walk (see the module
+    docstring)."""
     from ..device_function import ConstExprArg
     from ..device_function import TensorArg
     from .scalar_integer import integer_address_parameter_kinds
@@ -3891,7 +4091,14 @@ def vectorize_affine_tile_lanes(
                             if isinstance(node, ast.For):
                                 setattr(node, _PLAIN_STAGED, True)
     if not any(
-        isinstance(stmt, ast.For) and _affine_loop_candidate(stmt)
+        isinstance(stmt, ast.For)
+        and (
+            _affine_loop_candidate(stmt, copied_rows)
+            or (
+                _walks_copied_row(stmt, copied_rows)
+                and _chunked_lane_mapping(stmt) is not None
+            )
+        )
         for stmt in iter_statements(body)
     ):
         # ``_Vectorizer.body`` rewrites only such loops; without one, skip the
@@ -3963,6 +4170,7 @@ def vectorize_affine_tile_lanes(
         storage=frozenset(caches),
         register_accesses=register_accesses
         | _loaded_vector_register_reads(body)
+        | _copied_row_register_reads(body, copied_rows)
         | _register_tensor_accesses(
             body, (argument.name for argument in device_function.arguments)
         ),
@@ -3992,7 +4200,14 @@ def vectorize_affine_tile_lanes(
         integer_loads=integer_element_load_names(
             body, (argument.name for argument in device_function.arguments), renames
         ),
+        copied_rows=copied_rows,
+        whole_chunk_flags=(
+            device_function.cute_state.lanes.whole_chunk_flags
+            if copied_rows
+            else frozenset()
+        ),
+        moved=_moved_tensors(env, device_function) if copied_rows else frozenset(),
     )
     result = vectorizer.body(body)
-    _unsplit_chunked_lanes(result, originals)
+    _unsplit_chunked_lanes(result, originals, copied_rows)
     return ast.fix_missing_locations(ast.Module(body=result, type_ignores=[])).body

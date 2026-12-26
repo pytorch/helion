@@ -834,6 +834,13 @@ class CuteLaneState:
     # the bytes of the in-bounds anchor.  The exact division reads them as
     # it reads a masked select (``hoist_loop_invariant_recip``).
     unselected_packets: set[str] = dataclasses.field(default_factory=set)
+    # The lane loops of full slices, by lane variable: the slice's block.  The
+    # number in a variable's name is no block: a second loop over block 1 is
+    # ``reduction_vec_lane_2``.
+    full_slice_lanes: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The variables that tell whether a chunk of a rolled full slice lies inside
+    # it (``LaneLoopContext.chunk_full_var``).
+    whole_chunk_flags: set[str] = dataclasses.field(default_factory=set)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
