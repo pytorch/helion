@@ -162,6 +162,7 @@ from .loop_nesting import k_loop_branches
 from .loop_nesting import k_loop_in_a_loop
 from .matmul_utils import _cute_matmul_reread_unsafe
 from .matmul_utils import analyze_direct_grouped_n_loads
+from .matmul_utils import cute_cast_from
 from .matmul_utils import cute_f32_mma_matches_dot
 from .matmul_utils import loop_carries
 from .matmul_utils import reads_loop_carry
@@ -43153,6 +43154,7 @@ def codegen_cute_mma_dot(state: CodegenState) -> object | None:
 
     out_dtype_proxy = state.proxy_args[3] if len(state.proxy_args) > 3 else None
     if isinstance(out_dtype_proxy, torch.dtype) and out_dtype_proxy != mma_acc_dtype:
-        return cast_ast(result, out_dtype_proxy)
+        assert isinstance(result, ast.AST)
+        return cute_cast_from(result, out_dtype_proxy, mma_acc_dtype)
 
     return result

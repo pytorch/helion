@@ -119,6 +119,7 @@
  "test/test_cute_division_cuda.py": 35.8,
  "test/test_cute_dot_fragment_mma.py": 9.8,
  "test/test_cute_dot_lane_fold.py": 6.2,
+ "test/test_cute_dot_out_dtype.py": 69.5,
  "test/test_cute_dot_ring_mma.py": 12.1,
  "test/test_cute_dot_scaled.py": 1.3,
  "test/test_cute_dynamic_reduction_seeds.py": 19.1,

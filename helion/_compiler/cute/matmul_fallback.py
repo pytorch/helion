@@ -30,7 +30,10 @@ from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .matmul_utils import SHAPE_QUERY_TARGETS
 from .matmul_utils import CuteAtomicLaneRoute
+from .matmul_utils import cute_accumulate_product
 from .matmul_utils import cute_atomic_consumer_lane_route
+from .matmul_utils import cute_cast_from
+from .matmul_utils import cute_narrowed_product_dtype
 from .matmul_utils import cute_per_lane_atomic_consumer
 from .matmul_utils import cute_scalar_reduction_dtype
 from .matmul_utils import loop_carries
@@ -337,6 +340,22 @@ def _cast_operand_to_f32(
     return cast_ast(term, torch.float32)
 
 
+def _multiplies_as_integers(
+    lhs_dtype: torch.dtype | None,
+    rhs_dtype: torch.dtype | None,
+    summed: torch.dtype | None,
+) -> bool:
+    """Whether the products of a scalar matmul are taken in the integer dtype
+    ``summed`` of their sum: fp32 rounds those of two 16-bit integers past 2**24."""
+    return (
+        summed is not None
+        and not summed.is_floating_point
+        and lhs_dtype is not None
+        and rhs_dtype is not None
+        and lhs_dtype.itemsize == rhs_dtype.itemsize == 2
+    )
+
+
 def _cute_active_thread_layout(
     cg: CodegenInterface,
 ) -> tuple[dict[int, int], dict[int, int]]:
@@ -568,12 +587,15 @@ def _emit_cute_owned_product_sum(
     k_block_id: int,
     owner_lane: str,
 ) -> str:
-    """Describe a complete serial-K and physical-thread FP32 (or int32) product sum."""
+    """Describe a complete serial-K and physical-thread product sum in fp32, int32 or
+    int64."""
     from .lane_loops.markers import _lane_reduce_marker_expr
 
     backend = CompileEnvironment.current().backend
-    if value_dtype not in (torch.float32, torch.int32):
-        raise exc.BackendUnsupported("cute", "staged matmul sum requires FP32 or int32")
+    if value_dtype not in (torch.float32, torch.int32, torch.int64):
+        raise exc.BackendUnsupported(
+            "cute", "staged matmul sum requires FP32, int32 or int64"
+        )
     axis_sizes, block_axes = _cute_active_thread_layout(cg)
     loop_block_axes = getattr(loop_state, "block_thread_axes", {})
     thread_axis = block_axes.get(k_block_id)
@@ -738,7 +760,10 @@ def _emit_cute_matmul_n_collapse(
         if reduction_dtype is not None:
             lhs_computed_fp8 = _cute_operand_is_computed_fp8(lhs_node)
             rhs_computed_fp8 = _cute_operand_is_computed_fp8(rhs_node)
-            if (
+            if _multiplies_as_integers(lhs_dtype, rhs_dtype, reduction_dtype):
+                lhs_term = cast_ast(lhs_term, reduction_dtype)
+                rhs_term = cast_ast(rhs_term, reduction_dtype)
+            elif (
                 lhs_dtype is not None
                 and rhs_dtype is not None
                 and _needs_f32_accumulator(lhs_dtype, rhs_dtype)
@@ -892,6 +917,7 @@ def _cute_running_sum_route(
     acc_node: object,
     *,
     has_acc: bool,
+    narrowed: bool,
     loop_state: object,
     k_block_id: int,
     lane_var: str,
@@ -912,6 +938,8 @@ def _cute_running_sum_route(
     dot, another carry reading the result or the running carry, an
     accumulator computed from another carry) takes the owned product-sum
     route, which completes each tile's sum before its consumers ("owned").
+    So does one whose sum takes another dtype before it is added to a carry
+    (``narrowed``).
     A matmul outside the K loop's body graph keeps the running sum.
     """
     from ..device_ir import ForLoopGraphInfo
@@ -937,7 +965,7 @@ def _cute_running_sum_route(
         if not reads_loop_carry(acc_node, carries):
             return "running" if dependents in ([], [fx_node]) else "owned"
         carry = carries.get(fx_node)
-        if carry is None or dependents != [fx_node]:
+        if narrowed or carry is None or dependents != [fx_node]:
             return "owned"
         if strip_new_vars(acc_node) is carry:
             # Every lane rewrites the carry, so another read of it would see
@@ -971,6 +999,7 @@ def _cute_running_sum_route(
         carry = carries.get(update)
         if (
             not vectorized
+            and not narrowed
             and carry is not None
             and update.target is torch.ops.aten.add.Tensor
             and len(update.args) == 2
@@ -1039,6 +1068,7 @@ def _emit_cute_matmul(
     rhs: ast.AST | CutePackedTerms,
     *,
     accumulate_in_lane_loop: bool = True,
+    narrows_sum: bool = False,
     k_block_id: int | None,
     static_k_extent: int | None = None,
     acc: ast.AST | None = None,
@@ -1057,9 +1087,18 @@ def _emit_cute_matmul(
     to be split across a serial lane loop, the node's consumers decide whether
     an ``hl.atomic_*`` user may see per-lane partial sums instead of the
     per-thread running sum (``cute_atomic_consumer_lane_route``).
+
+    ``narrows_sum``: the kernel adds this product to a total itself, and its sum
+    over a K tile takes ``out_dtype`` first
+    (``cute_outer_accumulator_narrows_product``).
     """
     if isinstance(cg, GenerateAST):
         cute_codegen_state(cg).declare_matmul()
+    narrowed_dtype = cute_narrowed_product_dtype(
+        lhs_dtype, rhs_dtype, acc_dtype, out_dtype
+    )
+    # A sum that takes another dtype on the way to its accumulator has to be whole.
+    narrows_sum = narrows_sum or narrowed_dtype is not None
     reduction_dtype = cute_scalar_reduction_dtype(
         lhs_dtype, rhs_dtype, acc_dtype or out_dtype
     )
@@ -1073,7 +1112,11 @@ def _emit_cute_matmul(
         rhs_terms = tuple(rhs.terms)
     else:
         rhs_terms = (rhs,)
-    if (
+    if _multiplies_as_integers(lhs_dtype, rhs_dtype, reduction_dtype):
+        assert reduction_dtype is not None
+        lhs_terms = tuple(cast_ast(term, reduction_dtype) for term in lhs_terms)
+        rhs_terms = tuple(cast_ast(term, reduction_dtype) for term in rhs_terms)
+    elif (
         lhs_dtype is not None
         and rhs_dtype is not None
         and _needs_f32_accumulator(lhs_dtype, rhs_dtype)
@@ -1133,10 +1176,12 @@ def _emit_cute_matmul(
             )
     reduction_base_acc = acc
     product_lane: str | None = None
+    # An atomic adds the partial sum of each lane, not the whole sum.
+    adds_partial_sums = False
     if loop_state is not None and k_block_id is not None:
         lane_vars = getattr(loop_state.strategy, "_lane_var_by_block", None)
         lane_var = lane_vars.get(k_block_id) if isinstance(lane_vars, dict) else None
-        if not accumulate_in_lane_loop:
+        if not accumulate_in_lane_loop and not narrows_sum:
             lane_var = None
         assert isinstance(cg, GenerateAST)
         if lane_var is not None:
@@ -1156,6 +1201,16 @@ def _emit_cute_matmul(
                     cute_per_lane_atomic_consumer(fx_node), set()
                 ).add(lane_var)
                 lane_var = None
+                adds_partial_sums = True
+                if (
+                    lhs_dtype == rhs_dtype == torch.float32
+                    and out_dtype is not None
+                    and not out_dtype.is_floating_point
+                ):
+                    # An integer takes each fp32 product on its own rather than
+                    # each lane's sum, whose fraction depends on the lanes.
+                    product = cast_ast(product, out_dtype)
+                    reduction_dtype = out_dtype
             elif atomic_route is CuteAtomicLaneRoute.OWNED:
                 product_lane = lane_var
                 lane_var = None
@@ -1189,6 +1244,7 @@ def _emit_cute_matmul(
                 fx_node,
                 acc_node,
                 has_acc=acc is not None,
+                narrowed=narrows_sum,
                 loop_state=loop_state,
                 k_block_id=k_block_id,
                 lane_var=lane_var,
@@ -1314,17 +1370,19 @@ def _emit_cute_matmul(
             scale=expr_from_string(scale_expr),
         )
     if reduction_base_acc is not None and reduction_dtype is not None:
-        if acc_dtype != reduction_dtype:
-            reduction_base_acc = cast_ast(reduction_base_acc, reduction_dtype)
-        product = expr_from_string(
-            "{acc} + {product}", acc=reduction_base_acc, product=product
+        return cute_accumulate_product(
+            reduction_base_acc,
+            product,
+            acc_dtype=acc_dtype,
+            narrowed_dtype=narrowed_dtype,
+            reduction_dtype=reduction_dtype,
         )
     if acc is None and out_dtype is not None and out_dtype != reduction_dtype:
-        product = cast_ast(product, out_dtype)
-    elif (
-        reduction_base_acc is not None
-        and acc_dtype is not None
-        and acc_dtype != reduction_dtype
-    ):
-        product = cast_ast(product, acc_dtype)
+        assert reduction_dtype is not None
+        product = (
+            # KNOWN_GAPS.md, cute-atomic-converts-a-product-per-lane.
+            cast_ast(product, out_dtype)
+            if adds_partial_sums
+            else cute_cast_from(product, out_dtype, reduction_dtype)
+        )
     return product
