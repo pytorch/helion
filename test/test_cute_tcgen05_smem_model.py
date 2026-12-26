@@ -43,6 +43,8 @@ from helion._testing.cute_dense_tcgen05 import plain_mm_into
 if TYPE_CHECKING:
     from collections.abc import Callable
 from helion._testing import skipUnlessCuteAvailable
+from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
@@ -216,6 +218,30 @@ def test_arena_model_rejects_the_geometries_nvvm_rejected(
         c_stages=c,
         stage_rows=True,
     )
+
+
+def test_aux_ring_alignment_includes_ab_and_aux_barriers() -> None:
+    state = _config(
+        2, Tcgen05RowvecAuxFacts(output_itemsize=2, rows=(), ring_aux_itemsizes=(4, 2))
+    )
+    state.has_col_reduction_sink = True
+    state.col_reduction_sink_count = 1
+    # GB300 ptxas rejected this tile by 20 B: the accumulator barrier
+    # pair and the TMEM pointer after the aligned auxiliary ring.
+    arena = smem.default_layout_smem_bytes(
+        state,
+        bm=128,
+        bn=128,
+        bk=64,
+        cluster_m=1,
+        ab_stages=5,
+        acc_stages=1,
+        c_stages=2,
+        stage_rows=False,
+        aux_load_mode="epi_tma",
+        epi_subtile_n=32,
+    )
+    assert arena == B200_OPTIN_BYTES + 20
 
 
 def test_fixed_overhead_follows_the_arena_layout() -> None:
@@ -464,6 +490,71 @@ def _sm100_gpu(test: Callable[..., object]) -> Callable[..., object]:
 
 
 LAUNCHES = 8
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_residual_partials(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale: torch.Tensor,
+    residual: torch.Tensor,
+    out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batch, m, k = a.size()
+    n = b.size(2)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    rows = torch.empty(
+        [batch, m, helion.cdiv(n, bn)], dtype=torch.float32, device=a.device
+    )
+    cols = torch.empty(
+        [batch, helion.cdiv(m, bm), n], dtype=torch.float32, device=a.device
+    )
+    for z, y, x in hl.tile([batch, m, n], block_size=[1, bm, bn]):
+        acc = hl.zeros([y, x], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, y, r], b[z.begin, r, x])
+        value = acc * scale[z.begin, y, x] + residual[z.begin, y, x].float()
+        out[z.begin, y, x] = value.to(out.dtype)
+        rows[z.begin, y, x.id] = torch.sum(value, -1)
+        cols[z.begin, y.id, x] = torch.sum(value, -2)
+    return rows, cols
+
+
+def test_batched_residual_default_limits_ab_stages() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((128, 128, 512), dtype=torch.bfloat16)
+        b = torch.empty((128, 512, 128), dtype=a.dtype)
+        scale = torch.empty((128, 128, 128), dtype=torch.float32)
+        residual = torch.empty_like(scale, dtype=a.dtype)
+        bound = _batched_residual_partials._bind_isolated(
+            (a, b, scale, residual, torch.empty_like(residual))
+        )
+        spec = bound.config_spec
+        default = spec.default_config()
+        assert default["tcgen05_aux_load_mode"] == "epi_tma"
+        assert default["tcgen05_ab_stages"] == 4
+        assert "tcgen05_aux_pipeline" in bound.to_code(default)
+        with pytest.raises(helion.exc.InvalidConfig, match="shared memory|SMEM"):
+            spec.normalize(
+                dict(default.config, tcgen05_ab_stages=5), _fix_invalid=False
+            )
+
+
+@_sm100_gpu
+def test_batched_residual_default_compiles_and_runs() -> None:
+    # Small binary fractions keep the FP32 dot and both sums exact.
+    torch.manual_seed(0)
+    a = torch.randint(-4, 5, (128, 128, 512), device=DEVICE).bfloat16() / 4
+    b = torch.randint(-4, 5, (128, 512, 128), device=DEVICE).bfloat16() / 4
+    scale = torch.randint(-4, 5, (128, 128, 128), device=DEVICE).float() / 4
+    residual = torch.randint(-4, 5, scale.shape, device=DEVICE).bfloat16() / 4
+    out = torch.empty_like(residual)
+    rows, cols = _batched_residual_partials(a, b, scale, residual, out)
+    expected = torch.bmm(a.float(), b.float()) * scale + residual.float()
+    torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(rows.sum(-1), expected.sum(-1), atol=0, rtol=0)
+    torch.testing.assert_close(cols.sum(-2), expected.sum(-2), atol=0, rtol=0)
 
 
 def _f16_scale_gemm(
