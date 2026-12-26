@@ -119,6 +119,8 @@ from .reduction_lanes import fits_row_packets
 from .reduction_lanes import looped_reduction_lanes
 from .reduction_lanes import masked_row_lanes
 from .reduction_lanes import requested_lane_unroll
+from .reduction_lanes import slice_packet_rounds
+from .reduction_lanes import takes_slice_packets
 from .reduction_lanes import tiled_row_threads
 from .reduction_lanes import unrolled_masked_row_lanes
 from .reduction_lanes import whole_vector_lanes
@@ -1244,6 +1246,12 @@ class CutePersistentReductionEmitter(
             strategy._cute_requested_threads = requested
         if isinstance(requested, int) and 0 < requested < strategy._thread_count:
             strategy._thread_count = requested
+        elif isinstance(requested, int) and self._takes_a_wider_slices_count(requested):
+            strategy._thread_count = requested
+            if strategy._mask_var is None:
+                strategy._mask_var = strategy.fn.new_var(
+                    f"mask_{strategy.block_index}", dce=True
+                )
         elif (
             requested == 0
             and size_hint > max_threads
@@ -1256,6 +1264,33 @@ class CutePersistentReductionEmitter(
             # it would only repeat that fold.  The free tile axes take
             # them instead.
             strategy._thread_count = 1
+
+    def _takes_a_wider_slices_count(self, requested: int) -> bool:
+        """Whether this full slice, of fewer elements than the ``requested`` threads,
+        keeps them: another slice of the row spells the count and has that many
+        elements, so the two can share a thread axis (``plan_axis_partner``), if both
+        may take packets (``takes_slice_packets``).  The threads past this one are
+        masked."""
+        strategy = self.strategy
+        fn = strategy.fn
+        env = CompileEnvironment.current()
+        spec = env.config_spec
+        block_index = strategy.block_index
+        if requested <= strategy._thread_count or not self._takes_packets(block_index):
+            return False
+        for other in spec.reduction_block_ids:
+            numel = env.block_sizes[other].numel
+            if (
+                other != block_index
+                and self._takes_packets(other)
+                and _configured_block_entry(fn, "num_threads", other, 0) == requested
+                and isinstance(numel, (int, sympy.Integer))
+                and int(numel) >= requested
+                and fn.tile_strategy.blocks_share_one_root(block_index, other)
+                and not _cute_blocks_share_a_value(env, block_index, other)
+            ):
+                return True
+        return False
 
     def plan_resident_reduction(self) -> bool:
         return supports_resident_threads(self.strategy.fn, self.strategy.block_index)
@@ -1313,6 +1348,8 @@ class CutePersistentReductionEmitter(
         ):
             # The mask covers the padded slots of its chunks, which need not
             # tile a power of two (``tiled_row_threads``).
+            return
+        if self._plan_slice_packets(numel):
             return
         if (
             lane_extent is not None
@@ -1533,6 +1570,69 @@ class CutePersistentReductionEmitter(
                 "cute_unpadded_rows: the row did not become one vector per thread",
             )
 
+    def slice_packet_rounds(self, numel: object) -> int | None:
+        # Packets of the slice's ``cute_vector_widths`` entry on the threads it has,
+        # which are its own or a sibling's (``plan_axis_partner``).
+        strategy = self.strategy
+        env = CompileEnvironment.current()
+        spec = env.config_spec
+        block_index = strategy.block_index
+        block_id = env.canonical_block_id(block_index)
+        if (
+            not takes_slice_packets(spec, block_id)
+            or not isinstance(numel, (int, sympy.Integer))
+            or strategy._unpadded_extent
+        ):
+            return None
+        return slice_packet_rounds(
+            int(numel),
+            strategy._thread_count,
+            _configured_block_entry(strategy.fn, "cute_vector_widths", block_index, 1),
+            spec.cute_row_itemsizes.get(block_id),
+            spec.target_device_capability,
+        )
+
+    def _takes_packets(self, block_index: int) -> bool:
+        env = CompileEnvironment.current()
+        return takes_slice_packets(env.config_spec, env.canonical_block_id(block_index))
+
+    def _plan_slice_packets(self, numel: sympy.Expr) -> bool:
+        """Give a full slice of a pointwise kernel to its threads in packets
+        (``slice_packet_rounds``), or return False to leave it to the rules of reduced
+        rows.
+
+        No reduction combines the lanes of such a slice, so any number of threads takes
+        them.  In each round every thread moves the next packet, ``threads * V``
+        elements after its last; where the packets do not fill the last round, a thread
+        past the slice skips its packet.  The rules of reduced rows form packets only on
+        an axis of the slice's own and only for a power of two of elements, and walk
+        every other slice an element at a time."""
+        rounds = self.slice_packet_rounds(numel)
+        if rounds is None:
+            return False
+        strategy = self.strategy
+        fn = strategy.fn
+        block_index = strategy.block_index
+        threads = strategy._thread_count
+        width = _configured_block_entry(fn, "cute_vector_widths", block_index, 1)
+        lane_var = fn.new_var(f"synthetic_lane_{block_index}", dce=False)
+        strategy._synthetic_cute_lane_var = lane_var
+        strategy._synthetic_cute_lane_extent = rounds * width
+        strategy._cute_reduction_vec_width = width
+        strategy._cute_reduction_vec_chunks = rounds
+        lanes = fn.cute_state.lanes
+        lanes.full_slice_lanes[lane_var] = block_index
+        if rounds * width * threads == int(numel):
+            strategy._mask_var = None
+            if _block_loads_under_a_mask(fn, block_index):
+                lanes.vector_row_lanes[lane_var] = strategy.index_var(block_index)
+        else:
+            if strategy._mask_var is None:
+                strategy._mask_var = fn.new_var(f"mask_{block_index}", dce=True)
+            strategy._cute_unrolled_masked_row = True
+            lanes.unrolled_masked_row_lanes[lane_var] = strategy.index_var(block_index)
+        return True
+
     def _plan_unrolled_masked_row(self, numel: sympy.Expr) -> bool:
         """Plan vector lanes for a pointwise row or a masked reduction
         (``unrolled_masked_row_lanes``), or return False to leave the row to
@@ -1689,7 +1789,9 @@ class CutePersistentReductionEmitter(
           full-slice axis, whole or rolled into chunks, when the config spells
           the same explicit thread count for both and both static extents are
           multiples of it, so no thread falls outside either
-          (``_pointwise_axis_partner``);
+          (``_pointwise_axis_partner``).  A slice that may take packets
+          (``takes_slice_packets``) needs no multiple: a thread outside it is
+          masked;
         * otherwise a reduction owning a thread axis (an RMSNorm row beside
           the half rows of rotate_half), unless the config spells another
           thread count for this block (``_reduction_axis_partner``).  The
@@ -1818,7 +1920,9 @@ class CutePersistentReductionEmitter(
         if (
             requested <= 1
             or strategy._thread_count != requested
-            or size_hint % requested
+            or not (
+                size_hint % requested == 0 or self._takes_packets(strategy.block_index)
+            )
         ):
             return None
         numel = env.block_sizes[strategy.block_index].numel
@@ -1837,7 +1941,10 @@ class CutePersistentReductionEmitter(
                 partner_numel = env.block_sizes[sibling.block_index].numel
                 if (
                     isinstance(partner_numel, (int, sympy.Integer))
-                    and int(partner_numel) % requested == 0
+                    and (
+                        int(partner_numel) % requested == 0
+                        or self._takes_packets(sibling.block_index)
+                    )
                     and not self._meets_axis_in_a_value(sibling, concurrent)
                 ):
                     return sibling
@@ -2079,11 +2186,15 @@ class CutePersistentReductionEmitter(
                 # Each chunk lies wholly inside the row or past it
                 # (``unrolled_masked_row_lanes``): its first index decides
                 # every lane, one compare per chunk.
-                masked_index = (
-                    f"{strategy.lane_context.base_index_var} + cutlass.Int32("
-                    f"{synthetic_lane_var} // {vec_width}"
-                    f" * {strategy._thread_count * vec_width})"
-                )
+                masked_index = strategy.lane_context.base_index_var
+                # A single chunk needs no term.  The rows of other kernels keep it:
+                # passes read this text (``share_row_invariant_operands``).
+                if chunks > 1 or not self._takes_packets(block_idx):
+                    masked_index = (
+                        f"{masked_index} + cutlass.Int32("
+                        f"{synthetic_lane_var} // {vec_width}"
+                        f" * {strategy._thread_count * vec_width})"
+                    )
             current_grid.lane_setup_statements.append(
                 statement_from_string(
                     f"{mask_var} = {masked_index} < {strategy.fn.sympy_expr(numel)}"
