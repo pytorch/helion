@@ -372,7 +372,9 @@ def emit_tl_dot_with_padding(
     expected_out_dtype = out_dtype or (
         acc_dtype if fuse_acc else _compute_out_dtype(lhs_dtype, rhs_dtype)
     )
-    if expected_out_dtype == torch.float32:
+    if common_dtype == torch.float64:
+        dot_out_dtype = torch.float64
+    elif expected_out_dtype == torch.float32:
         dot_out_dtype = torch.float32
     elif expected_out_dtype == torch.float16:
         dot_out_dtype = (
@@ -385,6 +387,9 @@ def emit_tl_dot_with_padding(
     else:
         # Unsupported dtype (like bfloat16), use float32 and cast afterward
         dot_out_dtype = torch.float32
+
+    if acc_for_dot is not None and acc_dtype != dot_out_dtype:
+        acc_for_dot = cast_ast(acc_for_dot, dot_out_dtype)
 
     # Squeeze literal and symbolic unit batch dimensions consistently so shared
     # operands keep the same dot rank.
