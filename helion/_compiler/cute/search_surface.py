@@ -1571,6 +1571,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 )
                 config_spec.reduction_block_ids.difference_update(sk_inactive)
                 config_spec.cute_inactive_tile_block_ids.update(sk_inactive)
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+            # A staged reduction consumes one accumulator per work tile.
+            # A paired M tile emits two producer_commit() calls but just
+            # one consumer_release(), even when it also stores the matrix.
+            config_spec.tcgen05.has_reduction_sink = (
+                bool(col_sinks_for_mma) or candidate.staged_epilogue is not None
+            )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1654,8 +1661,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
                 dual_b_interleaved_only=dual_b_interleaved_only,
                 has_col_reduction_sink=any(
-                    sink_uses_col_exchange(sink)
-                    for sink in tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+                    sink_uses_col_exchange(sink) for sink in col_sinks_for_mma
                 ),
                 fixed_n_width=(
                     candidate.operands.rhs.rhs_fixed_n.width
@@ -1775,6 +1781,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
             if pending_tile_factor is not None:
                 bind_tile_factor_to_block_source(env, pending_tile_factor)
+            # The tile factor marks the sinks that store per CTA or per strip.
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             if config_spec.tcgen05.tile_factor is not None:
                 tf = config_spec.tcgen05.tile_factor
                 m_f, n_f, k_f = config_spec.tcgen05.matmul_fixed_block_sizes
@@ -1783,7 +1791,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 elif tf.axis == "n" and n_f is None:
                     n_f = tf.logical_size
                 config_spec.tcgen05.matmul_fixed_block_sizes = (m_f, n_f, k_f)
-            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             config_spec.tcgen05.matmul_rhs_k_major_tma_b = (
                 candidate.operands.rhs.matrix_major == "col"
                 and _tensor_tma_aligned(candidate.operands.rhs.source_fake)
@@ -1792,7 +1799,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     or candidate.operands.lhs.matrix_major == "col"
                 )
             )
-            config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)
             config_spec.tcgen05.row_reduction_aux_rides_required = any(
                 bool(sink.chain.auxiliary_tensor_loads) for sink in col_sinks_for_mma
             )

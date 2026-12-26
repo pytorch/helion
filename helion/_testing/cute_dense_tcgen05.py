@@ -156,6 +156,23 @@ def scaled_args(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def group_maximum(
+    x: torch.Tensor, wt: torch.Tensor, sf: torch.Tensor, width: hl.constexpr
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n], block_size=[None, width]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        peak = torch.amax(acc, 1)
+        sf[tm, tn.id] = peak
+        y[tm, tn] = (acc - peak[:, None]).to(x.dtype)
+    return y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def scaled_mm(
     a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor
 ) -> torch.Tensor:

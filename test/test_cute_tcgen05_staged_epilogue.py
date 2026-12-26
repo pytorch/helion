@@ -26,6 +26,7 @@ from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 from helion.autotuner.config_spec import L2GroupingSpec
@@ -476,6 +477,37 @@ def test_full_width_store_narrow_rhs() -> None:
         assert "dot_product_0 = " in code
 
 
+def test_staged_epilogue_requires_one_accumulator() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((8192, 1024), dtype=torch.bfloat16)
+        wt = torch.empty((32768, 1024), dtype=torch.bfloat16).T
+        tgt = torch.empty((8192,), dtype=torch.int64)
+        partials = tuple(torch.empty((8192, 128)) for _ in range(3))
+        bound = _lse_ce_kernel._bind_isolated((x, wt, tgt, *partials))
+        spec = bound.config_spec
+        seed_configs = spec.compiler_seed_configs
+        assert all(seed["block_sizes"][0] != 512 for seed in seed_configs)
+        config = next(
+            dict(seed)
+            for seed in seed_configs
+            if seed["block_sizes"] == [256, 256, 64]
+            and seed.get("tcgen05_cluster_m") == 2
+            and seed.get("tcgen05_persistence_model") == "clc_persistent"
+        )
+        config.update(
+            block_sizes=[512, 256, 64], tcgen05_acc_stages=2, tcgen05_ab_stages=2
+        )
+        for blocks in ([512, 256, 64], [256, 512, 64]):
+            with pytest.raises(exc.BackendUnsupported, match="one accumulator"):
+                bound.to_code(helion.Config(**{**config, "block_sizes": blocks}))
+        spec.normalize(config, _fix_invalid=True)
+        assert config["block_sizes"] == [256, 256, 64]
+        code = bound.to_code(helion.Config(**config))
+        assert "tcgen05_st_lse_nm" in code
+        assert code.count("tcgen05_acc_pipeline.producer_commit(") == 1
+        assert code.count("tcgen05_acc_pipeline.consumer_release(") == 1
+
+
 def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((512, 256), dtype=torch.bfloat16)
@@ -654,8 +686,44 @@ def test_router_topk_softmax_analysis() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _weighted_exp_topk_kernel(
+    x: torch.Tensor, wt: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    values = torch.empty([m, 4], dtype=torch.float32, device=x.device)
+    indices = torch.empty([m, 4], dtype=torch.int32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v, i = torch.topk(torch.exp(acc) * scale[None, tile_n], 4, -1)
+        values[tile_m, :] = v
+        indices[tile_m, :] = i.to(torch.int32)
+    return values, indices
+
+
+def test_weighted_exp_topk_keeps_pointwise_input() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=torch.bfloat16)
+        scale = torch.empty(128)
+        bound = _weighted_exp_topk_kernel._bind_isolated((x, wt, scale))
+        plan = _staged_plan(bound)
+        assert plan is not None
+        assert not plan.online_lse_pairs
+        (topk,) = plan.reductions
+        assert topk.op == "topk" and not topk.softmax_fused
+        assert topk.input_node.target is torch.ops.aten.mul.Tensor
+        assert topk.input_node.args[0].target is torch.ops.aten.exp.default
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_st_tkv_" in code
+        assert "cute.math.exp(" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _tiled_softmax_topk_codegen_kernel(
-    x: torch.Tensor, wt: torch.Tensor
+    x: torch.Tensor, wt: torch.Tensor, form: hl.constexpr = "softmax"
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = x.size()
     _, n = wt.size()
@@ -665,12 +733,38 @@ def _tiled_softmax_topk_codegen_kernel(
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
-        p = torch.softmax(acc, -1)
+        if form == "softmax":
+            p = torch.softmax(acc, -1)
+        else:
+            e = torch.exp(acc - torch.amax(acc, 1)[:, None])
+            total = e.sum(-1, keepdim=True)
+            if form == "reciprocal":
+                p = e * torch.reciprocal(total)
+            elif form == "divide":
+                p = e / total
+            elif form == "multiply":
+                p = e * total
+            else:
+                p = e / torch.reciprocal(total)
         v, i = torch.topk(p, 4, -1)
         v = v / torch.sum(v, -1, keepdim=True)
         out_w[tile_m, :] = v
         out_i[tile_m, :] = i.to(torch.int32)
     return out_w, out_i
+
+
+def test_topk_preserves_softmax_scaling() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=torch.bfloat16)
+        for form in ("divide", "reciprocal", "multiply", "divide_by_reciprocal"):
+            bound = _tiled_softmax_topk_codegen_kernel._bind_isolated((x, wt, form))
+            if form in ("multiply", "divide_by_reciprocal"):
+                assert _staged_plan(bound) is None
+                continue
+            code = bound.to_code(helion.Config(block_sizes=[128, 64]))
+            assert "cute.math.exp(tcgen05_st_tkv_" in code
+            assert ("* (cutlass.Float32(1.0) / " in code) == (form == "reciprocal")
 
 
 def test_tiled_softmax_topk_codegen_and_all_neg_inf_lse_nan() -> None:
@@ -835,6 +929,7 @@ def _lse_ce_int64_target_kernel(
     pmax: torch.Tensor,
     psum: torch.Tensor,
     ptl: torch.Tensor,
+    wrap: hl.constexpr = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     m, k = x.size()
     _, n = wt.size()
@@ -846,7 +941,10 @@ def _lse_ce_int64_target_kernel(
         mx = torch.amax(vf, 1)
         pmax[tile_m, tile_n.id] = mx
         psum[tile_m, tile_n.id] = torch.sum(torch.exp(vf - mx[:, None]), 1)
-        hit = tile_n.index[None, :] == target[tile_m][:, None]
+        column = target[tile_m]
+        if wrap:
+            column = torch.remainder(column, n)
+        hit = tile_n.index[None, :] == column[:, None]
         ptl[tile_m, tile_n.id] = torch.sum(torch.where(hit, vf, 0.0), 1)
     return pmax, psum, ptl
 
@@ -966,6 +1064,19 @@ def test_staged_epilogue_guards_amin_mean_int64_target_and_ewg_refusal() -> None
         code_ce = bk_ce.to_code(cfg)
         assert "cutlass.Int64(" in code_ce
         assert "tcgen05_st_lse_msub" in code_ce
+        assert "_cute_python_mod" not in code_ce
+        wrapped = _lse_ce_int64_target_kernel._bind_isolated(
+            (x, wt, target, pmax, psum, ptl, True)
+        )
+        code = wrapped.to_code(cfg)
+        assert "cutlass.Int32(_cute_python_mod(cutlass.Int64(" in code
+
+        # Treating a wrapped Int32 load as an ordinary row input drops
+        # the remainder. For column -1, that misses the last column.
+        wrapped_i32 = _lse_ce_int64_target_kernel._bind_isolated(
+            (x, wt, target.int(), pmax, psum, ptl, True)
+        )
+        assert _staged_plan(wrapped_i32) is None
 
         # Negative admission guards: multi tile store, non-LSE dependent reduction,
         # topk(largest=False), and tile_m.index must all be declined.
@@ -1323,3 +1434,14 @@ def test_subgroup_sum_rounds_before_widening() -> None:
         bk = _subgroup_sum_to_float._bind_isolated((x, w))
         code = bk.to_code(helion.Config(block_sizes=[128, 128, 64], pid_type="flat"))
         assert "cutlass.Float32(cutlass.BFloat16(tcgen05_st_gred))" in code
+
+
+def test_staged_epilogue_divides_physical_width() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((80, 256), dtype=x.dtype)
+        out = torch.empty((1024, 80), dtype=x.dtype)
+        bk = scale_by_row_sum._bind_isolated((x, w, out))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "cute.flat_divide(tcgen05_st_tAcc, (128, 16))" in code
+        assert "'epi_tile_n': 16" in code
