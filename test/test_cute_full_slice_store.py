@@ -1,8 +1,8 @@
-"""The mask of a store's full slice is that of the axis that addresses it,
-for plain and stack-tensor stores: ``out[tile_z, :, tile_c]`` over a
-reduction dim and a tile ``tile_c`` of the same extent, the rows rolled
-eight at a time, used to take ``tile_c``'s mask for the slice and store the
-rows past the extent into the next plane."""
+"""The mask of a slice is that of the axis that addresses it, for plain and
+stack-tensor accesses: ``out[tile_z, :, tile_c]`` over a reduction dim and a
+tile ``tile_c`` of the same extent, the rows rolled eight at a time, used to
+take ``tile_c``'s mask for the slice and store the rows past the extent into
+the next plane.  So did a slice of part of a dim (``out[1:4, tile_c]``)."""
 
 from __future__ import annotations
 
@@ -112,6 +112,209 @@ def test_full_slice_stores_of_equal_extents_match_eager() -> None:
     bound(x, ptrs, stack[0])
     for tensor in stack:
         torch.testing.assert_close(tensor, expected, rtol=1e-5, atol=1e-4)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_and_add_parts(
+    x: torch.Tensor, out: torch.Tensor, total: torch.Tensor, ptrs: torch.Tensor
+) -> None:
+    """Three rows of three columns, on four threads and in a tile of four."""
+    hl.specialize(ptrs.size(0))
+    for column in hl.tile(3, block_size=4):
+        out[1:4, column] = x[:3, column]
+        total[column] = x[1:4, column].sum(0)
+        member = hl.stacktensor_like(out, ptrs[:])
+        member[1:4, column] = x[:3, column][None]
+
+
+def _parts(device: torch.device | str) -> tuple[torch.Tensor, ...]:
+    x = torch.arange(1.0, 16.0, device=device).view(5, 3)
+    return x, torch.full((6, 3), -7.0, device=device), torch.zeros(3, device=device)
+
+
+def _access_guards(
+    node: ast.AST, coordinate: str, guards: tuple[str, ...] = ()
+) -> list[str]:
+    """For each load and each store at an address that names ``coordinate``, the
+    tests that it runs under."""
+    found = []
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        address: ast.AST | None = None
+        if node.func.attr in ("load", "store"):
+            address = node.func.value
+        elif node.func.attr == "__setitem__":
+            address = node.args[0]
+        if address and re.search(rf"\b{coordinate}\b", ast.unparse(address)):
+            found.append(" and ".join(guards))
+    inside = getattr(node, "body", None)
+    under = inside if isinstance(inside, list) else [inside]
+    for child in ast.iter_child_nodes(node):
+        tested = isinstance(node, (ast.If, ast.IfExp)) and any(
+            child is statement for statement in under
+        )
+        found += _access_guards(
+            child, coordinate, (*guards, ast.unparse(node.test)) if tested else guards
+        )
+    return found
+
+
+def _rows(bound: BoundKernel[object]) -> tuple[str, list[str]]:
+    """The mask of the row coordinate below 3, and the guards of its accesses."""
+    source = bound.to_code(bound.config_spec.default_config())
+    ((mask, row),) = re.findall(r"(mask_\d+) = (indices_\d+) < 3\b", source)
+    return mask, _access_guards(ast.parse(source), row)
+
+
+def test_a_part_of_a_dim_takes_its_own_axis_mask() -> None:
+    ptrs = torch.zeros(1, dtype=torch.uint64)
+    mask, guards = _rows(cpu_bind(_store_and_add_parts, (*_parts("cpu"), ptrs)))
+    # The rows of three loads and of two stores.
+    assert len(guards) == 5
+    assert all(re.search(rf"\b{mask}\b", guard) for guard in guards), guards
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_members(
+    example: torch.Tensor, ptrs: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``out[i] = member_i``: three members of three elements."""
+    for column in hl.tile(3, block_size=4):
+        members = hl.stacktensor_like(example, ptrs[:])
+        out[:, column] = members[column]
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _repeat_columns(
+    x: torch.Tensor, columns: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``out[i, columns[j], :3] = x[i, j]``: three rows and a tile of four."""
+    for tile in hl.tile(3, block_size=4):
+        column = x[:, tile]
+        repeated = column[:, :, None].expand(-1, -1, column.size(1))
+        hl.store(out, [slice(None), columns[tile], tile.index], repeated)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _spread_gathered_rows(
+    table: torch.Tensor, rows: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``out[i, j] = table[rows[j]]``: three planes and a tile of four."""
+    for tile in hl.tile(3, block_size=4):
+        out[:, tile, :] = table[rows[None, tile], :]
+    return out
+
+
+def test_the_rows_of_copied_members_take_their_own_axis_mask() -> None:
+    args = (torch.zeros(3), torch.zeros(3, dtype=torch.uint64), torch.zeros(3, 3))
+    mask, guards = _rows(cpu_bind(_copy_members, args))
+    # The pointers, and the rows that the members are stored in.
+    assert len(guards) == 2
+    assert all(re.search(rf"\b{mask}\b", guard) for guard in guards), guards
+
+
+def test_the_rows_of_a_repeated_column_take_their_own_axis_mask() -> None:
+    args = (torch.zeros(3, 3), torch.zeros(3, dtype=torch.int64), torch.zeros(3, 6, 5))
+    mask, guards = _rows(cpu_bind(_repeat_columns, args))
+    # A load and a store.
+    assert len(guards) == 2
+    assert all(re.search(rf"\b{mask}\b", guard) for guard in guards), guards
+
+
+def test_the_planes_of_a_spread_row_take_their_own_axis_mask() -> None:
+    args = (torch.zeros(5, 1), torch.zeros(3, dtype=torch.int64), torch.zeros(3, 3, 1))
+    mask, guards = _rows(cpu_bind(_spread_gathered_rows, args))
+    (guard,) = guards
+    assert re.search(rf"\b{mask}\b", guard), guard
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_at_columns(out: torch.Tensor, columns: torch.Tensor) -> torch.Tensor:
+    """Four rows, and four columns in a tile of eight."""
+    for tile in hl.tile(4, block_size=8):
+        out[1:5, columns[tile]] = 7.0
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_members_to_columns(
+    out: torch.Tensor, columns: torch.Tensor, example: torch.Tensor, ptrs: torch.Tensor
+) -> torch.Tensor:
+    """The same rows and columns."""
+    for tile in hl.tile(4, block_size=8):
+        members = hl.stacktensor_like(example, ptrs[:])
+        out[:, columns[tile]] = members[tile]
+    return out
+
+
+@pytest.mark.parametrize("rows", ["a part", "all"])
+def test_an_index_behind_a_slice_keeps_its_bound(rows: str) -> None:
+    """The mask of the tile that loads the index says nothing about its value."""
+    args = (torch.zeros(5, 6), torch.zeros(4, dtype=torch.int64))
+    if rows == "a part":
+        bound = cpu_bind(_store_at_columns, args)
+    else:
+        members = (torch.zeros(4), torch.zeros(4, dtype=torch.uint64))
+        bound = cpu_bind(_copy_members_to_columns, (args[0][1:], args[1], *members))
+    source = bound.to_code(bound.config_spec.default_config())
+    (mask,) = re.findall(r"(mask_\d+) = .*\boffsets_0 < 4\b", source)
+    (guard,) = _store_guards(source)
+    assert re.search(rf"\b{mask}\b", guard)
+    assert re.search(r"cutlass\.Int32\(load\w*\) < 6", guard), guard
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_parts_of_equal_extents_match_eager() -> None:
+    x, out, total = _parts(DEVICE)
+    member, expected = out.clone(), out.clone()
+    expected[1:4] = x[:3]
+    ptrs = torch.tensor([member.data_ptr()], dtype=torch.uint64, device=DEVICE)
+    _store_and_add_parts(x, out, total, ptrs)
+    assert torch.equal(out, expected)
+    assert torch.equal(member, expected)
+    assert torch.equal(total, x[1:4].sum(0))
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_members_and_columns_stay_inside_the_destination() -> None:
+    def pointers(members: torch.Tensor) -> torch.Tensor:
+        addresses = [member.data_ptr() for member in members]
+        return torch.tensor(addresses, dtype=torch.uint64, device=DEVICE)
+
+    storage = torch.full((6, 6), -7.0, device=DEVICE)
+    members = torch.arange(9.0, device=DEVICE).view(3, 3)
+    expected = storage.clone()
+    expected.view(-1)[:9] = members.view(-1)
+    out = storage.view(-1)[:9].view(3, 3)
+    _copy_members(members[0], pointers(members), out)
+    assert torch.equal(storage, expected)
+    planes = torch.full((4, 6, 5), -7.0, device=DEVICE)
+    expected = planes.clone()
+    expected[:3, 1:4, :3] = members[:, :, None]
+    _repeat_columns(members, torch.tensor([1, 2, 3], device=DEVICE), planes[:3])
+    assert torch.equal(planes, expected)
+    planes = torch.full((4, 3, 1), -7.0, device=DEVICE)
+    expected = planes.clone()
+    expected[:3] = members[[2, 0, 1], :1]
+    _spread_gathered_rows(
+        members[:, :1].clone(), torch.tensor([2, 0, 1], device=DEVICE), planes[:3]
+    )
+    assert torch.equal(planes, expected)
+    # The last column is none of the destination's: its store is left out.
+    columns = torch.tensor([1, 2, 3, 6], device=DEVICE)
+    storage.fill_(-7.0)
+    expected = storage.clone()
+    expected[1:5, 1:4] = 7.0
+    _store_at_columns(storage[:5], columns)
+    assert torch.equal(storage, expected)
+    members = torch.arange(16.0, device=DEVICE).view(4, 4)
+    expected[1:5, 1:4] = members[:, :3]
+    storage.fill_(-7.0)
+    _copy_members_to_columns(storage[1:5], columns, members[0], pointers(members))
+    assert torch.equal(storage, expected)
 
 
 @helion.kernel(
@@ -326,29 +529,47 @@ def test_rebound_uses_resolved_slots_for_selected_values_and_masks() -> None:
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _widen_literal_selected_slice(example, ptrs, out):
-    for row in hl.tile(4, block_size=8):
+    rows = out.size(0)
+    for row in hl.tile(rows, block_size=8):
         member = hl.stacktensor_like(example, ptrs[0])
-        hl.store(out, [row, slice(None)], member[1:5].to(torch.int64))
+        hl.store(out, [row, slice(None)], member[1 : 1 + rows].to(torch.int64))
     return out
 
 
 def test_literal_unsigned_slice_keeps_the_checked_load_before_widening() -> None:
+    """Three elements on four threads."""
     bound = cpu_bind(
         _widen_literal_selected_slice,
         (
             torch.empty(5, dtype=torch.uint8),
             torch.ones(1, dtype=torch.uint64),
-            torch.empty(4, 4, dtype=torch.int64),
+            torch.empty(3, 3, dtype=torch.int64),
         ),
     )
     source = bound.to_code(
         bound.config_spec.default_config(), output_origin_lines=False
     )
+    ((mask, _),) = re.findall(r"(mask_\d+) = (indices_\d+) < 3\b", source)
     assert any(
         isinstance(node, ast.IfExp)
         and "cute.make_ptr(cutlass.Uint8" in ast.unparse(node.body)
+        and ast.unparse(node.test) == mask
         for node in ast.walk(ast.parse(source))
     )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_an_unsigned_slice_that_fills_its_axis_needs_no_mask() -> None:
+    """A masked load of an unsigned element through a pointer does not compile, and
+    the four elements took the mask of the tile's four rows."""
+    example = torch.tensor([9, 200, 3, 255, 9], dtype=torch.uint8, device=DEVICE)
+    backing = torch.full((5, 4), -777, dtype=torch.int64, device=DEVICE)
+    expected = backing.clone()
+    expected[:4] = example[1:]
+    ptrs = torch.tensor([example.data_ptr()], dtype=torch.uint64, device=DEVICE)
+    _widen_literal_selected_slice(example, ptrs, backing[:4])
+    assert torch.equal(backing, expected)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
