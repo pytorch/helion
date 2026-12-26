@@ -56,6 +56,7 @@ import torch
 
 import helion
 from helion._testing import DEVICE
+from helion._testing import is_xpu
 from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import skipIfNotCUDA
@@ -892,6 +893,11 @@ def _statistics_of(
 @onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", list(PORTS))
 def test_every_kernel_stores_the_statistics_of_what_it_read(repro: str) -> None:
+    if is_xpu() and repro == "var_mean_88858c55c3b4":
+        pytest.skip(
+            "Temporarily skipped on XPU due to ocloc SIGSEGV "
+            "(https://github.com/intel/intel-xpu-backend-for-triton/issues/9291)"
+        )
     spec = PORTS[repro]
     port = _port(repro)
     x = _activation(spec.rows)
@@ -987,6 +993,11 @@ def test_the_block_moments_are_taken_about_a_pivot(repro: str) -> None:
 @onlyOn(["cuda", "xpu"])
 @pytest.mark.parametrize("repro", [*PORTS, *LOOPED_BATCHNORMS])
 def test_forward_returns_the_graphs_statistics_rounded_once(repro: str) -> None:
+    if is_xpu() and repro == "var_mean_mean_e790938418f4":
+        pytest.skip(
+            "Temporarily skipped on XPU due to ocloc SIGSEGV "
+            "(https://github.com/intel/intel-xpu-backend-for-triton/issues/9291)"
+        )
     # forward() end to end, on images that give its blocks few rows: every
     # statistic it returns or stores is the graph's math on the activation in
     # float64, with the graph's scalars as fp32 constants, rounded once. The

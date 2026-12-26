@@ -61,7 +61,6 @@ class TestAutotunerConfigs(AutotunerTestCase):
     @patch.object(_compat, "_supports_maxnreg", lambda: True)
     @patch.object(loops, "_supports_warp_specialize", lambda: True)
     @skipIfRocm("config space differs on ROCm")
-    @skipIfXPU("maxnreg uses CUDA-specific register query")
     @skipIfCute("golden snapshot of the Triton config space")
     def test_config_fragment0(self):
         args = (

@@ -33,7 +33,6 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfXPU
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.search_harness import mock_kernel
 from helion._testing.search_harness import prepare_search
@@ -193,7 +192,6 @@ class TestAutotunerSearch(AutotunerTestCase):
         # should allow autotuning to succeed.
         torch.testing.assert_close(add(*args), sum(args))
 
-    @skipIfXPU("maxnreg parameter not supported on XPU backend")
     def test_random_search(self):
         args = (
             torch.randn([512, 512], device=DEVICE),

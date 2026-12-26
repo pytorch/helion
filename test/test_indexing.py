@@ -1213,7 +1213,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         "Test requires large memory",
         required_bytes=_LARGE_TENSOR_REQUIRED_BYTES,
     )
-    @skipIfXPU("Timeout on XPU")
     def test_large_tensor(self):
         @helion.kernel(autotune_effort="none")
         def f(x: torch.Tensor) -> torch.Tensor:
@@ -2492,7 +2491,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         expected[0:20:2] = x[1:31:3] * 2
         torch.testing.assert_close(strided_rows(x), expected)
 
-    @skipIfXPU("XPU returns wrong values for these slice sorts and top-ks")
     def test_sort_and_scan_of_strided_and_offset_slices(self):
         """Sorts, top-k and scans of a slice read element ``j`` at ``start + step * j``.
 
@@ -2713,7 +2711,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
         "the tiles kernel sorts and scans each 32-wide tile, so the result depends"
         " on block_sizes, which ref mode does not apply"
     )
-    @skipIfXPU("XPU returns wrong values for these slice sorts")
     def test_sort_and_scan_skip_the_padded_positions(self):
         """Positions past the end of a tile hold no element: a 24-long slice
         on 32 lanes (dynamic shapes) or the 16-element last tile of a 48-wide
@@ -5085,7 +5082,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 )
                 torch.testing.assert_close(result, expected)
 
-    @skipIfXPU("XPU returns wrong values for these slice sorts and top-ks")
     def test_topk_stored_into_slices(self):
         """Top-k values and indices land at a slice's start and step."""
 
@@ -5114,7 +5110,6 @@ class TestIndexing(RefEagerTestBase, TestCase):
                 _code, result = code_and_output(topk_slices, (x,), **config)
                 torch.testing.assert_close(result, (vals, idx))
 
-    @skipIfXPU("XPU returns wrong values for these slice sorts and top-ks")
     def test_topk_stored_through_aranges(self):
         """Top-k element ``j`` stored through an affine hl.arange index lands
         at the arange's ``j``-th entry."""

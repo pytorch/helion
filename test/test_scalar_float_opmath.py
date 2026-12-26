@@ -23,7 +23,6 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
-from helion._testing import skipIfXPU
 import helion.language as hl
 
 
@@ -252,7 +251,6 @@ class TestScalarFloatOpmath(TestCase):
                 expected = torch.stack([x + 257 / 3, x * (1.0 / 257), 2257 - x])
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
-    @skipIfXPU("XPU 16-bit reciprocal results differ from XPU eager")
     @skipIfRocm("ROCm 16-bit reciprocal results differ from ROCm eager")
     def test_half_reciprocal_is_rounded(self) -> None:
         """``reciprocal`` rounds to the 16-bit dtype before the next op, as
