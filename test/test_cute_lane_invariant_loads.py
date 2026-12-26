@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import functools
 import textwrap
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -32,6 +33,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -770,9 +774,11 @@ def _tabulate(
     disjoint: tuple[frozenset[str], ...] = (),
     rename_groups: dict[str, str] | None = None,
     indexed_lanes: tuple[str, ...] | None = None,
+    row_ctx: ast.expr_context | None = None,
 ) -> str:
     """The pass over a thread's two rows (an outer constexpr loop) whose inner
-    lane loop runs ``inner_body``, followed by ``after``."""
+    lane loop runs ``inner_body``, followed by ``after``.  ``row_ctx`` is the
+    context of the row loop's target, by default Store."""
     source = (
         "cache = cute.make_rmem_tensor(4, cutlass.Float32)\n"
         "for row in cutlass.range_constexpr(2):\n"
@@ -783,8 +789,12 @@ def _tabulate(
         + textwrap.indent(outer_extra, "    ")
         + after
     )
+    body = ast.parse(source).body
+    rows = body[1]
+    assert isinstance(rows, ast.For) and isinstance(rows.target, ast.Name)
+    rows.target.ctx = row_ctx or ast.Store()
     result = hoist_lane_invariant_loads(
-        ast.parse(source).body,
+        body,
         tensor_dtypes=_TENSOR_DTYPES,
         proven_disjoint_tensor_pairs=disjoint,
         rename_groups=rename_groups,
@@ -798,6 +808,39 @@ _KEY_LOADS = (
     "doc = _cute_scalar_policy_load(seeds.iterator + key, cutlass.Int64, 'last')\n"
     "cache[lane] = cutlass.Float32(doc + cutlass.Int64(row))\n"
 )
+
+
+def test_sibling_lanes_do_not_rescan_the_kernel_for_tables() -> None:
+    # Count visits to an unrelated statement, not wall time. Neither a flat
+    # vector loop nor a nest with only row-dependent loads can make a table.
+    visit = ast.iter_child_nodes
+
+    def visits(siblings: int) -> int:
+        body = ast.parse(
+            "cache = cute.make_rmem_tensor(4, cutlass.Float32)\n"
+            + (
+                "for row in cutlass.range_constexpr(2):\n"
+                "    for lane in cutlass.range_constexpr(4):\n"
+                "        key = cutlass.Int32(row + lane)\n"
+                "        doc = (seeds.iterator + key).load()\n"
+                "        cache[lane] = cutlass.Float32(doc)\n"
+            )
+            * siblings
+        ).body
+        count = 0
+
+        def counted(node: ast.AST) -> Iterator[ast.AST]:
+            nonlocal count
+            if node is body[0]:
+                count += 1
+            return visit(node)
+
+        with patch.object(ast, "iter_child_nodes", counted):
+            result = hoist_lane_invariant_loads(body, tensor_dtypes=_TENSOR_DTYPES)
+        assert "_lanes" not in ast.unparse(ast.Module(body=result, type_ignores=[]))
+        return count
+
+    assert visits(16) == visits(1)
 
 
 def test_a_key_load_both_rows_repeat_moves_to_a_table() -> None:
@@ -840,12 +883,52 @@ def test_a_table_reads_every_spelling_of_a_chain_name() -> None:
     assert "seeds.iterator + key_1_by_lane" in before, code
 
 
-def test_a_chain_name_read_after_the_row_loop_keeps_its_binding() -> None:
+@pytest.mark.parametrize(
+    "readers",
+    [
+        {"after": "last_key = key\n"},
+        {"after": "key += 1\n"},
+        {"outer_extra": "key += 1\n"},
+        {"outer_extra": "for cache[key] in range(1):\n    pass\n"},
+    ],
+    ids=("copied", "advanced", "advanced-in-every-row", "indexes-a-loop-target"),
+)
+def test_a_chain_name_read_after_its_loop_keeps_its_binding(
+    readers: dict[str, str],
+) -> None:
     """``last_key = key`` after the row loop reads the key of the last lane
-    of the last row: ``key`` keeps a table, and the rows still bind it."""
-    code = _tabulate(_KEY_LOADS, after="last_key = key\n")
+    of the last row, and so does ``key += 1``: ``key`` keeps a table, and the
+    rows still bind it."""
+    code = _tabulate(_KEY_LOADS, **readers)
     _, loop = code.split("for row in", 1)
     assert "key = key_lanes[lane]" in loop, code
+
+
+def test_a_moved_load_reads_the_previous_iterations_key_by_alias() -> None:
+    # While rewriting the rows, the load has left q but has not yet been
+    # inserted into v. Without its read of key_1, the rows drop the binding
+    # of key and the next trip of v reads the initial zero again.
+    body = ast.parse(
+        "cache = cute.make_rmem_tensor(4, cutlass.Float32)\n"
+        "key_1 = cutlass.Int32(0)\n"
+        "for v in range(2):\n"
+        "    for q in range(2):\n"
+        "        seed = (seeds.iterator + key_1).load()\n"
+        "        cache[q] = cutlass.Float32(seed + cutlass.Int64(q))\n"
+        "    for row in cutlass.range_constexpr(2):\n"
+        "        base = cutlass.Int32(cute.arch.thread_idx()[0]) * 2\n"
+        "        for lane in cutlass.range_constexpr(4):\n"
+        + textwrap.indent(_KEY_LOADS, "            ")
+    ).body
+    outer = body[-1]
+    assert isinstance(outer, ast.For)
+    setattr(outer.body[0], HELION_LANE_LOOP_VAR_ATTR, "q")
+    result = hoist_lane_invariant_loads(
+        body, tensor_dtypes=_TENSOR_DTYPES, rename_groups={"key_1": "key"}
+    )
+    code = ast.unparse(ast.Module(body=result, type_ignores=[]))
+    assert code.index("seed =") < code.index("for q in"), code
+    assert "key = key_lanes[lane]" in code, code
 
 
 def test_an_address_temporary_of_the_table_loads_gets_no_table() -> None:
@@ -869,7 +952,21 @@ def test_an_address_temporary_of_the_table_loads_gets_no_table() -> None:
             {},
             id="row-dependent",
         ),
+        # A generated target may carry no Store context: in front of the
+        # rows, the table would read a row that no loop has bound.
+        pytest.param(
+            _KEY_LOADS.replace(
+                "base + cutlass.Int32(lane)", "base + cutlass.Int32(lane + row)"
+            ),
+            {"row_ctx": ast.Load()},
+            id="row-dependent-without-store-context",
+        ),
         pytest.param(_KEY_LOADS, {"inner": "range(4)"}, id="inner-loop-not-unrolled"),
+        pytest.param(
+            _KEY_LOADS,
+            {"outer_extra": "key_by_lane = cutlass.Int32(row)\n"},
+            id="table-name-taken-inside-the-rows",
+        ),
         pytest.param(
             _KEY_LOADS,
             {"outer_extra": "(seeds.iterator + base).store(cutlass.Int64(0))\n"},

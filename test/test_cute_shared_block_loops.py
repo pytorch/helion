@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import functools
 import re
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.generate_ast import GenerateAST
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
@@ -115,6 +118,23 @@ def test_root_loops_sharing_a_block_keep_a_grid_each() -> None:
     kernel = helion.kernel(shared_block_two_roots, backend="cute", static_shapes=True)
     bound = cpu_bind(kernel, (torch.empty(64, 32, dtype=torch.bfloat16),))
     assert "block=(32, 32, 1)" in bound.to_code(bound.config_spec.default_config())
+
+
+def test_shared_strategy_axes_are_queried_once_per_scan() -> None:
+    shared = SimpleNamespace(thread_axes_used=lambda: 1, block_ids=[0])
+    dispatcher = SimpleNamespace(
+        strategies=[shared, shared],
+        thread_axis_for_strategy=Mock(return_value=0),
+        thread_axis_for_block_id=lambda block: 0,
+        thread_extent_for_block_id=lambda block: 32,
+    )
+    codegen = GenerateAST.__new__(GenerateAST)
+    codegen.device_function = SimpleNamespace(tile_strategy=dispatcher)
+    assert codegen._all_strategy_reserved_axes() == {0: 32}
+    dispatcher.thread_axis_for_strategy.assert_called_once_with(shared)
+    # A strategy shared between grids can have a different axis in each.
+    dispatcher.thread_axis_for_block_id = lambda block: 1
+    assert codegen._all_strategy_reserved_axes() == {1: 32}
 
 
 def test_a_device_loop_takes_no_root_grids_place() -> None:

@@ -1010,7 +1010,16 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         tile_strategy = getattr(self.device_function, "tile_strategy", None)
         if tile_strategy is None:
             return sizes
+        # ``strategies`` lists a strategy once per loop that runs it, so the
+        # loops over one registered block size share an entry. Ask for its
+        # axes once per scan: each lookup can itself visit every root.
+        # ``seen`` belongs to this scan, as another root may place the same
+        # strategy on other axes.
+        seen: set[int] = set()
         for strategy in getattr(tile_strategy, "strategies", []):
+            if id(strategy) in seen:
+                continue
+            seen.add(id(strategy))
             if strategy.thread_axes_used() <= 0:
                 continue
             base_axis = tile_strategy.thread_axis_for_strategy(strategy)

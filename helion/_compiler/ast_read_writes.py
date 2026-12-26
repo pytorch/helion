@@ -12,6 +12,7 @@ from .ast_scoped_rename import rename as _scoped_rename
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
 
@@ -57,14 +58,63 @@ def binding_targets(node: ast.AST) -> Iterator[ast.AST]:
                 yield from target_leaves(target)
 
 
+def bindings(node: ast.AST) -> Iterator[ast.Name]:
+    """Each place in generated code that binds or deletes a name, once,
+    including targets without Store context."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            if isinstance(child.ctx, (ast.Store, ast.Del)):
+                yield child
+            continue
+        for target in binding_targets(child):
+            if isinstance(target, ast.Name) and not isinstance(
+                target.ctx, (ast.Store, ast.Del)
+            ):
+                yield target
+
+
 def binding_names(node: ast.AST) -> set[str]:
     """Bindings in generated code, including targets without Store context."""
-    result: set[str] = set()
+    return {name.id for name in bindings(node)}
+
+
+# The methods that change a Python list, in which generated code collects the
+# elements of a packet (``values.append(...)``).
+LIST_MUTATORS = frozenset({"append", "extend", "insert", "pop", "remove", "clear"})
+
+
+def changed_names(node: ast.AST, rw: ReadWrites | None = None) -> set[str]:
+    """The names that generated code may leave with another value: those it
+    binds or deletes, the targets of its loops included, which ``ReadWrites``
+    skips, and those it writes in place (an element, a list by its methods, the
+    first argument of ``.store`` or of an atomic).  After
+
+        i = tid
+        for i in cutlass.range_constexpr(2):
+            frag[i] = 0
+            values.append(i)
+
+    ``i``, ``frag`` and ``values`` may not hold what they did before the loop.
+    ``rw`` is the statement's ``ReadWrites`` when the caller has it."""
+    names = {*(rw or ReadWrites.from_ast(node)).writes}
     for child in ast.walk(node):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
-            result.add(child.id)
-        result.update(t.id for t in binding_targets(child) if isinstance(t, ast.Name))
-    return result
+        if isinstance(child, ast.Name):
+            if isinstance(child.ctx, (ast.Store, ast.Del)):
+                names.add(child.id)
+            continue
+        changed: Iterable[ast.AST] = binding_targets(child)
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr in LIST_MUTATORS
+        ):
+            changed = (child.func.value,)
+        for target in changed:
+            while isinstance(target, ast.Subscript):
+                target = target.value
+            if isinstance(target, ast.Name):
+                names.add(target.id)
+    return names
 
 
 # The factory runs with an independent globals dictionary. Module-level
@@ -139,6 +189,16 @@ def _is_tensor_metadata_read(node: ast.Attribute) -> bool:
     return isinstance(node.value._type_info, TensorType)
 
 
+_NAMELESS_NODES = (
+    ast.Constant,
+    ast.expr_context,
+    ast.boolop,
+    ast.cmpop,
+    ast.operator,
+    ast.unaryop,
+)
+
+
 # TODO(oulgen): This visitor is extremely primitive, does not consider alpha renaming or scopes
 class _ReadWriteVisitor(ast.NodeVisitor):
     def __init__(self) -> None:
@@ -152,6 +212,21 @@ class _ReadWriteVisitor(ast.NodeVisitor):
             set(),
             collections.Counter(),
         )
+
+    def generic_visit(self, node: ast.AST) -> None:
+        # Passes ask for the names of a statement many times: skip the nodes
+        # that hold none (contexts, operators, constants).
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if isinstance(value, ast.AST):
+                if not isinstance(value, _NAMELESS_NODES):
+                    self.visit(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST) and not isinstance(
+                        item, _NAMELESS_NODES
+                    ):
+                        self.visit(item)
 
     def _update(self, name: str, ctx: ast.expr_context) -> None:
         if isinstance(ctx, ast.Load):

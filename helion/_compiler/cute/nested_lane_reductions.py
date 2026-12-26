@@ -9,6 +9,7 @@ from ... import exc
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import binding_names
+from ..ast_read_writes import changed_names
 from ..ast_read_writes import target_names
 from ..tile_strategy import _clone_lane_loop_with_body
 from ._ast_pass_utils import _PURE_RELOCATABLE_NAMES
@@ -25,7 +26,6 @@ from .lane_loops.markers import _is_lane_reduce_marker_assign
 from .lane_loops.markers import _static_lane_loop_extent
 from .lane_loops.markers import set_marker_owner
 from .lane_loops.owner_guards import _SCALAR_CASTS
-from .lane_loops.owner_guards import _bound_names
 from .lane_loops.owner_guards import _guard_stmt_with_owner
 from .lane_loops.owner_guards import _is_block_uniform_scalar
 from .lane_loops.owner_guards import _lane_reduction_owner_exprs_for_statement
@@ -195,7 +195,9 @@ def _resolve_physical_reductions(
                         ).body
             rw = ReadWrites.from_ast(stmt)
             writes = set(rw.writes)
-            written = {rename_groups.get(name, name) for name in _bound_names(stmt, rw)}
+            written = {
+                rename_groups.get(name, name) for name in changed_names(stmt, rw)
+            }
             unwritten = {
                 name for name in names if rename_groups.get(name, name) not in written
             }

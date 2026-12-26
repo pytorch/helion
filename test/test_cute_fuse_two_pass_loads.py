@@ -937,39 +937,92 @@ for roffset_7 in range(0, 64, 32):
     assert "_fuse_cache_" not in code
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    ("later", "between", "fuses"),
-    [
-        # A lane count rebound between the sweeps runs sixteen lanes over the
-        # first sweep's eight slots per trip.
-        ("K", "K = 16", False),
-        # Another spelling of the same eight lanes.
-        ("8", "", True),
-    ],
-    ids=("rebound", "respelled"),
-)
-def test_lane_ranges_must_keep_their_trip_counts(
-    later: str, between: str, fuses: bool
-) -> None:
-    sweep = """
+_SWEEP = """
 for roffset_7 in range(0, 64, 32):
     for reduction_lane_7 in range({lanes}):
         value = (x.iterator + roffset_7 + reduction_lane_7).load()
         {use}
 """
+_SUM_SWEEP = _SWEEP.format(lanes="K", use="acc = acc + value")
+_WRITE_SWEEP = _SWEEP.format(
+    lanes="K", use="(out.iterator + roffset_7).store(value + acc)"
+)
+_SYMBOLIC_SWEEPS = (_SUM_SWEEP + _WRITE_SWEEP).replace("64", "n")
+_BASED_SWEEPS = (_SUM_SWEEP + _WRITE_SWEEP).replace("0, 64", "CALL(n), CALL(n + 64)")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("source", "fuses"),
+    [
+        pytest.param(_SUM_SWEEP + _WRITE_SWEEP, True, id="constant"),
+        # Another spelling of the same eight lanes.
+        pytest.param(
+            _SUM_SWEEP + _WRITE_SWEEP.replace("range(K)", "range(8)"),
+            True,
+            id="respelled",
+        ),
+        pytest.param(
+            (_SUM_SWEEP + _WRITE_SWEEP).replace("(K)", "(cutlass.Int32(K))"),
+            True,
+            id="cast",
+        ),
+        # Another call of K gives another number: 2 lanes, not 8.
+        pytest.param(
+            (_SUM_SWEEP + _WRITE_SWEEP).replace("(K)", "(math.isqrt(K))"),
+            False,
+            id="called",
+        ),
+        pytest.param(
+            "int = math.isqrt" + (_SUM_SWEEP + _WRITE_SWEEP).replace("(K)", "(int(K))"),
+            False,
+            id="cast-rebound",
+        ),
+        # Sixteen lanes would run over the first sweep's eight slots per trip.
+        pytest.param(_SUM_SWEEP + "K = 16" + _WRITE_SWEEP, False, id="rebound"),
+        # Both sweeps would run sixteen lanes over eight slots per trip.
+        pytest.param("K = 16" + _SUM_SWEEP + _WRITE_SWEEP, False, id="rebound-ahead"),
+        pytest.param(
+            _SUM_SWEEP + "K = 16" + _SUM_SWEEP + _WRITE_SWEEP,
+            False,
+            id="rebound-ahead-of-the-last-two",
+        ),
+        # A loop that counts in K leaves it another number.
+        pytest.param(
+            _SUM_SWEEP + "for K in range(16):\n    pass" + _WRITE_SWEEP,
+            False,
+            id="rebound-by-a-loop",
+        ),
+        # The final rename makes K_next K.
+        pytest.param(
+            _SUM_SWEEP + "K_next = 16" + _WRITE_SWEEP, False, id="rebound-by-a-rename"
+        ),
+        # Two trips from an unknown base, as long as the call keeps the
+        # distance of the bounds.
+        pytest.param(
+            _BASED_SWEEPS.replace("CALL", "cutlass.Int32"), True, id="unknown-base"
+        ),
+        pytest.param(
+            _BASED_SWEEPS.replace("CALL", "math.factorial"),
+            False,
+            id="unknown-base-called",
+        ),
+        # Over a symbolic extent the cache takes _TRIPS * 8 slots.
+        pytest.param(_SYMBOLIC_SWEEPS, True, id="symbolic-trips"),
+        pytest.param(
+            "_TRIPS = 1" + _SYMBOLIC_SWEEPS, False, id="symbolic-trips-rebound"
+        ),
+    ],
+)
+def test_lane_ranges_must_keep_their_trip_counts(source: str, fuses: bool) -> None:
     result = fuse_two_pass_loads(
-        ast.parse(
-            sweep.format(lanes="K", use="acc = acc + value")
-            + between
-            + sweep.format(
-                lanes=later, use="(out.iterator + roffset_7).store(value + acc)"
-            )
-        ).body,
+        ast.parse(source).body,
         {"K": 8},
         tensor_dtypes={"x": "cutlass.Float32", "out": "cutlass.Float32"},
         reload_modes={7: "register"},
         proven_disjoint_tensor_pairs={frozenset(("x", "out"))},
+        dynamic_trip_counts={"roffset_7": (2, "_TRIPS")},
+        rename_groups={"K_next": "K"},
     )
     code = ast.unparse(ast.Module(body=result, type_ignores=[]))
     assert ("_fuse_cache_" in code) is fuses

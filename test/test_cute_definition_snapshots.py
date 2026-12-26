@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -14,6 +15,9 @@ from helion._compiler.cute.persistent_branch_vec import (
     _memory_address_definition_snapshots,
 )
 from helion._compiler.cute.persistent_branch_vec import _memory_definition_snapshots
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
 
@@ -133,6 +137,61 @@ def test_memory_snapshot_closure_keeps_nested_masks_and_alias_mutations() -> Non
         assert "unused" not in chosen
         for name, expression in chosen.items():
             assert ast.dump(expression) == ast.dump(all_definitions[name])
+
+
+def test_memory_snapshots_visit_nested_assignments_but_not_each_subtree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = ast.parse(
+        "base = src[0]\n"
+        "alias = src\n"
+        "guard = enabled\n"
+        "unused = value\n"
+        "if guard:\n"
+        "    if flag:\n"
+        "        index = base + lane\n"
+        "        (out.iterator + index).store(unused)\n"
+        "    else:\n"
+        "        alias[0] = 1\n"
+        "pass\n"
+    ).body
+    # Walking the outer statement already covers the inner branch's writes.
+    # Starting another mutation walk at every nested statement is quadratic
+    # in the depth of an if/elif chain.
+    walk = ast.walk
+    branch = body[4]
+    assert isinstance(branch, ast.If)
+    inner = branch.body[0]
+
+    def checked_walk(node: ast.AST) -> Iterator[ast.AST]:
+        assert node is not inner
+        return walk(node)
+
+    monkeypatch.setattr(ast, "walk", checked_walk)
+    snapshots = _memory_definition_snapshots(body)
+    assert snapshots is not None
+    assert snapshots[4].keys() == {"base", "alias", "guard"}
+    assert snapshots[-1].keys() == {"guard"}
+    # An elif's list contains only its If. Neither arm defines a name in
+    # that list, though both still contribute to the enclosing snapshots.
+    assert _memory_definition_snapshots(branch.body) == [{}]
+
+
+def test_memory_snapshots_distinguish_access_in_test_from_guarded_access() -> None:
+    body = ast.parse(
+        "outer = enabled\n"
+        "limit = n - 1\n"
+        "offset = lane + 4\n"
+        "mask = lane < n\n"
+        "if outer:\n"
+        "    if (x.iterator + offset).load() < limit:\n"
+        "        pass\n"
+        "value = y.iterator.load() if mask else 0\n"
+    ).body
+    snapshots = _memory_definition_snapshots(body)
+    assert snapshots is not None
+    # The first load is guarded by outer, not by its own result's comparison.
+    assert snapshots[-1].keys() == {"outer", "offset", "mask"}
 
 
 def test_oversized_lane_dependency_cannot_justify_load_or_store_motion() -> None:

@@ -93,6 +93,28 @@ def test_statement_effects_are_analyzed_once_per_epoch():
     assert effects.call_count == len(statements)
 
 
+def test_bound_names_and_writes_are_found_once_per_epoch():
+    # A sweep asks for them at each of its loads, over every statement
+    # between the sweeps.
+    statements = _prefix_statements()
+    cache = _AnalysisCache(lambda name: {"d": "c"}.get(name, name))
+    with patch.object(ReadWrites, "from_ast", wraps=ReadWrites.from_ast) as effects:
+        for _ in range(3):
+            assert cache.bound(*statements[:3]) == {"a", "b", "destination"}
+            assert cache.bound(*statements[3:6]) == {"c", "e"}
+            assert cache.stores_elements(*statements[:3])
+            assert not cache.stores_elements(*statements[3:])
+        # The definitions before a statement ask for the same writes.
+        cache.pure_definitions_before(statements, 6, {})
+    assert effects.call_count == 6
+    changed = statements[4]
+    assert isinstance(changed, ast.Assign)
+    changed.targets = [ast.parse("q[0] = 1").body[0].targets[0]]
+    cache.clear()
+    assert cache.bound(changed) == {"q"}
+    assert cache.stores_elements(*statements[3:])
+
+
 def test_epoch_clear_observes_nested_write_and_pure_value_mutation():
     statements = ast.parse("a = 1\nfor lane in range(4):\n    temporary = lane").body
     cache = _AnalysisCache(_as_written)

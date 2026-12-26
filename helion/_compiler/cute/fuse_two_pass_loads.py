@@ -68,6 +68,9 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import bindings
+from ..ast_read_writes import changed_names
+from ..ast_read_writes import target_names
 from ._ast_pass_utils import _canonical_name
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
@@ -89,7 +92,6 @@ from .persistent_branch_vec import _lane_scale_value
 from .sweep_values import MIN_SAVED_COST
 from .sweep_values import Cut
 from .sweep_values import SweepValues
-from .sweep_values import bound_names
 from .sweep_values import eliminate_dead
 from .sweep_values import heavy_cost
 from .sweep_values import is_pure_expression
@@ -290,7 +292,7 @@ def _definition_effects(
     ...``) is a write of ``idx``; a definition that reads its own name (``k =
     k + 1``, or ``idx_next = idx + 1``) spells a value no name holds any
     more, so it defines nothing."""
-    writes = frozenset(map(canonical, bound_names(stmt)))
+    writes = frozenset(map(canonical, changed_names(stmt)))
     definition = _pure_scalar_definition(stmt)
     if definition is None:
         return writes, None, frozenset()
@@ -348,12 +350,25 @@ class _AnalysisCache:
             tuple[int, int], tuple[frozenset[str], dict[str, ast.expr]]
         ] = OrderedDict()
         self._aliases: dict[ast.For, dict[str, str]] = {}
+        self._element_stores: dict[ast.stmt, bool] = {}
 
     def clear(self) -> None:
         self._effects.clear()
         self._scopes.clear()
         self._prefixes.clear()
         self._aliases.clear()
+        self._element_stores.clear()
+
+    def effects(
+        self, stmt: ast.stmt
+    ) -> tuple[frozenset[str], tuple[str, ast.expr] | None, frozenset[str]]:
+        """``_definition_effects`` of ``stmt``."""
+        found = self._effects.get(stmt)
+        if found is None:
+            found = _definition_effects(stmt, self._canonical)
+            if len(self._effects) < self._CAPACITY:
+                self._effects[stmt] = found
+        return found
 
     def pure_definitions_before(
         self,
@@ -370,12 +385,7 @@ class _AnalysisCache:
                 if len(self._scopes) < self._CAPACITY or id(statements) in self._scopes:
                     self._scopes[id(statements)] = state
             for stmt in statements[state.stop : stop]:
-                effects = self._effects.get(stmt)
-                if effects is None:
-                    effects = _definition_effects(stmt, self._canonical)
-                    if len(self._effects) < self._CAPACITY:
-                        self._effects[stmt] = effects
-                writes, definition, definition_depends = effects
+                writes, definition, definition_depends = self.effects(stmt)
                 state.writes.update(writes)
                 _define(
                     state.definitions,
@@ -404,6 +414,22 @@ class _AnalysisCache:
         }
         definitions.update(local)
         return definitions
+
+    def bound(self, *statements: ast.stmt) -> frozenset[str]:
+        """The canonical names ``statements`` may bind."""
+        return frozenset().union(*(self.effects(stmt)[0] for stmt in statements))
+
+    def stores_elements(self, *statements: ast.stmt) -> bool:
+        """``_stores_elements`` of ``statements``."""
+        for stmt in statements:
+            found = self._element_stores.get(stmt)
+            if found is None:
+                found = _stores_elements(stmt)
+                if len(self._element_stores) < self._CAPACITY:
+                    self._element_stores[stmt] = found
+            if found:
+                return True
+        return False
 
     def loop_aliases(self, loop: ast.For) -> dict[str, str]:
         aliases = self._aliases.get(loop)
@@ -559,14 +585,24 @@ def _dtype_from_default(node: ast.expr) -> str | None:
     return None
 
 
+# The calls that give an integer back as it is.
+_INTEGER_CASTS = frozenset(
+    {"int", "cutlass.Int32", "cutlass.Int64", "cutlass.Uint32", "cutlass.Uint64"}
+)
+
+
 def _static_int(expr: ast.expr, constexpr_values: dict[str, int]) -> int | None:
     """Static value of a literal, a known constexpr name, or either wrapped in
-    a one-argument call such as ``cutlass.Int32(...)``; otherwise None."""
+    an integer cast such as ``cutlass.Int32(...)``; otherwise None."""
     if isinstance(expr, ast.Constant) and isinstance(expr.value, int):
         return expr.value
     if isinstance(expr, ast.Name) and expr.id in constexpr_values:
         return constexpr_values[expr.id]
-    if isinstance(expr, ast.Call) and len(expr.args) == 1:
+    if (
+        isinstance(expr, ast.Call)
+        and len(expr.args) == 1
+        and call_path_str(expr.func) in _INTEGER_CASTS
+    ):
         inner = expr.args[0]
         if isinstance(inner, ast.Constant) and isinstance(inner.value, int):
             return inner.value
@@ -652,11 +688,16 @@ def _trip_count_for(
 
     def _peel_wrappers(expr: ast.expr) -> tuple[ast.expr, tuple[str, ...]]:
         # Peel ``cutlass.Int32(...)``-style 1-arg wrapper calls, recording
-        # each callee so both bounds can be required to use the SAME chain
-        # (a value-changing wrapper on one side must not match).
+        # each callee so both bounds can be required to use the SAME chain.
         callees: list[str] = []
-        while isinstance(expr, ast.Call) and len(expr.args) == 1 and not expr.keywords:
-            callees.append(ast.unparse(expr.func))
+        while (
+            isinstance(expr, ast.Call)
+            and len(expr.args) == 1
+            and not expr.keywords
+            and (callee := call_path_str(expr.func)) is not None
+            and callee in _INTEGER_CASTS
+        ):
+            callees.append(callee)
             expr = expr.args[0]
         return expr, tuple(callees)
 
@@ -827,10 +868,7 @@ def _bound_once(
     their ``canonical`` name: two names a later rename merges bind it
     twice."""
     counts: Counter[str] = Counter(
-        canonical(node.id)
-        for statement in statements
-        for node in ast.walk(statement)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        canonical(name.id) for statement in statements for name in bindings(statement)
     )
     return {name for name, count in counts.items() if count == 1}
 
@@ -897,6 +935,9 @@ class _LexicalMemoryOrder(ast.NodeVisitor):
         self.stores: list[tuple[int, frozenset[str] | None]] = []
         # ``id`` of each store call -> its position.
         self.store_positions: dict[int, int] = {}
+        # Each asked statement's writes (``has_aliasing_store_in``).
+        self._stores_in: dict[ast.AST, list[tuple[ast.Call, frozenset[str] | None]]]
+        self._stores_in = {}
         for stmt in body:
             self.visit(stmt)
 
@@ -961,12 +1002,18 @@ class _LexicalMemoryOrder(ast.NodeVisitor):
         forwarded store ``producer``, whose iterations each write an element
         of their own (``_stores_distinct_elements``)."""
         skip = producer.value if isinstance(producer, ast.Expr) else None
+        stores = self._stores_in.get(node)
+        if stores is None:
+            stores = self._stores_in[node] = [
+                (child, roots)
+                for child in ast.walk(node)
+                if isinstance(child, ast.Call)
+                and (roots := _store_tensor_roots(child, self._tensor_names))
+                != frozenset()
+            ]
         return any(
-            isinstance(child, ast.Call)
-            and child is not skip
-            and (roots := _store_tensor_roots(child, self._tensor_names)) != frozenset()
-            and self._may_alias(roots, load_roots)
-            for child in ast.walk(node)
+            child is not skip and self._may_alias(roots, load_roots)
+            for child, roots in stores
         )
 
 
@@ -1153,11 +1200,11 @@ def _thread_variant_names(
             elif isinstance(stmt, ast.For):
                 inner = varies or _varies_between_threads(stmt.iter, variant, canonical)
                 if inner:
-                    variant.update(map(canonical, bound_names(stmt.target)))
+                    variant.update(map(canonical, target_names(stmt.target)))
                 visit(stmt.body, inner)
                 visit(stmt.orelse, inner)
             elif varies or _varies_between_threads(stmt, variant, canonical):
-                variant.update(map(canonical, bound_names(stmt)))
+                variant.update(map(canonical, changed_names(stmt)))
 
     # A loop carries a value to the statements before it.
     while True:
@@ -1313,12 +1360,9 @@ def _rebinds_index(loop: ast.For, canonical: Callable[[str], str]) -> bool:
     }
     targets = {id(each.target) for each in loops}
     return any(
-        isinstance(node, ast.Name)
-        and isinstance(node.ctx, (ast.Store, ast.Del))
-        and canonical(node.id) in indices
-        and id(node) not in targets
+        canonical(name.id) in indices and id(name) not in targets
         for statement in loop.body
-        for node in ast.walk(statement)
+        for name in bindings(statement)
     )
 
 
@@ -1611,6 +1655,7 @@ class _CuteFuseTwoPassLoads:
         loop: ast.For,
         between: list[ast.stmt],
         alias: dict[str, str],
+        analysis: _AnalysisCache,
     ) -> set[str]:
         """Names a load key of the later sweep ``loop`` may not read to match
         a first-sweep load, spelled as the first sweep spells them (``alias``):
@@ -1633,8 +1678,8 @@ class _CuteFuseTwoPassLoads:
             )
         }
         indices = first_indices & later_indices
-        later = {self._canonical(alias.get(name, name)) for name in bound_names(loop)}
-        return (self._bound(first_loop, *between) | later) - indices
+        later = {self._canonical(alias.get(name, name)) for name in changed_names(loop)}
+        return {*analysis.bound(first_loop, *between), *later} - indices
 
     def _stores_distinct_elements(
         self,
@@ -2098,7 +2143,7 @@ class _CuteFuseTwoPassLoads:
 
     def _bound(self, *nodes: ast.AST) -> set[str]:
         """The canonical names ``nodes`` may bind."""
-        return {self._canonical(name) for node in nodes for name in bound_names(node)}
+        return {self._canonical(name) for node in nodes for name in changed_names(node)}
 
     def _key_reads(self, key: str) -> set[str]:
         """The canonical names a load key (``_canonical_load_text``) reads."""
@@ -2851,25 +2896,9 @@ class _CuteFuseTwoPassLoads:
                 ):
                     continue
                 body_idx = new_body.index(loop_k)
-                # The lane loops' ranges must hold the values of the names they
-                # read from the first sweep through the later one, as the sweep
-                # loops' ranges below: the cache holds the lanes their static
-                # trip counts name (a constexpr ``K`` rebound between the
-                # sweeps runs another lane count over the slots).
-                if {
-                    name
-                    for lane in map(_nested_lane_loop, (first_loop, loop_k))
-                    if lane is not None
-                    for name in names_read(lane.iter)
-                } & {
-                    name
-                    for statement in new_body[first_loop_index : body_idx + 1]
-                    for name in ReadWrites.from_ast(statement).writes
-                }:
-                    continue
                 # A range bound read from a fragment element may change
                 # through another name for the fragment.
-                if _subscript_reads(loop_k.iter) and _stores_elements(
+                if _subscript_reads(loop_k.iter) and analysis.stores_elements(
                     *new_body[first_loop_index : body_idx + 1]
                 ):
                     continue
@@ -2878,7 +2907,7 @@ class _CuteFuseTwoPassLoads:
                 # sweep too: its cache index reads them in every iteration.
                 if {
                     self._canonical(name) for name in names_read(loop_k.iter)
-                } & self._bound(*new_body[first_loop_index : body_idx + 1]):
+                } & analysis.bound(*new_body[first_loop_index : body_idx + 1]):
                     continue
                 alias_k = self._canonical_aliases(
                     self._build_second_alias(first_loop, loop_k, analysis=analysis)
@@ -3256,11 +3285,12 @@ class _CuteFuseTwoPassLoads:
                     loop_k,
                     new_body[first_loop_index + 1 : body_idx],
                     alias_k,
+                    analysis,
                 )
                 # A store into an element, through any name, may change the
                 # element a key reads from a fragment (``q = offs`` and
                 # ``q[0] = 8`` change ``offs[0]``).
-                stores_elements = _stores_elements(
+                stores_elements = analysis.stores_elements(
                     *new_body[first_loop_index : body_idx + 1]
                 )
                 # The matched loads' names, read in later keys as their tokens.
@@ -3471,8 +3501,8 @@ class _CuteFuseTwoPassLoads:
                     load_roots = tracked_tensor_roots.get(key)
                     if not (
                         self._key_reads(key)
-                        & self._bound(*new_body[first_loop_index + 1 : index])
-                        or _stores_elements(*new_body[first_loop_index:index])
+                        & analysis.bound(*new_body[first_loop_index + 1 : index])
+                        or analysis.stores_elements(*new_body[first_loop_index:index])
                         and _subscript_reads(ast.parse(key, mode="eval"))
                         or memory_order.has_aliasing_store_in(first_loop, load_roots)
                         or memory_order.has_aliasing_store_between(
@@ -4118,6 +4148,27 @@ class _CuteFuseTwoPassLoads:
         return transformed if fused is None else fused
 
     def transform(self, body: list[ast.stmt]) -> list[ast.stmt]:
+        # A constexpr that the body binds is no constant.  With ``K`` given as
+        # 8, taking the 8 for the sweeps behind ``K = 16`` would lay out
+        #     _fuse_cache_0 = cute.make_rmem_tensor(16, cutlass.Float32)
+        #     for roffset_7 in range(0, 64, 32):
+        #         for reduction_lane_7 in range(K):
+        #             _fuse_cache_0[(roffset_7 - 0) // 32 * 8 + reduction_lane_7] = v
+        # whose sixteen lanes overlap the next trip's and leave the cache.
+        bound = self._bound(*body)
+        if not bound.isdisjoint(map(self._canonical, ("cutlass", "int", "range"))):
+            # Nor is ``int(K)`` the value of ``K`` where the body binds ``int``.
+            return body
+        self._constexpr_values = {
+            name: value
+            for name, value in self._constexpr_values.items()
+            if self._canonical(name) not in bound
+        }
+        self._dynamic_trip_counts = {
+            target: (hint, name)
+            for target, (hint, name) in self._dynamic_trip_counts.items()
+            if self._canonical(name) not in bound
+        }
         transformed = self._transform_body(
             body, under_dynamic_branch=False, live_out=frozenset
         )

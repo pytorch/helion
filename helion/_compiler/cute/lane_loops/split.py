@@ -36,6 +36,7 @@ from ...ast_read_writes import HELION_BLOCK_UNIFORM_ATTR
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ...ast_read_writes import ReadWrites
+from ...ast_read_writes import changed_names
 from ...compile_environment import CompileEnvironment
 from ...device_function import DeviceFunction
 from ...device_function import TensorArg
@@ -92,7 +93,6 @@ from .markers import _LaneReduceMarker
 from .markers import _literal_lane_loop_extent
 from .markers import _static_lane_loop_extent
 from .owner_guards import _atomic_pointer_and_value
-from .owner_guards import _bound_names
 from .owner_guards import _guard_stmt_with_owner
 from .owner_guards import _has_impure_inline_asm
 from .owner_guards import _has_observable_memory_write
@@ -871,7 +871,7 @@ def _every_thread_names_within(
         return None
     if not isinstance(stmt, ast.For):
         return set(every_thread_names)
-    assigned = _canonical_names(_bound_names(stmt), rename_groups)
+    assigned = _canonical_names(changed_names(stmt), rename_groups)
     return {
         name
         for name in every_thread_names
@@ -3113,12 +3113,12 @@ def _lift_lane_invariant_if(
         return {groups.get(name, name) for name in names}
 
     slice_names = canonical(
-        name for stmt in condition_nodes for name in _bound_names(stmt)
+        name for stmt in condition_nodes for name in changed_names(stmt)
     )
     left_bound = canonical(
         name
         for stmt in (*lane_rest, *branch.body, *branch.orelse)
-        for name in _bound_names(stmt)
+        for name in changed_names(stmt)
     )
     if left_bound & (slice_names | canonical(external_reads)):
         return None

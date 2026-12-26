@@ -209,9 +209,14 @@ def _freeze_definition(
 
 
 def _needed_definition_names(
-    statements: list[ast.stmt], required_names: set[str]
+    statements: list[ast.stmt],
+    required_names: set[str],
+    *,
+    assignments: Sequence[ast.stmt] | None = None,
 ) -> set[str]:
-    """Close the requested names over all possible assignment dependencies."""
+    """Close the requested names over all possible assignment dependencies:
+    those of ``statements``, or of ``assignments`` where the caller has them,
+    nested ones included."""
     dependencies: dict[str, set[str]] = {}
     needed = set(required_names)
     for statement in statements:
@@ -219,6 +224,10 @@ def _needed_definition_names(
         # absent from the requested expressions. Their referents are needed by
         # the normal invalidation below, e.g. alias = source; alias[0] = value.
         needed.update(_mutated_value_roots(statement))
+    # A nested address can read a local alias of an enclosing name. Include
+    # every version of those assignments, but walk for mutations only from
+    # the top-level statements above, not again from each nested statement.
+    for statement in statements if assignments is None else assignments:
         for name, value in _single_name_definitions([statement]).items():
             dependencies.setdefault(name, set()).update(
                 ReadWrites.from_ast(value).reads
@@ -583,18 +592,25 @@ def _plain_scalar_store_pointer(call: ast.Call) -> ast.expr | None:
 def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
     """Select addresses and their predicates, never unrelated value arithmetic."""
     names: set[str] = set()
+    assignments: list[ast.Assign] = []
 
-    def visit(node: ast.AST, guards: tuple[ast.expr, ...]) -> None:
+    def visit(node: ast.AST) -> bool:
+        """Collect each guard once, if either arm accesses scalar memory."""
+        access = False
         if isinstance(node, (ast.If, ast.IfExp)):
-            visit(node.test, guards)
+            test_access = visit(node.test)
             branches = (
                 [*node.body, *node.orelse]
                 if isinstance(node, ast.If)
                 else [node.body, node.orelse]
             )
             for child in branches:
-                visit(child, (*guards, node.test))
-            return
+                access |= visit(child)
+            if access:
+                names.update(names_read(node.test))
+            return test_access or access
+        if isinstance(node, ast.Assign):
+            assignments.append(node)
         if isinstance(node, ast.For):
             names.update(names_read(node.iter))
         if isinstance(node, ast.Call):
@@ -603,25 +619,14 @@ def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
                 pointer = _plain_scalar_store_pointer(node)
             if pointer is not None:
                 names.update(names_read(pointer))
-                for guard in guards:
-                    names.update(names_read(guard))
+                access = True
         for child in ast.iter_child_nodes(node):
-            visit(child, guards)
+            access |= visit(child)
+        return access
 
     for statement in statements:
-        visit(statement, ())
-    # A nested address can refer to an enclosing definition through its local
-    # aliases. Close over every definition version before selecting each
-    # scope's snapshots; their ordinary write invalidation remains unchanged.
-    return _needed_definition_names(
-        [
-            node
-            for statement in statements
-            for node in ast.walk(statement)
-            if isinstance(node, ast.stmt)
-        ],
-        names,
-    )
+        visit(statement)
+    return _needed_definition_names(statements, names, assignments=assignments)
 
 
 def _memory_definition_snapshots(
@@ -632,10 +637,18 @@ def _memory_definition_snapshots(
 ) -> list[dict[str, ast.expr]] | None:
     """Freeze only the definitions needed by scalar addresses and their guards
     (``admit``: ``_definition_snapshots``'s)."""
+    # In ``if pid < end0: ... elif pid < end1: ...`` each else list
+    # contains just the next If. Only direct name assignments can add a
+    # local definition; don't scan the entire remaining chain at each arm.
+    local = _single_name_definitions(statements)
+    if not local or (needed := _memory_definition_names(statements)).isdisjoint(local):
+        return [{} for _ in statements]
+    # The closure already includes nested and top-level definitions.
     return _definition_snapshots(
         statements,
-        required_names=_memory_definition_names(statements),
-        admit=admit,
+        admit=lambda name, value: (
+            name in needed and (admit is None or admit(name, value))
+        ),
         written_aliases=written_aliases,
     )
 

@@ -1681,7 +1681,15 @@ def test_plain_store_in_a_component_loop_returns_to_its_scalar_form() -> None:
         context = LaneLoopContext(block_id=0)
         context.lane_body = [created, flush]
         context.vec_stores.append(site)
-        function = SimpleNamespace(arguments=[], proven_disjoint_tensor_pairs=set)
+
+        # This loop does not read a second tensor. Eagerly proving all
+        # argument pairs for each such loop would scan every sibling too.
+        def unexpected_alias_query() -> set[frozenset[str]]:
+            raise AssertionError("No pair of tensor arguments to compare")
+
+        function = SimpleNamespace(
+            arguments=[], proven_disjoint_tensor_pairs=unexpected_alias_query
+        )
         demoted = demote_reordered_tile_vec_stores(
             context,
             cast("Any", function),

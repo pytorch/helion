@@ -122,6 +122,7 @@ import torch
 
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import LIST_MUTATORS
 from ._ast_pass_utils import dealias_shared_nodes
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import is_name_assign
@@ -2557,9 +2558,6 @@ _REDO_HELPER_PREFIXES = (
 _REDO_LOAD_HELPER_PREFIXES = ("_cute_load_", "_cute_scalar_policy_load")
 _REDO_STORE_HELPER_PREFIX = "_cute_store_"
 _REDO_PYTHON_BUILTINS = frozenset({"range", "int", "float", "len"})
-_REDO_LIST_MUTATORS = frozenset(
-    {"append", "extend", "insert", "pop", "remove", "clear"}
-)
 _REDO_PURE_METHODS = frozenset({"bitcast", "to"})
 _PYTHON_OBJECT_RHS = (
     ast.List,
@@ -2844,7 +2842,7 @@ def _redo_calls_allowed(loop: ast.For, local_names: set[str]) -> bool:
             continue
         func = node.func
         if isinstance(func, ast.Attribute):
-            if func.attr in _REDO_LIST_MUTATORS:
+            if func.attr in LIST_MUTATORS:
                 if not (
                     isinstance(func.value, ast.Name)
                     and _canonical(func.value.id) in local_names

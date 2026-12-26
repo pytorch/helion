@@ -17,6 +17,7 @@ import torch
 import helion
 from helion._compiler import runtime_tensor_guards as guards
 from helion._compiler.cute.fragment_dot import FragmentDotEmitter
+from helion._compiler.cute.memory_ops import _cute_load_source_is_never_written
 from helion._compiler.cute.register_loads import has_opaque_inline_asm
 from helion._compiler.cute.register_loads import host_load_is_readonly
 from helion._compiler.cute.register_snapshots import snapshot_chains
@@ -82,6 +83,40 @@ def test_storage_matrix_checked_once_per_pair_set():
         with env.use_runtime_arg_values({**values, "out": values["c"]}):
             assert not snapshot_chains(graphs, env)
         assert classify.call_count == 2
+
+
+def _two_outputs(x, a, b):
+    for tile in hl.tile(x.size(0)):
+        value = x[tile]
+        a[tile] = value + 1
+        b[tile] = value * 2
+
+
+@forbid_cuda_work()
+def test_readonly_load_validates_storage_once_across_writes():
+    kernel = helion.kernel(_two_outputs, backend="cute", static_shapes=True)
+    values = {name: torch.empty(64) for name in ("x", "a", "b")}
+    with cpu_render_target(fake_device_sm_count=148):
+        bound = cpu_bind(kernel, tuple(values.values()))
+    env, host = bound.env, bound.host_function
+    graphs = host.device_ir.graphs
+    (loaded,) = [n for g in graphs for n in g.graph.nodes if n.target is load]
+    state = Mock(fx_node=loaded)
+    state.codegen.codegen_graphs = graphs
+    with (
+        env,
+        host,
+        env.use_runtime_arg_values(values),
+        patch.object(
+            guards, "_validated_storage_matrix", wraps=guards._validated_storage_matrix
+        ) as validate,
+    ):
+        assert _cute_load_source_is_never_written(state)
+        assert validate.call_count == 1
+        # A later check must see that the second output now aliases the input.
+        with env.use_runtime_arg_values({**values, "b": values["x"]}):
+            assert not _cute_load_source_is_never_written(state)
+        assert validate.call_count == 2
 
 
 def _opaque_replace(left, right):

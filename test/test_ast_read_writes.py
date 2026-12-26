@@ -10,6 +10,8 @@ import torch
 
 import helion
 from helion._compiler.ast_read_writes import ReadWrites
+from helion._compiler.ast_read_writes import bindings
+from helion._compiler.ast_read_writes import changed_names
 from helion._compiler.ast_read_writes import dead_assignment_elimination
 from helion._compiler.ast_read_writes import dead_expression_elimination
 from helion._compiler.ast_read_writes import definitely_does_not_have_side_effects
@@ -120,6 +122,29 @@ hl.atomic_add(accumulated, [index], value)
 
         self.assertNotIn("stored", rw.atomic_reads)
         self.assertIn("accumulated", rw.atomic_reads)
+
+    def test_a_loop_changes_its_target_and_what_its_body_writes(self) -> None:
+        # ReadWrites skips the target of a loop, and a generated target may
+        # carry no Store context.
+        source = """
+for lane, (row, _) in lanes:
+    frag[lane] = value
+    grid[0][lane] = value
+    packet.append(value)
+    for vec_lane in range(4):
+        total += frag[vec_lane]
+    del scratch
+"""
+        bound = {"lane", "row", "_", "vec_lane", "total", "scratch"}
+        for context in (ast.Store(), ast.Load()):
+            (loop,) = ast.parse(source).body
+            for node in ast.walk(loop):
+                if isinstance(node, ast.For):
+                    for name in ast.walk(node.target):
+                        if isinstance(name, ast.Name):
+                            name.ctx = context
+            self.assertEqual(changed_names(loop), bound | {"frag", "grid", "packet"})
+            self.assertEqual(sorted(name.id for name in bindings(loop)), sorted(bound))
 
     def test_dead_shape_helper_assignments_are_removed_transitively(self) -> None:
         body = ast.parse(

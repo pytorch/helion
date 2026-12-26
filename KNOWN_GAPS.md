@@ -269,6 +269,64 @@ these labelled lines.
   `test/test_unloaded_host_tensors.py::test_the_record_names_an_inner_loop_or_a_branch_by_its_words`
   (form 2's record on the four backends).
 
+## cute-thread-facts-outlive-a-loop-or-branch
+
+- Area: the CuTe lane split's choice of the threads that store a reduced
+  value, and the chunk-recurrence hoist's (`_update_thread_axis_names`,
+  `_update_scalar_definitions`, `_store_enclosing_predicates` and their
+  callers, `helion/_compiler/cute/lane_loops/owner_guards.py`).
+- What is wrong: which thread coordinates a name varies with, and how it was
+  computed, is noted a statement at a time, and a loop or a branch counts as
+  one statement. The index of a loop is missed, and so is what a trip or one
+  side of a branch leaves in a name. For
+
+  ```python
+  lane = (
+      "cutlass.Int32(cute.arch.thread_idx()[0]) + "
+      "cutlass.Int32(cute.arch.thread_idx()[1]) * cutlass.Int32(32)"
+  )
+  total = _lane_reduce_marker_expr(
+      "value", "sum", "cutlass.Float32(0)", 32,
+      group_span=32, group_lane_expr=lane, owner_lane="lane",
+  )
+  body = ast.parse(
+      "tid = cutlass.Int32(cute.arch.thread_idx()[1])\n"
+      "i = 0\n"
+      "for i in range(tid, 12, 4):\n"
+      "    pass"
+  ).body
+  store = f"""
+  value = cutlass.Float32(lane)
+  total = {total}
+  (out.iterator + i).store(total)"""
+  body[2].body = [_create_lane_loop("lane", 4, ast.parse(store).body)]
+  print(ast.unparse(ast.Module(split_lane_loop_reductions(body), [])))
+  ```
+
+  (`_create_lane_loop` and `_lane_reduce_marker_expr` are in
+  `lane_loops/markers.py`) the store comes out under `thread_idx()[1] == 0`,
+  and three of four elements are never written, on `main` at ebd2f0080: `i`
+  still counts as the 0 ahead of the loop. With `i = tid` ahead of
+  `for i in range(3)` every thread stores each element instead, all of them
+  the same value. Four more forms are wrong in the same place, in code without
+  a loop too: `i += 4` counts as reading nothing, and drops the coordinate that
+  `i` had; `i, j = 0, tid` gives `i` the coordinate of `j`; a target without
+  Store context keeps what its name had; and where the whole lane loop stands
+  inside `if tid == 1:`, its store gets the owner thread 0, on which it does
+  not run. A term that varies with a thread counts as another element on every
+  thread, also `tid // 4`, which four threads share. All of this is seen on
+  hand-written bodies: an analysis that follows names through loops and
+  branches changes the text of none of the 23,853 kernels that the CuTe CPU
+  tests compile.
+- Since: on `main` when the entry was added.
+- Why deferred: names have to be followed through loops, branches and early
+  exits to a fixpoint, with a third state for a name that threads may or may
+  not share. The four other forms are small by themselves, but the errors
+  cancel each other: `i = tid // 4` and then `i += 4` gets its one writer
+  because the read is missed. One change has to replace the analysis; it is a
+  commit of its own.
+- Pinned by: none.
+
 ## cute-topk-store-mask-without-a-thread-for-its-flags
 
 - Area: compiled kernels, CuTe backend: a `torch.topk` output stored under

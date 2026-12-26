@@ -71,6 +71,7 @@ from ..indexing_strategy import unit_tile_scalar_origin
 from ..indexing_strategy import value_dim_positions
 from ..lane_loop_context import lane_context
 from ..runtime_tensor_guards import _prepared_guard_source
+from ..runtime_tensor_guards import storage_query
 from ..utils import compute_slice_size
 from ..utils import indexed_dims
 from . import target_facts
@@ -8501,7 +8502,7 @@ def _cute_accesses_ahead_of_site(
     ahead: Sequence[ast.AST],
     sites: Sequence[CuteTileVecStoreSite],
     tensor_names: set[str],
-    disjoint: set[frozenset[str]],
+    disjoint: Callable[[], set[frozenset[str]]],
 ) -> list[str]:
     """What the statements ``ahead`` of ``site`` in its lane body access
     that may be elements it stores, other than the element its own lane
@@ -8536,7 +8537,7 @@ def _cute_accesses_ahead_of_site(
     def shares(name: str) -> bool:
         return (
             name == site.tensor_name
-            or frozenset((name, site.tensor_name)) not in disjoint
+            or frozenset((name, site.tensor_name)) not in disjoint()
         )
 
     own = address(site)
@@ -8648,7 +8649,16 @@ def demote_reordered_tile_vec_stores(
     tensor_names = {
         arg.name for arg in device_function.arguments if isinstance(arg, TensorArg)
     }
-    disjoint = device_function.proven_disjoint_tensor_pairs()
+    # In a simple copy the load is already above the lane loop:
+    #     packet = cute.arch.load(x.iterator + base, ...)
+    #     for v in cutlass.range_constexpr(width):
+    #         values.append(packet[v])
+    #     cute.arch.store(y.iterator + base, ...)
+    # Nothing in the loop reads another tensor next to the deferred store.
+    # Building all argument pairs here would still scan every sibling's
+    # pointers for each loop. Share one proof on demand, just for this scan:
+    # a later scan must validate its own arguments and storage again.
+    disjoint = functools.cache(device_function.proven_disjoint_tensor_pairs)
     if elementwise:
         for site in sites:
             index = next(
@@ -8678,7 +8688,7 @@ def demote_reordered_tile_vec_stores(
             ):
                 continue
             reason = component_group_refusal(
-                site, context, scope, tensor_names, disjoint, component_scope
+                site, context, scope, tensor_names, disjoint(), component_scope
             )
             if reason is None:
                 continue
@@ -8718,7 +8728,7 @@ def demote_reordered_tile_vec_stores(
                 name
                 for name in accessed
                 if name == site.tensor_name
-                or frozenset((name, site.tensor_name)) not in disjoint
+                or frozenset((name, site.tensor_name)) not in disjoint()
             )
             if not observers:
                 if not unnamed:
@@ -10687,13 +10697,17 @@ def _cute_load_source_is_never_written(state: CodegenState) -> bool:
     from .register_loads import has_opaque_inline_asm
     from .register_loads import host_load_is_readonly
 
+    if state.fx_node is None:
+        return False
     env = CompileEnvironment.current()
     graphs = state.codegen.codegen_graphs
-    return (
-        state.fx_node is not None
-        and host_load_is_readonly(state.fx_node, env, graphs)
-        and not has_opaque_inline_asm(graphs)
-    )
+    # Emitting _cute_load_nc_l2_evict_first_16b(x.iterator + ..., ...)
+    # instead of cute.arch.load(...) requires checking x against every
+    # store and atomic. Validate the input storage matrix once for this
+    # scan, not once per write: the next scan can see different aliases.
+    with storage_query(env, allow_unbound=False):
+        readonly = host_load_is_readonly(state.fx_node, env, graphs)
+    return readonly and not has_opaque_inline_asm(graphs)
 
 
 def _cute_load_source_is_readonly(state: CodegenState) -> bool:

@@ -31,14 +31,13 @@ from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
+from ...ast_read_writes import changed_names
 from .._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import block_uniform_scalar
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import is_name_assign
-from .._ast_pass_utils import loop_target_names
-from .._ast_pass_utils import names_stored_or_deleted
 from ..persistent_branch_vec import PACKET_STORE_BYTES
 from ..reduce_call import ReduceCall
 from ..reduce_call import ReduceScope
@@ -94,21 +93,6 @@ def _is_block_uniform_scalar(expr: ast.AST, uniform_names: set[str]) -> bool:
         lambda name: _is_proven_uniform_name(name, uniform_names),
         _UNIFORM_SCALAR_CALLS,
     )
-
-
-def _bound_names(stmt: ast.AST, rw: ReadWrites | None = None) -> set[str]:
-    """Every name ``stmt`` binds or deletes, the targets of its ``for`` loops
-    included (``ReadWrites`` skips a loop's target); ``rw`` is the
-    statement's ``ReadWrites`` when the caller has it.  ``ReadWrites.writes``
-    also names a tensor that ``stmt`` writes in place (a subscript store,
-    the first argument of ``.store`` or of an atomic), so a loop that stores
-    into a tensor argument leaves it out of the names its body starts with
-    (``_uniform_names_within``)."""
-    return {
-        *(rw or ReadWrites.from_ast(stmt)).writes,
-        *names_stored_or_deleted(stmt),
-        *(name.id for name in loop_target_names(stmt)),
-    }
 
 
 def _leaves_iterations_early(loop: ast.For) -> bool:
@@ -198,7 +182,7 @@ def _uniform_names_within(
     if not isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
         return set(uniform_names)
     groups = rename_groups or {}
-    bound = {groups.get(name, name) for name in _bound_names(stmt)}
+    bound = {groups.get(name, name) for name in changed_names(stmt)}
     names = {name for name in uniform_names if groups.get(name, name) not in bound}
     scalar = uniform_names if scalar_names is None else scalar_names
     if field == "body" and (target := _uniform_loop_target(stmt, scalar)):
@@ -234,7 +218,7 @@ def _scalar_uniform_names(
                 stmt.test, names
             ):
                 names = walk(stmt.body, set(names)) & walk(stmt.orelse, set(names))
-            elif bound := {groups.get(name, name) for name in _bound_names(stmt)}:
+            elif bound := {groups.get(name, name) for name in changed_names(stmt)}:
                 names = {name for name in names if groups.get(name, name) not in bound}
         return names
 
@@ -286,7 +270,7 @@ def _update_proven_uniform_names(
     leaves its target so.
     """
     rw = ReadWrites.from_ast(stmt)
-    writes = _bound_names(stmt, rw)
+    writes = changed_names(stmt, rw)
     if not writes:
         return
     source = ast.unparse(stmt)
@@ -436,18 +420,17 @@ def _update_scalar_definitions(
     """Track simple generated scalar assignments for predicate proofs."""
     renames = rename_groups or {}
     invalidated = {renames.get(name, name) for name in ReadWrites.from_ast(stmt).writes}
+    reads = {
+        name: {
+            renames.get(read, read) for read in ReadWrites.from_ast(expression).reads
+        }
+        for name, expression in (scalar_definitions.items() if invalidated else ())
+    }
     changed = True
     while changed:
         changed = False
-        for name, expression in list(scalar_definitions.items()):
-            if (
-                renames.get(name, name) in invalidated
-                or {
-                    renames.get(read, read)
-                    for read in ReadWrites.from_ast(expression).reads
-                }
-                & invalidated
-            ):
+        for name in list(scalar_definitions) if invalidated else ():
+            if renames.get(name, name) in invalidated or reads[name] & invalidated:
                 scalar_definitions.pop(name)
                 canonical = renames.get(name, name)
                 if canonical not in invalidated:
