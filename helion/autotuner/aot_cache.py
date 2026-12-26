@@ -75,6 +75,7 @@ from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
 from .base_search import _code_digest
+from .benchmark_provider import _clone_args
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
 from .benchmarking import l2_flush_sweep
@@ -1032,10 +1033,18 @@ class AOTAutotuneCache(AutotuneCacheBase):
             shape_features = self._extract_shape_features()
 
             # Hash inputs, run kernel, hash inputs again and outputs
-            input_hashes = self._compute_tensor_hashes()
+            probe_args = self.args
+            provider = getattr(self.autotuner, "benchmark_provider", None)
+            if provider is not None and provider.mutated_arg_indices:
+                probe_args = _clone_args(
+                    self.args,
+                    self.kernel.env.process_group_name,
+                    idx_to_clone=provider.mutated_arg_indices,
+                )
+            input_hashes = self._compute_tensor_hashes(probe_args)
             fn = self.kernel.compile_config(config)
-            outputs = fn(*self.args)
-            input_after_hashes = self._compute_tensor_hashes()
+            outputs = fn(*probe_args)
+            input_after_hashes = self._compute_tensor_hashes(probe_args)
             if outputs is None:
                 outputs = ()
             elif not isinstance(outputs, (tuple, list)):

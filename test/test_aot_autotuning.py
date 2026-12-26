@@ -4444,6 +4444,53 @@ def test_custom_provider_aot_artifacts_are_deterministic(monkeypatch, tmp_path, 
 
 
 @onlyBackends(["triton", "cute"])
+def test_collect_put_does_not_mutate_callers_inplace_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    @helion.kernel
+    def inplace_scale(x: torch.Tensor, scale: torch.Tensor) -> None:
+        for tile in hl.tile(x.size(0)):
+            x[tile] = x[tile] * scale[tile]
+
+    def run_inplace(a: torch.Tensor, b: torch.Tensor) -> None:
+        a.mul_(b)
+
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HELION_AOT_MODE", "collect")
+    x = torch.ones(8)
+    scale = torch.full((8,), 3.0)
+    with (
+        cpu_render_target(),
+        patch.object(
+            aot_cache_module,
+            "get_hardware_info",
+            return_value=HardwareInfo("cuda", "CPU proof", "0", "sm100"),
+        ),
+    ):
+        bound = cpu_bind(inplace_scale, (x, scale))
+        search = BaseSearch(bound, (x, scale))
+        cache = AOTAutotuneCache(search)
+        with (
+            patch.object(
+                search,
+                "benchmark_provider",
+                SimpleNamespace(mutated_arg_indices=[0]),
+                create=True,
+            ),
+            patch.object(bound, "compile_config", return_value=run_inplace),
+        ):
+            cache.put(bound.config_spec.default_config())
+
+    assert torch.equal(x, torch.ones(8))
+    tensor_hashes = cache._tuned_configs[bound.kernel.name][0].tensor_hashes
+    assert tensor_hashes is not None
+    before, after, outputs = tensor_hashes
+    assert before[0] != after[0]
+    assert before[1] == after[1]
+    assert outputs == []
+
+
+@onlyBackends(["triton", "cute"])
 def test_overrides_a_backend_does_not_hold_leave_an_unsearched_config_alone() -> None:
     # A standalone export is identified by what its kernel's backend holds
     # unsearched configs to (``ConfigSpec.unsearched_overrides_identity``):
