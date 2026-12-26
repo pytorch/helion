@@ -343,8 +343,9 @@ def _check_forms(
     recurrence's ``waits`` try-waits a tile.
 
     ``ceilings`` are the counts the assembler of CUDA 13.3 leaves the loop
-    with (the README has them). They are that assembler's choices, so they
-    bound from above only: a toolkit that leaves fewer passes."""
+    with, and ptxas 13.4.59 for the regions of the per-key loops (the README
+    has them). They are the assemblers' choices, so they bound from above
+    only: a toolkit that leaves fewer passes."""
     for forms in (loop, plain):
         assert forms["TRYWAIT"] >= waits, forms
     assert loop["YIELD"] == 0, loop
@@ -362,8 +363,10 @@ def test_the_compiled_loop_has_no_yield_and_no_region_around_its_waits(tmp_path)
     shared memory, has its two try-waits and neither a yield nor a
     convergence region around them; the same kernel without the bind's
     bound, whose loop marks nothing, has regions and waits inside them.
-    Whole units and one unit per CTA compile to a loop without a yield or
-    a region as well.
+    Whole units and one unit per CTA compile to a loop without a yield and
+    without a wait inside a region as well. ptxas 13.4.59, which the CuTe
+    DSL 4.8.1 embeds, keeps one region that holds no wait, around code
+    behind a group barrier that some threads of the group skip.
 
     The recurrence over reference scores under the ``early_tmem``
     probability schedule, which the kernels of the parity campaign run,
@@ -389,12 +392,13 @@ def test_the_compiled_loop_has_no_yield_and_no_region_around_its_waits(tmp_path)
         ), name
     sources["unbounded"] = _unbounded(sources["balanced"])
     forms = _loops(bound, args, sources, tmp_path / "per_key")
-    none = {"BSSY": 0, LOOP_WAITS_IN_REGIONS: 0}
-    _check_forms(forms["balanced"], forms["unbounded"], 2, {**none, "BRA.DIV": 1})
+    ceilings = {"BSSY": 1, LOOP_WAITS_IN_REGIONS: 0, "BRA.DIV": 1}
+    _check_forms(forms["balanced"], forms["unbounded"], 2, ceilings)
     for name in ("whole", "item"):
         loop = forms[name]
         assert loop["TRYWAIT"] >= 2, (name, loop)
-        assert (loop["YIELD"], loop["BSSY"]) == (0, 0), (name, loop)
+        assert (loop["YIELD"], loop[LOOP_WAITS_IN_REGIONS]) == (0, 0), (name, loop)
+        assert loop["BSSY"] <= 1, (name, loop)
     # Reference scores under the TMEM schedule: the bind that is offered it.
     reference = stream_bound(WAVES, input_banks=2, reference_scores=True)
     reference_args = partition_attention_args(

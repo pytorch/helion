@@ -16865,87 +16865,76 @@ these labelled lines.
   every persistent kernel.
 - Pinned by: none.
 
-## cute-ptxas-o3-tile-loop-miscompile
+## cute-ptxas-lost-spill
 
-- Area: the CuTe backend on GB300 (sm_103a) with the ptxas of CUDA 13.0.88
-  that nvidia-cutlass-dsl 4.8.1 runs at its default -O3, at searched configs
-  of a persistent reduction whose CTA loops over its tile at runtime. Seen
-  at a GoogleFnet layer's fused kernel: a dropout, a residual add and a
-  LayerNorm over an rdim of 768 float32 values that also store the real view
-  of a complex64 output, at `block_sizes=[4]`,
-  `num_threads=[1, 64]`, `reduction_loops=[1024]`, `cute_vector_widths`
-  `[1, 1]` or `[1, 8]` and `cute_lane_unroll` 2 or 16: a runtime loop over
-  the CTA's four rdims, two a trip, each with three sweeps of 16 lanes and
-  two shared-memory reductions.
-- What is wrong: the PTX is sound (only `.global` and `.shared` accesses, no
-  local memory, every masked lane resolved at compile time), but its -O3
-  cubin faults ("an illegal memory access was encountered", "operation not
-  supported on global/shared address space") or writes the outputs that
-  read the weight and bias 12-60% off, depending on the process; the same
-  PTX assembled at -O2 (`cute_compile_options="--ptxas-options='-O2'"` on
-  the launcher call), -O1 or -O0 is right. compute-sanitizer (memcheck,
-  racecheck, synccheck) and cuda-gdb runs pass. Unrolling the tile loop or
-  the lane loops at compile time, or dropping any one of the stores, avoids
-  the failure at a config, and other configs of the changed code fail
-  instead. This kernel, with `cute_rng_stream="word0"` and
-  `static_shapes=True`, x and residual [2048, 768] float32, weight and bias
-  [768], and complex_out `torch.view_as_real` of a [2048, 768] complex64
-  tensor:
+- Area: the CuTe backend with ptxas 13.4.59, which nvidia-cutlass-dsl 4.8.1
+  embeds, at -O2 and -O3 (its default), for a kernel whose values do not fit
+  in its registers. ptxas then saves registers to the stack: `nvdisasm -c`
+  marks the instructions `(*"SpillRefill"*)`. Configs come there by many
+  threads a CTA, wide vector lanes, `cute_reduction_reloads="register"`, and
+  what lowers the register limit (`cute_min_blocks_per_mp`,
+  `cute_pipeline_row_packets`). Many kernels that spill are right.
+- What is wrong: ptxas can overwrite a value that such a kernel still needs.
+  The values are then wrong in the same elements in every launch. The PTX is
+  right. On a B200 this kernel, on float16 `torch.randn` inputs x [32, 64,
+  256], pos [64, 256], weight [256] and bias [256],
 
-      for tile_x in hl.tile(x.size(0)):
-          rdim = hl.zeros([tile_x, 768]).size(1)
-          offsets = (
-              hl.arange(rdim) + 768 * tile_x.index.reshape([tile_x, 1])
-          ).to(torch.int32)
-          keep = (
-              hl.rand(
-                  [], seed=seed[()],
-                  offsets=offsets.to(torch.int64) & 0xFFFFFFFF,
-              )
-              > 0.1
-          )
-          keep_out[tile_x, :] = keep
-          dropped = (
-              keep.to(torch.float32) * x[tile_x, :] * 1.1111111111111112
-              + residual[tile_x, :]
-          )
-          centered = dropped - (torch.sum(dropped, -1) / 768.0).reshape(
-              [tile_x, 1]
-          )
-          rstd = torch.rsqrt(
-              torch.sum(centered * centered, -1) / 768.0 + 1e-12
-          )
-          normalized = centered * rstd.reshape([tile_x, 1])
-          normalized_out[tile_x, :] = normalized
-          y = normalized * weight[:] + bias[:]
-          out[tile_x, :] = y
-          complex_out[tile_x, :, 0] = y
-          complex_out[tile_x, :, 1] = torch.zeros_like(y)
-          rstd_out[tile_x] = rstd * 0.0013020833333333333
+  ```python
+  @helion.kernel(
+      static_shapes=True,
+      config=helion.Config(
+          block_sizes=[16, 32],
+          reduction_loops=[64],
+          loop_orders=[[1, 0]],
+          cute_vector_widths=[8, 8, 8],
+          cute_reduction_reloads=["register"],
+          cute_min_blocks_per_mp=2,
+          cute_store_policy="streaming",
+          load_eviction_policies=[
+              *("l1_l2_last", "", "", "", "nc_l2_first"),
+              *("", "", "", "", "", "", ""),
+          ],
+      ),
+  )
+  def layer_norm(x, pos, weight, bias, out):
+      for b, s in hl.tile([out.size(0), out.size(1)]):
+          t0 = x[b, s, :].to(torch.float32)
+          t1 = pos[s, :].to(torch.float32)
+          w = weight[:].to(torch.float32)
+          v = bias[:].to(torch.float32)
+          t = t0 + t1
+          mean = (torch.sum(t, -1) / 256.0).reshape([b, s, 1])
+          c = t - mean
+          var = torch.sum(c * c, -1) / 256.0
+          scale = torch.rsqrt(var + 1e-05).reshape([b, s, 1])
+          n = c * scale
+          out[b, s, :] = (n * w + v).to(torch.float16)
+  ```
 
-  at the config above with `cute_vector_widths=[1, 1]`,
-  `cute_lane_unroll=2` and `cute_reduction_reloads=["register"]` faults in
-  every fresh process (3 of 3) on `main` at a5e5b3a09 (GB300), and so it
-  does with `cute_lane_unroll=16` and with `cute_vector_widths=[1, 8]`;
-  each of the three runs right in 2 of 2 processes with the launcher call's
-  `cute_compile_options="--ptxas-options='-O2'"`, and
-  `cute_reduction_reloads=["auto"]` runs right at -O3.
-- Since: on `main` (a5e5b3a09) when this entry was added; a defect of the
-  toolchain, not of the code Helion generates. A search drops such configs
-  (the fault, or its accuracy check against the default config's outputs),
-  but a config that passed in the search's process may fail in another.
-  helion.inductor assembles the kernels that store a complex output's parts
-  at -O2 (`Settings.cute_ptxas_opt_level`), so the kernels it writes for
-  GoogleFnet's layers do not reach it; a kernel of this shape written by
-  hand still does, at ptxas's default level, unless it sets the level.
-- Why deferred: the fix is ptxas's. Helion could assemble every CuTe kernel
-  at -O2, or unroll every runtime tile loop, but either changes the code or
-  the timing of every CuTe kernel (unrolling changed the default or seed
-  code of 821 of 1737 better-benchmark training kernels), and an unrolled
-  form failed at another config of the same kernel.
-- Pinned by: test_inductor_passes.py,
-  `test_a_kernel_that_stores_complex_parts_asks_ptxas_for_o2` (the kernels
-  helion.inductor assembles at -O2); none for the miscompile itself.
+  has 223,490 of 524,288 values wrong against PyTorch, by up to 11.9, at -O2
+  and -O3, and none at -O0 and -O1 (`cute_ptxas_opt_level`). A small change
+  of the source or the config hides it. In the PTX of another kernel, cut
+  down to 191 instructions, the event is this, at `-O2 --maxrregcount=25`:
+
+      LDL.LU.64 R10, [R1+0x20]                     // loads the pair R10, R11
+      LDL.LU R11, [R1]                             // another value, in R11
+      FMUL2 R14, R14.F32x2.HI_LO, R10.F32x2.HI_LO  // first read of the pair
+
+  A search does not choose such a config: its accuracy check
+  (`Settings.autotune_accuracy_check`) compares the outputs with the default
+  config's. A config that somebody names is not checked.
+- Since: on `main` when the entry was added (reproduced on d357bab86).
+- Why deferred: the defect is in ptxas, and no option was found that avoids
+  it at an acceptable cost. -O0 was right wherever it was tried, but on a
+  private set of Inductor kernels that spill it runs at 0.05 to 0.66 times
+  the speed of -O3. -O1 is right for the kernel above at every register
+  limit from 24 to 62, where -O2 and -O3 are wrong at 10 of the 39, but
+  other kernels that spill are wrong at -O1 at some limits; and
+  `place_chunks_with_layout` (`pretuned_kernels/dist_moe`), which does not
+  spill and is right at -O3, is wrong at -O1. To assemble only the kernels
+  that spill in another way, the launcher would have to read each cubin and
+  compile those kernels twice.
+- Pinned by: none.
 
 ## kernel-timer-trace-falls-one-event-short-under-load
 

@@ -1246,9 +1246,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # from rng.py that address the Philox words directly.
         self.uses_rand = False
         self.extra_imports: OrderedSet[str] = OrderedSet()
-        # Whether store() wrote the parts of a complex output (codegen_kernel()
-        # then asks ptxas for -O2).
-        self.stores_complex_parts = False
         # Whether a persistent reduction names its rdim (rdim = ...), and the
         # parameter and subscript of a full rdim it defines rdim by; see
         # rdim_code() and codegen_rdim().
@@ -2867,18 +2864,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             after_fast_math=after_fast_math,
         )
         code.writelines(imports)
-        # ptxas -O3 (CUDA 13.0) miscompiles some configs of a kernel that
-        # stores a complex output's parts, a GoogleFnet layer's LayerNorm with
-        #     out1[tile_x, :, 0] = tmp20
-        #     out1[tile_x, :, 1] = torch.zeros_like(tmp20)
-        # at four rdims a CTA in a runtime loop (block 4 on 64 threads): it
-        # faults or writes outputs 12-60% off, in some processes and not in
-        # others, so a config the search checked can fail where it is loaded
-        # later. The same PTX is right at -O2, which these kernels take
-        # (KNOWN_GAPS.md, cute-ptxas-o3-tile-loop-miscompile); every other
-        # kernel keeps ptxas's -O3.
-        if self.stores_complex_parts and helion_config.backend == "cute":
-            settings += ", cute_ptxas_opt_level=2"
         code.writeline(f"@helion.kernel({settings})")
         kernel_params = self.kernel_params()
         # The parameter name of each argument's placeholder.
@@ -3494,7 +3479,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #     out1[tile_x, :, 0] = tmp20
             #     out1[tile_x, :, 1] = torch.zeros_like(tmp20)
             dtype = REAL_OF_COMPLEX[dtype]
-            self.stores_complex_parts = True
         cast_suffix = "" if value.dtype == dtype else f".to({dtype})"
         buffer_code = self.compute if self.in_reduction else self.stores
         epilogue = self.epilogue

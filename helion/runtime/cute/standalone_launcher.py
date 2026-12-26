@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import shlex
 import struct as _standalone_struct
+import sys as _standalone_sys
+import threading as _standalone_threading
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -19,6 +21,7 @@ import cutlass
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
+from cutlass.cutlass_dsl.cutlass import CuTeDSL as _StandaloneCuTeDSL
 import cutlass.torch as cutlass_torch
 import torch
 
@@ -252,6 +255,39 @@ def _standalone_ensure_cuda_context() -> None:
         raise RuntimeError(f"No CUDA context for a CuTe launch: {error}")
 
 
+class _StandaloneNames(_standalone_threading.local):
+    """Whether this thread compiles for Helion."""
+
+    neutral = False
+
+
+# ``_standalone_compile`` says why. Every exported module runs a copy of this
+# file beside Helion's own, all on the one DSL class of the process and maybe in
+# several threads. So the copies share the DSL's own mangler and the flag of the
+# threads that compile for Helion, both in the globals of the DSL's module, where
+# the first copy puts them (``setdefault`` is atomic). Each copy then installs the
+# same function, once, and no copy ever takes another's away.
+_STANDALONE_DSL_GLOBALS = vars(_standalone_sys.modules[_StandaloneCuTeDSL.__module__])
+_STANDALONE_DSL_MANGLE_NAME = _STANDALONE_DSL_GLOBALS.setdefault(
+    "_helion_dsl_mangle_name", _StandaloneCuTeDSL.mangle_name
+)
+_STANDALONE_NAMES = _STANDALONE_DSL_GLOBALS.setdefault(
+    "_helion_neutral_names", _StandaloneNames()
+)
+
+
+def _standalone_mangle_name(dsl: object, *args: object, **kwargs: object) -> str:
+    """The DSL's name of a kernel, with "cutedsl" for "cutlass" in a thread that
+    compiles for Helion."""
+    name = _STANDALONE_DSL_MANGLE_NAME(dsl, *args, **kwargs)
+    if _STANDALONE_NAMES.neutral:
+        return name.replace("cutlass", "cutedsl")
+    return name
+
+
+cast("Any", _StandaloneCuTeDSL).mangle_name = _standalone_mangle_name
+
+
 def _standalone_compile(
     wrapper: object,
     launch_args: Sequence[object],
@@ -322,7 +358,42 @@ def _standalone_compile(
             division[0] if len(nvvm) == 1 else f"nvvm-options='{' '.join(nvvm)}'"
         )
     )
-    return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+    # The DSL names each kernel kernel_cutlass_<function>_..., and ptxas
+    # 13.4.59, which nvidia-cutlass-dsl 4.8.1 embeds, assembles a kernel with
+    # "cutlass" in its name in a way of its own at -O3. That way can lose the
+    # index of a thread where the PTX reads %tid or %ctaid several times, as
+    # libNVVM writes it:
+    #
+    #       mov.u32 %r44, %tid.x
+    #       mul.wide.u32 %rd15, %r44, 2
+    #       add.s64 %rd1, %rd10, %rd15        // a tensor's address + 2 * %tid.x
+    #       ...
+    #       mov.u32 %r95, %tid.x              // read again, in the loop below
+    #
+    # Both reads get the register of the second, R3, and the one S2R that
+    # writes R3 stands below the first use. The kernel then reads and writes
+    # wrong elements, others in each launch, or faults:
+    #
+    #       /*0060*/ LDC R3, c[0x0][0x374]    // %nctaid.y
+    #       /*0190*/ IMAD.WIDE.U32 R30, R3, 0x2, R30
+    #       /*0200*/ S2R R3, SR_TID.X
+    #
+    # The same PTX is right under a name without "cutlass". ptxas's
+    # --register-usage-level=3 avoids this too but is no remedy: under it
+    # place_chunks_with_layout (pretuned_kernels/dist_moe) counts wrong.
+    #
+    # So the DSL's name mangler writes "cutedsl" instead, for every kernel of
+    # the launch and only in a thread that compiles for Helion
+    # (``_standalone_mangle_name``). The DSL's own switch,
+    # set_name_prefix(..., remove_cutlass_symbol=True), is set on one kernel
+    # at a time and keeps a "cutlass" of the user's function name. This can go
+    # once the DSL's ptxas gives one PTX the same code under both names at -O3.
+    outer = _STANDALONE_NAMES.neutral
+    _STANDALONE_NAMES.neutral = True
+    try:
+        return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+    finally:
+        _STANDALONE_NAMES.neutral = outer
 
 
 def _default_cute_launcher(
