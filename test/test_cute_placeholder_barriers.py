@@ -211,6 +211,23 @@ def _dropout_layer_norm(
         rstd_out[tile_x] = rstd * 0.0006510416666666666
 
 
+_MIRROR_ROWS, _MIRROR_D = 32, 64
+
+
+@helion.kernel(backend="cute", static_shapes=True, cute_rng_stream="word0")
+def _mirrored_dropout(seed: torch.Tensor, x: torch.Tensor, keep: torch.Tensor) -> None:
+    # Every row reversed in place, with a dropout: a thread reads the element
+    # another thread of its row writes.
+    for tile_r, tile_c in hl.tile([_MIRROR_ROWS, _MIRROR_D]):
+        rows = tile_r.index.reshape([tile_r, 1])
+        columns = tile_c.index.reshape([1, tile_c])
+        offsets = (_MIRROR_D * rows + columns).to(torch.int64)
+        kept = hl.rand([], seed=seed[()], offsets=offsets) > 0.25
+        mirrored = x[tile_r, _MIRROR_D - 1 - tile_c.index]
+        x[tile_r, tile_c] = torch.where(kept, mirrored, 0.0)
+        keep[tile_r, tile_c] = kept
+
+
 @pytest.fixture
 def cpu_only() -> Iterator[None]:
     with cpu_render_target(reduction_smem_budget_bytes=232448):
@@ -241,8 +258,18 @@ def _dropout_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...
     )
 
 
-# 64 threads share each channel of the BatchNorm's tile; the dropout's 16
-# threads along the row share it.
+def _mirror_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    shape = (_MIRROR_ROWS, _MIRROR_D)
+    return (
+        torch.tensor(7, dtype=torch.int64, device=device),
+        torch.randn(shape, device=device),
+        torch.empty(shape, dtype=torch.bool, device=device),
+    )
+
+
+# 64 threads share each channel of the BatchNorm's tile; the LayerNorm's 16
+# threads along the row share it, as the 64 threads of a mirrored row do,
+# each with two rows as lanes.
 _BN_CONFIG = {"block_sizes": [2, 256, 64], "num_threads": [0, 1, 64]}
 _DROPOUT_CONFIG = {
     "block_sizes": [4],
@@ -250,6 +277,7 @@ _DROPOUT_CONFIG = {
     "reduction_loops": [1024],
     "cute_vector_widths": [8, 4],
 }
+_MIRROR_CONFIG = {"block_sizes": [4, 64], "num_threads": [2, 64]}
 
 
 def _code(kernel: helion.Kernel, args: tuple[object, ...], config: dict) -> str:
@@ -436,15 +464,27 @@ def test_a_pair_from_a_deferred_statement_keeps_the_refusal() -> None:
 
 
 def test_a_dropout_comparison_leaves_the_barrier_in_place(cpu_only: None) -> None:
-    """The keep mask's store races between the threads that share a row: the
-    barrier follows it in the first pass, beside the comparison the
-    placeholder became, and before the second pass."""
+    """A thread reads the element another thread of its row overwrites: the
+    barrier stands between the load and the store, in the lane loop of the
+    comparison the placeholder became."""
+    kernel = _code(_mirrored_dropout, _mirror_args(), _MIRROR_CONFIG)
+    lanes = kernel.index("for lane_0 in range(2)")
+    compared = kernel.index("_helion_uniform_first) < _helion_uniform_span", lanes)
+    load = kernel.index("x.iterator", lanes)
+    barrier = kernel.index("cute.arch.sync_threads()", lanes)
+    store = kernel.index("x.layout.stride[1])).store(", lanes)
+    assert load < barrier < store, kernel
+    assert compared < store, kernel
+    assert kernel.count("cute.arch.sync_threads()") == 1, kernel
+    assert "_helion_uniform_gt" not in kernel
+
+
+def test_the_mask_of_a_dropped_out_row_needs_no_barrier(cpu_only: None) -> None:
+    """8 vector lanes, 16 threads and 8 lanes of a 1024 element chunk are the
+    digits of the column, so one thread writes each element of the mask."""
     kernel = _code(_dropout_layer_norm, _dropout_args(), _DROPOUT_CONFIG)
-    store = kernel.index("keep.layout.stride[1])).store(")
-    barrier = kernel.index("cute.arch.sync_threads()", store)
-    second_pass = kernel.index("for roffset_1 in range(", store)
-    assert store < barrier < second_pass, kernel
-    assert kernel.count("cute.arch.sync_threads()") == 1
+    assert "keep.layout.stride[1])).store(" in kernel
+    assert "cute.arch.sync_threads()" not in kernel, kernel
     assert "_helion_uniform_gt" not in kernel
 
 
@@ -538,3 +578,13 @@ def test_the_dropout_config_matches_the_default_config() -> None:
     assert torch.equal(keep, reference[5])
     torch.testing.assert_close(normed, reference[6], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(out, reference[7], atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_a_row_mirrored_in_place_matches_eager() -> None:
+    torch.manual_seed(0)
+    args = _mirror_args(DEVICE)
+    _, dropped, keep = _run(_mirrored_dropout, args, _MIRROR_CONFIG)
+    assert 0 < int(keep.sum()) < keep.numel()
+    assert torch.equal(dropped, torch.where(keep, args[1].flip(1), 0.0))
