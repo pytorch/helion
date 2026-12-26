@@ -640,7 +640,7 @@ def add_thread_barriers(
     whose targets are ``lane_variables``), whose bounds model their
     variables across iterations, and of the loops around them (the
     enclosing device loops and lane loops: their variables are one value
-    each throughout the body, nonnegative and below their bounds,
+    each throughout the body, within the bounds of their headers,
     ``AddressMaps``).  Two statements accessing one tensor, at least one
     writing it, whose threads may differ along an axis shared by several
     threads (the address mappings of the two accesses do not force the
@@ -1080,14 +1080,19 @@ def add_thread_barriers(
             varying,
         )
 
+    def iterations_of(variables: set[str]) -> set[sympy.Symbol]:
+        """The iterations of ``variables``, all of them modelled, or none."""
+        iterations = {
+            iteration_symbol(name)
+            for name in variables
+            if uniform_symbol(name) in maps.iteration_values
+        }
+        return iterations if len(iterations) == len(variables) else set()
+
     # The iterations of the device loop's variables, when their headers model
     # them: two accesses whose equal terms force them equal meet within one
     # iteration only.
-    iterations = {
-        iteration_symbol(name)
-        for name in loop_variables
-        if uniform_symbol(name) in maps.iteration_values
-    }
+    iterations = iterations_of(set(loop_variables))
 
     def apart(
         first: _Statement, second: _Statement, tensor: str, shifts: _Shifts | None
@@ -1563,15 +1568,6 @@ def add_thread_barriers(
             lane_level=True,
         ):
             yield sequence[later], sequence[earlier], tensor, varying
-
-    def iterations_of(variables: set[str]) -> set[sympy.Symbol]:
-        """The iterations of ``variables``, all of them modelled, or none."""
-        iterations = {
-            iteration_symbol(name)
-            for name in variables
-            if uniform_symbol(name) in maps.iteration_values
-        }
-        return iterations if len(iterations) == len(variables) else set()
 
     def out_of_order(tensor: str, where: str) -> exc.BackendUnsupported:
         return exc.BackendUnsupported(

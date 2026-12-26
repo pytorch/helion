@@ -17398,6 +17398,46 @@ these labelled lines.
   does, is a rule for searches as a whole and the user's decision.
 - Pinned by: none.
 
+## cute-barrier-proof-takes-operations-approximately
+
+- Area: the proof by which the CuTe backend leaves out a thread barrier
+  between two accesses of one tensor, one of them a store, and lets a thread
+  run its lanes one after the other (`AddressMaps`,
+  `helion/_compiler/cute/address_maps.py`).
+- What is wrong: the proof takes some operations in an index for what they
+  are on most addresses only:
+
+  - A cast to 8 or 16 bits counts as its operand, and a sum in such a type
+    does not wrap.
+  - A cast of a sum of floats counts as the sum of the casts.
+  - An operation on constants that leaves their type, such as one in the
+    header of a loop, does not wrap.
+
+  So the element that one thread or lane loads and another one stores can
+  look like two elements. This loop moves 256 columns by one place, in place:
+
+  ```
+  for row in hl.grid(x.size(0)):
+      for tile in hl.tile(256):
+          x[row, tile] = x[row, (tile.index + 257).to(torch.uint8).to(torch.int32)]
+  ```
+
+  At `block_sizes=[256]` and `num_threads=[128]` each thread loads and stores
+  a column, and then another one that it takes for apart. About 518,000 of
+  the 1,048,576 elements of 4,096 rows of fp32 were wrong in each of 20
+  launches (GB300, on `main` at ebd2f0080). With 256 threads its code has no
+  barrier either; 20 launches were right.
+- Since: on `main` when the entry was added.
+- Why deferred: the translation of an index carries no types. A cast to 8
+  bits is a remainder by 256, which the proof knows, but every sum of such
+  values wraps too, and the proof would have to tell which sums are ones of
+  8 bits. Unknown values instead are no way out, as was seen when remainders
+  were tried as such: a statement that only stores lost its barrier (an
+  unknown index counts as a scatter, whose order the program leaves open),
+  and lanes that work today were refused, for the same unknown value in both
+  indices counts as two.
+- Pinned by: none.
+
 ## cute-lane-loop-runs-accesses-lane-by-lane
 
 - Area: CuTe backend, lane loops of several scalar lanes per thread (a

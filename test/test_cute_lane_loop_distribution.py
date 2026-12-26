@@ -31,6 +31,7 @@ import dataclasses
 import gc
 import itertools
 import logging
+import math
 import re
 import textwrap
 from typing import TYPE_CHECKING
@@ -52,6 +53,9 @@ from helion._compiler.ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from helion._compiler.ast_read_writes import ReadWrites
+from helion._compiler.cute.address_maps import AddressMaps
+from helion._compiler.cute.address_maps import _tighter
+from helion._compiler.cute.address_maps import uniform_symbol
 from helion._compiler.cute.block_uniform import block_uniform
 from helion._compiler.cute.lane_loops import barriers as lane_barriers
 from helion._compiler.cute.lane_loops import placement as lane_placement
@@ -3287,7 +3291,12 @@ def test_packet_outside_a_wrapper_forces_nothing() -> None:
     assert _kinds(items) == ["stmt", "sync", "stmt"]
 
 
-def _root_items(body: str, definitions: str, axis_sizes: dict[int, int]) -> list[str]:
+def _root_items(
+    body: str,
+    definitions: str,
+    axis_sizes: dict[int, int],
+    loop_headers: Sequence[ast.For] = (),
+) -> list[str]:
     items: list[ast.AST | LanePlacement] = list(ast.parse(body).body)
     add_thread_barriers(
         items,
@@ -3296,8 +3305,524 @@ def _root_items(body: str, definitions: str, axis_sizes: dict[int, int]) -> list
         axis_sizes=axis_sizes,
         definitions=ast.parse(definitions).body,
         masks=frozenset(),
+        loop_headers=loop_headers,
     )
     return _kinds(items)
+
+
+def _loop_terms(
+    header: str, *terms: str
+) -> tuple[AddressMaps, list[sympy.Expr | None]]:
+    """``terms`` in the body of a loop, each 64 threads', as the address maps have them."""
+    loop = _loop_header(header)
+    loop.body = ast.parse("\n".join(terms)).body
+    maps = AddressMaps(
+        axis_sizes={0: 64},
+        loop_counts={},
+        leaves=loop.body,
+        definitions=[],
+        renames={},
+        loaded=(),
+        constants={},
+        outer_loops=[loop],
+    )
+    return maps, [maps.translate(term.value, term) for term in loop.body]
+
+
+@pytest.mark.parametrize(
+    ("statement", "read", "barrier"),
+    [
+        # Offsets of -1 and less, which one access alone has.
+        ("{}", "offset", True),
+        ("{}", "(offset ^ 3)", True),
+        ("{}", "offset % 8", True),
+        ("{}", "7 * (_cute_python_mod(tid, -8) - tid % -8)", True),
+        ("for k in range(2, -3, -1):\n    {}", "k", True),
+        ("for k in range(n, 4):\n    {}", "k", True),
+        ("for k in range(-1, 2):\n    {}\nfor k in range(3):\n    pass", "k", True),
+        # And offsets that are not negative.
+        ("{}", "(tid ^ 3)", False),
+        ("if twice < 99:\n    {}", "(twice ^ 3)", False),
+        ("{}", "(offset & 15)", False),
+        ("{}", "_cute_python_mod(offset, 8)", False),
+        ("{}", "(8 * offset) % 8", False),
+        ("for k in range(4, -1, -1):\n    {}", "k", False),
+        ("for k in range(tid, 64):\n    {}", "k", False),
+    ],
+)
+def test_an_offset_counts_with_its_sign(
+    statement: str, read: str, barrier: bool
+) -> None:
+    """Each of 64 threads loads an element behind those that the threads store, or,
+    with a negative offset, one of them."""
+    items = _root_items(
+        statement.format(f"v = {_pointer('x', f'tid + 64 + {read}')}.load()")
+        + f"\n{_pointer('x', 'tid')}.store(w)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\ntwice = 2 * tid + 1\n"
+        f"offset = {_pointer('offsets', 'tid')}.load()\n",
+        {0: 64},
+    )
+    assert ("sync" in items) == barrier, items
+
+
+@pytest.mark.parametrize(
+    ("finished", "around", "body", "barrier"),
+    [
+        # ``k`` is the variable of the loop around the body, not of a finished one.
+        (
+            "for k in range(3): pass",
+            "for k in range(-1, 3)",
+            "for j in range(k, 9):\n    {}",
+            True,
+        ),
+        (
+            "for k in range(-1, 3): pass",
+            "for k in range(3)",
+            "for j in range(k, 9):\n    {}",
+            False,
+        ),
+        (
+            "for j in range(k, 9): pass",
+            "for k in range(3)",
+            "for j in range(k, 9):\n    {}",
+            False,
+        ),
+        ("", "for k in range(3)", "for j in range(k ^ 3, 9):\n    {}", False),
+        # So it is for a loop that has finished inside that one: its sign, and its
+        # start, which is -1 at the first ``k``.
+        (
+            "for k in range(3): pass\nfor j in range(k ^ 3, 9): pass",
+            "for k in range(-1, 3)",
+            "{}",
+            True,
+        ),
+        (
+            "for k in range(3): pass\nfor j in range((2 * k + 1) % 2, 2, 4): pass",
+            "for k in range(-1, 3)",
+            "{}",
+            True,
+        ),
+        # The load is behind the body's own loop over the name, not in it.
+        (
+            "",
+            "for j in range(-1, 3)",
+            "for j in range(3): pass\n{}",
+            True,
+        ),
+        # From the second iteration on ``k`` is what a later loop left, -1.
+        (
+            "for k in range(3): pass",
+            "for i in range(3)",
+            "for j in range(k, 9):\n    {}\nfor k in range(-3, 0): pass",
+            True,
+        ),
+        (
+            "for k in range(3): pass\nfor j in range(k, k + 1): pass",
+            "for i in range(3)",
+            "{}\nfor k in range(-3, 0): pass",
+            True,
+        ),
+        # Another statement sets the name too: ``j`` starts at -1.
+        (
+            "k = 0",
+            "for i in range(3)",
+            "for j in range(k % 2 - 1, 2, 4):\n    {}\nfor k in range(1, 4, 2): pass",
+            True,
+        ),
+        (
+            "k = -1",
+            "for i in range(3)",
+            "for j in range(k, 9):\n    {}\nfor k in range(3): pass",
+            True,
+        ),
+        (
+            "for k in range(3): pass\nk = k - 3",
+            "for i in range(3)",
+            "for j in range(k, 9):\n    {}",
+            True,
+        ),
+        (
+            "",
+            "for k in range(3)",
+            "k = k - 3\nfor j in range(k, 9):\n    {}",
+            True,
+        ),
+    ],
+)
+def test_a_loop_starts_at_the_variable_of_another_one(
+    finished: str, around: str, body: str, barrier: bool
+) -> None:
+    items = _root_items(
+        body.format(f"v = {_pointer('x', 'tid + 64 + j')}.load()")
+        + f"\n{_pointer('x', 'tid')}.store(w)\n",
+        f"{finished}\ntid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [_loop_header(around)],
+    )
+    assert ("sync" in items) == barrier, items
+
+
+@pytest.mark.parametrize(
+    ("finished", "around", "body"),
+    [
+        ("", ["for k in range(1, 2)"], "k = k + 2"),
+        ("for k in range(1, 2): pass", [], "k = k + 2"),
+        ("", [], "for k in range(1, 2): pass\nk = k + 2"),
+    ],
+)
+def test_an_address_reads_a_name_as_its_loop_leaves_it(
+    finished: str, around: list[str], body: str
+) -> None:
+    # With ``k`` as any number, 99 * k + 1 is no multiple of 3.  But it is 298, whose
+    # cast leaves 42: thread 14 stores what every thread loads.
+    items = _root_items(
+        f"{body}\nv = {_pointer('x', 'cutlass.Uint8(99 * k + 1)')}.load()\n"
+        f"{_pointer('x', '3 * tid')}.store(w)\n",
+        f"{finished}\ntid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [_loop_header(header) for header in around],
+    )
+    assert "sync" in items, items
+
+
+@pytest.mark.parametrize(("other", "trips"), [("", 1), ("k = 0", None)])
+def test_the_trips_of_a_loop_that_starts_at_a_name_set_twice_are_unknown(
+    other: str, trips: int | None
+) -> None:
+    # ``k`` is odd behind its loop, but not behind the other statement.
+    chunks = _loop_header("for c in range(64 * (k % 2), 128, 64)")
+    maps = AddressMaps(
+        axis_sizes={0: 64},
+        loop_counts={},
+        leaves=[],
+        definitions=ast.parse(f"for k in range(1, 4, 2): pass\n{other}").body,
+        renames={},
+        loaded=(),
+        constants={},
+        outer_loops=[chunks],
+    )
+    assert maps.trip_count(chunks) == trips
+
+
+@pytest.mark.parametrize(
+    ("row", "again", "closed"),
+    [
+        # Thread 0 loads what thread 1 stored at the same ``a`` and the ``k`` before.
+        ("a", "k = k + 1", True),
+        ("a", "for k in range(3): pass", True),
+        # The threads meet within one iteration only.
+        ("4 * a + k", "pass", False),
+    ],
+)
+def test_a_barrier_closes_the_body_unless_all_its_variables_are_equal(
+    row: str, again: str, closed: bool
+) -> None:
+    items: list[ast.AST | LanePlacement] = list(
+        ast.parse(
+            f"v = {_pointer('x', row, 'tid + 1')}.load()\n"
+            f"{_pointer('x', row, 'tid')}.store(w)\n{again}\n"
+        ).body
+    )
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=ast.parse("tid = cutlass.Int32(cute.arch.thread_idx()[0])").body,
+        masks=frozenset(),
+        loop_variables=frozenset({"a", "k"}),
+        loop_body=items,
+        loop_headers=[
+            _loop_header("for a in range(8)"),
+            _loop_header("for k in range(4)"),
+        ],
+    )
+    assert _kinds(items) == ["stmt", "sync", "stmt", "stmt"] + ["sync"] * closed, items
+
+
+@pytest.mark.parametrize("start", ["first", "j"])
+def test_a_loop_around_the_body_starts_at_the_variable_of_a_finished_one(
+    start: str,
+) -> None:
+    # ``k`` is -1 at first, so ``first`` is -4 and ``p`` may be negative as well.
+    items = _root_items(
+        f"for p in range(m, 9):\n    v = {_pointer('x', 'tid + 64 + p')}.load()\n"
+        f"{_pointer('x', 'tid')}.store(w)\n",
+        "for k in range(3): pass\nfirst = k ^ 3\nfor j in range(first, 9): pass\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [
+            _loop_header("for k in range(-1, 3)"),
+            _loop_header(f"for m in range({start}, 9)"),
+        ],
+    )
+    assert "sync" in items, items
+
+
+def test_a_loop_may_start_at_an_element_that_all_threads_load() -> None:
+    # The loop's header asks for the value before ``k`` is known as one for all threads.
+    pointer = _pointer("x", "first + tid")
+    items = _root_items(
+        f"for j in range(first, n):\n    v = {pointer}.load()\n{pointer}.store(v)\n",
+        f"first = {_pointer('starts', 'k')}.load()\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [_loop_header("for k in range(3)")],
+    )
+    assert "sync" not in items, items
+
+
+@pytest.mark.parametrize(
+    ("nest", "load", "store", "rows"),
+    [
+        # A tile behind the stored one, where ``k`` starts below 0.
+        (
+            "for k in range(begin, 64, 64):\n    q = k + tid\n    if q < 64:\n        {}\n",
+            "q + 64",
+            "q",
+            1,
+        ),
+        # Element -1 of a row is the last one of the row before.
+        ("if q < n:\n    {}\n", "n * row + q", "n * row + q", 2),
+        # The remainder is 1 where ``n`` is not negative, and then the mask bounds the
+        # loaded index too.
+        ("if tid + 1 < 64:\n    {}\n", "tid + (2 * n + 1) % 2 + 64", "tid + 1", 1),
+        # The remainder may be -1, so the ends are 68 and 34: one row runs into the next.
+        (
+            "if 3 * tid < 67 - (2 * n + 1) % 2:\n    {}\n",
+            "66 * row + 3 * tid",
+            "66 * row + 3 * tid",
+            2,
+        ),
+        (
+            "if tid < 33 - (2 * n + 1) % 2:\n    {}\n",
+            "32 * row + tid",
+            "32 * row + tid",
+            2,
+        ),
+    ],
+)
+def test_a_mask_does_not_bound_an_index_from_below(
+    nest: str, load: str, store: str, rows: int
+) -> None:
+    items = _root_items(
+        nest.format(f"v = {_pointer('x', load)}.load()")
+        + nest.format(f"{_pointer('x', store)}.store(w)"),
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "row = cutlass.Int32(cute.arch.thread_idx()[1])\n"
+        "q = k + tid\n",
+        {0: 64, 1: rows},
+        [_loop_header("for k in range(begin, 64, 64)")],
+    )
+    assert "sync" in items, items
+
+
+# ``r`` is ``q``, but for the sign of a remainder.
+_SQUARED_SIGN = "m = (2 * n + 1) % 2\nr = tid + m * m\nq = tid + 1"
+_FOUR_AND_TWO = "4 * tid + (4 * n + 2) % 4 * tid"
+_BYTE = "cutlass.Uint8(q + 257)"
+
+
+@pytest.mark.parametrize(
+    ("threads", "names", "masks", "load", "store"),
+    [
+        # An index that a mask bounds, from a loop or a remainder of open sign.
+        (256, "q = k + tid", ("q < 300",) * 2, _BYTE, "q"),
+        (256, "q = (4 * k - 256) % 8 + tid", ("q < 300",) * 2, _BYTE, "q"),
+        # The remainder stands in the masks alone, in one of them, or in the addresses.
+        (256, _SQUARED_SIGN, ("r < 300",) * 2, _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("q < 300", "r < 300"), _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("q < 300",) * 2, "cutlass.Uint8(r + 257)", "r"),
+        (
+            100,
+            f"r = ({_FOUR_AND_TWO}) // 4\nq = 6 * tid // 4",
+            ("r < 300",) * 2,
+            _BYTE,
+            "q",
+        ),
+        (
+            100,
+            f"r = tid + _cute_python_mod({_FOUR_AND_TWO}, 4)\nq = tid + 6 * tid % 4",
+            ("r < 300",) * 2,
+            _BYTE,
+            "q",
+        ),
+        # Beside a mask with a uniform end, or in the end itself.
+        (256, _SQUARED_SIGN, ("q < n and r < 300",) * 2, _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("q < 299 + m * m",) * 2, _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("299 + m * m > q",) * 2, _BYTE, "q"),
+        # And one that depends on ``n`` alone, but for its sign.
+        (
+            3,
+            "q = tid",
+            ("q < 300",) * 2,
+            "cutlass.Uint8(q + 258) + 3 * ((n + 15 * tid) % 5)",
+            "q",
+        ),
+    ],
+)
+def test_an_open_sign_shows_no_threads_apart(
+    threads: int, names: str, masks: tuple[str, str], load: str, store: str
+) -> None:
+    # The 257 is a 1 in 8 bits, so a thread loads what another one stores.  The proof
+    # takes the cast for its operand (KNOWN_GAPS.md,
+    # cute-barrier-proof-takes-operations-approximately), so it may tell nothing by the
+    # parts of these indices.
+    items = _root_items(
+        f"if {masks[0]}:\n    v = {_pointer('x', load)}.load()\n"
+        f"if {masks[1]}:\n    {_pointer('x', store)}.store(v)\n",
+        f"tid = cutlass.Int32(cute.arch.thread_idx()[0])\n{names}\n",
+        {0: threads},
+        [_loop_header("for k in range(n, 300, 256)")],
+    )
+    assert "sync" in items, items
+
+
+def test_the_tighter_of_two_bounds_is_the_same_in_either_order() -> None:
+    # The conjuncts of a mask have no order.
+    begin, end = uniform_symbol("begin"), uniform_symbol("end")
+    for bounds, tightest in (
+        ((20, 300), 20),
+        ((300, math.inf), 300),
+        ((end, 300), 300),
+        ((end, math.inf), math.inf),
+        ((end, begin), begin),
+    ):
+        assert _tighter(*bounds) == _tighter(*reversed(bounds)) == tightest
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        ("(n + tid) % 64",),
+        ("(n + tid) // 8", "(n + tid) % 8"),
+        ("64 * ((8 * offset + 5) % 8) + tid",),
+    ],
+)
+def test_equal_remainders_of_open_sign_are_one_threads(terms: tuple[str, ...]) -> None:
+    pointer = _pointer("x", *terms)
+    items = _root_items(
+        f"v = {pointer}.load()\n{pointer}.store(v + 1)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        f"offset = {_pointer('offsets', 'tid')}.load()\n",
+        {0: 64},
+    )
+    assert items == ["stmt", "stmt"]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_to_both(x: torch.Tensor, y: torch.Tensor) -> None:
+    for i, j in hl.tile(x.shape):
+        x[i, j] += 1
+    for i, j in hl.tile(y.shape):
+        y[i, j] += 2
+
+
+def test_an_update_in_a_second_loop_nest_has_no_barrier() -> None:
+    # The program's number within the second nest is a difference, ``pid - 1``, and the
+    # tile of the only one along a dimension is that number ``% 1``.
+    code = _generate(
+        _add_to_both,
+        (torch.empty(5, 10), torch.empty(5, 10)),
+        block_sizes=[[8, 16], [8, 16]],
+        num_threads=[[8, 16], [8, 16]],
+    )
+    assert " % num_blocks_1" in code
+    assert not _barriers(_kernel_function(code)), code
+
+
+def test_the_ends_of_an_interval_are_not_rounded() -> None:
+    # Thread 1 loads the element 0 that thread 0 stores.
+    factor = 2**53 + 1
+    items = _root_items(
+        f"if tid == 1:\n    v = {_pointer('x', f'(tid - 1) * {factor}')}.load()\n"
+        f"if tid == 0:\n    {_pointer('x', '0')}.store(w)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 2},
+    )
+    assert "sync" in items, items
+
+
+@pytest.mark.parametrize(
+    ("values", "apart"),
+    [
+        ("range(0, 9)", True),
+        ("range(n, 9)", True),
+        ("range(8, -1, -1)", False),
+        ("range(0, 9, n)", False),
+        ("(2, 1)", False),
+    ],
+)
+def test_later_iterations_have_the_larger_index_only_in_an_ascending_loop(
+    values: str, apart: bool
+) -> None:
+    """Where ``x[k + 3]`` is read, no earlier iteration has stored ``x[k]``."""
+    maps, (stored, read) = _loop_terms(f"for k in {values}", "k", "k + 3")
+    ranges = maps.pair_ranges({}, {})
+    assert (
+        maps.apart_in_later_iterations(
+            [stored], [read], loops=["k"], ranges=ranges, varying=["k"]
+        )
+        == apart
+    )
+
+
+@pytest.mark.parametrize(
+    ("values", "apart"),
+    [("range(3)", True), ("range(-1, 3)", False), ("(2, 1)", False)],
+)
+def test_a_loop_over_anything_but_a_range_may_have_a_negative_variable(
+    values: str, apart: bool
+) -> None:
+    """``x[tid + 64 + k]`` is behind what the 64 threads store, unless ``k`` is negative."""
+    maps, (stored, read) = _loop_terms(
+        f"for k in {values}",
+        "cute.arch.thread_idx()[0]",
+        "cute.arch.thread_idx()[0] + 64 + k",
+    )
+    ranges = maps.pair_ranges({}, {})
+    proven = maps.same_thread([stored], [read], ranges=ranges, varying=["k"])
+    assert bool(proven) == apart
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reverse_columns(x: torch.Tensor, offsets: torch.Tensor) -> None:
+    for row in hl.grid(x.size(0)):
+        for tile in hl.tile(256):
+            x[row, tile] = x[row, offsets[tile] + tile.index + 256]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reverse_columns_by_remainders(x: torch.Tensor, offsets: torch.Tensor) -> None:
+    for row in hl.grid(x.size(0)):
+        for tile in hl.tile(256):
+            x[row, tile] = x[row, torch.fmod(offsets[tile], 512) + tile.index + 256]
+
+
+_REVERSE_KERNELS = (_reverse_columns, _reverse_columns_by_remainders)
+_REVERSE_CONFIG: dict[str, object] = {"block_sizes": [256], "num_threads": [256]}
+
+
+@pytest.mark.parametrize("kernel", _REVERSE_KERNELS)
+def test_loads_at_a_loaded_offset_are_ahead_of_the_stores(
+    kernel: helion.Kernel,
+) -> None:
+    # The offset may be negative, as those of ``test_columns_reversed_in_place`` are:
+    # a thread then loads what another one stores.
+    code = _generate(
+        kernel,
+        (torch.empty(8, 264), torch.zeros(256, dtype=torch.int32)),
+        **_REVERSE_CONFIG,
+    )
+    function = _kernel_function(code)
+    (barrier,) = _barriers(function)
+    load, store = (
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, (ast.Assign, ast.Expr))
+        and "x.iterator" in ast.unparse(node)
+    )
+    assert load < barrier.lineno < store, code
 
 
 def test_unknown_call_rules() -> None:
@@ -10952,3 +11477,15 @@ def test_carried_update_beside_a_dropout_mask_counts_the_tiles(
     assert bool((kept | (out == 0)).all())
     assert 0.85 < float(kept.float().mean()) < 0.95
     torch.testing.assert_close(cnt, torch.full_like(cnt, float(tile[-1])))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("kernel", _REVERSE_KERNELS)
+def test_columns_reversed_in_place(kernel: helion.Kernel) -> None:
+    x = torch.arange(4096.0 * 264, device=CUDA_DEVICE).view(4096, 264)
+    expected = torch.cat([x[:, :256].flip(1), x[:, 256:]], 1)
+    offsets = -1 - 2 * torch.arange(256, device=CUDA_DEVICE, dtype=torch.int32)
+    bound = kernel.bind((x, offsets))
+    bound.compile_config(helion.Config.from_dict(_REVERSE_CONFIG))(x, offsets)
+    assert torch.equal(x, expected)

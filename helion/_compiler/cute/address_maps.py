@@ -47,9 +47,11 @@ never touches, do not count, so a flattened ``n * row + column`` with
 tile's padding; the quantity is one of the argument's terms when both
 accesses run under the bound (``pair_ranges``), its value's parts
 otherwise, and two quantities forced equal force their values' parts
-equal in turn.  A conjunct bounding the index by a uniform value instead
-(the end a kernel argument: a dynamic shape's size, a segment's end every
-thread loads alike) makes that value a radix of the argument: the terms
+equal in turn.  An index in which only the variable of a loop or a
+remainder may be negative stays one quantity as well, but has no range.  A
+conjunct bounding the index by a uniform value instead (the end a kernel
+argument: a dynamic shape's size, a segment's end every thread loads
+alike) makes that value a radix of the argument: the terms
 it multiplies and the bounded index's difference between the two
 accesses are zero separately (``K * row + column`` with ``column < K``
 equal on both sides forces the rows equal and the columns equal, whatever
@@ -65,7 +67,7 @@ there is the base's plus the V-loop's variable (``packet``), so the
 packet's later elements meet the other access as much as its first, and
 two accesses whose terms can never be equal never meet.  A value the
 translation does not know (a loaded index, a name a call defines) is an
-unknown integer of its own, differing between the two accesses like any
+unknown integer of either sign, differing between the two accesses like any
 variable: the part of a term it stands for proves nothing, while the rest
 still does (``base + tid`` with a loaded ``base`` times the block size
 confines the pair to the thread).  A name a definition around the body
@@ -83,7 +85,8 @@ The variable of a loop around the body is one value on every thread within
 an iteration and ``start + step * iteration`` between two of them
 (``iteration_symbol``); it is bound by the loop's own header, whatever
 earlier statement (a finished sibling loop over the same block, reusing the
-variable) defined the name before the body.
+variable) defined the name before the body.  Without a literal start and an
+ascending literal step it is itself the unknown.
 """
 
 from __future__ import annotations
@@ -104,13 +107,17 @@ if TYPE_CHECKING:
 
 _FLOOR_DIVIDE = sympy.Function("_helion_floor_divide")
 _MODULO = sympy.Function("_helion_modulo")
+# The DSL's ``%``, which has the sign of its dividend, where that or the divisor may
+# be negative: a quantity without a range.
+_REMAINDER = sympy.Function("_helion_remainder")
 # An index a tile mask's conjunct bounds, kept as one quantity of the proof
 # (``AddressMaps.bounds``); its argument is the index's value.
 _BOUNDED = sympy.Function("_helion_bounded")
 _Equation = tuple[sympy.Expr, sympy.Expr, int]
-# A bound on a quantity of the proof (``AddressMaps.bounds``): a literal, or a
-# uniform value the argument takes as a radix (``AddressMaps._forced_equal``).
-Bound = int | sympy.Symbol
+# A bound on a quantity of the proof (``AddressMaps.bounds``): a literal, a
+# uniform value the argument takes as a radix (``AddressMaps._forced_equal``), or
+# ``math.inf`` for a quantity that may be negative, of which it tells nothing.
+Bound = int | float | sympy.Symbol
 _UNIFORM_PREFIX = "_helion_uniform_"
 _INTEGER_CAST = re.compile(r"^(cutlass\.)?(Int|Uint)(8|16|32|64)$")
 _THREAD_INDEX = "cute.arch.thread_idx"
@@ -175,7 +182,7 @@ def _is_known_nonnegative(expr: sympy.Expr) -> bool:
                 "_helion_uniform_cute.arch.block_idx()",
             )
         )
-    if isinstance(expr, (sympy.Add, sympy.Mul)):
+    if isinstance(expr, (sympy.Add, sympy.Mul)) or expr.func is _BOUNDED:
         return all(_is_known_nonnegative(cast("sympy.Expr", a)) for a in expr.args)
     if expr.func in (_FLOOR_DIVIDE, _MODULO) and len(expr.args) == 2:
         divisor = cast("sympy.Expr", expr.args[1])
@@ -246,30 +253,75 @@ def _simplify_divmod(expr: sympy.Expr) -> sympy.Expr:
     return cast("sympy.Expr", expr.func(*new_args))
 
 
+def _divided(
+    op: type[ast.FloorDiv | ast.Mod], left: sympy.Expr, right: sympy.Expr
+) -> sympy.Expr:
+    """Python's ``left // right`` or ``left % right``, in a form that ``_as_modulo`` keeps.
+
+    Which multiples of the divisor are taken out depends on the terms, and those of
+    ``(4 * n + 2) % 4 * t`` are others once the remainder is Python's.  Where the result
+    would have another form then than the division of the operands' forms, nothing is
+    taken out.
+    """
+    result = _simplify_divmod_op(op, left, right)
+    forms = (_as_modulo(left), _as_modulo(right))
+    if forms != (left, right) and _as_modulo(result) != _simplify_divmod_op(op, *forms):
+        function = _FLOOR_DIVIDE if op is ast.FloorDiv else _MODULO
+        return cast("sympy.Expr", function(sympy.expand(left), sympy.expand(right)))
+    return result
+
+
+def _as_modulo(expr: sympy.Expr) -> sympy.Expr:
+    """``expr`` with every ``_REMAINDER`` in it as the ``_MODULO`` of its operands."""
+    if not expr.has(_REMAINDER):
+        return expr
+    return _simplify_divmod(
+        cast(
+            "sympy.Expr",
+            expr.replace(
+                lambda node: node.func is _REMAINDER, lambda node: _MODULO(*node.args)
+            ),
+        )
+    )
+
+
 def _bounded(value: sympy.Expr) -> sympy.Expr:
     """``value`` as one bounded quantity of the proof (``AddressMaps.bounds``)."""
     return cast("sympy.Expr", _BOUNDED(sympy.expand(value)))
 
 
+def _bounded_form(value: sympy.Expr) -> sympy.Expr:
+    """``_bounded(value)`` as ``AddressMaps.bounds`` names it: with Python's ``%``.
+
+    So two indices that differ in a remainder of open sign alone are one quantity.
+    """
+    return _bounded(_as_modulo(value))
+
+
 def _tighter(first: Bound, second: Bound) -> Bound:
-    """The tighter of two bounds on one quantity: the smaller literal, a literal over a uniform value, else the first."""
-    if isinstance(first, int) and isinstance(second, int):
-        return min(first, second)
-    if isinstance(second, int):
+    """The tighter of two bounds on one quantity: the smaller number, a number over a uniform value.
+
+    Of two uniform values it is the one whose name comes first: the conjuncts have no order.
+    """
+    if isinstance(first, sympy.Symbol) and isinstance(second, sympy.Symbol):
+        return min(first, second, key=str)
+    if isinstance(first, sympy.Symbol):
         return second
-    return first
+    return first if isinstance(second, sympy.Symbol) else min(first, second)
 
 
 def whole_quantities(bounds: Mapping[sympy.Expr, Bound]) -> frozenset[sympy.Expr]:
     """The quantities among ``bounds`` a term keeps whole (``AddressMaps.translate``).
 
     An index bounded by a literal, which the mixed-radix argument ranges
-    as one term; one bounded by a uniform value stays the sum of its
-    parts, which the argument's symbolic radix step matches
-    (``AddressMaps._forced_equal``).
+    as one term (or not at all, where it may be negative); one bounded by a
+    uniform value stays the sum of its parts, which the argument's symbolic
+    radix step matches (``AddressMaps._forced_equal``).
     """
     return frozenset(
-        quantity for quantity, bound in bounds.items() if isinstance(bound, int)
+        quantity
+        for quantity, bound in bounds.items()
+        if not isinstance(bound, sympy.Symbol)
     )
 
 
@@ -309,15 +361,21 @@ class _Local:
         self.renames = renames
         self.definitions: dict[str, ast.expr | None] = {}
         self.loops: list[ast.For] = []
+        # The names that a statement other than the header of a loop defines.
+        self.assigned: set[str] = set()
         self._read: set[str] = set()
         self._visit(node)
 
     def _canonical(self, name: str) -> str:
         return self.renames.get(name, name)
 
-    def _define(self, target: ast.expr, value: ast.expr | None) -> None:
+    def _define(
+        self, target: ast.expr, value: ast.expr | None, *, loop: bool = False
+    ) -> None:
         if isinstance(target, ast.Name):
             name = self._canonical(target.id)
+            if not loop:
+                self.assigned.add(name)
             # A second definition, or one after a read (a loop-carried
             # value), leaves the name's value unknown.
             self.definitions[name] = (
@@ -348,7 +406,7 @@ class _Local:
         elif isinstance(node, ast.For):
             self._visit(node.iter)
             self.loops.append(node)
-            self._define(node.target, None)
+            self._define(node.target, None, loop=True)
             for child in [*node.body, *node.orelse]:
                 self._visit(child)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -358,6 +416,37 @@ class _Local:
         else:
             for child in ast.iter_child_nodes(node):
                 self._visit(child)
+
+
+# A loop over a name, by that name, with the definitions its header reads.
+_Loop = tuple[str, ast.For, _Local]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Variable:
+    """What is known of the variable of a loop, or of those of all loops over a name.
+
+    ``value`` is ``start + step * iteration``, or the symbol of the iteration alone for
+    a variable that is an unknown itself.  ``count`` is the number of iterations, None
+    where it is unknown.  ``signed`` tells whether the variable may be negative, and
+    ``grows`` whether it is larger in each iteration than in the one before.
+    """
+
+    value: sympy.Expr
+    count: int | None
+    signed: bool
+    grows: bool = True
+
+    def either(self, other: _Variable, symbol: sympy.Symbol) -> _Variable:
+        """What holds for both variables, ``symbol`` being their iteration."""
+        value, count = symbol, None
+        if self.value == other.value:
+            value = self.value
+            if self.count is not None and other.count is not None:
+                count = max(self.count, other.count)
+        return _Variable(
+            value, count, self.signed or other.signed, self.grows and other.grows
+        )
 
 
 class AddressMaps:
@@ -400,19 +489,20 @@ class AddressMaps:
         self._uniform: dict[str, bool] = {}
         # The names the body's own statements define (``_collect``).
         self.body_defined: set[str] = set()
+        # The variables of loops that another statement assigns too.
+        self._reassigned: frozenset[str] = frozenset()
         self.constants = {
             name: sympy.Integer(value) for name, value in constants.items()
         }
         # The variables: the thread coordinates and the loop iterations, with
         # the range of each (None when unknown).
         self.ranges: dict[sympy.Symbol, int | None] = {}
-        for name, count in loop_counts.items():
-            self.ranges[loop_symbol(name)] = count
-        # A loop variable inside a statement stands for ``start + step *
+        # The variable of each loop by the symbol of its iteration.  A loop
+        # variable inside a statement stands for ``start + step *
         # iteration``; the variable of a loop around the body (``outer_loops``,
         # the device loop whose body this is) for the same between two of
         # its iterations, and for itself within one.
-        self.loop_values: dict[str, sympy.Expr] = {}
+        self._variables: dict[sympy.Symbol, _Variable] = {}
         self.iteration_values: dict[sympy.Symbol, sympy.Expr] = {}
         # The variables of the loops inside the body's own statements.
         self.body_loops: set[str] = set()
@@ -430,33 +520,57 @@ class AddressMaps:
             tuple[int, int, frozenset[sympy.Expr]], sympy.Expr | None
         ] = {}
         self._proofs: dict[object, frozenset[sympy.Symbol]] = {}
-        self._collect(leaves, definitions)
+        finished, inside = self._collect(leaves, definitions)
+        self.body_loops.update(name for name, _, _ in inside)
+        around: list[_Loop] = [
+            (
+                renames.get(loop.target.id, loop.target.id),
+                loop,
+                _Local(loop.iter, renames),
+            )
+            for loop in outer_loops
+            if isinstance(loop.target, ast.Name)
+        ]
+        lanes = {
+            loop_symbol(name): _Variable(loop_symbol(name), count, signed=False)
+            for name, count in loop_counts.items()
+        }
+        self._reassigned = frozenset(
+            name
+            for name, _, _ in (*finished, *around, *inside)
+            if any(name in local.assigned for local in self.locals.values())
+        )
+        # The header of a loop reads the variables of others.  A finished loop may
+        # stand inside the loops around the body, so any loop over a name may be the
+        # last one that ran before its header.
+        self._settle([*finished, *around, *inside], lanes)
         # A loop around the body binds its variable for every statement of
         # the body, over any loop among the definitions (a finished sibling
         # over the same block) that defined the name before it.  A loop of
         # the body binding the variable again leaves it, for both, the plain
-        # iteration of unknown range.
-        for loop in outer_loops:
-            if not isinstance(loop.target, ast.Name):
-                continue
-            name = renames.get(loop.target.id, loop.target.id)
-            if name in self.body_loops:
-                self.loop_values[name] = loop_symbol(name)
-                self.ranges[loop_symbol(name)] = None
-                continue
-            self.loop_values.pop(name, None)
-            self.ranges.pop(loop_symbol(name), None)
+        # iteration of unknown range.  (A definition that stands before such a
+        # loop and reads the name is read with the loop's variable too.)
+        known = self._read_headers(finished, lanes)
+        for name, loop, local in around:
             symbol = iteration_symbol(name)
-            value, count = self._model_loop(loop, _Local(loop.iter, renames), symbol)
-            self.iteration_values[uniform_symbol(name)] = value
-            self.ranges[symbol] = count
+            variable = self._model_loop(loop, local, symbol)
+            if name in self.body_loops:
+                known[loop_symbol(name)] = dataclasses.replace(
+                    variable, value=loop_symbol(name), count=None
+                )
+                continue
+            known.pop(loop_symbol(name), None)
+            known[symbol] = variable
+            self.iteration_values[uniform_symbol(name)] = variable.value
+        self._settle(inside, known)
 
     # -- definitions -------------------------------------------------------
 
     def _collect(
         self, leaves: Sequence[ast.AST], definitions: Sequence[ast.AST]
-    ) -> None:
-        loops: list[tuple[ast.For, _Local]] = []
+    ) -> tuple[list[_Loop], list[_Loop]]:
+        """The loops among the definitions and those of the body's own statements."""
+        loops: list[_Loop] = []
         # The definitions in program order: a later definition of a name
         # reaches the body over an earlier one, and a name assigned inside a
         # compound statement (an earlier loop's index) is unknown from there
@@ -495,30 +609,64 @@ class AddressMaps:
                     self.nest[name] = None
                     defined.add(name)
         self.body_defined = defined
-        for position, (loop, local) in enumerate(loops):
-            if isinstance(loop.target, ast.Name):
-                name = self.renames.get(loop.target.id, loop.target.id)
-                if position >= preceding:
-                    self.body_loops.add(name)
-                symbol = loop_symbol(name)
-                value, count = self._model_loop(loop, local, symbol)
-                if name in self.loop_values and self.loop_values[name] != value:
-                    # Two loops share the variable with different bounds: the
-                    # plain iteration, its range the wider one.
-                    value = symbol
-                    count = None
-                self.loop_values[name] = value
-                if symbol in self.ranges:
-                    known = self.ranges[symbol]
-                    count = (
-                        None if known is None or count is None else max(known, count)
-                    )
-                self.ranges[symbol] = count
+        return loops[:preceding], loops[preceding:]
 
-    def _local(self, node: ast.AST, loops: list[tuple[ast.For, _Local]]) -> _Local:
+    def _settle(
+        self, loops: Sequence[_Loop], known: Mapping[sympy.Symbol, _Variable]
+    ) -> None:
+        """Take ``known`` and what the headers of ``loops`` tell for the loops' variables.
+
+        A header may read the variable of any of the loops.  Nothing is known of them at
+        first.  Each round reads the headers with what the last one told, so what it
+        tells holds too, and the rounds end when one tells nothing new.  Each round
+        but the last tells more of some variable, at most its number and its sign: more
+        rounds than that could only tell more, so stopping there is safe too.
+        """
+        told = {
+            **known,
+            **{
+                loop_symbol(name): _Variable(
+                    loop_symbol(name), None, signed=True, grows=False
+                )
+                for name, _, _ in loops
+            },
+        }
+        for _round in range(2 * len(loops) + 1):
+            for symbol in (*self._variables, *self.unknowns):
+                del self.ranges[symbol]
+            self._variables = told
+            self.ranges.update({symbol: told[symbol].count for symbol in told})
+            # A term that was translated before may have another value now.
+            self.unknowns.clear()
+            self._unknowns_by_node.clear()
+            self._uniform.clear()
+            told = self._read_headers(loops, known)
+            if told == self._variables:
+                break
+
+    def _read_headers(
+        self, loops: Sequence[_Loop], known: Mapping[sympy.Symbol, _Variable]
+    ) -> dict[sympy.Symbol, _Variable]:
+        """``known`` and what the headers of ``loops`` tell, for all loops over a name together."""
+        variables = dict(known)
+        for name, loop, local in loops:
+            symbol = loop_symbol(name)
+            variable = self._model_loop(loop, local, symbol)
+            if symbol in variables:
+                # Two loops that share the variable with different bounds leave
+                # the variable itself as the unknown.
+                variable = variables[symbol].either(variable, symbol)
+            variables[symbol] = variable
+        return variables
+
+    def _local(self, node: ast.AST, loops: list[_Loop]) -> _Local:
         local = _Local(node, self.renames)
         self.locals[id(node)] = local
-        loops.extend((loop, local) for loop in local.loops)
+        loops.extend(
+            (self.renames.get(loop.target.id, loop.target.id), loop, local)
+            for loop in local.loops
+            if isinstance(loop.target, ast.Name)
+        )
         return local
 
     def _simple_definition(
@@ -536,12 +684,13 @@ class AddressMaps:
 
     def _model_loop(
         self, loop: ast.For, local: _Local, symbol: sympy.Symbol
-    ) -> tuple[sympy.Expr, int | None]:
-        """A loop's variable as ``start + step * iteration``: ``(value, trip count)``.
+    ) -> _Variable:
+        """The variable of ``loop`` as ``start + step * iteration``.
 
         ``symbol`` is the iteration; the count is None unless the bounds are
-        literal (a block-size constant included).  A symbolic start or step
-        leaves the variable itself as the unknown.
+        literal (a block-size constant included).  A symbolic start or step, or a
+        step below zero, leaves the variable itself as the unknown.  It may be
+        negative unless the ends of its range tell otherwise.
         """
         start: sympy.Expr = sympy.Integer(0)
         step: sympy.Expr = sympy.Integer(1)
@@ -558,19 +707,28 @@ class AddressMaps:
                 first, stop, third = arguments
                 start = start if first is None else first
                 step = step if third is None else third
-        if not (start.is_Integer and step.is_Integer and int(step) > 0):
-            # A symbolic start or step: the variable itself is the unknown.
-            start, step = sympy.Integer(0), sympy.Integer(1)
-        elif stop is not None and stop.is_Integer:
+        grows = bool(arguments is not None and step.is_Integer and int(step) > 0)
+        if not (grows and start.is_Integer):
+            # The variable itself is the unknown.  One that may descend ends before the
+            # stop, so the stop bounds it as well as the start.
+            nonnegative = self._nonnegative(start) and (
+                grows
+                or stop is not None
+                and self._nonnegative(cast("sympy.Expr", sympy.Add(stop, 1)))
+            )
+            return _Variable(symbol, None, not nonnegative, grows)
+        if stop is not None and stop.is_Integer:
             count = max(-((int(start) - int(stop)) // int(step)), 0)
-        return sympy.Add(start, sympy.Mul(step, symbol)), count
+        value = sympy.Add(start, sympy.Mul(step, symbol))
+        return _Variable(value, count, int(start) < 0)
 
     def _loop_arguments(
         self, loop: ast.For, local: _Local
     ) -> list[sympy.Expr | None] | None:
         """The translated arguments of ``loop``'s ``range`` call (one to
         three, a None for each the translation does not know), or None when
-        it iterates over anything else."""
+        it iterates over anything else.  A loop's variable that another
+        statement assigns too may be any number in them."""
         iterator = loop.iter
         if not (
             isinstance(iterator, ast.Call)
@@ -579,7 +737,10 @@ class AddressMaps:
             and 1 <= len(iterator.args) <= 3
         ):
             return None
-        return [self.translate(argument, local) for argument in iterator.args]
+        return [
+            self._translate(argument, local, self._reassigned, frozenset())
+            for argument in iterator.args
+        ]
 
     def trip_count(self, loop: ast.For) -> int | None:
         """The number of iterations of ``loop``, when its bounds' span and its
@@ -633,32 +794,47 @@ class AddressMaps:
         value = self._value(node, local, active, bounded)
         if value is None:
             return self._unknown(node)
-        if bounded:
-            quantity = _bounded(value)
-            if quantity in bounded:
-                return quantity
+        if bounded and _bounded_form(value) in bounded:
+            return _bounded(value)
         return value
 
-    def _unknown(self, node: ast.AST) -> sympy.Symbol:
+    def _unknown(self, node: ast.AST, *, nonnegative: bool = False) -> sympy.Symbol:
         """The value of ``node``, which the translation does not know: an integer of its own.
 
         A loaded value, a name defined more than once or by a call the
         translation does not know, an operation it does not model.  The
-        variable ranges over every integer and, like any other, differs
-        between the two accesses of a pair, so the part of a term it stands
-        for proves nothing by itself; the rest of the term still does (the
-        lane's columns beside a gathered row, a per-thread offset added to a
+        variable ranges over every integer (from zero on when
+        ``nonnegative``) and, like any other, differs between the two
+        accesses of a pair, so the part of a term it stands for proves
+        nothing by itself; the rest of the term still does (the lane's
+        columns beside a gathered row, a per-thread offset added to a
         loaded base times the block size).
         """
         key = id(node)
         if key not in self._unknowns_by_node:
             symbol = sympy.Symbol(
-                f"_helion_unknown_{len(self._unknowns_by_node)}", integer=True
+                f"_helion_unknown_{len(self.unknowns)}",
+                integer=True,
+                nonnegative=nonnegative or None,
             )
             self._unknowns_by_node[key] = symbol
             self.unknowns.add(symbol)
             self.ranges[symbol] = None
         return self._unknowns_by_node[key]
+
+    def _nonnegative(self, value: sympy.Expr) -> bool:
+        """Whether ``value`` is provably >= 0, whatever the variables of the loops are."""
+        value = value.xreplace(self.iteration_values)
+        return not self._has_signed(value) and _is_known_nonnegative(value)
+
+    def _has_signed(self, value: sympy.Expr) -> bool:
+        """Whether ``value`` reads a loop's variable that is an unknown itself and may be negative."""
+        return any(
+            symbol in self._variables
+            and self._variables[symbol].signed
+            and self._variables[symbol].value == symbol
+            for symbol in value.free_symbols
+        )
 
     def _value(
         self,
@@ -686,6 +862,13 @@ class AddressMaps:
             right = self._translate(node.right, local, active, bounded)
             if left is None or right is None:
                 return None
+            if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor, ast.RShift)):
+                # An unknown whose sign bit is that of its operands.
+                signs = [self._nonnegative(left), self._nonnegative(right)]
+                either = isinstance(node.op, ast.BitAnd)
+                return self._unknown(
+                    node, nonnegative=any(signs) if either else all(signs)
+                )
             return self._arithmetic(node.op, left, right)
         if isinstance(node, ast.Call):
             return self._call(node, local, active, bounded)
@@ -718,11 +901,17 @@ class AddressMaps:
             return sympy.Add(left, sympy.Mul(-1, right))
         if isinstance(op, ast.Mult):
             return sympy.Mul(left, right)
-        if isinstance(op, (ast.FloorDiv, ast.Mod)):
-            return _simplify_divmod_op(
-                ast.FloorDiv if isinstance(op, ast.FloorDiv) else ast.Mod,
-                left,
-                right,
+        if isinstance(op, ast.FloorDiv):
+            return _divided(ast.FloorDiv, left, right)
+        if isinstance(op, ast.Mod):
+            modulo = _simplify_divmod_op(ast.Mod, left, right)
+            # A multiple of the divisor leaves 0 whatever the signs are.
+            if modulo == 0 or (
+                right.is_Integer and int(right) > 0 and self._nonnegative(left)
+            ):
+                return modulo
+            return cast(
+                "sympy.Expr", _REMAINDER(sympy.expand(left), sympy.expand(right))
             )
         return None
 
@@ -753,6 +942,8 @@ class AddressMaps:
             if isinstance(op, ast.operator) and len(operands) == 2:
                 left, right = operands
                 assert left is not None and right is not None
+                if function == "_cute_python_mod":
+                    return _divided(ast.Mod, left, right)
                 return self._arithmetic(op, left, right)
             return None
         if function in _UNIFORM_CALLS:
@@ -767,19 +958,20 @@ class AddressMaps:
         bounded: frozenset[sympy.Expr],
     ) -> sympy.Expr | None:
         name = self.renames.get(name, name)
-        if name in self.loop_values:
-            return self.loop_values[name]
-        symbol = loop_symbol(name)
-        if symbol in self.ranges:
-            # A lane loop's or V-loop's variable.
-            return symbol
+        if name in active:
+            return None
+        # An address has a loop's variable as the loop leaves it, whatever other
+        # statement assigns it (none does in a kernel).  As any number it could lose a
+        # barrier to the approximations of the proof (KNOWN_GAPS.md,
+        # cute-barrier-proof-takes-operations-approximately).
+        variable = self._variables.get(loop_symbol(name))
+        if variable is not None:
+            return variable.value
         uniform = uniform_symbol(name)
         if uniform in self.iteration_values:
             # The variable of a loop around the body: one value within an
             # iteration, whatever defined the name before the loop.
             return uniform
-        if name in active:
-            return None
         if name in self.loaded:
             # A loaded value: an unknown, unless every thread and lane loads
             # the same element before the body runs.
@@ -902,6 +1094,12 @@ class AddressMaps:
         (``whole_quantities``), and the argument takes the value as a
         radix (``_forced_equal``).
 
+        Where the variable of a loop or a remainder in such an index, or a
+        remainder in its end, may be negative, the conjunct does not hold it in a
+        range: the quantity has the bound ``math.inf`` where the end is a literal
+        with Python's ``%``, and a uniform value bounds none.  A quantity is
+        named by the form it has with Python's ``%`` (``_bounded_form``).
+
         A conjunct ``around`` the statement (of a branch enclosing it) is
         read before the statement runs, over the definitions reaching the
         body: a name the statement defines for itself (a device loop's
@@ -955,9 +1153,10 @@ class AddressMaps:
         if left is None or right is None:
             return {}
         (op,) = node.ops
-        if left.is_Integer and not right.is_Integer:
+        end = _as_modulo(right)
+        if _as_modulo(left).is_Integer and not end.is_Integer:
             # ``c > t`` is ``t < c``.
-            left, right = right, left
+            left, right, end = right, left, _as_modulo(left)
             if isinstance(op, ast.Gt):
                 op = ast.Lt()
             elif isinstance(op, ast.GtE):
@@ -965,7 +1164,7 @@ class AddressMaps:
             elif isinstance(op, (ast.Lt, ast.LtE)):
                 return {}
         radix: sympy.Symbol | None = None
-        if not right.is_Integer:
+        if not end.is_Integer:
             # A uniform value for the end (a kernel argument: a dynamic
             # shape's size, a segment's end every thread loads alike)
             # bounds an index below it; a coordinate is left to its axis.
@@ -981,6 +1180,8 @@ class AddressMaps:
             and left in self.ranges
             and left.name.startswith("_helion_thread_")
         ):
+            if end != right:
+                return {}
             if isinstance(op, ast.Lt):
                 bound = int(right)
             elif isinstance(op, ast.LtE):
@@ -995,7 +1196,10 @@ class AddressMaps:
             else:
                 return {}
             return {left: bound} if bound >= 1 else {}
-        replaced = left.xreplace(self.iteration_values)
+        # The bound holds the index if neither an iteration that stands for a loop's
+        # variable nor a remainder in it is negative.
+        modulo = _as_modulo(left)
+        replaced = modulo.xreplace(self.iteration_values)
         expanded = sympy.expand(replaced)
         termwise = _is_known_nonnegative(expanded)
         nonnegative = (
@@ -1003,25 +1207,32 @@ class AddressMaps:
             or termwise
         )
         if (
-            isinstance(left, sympy.Symbol)
-            or left.is_Integer
-            or left.free_symbols & self.unknowns
+            isinstance(modulo, sympy.Symbol)
+            or modulo.is_Integer
+            or modulo.free_symbols & self.unknowns
             or not nonnegative
         ):
             # A lone variable is bounded by its range; a value the proof
             # does not know, or one it cannot tell from a negative (a
             # uniform offset among its parts), is left to the parts.
             return {}
+        # A remainder of open sign in the end says as little.
+        signed = end != right or modulo != left or self._has_signed(replaced)
         if radix is not None:
-            return {_bounded(left): radix}
+            return {} if signed else {_bounded(left): radix}
         if isinstance(op, ast.Lt):
-            bound = int(right)
+            bound = int(end)
         elif isinstance(op, ast.LtE):
-            bound = int(right) + 1
+            bound = int(end) + 1
         else:
             return {}
         if bound < 1:
             return {}
+        if signed:
+            # Not left to the parts either: the model takes some of them for what they
+            # are on most addresses only (KNOWN_GAPS.md,
+            # cute-barrier-proof-takes-operations-approximately).
+            return {_bounded(modulo): math.inf}
         out: dict[sympy.Expr, Bound] = {_bounded(left): bound}
         # Only tighten individual thread bounds when EVERY expanded term is
         # provably non-negative (e.g. ``32 * (bid // 512) + tid < 8``), never
@@ -1049,7 +1260,8 @@ class AddressMaps:
         A coordinate both accesses bound (a branch condition enclosing each)
         ranges over the wider of the two bounds; one bound on one side only
         ranges over the launch axis.  A bounded index both accesses run
-        under ranges over the wider bound too; one bounded on one side only
+        under ranges over the wider bound too, which is none (``math.inf``) if
+        the index may be negative on either side; one bounded on one side only
         is left out, and the proof takes it as the sum of its parts.  An
         index both accesses bound by one uniform value keeps that value
         for its bound (the argument's radix); bounded by a literal on one
@@ -1067,6 +1279,8 @@ class AddressMaps:
                 ranges[symbol] = min(size, widest) if isinstance(size, int) else widest
             elif bound == other:
                 ranges[symbol] = bound
+            elif math.inf in (bound, other):
+                ranges[symbol] = math.inf
         return ranges
 
     # -- proofs ----------------------------------------------------------------
@@ -1131,13 +1345,13 @@ class AddressMaps:
         stored.  A bounded index counts as the sum of its parts.  False
         whenever this cannot be shown.
         """
-        names = set(loops)
+        moved = {iteration_symbol(name) for name in loops}
         if len(first) != len(second) or not all(
-            uniform_symbol(name) in self.iteration_values for name in names
+            symbol in self._variables and self._variables[symbol].grows
+            for symbol in moved
         ):
             return False
         later = sympy.Symbol("_helion_later_iterations", integer=True, positive=True)
-        moved = {iteration_symbol(name) for name in names}
         # The second access's values: the loops' variables as their
         # iterations, a varying value they do not model as another value.
         values = {
@@ -1227,16 +1441,23 @@ class AddressMaps:
         # both accesses run under its bound (``pair_ranges``) and both
         # terms name it (a packet's term is its base's plus the V-loop's
         # variable: the index's parts), else the sum of its parts.
+        # An index is under the bound of its form (``_bounded_form``), and has no
+        # range where that is another expression: a remainder in it may be negative.
         sides = [
-            {atom for term in side if term is not None for atom in term.atoms(_BOUNDED)}
+            {
+                atom: _bounded_form(atom.args[0])
+                for term in side
+                if term is not None
+                for atom in term.atoms(_BOUNDED)
+            }
             for side in (first, second)
         ]
         quantities = sides[0] | sides[1]
-        shared = sides[0] & sides[1]
+        shared = set(sides[0].values()) & set(sides[1].values())
         unwrap = {
             atom: atom.args[0]
-            for atom in quantities
-            if ranges.get(atom) is None or atom not in shared
+            for atom, form in quantities.items()
+            if ranges.get(form) is None or form not in shared
         }
         # An index bounded by a uniform value is never among the terms'
         # quantities: the symbolic radix step matches its value against
@@ -1251,8 +1472,8 @@ class AddressMaps:
                 for quantity, bound in ranges.items()
             },
             **{
-                atom.xreplace(modelled): ranges[atom]
-                for atom in quantities
+                atom.xreplace(modelled): ranges[form] if atom == form else math.inf
+                for atom, form in quantities.items()
                 if atom not in unwrap
             },
         }
@@ -1282,7 +1503,7 @@ class AddressMaps:
                     )
                 )
             if (
-                a.func in (_FLOOR_DIVIDE, _MODULO)
+                a.func in (_FLOOR_DIVIDE, _MODULO, _REMAINDER)
                 and b.func is a.func
                 and a.args[1] == b.args[1]
                 and not a.args[1].free_symbols & set(substitution)
@@ -1349,7 +1570,7 @@ class AddressMaps:
                 # ``p % m == q % m`` alone gives ``p == q (mod m)``.
                 if (
                     modulus == 0
-                    and a.func is _MODULO
+                    and a.func in (_MODULO, _REMAINDER)
                     and divisor.is_Integer
                     and int(divisor) > 0
                 ):
@@ -1411,8 +1632,8 @@ class AddressMaps:
             max_val += c * (sub_bound - 1)
         return max_val // divisor + 1
 
-    @staticmethod
     def _forced_equal(
+        self,
         first: sympy.Expr,
         second: sympy.Expr,
         substitution: Mapping[sympy.Symbol, sympy.Symbol],
@@ -1449,10 +1670,10 @@ class AddressMaps:
             sympy.Add(first, sympy.Mul(-1, second.xreplace(substitution)))
         )
         if not modulus:
-            split = AddressMaps._symbolic_radix(difference, substitution, ranges)
+            split = self._symbolic_radix(difference, substitution, ranges)
             if split is not None:
                 quotient, quantity = split
-                outcome = AddressMaps._forced_equal(
+                outcome = self._forced_equal(
                     quotient, sympy.Integer(0), substitution, ranges, variables, 0
                 )
                 if outcome is None:
@@ -1484,7 +1705,8 @@ class AddressMaps:
         for atom, coefficient in coefficients.items():
             if coefficient == 0 or atom in seen:
                 continue
-            if not atom.free_symbols & marked:
+            modulo = _as_modulo(atom)
+            if not (modulo.is_Integer or modulo.free_symbols & marked):
                 # A uniform value left over: the two accesses read
                 # different ones.
                 return set(), []
@@ -1530,14 +1752,19 @@ class AddressMaps:
                 # The difference of the two accesses' values.
                 terms.append((abs(here), -high, high, plain))
             else:
-                terms.extend((c, 0, high, plain) for c in (here, there) if c)
+                # One access alone reads the value, which counts with its sign.
+                known = bound is not None or self._nonnegative(plain)
+                least = 0 if known else -math.inf
+                terms.extend((c, least, high, plain) for c in (here, there) if c)
         if constant:
             terms.append((constant, 1, 1, None))
         terms.sort(key=lambda term: (abs(term[0]), term[2]))
         zero: set[sympy.Expr] = set()
         unresolved: set[sympy.Expr] = set()
         group: list[tuple[int, float, float, sympy.Expr | None]] = []
-        low = high = 0.0
+        # Integers until a term is unbounded: a float rounds a sum past 2**53.
+        low: float = 0
+        high: float = 0
         for index, (coefficient, y_low, y_high, quantity) in enumerate(terms):
             a, b = coefficient * y_low, coefficient * y_high
             group.append((coefficient, min(a, b), max(a, b), quantity))
@@ -1551,7 +1778,8 @@ class AddressMaps:
             # (-divisor, divisor): zero.
             if low > 0 or high < 0:
                 return None
-            before_low = before_high = 0.0
+            before_low: float = 0
+            before_high: float = 0
             prefixes: list[tuple[float, float]] = []
             for _c, term_low, term_high, _q in group:
                 prefixes.append((before_low, before_high))
@@ -1571,7 +1799,7 @@ class AddressMaps:
                     return None
                 zero.add(member)
             group = []
-            low = high = 0.0
+            low = high = 0
         unresolved.update(item[3] for item in group if item[3] is not None)
         forced = {
             quantity
