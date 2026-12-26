@@ -82,7 +82,9 @@ def test_products_over_the_steps_of_a_chunk(dtype: torch.dtype, steps: int) -> N
         if dtype == torch.bfloat16
         else {"cute_fp32_dot": "tf32_mma"}
     )
-    config = helion.Config.from_dict(dict(bound.config_spec.default_config()) | mode)
+    # (The default of whole chunks is a register-MMA program.)
+    config = dict(bound.config_spec.default_config()) | mode | {"cute_mma_dag": "off"}
+    config = helion.Config.from_dict(config)
     states = bound.compile_config(config)(*args)
     for got, want in zip(states, fast_weights_reference(*args), strict=True):
         # A row that a product missed would move each state by 1e-2 of its scale. A

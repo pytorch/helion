@@ -82,13 +82,18 @@ def fast_weights_reference(
     weight: torch.Tensor,
     bias: torch.Tensor,
     chunk: int,
+    *,
+    rounds: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """``fast_weights`` in fp64."""
+    """``fast_weights`` in fp64; with ``rounds``, each chunk goes on from the bias as
+    it is stored, in the dtype of ``k``."""
     dtype = k.dtype
     k, v, rate, w, shift = (x.double() for x in (k, v, rate, weight, bias))
     weights, biases = [], []
     for begin in range(0, k.size(1), chunk):
         weights.append(w)
+        if rounds:
+            shift = shift.to(dtype).double()
         biases.append(shift)
         key, value = (x[:, begin : begin + chunk].transpose(1, 2) for x in (k, v))
         error = key @ w + shift[:, :, None] - value
