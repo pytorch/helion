@@ -22,6 +22,7 @@ from ...language import memory_ops
 from ..device_ir import RootGraphInfo
 from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import ReductionLowering
+from ..runtime_tensor_guards import storage_query
 from .fragment_storage import configured_fragment_expr
 from .local_atomic import atomic_target_origins
 from .local_atomic import local_buffer_conditional_inputs
@@ -693,10 +694,11 @@ def snapshot_chains(
     except exc.InvalidConfig:
         frame_graphs = set()
         branch_graphs = set()
-    return {
-        node: found
-        for graph in graphs
-        if isinstance(graph, RootGraphInfo) or graph.graph in frame_graphs
-        for node in graph.graph.nodes
-        if (found := chain(node))
-    }
+    with storage_query(env, allow_unbound=allow_unbound):
+        return {
+            node: found
+            for graph in graphs
+            if isinstance(graph, RootGraphInfo) or graph.graph in frame_graphs
+            for node in graph.graph.nodes
+            if (found := chain(node))
+        }

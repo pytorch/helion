@@ -1107,12 +1107,17 @@ def stage_unaligned_matmul_operands(host: HostFunction) -> bool:
     local_names = _bound_names(host)
     matmuls = _matmul_operand_roots(host, local_names)
     operands = _matmul_operand_names(matmuls)
+    # For example, a[tile_y, tile_x] + b[tile_y, tile_x] needs no staging
+    # even with odd row strides. Avoid walking the whole AST per argument.
+    candidates = [name for name in pads if name in operands]
+    if not candidates:
+        return False
     cp_async = _cp_async_lhs_names(env, host, matmuls, tensors, pads)
     tma_shifted = _tma_shifted_lhs_names(env, host, matmuls, tensors, pads)
     benign_by_name = {
         name: _uses_are_benign(host, name, local_names) for name in tensors
     }
-    stageable = [name for name in pads if name in operands and benign_by_name[name]]
+    stageable = [name for name in candidates if benign_by_name[name]]
     # A staged copy at ``host.body[:0]`` freezes the operand ahead of every
     # host statement, so any other tensor referenced non-benignly in the host
     # body (direct argument, container leaf, or global tensor / module
