@@ -97,6 +97,37 @@ if TYPE_CHECKING:
 tls: _TLS = cast("_TLS", threading.local())
 log: logging.Logger = logging.getLogger(__name__)
 
+# FX node metadata key attaching bind-time memory-op slot indices after a
+# per-config graph rewrite clones or reorders loads and stores, keeping per-op
+# config lists invariant across configs.
+MEMORY_OP_SLOT_OVERRIDE_META = "memory_op_slot_override"
+
+
+class MemoryOpSlotOverride(NamedTuple):
+    """Pre-rewrite order and config slots of one memory-op visit."""
+
+    indexing_index: int | None
+    eviction_index: int | None
+    cache_modifier_index: int | None
+    # Unlike indexing_index, this also orders loads without an indexing slot.
+    logical_order: int
+
+    @staticmethod
+    def for_visit(
+        node: torch.fx.Node, visits: dict[torch.fx.Node, int]
+    ) -> MemoryOpSlotOverride | None:
+        raw = node.meta.get(MEMORY_OP_SLOT_OVERRIDE_META)
+        if raw is None or isinstance(raw, MemoryOpSlotOverride):
+            return raw
+        overrides = cast("tuple[MemoryOpSlotOverride, ...]", raw)
+        if not overrides:
+            return None
+        if len(overrides) == 1:
+            return overrides[0]
+        idx = visits.get(node, 0)
+        visits[node] = idx + 1
+        return overrides[min(idx, len(overrides) - 1)]
+
 
 FLAT_GRID_ELEMENT_LIMIT = (
     "flattened root grid count exceeds signed Int64 before dividing by the tile width"
@@ -665,8 +696,7 @@ class DeviceFunction:
         self.device_store_cache_modifier_index = 0
         # Single counter for both loads and stores for indexing assignment
         self.device_memory_op_index = 0
-        self.epilogue_subtile_store_indices: dict[str, int] = {}
-        self.epilogue_subtile_atomic_indices: dict[str, int] = {}
+        self.memory_op_slot_override_visits: dict[torch.fx.Node, int] = {}
         self.rng_seed_buffer_param_name = None
         self.requires_nvshmem = False
         self.requires_collective_id = False
@@ -859,6 +889,16 @@ class DeviceFunction:
         idx = self.device_memory_op_index
         self.device_memory_op_index += 1
         return idx
+
+    def resolve_memory_op_slot_override(
+        self, fx_node: torch.fx.Node | None
+    ) -> MemoryOpSlotOverride | None:
+        """Return the next pinned memory-op slot override for ``fx_node``, if any."""
+        if fx_node is None:
+            return None
+        return MemoryOpSlotOverride.for_visit(
+            fx_node, self.memory_op_slot_override_visits
+        )
 
     def get_indexing_strategy(self, index: int) -> IndexingStrategy:
         from .indexing_strategy import IndexingStrategy

@@ -25,6 +25,7 @@ from helion._compiler.device_ir import IfGraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import iter_loop_graph_nodes
 from helion._compiler.per_thread_planning import _graph_used_block_ids
+from helion._compiler.triton.state import TritonEnvState
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
@@ -322,7 +323,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertFalse(backend.consume_root_lane_loop_suppression(arg))
                 self.assertIs(backend.reorder_post_loop_statements(arg, body), body)
                 self.assertFalse(backend.roots_fissioned(arg))
-                self.assertIsNone(backend.new_env_state())
+                if name == "triton":
+                    self.assertIsInstance(backend.new_env_state(), TritonEnvState)
+                else:
+                    self.assertIsNone(backend.new_env_state())
                 self.assertIsNone(backend.new_codegen_state())
                 # Metal's holds the storage pairs its launch checks, none yet.
                 self.assertEqual(

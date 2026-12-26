@@ -296,30 +296,31 @@ def _(state: CodegenState) -> ast.AST:
     extra_mask = mask_without_leading_ones(
         state, extra_mask, state.proxy_arg(3), tensor, subscript
     )
+    device_fn = state.device_function
+    fx_node = state.fx_node
+    slot_override = device_fn.resolve_memory_op_slot_override(fx_node)
 
     if isinstance(tensor, torch.Tensor):
-        device_fn = state.device_function
-        fx_node = state.fx_node
         assert fx_node is not None
         epilogue_subtile_group_id = fx_node.meta.get("epilogue_subtile_group_id")
-        if epilogue_subtile_group_id is None:
-            indexing_idx = device_fn.allocate_store_index()
-        elif fx_node.meta.get("epilogue_subtile_primary_output", False):
-            indexing_idx = device_fn.allocate_store_index()
-            device_fn.epilogue_subtile_store_indices[epilogue_subtile_group_id] = (
-                indexing_idx
-            )
+        if slot_override is not None and slot_override.indexing_index is not None:
+            indexing_idx = slot_override.indexing_index
         else:
-            indexing_idx = device_fn.epilogue_subtile_store_indices[
-                epilogue_subtile_group_id
-            ]
+            indexing_idx = device_fn.allocate_store_index()
         strategy = device_fn.get_indexing_strategy(indexing_idx)
         cache_modifier = None
         if state.codegen.on_device:
-            modifier_idx = device_fn.device_store_cache_modifier_index
-            device_fn.device_store_cache_modifier_index += 1
+            if slot_override is not None:
+                modifier_idx = slot_override.cache_modifier_index
+            else:
+                modifier_idx = device_fn.device_store_cache_modifier_index
+                device_fn.device_store_cache_modifier_index += 1
             modifiers = state.config.store_cache_modifiers
-            if modifier_idx < len(modifiers) and modifiers[modifier_idx]:
+            if (
+                modifier_idx is not None
+                and modifier_idx < len(modifiers)
+                and modifiers[modifier_idx]
+            ):
                 cache_modifier = ast.Constant(value=modifiers[modifier_idx])
 
         strategy_store = strategy.codegen_store
@@ -370,14 +371,21 @@ def _(state: CodegenState) -> ast.AST:
 
         # Fusion is not supported for stack stores (multi-tensor device pointers);
         # fall through to the unfused path regardless of store_transform.
-        device_fn = state.device_function
-        device_fn.allocate_store_index()
+        if slot_override is None:
+            device_fn.allocate_store_index()
         cache_modifier = None
         if state.codegen.on_device:
-            modifier_idx = device_fn.device_store_cache_modifier_index
-            device_fn.device_store_cache_modifier_index += 1
+            if slot_override is not None:
+                modifier_idx = slot_override.cache_modifier_index
+            else:
+                modifier_idx = device_fn.device_store_cache_modifier_index
+                device_fn.device_store_cache_modifier_index += 1
             modifiers = state.config.store_cache_modifiers
-            if modifier_idx < len(modifiers) and modifiers[modifier_idx]:
+            if (
+                modifier_idx is not None
+                and modifier_idx < len(modifiers)
+                and modifiers[modifier_idx]
+            ):
                 cache_modifier = ast.Constant(value=modifiers[modifier_idx])
         stack_tensor_ast = state.ast_args[0]
         assert isinstance(stack_tensor_ast, tuple)
@@ -411,15 +419,21 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
     eviction_policy = state.ast_args[3] if len(state.ast_args) > 3 else None
 
     device_fn = state.device_function
+    slot_override = device_fn.resolve_memory_op_slot_override(state.fx_node)
 
     # If no explicit eviction_policy and we're in device code, use tunable.
     # Only such loads own a load_eviction_policies slot (see
     # _load_needs_eviction_tunable).
     if eviction_policy is None and state.codegen.on_device:
-        load_idx = device_fn.device_load_index
-        device_fn.device_load_index += 1
+        if slot_override is not None:
+            load_idx = slot_override.eviction_index
+        else:
+            load_idx = device_fn.device_load_index
+            device_fn.device_load_index += 1
         policies = state.config.load_eviction_policies
-        if isinstance(policies, str):
+        if load_idx is None:
+            policy_value = None
+        elif isinstance(policies, str):
             policy_value = policies
         elif load_idx < len(policies):
             policy_value = policies[load_idx]
@@ -434,10 +448,17 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
 
     cache_modifier = None
     if state.codegen.on_device:
-        modifier_idx = device_fn.device_load_cache_modifier_index
-        device_fn.device_load_cache_modifier_index += 1
+        if slot_override is not None:
+            modifier_idx = slot_override.cache_modifier_index
+        else:
+            modifier_idx = device_fn.device_load_cache_modifier_index
+            device_fn.device_load_cache_modifier_index += 1
         modifiers = state.config.load_cache_modifiers
-        if modifier_idx < len(modifiers) and modifiers[modifier_idx]:
+        if (
+            modifier_idx is not None
+            and modifier_idx < len(modifiers)
+            and modifiers[modifier_idx]
+        ):
             cache_modifier = ast.Constant(value=modifiers[modifier_idx])
 
     if isinstance(tensor, torch.Tensor):
@@ -446,8 +467,11 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
             return tile_index_result
 
         # Use the shared memory op index for indexing strategy
-        indexing_idx = device_fn.device_memory_op_index
-        device_fn.device_memory_op_index += 1
+        if slot_override is not None and slot_override.indexing_index is not None:
+            indexing_idx = slot_override.indexing_index
+        else:
+            indexing_idx = device_fn.device_memory_op_index
+            device_fn.device_memory_op_index += 1
         strategy = device_fn.get_indexing_strategy(indexing_idx)
 
         codegen_load = dsmem_load_codegen(

@@ -242,6 +242,7 @@ class Config(Mapping[str, object]):
         prefetch_indexing: IndexingLiteral | list[IndexingLiteral] | None = None,
         advanced_controls_file: str | None = None,
         epilogue_subtile: int | None = None,
+        dot_subtile_size: int | None = None,
         xcd_remap: bool | None = None,
         flatten_dot_stores: bool | None = None,
         reduction_fusion: bool | None = None,
@@ -1270,6 +1271,9 @@ class Config(Mapping[str, object]):
             advanced_controls_file: Path to a PTXAS control file applied during compilation, or empty string for none.
             epilogue_subtile: Split factor for the epilogue (post-matmul pointwise + store) along
                 the N dimension. None = disabled (default), valid values are 2 or 4.
+            dot_subtile_size: Triton backend only. Subtile width (power of two >= 16)
+                used to split the shared dimension of eligible direct or loop-carried
+                dot pairs. None = disabled (default).
             xcd_remap: AMD CDNA only. Remap program IDs into contiguous per-XCD regions to
                 improve L2 locality on multi-XCD GPUs (MI300/MI350). Supported for pid_type
                 "flat", "persistent_blocked", and "persistent_interleaved"; composes with
@@ -1403,6 +1407,7 @@ class Config(Mapping[str, object]):
             "host_tensor_descriptors": host_tensor_descriptors,
             "advanced_controls_file": advanced_controls_file,
             "epilogue_subtile": epilogue_subtile,
+            "dot_subtile_size": dot_subtile_size,
             "xcd_remap": xcd_remap,
             "flatten_dot_stores": flatten_dot_stores,
             "reduction_fusion": reduction_fusion,
@@ -1835,6 +1840,10 @@ class Config(Mapping[str, object]):
     @property
     def epilogue_subtile(self) -> int | None:
         return cast("int | None", self.config.get("epilogue_subtile", None))
+
+    @property
+    def dot_subtile_size(self) -> int | None:
+        return cast("int | None", self.config.get("dot_subtile_size", None))
 
 
 def _to_hashable(x: object) -> object:

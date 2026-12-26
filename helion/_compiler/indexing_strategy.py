@@ -1685,6 +1685,26 @@ def _get_tile_with_offset_info(
     return None
 
 
+# FX node metadata key mapping subscript position -> explicit reduction block ID
+# for synthesized static slices (e.g. from per-config codegen graph rewrites)
+# whose reduction dimension must not alias an unrelated rollable reduction of
+# the same static extent.
+SLICE_RDIM_BLOCK_IDS_META = "slice_rdim_block_ids"
+
+
+def _resolve_slice_rdim(
+    env: CompileEnvironment,
+    slice_size: int | torch.SymInt,
+    fx_node: torch.fx.Node | None,
+    subscript_pos: int,
+) -> BlockSizeInfo:
+    if fx_node is not None:
+        overrides = fx_node.meta.get(SLICE_RDIM_BLOCK_IDS_META)
+        if overrides is not None and subscript_pos in overrides:
+            return env.block_sizes[overrides[subscript_pos]]
+    return env.allocate_reduction_dimension(slice_size)
+
+
 def _resolve_codegen_block_id(state: CodegenState, block_id: int) -> int:
     env = CompileEnvironment.current()
     graph = state.fx_node.graph if state.fx_node is not None else None
@@ -4108,9 +4128,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 if k.step is not None and k.step != 1:
                     return False
                 slice_size = compute_slice_size(k, size)
-                block_size = env.allocate_reduction_dimension(slice_size).from_config(
-                    config
-                )
+                block_size = _resolve_slice_rdim(
+                    env, slice_size, state.fx_node, i
+                ).from_config(config)
                 if not valid_block_size(block_size, len(descriptor_block_shape)):
                     return False
                 assert isinstance(block_size, int)
@@ -5408,7 +5428,7 @@ class SubscriptIndexing(NamedTuple):
         assert isinstance(target, torch.fx.Node)
         indices = torch.fx.node.map_arg(node.args[1], lambda index: index.meta["val"])
         return SubscriptIndexing.compute_shape(
-            target.meta["val"], cast("list[object]", indices)
+            target.meta["val"], cast("list[object]", indices), fx_node=node
         )
 
     @staticmethod
@@ -5438,6 +5458,7 @@ class SubscriptIndexing(NamedTuple):
         state: CodegenState | None = None,
         *,
         hint: bool = False,
+        fx_node: torch.fx.Node | None = None,
     ) -> list[int | torch.SymInt]:
         """The shape that ``tensor[index]`` addresses.
 
@@ -5450,6 +5471,8 @@ class SubscriptIndexing(NamedTuple):
         roller."""
         assert isinstance(tensor, torch.Tensor)
         assert isinstance(index, (list, tuple)), index
+        if state is not None:
+            fx_node = state.fx_node
         input_size = collections.deque(tensor.size())
         output_size: list[int | torch.SymInt] = []
         env = CompileEnvironment.current()
@@ -5512,7 +5535,12 @@ class SubscriptIndexing(NamedTuple):
                     ):
                         output_size.append(env.try_concretize_symint(slice_size))
                     else:
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                        rdim = _resolve_slice_rdim(
+                            env,
+                            slice_size,
+                            fx_node,
+                            position,
+                        )
                         output_size.append(rdim.var)
                 else:
                     output_size.append(1)
@@ -6203,7 +6231,7 @@ class SubscriptIndexing(NamedTuple):
                     slice_size = compute_slice_size(k, size)
 
                     if not env.is_singleton_size(slice_size):
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                        rdim = _resolve_slice_rdim(env, slice_size, state.fx_node, n)
                         block_idx = rdim.block_id
                         if _has_active_codegen_block(state, block_idx):
                             base_index_expr = state.codegen.index_var(block_idx)
@@ -6229,7 +6257,7 @@ class SubscriptIndexing(NamedTuple):
                 else:
                     slice_size = compute_slice_size(k, size)
                     if not _is_size_one(slice_size):
-                        rdim = env.allocate_reduction_dimension(slice_size)
+                        rdim = _resolve_slice_rdim(env, slice_size, state.fx_node, n)
                         block_idx = rdim.block_id
                         if _has_active_codegen_block(state, block_idx):
                             index_var = state.codegen.index_var(block_idx)
@@ -7057,7 +7085,7 @@ class BlockedSubscriptIndexing:
                 start_expr = state.device_function.literal_expr(start)
                 slice_size = compute_slice_size(k, size)
                 if not env.is_singleton_size(slice_size):
-                    rdim = env.allocate_reduction_dimension(slice_size)
+                    rdim = _resolve_slice_rdim(env, slice_size, state.fx_node, n)
                     if _has_active_codegen_block(state, rdim.block_id):
                         offset_var = state.codegen.offset_var(rdim.block_id)
                         if offset_var == "0":
