@@ -20490,13 +20490,13 @@ class TestCuteBackendRequirements(TestCase):
 
     def test_validated_version_matches_checked_in_cutlass_pin(self) -> None:
         from helion._compiler.cute.cutedsl_compat import (
-            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION,
+            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS,
         )
         from helion._compiler.cute.cutedsl_compat import CUTE_VALIDATED_VERSION
 
-        self.assertEqual(
-            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION,
+        self.assertIn(
             CUTE_VALIDATED_VERSION,
+            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS,
         )
         pin_path = (
             Path(__file__).parents[1]
@@ -20562,8 +20562,9 @@ class TestCuteBackendRequirements(TestCase):
         self.assertIn("CUDA >= 13", message)
 
 
-def test_newer_cute_dsl_warns_once_only_for_grouped_runtime_n_fallback(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("version", ["4.8.2", "4.9.1"])
+def test_other_cute_dsl_warns_once_only_for_grouped_runtime_n_fallback(
+    caplog: pytest.LogCaptureFixture, version: str
 ) -> None:
     from helion._compiler.cute import cutedsl_compat
 
@@ -20574,7 +20575,7 @@ def test_newer_cute_dsl_warns_once_only_for_grouped_runtime_n_fallback(
             patch.object(
                 cutedsl_compat.importlib.metadata,
                 "version",
-                return_value="4.8.2",
+                return_value=version,
             ) as version_probe,
             caplog.at_level(logging.WARNING, logger=cutedsl_compat.__name__),
         ):
@@ -20595,8 +20596,8 @@ def test_newer_cute_dsl_warns_once_only_for_grouped_runtime_n_fallback(
         in record.getMessage()
     ]
     assert len(matching) == 1
-    assert "4.8.2" in matching[0].getMessage()
-    assert "4.8.1" in matching[0].getMessage()
+    assert version in matching[0].getMessage()
+    assert "4.8.1 or 4.9.0" in matching[0].getMessage()
     assert "fall back to typed static-width MMA" in matching[0].getMessage()
 
 

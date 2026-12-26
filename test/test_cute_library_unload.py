@@ -176,17 +176,18 @@ def _launched(
     during_unload: Callable[[], None] | None = None,
 ) -> _Compiled:
     """A compiled function as its first launch leaves it: the DSL's module
-    holding a loaded library, and its executor, which refers to itself, so
-    that only the collector frees the two."""
+    holding a loaded library, and its executor. The executor refers to itself,
+    as CuTe DSL 4.8.1 makes it (4.9.0 does not), so that only the collector
+    frees the two."""
     module = cuda_jit_executor.CudaDialectJitModule(
         None,
         SimpleNamespace(restype=None),
         None,
         [_Library(library, events, during_unload)],
     )
-    return _Compiled(
-        jit_module=module, _default_executor=JitExecutor(module, None, False)
-    )
+    executor = JitExecutor(module, None, False)
+    executor.__dict__["_itself"] = executor
+    return _Compiled(jit_module=module, _default_executor=executor)
 
 
 def _drop(compiled: SimpleNamespace) -> weakref.ReferenceType[object]:

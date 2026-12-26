@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 from typing import Any
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -270,23 +272,25 @@ def test_half_scalar_and_vector_lower_to_same_native_rounding(
 ) -> None:
     pytest.importorskip("cutlass")
     from cutlass._mlir import passmanager
+    from cutlass._mlir.dialects import gpu
 
     from helion._compiler.cute._mlir_compat import ir
 
-    # Keep both conversions live through byte stores. The CPU lowering does
-    # not create a CUDA context, load a GPU module or execute either kernel.
-    with ir.Context(), ir.Location.unknown():
+    # Compile to PTX on the CPU: no CUDA context, GPU module or launch. A
+    # pointer of its own keeps each conversion live.
+    with ir.Context() as context, ir.Location.unknown():
+        cast("Any", context).enable_multithreading(False)
         module = ir.Module.parse(
             f"""
 module {{
   gpu.module @kernels {{
-    gpu.func @kernel(%x: {source_dtype}, %v: vector<4x{source_dtype}>, %out: !llvm.ptr<1>) kernel {{
+    gpu.func @kernel(%x: {source_dtype}, %v: vector<4x{source_dtype}>, %one: !llvm.ptr<1>, %four: !llvm.ptr<1>) kernel {{
       %a = arith.truncf %x : {source_dtype} to {destination_dtype}
       %b = arith.truncf %v : vector<4x{source_dtype}> to vector<4x{destination_dtype}>
       %ia = arith.bitcast %a : {destination_dtype} to i8
       %ib = vector.bitcast %b : vector<4x{destination_dtype}> to vector<1xi32>
-      llvm.store %ia, %out : i8, !llvm.ptr<1>
-      llvm.store %ib, %out : vector<1xi32>, !llvm.ptr<1>
+      llvm.store %ia, %one : i8, !llvm.ptr<1>
+      llvm.store %ib, %four : vector<1xi32>, !llvm.ptr<1>
       gpu.return
     }}
   }}
@@ -295,23 +299,18 @@ module {{
         )
         manager: Any = passmanager
         manager.PassManager.parse(
-            "builtin.module(nvvm-attach-target{chip=sm_100},core-to-llvm-prepare,"
-            "one-shot-convert-to-llvm{index-bitwidth=64})"
+            "builtin.module(cute-to-nvvm{cubin-format=isa cubin-chip=sm_100a})"
         ).run(module.operation)
-        # CuTe 4.8.1 uses nvvm.convert operations. Their pretty printer omits
-        # default rounding/saturation attributes, so inspect the generic form.
-        source = module.operation.get_asm(print_generic_op_form=True)
-        conversion_source = "f16" if source_dtype == "f16" else "f32"
-        conversion_op = f'"nvvm.convert.{conversion_source}x2.to.f8x2"'
-        conversions = [line for line in source.splitlines() if conversion_op in line]
-        assert len(conversions) >= 2
-        assert all("rn>" in line and "satfinite>" in line for line in conversions)
-        assert all(f"dstTy = {destination_dtype}" in line for line in conversions)
-        if source_dtype == "bf16":
-            # Current CUTLASS first widens BF16 exactly to FP32. A later
-            # direct-BF16 instruction path must preserve this scalar contract.
-            assert "bf16 to f32" in str(module)
-            assert "vector<4xbf16> to vector<4xf32>" in str(module)
+        ptx = (
+            cast("Any", gpu)
+            .ObjectAttr(module.body.operations[0].attributes["objects"][0])
+            .object.decode()
+        )
+    # One packed conversion for the scalar and two for the vector, all with the
+    # same rounding and saturation.
+    native = {"f8E4M3FN": "e4m3x2", "f8E5M2": "e5m2x2"}[destination_dtype]
+    conversions = re.findall(r"\bcvt\.(\S*(?:e4m3|e5m2)\S*)", ptx)
+    assert conversions == [f"rn.satfinite.{native}.{source_dtype}x2"] * 3
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

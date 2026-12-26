@@ -182,7 +182,7 @@ def test_a_thread_keeps_neutral_names_while_another_copy_finishes() -> None:
     through a copy of the launcher of its own. The second copy's compile starts
     inside the first one's and outlives it: its names stay neutral to the end,
     and a thread that does not compile for Helion has the DSL's names."""
-    dsl = object.__new__(CuTeDSL)
+    dsl = CuTeDSL()  # the one of the process
     signature = inspect.signature(lambda: None)
 
     def name() -> str:

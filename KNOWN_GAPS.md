@@ -10193,10 +10193,10 @@ these labelled lines.
   command of release 13.0 (V13.0.88) assembles the same PTX with the
   negation of one operand lost in each single chain: a listing that is to
   say what a launch executes comes from the DSL's own binary. What this
-  entry says is wrong, and its counts, are the recorded ones; under the
-  pinned DSL nothing of it was measured again beyond these listings and
-  launches. A masked store through a stack tensor beside form 2 is launched
-  by
+  entry says is wrong, and its counts, are the recorded ones; under 4.8.1
+  nothing of it was measured again beyond these listings and launches, and
+  they were not repeated under 4.9.0, the pin since 2026-12-26. A masked
+  store through a stack tensor beside form 2 is launched by
   `test/test_stack_tensor.py::TestStackTensor::test_stack_store_call_with_mask_beside_a_signed_extremum_chain`.
 
   A sort or a bounded gather of a row that holds such a chain returns its

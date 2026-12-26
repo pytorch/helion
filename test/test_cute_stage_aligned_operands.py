@@ -1527,7 +1527,10 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
             self.assertIn("tma_tensor_a", code)
             self.assertIn("tma_tensor_b", code)
         bound.set_config(config)
-        torch.testing.assert_close(bound(a, b), a @ b, rtol=1e-2, atol=1e-1)
+        # The reference sums in fp32. PyTorch's own bf16 product does not have
+        # to: cuBLAS 13.11 rounds partial sums of ``test_transposed_odd_operand``.
+        expected = (a.float() @ b.float()).to(torch.bfloat16)
+        torch.testing.assert_close(bound(a, b), expected, rtol=1e-2, atol=1e-1)
 
     def test_odd_rows_both_operands(self) -> None:
         a = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)

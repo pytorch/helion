@@ -525,11 +525,11 @@ def _tcgen05_runtime_n_ptx_compatible() -> bool:
 
 
 # Runtime UMMA-N raw PTX (grouped worklist codegen and its seeds) is enabled only
-# for the exact CuTe DSL release it was validated on; other releases fall back to
+# for the CuTe DSL releases it was validated on; other releases fall back to
 # static-width MMA.
 skipUnlessTcgen05RuntimeNPtx = skipIfFn(
     lambda: not _tcgen05_runtime_n_ptx_compatible(),
-    "runtime UMMA-N PTX is enabled only for the validated nvidia-cutlass-dsl release",
+    "runtime UMMA-N PTX is enabled only for validated nvidia-cutlass-dsl releases",
 )
 
 

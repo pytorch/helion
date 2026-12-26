@@ -26,7 +26,7 @@ from packaging.version import Version
 
 log = logging.getLogger(__name__)
 
-# The cute backend hard-requires the CuTe DSL 4.8.1 API generation, the
+# The cute backend hard-requires the CuTe DSL 4.8.1 API generation or newer, the
 # apache-tvm-ffi package, and CUDA >= 13. ``check_cute_backend_requirements``
 # (wired through ``CuteBackend.validate_environment``) enforces this up front so
 # the rest of the backend can assume the modern APIs unconditionally rather than
@@ -35,9 +35,13 @@ CUTE_MIN_CUDA_VERSION = "13"
 # Central validated CuTe compatibility generation. A bump must revalidate the
 # raw tcgen05 runtime-N PTX fallback in ``cute_mma`` alongside the typed APIs;
 # the pin-consistency test makes every checked-in DSL upgrade pass this line.
-CUTE_VALIDATED_VERSION = Version("4.8.1")
-CUTE_MIN_VERSION = CUTE_VALIDATED_VERSION
-CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION = CUTE_VALIDATED_VERSION
+CUTE_VALIDATED_VERSION = Version("4.9.0")
+CUTE_MIN_VERSION = Version("4.8.1")
+# Written out, not taken from the two above: a new pin has to revalidate the PTX.
+CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS = (Version("4.8.1"), Version("4.9.0"))
+CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES = " or ".join(
+    str(version) for version in CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS
+)
 L2_EVICT_LAST_STORE_ABI_VERSION = 1
 
 
@@ -110,17 +114,16 @@ def installed_cute_dsl_version() -> Version | None:
 
 
 def tcgen05_runtime_n_ptx_compatible() -> bool:
-    """Whether the installed DSL matches the raw runtime-N PTX validation."""
+    """Whether the raw runtime-N PTX is validated on the installed DSL."""
 
     installed = _installed_cute_dsl_version().version
-    if installed is None:
-        return False
-    return installed == CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION
+    return installed in CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS
 
 
 @lru_cache(maxsize=1)
 def warn_tcgen05_runtime_n_ptx_fallback() -> None:
-    """Warn once when a grouped worklist needs the newer-DSL fallback.
+    """Warn once when a grouped worklist needs the fallback of a DSL release
+    that the raw PTX was not validated on.
 
     This is intentionally separate from the side-effect-free compatibility
     probe. Callers invoke the warning only after proving a grouped N,M worklist
@@ -128,20 +131,18 @@ def warn_tcgen05_runtime_n_ptx_fallback() -> None:
     """
 
     installed = _installed_cute_dsl_version().version
-    if installed is None:
+    if installed is None or tcgen05_runtime_n_ptx_compatible():
         return
-    if installed > CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION:
-        log.warning(
-            "Installed nvidia-cutlass-dsl %s is newer than the exact %s version "
-            "validated for grouped tcgen05 runtime-N PTX. Grouped runtime-N "
-            "compiler seeds and promoted defaults are disabled; explicit "
-            "runtime-direct worklist configs fall back to typed static-width "
-            "MMA, including for ragged source-M tails. Use %s for the validated "
-            "narrow runtime-N path.",
-            installed,
-            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION,
-            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION,
-        )
+    log.warning(
+        "Installed nvidia-cutlass-dsl %s is not a release validated for grouped "
+        "tcgen05 runtime-N PTX (%s). Grouped runtime-N compiler seeds and "
+        "promoted defaults are disabled; explicit runtime-direct worklist "
+        "configs fall back to typed static-width MMA, including for ragged "
+        "source-M tails. Use %s for the validated narrow runtime-N path.",
+        installed,
+        CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES,
+        CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES,
+    )
 
 
 @lru_cache(maxsize=1)

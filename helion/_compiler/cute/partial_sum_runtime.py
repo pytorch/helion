@@ -127,7 +127,12 @@ def _cute_partial_sum_helper(
         # The arrivals count below the marks: the caller admits no launch of
         # ``1 << 24`` CTAs or more.
         mask = gave_up - one
-        taken = cute.arch.atomic_add(ticket.iterator, one, sem="acq_rel", scope="gpu")
+        taken = cute.arch.atomic_add(
+            ticket.iterator,  # pyrefly: ignore[bad-argument-type]
+            one,
+            sem="acq_rel",
+            scope="gpu",
+        )
         arrived = (taken & mask) + one
         index = arrived - one - (ctas - count)
         first = cutlass.Int32(-1)
@@ -151,7 +156,10 @@ def _cute_partial_sum_helper(
                 while (arrived < ctas) and (waited < limit):
                     arrived = (
                         cute.arch.atomic_add(
-                            ticket.iterator, zero, sem="acquire", scope="gpu"
+                            ticket.iterator,  # pyrefly: ignore[bad-argument-type]
+                            zero,
+                            sem="acquire",
+                            scope="gpu",
                         )
                         & mask
                     )
@@ -161,7 +169,10 @@ def _cute_partial_sum_helper(
                     # reads the mark, unless this answer shows it arrived.
                     arrived = (
                         cute.arch.atomic_add(
-                            ticket.iterator, gave_up, sem="acq_rel", scope="gpu"
+                            ticket.iterator,  # pyrefly: ignore[bad-argument-type]
+                            gave_up,
+                            sem="acq_rel",
+                            scope="gpu",
                         )
                         & mask
                     )

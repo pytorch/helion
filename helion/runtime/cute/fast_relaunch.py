@@ -1129,8 +1129,9 @@ class PackedLaunch:
     kernel, which would otherwise clobber the cached scalar slots.
 
     So is the cell that the entry writes the launch's CUDA status into
-    (``cuda_result``).  The executor has one cell for every thread, and the
-    relaunch reads the status after the entry has returned: a launch of the
+    (``cuda_result``).  In CuTe DSL 4.8.1 the executor has one cell for every
+    thread (4.9.0 has a cell per launching thread), and the relaunch reads
+    the status after the entry has returned: a launch of the
     same executor on another thread, which the relaunch's lock does not
     hold back when it goes through ``run_compiled_program``, could write
     its own status in between, and a failed launch would read as a
@@ -1162,8 +1163,9 @@ def packed_launch(executor: object, exe_args: list[object]) -> object | None:
         ctypes.memmove(packed_args, source, ctypes.sizeof(ctypes.c_void_p) * total)
         cuda_result = executor.cuda_result
         if cuda_result is not None:
-            # The executor packs the address of its one status cell behind
-            # the arguments; the copy points that slot at a cell of its own.
+            # The executor packs the address of its status cell (the calling
+            # thread's, from CuTe DSL 4.9.0) behind the arguments; the copy
+            # points that slot at a cell of its own.
             slot = len(exe_args)
             if packed_args[slot] != ctypes.addressof(cuda_result):
                 log.debug("CuTe direct C-API launch unavailable: no status slot")
