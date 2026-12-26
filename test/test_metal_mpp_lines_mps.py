@@ -66,7 +66,7 @@ def _lines(msl: str) -> bool:
 _M5 = (
     sys.platform == "darwin"
     and torch.backends.mps.is_available()
-    and (coop_layout.gpu_family() == "M5")
+    and (coop_layout.gpu_family() in ("M5", "M6"))
 )
 
 

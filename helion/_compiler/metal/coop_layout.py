@@ -772,6 +772,7 @@ FAST_HALF_FAMILIES = {
     "M3": False,
     "M4": False,
     "M5": True,
+    "M6": True,
 }
 
 
@@ -787,7 +788,7 @@ def gpu_family() -> str | None:
 def fast_half_inputs() -> bool:
     """Whether this process's Metal GPU runs ``matmul2d`` on half inputs
     over twice as fast as on float (:data:`FAST_HALF_FAMILIES`), on macOS
-    26.2 or newer, which MLX requires for its kernels on the M5's neural
+    26.2 or newer, which MLX requires for its kernels on the GPUs' neural
     accelerators."""
     family = gpu_family()
     return (

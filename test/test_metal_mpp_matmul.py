@@ -8782,7 +8782,7 @@ class TestMppLaneJamRejects(_MppCase):
                 None,
                 "lane reduction beside a statement the split cannot schedule",
             )
-        if coop_layout.gpu_family() == "M5":
+        if coop_layout.gpu_family() in ("M5", "M6"):
             out, _, _ = _run(row_sum, (self.x, y), None)
             _close(out, (_d(self.x) @ _d(y)).sum(-1))
 
@@ -11229,13 +11229,18 @@ class TestMppInt8(_MppCase):
         self._exact(out, x.cpu().double() @ nibbles.double())
 
     def test_fragment_config(self) -> None:
-        """Fragments refuse int8 operands, so under a fragment config the
-        kernel's hl.dot calls keep the scalar contraction."""
+        """8x8 fragments refuse int8 operands, so under a fragment config the
+        kernel's hl.dot calls keep the scalar contraction; a GPU with neural
+        accelerators runs them on the 16x16 atom.  Both are exact."""
         x, y = self.x, self.y
         config = helion.Config(block_sizes=[32, 16, 32], metal_matmul="fragment")
-        out, code, _ = _run(i8_int_acc, (x, y), config)
-        self.assertIn("dot_product", code)
-        self.assertNotIn("_helion_mpp_run(", code)
+        out, code, msl = _run(i8_int_acc, (x, y), config)
+        if fast_half_inputs():
+            self.assertNotIn("dot_product", code)
+            self.assertIn("_nax_op.run(", msl)
+        else:
+            self.assertIn("dot_product", code)
+            self.assertNotIn("_helion_mpp_run(", code)
         self._exact(out, _mm(x, y))
 
 

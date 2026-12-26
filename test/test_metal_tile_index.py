@@ -269,7 +269,7 @@ class TestMetalTileIndex(unittest.TestCase):
         ops moves into its K loop, and runs too.  It used to fail in codegen
         of the subscripted index (InductorLoweringError)."""
         q, k, v = _inputs((33, 64), (161, 64), (161, 64), dtype=torch.float32)
-        if coop_layout.gpu_family() == "M5":
+        if coop_layout.gpu_family() in ("M5", "M6"):
             torch.testing.assert_close(
                 _run(causal_mm_attention, [q, k, v], None),
                 _attention_reference(q, k, v),
