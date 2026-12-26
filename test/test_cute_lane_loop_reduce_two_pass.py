@@ -28,7 +28,16 @@ from helion._testing import code_and_output
 from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipUnlessCuteAvailable
+from helion._testing.lane_stash_kernels import halved_row_sums
 from helion._testing.lane_stash_kernels import online_softmax_stats
+from helion._testing.lane_stash_kernels import row_sums_around_a_loop
+from helion._testing.lane_stash_kernels import row_sums_around_a_stored_loop
+from helion._testing.lane_stash_kernels import row_sums_plus_elements
+from helion._testing.lane_stash_kernels import running_product
+from helion._testing.lane_stash_kernels import scaled_first_half
+from helion._testing.lane_stash_kernels import two_products_and_row_sums
+from helion._testing.lane_stash_kernels import weighted_row_sums_in_place
+from helion._testing.lane_stash_kernels import whole_products
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -991,3 +1000,93 @@ def test_the_sum_pass_reusing_the_max_passs_loads_is_bitwise_neutral() -> None:
     for stashed, reloaded in zip(*results, strict=True):
         assert torch.equal(stashed, reloaded)
     torch.testing.assert_close(results[0][0], x.float().amax(-1), rtol=0, atol=0)
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "fn",
+    [scaled_first_half, running_product, whole_products, two_products_and_row_sums],
+)
+def test_reduced_products_count_every_loop_of_the_first_sweep(fn: Callable) -> None:
+    """The products run in the first sweep over the lanes, and the reduction reads
+    what each of their loops left.  A sum used ahead of the second loop counted as
+    zero, one that both loops add to and one converted before its reduction failed
+    to compile, and a product left in shared memory came from another buffer."""
+
+    def whole(*shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        # Small integers: every sum is exact in fp32.
+        return torch.randint(-4, 5, shape, device=DEVICE).to(dtype)
+
+    torch.manual_seed(0)
+    if fn is two_products_and_row_sums:
+        args = tuple(whole(64, 64, dtype=torch.float32) for _ in range(3))
+        config = helion.Config(block_sizes=[64, 64, 32, 32], num_threads=[0, 0, 0, 2])
+        x, y, z = (arg.double() for arg in args)
+        expected = (x @ y / 2 + x @ z).sum(1, keepdim=True) - x @ y / 2
+    else:
+        args = (whole(64, 256), whole(256, 32))
+        config = helion.Config(block_sizes=[16] * (2 if fn is whole_products else 3))
+        a, b = (arg.double() for arg in args)
+        first, product = a[:, :128] @ b[:128], a @ b
+        if fn is whole_products:
+            args = (*args, whole(64, 32, dtype=torch.float32))
+            product = product + args[2]
+        expected = {
+            scaled_first_half: (product - first / 2).sum(-1),
+            running_product: (product + first / 2).sum(-1),
+            whole_products: (product.sum(-1), product.amax(-1)),
+        }[fn]
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True, config=config)
+    assert re.search(r"_lane_stash_\d+_", kernel.bind(args).to_code(config))
+    torch.testing.assert_close(
+        kernel(*args), expected, rtol=0, atol=0, check_dtype=False
+    )
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "fn",
+    [
+        halved_row_sums,
+        row_sums_plus_elements,
+        row_sums_around_a_loop,
+        weighted_row_sums_in_place,
+        row_sums_around_a_stored_loop,
+    ],
+)
+def test_lanes_do_not_see_the_updates_of_a_reduction(fn: Callable) -> None:
+    """A reduction runs once for all lanes, what updates its result for each of
+    them: the updates of one lane reached the next.  A value that a loop updates
+    between two reductions was reduced twice as the loop left it, and an input
+    updated in place was loaded again behind its store."""
+    torch.manual_seed(0)
+    # Small integers: every sum is exact in fp32.
+    x, y = (torch.randint(-4, 5, (64, 64), device=DEVICE).float() for _ in range(2))
+    args, wide = (x,), x.double()
+    weighted, left = wide * wide.sum(0), wide
+    config = helion.Config(block_sizes=[64, 64], num_threads=[8, 8])
+    if fn is halved_row_sums:
+        args, product = (x, y), wide @ y.double()
+        config = helion.Config(block_sizes=[64, 64, 32], num_threads=[8, 8, 2])
+        expected = product - product.sum(-1, keepdim=True) / 4 - 1.5
+    elif fn is row_sums_plus_elements:
+        args, expected = (x, 3), wide.sum(-1, keepdim=True) + 3 * wide
+    elif fn is row_sums_around_a_loop:
+        state = wide / 4 + 1.5
+        expected = state + (wide - state).sum(-1, keepdim=True)
+    else:
+        # The column sums take a thread for each row.
+        config = helion.Config(block_sizes=[64, 64], num_threads=[64, 8])
+        left = wide + 1
+        if fn is row_sums_around_a_stored_loop:
+            left = weighted / 4 + 1.5
+            weighted = weighted + left
+        expected = wide - weighted.sum(-1, keepdim=True)
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True, config=config)
+    assert "_lane_acc" in kernel.bind(args).to_code(config)
+    torch.testing.assert_close(
+        kernel(*args), expected, rtol=0, atol=0, check_dtype=False
+    )
+    assert torch.equal(x.double(), left)
