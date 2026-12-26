@@ -4953,6 +4953,21 @@ class CompileEnvironment:
         self._foreign_symint_cache[cache_key] = result
         return result
 
+    def add_mirrored_symbols(self, remap: dict[sympy.Basic, object]) -> None:
+        # A sliced input can expose s - 1 but not s itself. Recover the
+        # individual symbols mirrored by _maybe_recreate_symint.
+        for size in tuple(remap.values()):
+            if not isinstance(size, torch.SymInt) or size.node.expr.is_Symbol:
+                continue
+            outer = size.node.shape_env
+            assert outer is not None
+            for symbol in _symint_free_symbols(size):
+                mirror = self._foreign_symint_cache.get((id(outer), symbol))
+                if isinstance(mirror, torch.SymInt) and mirror.node.expr not in remap:
+                    remap[mirror.node.expr] = outer.create_symintnode(
+                        symbol, hint=int(shape_env_var_hints(outer)[symbol])
+                    )
+
     def _to_fake_tensor(self, tensor: torch.Tensor, source: Source) -> torch.Tensor:
         assert CompileEnvironment.current() is self
         assert not self.fake_mode.is_our_fake(tensor)

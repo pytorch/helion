@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import Tensor
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config as inductor_config
 from torch._inductor.codecache import FxGraphCache
 from torch._inductor.codecache import PyCodeCache
@@ -3453,6 +3454,56 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                         dynamic=dynamic,
                         allow_torch_compile_fusion=allow_torch_compile_fusion,
                     )
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_dynamic_shapes_compound_output_exprs(self):
+        """Compound sizes, strides and scalar results must stay symbolic."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def resize(
+            x: torch.Tensor,
+        ) -> tuple[torch.Tensor, int, float, int, int, int, int]:
+            b, m, n = x.shape
+            out = x.new_empty((b, m // 2, 2 * n))
+            for k, i, j in hl.tile(out.shape):
+                out[k, i, j] = x[k, i, j.index % n]
+            return (
+                out,
+                (b - n) % 3 + 1,
+                round(b / 3, 1),
+                round(n / 3),
+                math.floor(n / 3),
+                math.ceil(n / 3),
+                math.trunc(-n / 3),
+            )
+
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("inductor")
+        with fresh_cache():
+            fn = torch.compile(
+                lambda x: resize(x[:, 1:, :] * 2),
+                backend=counter,
+                fullgraph=True,
+                dynamic=True,
+            )
+            for b, m, n in ((3, 7, 13), (5, 9, 17)):
+                x = torch.randn((b, m + 1, n), device=DEVICE)
+                rows = x[:, 1 : 1 + m // 2, :] * 2
+                expected = torch.cat([rows, rows], dim=-1)
+                torch.testing.assert_close(
+                    fn(x),
+                    (
+                        expected,
+                        (b - n) % 3 + 1,
+                        round(b / 3, 1),
+                        round(n / 3),
+                        n // 3,
+                        (n + 2) // 3,
+                        -(n // 3),
+                    ),
+                    check_stride=True,
+                )
+        self.assertEqual(counter.frame_count, 1)
 
     @skipIfTileIR("torch.compile missing kernel metadata on tileir")
     def test_dynamic_shapes_specialize(self):
