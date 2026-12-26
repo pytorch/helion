@@ -133,6 +133,29 @@ def _unaligned_a_gemm_into_out(
 
 
 class TestCuteTcgen05TmaShiftedCPU(unittest.TestCase):
+    def test_shifted_single_k_tile_uses_two_b_coordinates(self) -> None:
+        with mock_cuda_unavailable(), cpu_target():
+            a = torch.empty((256, 72), dtype=torch.bfloat16)[:, 1:65]
+            b = torch.empty((64, 168), dtype=a.dtype)[:, :128]
+            bound = cpu_bind(_unaligned_a_gemm, (a, b))
+            code = bound.to_code(bound.config_spec.default_config())
+            self.assertIn("cute.make_layout((tma_tensor_b.shape[0], 65)", code)
+            self.assertIn(
+                "cute.domain_offset((0, cutlass.Int32(-1)), tcgen05_tma_b_coords)",
+                code,
+            )
+            # Contiguous rows of 125 start at every offset within a packet.
+            # Groups of rows shift by 0 to 7, and 125 + 7 needs two tiles.
+            a = torch.empty((4096, 125), dtype=a.dtype)
+            b = torch.empty((125, 256), dtype=a.dtype)
+            code = cpu_bind(_unaligned_a_gemm, (a, b)).to_code(
+                helion.Config(block_sizes=[128, 128, 128])
+            )
+            self.assertIn("cute.make_layout((tma_tensor_b.shape[0], 132)", code)
+            self.assertIn(
+                "cute.domain_offset((0, -tcgen05_ts_dsh), tcgen05_tma_b_coords)", code
+            )
+
     def test_tma_shifted_codegen_and_declines(self) -> None:
         bf = torch.bfloat16
         with mock_cuda_unavailable(), cpu_target():
@@ -401,6 +424,31 @@ class TestCuteTcgen05TmaShiftedGPU(unittest.TestCase):
         out_clc = bk_clc.compile_config(clc_seeds[0])(x_clc, w_clc)
         ref_clc = (x_clc.float() @ w_clc.float()).to(torch.bfloat16)
         torch.testing.assert_close(out_clc, ref_clc, atol=5e-2, rtol=2e-2)
+
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_shifted_single_k_tile_keeps_the_last_term(self) -> None:
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 requires SM100")
+        for dtype, shift in ((torch.bfloat16, 1), (torch.float16, 7)):
+            a = torch.zeros((256, 72), dtype=dtype, device=DEVICE)[
+                :, shift : shift + 64
+            ]
+            b = torch.zeros((64, 168), dtype=dtype, device=DEVICE)[:, :128]
+            a[:, -1] = 1
+            b[-1, :] = 1
+            bound = _unaligned_a_gemm.bind((a, b))
+            cfg = bound.config_spec.default_config()
+            self.assertEqual(cfg["block_sizes"][2], 64)
+            out = bound.compile_config(cfg)(a, b)
+            torch.testing.assert_close(out, a @ b, rtol=0, atol=0)
+        a = torch.zeros((4096, 125), dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros((125, 256), dtype=a.dtype, device=DEVICE)
+        a[:, -1] = 1
+        b[-1, :] = 1
+        cfg = helion.Config(block_sizes=[128, 128, 128])
+        out = _unaligned_a_gemm.bind((a, b)).compile_config(cfg)(a, b)
+        torch.testing.assert_close(out, a @ b, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

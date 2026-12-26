@@ -36364,6 +36364,19 @@ def _emit_mma_pipeline(
                     "ast.expr",
                     expr_from_string(f"cutlass.Int32({plan.k_total_size})"),
                 )
+                # K=BK and a shifted origin need two B coordinates. A single
+                # tile makes CuTe drop the K-tile stride, so both copies would
+                # start at -shift and omit the last K term. Extend only the
+                # coordinate tensor. The TensorMap still clips at the real K.
+                if ts.k_extent <= plan.bk < plan.k_total_size:
+                    b_coords = df.new_var("tcgen05_tma_b_coords")
+                    emitted.per_tile_stmt(
+                        f"{b_coords} = cute.make_tensor({gmem_b_tma_tensor}.iterator, "
+                        f"cute.make_layout(({gmem_b_tma_tensor}.shape[0], {ts.k_extent + ts.max_shift}), "
+                        f"stride={gmem_b_tma_tensor}.layout.stride))",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
+                    gmem_b_tma_tensor = b_coords
                 if ts.row_group == 1:
                     tma_b_sh = df.new_var("tcgen05_tma_b_shifted")
                     emitted.per_tile_stmt(
