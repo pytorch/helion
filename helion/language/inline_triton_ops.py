@@ -98,13 +98,34 @@ def triton_kernel(
     Define (once) and call a @triton.jit function from Helion device code.
 
     Args:
-        triton_source_or_fn: Source for a single @triton.jit function definition,
-            or a Python function object defining a @triton.jit kernel.
+        triton_source_or_fn: A Triton JIT function, its name in the kernel's
+            module, a plain Python function without closure variables, or
+            source code. The first function in the source is the entry.
+            Its imports, constants and helpers are private to that source.
+            Use absolute imports with explicit names.
         args: Positional or keyword placeholders that will be substituted via
             name resolution of Helion variables.
         output_like: Example tensor(s) describing the expected outputs for shape/dtype checks.
     """
     raise exc.NotInsideKernel
+
+
+@_decorators.prepare_args(triton_kernel)
+def _(source: object, args: object, output_like: object) -> tuple[object, ...]:
+    # FX cannot put a Python function in a node's arguments. Turn it into
+    # source before creating the proxy, as binding does for a JITFunction.
+    if inspect.isfunction(source):
+        from triton import JITFunction
+
+        from .._compiler.triton.inline_triton_ops import jit_source
+
+        fn = inspect.unwrap(source)
+        if not inspect.isfunction(fn) or fn.__closure__ or fn.__name__ == "<lambda>":
+            raise exc.InvalidAPIUsage(
+                "triton_kernel needs a named function without captured variables"
+            )
+        source = jit_source(JITFunction(fn))
+    return source, args, output_like
 
 
 @_decorators.register_fake(triton_kernel)

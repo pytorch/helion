@@ -67,6 +67,9 @@ def binding_names(node: ast.AST) -> set[str]:
     return result
 
 
+# The factory runs with an independent globals dictionary. Module-level
+# rewrites such as Inductor placeholder substitution must skip its body.
+HELION_PRIVATE_GLOBALS_ATTR = "_helion_private_globals"
 HELION_LANE_LOOP_VAR_ATTR = "_helion_lane_loop_var"
 # On a CuTe atomic call: the lane variables of the synthetic lane loops along
 # whose tile axes the atomic is uniform (``cute/atomic_ops.py``); the lane-loop

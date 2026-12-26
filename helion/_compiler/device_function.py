@@ -598,6 +598,7 @@ class DeviceFunction:
         self.pid: ProgramIDs | None = None
         self.namespace: _Namespace = _Namespace()
         self._inline_module_names: frozenset[str] | None = None
+        self.inline_triton_sources: set[str] = set()
         self._has_raw_inline = False
         self._raw_inline_names: set[str] = set()
         self._module_helper_markers: dict[str, _ModuleHelperName] = {}

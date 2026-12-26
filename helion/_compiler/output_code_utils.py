@@ -418,9 +418,29 @@ def inlined_module_statements(source: str, name: str) -> list[ast.stmt]:
     closure, which Triton's compiler follows and its CPU interpreter does
     not.)
     """
+    module = ast.parse(
+        f"def _define_{name}():\n"
+        "    pass\n"
+        f"{name} = types.ModuleType({name!r})\n"
+        f"types.FunctionType(_define_{name}.__code__, vars({name}))()\n"
+        f"del _define_{name}\n"
+    )
+    define = module.body[0]
+    assert isinstance(define, ast.FunctionDef)
+    define.body = inlined_module_body(ast.parse(source), name) or define.body
+    ast.fix_missing_locations(module)
+    return module.body
+
+
+def inlined_module_body(module: ast.Module, name: str) -> list[ast.stmt]:
+    """Move a module body into a function run with its own globals.
+
+    Keep the module bindings global even inside the function so Triton's
+    interpreter and native compiler see the same dependencies.
+    """
     statements = [
         _UnannotatedModuleScope().visit(stmt)
-        for stmt in ast.parse(source).body
+        for stmt in module.body
         if not _is_future_import(stmt) and not _is_docstring_expr(stmt)
     ]
     scope = symtable.symtable(
@@ -431,19 +451,7 @@ def inlined_module_statements(source: str, name: str) -> list[ast.stmt]:
         for symbol in scope.get_symbols()
         if symbol.is_assigned() or symbol.is_imported()
     )
-    module = ast.parse(
-        f"def _define_{name}():\n"
-        "    pass\n"
-        f"{name} = types.ModuleType({name!r})\n"
-        f"types.FunctionType(_define_{name}.__code__, vars({name}))()\n"
-        f"del _define_{name}\n"
-    )
-    define = module.body[0]
-    assert isinstance(define, ast.FunctionDef)
-    if statements:
-        define.body = [*([ast.Global(names=names)] if names else []), *statements]
-    ast.fix_missing_locations(module)
-    return module.body
+    return [*([ast.Global(names=names)] if names else []), *statements]
 
 
 class _UnannotatedModuleScope(ast.NodeTransformer):
