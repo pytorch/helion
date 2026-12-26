@@ -46,6 +46,8 @@ from ..state import cute_codegen_state
 from ..tile_ops import cute_masked_block_end
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ...host_function import SymbolOrigin
     from ...inductor_lowering import CodegenState
     from ...tile_strategy import DeviceLoopOrGridState
@@ -198,6 +200,19 @@ def _cute_active_index_var(state: CodegenState, block_id: int) -> str | None:
     if (replica := _cute_rolled_replica(state, block_id)) is not None:
         return replica
     return None
+
+
+def _cute_tile_position_blocks(
+    env: CompileEnvironment, subscript: Sequence[object]
+) -> set[int]:
+    """The blocks that the tile positions of ``subscript`` take: never a slice's
+    (``_cute_resolve_active_slice_block_id``)."""
+    return {
+        block_id
+        for idx in subscript
+        if isinstance(idx, torch.SymInt)
+        if (block_id := env.get_block_id(idx)) is not None
+    }
 
 
 def _cute_resolve_active_slice_block_id(
@@ -606,7 +621,8 @@ class CuteSubscriptResolution:
     block that is not yet seen and has a mask variable" in the mask builder
     and to no block at all in the region builder, and
     ``_cute_resolved_load_mask`` bridges the first two by handing the mask
-    builder a different subscript.  Lift order: the resolver runs the
+    builder a different subscript.  A partial slice is bound by the same
+    function here and in the mask builder.  Lift order: the resolver runs the
     positions in subscript order and lifts ``tile_begin_N`` / ``index_N``
     names as it reaches them; the mask builder of the same access runs
     after it (``AccessSite``), so the numbering in a render is fixed.
@@ -856,15 +872,8 @@ def _cute_resolve_subscript(
         offset_expr = state.device_function.literal_expr(tile_info.offset)
         return f"({begin_var}) + cutlass.Int32({offset_expr}) + ({local_coord})"
 
-    used_block_ids = {
-        block_id
-        for idx in subscript
-        if isinstance(idx, torch.SymInt)
-        if (block_id := env.get_block_id(idx)) is not None
-    }
-    # The blocks the tile positions take: never a slice's (see
-    # ``_cute_resolve_active_slice_block_id``).
-    tile_block_ids = set(used_block_ids)
+    tile_block_ids = _cute_tile_position_blocks(env, subscript)
+    used_block_ids = set(tile_block_ids)
     dims: list[CuteDimResolution] = []
     tensor_dim = 0
 
@@ -1392,6 +1401,7 @@ def _cute_combined_mask(
     include_tensor_index_masks: bool = True,
     for_store: bool = False,
     proven_index_bounds: frozenset[int] = frozenset(),
+    resolved_slices: frozenset[int] = frozenset(),
 ) -> str | None:
     # Destination stores may need an element-owner mask for arbitration.
     # A source/reloaded tile scalar must remain uniform across those lanes.
@@ -1399,6 +1409,8 @@ def _cute_combined_mask(
     # coordinates the caller proved inside their dim on every lane the tile
     # masks admit (``gathered_bounds.proven_gather_positions``): their
     # ``index < size`` term repeats those masks and is left out.
+    # ``resolved_slices`` are those where the caller put the block that
+    # addresses a full slice in its place (``_cute_resolved_store_mask``).
     env = CompileEnvironment.current()
     protected_coordinates = protect_numeric_coordinates(state)
     terms: list[str] = []
@@ -1499,6 +1511,13 @@ def _cute_combined_mask(
         terms.append(state.codegen.lift(extra_mask, dce=True, prefix="mask").id)
 
     seen: set[int] = set()
+    # The blocks of the extent of a slice, partial or in ``resolved_slices``.
+    # The mask of another of them than the slice's own does not stand in for
+    # the bound of an index tensor behind the slice (KNOWN_GAPS.md,
+    # ``index-tensor-out-of-bounds``, has the cases where a tile's mask does).
+    of_slice_extent: set[int] = set()
+    tile_block_ids = _cute_tile_position_blocks(env, subscript)
+    used_block_ids = set(tile_block_ids)
     tensor_dim = 0
     for pos, idx in enumerate(subscript):
         block_id: int | None = None
@@ -1523,6 +1542,8 @@ def _cute_combined_mask(
         )
         if tile_info is not None and tile_info.block_size is not None:
             seen.add(tile_info.block_id)
+            tile_block_ids.add(tile_info.block_id)
+            used_block_ids.add(tile_info.block_id)
             for term in tile_with_offset_mask_terms(
                 tile_info, tensor_dim, check_tensor_bound=not folded_singleton
             ):
@@ -1530,12 +1551,12 @@ def _cute_combined_mask(
                     terms.append(term)
             tensor_dim += 1
             continue
-        if isinstance(idx, CuteDimResolution):
-            # A selected member's source mask uses its resolved address
-            # block even when another tile has the same logical width.
-            block_id = idx.block_id
-        elif isinstance(idx, torch.SymInt):
+        if isinstance(idx, torch.SymInt):
             block_id = env.get_block_id(idx)
+            if pos in resolved_slices and tensor is not None:
+                of_slice_extent.update(
+                    _matching_block_ids(env, tensor.shape[tensor_dim])
+                )
             origin = _maybe_get_symbol_origin(idx)
             if (
                 for_store
@@ -1611,13 +1632,18 @@ def _cute_combined_mask(
             for bid in _matching_block_ids(env, tensor.shape[tensor_dim]):
                 if bid not in seen and mask_var_for_block_id(bid) is not None:
                     block_id = bid
+                    used_block_ids.add(bid)
                     break
         elif isinstance(idx, slice) and idx != slice(None) and tensor is not None:
+            # The axis that supplies the slice's address.  A tile can have the
+            # same extent, and its mask lets the lanes past the slice through.
             slice_size = compute_slice_size(idx, tensor.shape[tensor_dim])
-            for bid in _matching_block_ids(env, slice_size):
-                if bid not in seen and mask_var_for_block_id(bid) is not None:
-                    block_id = bid
-                    break
+            block_id = _cute_resolve_active_slice_block_id(
+                state, slice_size, used_block_ids, tile_block_ids=tile_block_ids
+            )
+            of_slice_extent.update(_matching_block_ids(env, slice_size))
+            if block_id is not None:
+                used_block_ids.add(block_id)
         elif isinstance(idx, torch.Tensor):
             added_tensor_index_mask = False
             # A range lowered onto the reduction axis allocated for its length
@@ -1709,7 +1735,7 @@ def _cute_combined_mask(
                             continue
                         mask_var = mask_var_for_block_id(bid)
                         if mask_var is not None:
-                            added_tensor_index_mask = True
+                            added_tensor_index_mask |= bid not in of_slice_extent
                             seen.add(bid)
                             if mask_var not in terms:
                                 terms.append(mask_var)
@@ -1729,7 +1755,7 @@ def _cute_combined_mask(
                         continue
                     mask_var = mask_var_for_block_id(bid)
                     if mask_var is not None:
-                        added_tensor_index_mask = True
+                        added_tensor_index_mask |= bid not in of_slice_extent
                         seen.add(bid)
                         if mask_var not in terms:
                             terms.append(mask_var)

@@ -1282,6 +1282,7 @@ def _cute_atomic_indexed_blocks(
     if any(isinstance(idx, slice) for idx in index):
         from ..utils import compute_slice_size
         from .emitters.memory_access import _cute_resolve_active_slice_block_id
+        from .emitters.memory_access import _cute_tile_position_blocks
 
         target = state.proxy_arg(0)
         assert isinstance(target, torch.Tensor)
@@ -1290,12 +1291,7 @@ def _cute_atomic_indexed_blocks(
         # Match pointer lowering's choice of slice axis, including equal-sized
         # tile dimensions. A slice indexes that axis; it is not a broadcast
         # atomic that should run only on the axis's leader thread.
-        used_block_ids = {
-            block_id
-            for idx in index
-            if isinstance(idx, torch.SymInt)
-            if (block_id := env.get_block_id(idx)) is not None
-        }
+        used_block_ids = _cute_tile_position_blocks(env, index)
         tensor_dim = 0
         for idx in index:
             if idx is None:

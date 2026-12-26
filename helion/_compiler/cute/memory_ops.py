@@ -100,7 +100,6 @@ from .cute_reshape import is_cute_thread_moving_reshape_value
 from .cute_reshape import run_deferred_rebound_checks
 from .cute_reshape import store_rebound_dims
 from .cute_reshape import tcgen05_rebound_store_error
-from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_read
 from .emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
@@ -2222,24 +2221,6 @@ class StackTensorAddress:
         mask_indices = _cute_resolve_full_slices(
             state, tensor_like, subscript, index_exprs, "store" if for_store else "load"
         )
-        # A scalar selector contributes no result axis. Mask a literal
-        # member slice on the axis used in its address, for every consumer.
-        if (
-            not for_store
-            and dev_ptrs.ndim == 0
-            and target_dtype not in CUTLASS_UNSIGNED_DTYPE_NAMES
-        ):
-            for dim in resolution.dims:
-                index = subscript[dim.pos]
-                if (
-                    dim.kind == "partial_slice"
-                    and isinstance(index, slice)
-                    and all(
-                        bound is None or isinstance(bound, int)
-                        for bound in (index.start, index.stop, index.step)
-                    )
-                ):
-                    mask_indices[dim.pos] = dim
         member_mask, mask = _cute_stack_tensor_mask_expr(
             state, tensor_like, dev_ptrs, mask_indices, extra_mask, for_store=for_store
         )
@@ -2504,9 +2485,9 @@ def _cute_member_copy_broadcasts_to_destination(
         destination_indices, (list, tuple)
     ):
         return False
-    # Source literals use the resolved member-load mask. A destination
-    # part still uses the ordinary partial-store mask, so a shape match
-    # alone cannot establish which rows its lanes can write.
+    # A part of a destination keeps the copy at the store
+    # (``_codegen_cute_store_stack_load``), which writes the loaded value at
+    # the part's own coordinates under the masks of their axes.
     if any(
         isinstance(index, slice) and index != slice(None)
         for index in destination_indices
@@ -2720,8 +2701,8 @@ def _codegen_cute_store_stack_load(
         if member_mask is not None:
             member_value = f"{target_dtype}({member_value}) if {member_mask} else {target_dtype}(0)"
         store_expr = _cute_scalar_store_expr(tensor_name, target_indices, member_value)
-        mask_expr = _cute_combined_mask(
-            state, [*subscript], extra_mask, tensor=tensor, for_store=True
+        mask_expr = _cute_resolved_store_mask(
+            state, tensor, subscript, target_indices, extra_mask
         )
         if mask_expr is None:
             body = f"    {store_expr}"
@@ -2878,8 +2859,8 @@ def _codegen_cute_store_stack_load(
         _cute_scalar_store_expr(tensor_name, rewritten_index_exprs, "{value}"),
         value=value,
     )
-    mask_expr = _cute_combined_mask(
-        state, [*subscript], extra_mask, tensor=tensor, for_store=True
+    mask_expr = _cute_resolved_store_mask(
+        state, tensor, subscript, rewritten_index_exprs, extra_mask
     )
     return _cute_guarded_store(state, store_expr, mask_expr)
 
@@ -3632,12 +3613,8 @@ def _codegen_cute_store_loaded_index_trailing_slices(
         None,
         tensor=source_tensor,
     )
-    target_mask = _cute_combined_mask(
-        state,
-        prefix_subscript,
-        extra_mask,
-        tensor=tensor,
-        for_store=True,
+    target_mask = _cute_resolved_store_mask(
+        state, tensor, prefix_subscript, target_prefix, extra_mask
     )
     masks = [mask for mask in (source_mask, target_mask) if mask is not None]
     mask_expr = " and ".join(f"({mask})" for mask in masks) if masks else None
@@ -4500,8 +4477,8 @@ def _codegen_cute_store_expand_broadcast_tile(
         slice(None) if pos == broadcast_dim else idx
         for pos, idx in enumerate(subscript)
     ]
-    mask_expr = _cute_combined_mask(
-        state, base_subscript, extra_mask, tensor=tensor, for_store=True
+    mask_expr = _cute_resolved_store_mask(
+        state, tensor, base_subscript, index_exprs, extra_mask
     )
     dim_size = _cute_tensor_dim_size_expr(state, tensor, broadcast_dim)
     lane_bound = f"({broadcast_coord}) < {dim_size}"
@@ -9962,6 +9939,37 @@ def _cute_resolve_full_slices(
                 mask_subscript[pos] = env.block_sizes[candidates[0]].var
         tensor_dim += 1
     return mask_subscript
+
+
+def _cute_resolved_store_mask(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    index_exprs: Sequence[str],
+    extra_mask: ast.AST | None,
+) -> str | None:
+    """Mask full slices with the axis that supplies their address, and keep the
+    bound of an index tensor behind them.
+
+    For the stores that made their masks of the subscript as written, where a
+    full slice took the mask of the first block of its extent.  Where that was
+    the tile of an index tensor, the tensor's bound stood beside it.
+    """
+    resolved = _cute_resolve_full_slices(state, tensor, subscript, index_exprs, "store")
+    return _cute_combined_mask(
+        state,
+        resolved,
+        extra_mask,
+        tensor=tensor,
+        for_store=True,
+        resolved_slices=frozenset(
+            pos
+            for pos, (written, index) in enumerate(
+                zip(subscript, resolved, strict=True)
+            )
+            if index is not written
+        ),
+    )
 
 
 def _cute_resolved_load_mask(

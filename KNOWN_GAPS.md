@@ -10319,8 +10319,14 @@ these labelled lines.
   pointer-table copy retains the selected offset and member bound at the
   source. A matching store with independent table lanes writes the original
   loaded value. A protected unmasked vector read of a singleton input,
-  member or ordinary tensor, broadcasts its only element. Outside
-  these cases a partial-tile mask can still omit the live index bound. A
+  member or ordinary tensor, broadcasts its only element. An index tensor
+  behind a slice keeps its bound beside the mask of a tile of the slice's
+  extent, unless it also runs along a masked tile of another extent. The
+  slice is one of part of a dim, or a full one in a pointer table's copy or
+  in a store repeated across a tile's block. (The copy of the rows that an
+  index gathers has no bound for the index tensors of its destination.)
+  Outside these cases a partial-tile mask can still omit the live index
+  bound. A
   kernel with a store through a stack tensor under an `extra_mask`, which
   compiles only since CuTe takes `hl.store` on a stack tensor, takes a
   vector index at that store and at a load in one form only, in which no
@@ -15106,8 +15112,7 @@ these labelled lines.
 ## cute-store-exchange-takes-unequal-extents
 
 - Area: CuTe store exchanges whose logical full-slice sizes depend on
-  runtime inputs or whose render omits dispatch guards. A literal partial
-  slice can also share its extent with a different launch axis.
+  runtime inputs or whose render omits dispatch guards.
 - What is wrong: a three-row source and a four-row destination can both
   launch four lanes. The unguarded code exchanges values using that padded
   width, although PyTorch refuses the assignment. For example:
@@ -15126,22 +15131,10 @@ these labelled lines.
   logical sizes and raise `ShapeMismatch` for this assignment. Rendering
   a 1×3 pointer table into four rows without dispatch guards still emits
   the exchange.
-
-  On main at `112115f4c`, the literal store `out[1:4, col] = x[:, col]`
-  can use a three-column tile's mask for a separate three-row slice.
-  The fourth row lane writes a sentinel. A reduction over
-  `x[1:4, col]` can similarly include the fourth row. This includes
-  otherwise valid shapes with a backed source and destination. The
-  literal partial slice of a scalar-selected source with a type-preserving
-  pointer load now uses its own row axis, for stores and arithmetic. Ordinary
-  literal partial-slice loads and stores retain the earlier mask selection.
 - Since: reproduced on `6972d8c3b`, before the pointer-table changes.
 - Why deferred: validating independently supplied symbolic sizes requires
   comparing them in the launch path or establishing a binding guard.
   Equal sizes at one trace do not cover every call to a dynamic kernel.
-  Applying the address-axis mask to every literal partial slice changes
-  ordinary loads, stores and reductions. The independent fix in #5164
-  is covered by its own CPU and device tests.
 - Pinned by: `test_static_logical_extents_must_match_before_a_store_exchange`
   in `test/test_cute_second_reads.py` covers the guarded refusal and the
   remaining unguarded code.
@@ -15320,12 +15313,11 @@ these labelled lines.
   or broadcast. A configured one-element tile is safe on repeated axes.
   An exchange refuses a read that separates coordinates its writer
   used together, including a load-mask exchange. Independent full-slice
-  slots remain valid. A type-preserving scalar-selected load guards its
-  literal source rows independently of its consumers. A direct copy uses the destination coordinates.
+  slots remain valid. A load and a store of part of a dim guard their rows
+  by the axis that addresses them. A direct copy uses the destination coordinates.
   The row and broadcast checks cover scalar selections with static
   member coordinates. Destination parts and tensor-valued indices
-  keep their prior copy route. A nominally complete source cannot prove
-  which lanes of a partial destination may be stored. Device-dependent
+  keep their prior copy route. Device-dependent
   clipped source dimensions also use the prior lowering. On a five-element member with values 201
   through 205, copying `member[4*i:4*i+4]` to `out[i, :]` for two
   rows should repeat 205 in every column of the second row. On main,
