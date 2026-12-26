@@ -151,9 +151,9 @@ def _simple_kernel() -> object:
 
 
 def test_rolled_slice_copy_leaves_the_other_slices_lane_loop() -> None:
-    # The study-winning config: ``x``'s 512-wide slice is a rolled reduction
-    # (4 threads, chunk 256) and ``y``'s 768-wide slice a persistent one
-    # (32 threads x 32 synthetic lanes).
+    # A study's winning config, but for packets of ``y``: ``x``'s 512-wide slice is a
+    # rolled reduction (4 threads, chunk 256) and ``y``'s 768-wide slice a
+    # persistent one (32 threads x 32 synthetic lanes).
     args = (torch.empty((2048, 512)), torch.empty((2048, 768)))
     code = _generate(
         _simple_kernel(),
@@ -161,7 +161,7 @@ def test_rolled_slice_copy_leaves_the_other_slices_lane_loop() -> None:
         block_sizes=[1],
         num_threads=[0, 4, 32],
         reduction_loops=[256],
-        cute_vector_widths=[4, 2, 8],
+        cute_vector_widths=[4, 1, 8],
         cute_lane_layouts=["blocked", "blocked", "blocked"],
     )
     function = _kernel_function(code)
@@ -3511,6 +3511,64 @@ def _carry_previous_column(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_around(x: torch.Tensor) -> torch.Tensor:
+    # The first tile's carry has the index -1: the last column.
+    m, n = x.shape
+    for tile0 in hl.tile(m):
+        for tile1 in hl.tile(n):
+            carry = x[tile0, tile1.begin - 1]
+            x[tile0, tile1] = x[tile0, tile1] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_around_by_the_end(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    for tile0 in hl.tile(m):
+        for tile1 in hl.tile(n):
+            carry = x[tile0, tile1.end - tile1.block_size - 1]
+            x[tile0, tile1] = x[tile0, tile1] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_down_the_planes(
+    x: torch.Tensor, first: hl.constexpr, end: hl.constexpr, step: hl.constexpr
+) -> torch.Tensor:
+    for rows, columns in hl.tile([x.size(0), x.size(2)]):
+        for plane in hl.grid(first, end, step):
+            carry = x[rows, plane, 63]
+            x[rows, plane, columns] = x[rows, plane, columns] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_by_a_step(
+    x: torch.Tensor, first: hl.constexpr, end: hl.constexpr, step: int
+) -> torch.Tensor:
+    # The step is known when the kernel runs, and its sign too.
+    for rows, columns in hl.tile([x.size(0), x.size(2)]):
+        for plane in hl.grid(first, end, step):
+            carry = x[rows, plane, 63]
+            x[rows, plane, columns] = x[rows, plane, columns] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_down_to_a_tile_end(
+    x: torch.Tensor, first: hl.constexpr, end: hl.constexpr, step: hl.constexpr
+) -> torch.Tensor:
+    # The first tile starts at ``end``, below zero, and the planes of its
+    # iteration go down past zero too.
+    for rows, columns in hl.tile([x.size(0), x.size(2)]):
+        for tile in hl.tile(end, -end, block_size=2):
+            for plane in hl.grid(first, tile.end, step):
+                carry = x[rows, plane, 63]
+                x[rows, plane, columns] = x[rows, plane, columns] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _carry_to_the_next_tile(x: torch.Tensor) -> torch.Tensor:
     # Iteration j reads the first column of tile j (uniform) and stores the
     # columns after it, the first column of tile j + 1 included.
@@ -3669,6 +3727,18 @@ def _update_to_a_data_dependent_end(x: torch.Tensor, end: torch.Tensor) -> torch
     return x
 
 
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _update_behind_a_size(
+    x: torch.Tensor, skipped: torch.Tensor, end: torch.Tensor
+) -> torch.Tensor:
+    # The loop starts at no literal, but not below 0.
+    for tile0 in hl.tile(x.size(0)):
+        for tile1 in hl.tile(skipped.size(0), end[0]):
+            last = x[tile0, tile1.end - 1]
+            x[tile0, tile1] = x[tile0, tile1] + last[:, None]
+    return x
+
+
 # Rows over two threads and a lane loop of two, columns one per thread.
 _DEVICE_LOOP_COLUMNS_CONFIG = {
     "block_sizes": [4, 64],
@@ -3728,6 +3798,58 @@ def test_carry_from_the_previous_tile_closes_the_device_loop_body() -> None:
     (device_loop,) = _loops(function, "tile_offset_1")
     assert len(_barriers(function)) == 1, code
     assert _barrier_positions(device_loop.body) == [len(device_loop.body) - 1], code
+
+
+@pytest.mark.parametrize("kernel", [_carry_around, _carry_around_by_the_end])
+def test_carry_from_the_last_column_is_ahead_of_the_stores(
+    kernel: helion.Kernel,
+) -> None:
+    # A row of one tile stores the column that its carry reads.  Only a loop that
+    # starts above 0 (``_carry_previous_column``) has no such tile.
+    code = _generate(kernel, (torch.empty((8, 64)),), **_DEVICE_LOOP_COLUMNS_CONFIG)
+    (device_loop,) = _loops(_kernel_function(code), "tile_offset_1")
+    first, last = _barrier_positions(device_loop.body)
+    loads = [
+        index
+        for index, statement in enumerate(device_loop.body)
+        if isinstance(statement, ast.Assign) and _accesses(statement.value, "x")
+    ]
+    assert loads[0] < first < last == len(device_loop.body) - 1, code
+
+
+@pytest.mark.parametrize(
+    ("kernel", "planes", "again"),
+    [
+        (_carry_down_the_planes, (1, -1, -1), False),
+        (_carry_down_the_planes, (1, -2, -2), True),
+        (_carry_by_a_step, (1, -2, -2), True),
+        # The planes 1 and -1 of the tile [-4, -2).
+        (_carry_down_to_a_tile_end, (1, -4, -2), True),
+    ],
+)
+def test_a_carry_in_a_plane_from_the_end_closes_the_loop_body(
+    kernel: helion.Kernel, planes: tuple[int, int, int], again: bool
+) -> None:
+    """Planes 1 and 0 are two, and planes 1 and -1 are one."""
+    code = _generate(
+        kernel, (torch.empty((8, 2, 64)), *planes), **_DEVICE_LOOP_COLUMNS_CONFIG
+    )
+    function = _kernel_function(code)
+    device_loops = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.For)
+        and ast.unparse(node.target).startswith("tile_offset")
+    ]
+    # The loop over the planes has no other one in it.
+    (loop,) = (
+        node
+        for node in device_loops
+        if sum(inner in device_loops for inner in ast.walk(node)) == 1
+    )
+    first, *last = _barrier_positions(loop.body)
+    assert first < len(loop.body) - 1, code
+    assert last == ([len(loop.body) - 1] if again else []), code
 
 
 def test_carry_to_the_next_tile_closes_the_device_loop_body() -> None:
@@ -3890,13 +4012,19 @@ def test_gathered_store_conflict_on_a_single_thread_axis_rejects_the_config(
         _generate(kernel, (x, index, torch.empty((8, 256))), **config)
 
 
-def test_data_dependent_tile_end_keeps_one_barrier() -> None:
+@pytest.mark.parametrize(
+    ("kernel", "skipped"),
+    [(_update_to_a_data_dependent_end, ()), (_update_behind_a_size, (torch.empty(8),))],
+)
+def test_data_dependent_tile_end_keeps_one_barrier(
+    kernel: helion.Kernel, skipped: tuple[torch.Tensor, ...]
+) -> None:
     # ``tile.end - 1`` lies in the tile: the read and the per-thread store
     # meet within an iteration (one barrier) but a later iteration's tile
     # lies past this one's (no closing barrier), as for a static end.
     code = _generate(
-        _update_to_a_data_dependent_end,
-        (torch.empty((8, 256)), torch.tensor([200])),
+        kernel,
+        (torch.empty((8, 256)), *skipped, torch.tensor([200])),
         **_DEVICE_LOOP_COLUMNS_CONFIG,
     )
     function = _kernel_function(code)

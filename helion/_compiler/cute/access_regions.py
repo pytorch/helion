@@ -16,18 +16,26 @@ from typing import Protocol
 
 import sympy
 
+from .packet_access import PERSISTENT_BRANCH_VEC_LOAD
+from .packet_access import PERSISTENT_BRANCH_VEC_STORE
+
 # The DSL's own load and store, whose address is their first argument.
 _ARCH_ACCESS_CALLS = ("cute.arch.load", "cute.arch.store")
+# The accesses that become packets later, and where their address is.
+_MARKER_ADDRESSES = {PERSISTENT_BRANCH_VEC_LOAD: 4, PERSISTENT_BRANCH_VEC_STORE: 3}
 
 
 def access_address(call: ast.Call) -> ast.AST | None:
     """The addressed operand of a load or store call.
 
-    The receiver of a pointer's ``.load()`` / ``.store()``; the first
+    The receiver of a pointer's ``.load()`` / ``.store()``; the pointer of a
+    marker that the persistent vectorizer turns into packets; the first
     argument of ``cute.arch.load`` / ``cute.arch.store`` (a vector packet, a
     cache-hinted scalar) and of any other call (a store flush, a load
     helper).  None for a call without arguments.
     """
+    if isinstance(call.func, ast.Name) and call.func.id in _MARKER_ADDRESSES:
+        return call.args[_MARKER_ADDRESSES[call.func.id]]
     if (
         isinstance(call.func, ast.Attribute)
         and call.func.attr in ("load", "store")

@@ -179,7 +179,9 @@ from ..reduction_lanes import fits_row_packets
 from ..reduction_lanes import looped_reduction_lanes
 from ..reduction_lanes import requested_lane_unroll
 from ..reduction_lanes import sequence_tile_holds_warp_lanes
+from ..reduction_lanes import slice_packet_rounds
 from ..reduction_lanes import synthetic_reduction_lanes
+from ..reduction_lanes import takes_slice_packets
 from ..reduction_lanes import tiled_row_threads
 from ..reduction_lanes import unrolled_masked_row_lanes
 from ..reduction_lanes import whole_vector_lanes
@@ -1172,6 +1174,16 @@ def _tile_axes_walk_lanes(
     return False
 
 
+def _threads_left_by_tiles(
+    config_spec: ConfigSpec, config: Mapping[str, object]
+) -> int:
+    """The threads of a CTA that the tile axes of ``config`` leave to a reduction."""
+    others = _thread_count(
+        _tile_axis_threads(config_spec, config, _reduction_axis_block_ids(config_spec))
+    )
+    return cast("int", config_spec.max_reduction_threads) // others
+
+
 def _row_keeps_requested_threads(
     config_spec: ConfigSpec,
     config: Mapping[str, object],
@@ -1213,12 +1225,7 @@ def _row_keeps_requested_threads(
     ):
         return False
     if available is None:
-        others = _thread_count(
-            _tile_axis_threads(
-                config_spec, config, _reduction_axis_block_ids(config_spec)
-            )
-        )
-        available = cast("int", config_spec.max_reduction_threads) // others
+        available = _threads_left_by_tiles(config_spec, config)
     if requested > available:
         return False
     if not config_spec.cute_register_lane_rows and _tile_axes_walk_lanes(
@@ -1333,6 +1340,49 @@ def cute_config_forms_wide_vector_row(
         config_spec.cute_row_itemsizes.get(block_id),
         cast("int", vec),
         config_spec.target_device_capability,
+    )
+
+
+def cute_config_forms_slice_packets(
+    config_spec: ConfigSpec,
+    config: Mapping[str, object],
+    block_id: int,
+    available: int | None = None,
+) -> bool:
+    """Whether ``config`` gives the full slice over ``block_id``, one that packets can
+    move (``takes_slice_packets``), to its explicit ``num_threads`` in packets
+    (``slice_packet_rounds``), and the threads fit those the tile axes leave
+    (``available``; computed when None).  The emitter walks such a slice whole
+    (``_plan_slice_packets``), so it stays persistent past the reduction thread cap,
+    where every other slice is rolled into chunks."""
+    extent = config_spec.cute_static_reduction_extents.get(block_id)
+    if (
+        extent is None
+        or not takes_slice_packets(config_spec, block_id)
+        or block_id not in config_spec.num_threads.valid_block_ids()
+        or block_id not in config_spec.cute_vector_widths.valid_block_ids()
+    ):
+        return False
+    threads = config_spec.num_threads.config_get(
+        cast("list[int]", config.get("num_threads", []) or []), block_id, 0
+    )
+    width = config_spec.cute_vector_widths.config_get(
+        cast("list[int]", config.get("cute_vector_widths", []) or []), block_id, 1
+    )
+    if type(threads) is not int or type(width) is not int:
+        return False
+    if available is None:
+        available = _threads_left_by_tiles(config_spec, config)
+    return (
+        threads <= available
+        and slice_packet_rounds(
+            extent,
+            threads,
+            width,
+            config_spec.cute_row_itemsizes.get(block_id),
+            config_spec.target_device_capability,
+        )
+        is not None
     )
 
 
@@ -5004,12 +5054,18 @@ def _cute_reduction_plans(
         elif (
             not unpadded
             and threads == requested
-            and cute_config_forms_unrolled_masked_row(
-                config_spec, config, block_id, budget // others
+            and (
+                cute_config_forms_unrolled_masked_row(
+                    config_spec, config, block_id, budget // others
+                )
+                or cute_config_forms_slice_packets(
+                    config_spec, config, block_id, budget // others
+                )
             )
         ):
             # Its requested threads hold their lanes in one constexpr loop
-            # (``cute_config_forms_unrolled_masked_row``), vectors at V > 1.
+            # (``cute_config_forms_unrolled_masked_row``), vectors at V > 1,
+            # or the packets of a slice (``cute_config_forms_slice_packets``).
             row_width = vec
         elif (
             not unpadded
@@ -6894,8 +6950,13 @@ def normalize_reduction_threads(
                             # did before that layout
                             # (``BoundKernel.render_rolled_fallback``).
                             wide_persistent_rows
-                            and cute_config_forms_unrolled_masked_row(
-                                config_spec, config, spec.block_id, available
+                            and (
+                                cute_config_forms_unrolled_masked_row(
+                                    config_spec, config, spec.block_id, available
+                                )
+                                or cute_config_forms_slice_packets(
+                                    config_spec, config, spec.block_id, available
+                                )
                             )
                         )
                     ):
@@ -9560,6 +9621,7 @@ class CuteSearchSurface(BackendSearchSurface):
         return config_spec.backend.walks_wide_persistent_reductions and (
             cute_config_forms_unrolled_masked_row(config_spec, config, block_id)
             or cute_config_forms_wide_vector_row(config_spec, config, block_id)
+            or cute_config_forms_slice_packets(config_spec, config, block_id)
         )
 
     def normalize_reduction_threads(

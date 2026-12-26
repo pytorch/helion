@@ -25,6 +25,7 @@ from typing import cast
 import torch
 
 from ..ast_extension import clone_ast
+from ..ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import binding_names
 from ._ast_pass_utils import COMPARISON_CALLS
@@ -102,6 +103,14 @@ def _marker_call(node: ast.AST, name: str, nargs: int) -> ast.Call | None:
     ):
         return node
     return None
+
+
+def _keep_access_regions(scalar: ast.Call, packet: ast.expr) -> None:
+    """Record on ``packet`` the elements that the access ``scalar`` covers in the tile
+    program (``HELION_ACCESS_REGIONS_ATTR``), which hold its lanes."""
+    regions = getattr(scalar, HELION_ACCESS_REGIONS_ATTR, None)
+    if regions is not None:
+        setattr(packet, HELION_ACCESS_REGIONS_ATTR, regions)
 
 
 def _literal(node: ast.AST, typ: type[int | str]) -> int | str | None:
@@ -1876,15 +1885,15 @@ class _BranchLocalPersistentVectorizer:
     @staticmethod
     def _restore_store(marker: ast.Call) -> list[ast.stmt]:
         pointer, value, mask = marker.args[3:]
-        store = ast.Expr(
-            value=ast.Call(
-                func=ast.Attribute(
-                    value=_clone_expr(pointer), attr="store", ctx=ast.Load()
-                ),
-                args=[_clone_expr(value)],
-                keywords=[],
-            )
+        call = ast.Call(
+            func=ast.Attribute(
+                value=_clone_expr(pointer), attr="store", ctx=ast.Load()
+            ),
+            args=[_clone_expr(value)],
+            keywords=[],
         )
+        _keep_access_regions(marker, call)
+        store = ast.Expr(value=call)
         if isinstance(mask, ast.Constant) and mask.value is None:
             return [store]
         return [
@@ -2320,6 +2329,7 @@ class _BranchLocalPersistentVectorizer:
                                     kwargs=policy.load_kwargs,
                                 )
                             vector_load = ast.parse(load_source, mode="eval").body
+                            _keep_access_regions(scalar_load, vector_load)
                             before.append(
                                 ast.Assign(
                                     targets=[ast.Name(id=vec_name, ctx=ast.Store())],
@@ -2474,13 +2484,13 @@ class _BranchLocalPersistentVectorizer:
                                 ),
                                 ctx=ast.Load(),
                             )
-                        flush = ast.Expr(
-                            value=ast.Call(
-                                func=ast.Name(id=store_helper, ctx=ast.Load()),
-                                args=[base, values],
-                                keywords=[],
-                            )
+                        packet_store = ast.Call(
+                            func=ast.Name(id=store_helper, ctx=ast.Load()),
+                            args=[base, values],
+                            keywords=[],
                         )
+                        _keep_access_regions(store_marker, packet_store)
+                        flush = ast.Expr(value=packet_store)
                         after.append(
                             flush
                             if guard is None

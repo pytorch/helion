@@ -62,6 +62,8 @@ from ..variable_origin import TileBeginOrigin
 from .flat_index_partition import is_flat_column_partition
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ...autotuner.block_id_sequence import BlockIdSequence
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
@@ -386,6 +388,25 @@ def read_only_host(
                 return None
         statements.append(expressions)
     return statements
+
+
+def traced_base_test(env: CompileEnvironment) -> Callable[[torch.Tensor], bool]:
+    """A test of whether every launch has a tensor at the residue that the trace has it
+    at: an argument of the wrapper or an allocation of its own, in a wrapper that does
+    no more than read tensors.  Any other wrapper may place its tensors by numbers that
+    a trace with static shapes takes from its stand-ins."""
+    from ..host_function import HostFunction
+
+    only_reads = read_only_host(
+        HostFunction.current(), integer_metadata_calls=True, allow_barrier=True
+    )
+    return lambda tensor: (
+        only_reads is not None
+        and (
+            env.tensor_input_source(tensor) is not None
+            or env.allocation_is_non_overlapping(tensor)
+        )
+    )
 
 
 def _fresh_tensors(
