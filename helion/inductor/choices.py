@@ -64,9 +64,11 @@ from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
 from .codegen.kernel import kept_whole
 from .codegen.kernel import matmul_welford_stage
+from .codegen.kernel import partial_is_result
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
+from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
 from .support import dot_layouts
 from .support import factory_names_rdim
@@ -833,6 +835,20 @@ def holds_reduction_prologue(*groups: BaseSchedulerNode) -> bool:
     nodes = [sn for group in groups for sn in group.get_nodes()]
     pointwise = OrderedSet(sn.get_name() for sn in nodes if not sn.is_reduction())
     return any(sn.is_reduction() and pointwise & sn.ancestors for sn in nodes)
+
+
+def orders_partials(node: BaseSchedulerNode) -> bool:
+    """Whether the wrapper can put the values of `node`'s reductions over x in
+    their places, as the partials of a mix-order pair. PyTorch 2.16 reduces the
+    partials itself, and only gives the result the shape of its buffer
+    (kernel.in_buffer_order())."""
+    return MIX_ORDER_FINISHES or all(
+        isinstance(term.node, ComputedBuffer)
+        and static_layout(term.node)
+        and partial_is_result(term)
+        for term in node.get_nodes()
+        if isinstance(term, SchedulerNode) and term.is_reduction()
+    )
 
 
 def static_layout(node: IRNode) -> bool:
@@ -2912,7 +2928,8 @@ class HelionChoices(InductorChoices):
         device = node1.get_device()
         assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
-        if holds_reduction_prologue(node2 if contiguous is node1 else node1):
+        other = node2 if contiguous is node1 else node1
+        if holds_reduction_prologue(other):
             return False
         xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
         return (
@@ -2920,6 +2937,7 @@ class HelionChoices(InductorChoices):
             and isinstance(rnumel, sympy.Integer)
             and factory_names_rdim(int(rnumel))
             and mix_order_split(int(xnumel), device) is not None
+            and orders_partials(other)
         )
 
     @staticmethod
@@ -2988,7 +3006,7 @@ class HelionChoices(InductorChoices):
             return False
         # FusedMixOrderReductions also asks can_fuse() about extending
         # either side of an existing pair. Apply takes_mix_order_pair()'s
-        # prologue check to the combined non-contiguous side then too.
+        # checks to the combined non-contiguous side then too.
         # Otherwise, adding y = x * x and y.sum(0) to x.sum(1), x.sum(0)
         # makes the wrapper read y before its allocation (UnboundLocalError):
         #     helion_fused_sum_0(..., reinterpret_tensor(buf3, ...), ...)
@@ -3003,7 +3021,7 @@ class HelionChoices(InductorChoices):
                 pair := scheduler.get_fused_node(node1), FusedMixOrderReductions
             )
             and node1 is pair.node2
-            and holds_reduction_prologue(node1, node2)
+            and (holds_reduction_prologue(node1, node2) or not orders_partials(node2))
         ):
             return False
         if HelionChoices.mix_order_reductions(node1, node2):

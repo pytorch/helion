@@ -20,8 +20,10 @@ from torch._inductor.runtime.hints import DeviceProperties
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.fx.experimental.symbolic_shapes import StrictMinMaxConstraint
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._sympy.symbol import SymT
+from torch.utils._sympy.value_ranges import ValueRanges
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -217,11 +219,19 @@ def cuda_tensor(
         return torch.empty(*shape, dtype=dtype, device="cuda")
 
 
-def symbolic_size(hint: int) -> tuple[FakeTensorMode, int | torch.SymInt]:
-    """A dynamic size, whose example is `hint`, and the fake mode of its shape
-    environment, for the tensors of a graph compiled with it."""
+def symbolic_size(
+    hint: int, bounds: tuple[int, int] | None = None
+) -> tuple[FakeTensorMode, int | torch.SymInt]:
+    """A dynamic size, whose example is `hint` and which lies in `bounds`, and
+    the fake mode of its shape environment, for the tensors of a graph compiled
+    with it."""
     shape_env = ShapeEnv()
-    symbol = shape_env.create_symbol(hint, ConstantSource("s0"), DimDynamic.DYNAMIC)
+    symbol = shape_env.create_symbol(
+        hint,
+        ConstantSource("s0"),
+        DimDynamic.DYNAMIC,
+        bounds and StrictMinMaxConstraint(vr=ValueRanges(*bounds), warn_only=False),
+    )
     mode = FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True)
     return mode, shape_env.create_symintnode(symbol, hint=hint)
 
