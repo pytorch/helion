@@ -57,6 +57,8 @@ from .fragment_context import _fragment_logical_shape
 from .fragment_context import _loop_carry_slots
 from .fragment_context import _resolve
 from .fragment_context import _static_selection_extent
+from .fragment_context import broadcast_reads
+from .fragment_context import subscript_reads
 from .fragment_control_flow import FragmentControlFlow
 from .fragment_domain import selected_ownership
 from .fragment_dot import FragmentDotEmitter
@@ -701,6 +703,9 @@ class FragmentCompiler(
             else None,
             cheap=cheap,
             physical_row=dependencies[0].physical_row if cheap else None,
+            tile_reads=broadcast_reads(dependencies, len(result_shape))
+            if pointwise_domain and ranges == result_shape
+            else None,
         )
 
     def graph(
@@ -1196,6 +1201,7 @@ class FragmentCompiler(
                 ),
                 dependencies=(source,),
                 logical_domain=source.logical_domain,
+                tile_reads=source.tile_reads,
             )
         if target in (_tracing_ops._mask_to, _tracing_ops._mask_select):
             source_fake = cast("torch.Tensor", cast("Node", node.args[0]).meta["val"])
@@ -1258,6 +1264,10 @@ class FragmentCompiler(
                 masked,
                 dependencies=(source, fallback) if fallback is not None else (source,),
                 logical_domain=domain,
+                tile_reads=broadcast_reads(
+                    (source, fallback) if fallback is not None else (source,),
+                    len(shape),
+                ),
             )
         tensor_index = static_tensor_index(node)
         if target is view_ops.subscript or tensor_index is not None:
@@ -1315,6 +1325,7 @@ class FragmentCompiler(
                 ),
                 cheap=cheap_view,
                 physical_row=source.physical_row if cheap_view else None,
+                tile_reads=subscript_reads(source, slices),
             )
         if target is torch.ops.aten.permute.default:
             order = cast("list[int]", args[1])
@@ -1329,6 +1340,12 @@ class FragmentCompiler(
                 logical_domain=lambda coords: source.domain(
                     tuple(coords[order.index(i)] for i in range(len(order)))
                 ),
+                tile_reads=frozenset(
+                    read._replace(strides=tuple(read.strides[i] for i in order))
+                    for read in source.tile_reads
+                )
+                if source.tile_reads is not None
+                else None,
             )
         if target in (torch.ops.aten.expand.default, torch.ops.aten.clone.default):
             # A broadcast of a staged tile (or of a cheap view of one) keeps
@@ -1347,6 +1364,7 @@ class FragmentCompiler(
                 logical_domain=source.broadcast_domain,
                 cheap=cheap_view,
                 physical_row=source.physical_row if cheap_view else None,
+                tile_reads=broadcast_reads((source,), len(shape)),
             )
         if target in (
             torch.ops.aten.view.default,
@@ -1411,6 +1429,19 @@ class FragmentCompiler(
                 logical_domain=view_domain,
                 cheap=cheap_view,
                 physical_row=source.physical_row if cheap_view else None,
+                tile_reads=frozenset(
+                    read._replace(
+                        strides=tuple(
+                            read.strides[source_live[target_live.index(i)]]
+                            if i in target_live
+                            else 0
+                            for i in range(len(shape))
+                        )
+                    )
+                    for read in source.tile_reads
+                )
+                if structural and source.tile_reads is not None
+                else None,
             )
         if target is torch.ops.aten.where.self:
             condition, lhs, rhs = cast("tuple[Fragment, Fragment, Fragment]", args)
@@ -1438,6 +1469,7 @@ class FragmentCompiler(
                 )
                 if logical_dependencies
                 else None,
+                tile_reads=broadcast_reads((condition, lhs, rhs), len(shape)),
             )
         raise exc.BackendUnsupported("cute", f"computed fragment operation {target}")
 

@@ -20,6 +20,7 @@ import math
 import operator
 from types import MappingProxyType
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 from typing import cast
 
 import sympy
@@ -139,6 +140,50 @@ class DenseSharedIndex:
         return f"{self.name}[{FragmentContext.flatten(indices, self.physical_shape)}]"
 
 
+class TileRead(NamedTuple):
+    """How a recipe reads a staged tile: the byte of its first element, and the bytes
+    between neighbours along each axis of the recipe."""
+
+    tile: str
+    start: int
+    strides: tuple[int, ...]
+
+    def subscript(
+        self, items: Sequence[object], shape: tuple[int, ...]
+    ) -> TileRead | None:
+        """The read through ``recipe[items]``, a recipe of *shape*; None where the
+        code does not state a position."""
+        start = self.start
+        strides: list[int] = []
+        axis = 0
+        for item in items:
+            if item is None:
+                strides.append(0)
+                continue
+            by = self.strides[axis]
+            first = item
+            if isinstance(item, slice):
+                first, step = item.start or 0, item.step or 1
+                if not isinstance(step, int):
+                    return None
+                strides.append(by * step)
+            if not isinstance(first, int):
+                return None
+            start += first % shape[axis] * by
+            axis += 1
+        return TileRead(self.tile, start, (*strides, *self.strides[axis:]))
+
+
+def subscript_reads(
+    source: Fragment, items: Sequence[object]
+) -> frozenset[TileRead] | None:
+    """``tile_reads`` of ``source[items]``."""
+    if source.tile_reads is None or 0 in source.shape:
+        return None
+    reads = {read.subscript(items, source.shape) for read in source.tile_reads}
+    return None if None in reads else cast("frozenset[TileRead]", frozenset(reads))
+
+
 @dataclass(frozen=True)
 class Fragment:
     shape: tuple[int, ...]
@@ -159,6 +204,10 @@ class Fragment:
     # A dtype cast or an order-preserving view of one staged tile: reading
     # it costs the same shared-memory access as reading the tile itself.
     cheap: bool = False
+    # How this recipe reads each staged tile that it is made of; None when it reads
+    # host memory, or a tile at other coordinates. ``FragmentContext.copy_skew``
+    # spreads the lanes with them.
+    tile_reads: frozenset[TileRead] | None = None
     # ``(row bytes, element bytes)`` of the staged tile this recipe reads,
     # when it is one tile read in its own element order.
     physical_row: tuple[int, int] | None = None
@@ -192,6 +241,24 @@ class Fragment:
 
     def broadcast_domain(self, indices: tuple[str, ...]) -> tuple[OwnershipTerm, ...]:
         return broadcast_ownership(self.domain, self.shape, indices)
+
+
+def broadcast_reads(
+    values: Iterable[Fragment], rank: int
+) -> frozenset[TileRead] | None:
+    """``tile_reads`` of an elementwise recipe of *rank* axes over *values*."""
+    result: set[TileRead] = set()
+    for value in values:
+        if value.pure or not value.shape:
+            continue
+        if value.tile_reads is None:
+            return None
+        lead = (0,) * (rank - len(value.shape))
+        for read in value.tile_reads:
+            strides = zip(value.shape, read.strides, strict=True)
+            own = (0 if size == 1 else stride for size, stride in strides)
+            result.add(read._replace(strides=(*lead, *own)))
+    return frozenset(result)
 
 
 @dataclass(frozen=True)
@@ -1281,8 +1348,9 @@ class FragmentContext:
     ) -> tuple[int, ...]:
         """The staged layout of a *shape* tile: its rows, padded by four
         32-bit words when the dense row stride is a multiple of the 32 shared
-        memory banks, so that a column walk (a transposed operand read, the
-        lane fragments of an ``mma``) touches 32 distinct banks."""
+        memory banks. A warp that reads down a column (a transposed operand)
+        then finds its elements in 8 banks instead of one, and the lane
+        fragments of an fp32 ``mma`` in 32 (A) or 20 (B) instead of 4 or 8."""
         if not self.padded_rows or len(shape) < 2 or math.prod(shape[:-1]) <= 1:
             return shape
         row_bytes = shape[-1] * dtype.itemsize
@@ -1342,6 +1410,18 @@ class FragmentContext:
                 if len(physical) >= 2
                 else None
             ),
+            tile_reads=frozenset(
+                {
+                    TileRead(
+                        name,
+                        0,
+                        tuple(
+                            math.prod(physical[i + 1 :]) * value.dtype.itemsize
+                            for i in range(len(physical))
+                        ),
+                    )
+                }
+            ),
         )
 
     @staticmethod
@@ -1361,6 +1441,66 @@ class FragmentContext:
             for i, size in enumerate(shape)
         )
 
+    @classmethod
+    def walk_coordinates(
+        cls, index: str, shape: tuple[int, ...], skew: int
+    ) -> tuple[str, ...]:
+        """The coordinates of step *index* of a walk over the elements of *shape*.
+
+        The walk goes row by row. With a *skew*, each column goes that many rows
+        further down than the one before it, and around at the last row: every
+        element is still visited once.
+        """
+        coordinates = cls.coordinates(index, shape)
+        if not skew:
+            return coordinates
+        *outer, _, column = coordinates
+        rows, columns = shape[-2:]
+        return (
+            *outer,
+            f"((({index}) // {columns} + {column} * {skew}) % {rows})",
+            column,
+        )
+
+    @staticmethod
+    def copy_skew(source: Fragment, target: Fragment) -> int:
+        """The skew of the walk (``walk_coordinates``) in which a warp copies *source*
+        to *target* in the fewest steps.
+
+        Shared memory has 32 banks of 32-bit words and gives a warp one word of each
+        in a step. Row by row, the lanes that read a transposed tile address words a
+        row of the tile apart: one bank for all of them when that row is a multiple
+        of 32 words.
+        """
+        shape = source.shape
+        if len(shape) < 2 or 0 in shape or 1 in shape[-2:]:
+            return 0
+        if source.tile_reads is None or target.tile_reads is None:
+            return 0
+        tiles = source.tile_reads | target.tile_reads
+
+        def position(lane: int, skew: int) -> tuple[int, ...]:
+            rest, coordinates = lane, []
+            for size in reversed(shape):
+                coordinates.append(rest % size)
+                rest //= size
+            coordinates[1] = (lane // shape[-1] + coordinates[0] * skew) % shape[-2]
+            return tuple(reversed(coordinates))
+
+        def steps(skew: int) -> int:
+            lanes = [position(lane, skew) for lane in range(min(32, math.prod(shape)))]
+            total = 0
+            for tile in tiles:
+                banks: dict[int, set[int]] = {}
+                for lane in lanes:
+                    offsets = zip(lane, tile.strides, strict=True)
+                    word = (tile.start + sum(at * by for at, by in offsets)) // 4
+                    banks.setdefault(word % 32, set()).add(word)
+                total += max(map(len, banks.values()))
+            return total
+
+        return min((0, 1, 2, 4, 8, 16), key=steps)
+
     def elements(
         self,
         shape: tuple[int, ...],
@@ -1372,6 +1512,7 @@ class FragmentContext:
         register_owned: bool = False,
         iteration_local: bool = False,
         batched: bool = False,
+        skew: int = 0,
     ) -> None:
         assert not iteration_local or (len(shape) == 1 and not warp_owned)
         # Any phase but a batched host load may read or recycle shared
@@ -1387,6 +1528,7 @@ class FragmentContext:
             raise exc.InvalidConfig(
                 "a shared launch requires ordinary fragment element ownership"
             )
+        assert not skew or not (register_owned or warp_owned)
         if register_owned:
             assert not warp_owned and threads_per_element == 1
             slots = (math.prod(shape) + self.threads - 1) // self.threads
@@ -1458,10 +1600,10 @@ class FragmentContext:
                     assert isinstance(branch, ast.If)
                     branch.body.clear()
                     with self.cg.set_statements(cast("list[ast.AST]", branch.body)):
-                        body(self.coordinates(index, shape))
+                        body(self.walk_coordinates(index, shape, skew))
                     self.cg.add_statement(branch)
                 else:
-                    body(self.coordinates(index, shape))
+                    body(self.walk_coordinates(index, shape, skew))
             self.cg.add_statement(loop)
             if synchronize:
                 self.synchronize()
@@ -1501,7 +1643,7 @@ class FragmentContext:
                     if iteration_local
                     else nullcontext()
                 ):
-                    body(self.coordinates(index, shape))
+                    body(self.walk_coordinates(index, shape, skew))
         self.cg.add_statement(loop)
         if synchronize:
             self.synchronize()
@@ -1525,6 +1667,13 @@ class FragmentContext:
                 store = f"if {self.thread} % {threads_per_element} == 0:\n    {store}"
             self.emit(store)
 
+        # Which lane writes an element matters to nobody, except where a register
+        # snapshot or a warp's producer goes on from what its own lanes wrote.
+        any_lane = (
+            threads_per_element == 1
+            and source.shape not in self.snapshot_shapes
+            and self.warp_producer_recorder is None
+        )
         statements = self.cg.statements_stack[-1]
         start = len(statements)
         self.elements(
@@ -1533,6 +1682,7 @@ class FragmentContext:
             threads_per_element=threads_per_element,
             synchronize=not batched,
             batched=batched,
+            skew=self.copy_skew(source, target) if any_lane else 0,
         )
         if self.warp_producer_recorder is not None:
             self.warp_producer_recorder.copy(
