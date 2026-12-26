@@ -366,7 +366,10 @@ the pull request description.
   use: `cutedsl`, `autotuner`, `compiler`, `runtime`, `language`, `examples`,
   `testing`, `ci`, `scripts`, `metal`, `pallas`, `triton`, `autodiff`, `benchmarks`, `docs`,
   `inductor`.
-- Body: why, then what changed (bullets when there are several things), then a
+- Body: first say what kind of change it is. For a performance improvement,
+  give the numbers. For a bug fix, say what was wrong. For any other change,
+  such as a feature, a cleanup, tests or docs, say why it is needed.
+  Then what changed (bullets when there are several things), then a
   `Testing:` paragraph naming the lanes or commands run, the GPUs, the pass and
   fail counts, and anything you could not run. Flag compatibility-relevant
   changes explicitly (Compatibility guardrails). Write for the reviewer, not as
