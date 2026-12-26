@@ -8020,6 +8020,83 @@ these labelled lines.
 - Pinned by: none. Direct effect counts, returned values, physical suffixes
   and their separate eager references were measured on GB300.
 
+## triton-for-loop-variable-lost-behind-a-while-loop
+
+- Area: a pass of Triton's own (`tritongpu-remove-layout-conversions` of
+  Triton 3.9.0), behind the code that Helion generates; the Triton backend.
+- What is wrong: a `for` loop loses a variable that it computes, behind a
+  `while` loop whose results nothing needs, if it refers to one of them as
+  the value that its first pass replaces. With `x` fp32 of 64 elements:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      a = x[tile]
+      b = a + 1
+      steps = hl.full([], 0, dtype=torch.int32)
+      while steps < 2:
+          a = b
+          steps = steps + 1
+      for _ in range(3):
+          a = b
+          b = b * 2
+      out[tile] = a
+  ```
+
+  `out` is `x + 1`, what the `while` loop leaves in `a`, in 64 of 64 rows,
+  where reference mode has `4 * (x + 1)` (a B200, block sizes 1, 8 and 32).
+  The generated code says what the kernel says, and Triton's frontend
+  carries both variables through the `for` loop. The same loops in plain
+  Triton are wrong as well: the pass takes the variables of the `while` loop
+  for unused, `steps` in its condition too, which is `true` behind the pass.
+  Later passes drop that loop, and `a` from the `for` loop. With a `for` loop
+  in the place of the `while` loop the kernel is right, and so it is if the
+  second loop reads `a`, or may have no pass (`range(n)`). CuTe is right.
+- Since: on `main` when this entry was added.
+- Why deferred: the defect is in Triton. A new SSA value for `a`, as
+  `name_loop_starts_apart` gives one to other loop variables, does not help:
+  the select folds ahead of the pass. `a = tl.zeros_like(a)` ahead of the
+  `for` loop does, in most of the programs tried in plain Triton. It would
+  change the code of other loops than those, and takes a rule of its own for
+  which of them need it.
+- Pinned by: none.
+
+## triton-loop-variable-lost-beside-a-snippet
+
+- Area: the loops of a kernel with a snippet of `hl.inline_triton` that is
+  more than one expression of names, constants and unary and binary
+  operators, with its arguments filled in, such as one with a statement, a
+  call or a comparison (`helion/_compiler/triton/loop_starts.py`,
+  `is_arithmetic`); the Triton and Gluon backends.
+- What is wrong: Triton's frontend takes a loop variable for unchanged if
+  the first pass gives it the value that it has ahead of the loop.
+  `name_loop_starts_apart` gives such a variable a start of its own, but not
+  in these kernels. With `x` fp32 of 64 elements:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      value = x[tile]
+      last = value
+      for _ in range(3):
+          last = value
+          value = value + 1
+      out[tile] = hl.inline_triton(
+          "total = {0} + 1\ntotal", args=(last,), output_like=last
+      )
+  ```
+
+  `out` is `x + 1` in 64 of 64 rows (a B200), where the source says `x + 3`.
+  With the snippet `{0} + 1` it is right. A loop in the snippet itself
+  loses its variable in the same way, as in plain Triton.
+- Since: on `main` when this entry was added.
+- Why deferred: the pass has to know what Triton makes of each statement:
+  which names it changes, which hold a tuple, what it does not compile. It
+  knows that for the forms of the code that Helion generates. A snippet can
+  use all of Triton's language, so it takes a model of all of the frontend.
+  A start in a wrong place does not compile (`tl.where` of a tuple), or it
+  brings triton-for-loop-variable-lost-behind-a-while-loop to a kernel that
+  is right.
+- Pinned by: `test/test_triton_loop_starts.py::test_a_snippet_beyond_arithmetic_keeps_the_code_of_its_kernel`.
+
 ## triton-tuple-scan-can-lose-a-later-tile-extent
 
 - Area: reverse Triton tuple scans whose later operand has a tile extent

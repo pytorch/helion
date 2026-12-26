@@ -36,6 +36,8 @@ from ..output_code_utils import compiled_scopes
 from ..output_code_utils import global_name_accesses
 from ..output_code_utils import inlined_module_statements
 from ..output_code_utils import private_module_statements
+from .loop_starts import name_loop_starts_apart
+from .loop_starts import surroundings
 from .online_softmax import fold_online_softmax
 from .spin_loops import pin_spin_loops_of
 
@@ -298,6 +300,7 @@ class TritonBackend(Backend):
     def pipeline_loops(
         self, body: list[ast.stmt], device_function: DeviceFunction
     ) -> list[ast.stmt]:
+        body = name_loop_starts_apart(body, lambda: surroundings(device_function))
         # Keep Triton's pipeliner off loops holding a wait it would move
         # loads across.
         if not self.compiler_pipelines_ranges:
@@ -2069,6 +2072,7 @@ class GluonBackend(TritonBackend):
     ) -> list[ast.stmt]:
         from .gluon_pipeline import software_pipeline
 
+        body = name_loop_starts_apart(body, lambda: surroundings(device_function))
         return software_pipeline(body, device_function)
 
     def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:

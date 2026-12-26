@@ -601,6 +601,8 @@ class DeviceFunction:
         self.inline_triton_sources: set[str] = set()
         self._has_raw_inline = False
         self._raw_inline_names: set[str] = set()
+        # Whether a snippet of ``hl.inline_triton`` is more than arithmetic.
+        self.has_snippet_beyond_arithmetic = False
         self._module_helper_markers: dict[str, _ModuleHelperName] = {}
         # The libdevice function each reserved helper name calls
         # (``compiler_libdevice_function``).
@@ -2098,6 +2100,23 @@ class DeviceFunction:
             return None
         host_str = arg.host_str()
         return int(host_str) if host_str.isdigit() else None
+
+    def constexpr_literals(self) -> dict[str, object]:
+        """The value of each name that Triton may read as a constant: a constexpr,
+        or a number passed to the kernel, which it takes for one where it is 1.
+        ``None`` where the config does not settle it."""
+        values: dict[str, object] = {**self.triton_outlined_helper_constexprs}
+        for arg in self.arguments:
+            if isinstance(arg, ConstExprArg) and _is_literal_constexpr(arg):
+                values[arg.name] = ast.literal_eval(arg.host_str())
+            elif not isinstance(arg, TensorArg):
+                values[arg.name] = None
+        tunables = CompileEnvironment.current().tunable_values
+        for (name, _site), value in tunables.items():
+            argument = self._expr_args.get(cast("sympy.Expr", value._sympy_()))
+            if isinstance(argument, ConstExprArg):
+                values[argument.name] = self.config[name]
+        return values
 
     def constexpr_arg_with_host_def(self, name: str, value: object) -> None:
         """Create a constexpr argument and add its host-side definition if needed."""
