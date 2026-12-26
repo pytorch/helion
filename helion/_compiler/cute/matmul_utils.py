@@ -19,6 +19,7 @@ import ast
 from dataclasses import dataclass
 import enum
 from itertools import starmap
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
@@ -36,16 +37,21 @@ from ...language._tracing_ops import _while_loop
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.atomic_ops import atomic_add
 from ...language.memory_ops import load
+from ..ast_extension import clone_ast
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..dtype_utils import cast_ast
 from ..matmul_utils import _needs_f32_accumulator
 from ..utils import is_full_slice
+from .dtypes import FP8_DTYPES
 from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_read
+from .dtypes import e5m2_with_infinity_text
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import match_cute_stack_reshape_rhs
+from .math_templates import float_literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1746,7 +1752,9 @@ class CuteFoldLoad:
     ``scalar_positions`` are the subscript positions a uniform scalar index
     (an ``hl.grid`` index, ``tile.begin``, a host integer) drops from the
     value; the fold re-reads them with the scalar's own expression. ``scale``
-    folds in any scalar multipliers seen on the way to the load. Any
+    folds in the scalar multipliers of the finished sum
+    (``_cute_fold_factor``), and ``operations`` are those of the kernel ahead of
+    them, which each element goes through (``_cute_fold_element``). Any
     ``permute`` chain is accepted: the fold re-reads each dimension through
     its own block index variable (K through the fold's loop variable) at the
     tensor's own stride, so neither the order the operand presents its
@@ -1763,6 +1771,7 @@ class CuteFoldLoad:
     index_offsets: tuple[int, ...]
     scalar_positions: tuple[int, ...]
     scale: float
+    operations: tuple[torch.fx.Node, ...]
 
 
 # Storage the fold cannot re-read element by element: ``_cute_scalar_load_expr``
@@ -1801,6 +1810,96 @@ def _cute_fold_scalar_index(index: object) -> bool:
     return False
 
 
+def _cute_fold_factor(node: torch.fx.Node) -> float | None:
+    """The factor by which the sum of a folded matmul makes up for ``node``, a
+    conversion or a multiplication by a number between the load of an operand and the
+    matmul: 1.0 for a conversion that keeps every value.
+
+    None where only the element itself can take the operation: it may wrap, truncate
+    or saturate, a conversion may round, or the factor is not finite.  A product of a
+    float and a number rounds too, but the sum takes its factor without that, as the
+    attention plans do with the scale of a query: one multiplication in the dtype of the
+    sum, which has to hold the sum without the factor (KNOWN_GAPS.md,
+    cute-fold-scales-a-sum-that-overflows)."""
+    dtype = node.meta["val"].dtype
+    (source_node,) = node.all_input_nodes
+    source = source_node.meta["val"].dtype
+    keeps = _dtype_holds(dtype, source) or (
+        dtype.is_floating_point
+        and not source.is_floating_point
+        # The integers up to 2 / eps are values of the float.
+        and (
+            source is torch.bool or torch.iinfo(source).max < 2 / torch.finfo(dtype).eps
+        )
+    )
+    if not keeps:
+        return None
+    if node.target is torch.ops.prims.convert_element_type.default:
+        return 1.0
+    (factor,) = (arg for arg in node.args if not isinstance(arg, torch.fx.Node))
+    assert isinstance(factor, (int, float))
+    return float(factor) if dtype.is_floating_point and math.isfinite(factor) else None
+
+
+def _cute_fold_element(
+    cg: CodegenInterface, fold: CuteFoldLoad, value: str
+) -> ast.AST | None:
+    """An element of a folded operand, computed from ``value``, the one in storage,
+    by the kernel's own lowering of each of ``fold.operations``.  None where it is
+    the one in storage.
+
+    A conversion to ``float8_e5m2`` has eager's infinity here
+    (``e5m2_with_infinity_text``), which no packed store looks for."""
+    from ._ast_pass_utils import substitute_names
+    from .scalar_lowering import lower_pointwise_scalar
+
+    # A bool lies in a byte, of which any but zero is true.  The byte of an e4m3
+    # element is what the lowering of a load's value takes.
+    dtype = fold.tensor.dtype
+    text = f"({value} != cutlass.Uint8(0))" if dtype is torch.bool else value
+    if dtype not in FP8_DTYPES:
+        text = cute_unsigned_read(text, dtype)
+    if text == value and not fold.operations:
+        return None
+
+    def clone(node: ast.AST) -> ast.AST:
+        return cast("ast.AST", clone_ast(node))
+
+    element = expr_from_string(text)
+    for node in fold.operations:
+        statements: list[ast.AST] = []
+        result = lower_pointwise_scalar(
+            cast("GenerateAST", cg),
+            node,
+            node.meta["lowering"],
+            [element],
+            env={},
+            statements=statements,
+        )
+        assert isinstance(result, ast.AST)
+        # The function that the generated call passes on is one expression.
+        temporaries: dict[str, ast.AST] = {}
+        for statement in statements:
+            assert isinstance(statement, ast.Assign)
+            (target,) = statement.targets
+            assert isinstance(target, ast.Name)
+            temporaries[target.id] = substitute_names(
+                clone(statement.value), temporaries, clone=clone
+            )
+        element = substitute_names(result, temporaries, clone=clone)
+        dtype = node.meta["val"].dtype
+        if (
+            isinstance(element, ast.Call)
+            and ast.unparse(element.func) == "cutlass.Float8E5M2"
+        ):
+            (converted,) = element.args
+            select = e5m2_with_infinity_text("{value}", "cutlass.Float8E5M2({value})")
+            element = expr_from_string(select, value=converted)
+    if fold.operations and dtype in FP8_DTYPES:
+        element = cute_cast_from(element, torch.float32, dtype)
+    return element
+
+
 def _cute_trace_matmul_operand_load(
     cg: CodegenInterface,
     node: torch.fx.Node,
@@ -1818,6 +1917,7 @@ def _cute_trace_matmul_operand_load(
     """
     from ...language._tracing_ops import _new_var
     from ..device_ir import NodeArgsGraphInfo
+    from ..inductor_lowering import PointwiseLowering
 
     def graph_info_for(graph: torch.fx.Graph) -> object | None:
         for graph_info in getattr(cg, "codegen_graphs", ()):
@@ -1830,7 +1930,11 @@ def _cute_trace_matmul_operand_load(
         return None
     # Source dim of the operand's contraction axis, updated through permutes.
     k_dim = contraction_dim % operand_val.ndim
+    # What the kernel does to an element between the load and the matmul, the last
+    # operation first: the finished sum takes the factors behind the last one that
+    # only the element can take.
     scale = 1.0
+    operations: list[torch.fx.Node] = []
     current: object = node
     seen: set[int] = set()
     while isinstance(current, torch.fx.Node) and id(current) not in seen:
@@ -1890,18 +1994,23 @@ def _cute_trace_matmul_operand_load(
                 index_offsets=tuple(index_offsets),
                 scalar_positions=tuple(scalar_positions),
                 scale=scale,
+                operations=tuple(reversed(operations)),
             )
-        if target is torch.ops.aten.mul.Tensor and len(current.args) == 2:
-            lhs_arg, rhs_arg = current.args
-            if isinstance(lhs_arg, (int, float)) and isinstance(rhs_arg, torch.fx.Node):
-                scale *= float(lhs_arg)
-                current = rhs_arg
-                continue
-            if isinstance(rhs_arg, (int, float)) and isinstance(lhs_arg, torch.fx.Node):
-                scale *= float(rhs_arg)
-                current = lhs_arg
-                continue
-            return None
+        if target is torch.ops.prims.convert_element_type.default or (
+            target is torch.ops.aten.mul.Tensor
+            and len(current.args) == 2
+            and any(isinstance(arg, (int, float)) for arg in current.args)
+        ):
+            (source_node,) = current.all_input_nodes
+            factor = None if operations else _cute_fold_factor(current)
+            if factor is not None:
+                scale *= factor
+            elif isinstance(current.meta.get("lowering"), PointwiseLowering):
+                operations.append(current)
+            else:
+                return None
+            current = source_node
+            continue
         if target is torch.ops.aten.permute.default and len(current.args) == 2:
             order = current.args[1]
             ndim = current.meta["val"].ndim
@@ -1914,7 +2023,7 @@ def _cute_trace_matmul_operand_load(
             k_dim = order[k_dim] % ndim
             current = current.args[0]
             continue
-        if target is torch.ops.prims.convert_element_type.default or target is _new_var:
+        if target is _new_var:
             current = current.args[0]
             continue
         if current.op == "placeholder":
@@ -2137,11 +2246,17 @@ def emit_cute_synthetic_lane_fold_mm(
     # lane-reduction splitter (``tile_strategy``), which stashes the value
     # once per lane instead of re-running the fold in every pass.
     acc_var = cg.device_function.new_var("mm_fold_acc")
+    elements = ""
+    for side, fold in (("lhs", lhs_fold), ("rhs", rhs_fold)):
+        value = cg.device_function.new_var("fold_element")
+        element = _cute_fold_element(cg, fold, value)
+        if element is not None:
+            elements += f", {side}_element=lambda {value}: {ast.unparse(element)}"
     cg.add_statement(
         f"{acc_var} = _cute_fold_dot({lhs_base}, {lhs_step}, {rhs_base}, {rhs_step}, "
         f"cutlass.Boolean({valid}), {reduction_str}(0), k={k_extent}, "
         f"lhs_e4m3={lhs_fold.tensor.dtype is torch.float8_e4m3fn}, "
-        f"rhs_e4m3={rhs_fold.tensor.dtype is torch.float8_e4m3fn})"
+        f"rhs_e4m3={rhs_fold.tensor.dtype is torch.float8_e4m3fn}{elements})"
     )
 
     result: ast.AST = expr_from_string(acc_var)
@@ -2149,7 +2264,7 @@ def emit_cute_synthetic_lane_fold_mm(
         result = expr_from_string(
             "{acc} * {scale}",
             acc=result,
-            scale=expr_from_string(f"{reduction_str}({fold_scale!r})"),
+            scale=expr_from_string(f"{reduction_str}({float_literal(fold_scale)})"),
         )
     if acc is not None:
         return cute_accumulate_product(

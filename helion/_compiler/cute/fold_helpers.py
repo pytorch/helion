@@ -18,6 +18,10 @@ import cutlass.cute as cute
 from .quantized_helpers import fp8e4m3fn_to_float32
 
 
+def _as_stored(value: cutlass.Numeric) -> cutlass.Numeric:
+    return value
+
+
 @cute.jit
 def fold_dot(
     lhs_ptr: cute.Pointer,
@@ -30,6 +34,8 @@ def fold_dot(
     k: cutlass.Constexpr[int],
     lhs_e4m3: cutlass.Constexpr[bool],
     rhs_e4m3: cutlass.Constexpr[bool],
+    lhs_element: cutlass.Constexpr = _as_stored,
+    rhs_element: cutlass.Constexpr = _as_stored,
 ) -> cute.Numeric:
     """``sum_i lhs[i] * rhs[i]`` over ``k`` elements in ``identity``'s dtype.
 
@@ -39,27 +45,26 @@ def fold_dot(
     read when ``valid``
     is false (a lane past a free-axis extent): the result is ``identity``
     (zero).  e4m3 storage is read as raw bytes and decoded bit-exactly; other
-    element types widen with the ordinary numeric cast.
+    element types widen with the ordinary numeric cast.  Before it an element, the
+    byte of an e4m3 one, goes through ``lhs_element`` or ``rhs_element``: what the
+    kernel does to it between the load and the matmul, up to the last operation that
+    the sum cannot make up for (``matmul_utils._cute_fold_element``).
     """
     dtype = type(identity)
     acc = identity
     if valid:
         for i in range(k):
             if cutlass.const_expr(lhs_e4m3):
-                a = dtype(
-                    fp8e4m3fn_to_float32(
-                        cute.arch.load(lhs_ptr + i * lhs_step, cutlass.Uint8)
-                    )
-                )
+                a = cute.arch.load(lhs_ptr + i * lhs_step, cutlass.Uint8)
+                if cutlass.const_expr(lhs_element is _as_stored):
+                    a = fp8e4m3fn_to_float32(a)
             else:
-                a = dtype((lhs_ptr + i * lhs_step).load())
+                a = (lhs_ptr + i * lhs_step).load()
             if cutlass.const_expr(rhs_e4m3):
-                b = dtype(
-                    fp8e4m3fn_to_float32(
-                        cute.arch.load(rhs_ptr + i * rhs_step, cutlass.Uint8)
-                    )
-                )
+                b = cute.arch.load(rhs_ptr + i * rhs_step, cutlass.Uint8)
+                if cutlass.const_expr(rhs_element is _as_stored):
+                    b = fp8e4m3fn_to_float32(b)
             else:
-                b = dtype((rhs_ptr + i * rhs_step).load())
-            acc = acc + a * b
+                b = (rhs_ptr + i * rhs_step).load()
+            acc = acc + dtype(lhs_element(a)) * dtype(rhs_element(b))
     return acc

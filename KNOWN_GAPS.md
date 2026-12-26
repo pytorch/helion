@@ -674,6 +674,36 @@ these labelled lines.
 - Pinned by: `test_an_atomic_converts_each_product_as_before`
   (test/test_cute_dot_out_dtype.py), the conversion of a partial sum to uint8.
 
+## cute-fold-scales-a-sum-that-overflows
+
+- Area: the CuTe backend's folded matmul (`emit_cute_synthetic_lane_fold_mm`),
+  where an operand of floats is multiplied by a number between its load and
+  the matmul (`q[rows, :] * scale`), as an attention kernel does with its
+  query.
+- What is wrong: the fold sums the products of the elements in storage and
+  multiplies the finished sum by the number (`_cute_fold_factor`). Where the
+  number is what keeps the sum in range, the sum is infinite before it takes
+  the number:
+
+  ```
+  for rows in hl.tile(q.size(0)):
+      out[rows, :] = hl.dot(q[rows, :] * 0.7, k[:, :], out_dtype=torch.float32)
+  ```
+
+  With bf16 operands, `q` of 32 x 64 elements of 2.0**122 and `k` of 64 x 48
+  ones, `block_sizes=[8]` and `num_threads=[4, 8, 0]`, all 1,536 elements of
+  `out` are infinite, and eager's are 0.69921875 * 2.0**128 (GB300, on `main`
+  at ebd2f0080). `num_threads=[2, 2, 32]` and `[2, 2, 64]` fold as well.
+- Since: on `main` when the entry was added.
+- Why deferred: the element has to take the number before the product, one
+  more multiplication for every element in every kernel that folds a scaled
+  query, the attention kernels among them, whose speed the fold is there for.
+  Whether that can be had for free (the number on the shorter operand, or a
+  power of two on the sum and the rest on the elements) takes measurements of
+  its own.
+- Pinned by: `test_the_sum_takes_the_scale_of_a_half_precision_operand`
+  (test/test_cute_dot_lane_fold.py), the finished sum that takes the number.
+
 ## cute-held-pointer-store-touches-no-tensor
 
 - Area: CuTe backend, the lane-loop nest check
@@ -7801,7 +7831,8 @@ these labelled lines.
      torch.float8_e5m2)` in a grid loop), whose conversion has the
      same select, and a number that the kernel writes (`hl.full([tile],
      1000000.0, dtype=torch.float32).to(torch.float8_e5m2)`), which is
-     emitted as a constant and converted with that select as well.
+     emitted as a constant and converted with that select as well; and so
+     has an operand that a folded matmul reads again (`_cute_fold_element`).
 
   And on a B200:
 

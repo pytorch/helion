@@ -3,8 +3,10 @@ thread (``emit_cute_synthetic_lane_fold_mm``) instead of refusing the config."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 import unittest
 
+import pytest
 import torch
 
 import helion
@@ -16,6 +18,9 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # K (head_dim) on the third ``num_threads`` slot: 32 threads x 2 lanes.
 _LANE_K_CONFIG = {"block_sizes": [256, 32], "num_threads": [0, 1, 32]}
@@ -63,8 +68,127 @@ def _e5m2_scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# Operands that differ from the elements in storage, which a fold reads again: a tensor
+# of ``_stored_rows``, what the kernel does to its elements, and the dtype of their sum.
+_OPERANDS: dict[
+    str, tuple[str, Callable[[torch.Tensor], torch.Tensor], torch.dtype]
+] = {
+    "unsigned": ("u8", lambda x: x.to(torch.float32), torch.float32),
+    "bool": ("flags", lambda x: x.to(torch.float32), torch.float32),
+    "rounded": ("f32", lambda x: x.to(torch.bfloat16), torch.float32),
+    "rounded and scaled": (
+        "f32",
+        lambda x: x.to(torch.bfloat16) * 0.5,
+        torch.float32,
+    ),
+    "integer to fp8": (
+        "i8",
+        lambda x: x.to(torch.float32).to(torch.float8_e4m3fn),
+        torch.float32,
+    ),
+    "infinite in fp8": ("big", lambda x: x.to(torch.float8_e5m2), torch.float32),
+    "scaled in fp8": (
+        "e4m3",
+        lambda x: (x.to(torch.float32) * 0.7).to(torch.float8_e4m3fn),
+        torch.float32,
+    ),
+    "truncated fp8": ("e4m3", lambda x: x.to(torch.int8), torch.float32),
+    "wrapped": ("i16", lambda x: x.to(torch.int8), torch.int32),
+    "rounded and truncated": (
+        "f32",
+        lambda x: x.to(torch.bfloat16).to(torch.int8),
+        torch.int32,
+    ),
+    "factors": ("f32", lambda x: (x * 0.5).to(torch.int8) * 2, torch.int32),
+    "wrapped product": ("i8", lambda x: x * 2, torch.int32),
+}
+
+
+def _operand(case: str, x: torch.Tensor) -> torch.Tensor:
+    return _OPERANDS[case][1](x)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sums(
+    x: torch.Tensor, ones: torch.Tensor, like: torch.Tensor, case: hl.constexpr
+) -> torch.Tensor:
+    """The sum of each row of an operand: its product with ones, which lie in storage
+    as 257 and wrap."""
+    out = like.new_empty([x.size(0), ones.size(1)])
+    for rows in hl.tile(x.size(0)):
+        lhs = _operand(case, x[rows, :])
+        rhs = ones[:, :].to(torch.int8).to(lhs.dtype)
+        out[rows, :] = hl.dot(lhs, rhs, out_dtype=like.dtype)
+    return out
+
+
+def _stored_rows(name: str) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(0)
+
+    def rows(low: int, high: int, dtype: torch.dtype) -> torch.Tensor:
+        return torch.randint(low, high, (32, 64), generator=generator).to(dtype)
+
+    if name == "u8":
+        return rows(0, 256, torch.uint8)
+    if name == "i16":
+        return rows(-999, 999, torch.int16)
+    if name == "i8":
+        return rows(-128, 128, torch.int8)
+    if name == "f32":
+        # Just below whole numbers, which they reach in bf16.
+        return rows(-60, 60, torch.float32) - 2.0**-12
+    if name == "e4m3":
+        return (rows(-15, 16, torch.float32) / 2).to(torch.float8_e4m3fn)
+    if name == "big":
+        return torch.full((32, 64), 1e6)
+    assert name == "flags"
+    # Any byte but zero is true.
+    return rows(0, 3, torch.uint8).view(torch.bool)
+
+
+# Each case is a kernel, and a conversion that the fold left out or got wrong.
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("case", _OPERANDS)
+def test_the_fold_computes_its_operands_as_the_kernel_does(case: str) -> None:
+    if "fp8" in case and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("FP8 requires CUDA capability >= 9.0")
+    name, _, summed = _OPERANDS[case]
+    x = _stored_rows(name).to(DEVICE)
+    ones = torch.full((64, 48), 257, dtype=torch.int16, device=DEVICE)
+    args = (x, ones, torch.empty(1, dtype=summed, device=DEVICE), case)
+    bound = _sums.bind(args)
+    config = helion.Config(block_sizes=[8], num_threads=[4, 8, 0])
+    assert "= _cute_fold_dot(" in bound.to_code(config)
+    got = bound.compile_config(config)(*args)
+    want = _operand(case, x).double().sum(1, keepdim=True).expand(-1, 48)
+    torch.testing.assert_close(got, want.to(summed), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_scores(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([q.size(0), k.size(1)], dtype=torch.float32, device=q.device)
+    for rows in hl.tile(q.size(0)):
+        out[rows, :] = hl.dot(q[rows, :] * 0.7, k[:, :], out_dtype=torch.float32)
+    return out
+
+
 @onlyBackends(["cute"])
 class TestCuteDotLaneFold(unittest.TestCase):
+    @pytest.mark.cpu_only
+    def test_the_sum_takes_the_scale_of_a_half_precision_operand(self) -> None:
+        """Once, where each product would round to bf16."""
+        args = (
+            torch.empty(32, 64, dtype=torch.bfloat16),
+            torch.empty(64, 48, dtype=torch.bfloat16),
+        )
+        config = helion.Config(block_sizes=[8], num_threads=[4, 8, 0])
+        code = cpu_bind(_scaled_scores, args).to_code(config)
+        self.assertRegex(code, r"= _cute_fold_dot\(")
+        self.assertRegex(code, r"mm_fold_acc\w* \* cutlass\.Float32\(0\.7\)")
+        self.assertNotIn("_element=", code)
+
+    @pytest.mark.cpu_only
     def test_fp8_attention_renders_with_k_on_lanes(self) -> None:
         """The example's QK ``hl.dot`` contracts head_dim; with head_dim split
         32 threads x 2 lanes the dot folds K through ``_cute_fold_dot`` (raw
@@ -83,6 +207,7 @@ class TestCuteDotLaneFold(unittest.TestCase):
         # The PV dot keeps its in-thread running sum over the KV lanes.
         self.assertIn("dot_sum_0", code)
 
+    @pytest.mark.cpu_only
     def test_fold_step_uses_the_kernel_index_type(self) -> None:
         """The K step is spelled in the kernel's index type like the base
         pointer offsets, so an Int64 kernel (an input past 2**31 elements, or
@@ -94,6 +219,7 @@ class TestCuteDotLaneFold(unittest.TestCase):
         self.assertRegex(code, r"cutlass\.Int64\(q\.layout\.stride\[\d\]\)")
         self.assertNotRegex(code, r"cutlass\.Int32\(\w+\.layout\.stride")
 
+    @pytest.mark.cpu_only
     def test_fold_refuses_undecodable_storage(self) -> None:
         """Only e4m3 has a scalar decode: e5m2 operands keep the refusal."""
         q = torch.empty(2, 64, 64, dtype=torch.float8_e5m2)
