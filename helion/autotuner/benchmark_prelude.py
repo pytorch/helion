@@ -851,6 +851,32 @@ def active_prelude() -> BenchmarkPrelude | None:
     return _active.get()
 
 
+_replaced: contextvars.ContextVar[BenchmarkPrelude | None] = contextvars.ContextVar(
+    "helion_replaced_prelude", default=None
+)
+
+
+@contextlib.contextmanager
+def alone_in_place_of(prelude: BenchmarkPrelude | None) -> Iterator[None]:
+    """Mark the searches started inside the block, which run alone, as those
+    a caller falls back to after a search behind ``prelude`` that found no
+    config (``PreludeRefused``, ``PreludeSearchFailed``). The caller looks
+    behind the prelude first in a later process too, so the autotune cache
+    saves their config for that lookup as well
+    (``AutotuneCacheBase._save_for_replaced_search``)."""
+    token = _replaced.set(prelude)
+    try:
+        yield
+    finally:
+        _replaced.reset(token)
+
+
+def replaced_prelude() -> BenchmarkPrelude | None:
+    """The prelude of the enclosing ``alone_in_place_of`` block, None
+    outside."""
+    return _replaced.get()
+
+
 _followed: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "helion_followed_in_sequence", default=False
 )
