@@ -1633,13 +1633,28 @@ def _safe_base_pointer(
     offset = _sum_terms(
         [term for index, term in enumerate(terms) if index != iterator_index]
     )
+    # _cute_scalar_pointer_expr casts every stride to the offset type, even
+    # when the lane index inside the product is narrower. CuTe rejects
+    #     Int64(i) * Int64(x.layout.stride[0]) if mask else Int32(0)
+    # with TYPE_CONDITIONAL_BRANCH_MISMATCH. Use the stride's cast for zero.
+    index_type = "cutlass.Int32"
+    for term in terms:
+        if (
+            isinstance(term, ast.BinOp)
+            and isinstance(term.op, ast.Mult)
+            and isinstance(stride := term.right, ast.Call)
+            and len(stride.args) == 1
+            and _tensor_stride_reference(stride.args[0]) is not None
+        ):
+            index_type = ast.unparse(stride.func)
+            break
     return ast.BinOp(
         left=_clone_expr(iterator),
         op=ast.Add(),
         right=ast.IfExp(
             test=_clone_expr(guard),
             body=offset,
-            orelse=ast.parse("cutlass.Int32(0)", mode="eval").body,
+            orelse=ast.parse(f"{index_type}(0)", mode="eval").body,
         ),
     )
 

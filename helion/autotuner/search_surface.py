@@ -181,7 +181,9 @@ class BackendSearchSurface:
         persistent (``ReductionLoopSpec.override_persistent``), and
         ``wide_persistent_rows`` that of one the backend holds in registers
         on fewer threads than its elements
-        (``keeps_wide_persistent_reduction``)."""
+        (``keeps_wide_persistent_reduction``). With the latter False on a
+        rolled retry, the backend can also account for fixed tile threads
+        that the initial budget did not count."""
         return
 
     def normalize_after_defaults(

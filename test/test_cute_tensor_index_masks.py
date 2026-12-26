@@ -229,6 +229,76 @@ def test_flattened_jagged_load_keeps_its_k_tail_mask() -> None:
 CUDA_DEVICE = "cuda"
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _shifted_load_beside_whole_slice(
+    x: torch.Tensor, doubled: torch.Tensor, total: torch.Tensor
+) -> None:
+    n = x.size(0)
+    for tile in hl.tile(1):
+        rdim = hl.zeros([tile, 3 * n]).size(1)
+        whole = x[:]
+        r = hl.arange(rdim)
+        part = hl.load(x, [r - n], extra_mask=(r >= n) & (r < 2 * n))
+        doubled[:] = whole * 2
+        total[()] = part.float().sum(0)
+
+
+def test_shifted_load_does_not_inherit_the_whole_slice_lane_bound() -> None:
+    args = (torch.ones(128), torch.empty(128), torch.empty(()))
+    with cpu_render_target():
+        code = cpu_bind(_shifted_load_beside_whole_slice, args).to_code()
+    # Only threads 128..255 read the shifted part. Bound their addresses,
+    # not their lane numbers, to the 128 elements of x.
+    (part,) = [
+        line for line in code.splitlines() if "part = " in line and ".load()" in line
+    ]
+    address, predicate = part.split(".load() if ")
+    (offset,) = re.findall(r"(cutlass\.Int(?:32|64)\(\w+\)) < 128", predicate)
+    assert offset in address
+    assert "thread_idx()[0]) < 128" not in predicate
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_shifted_load_and_whole_slice_share_threads() -> None:
+    x = torch.arange(128, device=CUDA_DEVICE, dtype=torch.float32)
+    doubled = torch.full_like(x, torch.nan)
+    total = torch.full((), torch.nan, device=CUDA_DEVICE)
+    _shifted_load_beside_whole_slice(x, doubled, total)
+    torch.testing.assert_close(doubled, x * 2, rtol=0, atol=0)
+    torch.testing.assert_close(total, x.sum(), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _broadcast_gather_beside_sum(
+    x: torch.Tensor,
+    index: torch.Tensor,
+    y: torch.Tensor,
+    out: torch.Tensor,
+    total: torch.Tensor,
+) -> None:
+    for _tile in hl.tile(1):
+        s = x[:].float().sum(0)
+        k = index[()] % x.size(0)
+        out[:] = y[:] + x[k]
+        total[()] = s
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_scalar_gather_broadcasts_to_lanes_past_the_reduction() -> None:
+    x = torch.arange(1, 127, device=CUDA_DEVICE, dtype=torch.float16)[::2]
+    index = torch.tensor(66, device=CUDA_DEVICE)
+    y = torch.ones(128, device=CUDA_DEVICE, dtype=x.dtype)
+    out = torch.full_like(y, torch.nan)
+    total = torch.full((), torch.nan, device=CUDA_DEVICE)
+    _broadcast_gather_beside_sum(x, index, y, out, total)
+    # With `thread_idx()[0] < 63` on x[k], the last lane of each pass
+    # sees zero instead of x[3], even though the scalar has no lane axis.
+    torch.testing.assert_close(out, y + x[3], rtol=0, atol=0)
+    torch.testing.assert_close(total, x.float().sum(), rtol=0, atol=0)
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_scalar_jagged_reduction_tail_ignores_backing_storage() -> None:
