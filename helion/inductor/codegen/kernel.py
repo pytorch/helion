@@ -54,6 +54,7 @@ from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
 from ..support import names_rdim
+from ..support import rounded_dot
 from ..support import split_k_reduction
 from .overrides import HelionOverrides
 from .overrides import HelionPrinter
@@ -3726,7 +3727,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         #     tmp3 = tmp2 - 256.0
         rounded_nodes: OrderedSet[SchedulerNode] = (
             depends_on_names.copy()
-            if value in self.dot_results
+            if (value in self.dot_results or rounded_dot(current) is not None)
             and any(
                 isinstance(user.node, SchedulerNode)
                 and isinstance(user.node.node, ComputedBuffer)
