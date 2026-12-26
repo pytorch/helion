@@ -2068,7 +2068,7 @@ def prefer_computed_fragment_root(cg: GenerateAST, root_graph_id: int) -> bool:
         # The warp-MMA recurrence owner replaces the root (its captured
         # reductions are the dot's K extent).
         return False
-    graphs = cg.host_function.device_ir.graphs
+    graphs = cg.host_function.device_ir.source_graphs
     captured = captured_reduction_coordinates(env, graphs, root_graph_id=root_graph_id)
     owned_iota_axes = owned_iota_reduction_axes(cg)
     free = any(
@@ -2197,6 +2197,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         return False
     root = cg.current_root_graph_info
     assert root is not None
+    sources = cg.host_function.device_ir.source_graphs
     threads_required = (
         cg.device_function.config.get("cute_fragment_threads", 128) != 128
         and root.graph_id in env.config_spec.cute_fragment_thread_root_ids
@@ -2253,7 +2254,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         or warp_scan_required
     )
     capture_schedule_required = coordinate_schedule_required or warp_results_required
-    local_required = bool(local_atomic_allocations(cg.host_function.device_ir.graphs))
+    local_required = bool(local_atomic_allocations(sources))
     owned_iota_axes = (
         frozenset()
         if coordinate_schedule_required
@@ -2262,9 +2263,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         else owned_iota_reduction_axes(cg)
     )
     free_required = any(
-        node.graph is cg.host_function.device_ir.graphs[root.graph_id].graph
+        node.graph is sources[root.graph_id].graph
         and node.meta["lowering"].block_index not in owned_iota_axes
-        for node in free_iota_reductions(env, cg.host_function.device_ir.graphs)
+        for node in free_iota_reductions(env, sources)
     )
     physical_axes = (
         frozenset()
@@ -2277,7 +2278,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     captured_required = bool(
         captured_reduction_coordinates(
             env,
-            cg.host_function.device_ir.graphs,
+            sources,
             root_graph_id=root.graph_id,
             physical_axes=physical_axes,
         )
@@ -2307,9 +2308,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         )
     )
     state = cg.device_function.cute_state
-    full_reduction_required = requires_full_reduction_owner(
-        cg.host_function.device_ir.graphs
-    )
+    full_reduction_required = requires_full_reduction_owner(sources)
     if any(
         plan is not None
         for plan in (
@@ -2350,7 +2349,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
             and cg.device_function.config.get("cross_loop_pipeline") != "barrier"
         ):
             raise exc.InvalidConfig("shared row carry needs local phase barriers")
-        row_region = phase_region(ir.graphs, root.graph_id)
+        row_region = phase_region(sources, root.graph_id)
         if not row_phase_supported(env, row_region):
             raise exc.InvalidConfig("a row carry requires phase-local read-only inputs")
         if not fragment_destinations_are_disjoint(env, row_region):
@@ -2384,9 +2383,9 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
     shared_barrier = uses_shared_barrier(env.config_spec, cfg)
     if (multiple_roots and shared_barrier) or cg.host_function.partial_program:
         region = (
-            ir.graphs
+            sources
             if cg.host_function.partial_program
-            else shared_fragment_graphs(ir.graphs, root.graph_id)
+            else shared_fragment_graphs(sources, root.graph_id)
         )
         needs_selection = selection_needs_shared_coordinates(region)
         # Ordered flat lowering projects each root into a single-stage host.
@@ -2416,7 +2415,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         # proof; declining into the unowned scalar iota path would lose the
         # complete reduction. Repeated stores through one tensor retain their
         # existing ordered semantics.
-        if not fragment_destinations_are_disjoint(env, ir.graphs):
+        if not fragment_destinations_are_disjoint(env, sources):
             if local_required or fragment_schedule_required or full_reduction_required:
                 raise exc.InvalidConfig(
                     "fragment store destinations require disjoint storage"

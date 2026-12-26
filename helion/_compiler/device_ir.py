@@ -1679,6 +1679,9 @@ class DeviceIR:
         # A CuTe codegen view can restrict reduction strategies to one launch.
         # Axis identities and configuration slots remain owned by the full IR.
         self.codegen_active_block_ids: frozenset[int] | None = None
+        # Such a view can start from graphs whose reductions are already rolled;
+        # these are the same graphs before that (``source_graphs``).
+        self.unrolled_graphs: list[GraphInfo] | None = None
         # Reduction dims a backend rewrite removed reductions over (CuTe folds
         # the sum of a one-hot row); the unused ones retire with merged dims.
         self.retirable_reduction_block_ids: set[int] = set()
@@ -1690,6 +1693,11 @@ class DeviceIR:
         # Root ``for`` statements in source order (captured in ``lower_to_device_ir``).
         self.root_nodes: list[ast.For] = []
         self._has_atomic_ops: bool | None = None
+
+    @property
+    def source_graphs(self) -> list[GraphInfo]:
+        """The graphs with every reduction over its whole axis, as traced."""
+        return self.graphs if self.unrolled_graphs is None else self.unrolled_graphs
 
     def has_atomic_ops(self) -> bool:
         """True when any FX graph contains an ``hl.atomic_*`` call.
@@ -2594,12 +2602,15 @@ class DeviceIR:
         """
 
         temp = copy.copy(self)
-        temp.graphs = [g.copy() for g in self.graphs]
+        graphs = self.graphs if roll_reductions else self.source_graphs
+        temp.graphs = [g.copy() for g in graphs]
         temp._rebind_control_flow_captures()
         if self.host_function is not None:
             from .selected_tunable_types import specialize_selected_tunable_types
 
-            specialize_selected_tunable_types(self.host_function, temp.graphs, config)
+            specialize_selected_tunable_types(
+                self.host_function, graphs, temp.graphs, config
+            )
         if roll_reductions:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
