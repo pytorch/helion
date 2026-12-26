@@ -17,6 +17,7 @@ from typing import cast
 import torch
 from torch.fx import Node
 
+from ... import exc
 from ...language import _tracing_ops
 from ...language import atomic_ops
 from ...language import memory_ops
@@ -130,6 +131,19 @@ def _dot_output_domain(
         return tuple(rewrite_ownership(term, mapping) for term in project())
 
     return domain
+
+
+class WholeTileProductsTooLarge(exc.Base):
+    """The padded operand copies of the products over whole tiles push the root
+    ``root_id`` past the shared memory of a CTA.
+
+    ``generate_ast`` generates the kernel again with these products of the root in
+    the scalar loop (``CuteEnvState.scalar_whole_tile_roots``).
+    """
+
+    def __init__(self, root_id: int) -> None:
+        super().__init__(root_id)
+        self.root_id = root_id
 
 
 class FragmentDotEmitter(FragmentMemoryEmitter):
@@ -330,14 +344,16 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         """The contraction length when it is a compile-time constant.
 
         ``logical_axis_extent`` intersects the staged capacity with the live
-        bound of a tiled axis: a per-CTA boundary (``offsets``) is dynamic and
-        declines, a static reduction extent clips the capacity.
+        bound of a tiled axis: that of a tile that can be partial (``offsets``) is
+        dynamic and declines, a static reduction extent clips the capacity.  A
+        whole tile declines too where ``whole_tile_products`` is off.
         """
         bid = self.env.resolve_block_id(fake.shape[-1])
         if bid is None:
             return capacity
         if bid in self.offsets:
-            return None
+            whole = self.whole_tile_products and self.whole_tile_width(bid) == capacity
+            return capacity if whole else None
         if self.env.block_sizes[bid].reduction:
             extent = self.static_extent(self.env.block_sizes[bid].numel)
             return None if extent is None else min(capacity, extent)
@@ -374,6 +390,8 @@ class FragmentDotEmitter(FragmentMemoryEmitter):
         contraction = self.static_contraction(left_fake, lhs.shape[-1])
         if contraction is None or contraction <= 0:
             return None
+        if self.env.resolve_block_id(left_fake.shape[-1]) in self.offsets:
+            self.used_whole_tile_products = True
         return contraction
 
     def host_storages_disjoint(self, left: torch.Tensor, right: torch.Tensor) -> bool:

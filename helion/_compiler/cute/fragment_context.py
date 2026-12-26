@@ -624,6 +624,10 @@ class FragmentContext:
         # the helpers' import, added once the root is committed (a capacity
         # decline of the scratch body must leave the module untouched).
         self.wants_mma_preamble = False
+        # Whether a product over the whole tiles of a loop may take the tensor cores,
+        # and whether one did.
+        self.whole_tile_products = True
+        self.used_whole_tile_products = False
         # Host stores already written by the mma lanes of the dot they
         # consume (``DirectStoreSink``): the store node lowers to nothing.
         self.direct_stores: set[Node] = set()
@@ -824,7 +828,18 @@ class FragmentContext:
 
         return predicate
 
+    def whole_tile_width(self, block: int) -> int | None:
+        """The width of the tiles of ``block`` when none of them is partial: its loop
+        steps by the tile over a static interval that the tile divides."""
+        interval = self.tile_intervals.get(self.offsets[block])
+        width = self.df.resolved_block_size(block)
+        if interval is None or not isinstance(width, int):
+            return None
+        return None if (interval[1] - interval[0]) % width else width
+
     def tile_live_extent(self, block: int, capacity: int) -> str:
+        if self.whole_tile_width(block) == capacity:
+            return str(capacity)
         offset, end = self.offsets[block], self.bounds[block]
         if self._native_tile_bounds(block):
             return f"min({capacity}, ({end}) - ({offset}))"
