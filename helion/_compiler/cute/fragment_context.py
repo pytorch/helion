@@ -162,6 +162,8 @@ class Fragment:
     # ``(row bytes, element bytes)`` of the staged tile this recipe reads,
     # when it is one tile read in its own element order.
     physical_row: tuple[int, int] | None = None
+    # The host window a deferred load reads.
+    window: HostWindow | None = None
 
     def read(self, indices: tuple[str, ...]) -> str:
         assert len(indices) == len(self.shape)
@@ -201,6 +203,18 @@ class HostTensor:
     node: Node | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True)
+class HostWindow:
+    """An indexed host tensor: its subscripts and the address of a coordinate."""
+
+    tensor: HostTensor
+    indices: list[object]
+    # The window coordinates that each subscript consumes.
+    index_coordinates: list[tuple[int | None, ...]]
+    # The pointer and the live predicate of one element.
+    address: Callable[[tuple[str, ...]], tuple[str, str]]
+
+
 @dataclass
 class DirectStoreSink:
     """The host store that consumes an mma result straight from the lane
@@ -216,6 +230,7 @@ class DirectStoreSink:
     # walk whole aligned 16-byte packets: the two adjacent columns of one
     # lane then leave as one aligned vector store.
     lanes: int | None = None
+    window: HostWindow | None = None
 
 
 def _fragment_logical_shape(

@@ -108,6 +108,7 @@ _BASE_VALID_KEYS = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -337,6 +338,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -516,6 +518,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -647,6 +650,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io

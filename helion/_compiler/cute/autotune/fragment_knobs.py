@@ -63,6 +63,8 @@ from .heuristics.cute_fragment_common import fragment_root_regions
 from .heuristics.cute_fragment_reduction import MODES as REDUCTION_MODES
 from .heuristics.cute_fragment_reduction import fragment_warp_reduction_supported
 from .heuristics.cute_fragment_reduction import reduction_modes
+from .heuristics.cute_fragment_register_lanes import CHOICES as REGISTER_LANE_CHOICES
+from .heuristics.cute_fragment_register_lanes import OFF as REGISTER_LANES_OFF
 from .heuristics.cute_fragment_resources import fragment_resource_carrier
 from .heuristics.cute_fragment_scan_exports import validate_scan_exports
 from .heuristics.cute_fragment_warp_producer_regions import (
@@ -537,6 +539,52 @@ def _min_threads_plan(
     return plan
 
 
+def _register_plan(ctx: CoverageContext, carrier: Carrier) -> CoveragePlan | None:
+    """Every witness's block holds the largest value of the root in registers.
+
+    It has two warps at least, so that the sums over warps can ride on it.
+    """
+    from ..fragment_registers import block_threads_for
+
+    spec = ctx.spec
+    sizes = list(cast("Iterable[int]", carrier.config.config.get("block_sizes", ())))
+
+    def width(block: int) -> int | None:
+        value = spec.block_sizes.config_get(sizes, block, None)
+        return value if isinstance(value, int) else None
+
+    host = ctx.device_ir.host_function
+    assert host is not None
+    with host:
+        threads = max(
+            block_threads_for(
+                ctx.env,
+                region.graphs,
+                width,
+                [count for count in cute_fragment_threads.THREADS if count >= 64],
+            )
+            for region in fragment_regions(ctx.device_ir)
+            if region.root in spec.cute_fragment_register_lanes_root_ids
+        )
+
+    def on_block(config: Config) -> Config:
+        return Config.from_dict(
+            deepcopy(config.config) | {"cute_fragment_threads": threads}
+        )
+
+    dependencies = carrier.dependencies
+    if threads != 128:
+        dependency = _thread_group_dependency(ctx, threads)
+        if dependency is None:
+            return None
+        dependencies = (dependency, *dependencies)
+    resource = ctx.resource_carrier
+    return _default_plan(
+        replace(ctx, resource_carrier=None if resource is None else on_block(resource)),
+        replace(carrier, config=on_block(carrier.config), dependencies=dependencies),
+    )
+
+
 def _stripped_plan(ctx: CoverageContext, carrier: Carrier) -> CoveragePlan | None:
     """The effective config with the knob on, stripped of the knob, is the witness."""
     generation = ctx.spec.create_config_generation()
@@ -805,6 +853,12 @@ def fragment_supported(env: CompileEnvironment, region: FragmentRegion) -> bool:
 def _nodes(region: FragmentRegion) -> Iterable[Node]:
     for info in region.graphs:
         yield from info.graph.nodes
+
+
+def _holds_registers(env: CompileEnvironment, region: FragmentRegion) -> bool:
+    from ..fragment_registers import register_layout_supported
+
+    return register_layout_supported(env, region.graphs, allow_unbound=True)
 
 
 def _has_scan(env: CompileEnvironment, region: FragmentRegion) -> bool:
@@ -1607,6 +1661,30 @@ REGISTER_LOADS = FragmentKnob(
     root_ids_attr="cute_fragment_register_load_root_ids",
     coverage=KnobCoverage(rollback=False, plan=_thread_coupled_plan(None)),
 )
+REGISTER_LANES = FragmentKnob(
+    "cute_fragment_register_lanes",
+    "register_lanes",
+    115,
+    (discovery_supported, _holds_registers),
+    coverage=KnobCoverage(
+        domain=REGISTER_LANE_CHOICES,
+        legacy=REGISTER_LANES_OFF,
+        # A root whose values have one axis takes all 32 lanes for it.
+        witness_values=(16, 4, 32),
+        resource=False,
+        plan=_register_plan,
+    ),
+)
+REGISTER_WARP_SUMS = FragmentKnob(
+    "cute_fragment_register_warp_sums",
+    "register_warp_sums",
+    116,
+    (discovery_supported, _holds_registers),
+    root_ids_attr="cute_fragment_register_lanes_root_ids",
+    coverage=KnobCoverage(
+        carrier=_parent_carrier(("cute_fragment_register_lanes", 1)), resource=False
+    ),
+)
 WARP_RESULTS = FragmentKnob(
     "cute_fragment_warp_results",
     "warp_results",
@@ -1908,6 +1986,8 @@ FRAGMENT_KNOBS: tuple[FragmentKnob, ...] = (
     WARP_PRODUCER_REGIONS,
     BOUNDED_GATHER,
     PURE_PRODUCER_REGIONS,
+    REGISTER_LANES,
+    REGISTER_WARP_SUMS,
     HALF_MMA,
 )
 
@@ -1988,6 +2068,8 @@ CuteFragmentWarpProducerRegionsHeuristic = fragment_knob_heuristic(
     WARP_PRODUCER_REGIONS
 )
 CuteFragmentBoundedGatherHeuristic = fragment_knob_heuristic(BOUNDED_GATHER)
+CuteFragmentRegisterLanesHeuristic = fragment_knob_heuristic(REGISTER_LANES)
+CuteFragmentRegisterWarpSumsHeuristic = fragment_knob_heuristic(REGISTER_WARP_SUMS)
 CuteFragmentPureProducerRegionsHeuristic = fragment_knob_heuristic(
     PURE_PRODUCER_REGIONS
 )
@@ -2045,5 +2127,9 @@ register_fragment_warp_producer_regions_coverage = fragment_knob_registrar(
 register_fragment_bounded_gather_coverage = fragment_knob_registrar(BOUNDED_GATHER)
 register_fragment_pure_producer_regions_coverage = fragment_knob_registrar(
     PURE_PRODUCER_REGIONS
+)
+register_fragment_register_lanes_coverage = fragment_knob_registrar(REGISTER_LANES)
+register_fragment_register_warp_sums_coverage = fragment_knob_registrar(
+    REGISTER_WARP_SUMS
 )
 register_fragment_half_mma_coverage = fragment_knob_registrar(HALF_MMA)

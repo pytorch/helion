@@ -113,15 +113,18 @@ def contiguous_packet_lanes(
     shape: tuple[int, ...],
     dtype: torch.dtype,
     index_coordinates: list[tuple[int | None, ...]],
+    lanes: int | None = None,
 ) -> int | None:
     """The address and predicate of the first lane cover the whole packet.
 
-    This does not prove base alignment: callers guard the effective address
-    at runtime or separately prove that the allocation and its offset align.
+    The packet holds ``lanes`` elements, 16 bytes unless given. This does not
+    prove base alignment: callers guard the effective address at runtime or
+    separately prove that the allocation and its offset align.
     """
     from .fragment_context import Fragment
 
-    lanes = packet_lanes(dtype)
+    if lanes is None or packet_lanes(dtype) is None:
+        lanes = packet_lanes(dtype)
     if lanes is None or not shape or shape[-1] % lanes or shape[-1] < lanes:
         return None
     fake = tensor.value
