@@ -928,6 +928,95 @@ def reduction_types(features: SIMDKernelFeatures) -> OrderedSet[str | None]:
     )
 
 
+def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
+    """Whether a kernel with a reduction of ``reduction_type`` (an online
+    softmax or a Welford reduction) reads each rdim again after it: another
+    reduction over the rdim or a value of each element of it that depends on
+    the reduction's results, as the output of softmax(x, -1) or the sum of it,
+    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
+    where one block reads it once; a kernel that only reduces the rdim, as
+    cross-entropy's max and log-sum-exp, reads it once either way, and one
+    block of 262144 lanes is slower than the loop for them. So does one that
+    also writes a value of each element the reduction's results do not reach,
+    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
+    the loop writes it in the pass that reduces the rdim."""
+    total = sympy.Mul(features.numel, features.reduction_numel)
+    nodes = features.scheduler_nodes()
+    # The buffers the reduction's results reach, in kernel order: its own, then
+    # those of the nodes that read one of them.
+    reached = OrderedSet(
+        name
+        for node in nodes
+        if isinstance(node.node, ComputedBuffer)
+        and node.node.get_reduction_type() == reduction_type
+        for name in node.get_buffer_names()
+    )
+    for node in nodes:
+        if not isinstance(node.node, ComputedBuffer) or not any(
+            dep.name in reached for dep in node.read_writes.reads
+        ):
+            continue
+        if node.is_reduction() or V.graph.sizevars.statically_known_equals(
+            sympy_product(node.get_ranges()[0]), total
+        ):
+            return True
+        reached.update(node.get_buffer_names())
+    return False
+
+
+def short_matmul_rows(features: SIMDKernelFeatures) -> bool:
+    """A row variance reading the full output of a native matmul.
+
+    For h = a @ b + r, return h, torch.var_mean(h, -1), the addition can be
+    attached to either call. Look for the product behind the row in its
+    producer's fused group. A broadcast bias computed by another product
+    does not supply a full row for every output. A kernel that reads its
+    rows again (rereads_rdim()) uses one block already.
+
+    At [2048, 2560] on GB300 the dot with bias and residual and the
+    statistics took 23.55 us with one block per row, 24.64 us with a loop.
+    Rows of 1536 values take the same time both ways, and one block needs
+    no Welford updates in the kernel. A handful of rows (16 of 4096) did as
+    well with the loop. Up to 1024 values already take Inductor's
+    persistent path.
+    """
+    if not (
+        helion_config.backend == "cute"
+        and V.graph.sizevars.statically_known_geq(features.numel, 128)
+        and V.graph.sizevars.statically_known_gt(features.reduction_numel, 1024)
+        and V.graph.sizevars.statically_known_leq(features.reduction_numel, 4096)
+        and "welford_reduce" in reduction_types(features)
+        and features.get_reduction_hint() == ReductionHint.INNER
+        and not rereads_rdim(features, "welford_reduce")
+    ):
+        return False
+    total = sympy.Mul(features.numel, features.reduction_numel)
+    statistics = [
+        sn
+        for sn in features.reduction_nodes()
+        if isinstance(sn.node, ComputedBuffer)
+        and sn.node.get_reduction_type() == "welford_reduce"
+    ]
+    return any(
+        isinstance(dep, MemoryDep)
+        and V.graph.sizevars.statically_known_equals(dep.get_numel(), total)
+        and isinstance(
+            producer := node.scheduler.name_to_buf[dep.name].defining_op, SchedulerNode
+        )
+        # A SchedulerNode can hold a template. Only computed buffers
+        # support is_native_matmul(), including within a fused producer.
+        and any(
+            isinstance(part.node, ComputedBuffer)
+            and part.is_native_matmul()
+            and (part is producer or part.get_name() in producer.ancestors)
+            for part in node.scheduler.get_fused_node(producer).get_nodes()
+        )
+        for node in features.scheduler_nodes()
+        if any(node is sn or node.get_name() in sn.ancestors for sn in statistics)
+        for dep in node.unmet_dependencies
+    )
+
+
 def stock_persistent_variant(features: SIMDKernelFeatures, cooperative: bool) -> bool:
     """Whether stock Inductor compiles the kernel of `features` persistent as
     well: Triton's rule as config.triton.multi_kernel asks it, which raises its
@@ -1245,6 +1334,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # hl.rand needs CuTe's word0 stream. The other draws inline helpers
         # from rng.py that address the Philox words directly.
         self.uses_rand = False
+        # Whether a persistent sum adds the lanes of a packet apart
+        # (codegen_kernel()).
+        self.sums_lanes_apart = False
         self.extra_imports: OrderedSet[str] = OrderedSet()
         # Whether store() wrote the parts of a complex output (codegen_kernel()
         # then asks ptxas for -O2).
@@ -2861,6 +2953,16 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # word0 keeps a model's dropout masks the same on every backend.
         if self.uses_rand and helion_config.backend == "cute":
             after_fast_math.append('cute_rng_stream="word0"')
+        # A thread of a persistent row adds its values one after another. Let
+        # the search use only configs that sum the lanes of a packet apart and
+        # join them as (0 + 4) + (2 + 6) + ... at the end.
+        # For the variance of 4096 values after a matmul the largest error of
+        # a tuned kernel on GB300 was 15.8 float32 spacings with one sum and
+        # is 2.2 with eight.
+        if self.sums_lanes_apart:
+            after_fast_math.append(
+                'autotune_config_overrides={"cute_independent_reduction": True}'
+            )
         imports, settings = _kernel_header(
             extra_imports=list(self.extra_imports),
             before_fast_math=before_fast_math,
@@ -4816,7 +4918,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         partials of a split reduction's first kernel. Each block of tile_r is
         reduced to its own weight, mean and m2, welford_reduce's in two sums
         over the block in registers (the mean, then the deviations' spread;
-        three in a layout split's guarded first kernel, four in the corrected
+        three with the overflow guard below, four in the corrected
         two-pass below),
         welford_combine's from its partials (their weights' sum, their weighted
         mean corrected by their deviations from it, their m2 plus the spread of
@@ -4870,7 +4972,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
         # Two sums over each block, as Inductor's welford_reduce_fallback()
         # reduces a persistent rdim: the mean, then m2, the deviations' spread
-        # (three where a layout split's first kernel sums x beside x * s under
+        # (three where the kernel sums x beside x * s under
         # the guard below; four where the corrected two-pass below also sums
         # the squares of x * s, and the deviations from the mean before m2).
         # As there, a mean that rounds leaves the deviations a mean of their
@@ -4924,6 +5026,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # constant channels still get the variance 0, and float32 inputs
             # keep the correction, which their blocks of a large mean and a
             # small spread need to stay within stock's errors.
+            # Short rows after a matmul keep the correction unless adding
+            # equal values is exact. With 4096 copies of 0.55 * 2**100
+            # in float32, a chain of 128 adds per lane can round enough
+            # to overflow (x - mean) ** 2 instead of getting zero.
+            matmul_rows = self.persistent_reduction and short_matmul_rows(
+                self.features.with_tiling_scores(self.tiling_scores)
+            )
             # A returned h = (a @ b).float() may store the FP32 accumulator
             # directly. Check the actual load even for a BF16 matmul.
             matmul_columns = (
@@ -4933,7 +5042,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 and matmul_welford_stage(self.current_node.node, self.features)
             )
             corrected = not self.mix_order_reduction and (
-                (matmul_columns and not self.exact_binade_sums(value))
+                ((matmul_rows or matmul_columns) and not self.exact_binade_sums(value))
                 or (
                     self.flat_runs
                     and not self.persistent_reduction
@@ -4957,8 +5066,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             guarded = (
                 self.persistent_reduction
                 and not corrected
-                and self.first_kernel_of_layout_split()
+                # Even an exact sum of bfloat16 values can overflow.
+                # For a row of 1536 copies of 2**122 use the finite
+                # sum(h / 2048) / (1536 / 2048) when sum(h) overflows.
+                and (self.first_kernel_of_layout_split() or matmul_rows)
             )
+            self.sums_lanes_apart |= matmul_rows
             if self.persistent_reduction:
                 # The rdim is one block of R values: the number 300.0,
                 # rather than the sum of hl.full([], 1.0, ...).expand(rdim),
@@ -5009,12 +5122,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 # config rolls r, one more pass and one more load slot
                 # (load_eviction_policies), which would change the config spec.
                 plain_total = block_sum(value) if guarded else None
-                mean = ops.truediv(total, ops.mul(weight, scale))
+                # Even when all terms sum exactly, an approximate divide
+                # can miss the mean of a constant row. For 4095 copies of
+                # bf16(1e37), an error of one fp32 ulp makes (x - mean)**2
+                # overflow. Divide both candidate sums with div.rn.f32.
+                divide = ops.div_rn if guarded and matmul_rows else ops.truediv
+                mean = divide(total, ops.mul(weight, scale))
                 if plain_total is not None:
                     # The plain mean wherever the sum of x is finite, as before;
                     # the scaled sum's where finite values overflow it, whose
                     # products x * s are exact at that size.
-                    plain = ops.truediv(plain_total, weight)
+                    plain = divide(plain_total, weight)
                     overflows = ops.logical_or(ops.isinf(plain), ops.isnan(plain))
                     mean = ops.where(overflows, mean, plain)
                 if corrected:

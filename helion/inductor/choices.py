@@ -64,6 +64,8 @@ from .codegen.kernel import HelionKernel
 from .codegen.kernel import binade_sums_exact
 from .codegen.kernel import kept_whole
 from .codegen.kernel import matmul_welford_stage
+from .codegen.kernel import rereads_rdim
+from .codegen.kernel import short_matmul_rows
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
@@ -123,42 +125,6 @@ PERSISTENT_WELFORD_RDIM = 2**18
 # HelionChoices.parts_stay_persistent() asks it while lowering, where only the
 # split's inner_reduction is known).
 STOCK_PERSISTENT_RDIM = {"inner": 1024 * 16, "other": 64 * 16}
-
-
-def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
-    """Whether a kernel with a reduction of ``reduction_type`` (an online
-    softmax or a Welford reduction) reads each rdim again after it: another
-    reduction over the rdim or a value of each element of it that depends on
-    the reduction's results, as the output of softmax(x, -1) or the sum of it,
-    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
-    where one block reads it once; a kernel that only reduces the rdim, as
-    cross-entropy's max and log-sum-exp, reads it once either way, and one
-    block of 262144 lanes is slower than the loop for them. So does one that
-    also writes a value of each element the reduction's results do not reach,
-    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
-    the loop writes it in the pass that reduces the rdim."""
-    total = sympy.Mul(features.numel, features.reduction_numel)
-    nodes = features.scheduler_nodes()
-    # The buffers the reduction's results reach, in kernel order: its own, then
-    # those of the nodes that read one of them.
-    reached = OrderedSet(
-        name
-        for node in nodes
-        if isinstance(node.node, ComputedBuffer)
-        and node.node.get_reduction_type() == reduction_type
-        for name in node.get_buffer_names()
-    )
-    for node in nodes:
-        if not isinstance(node.node, ComputedBuffer) or not any(
-            dep.name in reached for dep in node.read_writes.reads
-        ):
-            continue
-        if node.is_reduction() or V.graph.sizevars.statically_known_equals(
-            sympy_product(node.get_ranges()[0]), total
-        ):
-            return True
-        reached.update(node.get_buffer_names())
-    return False
 
 
 def rereads_one_pass_rdim(features: SIMDKernelFeatures) -> bool:
@@ -2351,11 +2317,14 @@ class HelionChoices(InductorChoices):
         that reads each rdim again after it (rereads_rdim()), which the
         autotuner can keep in registers across those passes. Both kernels of
         a matmul's column Welford split (matmul_welford_stage()) also use
-        one block. Otherwise a kernel that only reduces the rdim keeps the
-        loop, which reads it once. With the Metal backend, a kernel of sums,
-        maxes and the like over an rdim one threadgroup reads in one pass is
-        one block where it reads the rdim again after the reduction
-        (rereads_one_pass_rdim()). Other
+        one block. A Welford reduction of short rows after a matmul
+        (short_matmul_rows()) keeps each row in registers, so taking its
+        mean then its variance avoids the loop's Welford merges without
+        reading the row from memory twice. Otherwise a kernel that only
+        reduces the rdim keeps the loop, which reads it once. With the Metal
+        backend, a kernel of sums, maxes and the like over an rdim one
+        threadgroup reads in one pass is one block where it reads the
+        rdim again after the reduction (rereads_one_pass_rdim()). Other
         devices and backends keep Triton's rule, and
         config.triton.persistent_reductions off still asks for loops. The kernel
         keeps an rdim it cannot write as one block in a loop, whatever this says:
@@ -2388,6 +2357,8 @@ class HelionChoices(InductorChoices):
                         features.reduction_numel, longest
                     ) and rereads_rdim(features, reduction_type):
                         looped = looped - OrderedSet([reduction_type])
+                if "welford_reduce" in looped and short_matmul_rows(features):
+                    looped = looped - OrderedSet(["welford_reduce"])
             if not any(
                 isinstance(node.node, ComputedBuffer)
                 and (

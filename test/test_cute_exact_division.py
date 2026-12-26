@@ -1767,7 +1767,10 @@ def test_several_rows_per_thread_renders_roll_back_the_lane_accumulators() -> No
             )
             saves, restores = _saved_names(exact)
             assert saves and saves == restores, (kernel.fn.__name__, config, exact)
-            assert all(name.endswith("_acc") for name in saves), saves
+            assert all(
+                name.endswith("_acc") or name.startswith("_cute_rolled_sum_")
+                for name in saves
+            ), saves
 
 
 # The several-rows and the one-row packet configs on this shape are rendered
