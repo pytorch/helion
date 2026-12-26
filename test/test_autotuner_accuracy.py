@@ -3255,9 +3255,9 @@ class TestFp8UlpAccuracy(unittest.TestCase):
         return (torch.randn(n, generator=generator) * 0.3).to(self.DTYPE)
 
     def _ulp(self, values: torch.Tensor) -> torch.Tensor:
-        from helion.autotuner.accuracy import _fp8_ulp
+        from helion.autotuner.accuracy import _ulp
 
-        return _fp8_ulp(values.abs(), self.DTYPE)
+        return _ulp(values.abs(), self.DTYPE)
 
     def _check(self, actual: torch.Tensor, expected: torch.Tensor, mode: str) -> None:
         from helion.autotuner.accuracy import assert_close
@@ -3677,11 +3677,11 @@ class TestAccuracyCheck(unittest.TestCase):
         self.assertNotEqual(key(peak()), key())
         self.assertEqual(key(peak()), key(peak()))
         self.assertNotEqual(key(peak()), key(peak(0.05)))
-        # A disabled check validates nothing; arbitrary callbacks keep the
-        # baseline key within the current input-cloning version.
+        # Disabled checks keep the old key. Arbitrary callbacks must not
+        # reuse a winner that passed only the default roundoff check.
         self.assertEqual(key(peak(), enabled=False), key())
-        self.assertEqual(key(lambda actual, expected: None), key())
-        self.assertEqual(key(Subclass(atol=0.02, rtol=0.0)), key())
+        self.assertNotEqual(key(lambda actual, expected: None), key())
+        self.assertNotEqual(key(Subclass(atol=0.02, rtol=0.0)), key())
 
     def test_bitwise_fp8_byte_tolerance_never_reaches_inf_or_nan(self) -> None:
         check = AccuracyCheck(atol=0.02, rtol=0.02, fp8_accuracy="bitwise")

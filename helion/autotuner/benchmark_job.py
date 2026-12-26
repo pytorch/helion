@@ -15,6 +15,8 @@ import torch
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_unflatten
 
+from .accuracy import RoundoffLimits
+from .accuracy import TensorLimits
 from .accuracy import assert_close
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
@@ -707,6 +709,7 @@ class AccuracyCheckJob:
     baseline_post_args_path: str | None = None
     check_input_accuracy: bool = True
     primary_baseline_path: str | None = None
+    roundoff: RoundoffLimits = dataclasses.field(default_factory=RoundoffLimits)
 
     def __call__(self) -> AccuracyCheckResult:
         # Keep compile/launch diagnostics out of the autotune progress stream.
@@ -750,7 +753,7 @@ class AccuracyCheckJob:
                 _unload_compiled_fn(fn)
 
         try:
-            self._check(output, baseline_output)
+            self._check(output, baseline_output, self.roundoff.outputs)
             if (
                 self.mutated_arg_indices
                 and self.check_input_accuracy
@@ -761,7 +764,9 @@ class AccuracyCheckJob:
             return AccuracyCheckResult(ok=False, message=str(e))
         return AccuracyCheckResult(ok=True)
 
-    def _check(self, actual: object, expected: object) -> None:
+    def _check(
+        self, actual: object, expected: object, roundoff: TensorLimits | None
+    ) -> None:
         assert_close(
             actual,
             expected,
@@ -769,6 +774,7 @@ class AccuracyCheckJob:
             rtol=self.rtol,
             scale_atol_by_expected_rms=self.scale_atol,
             fp8_accuracy=self.fp8_accuracy,
+            roundoff=roundoff,
         )
 
     def _check_post_args(
@@ -793,15 +799,17 @@ class AccuracyCheckJob:
                 # Keep the whole view so the device reductions for scaled atol
                 # see exactly the same values, strides and chunk boundaries.
                 try:
-                    for actual, ref in zip(args, host, strict=True):
-                        self._check(actual, _restore_view(ref, device))
+                    for i, (actual, ref) in enumerate(zip(args, host, strict=True)):
+                        limit = (self.roundoff.args or {}).get(i)
+                        limits = {0: limit} if limit else None
+                        self._check(actual, _restore_view(ref, device), limits)
                 except AssertionError as error:
                     # torch.testing can keep the failed pair alive through
                     # a traceback cycle, costing the next candidate a view.
                     traceback.clear_frames(error.__traceback__)
                     raise
                 return
-        self._check(args, _load_trusted_baseline_output(path))
+        self._check(args, _load_trusted_baseline_output(path), self.roundoff.args)
 
 
 def merge_shape_matched_baseline(
