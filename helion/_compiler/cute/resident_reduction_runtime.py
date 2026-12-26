@@ -38,6 +38,30 @@ def _cute_resident_copy_async(
 
 
 @cute.jit
+def _cute_resident_copy_within(
+    source: cute.Tensor,
+    destination: cute.Tensor,
+    source_offset: cutlass.Int32,
+    destination_offset: cutlass.Int32,
+    width: cutlass.Constexpr[int],
+    extent: cutlass.Constexpr[int],
+) -> None:
+    """``_cute_resident_copy_async`` of the elements that the tensor has.  A
+    window reaches past the features' elements, at either end of it."""
+    # (against constants: a sum with the offset could wrap)
+    if source_offset >= 0 and source_offset <= extent - width:
+        _cute_resident_copy_async(
+            source, destination, source_offset, destination_offset, width
+        )
+    else:
+        for lane in cutlass.range_constexpr(width):
+            if source_offset >= -lane and source_offset < extent - lane:
+                (destination.iterator + destination_offset + lane).store(
+                    (source.iterator + source_offset + cutlass.Int32(lane)).load()
+                )
+
+
+@cute.jit
 def _cute_resident_sums(
     values: cute.Tensor, threads: cutlass.Constexpr[int]
 ) -> cute.Tensor:
@@ -92,7 +116,9 @@ def _cute_resident_sums_disjoint(
 ) -> cute.Tensor:
     # The caller supplies disjoint row slices and the retirement barrier.
     # A serial deferred caller proves its next-group ready barrier dominates
-    # same-slice reuse; this helper retains the full-CTA publication barrier.
+    # same-slice reuse. A caller with two or more dependent sums relies on
+    # each sum's publication barrier to retire the previous sum's slice. This
+    # helper retains the full-CTA publication barrier (one warp has none).
     result = cute.make_rmem_tensor(values.shape, cutlass.Float32)
     if cutlass.const_expr(threads <= 32):
         for index in cutlass.range_constexpr(cute.size(values)):

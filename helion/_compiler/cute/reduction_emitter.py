@@ -1507,6 +1507,17 @@ class CutePersistentReductionEmitter(
                 width = _configured_block_entry(
                     fn, "cute_vector_widths", block_index, 1
                 )
+                if (
+                    strategy._thread_count * lane_extent == size_hint
+                    and lane_extent.bit_count() == 1
+                ):
+                    # A row that the lanes fill gives each thread a packet of
+                    # its own, narrower than asked for where it holds fewer
+                    # features: 1024 over 256 threads, 4.  With 8 the row would
+                    # be loaded by half of the threads.  (A row with masked
+                    # lanes keeps the width asked for: whether a narrower one
+                    # is faster there was not measured.)
+                    width = min(width, lane_extent)
                 fn.cute_state.lanes.resident_reduction_layouts[
                     strategy._synthetic_cute_lane_var
                 ] = ResidentReductionLayout(
@@ -1514,7 +1525,7 @@ class CutePersistentReductionEmitter(
                     feature_extent=size_hint,
                     threads=strategy._thread_count,
                     lane_extent=lane_extent,
-                    vector_width=min(width, lane_extent),
+                    vector_width=width,
                     index_name=strategy.index_var(block_index),
                 )
             # Tested against the lane extent AFTER the cap: a row the

@@ -400,6 +400,7 @@
  "test/test_cute_reshape_store_reread.py": 2.0,
  "test/test_cute_resident_row_widths.py": 13.8,
  "test/test_cute_resident_sequence.py": 49.3,
+ "test/test_cute_resident_sweeps.py": 41.7,
  "test/test_cute_resolved_load_mask.py": 11.3,
  "test/test_cute_role_local_renders.py": 51.1,
  "test/test_cute_role_warp_width.py": 11.9,

@@ -1630,25 +1630,8 @@ def _split_one_lane_loop(
     consume_carry_indices: set[int] = set()
     if all_carry_indices and running_sum is None:
         for index in sorted(all_carry_indices):
-            indices, _written = _backward_slice(
-                body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
-            )
-            single_slice = {index, *indices}
-            has_invalid_carry_effect = any(
-                _contains_unduplicatable_op(body[stmt_index])
-                or (stmt_index != index and _has_side_effect(body[stmt_index]))
-                for stmt_index in single_slice
-            ) or any(
-                stmt_index > marker_index
-                and rename_groups.get(marker.input_name, marker.input_name)
-                in {
-                    rename_groups.get(name, name)
-                    for name in ReadWrites.from_ast(body[stmt_index]).writes
-                }
-                for marker_index, marker in markers
-                for stmt_index in single_slice
-            )
-            if has_invalid_carry_effect:
+            single_slice = _lane_carry_slice(body, index, markers, rename_groups)
+            if single_slice is None:
                 # Rebinding a reduction's input behind its marker, or an
                 # unduplicatable / side-effecting carry producer, cannot run in
                 # either pass: leave it unexempted so owner guards refuse it.
@@ -3393,6 +3376,35 @@ def _split_staged_matmul_lane_reductions(
     return [*prefix, *scheduled] if scheduled is not None else None
 
 
+def _lane_carry_slice(
+    body: list[ast.AST],
+    index: int,
+    markers: list[tuple[int, _LaneReduceMarker]],
+    rename_groups: dict[str, str],
+) -> set[int] | None:
+    """The statements computing a private hand-back, if safe in a lane pass."""
+    indices, _written = _backward_slice(
+        body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
+    )
+    single_slice = {index, *indices}
+    if any(
+        _contains_unduplicatable_op(body[i])
+        or (i != index and _has_side_effect(body[i]))
+        for i in single_slice
+    ) or any(
+        i > marker_index
+        and rename_groups.get(marker.input_name, marker.input_name)
+        in {
+            rename_groups.get(name, name)
+            for name in ReadWrites.from_ast(body[i]).writes
+        }
+        for marker_index, marker in markers
+        for i in single_slice
+    ):
+        return None
+    return single_slice
+
+
 def _split_dependent_lane_reductions(
     loop: ast.For,
     lane_var: str,
@@ -3522,8 +3534,26 @@ def _split_dependent_lane_reductions(
         stmt for idx, stmt in enumerate(body) if idx not in marker_indices
     ]
     keep_indices = _live_phase2_indices(consume_candidates)
+    # The final pass of a dependent reduction also hands back a lane's
+    # values to the next trip of the enclosing loop. For example, after
+    # centering each row then summing its squares, the tile may collect
+    #     sum_tile_acc_lane_next.append(sum_tile_acc)
+    #     acc_lane_next.append(acc)
+    # These are thread-private lists, not stores with one owning thread.
+    # The generic store check rejects such calls as unknown side effects.
+    # Require the same proof as for independent reductions. This keeps
+    # the conservative check for a rebind even though each dependent
+    # sum only sees the statements up to its own marker.
+    hand_backs = {
+        id(stmt)
+        for index, stmt in enumerate(body)
+        if getattr(stmt, HELION_LANE_CARRY_ATTR, False)
+        and _lane_carry_slice(body, index, markers, rename_groups) is not None
+    }
     varying_indices = {
-        idx for idx, stmt in enumerate(consume_candidates) if is_lane_varying(stmt)
+        idx
+        for idx, stmt in enumerate(consume_candidates)
+        if is_lane_varying(stmt) or id(stmt) in hand_backs
     }
     once_indices = {
         idx for idx, stmt in enumerate(consume_candidates) if id(stmt) in between
@@ -3543,12 +3573,16 @@ def _split_dependent_lane_reductions(
         lane_varying_stmt = idx in varying_indices
         if (lane_varying_stmt and idx not in keep_indices) or idx in once_indices:
             continue
-        owner_exprs = _lane_reduction_owner_exprs_for_statement(
-            stmt,
-            markers,
-            marker_dependencies,
-            thread_axes_before.get(id(stmt), thread_axis_names),
-            scalar_defs_before.get(id(stmt), {}),
+        owner_exprs = (
+            []
+            if id(stmt) in hand_backs
+            else _lane_reduction_owner_exprs_for_statement(
+                stmt,
+                markers,
+                marker_dependencies,
+                thread_axes_before.get(id(stmt), thread_axis_names),
+                scalar_defs_before.get(id(stmt), {}),
+            )
         )
         cloned = _guard_stmt_with_owner(stmt, owner_exprs)
         if lane_varying_stmt:
@@ -6550,9 +6584,11 @@ def _lane_carry_nest(
     statements other than the carried values' initializers are rerun where a
     lane needs them (``_rerun_copy``), those reading no lane value once
     before the serial loop.  The hand-backs (``next.append``) are tagged
-    ``HELION_LANE_CARRY_ATTR``: the split runs hand-backs that read no lane
-    reduction, with the producers of their values, in its accumulate pass, and
-    keeps hand-backs that read a finalized lane reduction in its consume pass.
+    ``HELION_LANE_CARRY_ATTR``. For independent reductions the split runs
+    hand-backs that read no lane reduction, with the producers of their
+    values, in its accumulate pass, and keeps hand-backs that read a
+    finalized lane reduction in its consume pass. For dependent reductions
+    all proven hand-backs run in the final consume pass.
 
     Returns ``None`` for any other shape, and the reason when the nest has
     carried values but the single nest is not proven to compute what the
@@ -6576,9 +6612,7 @@ def _lane_carry_nest(
       suffix, may read first; names one pending rename merges,
       ``rename_groups``, are one value) that each have one initializer in
       the prefix, read by no other prefix statement, and only plain
-      top-level assignments in the serial body (carried values reading no
-      reduction run in the accumulate pass ahead of reduction finalization;
-      carried values reading a finalized reduction update in the consume pass);
+      top-level assignments in the serial body;
     * reductions whose input no statement behind them binds again (the
       accumulate pass reads it behind the carried values' producers);
     * memory accesses the new order leaves alone

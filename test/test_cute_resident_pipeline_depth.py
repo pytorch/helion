@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
+import itertools
 import random
 from typing import TYPE_CHECKING
 from typing import cast
@@ -36,6 +37,8 @@ if TYPE_CHECKING:
 
 
 KEY = "cute_reduction_pipeline_depth"
+VALUES = "cute_reduction_row_values"
+LOADS = "cute_reduction_repeated_loads"
 
 
 def _family(bound: BoundKernel) -> list[helion.Config]:
@@ -46,12 +49,23 @@ def _family(bound: BoundKernel) -> list[helion.Config]:
         )
 
 
-@pytest.mark.parametrize("depth", (2, 4))
-@pytest.mark.parametrize("rows", (0, 1, 2, 3, 4, 5, 7, 13, 17))
-@pytest.mark.parametrize("group_rows", (1, 2, 4))
-@pytest.mark.parametrize("width", (1, 4))
+# The ring's edges come from all three of depth, rows a group and rows: no row,
+# fewer groups than slots, a partial last group, and rings that go around more
+# than once.  Those three stay a full product; the width of a load and where the
+# row's own values wait are independent of the ring, and take turns.
+_RINGS = tuple(
+    (depth, rows, group_rows, *loads)
+    for (depth, rows, group_rows), loads in zip(
+        itertools.product((2, 4), (0, 1, 2, 3, 4, 5, 7, 13, 17), (1, 2, 4)),
+        itertools.cycle(itertools.product((1, 4), ("register", "stage"))),
+        strict=False,
+    )
+)
+
+
+@pytest.mark.parametrize("depth,rows,group_rows,width,row_values", _RINGS)
 def test_pipeline_depth_preserves_carries_masks_and_copy_lifetimes(
-    depth: int, rows: int, group_rows: int, width: int
+    depth: int, rows: int, group_rows: int, width: int, row_values: str
 ) -> None:
     source = _rewrite(
         _source(rows=rows, width=width),
@@ -59,8 +73,10 @@ def test_pipeline_depth_preserves_carries_masks_and_copy_lifetimes(
         group_rows=group_rows,
         pipelined=True,
         pipeline_depth=depth,
+        row_values=row_values,
     )
     assert "resident_state" in source
+    assert ("resident_row_ahead" in source) is (row_values == "register")
     _run_pipeline(source, rows, depth, group_rows)
 
 
@@ -93,22 +109,28 @@ def test_pipeline_depth_keeps_original_int32_endpoints(
         _run_pipeline(rewritten, 7, 4, group_rows)
 
 
+@pytest.mark.parametrize("row_values", ("stage", "register"))
 @pytest.mark.parametrize("group_rows", (1, 2, 4))
 def test_pipeline_budget_accounts_for_every_slot_and_reduction_scratch(
-    group_rows: int,
+    group_rows: int, row_values: str
 ) -> None:
-    # Two feature loads, two broadcast loads, four aligned allocations, and
-    # two FP32 sums for this one-thread semantic model.
-    per_slot = (2 * _FEATURES + 2) * 4 * group_rows
-    scratch = 16 * 4 + group_rows * 2 * 4
-    for depth in (2, 4):
-        required = depth * per_slot + scratch
+    # Two feature loads, and the row's own two values unless registers hold
+    # them, in an aligned allocation each, and two FP32 sums for this
+    # one-thread semantic model.  Rows of 20 values are 80 bytes and lie one
+    # behind the other as well: a copy of 16 bytes can start at each.
+    own = 2 if row_values == "stage" else 0
+    per_slot = (2 * _FEATURES + own) * 4 * group_rows
+    scratch = 16 * (2 + own) + group_rows * 2 * 4
+    for depth, features in itertools.product((2, 4), (_FEATURES, 20)):
+        required = depth * (2 * features + own) * 4 * group_rows + scratch
         for budget, accepted in ((required - 1, False), (required, True)):
             source = _rewrite(
-                _source(rows=7),
+                _source(rows=7, features=features),
+                features=features,
                 group_rows=group_rows,
                 pipelined=True,
                 pipeline_depth=depth,
+                row_values=row_values,
                 shared_memory_budget=budget,
             )
             assert ("resident_state" in source) is accepted
@@ -117,6 +139,7 @@ def test_pipeline_budget_accounts_for_every_slot_and_reduction_scratch(
         group_rows=group_rows,
         pipelined=True,
         pipeline_depth=4,
+        row_values=row_values,
         shared_memory_budget=2 * per_slot + scratch,
     )
     assert "resident_state" not in source
@@ -153,7 +176,7 @@ def test_depth_config_default_validation_and_inactive_repair() -> None:
         config = helion.Config.from_dict(
             seed.config | {"cute_reduction_schedule": schedule}
         )
-        with pytest.raises(helion.exc.InvalidConfig, match="pipelined schedule"):
+        with pytest.raises(helion.exc.InvalidConfig, match="pipeline depth 4"):
             spec.normalize(config)
         spec.normalize(config, _fix_invalid=True)
         assert config[KEY] == 2
@@ -164,6 +187,131 @@ def test_depth_config_default_validation_and_inactive_repair() -> None:
         pytest.raises(helion.exc.InvalidConfig, match="static serial-row sums"),
     ):
         spec.normalized_config(helion.Config.from_dict({KEY: 4}))
+
+
+def test_row_values_config_default_validation_and_seeds() -> None:
+    """A config that omits the option keeps the row's own values in the
+    stage, and the code it had; it is offered where the row loop loads one."""
+    assert VALUES not in helion.Config()
+    bound, _args = _bind(64, 4096, kind="layer", dtype=torch.bfloat16)
+    spec = bound.config_spec
+    seeds = [
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_reduction_schedule") == "pipelined"
+        and not seed.config.get("cute_reduction_row_schedule")
+    ]
+    # At either depth they load into registers.
+    assert {(seed.config.get(KEY, 2), seed.config.get(VALUES)) for seed in seeds} == {
+        (2, "register"),
+        (4, "register"),
+    }
+    register = next(seed for seed in seeds if VALUES in seed.config)
+    omitted = helion.Config.from_dict(
+        {k: v for k, v in register.items() if k != VALUES}
+    )
+    assert VALUES not in spec.normalized_config(omitted)
+    code = bound.to_code(omitted)
+    assert "resident_row_ahead" not in code
+    for tensor in ("mean", "rstd"):
+        assert f"_cute_resident_copy_async({tensor}," in code
+        assert f"_cute_resident_copy_async({tensor}," not in bound.to_code(register)
+    named = helion.Config.from_dict(omitted.config | {VALUES: "stage"})
+    _header, _line, body = bound.to_code(named).partition("@cute.kernel")
+    assert body and body == code.partition("@cute.kernel")[2]
+    for value in ("gmem", True, 1):
+        with pytest.raises(helion.exc.InvalidConfig, match="row values"):
+            spec.normalize(deepcopy(register.config) | {VALUES: value})
+    resident = helion.Config.from_dict(
+        register.config | {"cute_reduction_schedule": "resident"}
+    )
+    with pytest.raises(helion.exc.InvalidConfig, match="pipelined schedule"):
+        spec.normalize(resident)
+    spec.normalize(resident, _fix_invalid=True)
+    assert VALUES not in resident
+    with patch.object(spec, "cute_resident_row_values", False):
+        assert VALUES not in spec._flat_fields()
+        with pytest.raises(helion.exc.InvalidConfig, match="of the row's own"):
+            spec.normalize(deepcopy(register.config))
+    assert VALUES in spec._flat_fields()
+
+
+def test_repeated_loads_config_default_validation_and_seeds() -> None:
+    """A config that omits the option loads RMSNorm's weight for each row, as
+    it did before; the seeds load it once.  LayerNorm's example loads its weight
+    ahead of the rows itself and has no use for the option."""
+    assert LOADS not in helion.Config()
+    bound, _args = _bind(64, 4096, kind="layer", dtype=torch.bfloat16)
+    assert LOADS not in bound.config_spec._flat_fields()
+    bound, _args = _bind(64, 4096, kind="rms", dtype=torch.bfloat16)
+    spec = bound.config_spec
+    seeds = [
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_reduction_schedule") in ("pipelined", "resident")
+        and not seed.config.get("cute_reduction_row_schedule")
+    ]
+    assert seeds and {seed.config.get(LOADS) for seed in seeds} == {"block"}
+    omitted = helion.Config.from_dict({k: v for k, v in seeds[0].items() if k != LOADS})
+    assert LOADS not in spec.normalized_config(omitted)
+
+    def in_rows(config: helion.Config) -> bool:
+        parts = bound.to_code(config).split("for resident_row_group", 1)
+        ahead, rows = ("_load_vector(weight," in part for part in parts)
+        assert ahead is not rows
+        return rows
+
+    assert in_rows(omitted) and not in_rows(seeds[0])
+    for value in ("register", True, 1):
+        with pytest.raises(helion.exc.InvalidConfig, match="repeated loads"):
+            spec.normalize(deepcopy(seeds[0].config) | {LOADS: value})
+    scalar = helion.Config.from_dict(
+        {k: v for k, v in seeds[0].items() if k != VALUES}
+        | {"cute_reduction_schedule": "scalar"}
+    )
+    with pytest.raises(helion.exc.InvalidConfig, match="repeated loads"):
+        spec.normalize(scalar)
+    spec.normalize(scalar, _fix_invalid=True)
+    assert LOADS not in scalar
+
+
+def test_the_search_leaves_the_pipeline_from_a_seed_with_row_values_in_registers() -> (
+    None
+):
+    """Another schedule reads no row values ahead: a neighbor of the seed takes
+    the option's default with it, rather than be refused."""
+    bound, _args = _bind(64, 4096, kind="layer", dtype=torch.bfloat16)
+    spec = bound.config_spec
+    seed = next(seed for seed in spec.compiler_seed_configs if VALUES in seed.config)
+    with bound.env:
+        generation = ConfigGeneration(spec)
+        flat, normalized = generation.canonicalize_flat(generation.flatten(seed))
+        assert normalized[VALUES] == "register"
+        assert normalized in [
+            config for _flat, config in generation.seed_flat_config_pairs()
+        ]
+        (schedule,) = generation._key_to_flat_indices["cute_reduction_schedule"][0]
+        for value in ("scalar", "resident", "pipelined"):
+            trial = flat.copy()
+            trial[schedule] = value
+            canonical, config = generation.canonicalize_flat(trial)
+            assert config["cute_reduction_schedule"] == value
+            assert config.config.get(VALUES, "stage") == (
+                "register" if value == "pipelined" else "stage"
+            )
+            assert generation.unflatten(canonical.copy()) == config
+        neighbors = generation.coordinate_neighbor_projections(
+            generation.flatten(normalized)
+        )
+        for key, values in (
+            ("cute_reduction_schedule", {"scalar", "resident"}),
+            (VALUES, {"stage"}),
+        ):
+            assert values <= {
+                row.to_value
+                for row in neighbors
+                if row.key == key and row.config is not None
+            }
 
 
 def test_old_seed_prefix_default_and_owned_lists_are_preserved() -> None:
@@ -322,9 +470,19 @@ def test_ordinary_codegen_preserves_host_abi_and_compute(
         )
         for kernel in kernels
     ]
-    assert ast.dump(ast.Module(body=loops[0].body[1:-1], type_ignores=[])) == ast.dump(
-        ast.Module(body=loops[1].body[1:-1], type_ignores=[])
-    )
+    # What the rows compute, from the barrier behind the stage's wait to the
+    # one ahead of the next group's copies.
+    computes = []
+    for loop in loops:
+        dumps = [ast.unparse(statement) for statement in loop.body]
+        first, *_rest, last = (
+            index
+            for index, text in enumerate(dumps)
+            if text == "cute.arch.sync_threads()"
+        )
+        assert last - first > 2
+        computes.append(dumps[first:last])
+    assert computes[0] == computes[1]
     assert "cp_async_wait_group(1)" in codes[0]
     assert "cp_async_wait_group(3)" in codes[1]
     for code in codes:

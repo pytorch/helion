@@ -84,6 +84,7 @@ from helion._compiler.cute.lane_loops import tile_trips
 from helion._compiler.cute.lane_loops.markers import HELION_LANE_CARRY_ATTR
 from helion._compiler.cute.reduction_coordinates import captured_reduction_coordinates
 from helion._compiler.cute.reduction_lanes import sequence_tile_holds_warp_lanes
+from helion._compiler.cute.target_facts import widest_packet_bytes
 from helion._compiler.cute.tile_bounds import SerialRangeFacts
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
@@ -402,6 +403,39 @@ def test_a_carry_that_rebinds_a_reductions_input_is_no_accumulate_statement(
             if ast.unparse(statement) == anchor
         )
         inner.body.insert(position, ast.parse(rebinding).body[0])
+    with pytest.raises(exc.BackendUnsupported, match="standalone call has side"):
+        split.split_lane_loop_reductions(
+            body,
+            uniform_names={*_TENSORS, "base"},
+            proven_disjoint_tensor_pairs=_PAIRS,
+            rename_groups=_RENAMES,
+        )
+
+
+@pytest.mark.parametrize("unmarked", [False, True], ids=["rebound", "unmarked"])
+def test_dependent_sums_require_a_proven_hand_back(unmarked: bool) -> None:
+    body = _interchange(
+        _mutated(
+            "result = scale * (product - reduced)",
+            "centered = product - reduced\n"
+            "        total2 = _helion_lane_reduce(centered, 'sum', 0.0, threads_in_group=1)\n"
+            "        result = scale * (product - total2)",
+        )
+    )
+    (inner,) = _lane_loops(_serial_loop(body))
+    if unmarked:
+        # The spelling of the call alone is not evidence of a private list.
+        for stmt in inner.body:
+            if getattr(stmt, HELION_LANE_CARRY_ATTR, False):
+                delattr(stmt, HELION_LANE_CARRY_ATTR)
+    else:
+        # As above, introduce the rebind after the nest has been proven.
+        index = next(
+            i
+            for i, stmt in enumerate(inner.body)
+            if ast.unparse(stmt) == "dot = dot + product"
+        )
+        inner.body.insert(index, ast.parse("product = product * 2.0").body[0])
     with pytest.raises(exc.BackendUnsupported, match="standalone call has side"):
         split.split_lane_loop_reductions(
             body,
@@ -1324,6 +1358,22 @@ def _scaled_rows(
     return out, partial
 
 
+def _dependent_sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], device=x.device, dtype=x.dtype)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            v = x[tile_s, tile_r, :]
+            z = v - v.sum(-1, keepdim=True)
+            t = z * z
+            out[tile_s, tile_r, :] = z + t.sum(-1, keepdim=True)
+            acc = acc + t.sum(1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
 def _two_folds(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """A tile's column sums and maxima feed two partials, stored into the
     halves of one tensor."""
@@ -1601,6 +1651,7 @@ _KERNELS = {
         _into_argument,
         _stored_tile_sums,
         _scaled_rows,
+        _dependent_sums,
         _two_folds,
         _row_norms,
         _running_rows,
@@ -2020,6 +2071,29 @@ def test_a_tile_outside_the_proofs_keeps_its_refusal(
     with pytest.raises(exc.BackendUnsupported, match=reason) as declined:
         _render(name, 32, 8, rows=rows, trip=2)
     assert "reduction marker is nested in a different lane owner" in str(declined.value)
+
+
+def test_dependent_sums_keep_both_lane_carries() -> None:
+    # With a tile of four rows the second reduction consumes the first
+    # alongside both a per-tile and a running list of column partials.
+    code = _render("_dependent_sums", 32, 2, rows=32, trip=4, cute_lane_unroll=4)
+    assert "_tile_acc_lane_next.append(" in code
+    assert "acc_lane_next.append(acc)" in code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_dependent_sums_match_eager() -> None:
+    x = torch.randint(-2, 3, (_SPLITS, 32, 64), device=DEVICE).float()
+    bound = _KERNELS["_dependent_sums"].bind((x,))
+    z = x - x.sum(-1, keepdim=True)
+    t = z * z
+    expected = z + t.sum(-1, keepdim=True), t.sum(1)
+    for trip in (1, 4):
+        config = _vector_row(bound, 32, 2, trip, cute_lane_unroll=trip)
+        torch.testing.assert_close(
+            bound.compile_config(config)(x), expected, rtol=0, atol=0
+        )
 
 
 def _seeds(bound: BoundKernel) -> list[helion.Config] | None:
@@ -2627,14 +2701,15 @@ def test_a_threaded_sequence_runs_scalar_where_no_tile_holds_its_lanes() -> None
 
 def test_seeds_that_never_compile_on_the_nest_are_not_planted() -> None:
     """A vector of the row loop's tile on several threads puts the row's
-    lanes around the tile's, and a resident schedule rematerializes one
-    row store: neither family seeds a nest where it cannot compile."""
+    lanes around the tile's: that family seeds no nest where it cannot
+    compile. The resident family leaves a row with two stores out, which its
+    lowering takes."""
     bound = _bind("_mix_order", 2048, 8)
     spec = bound.config_spec
     # The resident family's knobs stay (a config tuned before still loads) ...
     assert spec.cute_resident_reduction_blocks == set(spec.reduction_block_ids)
     assert "cute_reduction_schedule" in spec._flat_fields()
-    # ... but the row loop stores two tensors per row: no resident seed.
+    # ... but the row loop stores two tensors per row, which it does not seed.
     heuristics = spec.autotuner_heuristics
     assert "cute_resident_reduction" not in heuristics
     assert "cute_tile_vec" not in heuristics
@@ -2785,10 +2860,11 @@ def test_rows_behind_a_remainder_index_are_spread_one_by_one(period: int) -> Non
         _assert_renders(bound, seed)
 
 
-# What ``resident_reductions._plan`` needs of the kernel whatever the config,
-# one kernel per condition, at a row the resident plans tile (a power of two):
-# one row store that writes the row's elements, stores into tensors of their
-# own that no load reads, and carries that read no row reduction.
+# The rows that the resident families seed (``_admits_rows``), one kernel per
+# condition, at a row the resident plans tile (a power of two): one row store
+# that writes the row's elements, stores into tensors of their own that no load
+# reads, and carries that read no row reduction.  Only the loaded and stored
+# tensor of ``_in_place`` is also a limit of the lowering.
 @pytest.mark.parametrize(
     ("name", "seeded"),
     [
@@ -3009,6 +3085,20 @@ def _check(
         )
 
 
+# The kernels of the GPU tests with eight-lane packets of fp32 values alone.
+_FP32_ROWS = {"_into_argument", "_running_rows", "_two_folds"}
+
+
+def _device_row(name: str, threads: int, vec: int) -> tuple[int, int]:
+    """The threads and the packet width of a row on this device.  Eight fp32
+    lanes are a packet of 32 bytes, which sm_90 does not load: a row without a
+    narrower operand would run there without packets, in another loop form."""
+    packet = widest_packet_bytes(torch.cuda.get_device_capability())
+    if name in _FP32_ROWS and 4 * vec > packet:
+        return threads * 2, vec // 2
+    return threads, vec
+
+
 # The geometries of ``test_a_vector_row_runs_the_rows_once`` that differ in
 # how the row's sums combine (one warp, two, three whole warps of a row that
 # is no power of two) and in the packets (2, 4 and 8 lanes); the row sums
@@ -3031,6 +3121,7 @@ def _check(
     ],
 )
 def test_one_nest_matches_eager(name: str, threads: int, vec: int) -> None:
+    threads, vec = _device_row(name, threads, vec)
     bound, args = _compiled(name, threads, vec)
     config = _vector_row(bound, threads, vec)
     assert len(_row_loops(bound.to_code(config))) == 1
@@ -3069,6 +3160,7 @@ def test_one_nest_matches_eager(name: str, threads: int, vec: int) -> None:
 def test_rows_per_trip_match_eager(
     name: str, threads: int, vec: int, trip: int, knobs: dict[str, object]
 ) -> None:
+    threads, vec = _device_row(name, threads, vec)
     bound, args = _compiled(name, threads, vec, _TILED_ROWS)
     config = _vector_row(bound, threads, vec, trip, **knobs)
     code = bound.to_code(config)
@@ -3123,7 +3215,7 @@ def test_one_nest_matches_eager_at_its_edges() -> None:
     turned = torch.full((hidden, _SERIAL_ROWS, _SPLITS), -7.0, device=DEVICE)
     out_args = (x, turned.permute(2, 1, 0))
     bound = _KERNELS["_into_argument"].bind(out_args)
-    config = _vector_row(bound, 96, 8)
+    config = _vector_row(bound, *_device_row("_into_argument", 96, 8))
     assert len(_row_loops(bound.to_code(config))) == 1
     _check(
         bound.compile_config(config)(*out_args), _expected("_into_argument", out_args)

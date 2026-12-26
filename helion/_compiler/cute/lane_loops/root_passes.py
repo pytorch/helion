@@ -86,14 +86,16 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             from ..resident_reductions import materialize_resident_reductions
             from ..thread_budget import shared_memory_budget_bytes
 
+            modes = _reload_modes(fn, CompileEnvironment.current())
             options = dataclasses.replace(
                 ResidentReductionOptions.from_config(fn.config),
                 reload_blocks=frozenset(
+                    block_id for block_id, mode in modes.items() if mode == "gmem"
+                ),
+                stage_once_blocks=frozenset(
                     block_id
-                    for block_id, mode in _reload_modes(
-                        fn, CompileEnvironment.current()
-                    ).items()
-                    if mode == "gmem"
+                    for block_id, mode in modes.items()
+                    if mode in ("auto", "gmem")
                 ),
             )
             if options.pipelined:

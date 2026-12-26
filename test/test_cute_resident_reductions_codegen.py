@@ -16,6 +16,7 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
 from helion._compiler.cute.resident_reductions import proven_resident_tensor_alignments
+from helion._compiler.cute.resident_reductions import proven_resident_tensor_extents
 from helion._compiler.cute.smem_footprint import kernel_smem_footprint
 from helion._compiler.device_function import DeviceFunction
 from helion._compiler.device_function import TensorArg
@@ -28,6 +29,8 @@ from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from helion.autotuner.config_spec import ConfigSpec
 
 pytestmark = pytest.mark.cpu_only
@@ -150,8 +153,7 @@ def test_a_staged_row_group_keeps_to_the_static_shared_memory_of_its_target(
     # of it, whatever a block opts in to (166912 bytes on an A100): the
     # per-block check refuses a stage past that, where the DSL's compile
     # would fail.  The two slots of two tensors' 4096 BF16 features are
-    # 32 KiB for one row and 64 KiB for a two-row group, and two staged
-    # scalars a row add 16 and 32 bytes.
+    # 32 KiB for one row and 64 KiB for a two-row group.
     kernel, args = _kernel_and_arguments(
         "layer_norm", torch.bfloat16, static_shapes=True
     )
@@ -182,7 +184,7 @@ def test_a_staged_row_group_keeps_to_the_static_shared_memory_of_its_target(
         else:
             with pytest.raises(
                 helion.exc.BackendUnsupported,
-                match="65568 bytes of shared memory, over the 49152-byte",
+                match="65536 bytes of shared memory, over the 49152-byte",
             ):
                 bound.to_code(staged(256, 2))
 
@@ -651,6 +653,14 @@ def test_rows_in_their_own_dim_pack_a_terminal_product() -> None:
             code = bound.to_code(spec.normalized_config(seed))
             assert "resident_state" in code
             assert "_cute_resident_sums" in code
+            # (``cute_pair_lane_math`` pairs the product of the others.)
+            code = bound.to_code(
+                spec.normalized_config(
+                    helion.Config.from_dict(
+                        seed.config | {"cute_pair_lane_math": False}
+                    )
+                )
+            )
             assert ("cute.arch.mul_packed_f32x2" in code) is packed
 
 
@@ -672,11 +682,10 @@ def test_resident_knobs_reject_unproved_config_values() -> None:
             )
 
 
-@pytest.mark.parametrize("offset,alignment", [(0, 16), (1, 2), (2, 4), (4, 8), (8, 16)])
-def test_fresh_allocation_view_alignment_accounts_for_storage_offset(
-    offset: int, alignment: int
-) -> None:
-    tensor = torch.empty(32, dtype=torch.float16)[offset:]
+def _with_fresh_tensor(
+    proof: Callable[[DeviceFunction], dict[str, int]], tensor: torch.Tensor
+) -> int:
+    """What ``proof`` shows of ``tensor``, allocated by the kernel's wrapper."""
     function = cast(
         "DeviceFunction", SimpleNamespace(arguments=[TensorArg("view", tensor, None)])
     )
@@ -686,4 +695,23 @@ def test_fresh_allocation_view_alignment_accounts_for_storage_offset(
         )
     )
     with patch.object(CompileEnvironment, "current", return_value=env):
-        assert proven_resident_tensor_alignments(function) == {"view": alignment}
+        return proof(function)["view"]
+
+
+@pytest.mark.parametrize("offset,alignment", [(0, 16), (1, 2), (2, 4), (4, 8), (8, 16)])
+def test_fresh_allocation_view_alignment_accounts_for_storage_offset(
+    offset: int, alignment: int
+) -> None:
+    tensor = torch.empty(32, dtype=torch.float16)[offset:]
+    assert _with_fresh_tensor(proven_resident_tensor_alignments, tensor) == alignment
+
+
+@pytest.mark.parametrize("size,extent", [((2, 3, 16), 96), ((2, 0, 16), 0)])
+def test_an_empty_tensor_has_no_element_in_bounds(
+    size: tuple[int, ...], extent: int
+) -> None:
+    """The strides of an empty (2, 0, 16) are (16, 16, 1). A stage would copy
+    16 elements from it ahead of a mask that is false in every row."""
+    assert _with_fresh_tensor(proven_resident_tensor_extents, torch.empty(size)) == (
+        extent
+    )

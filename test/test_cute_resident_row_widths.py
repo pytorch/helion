@@ -37,7 +37,6 @@ from helion._compiler.cute.autotune.heuristics import cute_resident_reductions
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
-from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import _spills
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _staged_rows,
 )
@@ -47,6 +46,7 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _tiled_threads,
 )
+from helion._compiler.cute.resident_reductions import fits_thread_registers
 from helion._compiler.cute.serial_row_nest import serial_row_nest
 from helion._compiler.cute.target_facts import SM8X_STATIC_SMEM_LIMIT_BYTES
 from helion._compiler.cute.unpadded_rows import resident_row_layout
@@ -685,10 +685,20 @@ def test_threads_that_tile_the_row_run_it_unpadded(
     assert "4096" not in code, code
 
 
-def test_threads_that_do_not_tile_the_row_are_refused() -> None:
-    bound = _bind("layer", 2560)
-    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
-        _render(bound, _layout(bound, threads=192, vec=4))
+@pytest.mark.parametrize("columns", [2560, 2500])
+def test_threads_that_do_not_tile_the_row_guard_their_last_vector(columns: int) -> None:
+    # 256 threads in 4-wide vectors: two whole steps of 1024 features, and
+    # one that only the first 128 (of 2560 features) or 113 (of 2500, which
+    # no whole lanes of the threads cover) have.  No lane is masked.
+    bound = _bind("layer", columns)
+    code = _render(bound, _layout(bound, threads=256, vec=4))
+    assert "block=(256, 1, 1)" in code, code
+    assert "_cute_resident_sums(resident_partials, 256)" in code, code
+    # Two chunks for every thread and the third under its guard, in each of
+    # the feature loops: two sweeps, the state's first values and its store.
+    assert code.count("in cutlass.range_constexpr(2, 3)") == 4, code
+    assert len(re.findall(rf"if resident_base\w* < {columns}:", code)) == 4, code
+    assert not re.search(r"\bmask_\d", code), code
 
 
 def test_the_local_tree_needs_a_power_of_two_of_lanes() -> None:
@@ -703,14 +713,17 @@ def test_the_local_tree_needs_a_power_of_two_of_lanes() -> None:
 
 def test_a_staged_row_is_whole_copies() -> None:
     # 2564 float16 elements end in half a 16-byte copy, which would stage
-    # past the row into the next slot: such a row runs unstaged only.
+    # past the row into the next slot: the row moves in 8-byte copies.  The
+    # slots start at a multiple of 16 bytes all the same.
     bound = _bind("layer", 2564, torch.float16)
-    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
-        _render(bound, _layout(bound, threads=4, vec=1))
-    code = _render(
-        bound, _layout(bound, threads=4, vec=1, cute_reduction_schedule="resident")
-    )
-    assert "_cute_resident_sums(resident_partials, 4)" in code, code
+    code = _render(bound, _layout(bound, threads=4, vec=1))
+    copies = re.findall(r"_cute_resident_copy_async\((\w+), .*, (\d+)\)", code)
+    # (one element of the row's own mean and scale)
+    assert {(tensor in ("mean", "rstd"), width) for tensor, width in copies} == {
+        (False, "4"),
+        (True, "1"),
+    }, code
+    assert f"cute.make_layout({2 * 2568})" in code, code
 
 
 def test_tiled_threads_are_the_whole_warps_nearest_256_and_512() -> None:
@@ -1027,12 +1040,12 @@ def test_a_deferred_row_keeps_its_registers() -> None:
 def test_registers_spill_past_a_thread_s_share_of_the_file() -> None:
     # A thread addresses 255 registers: five values for each of its 50
     # features, beside the 20 of its own, do not fit.
-    assert not _spills(10752, 256, 5)
-    assert _spills(12800, 256, 5)
+    assert fits_thread_registers(42 * 5, 256)
+    assert not fits_thread_registers(50 * 5, 256)
     # 1024 threads share the 65536 of an SM's file, 64 each: three values
-    # for each of 16 features fit 256 threads and not 1024.
-    assert not _spills(16384, 256, 3)
-    assert _spills(16384, 1024, 3)
+    # for each of 64 features fit 256 threads, and of 16 features not 1024.
+    assert fits_thread_registers(64 * 3, 256)
+    assert not fits_thread_registers(16 * 3, 1024)
 
 
 def _family_seeds(bound: BoundKernel, *, reloads: bool = True) -> list[helion.Config]:

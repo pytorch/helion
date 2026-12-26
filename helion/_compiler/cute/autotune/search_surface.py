@@ -1726,14 +1726,19 @@ def _normalize_cute_reduction_schedule(
     key = "cute_reduction_schedule"
     group_key = "cute_reduction_group_rows"
     depth_key = "cute_reduction_pipeline_depth"
+    values_key = "cute_reduction_row_values"
+    loads_key = "cute_reduction_repeated_loads"
     if not config_spec.cute_resident_reduction_blocks:
-        if any(k in config for k in (key, group_key, depth_key)) and not fix_invalid:
+        keys = (key, group_key, depth_key, values_key, loads_key)
+        if any(k in config for k in keys) and not fix_invalid:
             raise InvalidConfig(
                 "resident CuTe reductions require static serial-row sums"
             )
         config.pop(key, None)
         config.pop(group_key, None)
         config.pop(depth_key, None)
+        config.pop(values_key, None)
+        config.pop(loads_key, None)
         return
     value = config.setdefault(key, "scalar")
     if value not in ("scalar", "resident", "pipelined"):
@@ -1763,6 +1768,48 @@ def _normalize_cute_reduction_schedule(
         else:
             raise InvalidConfig(
                 "CuTe reduction pipeline depth 4 requires the pipelined schedule"
+            )
+    # (an omitted one, the stage, adds no key either)
+    values = config.get(values_key, "stage")
+    if values_key in config and not config_spec.cute_resident_row_values:
+        if not fix_invalid:
+            raise InvalidConfig(
+                "cute_reduction_row_values requires a row loop that loads a "
+                "value of the row's own"
+            )
+        config.pop(values_key)
+    elif values not in ("stage", "register"):
+        if fix_invalid:
+            config.pop(values_key)
+        else:
+            raise InvalidConfig(f"unsupported CuTe reduction row values: {values!r}")
+    elif values == "register" and config[key] != "pipelined":
+        if fix_invalid:
+            config.pop(values_key)
+        else:
+            raise InvalidConfig(
+                "CuTe reduction row values in registers require the pipelined schedule"
+            )
+    loads = config.get(loads_key, "row")
+    if loads_key in config and not config_spec.cute_resident_repeated_loads:
+        if not fix_invalid:
+            raise InvalidConfig(
+                "cute_reduction_repeated_loads requires a row loop that loads "
+                "something for each row alike"
+            )
+        config.pop(loads_key)
+    elif loads not in ("row", "block"):
+        if fix_invalid:
+            config.pop(loads_key)
+        else:
+            raise InvalidConfig(f"unsupported CuTe reduction repeated loads: {loads!r}")
+    elif loads == "block" and config[key] == "scalar":
+        if fix_invalid:
+            config.pop(loads_key)
+        else:
+            raise InvalidConfig(
+                "CuTe reduction repeated loads once per block require a resident "
+                "or pipelined schedule"
             )
 
 
@@ -8140,6 +8187,14 @@ def cute_flat_fields(
             ):
                 fields["cute_reduction_pack_output"] = BooleanFragment()
             fields["cute_reduction_pipeline_depth"] = EnumFragment(choices=(2, 4))
+            if config_spec.cute_resident_row_values:
+                fields["cute_reduction_row_values"] = EnumFragment(
+                    choices=("stage", "register")
+                )
+            if config_spec.cute_resident_repeated_loads:
+                fields["cute_reduction_repeated_loads"] = EnumFragment(
+                    choices=("row", "block")
+                )
         # Cache policy of the full 16-byte global packet flushes:
         # ``streaming`` (``st.global.cs``, evict-first) keeps an
         # output written once from displacing re-read inputs;

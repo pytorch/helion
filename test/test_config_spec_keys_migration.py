@@ -156,6 +156,7 @@ _BASE_VALID_KEYS = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy cute_register_subblocks
     cute_register_subblocks_colside cute_register_subblocks_mask
@@ -387,6 +388,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy cute_register_subblocks
     cute_register_subblocks_colside cute_register_subblocks_mask
@@ -545,6 +547,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy
     cute_register_tile_cooperative_fold cute_register_tile_store_first
@@ -700,6 +703,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
+    cute_reduction_repeated_loads cute_reduction_row_values
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
     cute_register_row cute_register_row_tensor_copy cute_register_subblocks
     cute_register_subblocks_colside cute_register_subblocks_mask

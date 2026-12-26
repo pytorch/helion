@@ -141,6 +141,8 @@ CUTE_SEQUENCE_KEYS: tuple[str, ...] = (
 CUTE_REDUCTION_KEYS: tuple[str, ...] = (
     "cute_reduction_schedule",
     "cute_reduction_pipeline_depth",
+    "cute_reduction_row_values",
+    "cute_reduction_repeated_loads",
     "cute_reduction_local_tree",
     "cute_reduction_row_schedule",
     "cute_reduction_pack_output",

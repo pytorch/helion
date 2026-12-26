@@ -206,16 +206,19 @@ def _lane_sum(value: np.float32, *args: object, **kwargs: object) -> np.float32:
 def _assert_grouped_rows_match(
     original: str, rewritten: str, rows: int, group_rows: int, *, row_limit: int = 0
 ) -> None:
+    """Both programs' tensors and loads, on rows that differ in value and
+    sign and whose features do not (``_lane_sum``)."""
     results = []
     for source in (original, rewritten):
         shape = (rows + group_rows, _FEATURES)
+        row = np.arange(1, shape[0] + 1, dtype=np.float32)[:, None]
         tensors = dict(
             zip(
                 _TENSORS,
                 (
-                    _Tensor(np.ones(shape, dtype=np.float32)),
-                    _Tensor(np.ones(shape, dtype=np.float32)),
-                    _Tensor(np.zeros(_FEATURES, dtype=np.float32)),
+                    _Tensor(np.broadcast_to(row, shape).copy()),
+                    _Tensor(np.broadcast_to((-1) ** row, shape).copy()),
+                    _Tensor(np.full(_FEATURES, 2, dtype=np.float32)),
                     _Tensor(np.zeros(shape[0], dtype=np.float32)),
                     _Tensor(np.ones(shape[0], dtype=np.float32)),
                     _Tensor(np.full(shape, 17, dtype=np.float32)),
@@ -263,6 +266,23 @@ def _assert_grouped_rows_match(
         # An update that reads nothing of its feature: hoisted out of the
         # feature loop, it would leave the carry its old value.
         ("carry = old_carry + increment", "carry = cutlass.Float32(row)"),
+        # A carry that each row loads: loaded once ahead of the lanes, it
+        # would be 0 for every row.
+        (
+            "    for row in range(cutlass.Int32(0), cutlass.Int32(3)):\n        old_carry = carry",
+            "    prior = cutlass.Float32(0)\n    for row in range(cutlass.Int32(0), cutlass.Int32(3)):\n        old_carry = carry + prior\n        prior = (mean.iterator + cutlass.Int32(0)).load()",
+        ),
+        # A value that the rows of one lane leave for the next lane's prefix.
+        (
+            "    carry = cutlass.Float32(initial)\n",
+            "    carry = cutlass.Float32(scale_value)\n",
+        ),
+        # A name that the row assigns twice, the second time from a load that
+        # every row repeats: ahead of the lanes, the first one overwrites it.
+        (
+            "centered = x_value - mean_value",
+            "centered = x_value - mean_value\n        mean_value = (mean.iterator + cutlass.Int32(0)).load()\n        centered_twice = centered * mean_value",
+        ),
         (
             "result = centered_gradient * scale_value",
             "result = centered_gradient * carry",
@@ -303,10 +323,6 @@ def _assert_grouped_rows_match(
         ("old_carry = carry", "old_carry = carry\n        old_carry = old_carry + 1"),
         (
             "cutlass.Int32(row) * 16 + cutlass.Int32(column)).store",
-            "cutlass.Int32(row) * 8 + cutlass.Int32(column)).store",
-        ),
-        (
-            "cutlass.Int32(row) * 16 + cutlass.Int32(column)).store",
             "cutlass.Int32(row) * 2147483648 + cutlass.Int32(column)).store",
         ),
         (
@@ -317,10 +333,6 @@ def _assert_grouped_rows_match(
             "cutlass.Int32(row) * 16 + cutlass.Int32(column)).store",
             "cutlass.Int32(row) * 16 + cutlass.Int32(column) + cutlass.Int32(cute.arch.thread_idx()[0])).store",
         ),
-        (
-            "normalized = centered * scale_value",
-            "normalized = centered * scale_value\n        flag = column < limit",
-        ),
     ],
 )
 def test_unknown_effects_aliases_and_loop_carried_values_decline(
@@ -329,10 +341,154 @@ def test_unknown_effects_aliases_and_loop_carried_values_decline(
     source = _source()
     assert before in source
     source = source.replace(before, after)
-    if "flag =" in source:
-        source = source.replace("if column < limit:", "if flag:")
     rewritten = _rewrite(source)
     assert "resident_state" not in rewritten
+    assert ast.dump(ast.parse(rewritten)) == ast.dump(ast.parse(source))
+
+
+def _masked_source(features: int, lanes: int, rows: int, width: int) -> str:
+    """Rows of ``features`` in ``lanes`` lanes: each stores its sum, and the
+    lanes keep the sums over the rows."""
+    layout = ResidentReductionLayout(0, features, 1, lanes, width, "column")
+    offset = f"cutlass.Int32(row) * {features} + cutlass.Int32(column)"
+    return f"""
+for lane in range({lanes}):
+    column = {feature_index_expression(layout, "lane")}
+    mask = column < {features}
+    carry = cutlass.Float32(0)
+    for row in range(cutlass.Int32(0), cutlass.Int32({rows})):
+        old_carry = carry
+        value = (x.iterator + {offset}).load() if mask else cutlass.Float32(0)
+        term = -value
+        total = cutlass.Float32(_helion_lane_reduce(term, 'sum', cutlass.Float32(0), threads_in_group=1))
+        carry = old_carry + term
+        if mask:
+            (out.iterator + {offset}).store(total)
+    if mask:
+        (partial.iterator + cutlass.Int32(column)).store(carry)
+"""
+
+
+@pytest.mark.parametrize("width", [1, 4, 8])
+def test_the_lanes_past_a_row_are_left_out(width: int) -> None:
+    """13 features in 16 lanes. Helion masks what the last three add to a sum
+    and what they store, so the rewrite needs no proof of the zeros: that a
+    masked ``-value`` is one, or ``abs(value)``."""
+    features, lanes, rows = 13, 16, 3
+    source = _masked_source(features, lanes, rows, width)
+    rewritten = _rewrite(source, width=width, features=features, lanes=lanes)
+    assert "resident_state" in rewritten and "mask" not in rewritten
+    x = np.arange(rows * features, dtype=np.float32).reshape(rows, features)
+    tensors = {
+        "x": _Tensor(x),
+        "out": _Tensor(np.empty_like(x)),
+        "partial": _Tensor(np.empty(features, dtype=np.float32)),
+    }
+    exec(compile(rewritten, "<masked lanes>", "exec"), _namespace() | tensors)
+    np.testing.assert_array_equal(
+        tensors["out"].values, np.broadcast_to(-x.sum(-1, keepdims=True), x.shape)
+    )
+    np.testing.assert_array_equal(tensors["partial"].values, -x.sum(0))
+    assert tensors["x"].reads == x.size
+
+
+@pytest.mark.parametrize(("width", "pitch"), [(4, 20), (8, 24)])
+def test_a_row_of_the_stage_starts_where_a_vector_can(width: int, pitch: int) -> None:
+    """A vector load at an offset that is no multiple of its width falls back to
+    single elements: with vectors of 8, every second row of 20 would."""
+    rewritten = _rewrite(
+        _masked_source(20, 24, 3, width),
+        width=width,
+        features=20,
+        lanes=24,
+        pipelined=True,
+    )
+    load = f"_cute_resident_load_vector\\(resident_shared.*\\* {pitch}\\) \\+ .*, {width}\\)"
+    assert re.search(load, rewritten)
+
+
+@pytest.mark.parametrize(
+    ("row", "packets", "copies"),
+    [
+        ("cutlass.Int32(row)", 0, 1),
+        # No multiple of the row: the sweep's own packets, as without a stage.
+        ("cutlass.Int32(row * row)", 1, 0),
+        ("cutlass.Int32(row // 2)", 1, 0),
+    ],
+)
+def test_a_row_that_the_stage_leaves_out_is_loaded_in_packets(
+    row: str, packets: int, copies: int
+) -> None:
+    source = _source(rows=8, width=4)
+    load = "(x.iterator + cutlass.Int32(row) * 16"
+    assert source.count(load) == 1
+    rewritten = _rewrite(
+        source.replace(load, f"(x.iterator + {row} * 16"),
+        width=4,
+        pipelined=True,
+        tensor_extents=dict.fromkeys(_TENSORS, 64 * 16),
+    )
+    assert "_cute_resident_copy_async(dy," in rewritten
+    assert (rewritten.count("_cute_resident_load_vector(x,") > 0) is (packets > 0)
+    assert (len(re.findall(r"_cute_resident_copy_\w+\(x,", rewritten)) > 0) is (
+        copies > 0
+    )
+
+
+def test_a_masked_row_keeps_its_order_and_its_other_masks() -> None:
+    """The lanes past the row are left out of a loop that counts them up, and a
+    mask is true for the others unless the row gives it another value: here
+    only the first row stores."""
+    source = _masked_source(13, 16, 3, 4)
+    kept = source.replace("        if mask:\n", "        if mask and keep:\n", 1)
+    changed = kept.replace("    mask = ", "    keep = column < 13\n    mask = ")
+    changed = changed.replace(".store(total)", ".store(total)\n        keep = row < 0")
+    for other in (
+        changed,
+        # The mask that the lane before this one left.
+        f"keep = False\n{kept}    keep = column < 13\n",
+        # Not a mask in the rows, which count with this name.
+        source.replace("    mask = ", "    row = column < 13\n    mask = "),
+        source.replace("in range(16)", "in range(15, -1, -1)"),
+        source.replace("in range(16)", "in range(32)"),
+        # Code behind the loop reads the mask of its last lane.
+        f"{source}after = mask\n",
+    ):
+        assert other != source
+        rewritten = _rewrite(other, width=4, features=13, lanes=16)
+        assert ast.dump(ast.parse(rewritten)) == ast.dump(ast.parse(other))
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "_cute_numeric_extremum({0}, {0}, minimum=False)",
+        "_cute_gelu_erf_exact_f32x2({0})",
+    ],
+)
+def test_no_store_is_lost_to_a_call_that_only_this_pass_knows(call: str) -> None:
+    """A row computes with these calls, but a store of one is not recognized as
+    a store: the loop stays as it is rather than lose an output."""
+    source = _source()
+    named = source.replace("result = ", "plain = ").replace(
+        "        if column < limit:",
+        f"        result = {call.format('plain')}\n        if column < limit:",
+    )
+    assert "resident_state" in _rewrite(named)
+    for value in ("result", "carry"):
+        direct = source.replace(f".store({value})", f".store({call.format(value)})")
+        assert direct != source
+        rewritten = _rewrite(direct)
+        assert ast.dump(ast.parse(rewritten)) == ast.dump(ast.parse(direct))
+
+
+@pytest.mark.parametrize("reader", ["cutlass.Float32(initial)", "gradient * w"])
+def test_a_value_of_the_lane_before_declines(reader: str) -> None:
+    """The schedule runs what is ahead of the rows for all lanes, then the rows
+    and then the rest: ``last`` would have its first value for every lane."""
+    source = _source().replace(reader, "cutlass.Float32(last)")
+    source = f"last = cutlass.Float32(initial)\n{source}    last = carry\n"
+    rewritten = _rewrite(source)
     assert ast.dump(ast.parse(rewritten)) == ast.dump(ast.parse(source))
 
 
@@ -376,6 +532,7 @@ def test_a_marker_sums_the_carry_that_its_position_reads() -> None:
 def test_row_stores_stay_apart_modulo_the_int32_offset(
     features: int, stride: int, resident: bool
 ) -> None:
+    # A row group stores its rows with no barrier between them.
     literal = f"cutlass.Int32(row) * {features} + cutlass.Int32(column)).store"
     source = _source(features=features)
     assert literal in source
@@ -384,29 +541,340 @@ def test_row_stores_stay_apart_modulo_the_int32_offset(
         "cutlass.Int32(row) * cutlass.Int32(out.layout.stride[0])"
         " + cutlass.Int32(column)).store",
     )
-    rewritten = _rewrite(source, features=features, tensor_strides={("out", 0): stride})
+    strides = {("out", 0): stride}
+    rewritten = _rewrite(
+        source, features=features, group_rows=2, tensor_strides=strides
+    )
     assert ("resident_state" in rewritten) is resident
+    # The threads pass the row's sums between two groups of one row, whose
+    # stores may overlap.
+    assert "resident_state" in _rewrite(
+        source, features=features, tensor_strides=strides
+    )
+
+
+def _dependent_source(*, rows: int = 3) -> str:
+    """``_source`` with a third sum, of what the second one centers."""
+    third = """
+        shifted = weighted - average
+        reduced_shifted = cutlass.Float32(_helion_lane_reduce(shifted + normalized, 'sum', cutlass.Float32(0), threads_in_group=1))
+"""
+    return (
+        _source(rows=rows)
+        .replace(
+            "        first = normalized * coefficient\n",
+            third.replace("shifted + normalized", "moved").replace(
+                "        reduced_shifted",
+                "        moved = shifted + normalized\n        reduced_shifted",
+            )
+            + "        first = normalized * coefficient\n",
+        )
+        .replace(
+            "both = first + average",
+            "both = first + average\n        last = both + reduced_shifted",
+        )
+        .replace("weighted - both", "weighted - last")
+    )
+
+
+# The condition reads the sum itself, or a value computed from it, which a
+# register holds.
+@pytest.mark.parametrize("operand", ["reduced_gradient", "average"])
+@pytest.mark.parametrize(
+    ("group_rows", "pipelined"), [(1, False), (2, True), (4, True)]
+)
+def test_a_later_sweep_reads_its_own_row(
+    group_rows: int, pipelined: bool, operand: str
+) -> None:
+    """A condition on a row's first sum, which the sweep behind the second
+    one reads: no register holds a boolean, so that sweep computes it again,
+    from the sum of its own row (whose signs alternate) and not of the row
+    that the sweep before it ended with."""
+    source = _dependent_source(rows=5).replace(
+        "        first = normalized * coefficient\n",
+        f"        positive = {operand} > 0.0\n        first = normalized * coefficient\n",
+    )
+    source = source.replace(
+        "result = centered_gradient * scale_value",
+        "result = centered_gradient * scale_value if positive else reduced_shifted",
+    )
+    rewritten = _rewrite(source, group_rows=group_rows, pipelined=pipelined)
+    assert "resident_state" in rewritten
+    assert rewritten.count("_cute_resident_sums_disjoint") == 2
+    _assert_grouped_rows_match(source, rewritten, 5, group_rows)
+
+
+def test_a_block_load_stays_behind_the_names_it_reads() -> None:
+    """A load that every row repeats runs once, ahead of the lane loop: not
+    one whose offset the lane loop assigns."""
+    load = "mean_value = (mean.iterator + cutlass.Int32(row)).load()"
+    source = _source().replace(load, "mean_value = (mean.iterator + first_row).load()")
+    source = source.replace(
+        "    carry = cutlass.Float32(initial)\n",
+        "    carry = cutlass.Float32(initial)\n    first_row = cutlass.Int32(0)\n",
+    )
+    rewritten = _rewrite(source)
+    assert "resident_state" in rewritten
+    assert rewritten.index("first_row =") < rewritten.index("mean.iterator + first_row")
+    fixed = _source().replace(load, "mean_value = (mean.iterator + 0).load()")
+    rewritten = _rewrite(fixed)
+    assert rewritten.index("mean.iterator") < rewritten.index("for lane in")
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_a_loop_without_rows_loads_nothing(pipelined: bool) -> None:
+    """The weight, loaded in the row loop: a loop that may have no row keeps
+    the load there, and one of no rows reads no element of an empty tensor."""
+    load = "    w = (weight.iterator + cutlass.Int32(column)).load()\n"
+    rows = "range(cutlass.Int32(0), cutlass.Int32(3))"
+    source = _source().replace(load, "")
+    source = source.replace(
+        "        old_carry = carry\n", f"        old_carry = carry\n    {load}"
+    )
+    hoisted = _rewrite(source, pipelined=pipelined)
+    assert (
+        hoisted.index("weight.iterator")
+        < re.search(r"for resident_row_group\w* in", hoisted).start()
+    )
+    for bounds, row_limit, counted in (
+        ("cutlass.Int32(0), cutlass.Int32(row_limit)", 0, False),
+        ("cutlass.Int32(0), cutlass.Int32(0)", 0, True),
+        # One row, unless its end wraps: here it does, to -2**31.
+        (
+            "cutlass.Int32(row_limit), cutlass.Int32(cutlass.Int32(row_limit) + cutlass.Int32(1))",
+            2**31 - 1,
+            True,
+        ),
+        # The start wraps to 2**31 - 1.
+        (
+            "cutlass.Int32(cutlass.Int32(-2147483648) - cutlass.Int32(1)), cutlass.Int32(-2147483648)",
+            0,
+            True,
+        ),
+    ):
+        rewritten = _rewrite(
+            source.replace(rows, f"range({bounds})"), pipelined=pipelined
+        )
+        assert ("resident_state" in rewritten) is counted
+        namespace = _namespace() | {
+            name: _Tensor(np.empty(0, dtype=np.float32)) for name in _TENSORS
+        }
+        namespace |= {"initial": 0.0, "limit": 0, "row_limit": np.int32(row_limit)}
+        namespace["partial"] = _Tensor(np.empty(_FEATURES, dtype=np.float32))
+        with np.errstate(over="ignore"):
+            exec(compile(rewritten, "<no rows>", "exec"), namespace)
+
+
+@pytest.mark.parametrize("group_rows", [1, 2])
+def test_rows_between_casts_of_a_float_are_not_counted(group_rows: int) -> None:
+    """A cast cuts the fraction off: for -0.5 the loop has one row less than
+    the bounds seem to say, a row that the last group would read and store, or
+    it takes every other row."""
+    start, half = "cutlass.Int32(0)", "cutlass.Int32(half)"
+    for rows in (
+        f"{start}, cutlass.Int32(cutlass.Int32(half + {group_rows}) - {half})",
+        f"{start}, cutlass.Int32(3), cutlass.Int32(2) + {half} - cutlass.Int32(half + 1)",
+    ):
+        source = _source().replace(f"{start}, cutlass.Int32(3)", rows)
+        assert "resident_state" not in _rewrite(source, group_rows=group_rows)
+    # The type of the step is that of the row too.
+    for step, counted in (
+        ("1", True),
+        ("cutlass.Int32(1)", True),
+        ("cutlass.Int64(1)", False),
+    ):
+        source = _source().replace("cutlass.Int32(3))", f"cutlass.Int32(3), {step})")
+        rewritten = _rewrite(source, group_rows=group_rows)
+        assert ("resident_state" in rewritten) is counted
+
+
+@pytest.mark.parametrize("group_rows", [1, 2])
+@pytest.mark.parametrize("value", ["2147483647", "2147483648", "0x9E3779B9"])
+def test_a_later_sweep_computes_an_integer_again(value: str, group_rows: int) -> None:
+    """The sweep behind the row's sums computes ``coefficient`` from ``divisor``
+    again: with two rows in a group no register holds a row's integer, whatever
+    type the DSL gives it."""
+    source = _source().replace(
+        "        old_carry = carry\n",
+        f"        divisor = {value}\n        old_carry = carry\n",
+    )
+    source = source.replace(
+        "coefficient = reduced_product / 16",
+        "coefficient = reduced_product / cutlass.Float32(divisor)",
+    )
+    assert source.count("divisor") == 2
+    assert "resident_state" in _rewrite(source, group_rows=group_rows)
 
 
 @pytest.mark.parametrize(
-    ("features", "staged"),
+    "start,once",
     [
-        # Whole 16-byte copies of fp32 rows, and rows shorter than one copy,
-        # which move whole.
-        (24, True),
-        (16, True),
-        (2, True),
-        (3, True),
-        # A last copy that would run past the row's end.
-        (6, False),
+        ("cutlass.Int32(cute.arch.block_idx()[0]) * 32", True),
+        ("cutlass.Int32(cute.arch.block_idx()[0]) * 64", False),
+        ("cutlass.Int32(cute.arch.block_idx()[0]) * 32 + 96", False),
+        ("cute.arch.block_idx()[0] * cute.arch.block_idx()[1] * 32", False),
+        ("2147483647 // 1 * 32", False),
     ],
 )
-def test_a_staged_row_is_whole_copies(features: int, staged: bool) -> None:
+def test_a_weight_is_loaded_once_for_the_rows_of_a_grid_tile(
+    start: str, once: bool
+) -> None:
+    """A CTA's 32 rows start at its index in the launch grid times 32, within
+    the extent that the grid covers. Nothing shows that of another start."""
+    load = "    w = (weight.iterator + cutlass.Int32(column)).load()\n"
+    source = _source().replace(load, "")
+    source = source.replace("        old_carry", f"    {load}        old_carry", 1)
+    source = source.replace(
+        "range(cutlass.Int32(0), cutlass.Int32(3))",
+        f"range(cutlass.Int32({start}), cutlass.Int32({start} + 32))",
+    )
+    ahead, rows = _rewrite(source).split("for resident_row_group", 1)
+    assert ("weight.iterator" in ahead) is once
+    assert ("weight.iterator" in rows) is not once
+
+
+def test_a_carry_is_not_packed_as_the_product_that_updates_it() -> None:
+    """The last sweep multiplies ``carry`` by the row's sum and stores it. It
+    also reads the carry back, so its body assigns that name twice."""
+    source = _source(width=4)
+    head, tail = source.split("        if column < limit:\n")
+    stored = tail.replace(".store(result)", ".store(carry)", 1)
+    source = (
+        head.replace("        carry = old_carry + increment\n", "")
+        + "        carry = old_carry * reduced_gradient\n"
+        + stored.replace("            (out", "        (out", 1)
+    )
+    assert "resident_state" in _rewrite(source, width=4)
+    assert "resident_state" not in _rewrite(source, width=4, pack_output=True)
+
+
+def test_a_fragment_holds_what_the_dsl_promotes_to() -> None:
+    """A Python number is an Int32 or a Float32 for the DSL, and its sum with a
+    Float16 is a Float32, which a Float16 fragment refuses to hold. An integer
+    that is no Int32 is an Int64, and that sum a Float64: the sweep that reads
+    it computes it again."""
+    source = _source().replace(
+        "first = normalized * coefficient",
+        "first = cutlass.Float32(half) * coefficient",
+    )
+    for half, dtype in (
+        ("cutlass.Float16(x_value)", "Float16"),
+        ("cutlass.Float16(x_value) + 1.0", "Float32"),
+        ("cutlass.Float16(x_value) + -2147483648", "Float32"),
+        ("(2147483646 + 1) * cutlass.Float16(x_value)", "Float32"),
+        ("cutlass.Float16(x_value) + (2147483647 + 1)", None),
+        ("cutlass.Float16(x_value) + abs(-2147483648)", None),
+        ("cutlass.Float16(x_value) + (7 // 2)", "Float32"),
+        ("cutlass.Float16(x_value) + abs(-2147483648 if True else 0)", None),
+        ("cutlass.Float16(x_value) + -(-2147483648 if True else 0)", None),
+        ("(column + 1) / 2", "Float32"),
+    ):
+        rewritten = _rewrite(
+            source.replace(
+                "        centered =", f"        half = {half}\n        centered ="
+            )
+        )
+        assert "resident_state" in rewritten
+        held = re.search(r"(resident_value\w*)\[.*\] = half\n", rewritten)
+        assert (held is None) is (dtype is None)
+        if held is not None:
+            fragment = f"{held[1]} = cute.make_rmem_tensor(16, cutlass.{dtype})"
+            assert fragment in rewritten
+
+
+def test_a_sum_adds_an_integer_that_python_computes() -> None:
+    """The DSL adds 4 to a Float32 as an Int32, and 2**40 as an Int64, which
+    makes the sum a Float64."""
+    for integer, staged in (
+        ("(8 // 2)", True),
+        ("(1 << 2)", True),
+        ("(8 >> 64)", True),
+        ("(2 ** -1)", True),
+        ("((1 << 40) ** -1)", True),
+        ("(1 << 40) * 0.5", True),
+        ("step * 2", True),
+        ("(1 << 40)", False),
+        ("step * 2**39", False),
+        ("2**2**20", False),
+    ):
+        source = _source().replace("weighted * normalized", f"weighted + {integer}")
+        source = source.replace(
+            "        weighted =", "        step = 2\n        weighted ="
+        )
+        assert ("resident_state" in _rewrite(source)) is staged
+
+
+def test_a_copy_of_a_carry_reads_it_ahead_of_its_update() -> None:
+    """The row's second sweep reads the partials of before the row, which the
+    first one updates: the copy stays in the first sweep and its register."""
+    source = (
+        _source()
+        .replace("carry = old_carry + increment", "carry = carry + increment")
+        .replace(
+            "first = normalized * coefficient",
+            "first = (normalized + old_carry) * coefficient",
+        )
+    )
+    for pipelined in (False, True):
+        rewritten = _rewrite(source, pipelined=pipelined, group_rows=2)
+        assert "resident_state" in rewritten
+        _assert_grouped_rows_match(source, rewritten, 3, 2)
+
+
+def test_a_later_row_overwrites_an_earlier_one() -> None:
+    """Rows at a stride of half a row: each stores over the second half of
+    the row before it."""
+    apart = _source()
+    overlapping = apart.replace(
+        "cutlass.Int32(row) * 16 + cutlass.Int32(column)).store",
+        "cutlass.Int32(row) * 8 + cutlass.Int32(column)).store",
+    )
+    assert "resident_state" not in _rewrite(overlapping, group_rows=2)
+    rng = np.random.default_rng(17)
+    inputs = [
+        rng.normal(size=shape).astype(np.float32)
+        for shape in ((3, 16), (3, 16), 16, 3, 3)
+    ]
+    for pipelined in (False, True):
+        stored = []
+        for source in (apart, overlapping):
+            rewritten = _rewrite(source, pipelined=pipelined)
+            assert "resident_state" in rewritten
+            out = np.zeros((3, 16), dtype=np.float32)
+            values = [*inputs, out, np.zeros(16, dtype=np.float32)]
+            namespace = _namespace() | dict(
+                zip(_TENSORS, map(_Tensor, values), strict=True)
+            )
+            exec(rewritten, namespace | {"initial": 0.0, "limit": 16, "row_limit": 3})
+            stored.append(out.ravel())
+        rows, overlapped = stored[0].reshape(3, 16), np.zeros(48, dtype=np.float32)
+        for row in range(3):
+            overlapped[8 * row : 8 * row + 16] = rows[row]
+        np.testing.assert_array_equal(stored[1], overlapped)
+
+
+@pytest.mark.parametrize(
+    ("features", "width"),
+    [
+        # Whole 16-byte copies of fp32 rows.
+        (24, 4),
+        (16, 4),
+        # The widest copies that divide a row that 16-byte ones do not.
+        (2, 2),
+        (6, 2),
+        # A row shorter than one copy moves whole.
+        (3, 3),
+    ],
+)
+def test_a_staged_row_is_whole_copies(features: int, width: int) -> None:
     source = _source(features=features)
     assert "resident_state" in _rewrite(source, features=features)
-    rewritten = _rewrite(source, features=features, pipelined=True)
-    assert ("_cute_resident_copy_async" in rewritten) is staged
-    assert ("resident_state" in rewritten) is staged
+    rewritten = _rewrite(
+        source, features=features, pipelined=True, row_values="register"
+    )
+    assert set(re.findall(r"_cute_resident_copy_async\(.*, (\d+)\)", rewritten)) == {
+        str(width)
+    }
 
 
 @pytest.mark.parametrize("pipelined", [False, True])
@@ -453,9 +921,9 @@ def test_a_value_computed_from_a_carry_stays_in_registers() -> None:
 def test_a_reloading_pass_computes_a_value_that_no_register_holds(
     pipelined: bool,
 ) -> None:
-    # The holding pass keeps FP32 values: a boolean of the feature that the
-    # second pass reads refuses the row. A reloading pass computes the
-    # boolean again, so the row is rewritten, and computes what the loop does.
+    # Registers hold floating-point values. A boolean of the feature that
+    # the second pass reads is computed again there, whether or not the pass
+    # reloads the values that registers hold.
     source = (
         _source(rows=7)
         .replace(
@@ -464,12 +932,17 @@ def test_a_reloading_pass_computes_a_value_that_no_register_holds(
         )
         .replace("if column < limit:", "if flag:")
     )
-    assert "resident_state" not in _rewrite(source, pipelined=pipelined)
-    reloading = _rewrite(source, pipelined=pipelined, reload=True)
-    assert "resident_state" in reloading
-    _run_pipeline(
-        reloading, 7, 2 if pipelined else 0, 1, row_loads=1 if pipelined else 2
-    )
+    for reload in (False, True):
+        rewritten = _rewrite(source, pipelined=pipelined, reload=reload)
+        assert "resident_state" in rewritten
+        assert rewritten.count("flag = ") == 2
+        _run_pipeline(
+            rewritten,
+            7,
+            2 if pipelined else 0,
+            1,
+            row_loads=2 if reload and not pipelined else 1,
+        )
 
 
 def test_a_row_group_that_cannot_replay_a_value_keeps_its_registers() -> None:

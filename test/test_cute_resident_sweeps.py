@@ -1,0 +1,1411 @@
+"""Resident rows whose reductions depend on each other.
+
+``test_cute_resident_reductions.py`` covers the rows of the LayerNorm and
+RMSNorm examples: one sweep that adds the row's sums, one that stores the
+row.  The kernels here are the split-row form of a LayerNorm backward that
+centers the gradient itself: the second sum of a row reads the first one, the
+row stores three tensors, and the partials of a split go into the halves of
+one tensor.  Each row then takes three sweeps over its features
+(``resident_reductions._row_sweeps``).
+
+The second half runs them on a GPU against eager, over row lengths that the
+threads divide and that they do not.
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import inspect
+import itertools
+import operator
+import re
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from typing import Any
+from typing import cast
+
+import pytest
+import torch
+
+import helion
+from helion import exc
+from helion._compiler.cute.resident_reduction_runtime import _cute_resident_copy_within
+from helion._compiler.cute.resident_reductions import ResidentPassContext
+from helion._compiler.cute.resident_reductions import ResidentReductionLayout
+from helion._compiler.cute.resident_reductions import ResidentReductionOptions
+from helion._compiler.cute.resident_reductions import _dtype
+from helion._compiler.cute.resident_reductions import _is_integer
+from helion._compiler.cute.resident_reductions import _known_region
+from helion._compiler.cute.resident_reductions import _stores_apart
+from helion._compiler.cute.resident_reductions import _vector_accesses
+from helion._compiler.cute.resident_reductions import _window_access
+from helion._compiler.cute.resident_reductions import feature_index_expression
+from helion._compiler.cute.resident_reductions import materialize_resident_reductions
+from helion._compiler.cute.resident_windows import FeatureWindow
+from helion._compiler.cute.resident_windows import feature_window
+from helion._testing import DEVICE
+from helion._testing import cpu_render_target
+from helion._testing import skipIfNotCUDA
+from helion._testing import skipUnlessBackends
+import helion.language as hl
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import BoundKernel
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
+
+_SPLITS, _ROWS = 3, 5
+# The shared memory that the reductions of the modelled B200 may take.
+_SMEM = 232448
+# The elements of a run of the padded rows, and those of it that a row reads.
+_RUN, _KEPT = 64, 62
+
+
+def _centered_rows(
+    grad: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """The backward of ``weight * x * scale`` behind a mean subtraction."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(grad)
+    centered_out = torch.empty_like(x)
+    dots = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    partials = torch.empty([2, splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        weight_sum = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        bias_sum = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            g = grad[tile_s, tile_r, :].to(torch.float32)
+            x_hat = x[tile_s, tile_r, :] * scale[tile_s, tile_r][:, :, None]
+            weighted = g * weight[None, None, :]
+            mean = torch.sum(weighted, dim=-1, keepdim=True) / hidden
+            centered = weighted - mean
+            dot = torch.sum(centered * x_hat, dim=-1) / hidden
+            out[tile_s, tile_r, :] = (centered - x_hat * dot[:, :, None]).to(out.dtype)
+            centered_out[tile_s, tile_r, :] = centered
+            dots[tile_s, tile_r] = dot
+            weight_sum = weight_sum + torch.sum(g * x_hat, dim=1)
+            bias_sum = bias_sum + torch.sum(centered, dim=1)
+        partials[0, tile_s, :] = weight_sum
+        partials[1, tile_s, :] = bias_sum
+    return out, centered_out, dots, partials
+
+
+def _padded_rows(
+    x: torch.Tensor, flat: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows of ``flat`` in runs of 64 elements, of which the row reads 62."""
+    splits, rows, hidden = x.shape
+    pitch = 64 * ((hidden + 61) // 62)
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            column = hl.arange(hidden)
+            row = tile_r.index[None, :, None] + rows * tile_s.index[:, None, None]
+            values = flat[64 * (column // 62) + column % 62 + pitch * row].to(
+                torch.float32
+            )
+            product = values * x[tile_s, tile_r, :]
+            total = torch.sum(product * weight[None, None, :], dim=-1, keepdim=True)
+            out[tile_s, tile_r, :] = values - total
+            acc = acc + torch.sum(product, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _permuted_rows(
+    x: torch.Tensor, flat: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Five chunks of each row, stored chunk first instead of row first."""
+    splits, rows, hidden = x.shape
+    chunk = hidden // 5
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            r = hl.arange(hidden)
+            row = tile_r.index[None, :, None] + rows * tile_s.index[:, None, None]
+            at = (r // chunk) * (splits * rows * chunk) + row * chunk + r % chunk
+            values = flat[at].float()
+            product = values * x[tile_s, tile_r, :]
+            total = torch.sum(product, dim=-1, keepdim=True)
+            out[tile_s, tile_r, :] = values - total
+            acc = acc + torch.sum(product, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _reversed_rows(
+    x: torch.Tensor, flat: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows and runs of ``_padded_rows`` from the end of ``flat``, whose
+    first element is the last row's last one."""
+    splits, rows, hidden = x.shape
+    pitch = 64 * ((hidden + 61) // 62) + 2
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            column = hl.arange(hidden)
+            row = tile_r.index[None, :, None] + rows * tile_s.index[:, None, None]
+            values = flat[
+                flat.size(0) - 1 - (64 * (column // 62) + column % 62) - pitch * row
+            ].to(torch.float32)
+            product = values * x[tile_s, tile_r, :]
+            total = torch.sum(product * weight[None, None, :], dim=-1, keepdim=True)
+            out[tile_s, tile_r, :] = values - total
+            acc = acc + torch.sum(product, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _looked_up_rows(
+    x: torch.Tensor, table: torch.Tensor, ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows of ``table`` that a loaded index names, from the end when it is
+    negative."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            index = ids[tile_s, tile_r]
+            index = torch.where(index < 0, index + table.size(0), index)
+            row = x[tile_s, tile_r, :] + table[index, :]
+            out[tile_s, tile_r, :] = row - torch.sum(row, dim=-1, keepdim=True)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _bounded_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The row's sum reads the magnitudes of its features."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            size = torch.sum(row / (1.0 + torch.abs(row)), dim=-1, keepdim=True)
+            out[tile_s, tile_r, :] = row - size
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _activated_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The partials add a value that a sum of the row scales, so no order of the
+    loops but the staged one is right.  Each function is a call whose dtype the
+    resident pass has to know, and of gelu and fmax also that they are pure
+    (``_PURE_CALLS``)."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            size = torch.copysign(torch.hypot(row, 2.0 * row), row) + torch.abs(row)
+            size = size + torch.nn.functional.gelu(row)
+            size = size + torch.nn.functional.softplus(torch.fmax(row, 0.5 * row))
+            size = size + torch.nn.functional.elu(row) + torch.erfc(row)
+            total = torch.sum(size, dim=-1, keepdim=True) / hidden
+            out[tile_s, tile_r, :] = size * total
+            acc = acc + torch.sum(size * total, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _composed_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each step reads the one before it more than once: written out, the last
+    value is too large for a proof to expand.  No address depends on it."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            value = x[tile_s, tile_r, :]
+            value = torch.logaddexp(torch.maximum(value, -value), 0.5 * value)
+            value = torch.logaddexp(torch.maximum(value, 1.0 - value), 0.5 * value)
+            value = torch.nn.functional.silu(value) - torch.tanh(value)
+            total = torch.sum(value, dim=-1, keepdim=True) / hidden
+            out[tile_s, tile_r, :] = value * total
+            acc = acc + torch.sum(value * total, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _dropped_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every third row of all splits is stored as it is: a condition on the
+    row's index, which the sweep behind the row's sum reads."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            values = x[tile_s, tile_r, :]
+            total = torch.sum(values, dim=-1, keepdim=True)
+            row = tile_r.index[None, :, None] + rows * tile_s.index[:, None, None]
+            out[tile_s, tile_r, :] = torch.where(row % 3 == 0, values, values - total)
+            acc = acc + torch.sum(values, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _scaled_splits(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows of a split share its scale."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :] * scale[tile_s, None, None]
+            out[tile_s, tile_r, :] = row - torch.sum(row, dim=-1, keepdim=True)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _last_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every row of a split stores to the same elements: the last one stays."""
+    splits, rows, hidden = x.shape
+    last = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = torch.sum(x[tile_s, tile_r, :], dim=1)
+            last[tile_s, :] = row - torch.sum(row, dim=-1, keepdim=True)
+            acc = acc + row
+        partial[tile_s, :] = acc
+    return last, partial
+
+
+def _row_moments(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sum a cast and its square across the row while adding up the rows."""
+    splits, rows, hidden = x.shape
+    sums = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    squares = torch.empty_like(sums)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :].float()
+            sums[tile_s, tile_r] = torch.sum(row, dim=-1)
+            squares[tile_s, tile_r] = torch.sum(row * row, dim=-1)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return sums, squares, partial
+
+
+def _spread_sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The row's second sum adds the first one, once for each feature, and its
+    third one a value computed from it."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            first = torch.sum(row, dim=-1, keepdim=True)
+            second = torch.sum(first.expand_as(row), dim=-1, keepdim=True)
+            third = torch.sum((second * 0.5).expand_as(row), dim=-1, keepdim=True)
+            out[tile_s, tile_r, :] = row - third / (hidden * hidden)
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _late_carry(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The row's store reads the partials of the rows so far beside the row's
+    sum: a sweep behind the one that updates them."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            acc = acc + torch.sum(row, dim=1)
+            out[tile_s, tile_r, :] = (
+                row - torch.sum(row, dim=-1, keepdim=True) + acc[:, None, :]
+            )
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+_KERNELS = {
+    fn.__name__: helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    )
+    for fn in (
+        _centered_rows,
+        _padded_rows,
+        _permuted_rows,
+        _reversed_rows,
+        _looked_up_rows,
+        _last_rows,
+        _bounded_rows,
+        _activated_rows,
+        _composed_rows,
+        _dropped_rows,
+        _scaled_splits,
+        _row_moments,
+        _spread_sums,
+        _late_carry,
+    )
+}
+
+
+def _args(
+    name: str, hidden: int, device: torch.device | str = "cpu"
+) -> tuple[torch.Tensor, ...]:
+    generator = torch.Generator().manual_seed(hidden)
+
+    def rand(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.randn(shape, generator=generator).to(dtype).to(device)
+
+    shape = (_SPLITS, _ROWS, hidden)
+    if name == "_row_moments":
+        x = rand(_SPLITS, _ROWS, hidden + 4, dtype=torch.bfloat16)
+        x[..., hidden:] = float("inf")
+        x[0, 0] = -0.0
+        return (x[..., :hidden],)
+    if name == "_centered_rows":
+        return (
+            rand(*shape, dtype=torch.bfloat16),
+            rand(*shape),
+            rand(hidden),
+            rand(_SPLITS, _ROWS),
+        )
+    if name == "_permuted_rows":
+        dtype = torch.float32 if hidden == 60 else torch.bfloat16
+        return rand(*shape), rand(_SPLITS * _ROWS * hidden, dtype=dtype)
+    if name in ("_padded_rows", "_reversed_rows"):
+        # ``flat`` holds nothing past the last row's last element.
+        last = _pitch(name, hidden) * (_SPLITS * _ROWS - 1) + _window_end(hidden)
+        flat = rand(last + 1, dtype=torch.bfloat16)
+        return rand(*shape), flat, rand(hidden)
+    if name == "_looked_up_rows":
+        ids = torch.randint(-9, 9, shape[:2], generator=generator).to(device)
+        return rand(*shape), rand(9, hidden), ids
+    if name == "_scaled_splits":
+        return rand(*shape), rand(_SPLITS)
+    return (rand(*shape),)
+
+
+def _pitch(name: str, hidden: int) -> int:
+    """The elements between two rows of ``flat``."""
+    return _RUN * -(-hidden // _KEPT) + (2 if name == "_reversed_rows" else 0)
+
+
+def _window_end(hidden: int) -> int:
+    return _RUN * ((hidden - 1) // _KEPT) + (hidden - 1) % _KEPT
+
+
+def _bind(name: str, hidden: int) -> BoundKernel:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        return _KERNELS[name].bind(_args(name, hidden))
+
+
+def _config(
+    bound: BoundKernel,
+    threads: int,
+    vec: int,
+    schedule: str = "pipelined",
+    rows: int = 1,
+    reload: str = "register",
+    **knobs: object,
+) -> helion.Config:
+    """A CTA per split, ``rows`` of its rows at a time on ``threads`` threads
+    that load ``vec``-wide packets."""
+    spec = bound.config_spec
+    (reduction,) = spec.cute_resident_reduction_blocks
+
+    def per_block(sequence: Any, value: object) -> list[object]:
+        return [value if item.block_id == reduction else 1 for item in sequence]
+
+    config: dict[str, object] = {
+        "block_sizes": [1, 1],
+        "num_threads": per_block(spec.num_threads, threads),
+        "cute_vector_widths": per_block(spec.cute_vector_widths, vec),
+        "cute_lane_layouts": ["strided" for _ in spec.cute_lane_layouts],
+        "cute_reduction_schedule": schedule,
+        "cute_reduction_group_rows": rows,
+        "cute_reduction_reloads": [reload for _ in spec.cute_reduction_reloads],
+        **knobs,
+    }
+    return spec.normalized_config(helion.Config(**config))  # type: ignore[arg-type]
+
+
+def _render(name: str, hidden: int, *args: Any, **knobs: Any) -> str:
+    bound = _bind(name, hidden)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        return bound.to_code(_config(bound, *args, **knobs))
+
+
+def _row_loop(code: str) -> tuple[str, str]:
+    """The text ahead of the loop over the row groups, and that loop's."""
+    (loop,) = (
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "resident_row_group"
+    )
+    text = ast.unparse(loop)
+    kernel = next(
+        ast.unparse(node)
+        for node in ast.parse(code).body
+        if isinstance(node, ast.FunctionDef) and node.decorator_list
+    )
+    head = kernel[: kernel.index("for resident_row_group in")]
+    return head, text
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_a_sum_that_reads_a_sum_takes_a_sweep_of_its_own(rows: int) -> None:
+    in_registers = {"cute_reduction_row_values": "register"}
+    head, loop = _row_loop(
+        _render("_centered_rows", 1024, 64, 4, rows=rows, **in_registers)
+    )
+    sums = re.findall(r"(resident_sums\w*) = (\w+)\(", loop)
+    assert [helper for _name, helper in sums] == ["_cute_resident_sums_disjoint"] * 2
+    first, second = (loop.index(f"{name} = _cute") for name, _helper in sums)
+    # The terms of the second sum and the partial that sums them are computed
+    # behind the first one, and the stores behind the second.
+    assert first < loop.index("resident_sum_1 = resident_sum_1 +") < second
+    assert loop.index("_store_vector(out,") > second
+    assert "_store_vector(centered_out," in loop
+    # The row's own element is one thread's store.
+    owner = loop.index("if cutlass.Int32(cute.arch.thread_idx()[0]) == 0:")
+    assert second < owner < loop.index("(dots.iterator")
+    # Each sum has scratch of its own: the threads that publish the terms of
+    # one have read the other, so no barrier follows either, and none ends
+    # the group: the sweep behind the last sum reads no slot of the stage.
+    assert head.count("resident_reduce_shared") == 2
+    assert loop.count("cute.arch.sync_threads()") == 1
+    # One warp combines its sums without a barrier: the group ends in one,
+    # ahead of the copies into the slot it read.
+    _head, loop = _row_loop(
+        _render("_centered_rows", 96, 32, 8, rows=rows, **in_registers)
+    )
+    assert loop.count("cute.arch.sync_threads()") == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "offered"),
+    [
+        ("_centered_rows", True),
+        # An index is no value that the lowering places, and the split's own
+        # scale is the same for every row.
+        ("_looked_up_rows", False),
+        ("_scaled_splits", False),
+        ("_last_rows", False),
+    ],
+)
+def test_the_place_of_a_rows_own_values_is_searched_where_a_row_has_one(
+    name: str, offered: bool
+) -> None:
+    spec = _bind(name, 1024).config_spec
+    assert spec.cute_resident_reduction_blocks
+    assert ("cute_reduction_row_values" in spec._flat_fields()) is offered
+
+
+def test_rows_that_overlap_need_a_barrier_between_them() -> None:
+    # The stage's, or that of the sums of more than one warp.
+    for hidden, threads, schedule in (
+        (96, 32, "pipelined"),
+        (1024, 64, "resident"),
+        (1024, 64, "pipelined"),
+    ):
+        assert "resident_state" in _render("_last_rows", hidden, threads, 4, schedule)
+    for hidden, threads, schedule, rows in (
+        (96, 32, "resident", 1),
+        (1024, 64, "pipelined", 2),
+    ):
+        with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
+            _render("_last_rows", hidden, threads, 4, schedule, rows)
+
+
+def test_a_row_invariant_load_runs_once() -> None:
+    """The weight of ``_centered_rows``, which every row reads."""
+    load = "_load_vector(weight,"
+    once = {"cute_reduction_repeated_loads": "block"}
+    # Without the option each row loads it, whatever the mode and the schedule.
+    for schedule, reload in itertools.product(
+        ("pipelined", "resident"), ("register", "auto", "gmem")
+    ):
+        head, loop = _row_loop(
+            _render("_centered_rows", 1024, 64, 4, schedule, reload=reload)
+        )
+        assert load not in head and load in loop
+    head, loop = _row_loop(_render("_centered_rows", 1024, 64, 4, **once))
+    assert load in head and "weight," not in loop
+    # ``auto`` keeps it in shared memory, one copy for all rows of the CTA.
+    head, loop = _row_loop(
+        _render("_centered_rows", 1024, 64, 4, reload="auto", **once)
+    )
+    assert "_cute_resident_copy_async(weight," in head and "weight," not in loop
+    # A row that is not staged reads it again instead.
+    for schedule, reload, held in (
+        ("resident", "register", True),
+        ("resident", "gmem", False),
+    ):
+        head, loop = _row_loop(
+            _render("_centered_rows", 1024, 64, 4, schedule, reload=reload, **once)
+        )
+        assert (load in head) is held and (load in loop) is not held
+    # Six values of each of 48 features leave a thread no registers.
+    for hidden, held in ((12288, False), (6144, True)):
+        head, loop = _row_loop(
+            _render("_centered_rows", hidden, 256, 4, "resident", **once)
+        )
+        assert (load in head) is held and (load in loop) is not held
+
+
+@pytest.mark.parametrize("schedule", ["serial", "serial_deferred"])
+def test_a_slot_is_free_behind_its_last_read(schedule: str) -> None:
+    """The next group's copies land in the slot that this group has read: a
+    barrier follows a window's load behind the row's sum, under
+    "serial_deferred" as well, which leaves it out of other rows.  Without it a
+    slow thread reads the next row."""
+    layout = ResidentReductionLayout(0, 256, 64, 4, 4, "r")
+    # (runs of 4 of 8 elements)
+    offset = "cutlass.Int32(row) * 512 + 8 * (cutlass.Int32(r) // 4) + _cute_python_mod(cutlass.Int32(r), 4)"
+    load = f"(x.iterator + cutlass.Int32({offset})).load()"
+
+    def render(late: bool) -> str:
+        source = f"""for lane in cutlass.range_constexpr(4):
+    r = {feature_index_expression(layout, "lane")}
+    acc = cutlass.Float32(0)
+    for row in range(cutlass.Int32(0), cutlass.Int32(8)):
+        a = (y.iterator + (cutlass.Int32(row) * 256 + cutlass.Int32(r))).load()
+        {"" if late else f"b = {load}"}
+        total = cutlass.Float32(_helion_lane_reduce(a, 'sum', cutlass.Float32(0), threads_in_group=64))
+        acc = acc + total * {load if late else "b"}
+    (z.iterator + cutlass.Int32(r)).store(acc)
+"""
+        names = ("x", "y", "z")
+        counter = itertools.count()
+        result = materialize_resident_reductions(
+            list(ast.parse(source).body),
+            layouts={"lane": layout},
+            context=ResidentPassContext(
+                tensor_dtypes=dict.fromkeys(names, "cutlass.Float32"),
+                rename_groups={},
+                disjoint_pairs={
+                    frozenset(pair) for pair in itertools.combinations(names, 2)
+                },
+                uniform_names={*names},
+                new_var=lambda hint: f"{hint}_{next(counter)}",
+                tensor_alignments=dict.fromkeys(names, 16),
+                tensor_extents=dict.fromkeys(names, 8 * 512),
+            ),
+            options=ResidentReductionOptions(
+                pipelined=True, row_schedule=schedule, shared_memory_budget=100000
+            ),
+        )
+        return ast.unparse(ast.Module(body=result, type_ignores=[]))  # type: ignore[arg-type]
+
+    codes = [render(late) for late in (False, True)]
+    assert all("_cute_resident_copy_within(x," in code for code in codes)
+    early, late = (
+        code[code.index("total = cutlass.Float32(resident_sums") :] for code in codes
+    )
+    assert "(resident_shared" not in early and "(resident_shared" in late
+    assert late.count("sync_threads()") == 1
+    assert early.count("sync_threads()") == (schedule == "serial")
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[exc.TensorOperationInWrapper],
+)
+def _scaled_rows(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row has a scale of its own."""
+    splits, rows, hidden = x.shape
+    out = torch.empty_like(x)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :].to(torch.float32) * scale[tile_s, tile_r, None]
+            out[tile_s, tile_r, :] = (row - row.sum(-1, keepdim=True)).to(x.dtype)
+            acc = acc + row.sum(1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _scaled_rows_config(
+    bound: BoundKernel, group: int, row_values: str, depth: int
+) -> helion.Config:
+    return _config(
+        bound,
+        32,
+        8,
+        rows=group,
+        cute_reduction_row_values=row_values,
+        cute_reduction_pipeline_depth=depth,
+    )
+
+
+def test_a_rows_own_value_is_defined_on_every_path() -> None:
+    """ptxas moved a register that only one path of an ``if`` had loaded under
+    another predicate than the load's, and the next rows read the values of the
+    ones before (``_RowValues.load``)."""
+    args = (torch.empty(3, 8, 256, dtype=torch.bfloat16), torch.empty(3, 8))
+    for depth in (2, 4):
+        with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+            bound = _scaled_rows.bind(args)
+            code = bound.to_code(_scaled_rows_config(bound, 4, "register", depth))
+        loads = 0
+        for node in ast.walk(ast.parse(code)):
+            if not isinstance(node, ast.If):
+                continue
+            taken, other = (
+                {
+                    ast.unparse(child.targets[0].value)
+                    for part in branch
+                    for child in ast.walk(part)
+                    if isinstance(child, ast.Assign)
+                    and isinstance(child.targets[0], ast.Subscript)
+                    and ast.unparse(child.targets[0].value).startswith("resident_row_")
+                }
+                for branch in (node.body, node.orelse)
+            )
+            assert taken == other
+            loads += len(taken)
+        assert loads == 1
+
+
+# Exact values: small integers.  The rows of a group against the groups of the
+# loop: one, two (which ptxas got wrong for groups of four) and three, the last
+# one whole and not; an outer size of one and of no power of two.  Registers in
+# rings of two and of four groups, which shift one and three groups of values, and
+# the stage, which shifts none, for comparison.
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("splits", "rows", "group", "row_values", "depth"),
+    [
+        (7, 8, 4, "register", 2),
+        (7, 7, 4, "register", 2),
+        (3, 6, 4, "register", 2),
+        (1, 5, 4, "register", 2),
+        (3, 4, 4, "register", 2),
+        (3, 12, 4, "register", 2),
+        (7, 6, 3, "register", 2),
+        (3, 4, 2, "register", 2),
+        (7, 2, 1, "register", 2),
+        (3, 3, 4, "register", 4),
+        (7, 8, 2, "register", 4),
+        (3, 16, 4, "register", 4),
+        (7, 8, 4, "stage", 2),
+        (3, 7, 3, "stage", 2),
+    ],
+)
+def test_rows_own_values_follow_their_rows(
+    splits: int, rows: int, group: int, row_values: str, depth: int
+) -> None:
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randint(-3, 4, (splits, rows, 256), generator=generator)
+    x = x.to(DEVICE, torch.bfloat16)
+    scale = 1.0 + torch.arange(splits * rows, device=DEVICE).view(splits, rows)
+    bound = _scaled_rows.bind((x, scale))
+    config = _scaled_rows_config(bound, group, row_values, depth)
+    out, partial = bound.compile_config(config)(x, scale)
+    row = x.float() * scale[..., None]
+    expected = (row - row.sum(-1, keepdim=True)).to(x.dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(partial, row.sum(1), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "abs(x)",
+        "_cute_copysign(x, y)",
+        "_cute_hypot(x, y)",
+        "_cute_numeric_extremum(x, y, minimum=False)",
+        "_cute_gelu_erf_exact_f32x2(x)",
+        "cute.math.log1p(x)",
+        "cute.math.expm1(x)",
+        "cute.math.erfc(x)",
+    ],
+)
+def test_a_row_may_compute_what_the_backend_emits_for_a_function(call: str) -> None:
+    """A row that holds a call the pass does not know, or knows no dtype of, is
+    refused by every staged config."""
+    types = dict.fromkeys("xy", "cutlass.Float32")
+    assert _known_region(ast.parse(f"v = {call}").body)
+    assert _dtype(ast.parse(call, mode="eval").body, types, {}) == "cutlass.Float32"
+
+
+def test_a_row_may_not_hold_a_call_that_nobody_knows() -> None:
+    assert not _known_region(ast.parse("v = helper(x)").body)
+    assert not _known_region(ast.parse("v = cute.math.log1p(helper(x))").body)
+    assert not _known_region(ast.parse("v = _cute_gelu_erf_exact_f32x2(f(x))").body)
+
+
+@pytest.mark.parametrize("name", ["_activated_rows", "_composed_rows"])
+def test_dependent_sums_of_activations_are_staged(name: str) -> None:
+    assert "resident_state" in _render(name, 256, 32, 8)
+
+
+def test_each_thread_loads_a_packet_of_its_own() -> None:
+    """1024 features over 256 threads are 4 for each, whatever the config asks
+    for: a packet of 8 would leave every second thread without one."""
+    texts = [
+        re.sub(r"\n\s*#.*", "", _render("_last_rows", 1024, 256, vec)) for vec in (4, 8)
+    ]
+    assert texts[0] == texts[1]
+    assert re.search(r"_load_vector\(resident_shared\w*, .*, 4\)", texts[0])
+
+
+def test_the_rows_own_values_load_ahead_of_the_row() -> None:
+    head, loop = _row_loop(_render("_centered_rows", 1024, 64, 4, rows=2))
+    # One thread's copies to the stage, of the first rows and of the next.
+    for text in (head, loop):
+        assert "_cute_resident_copy_async(scale," in text
+    assert "resident_row_ahead" not in head + loop
+    head, loop = _row_loop(
+        _render(
+            "_centered_rows",
+            1024,
+            64,
+            4,
+            rows=2,
+            cute_reduction_row_values="register",
+        )
+    )
+    # The first two rows' ahead of the loop, then those of the group that
+    # the stage fetches; no copy of four bytes.
+    assert "resident_row_ahead[resident_row_slot] = (scale.iterator" in head
+    assert "resident_row_next[resident_row_slot] = (scale.iterator" in loop
+    assert "_cute_resident_copy_async(scale," not in head + loop
+
+
+def test_a_carry_read_behind_its_sweep_declines() -> None:
+    # A group runs a sweep for all of its rows before the next one, which
+    # would read the partials of the group's last row.
+    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
+        _render("_late_carry", 1024, 64, 4)
+
+
+def test_a_window_counts_the_elements_that_the_row_reads() -> None:
+    """1024 features that read 8 elements of a span of 904 do not stage it."""
+
+    def window(offset: str) -> FeatureWindow | None:
+        return feature_window(
+            ast.parse(offset, mode="eval").body,
+            "r",
+            1024,
+            {},
+            lambda term: _is_integer(term, {"r", "row"}, {}),
+        )
+
+    assert window("4096 * row + 128 * (r // 128)") is None
+    # Two elements, in one copy: the least that a stage takes.
+    found = window("4096 * row + r // 512")
+    assert found is not None and found.count == 8
+    # Two features to an element.
+    found = window("4096 * row + r // 2")
+    assert found is not None and found.count == 512
+
+
+def test_uniform_is_not_an_integer_proof_for_addresses() -> None:
+    context = ResidentPassContext(
+        tensor_dtypes={"x": "cutlass.Float32"},
+        rename_groups={},
+        disjoint_pairs=set(),
+        uniform_names={"shift"},
+        new_var=str,
+        tensor_alignments={"x": 16},
+    )
+    layout = ResidentReductionLayout(0, 128, 32, 4, 4, "r")
+    left = ast.parse("r", mode="eval").body
+    # The spans overlap at 127 for shift = 0.3. For integers they are
+    # exactly 128 apart. The load reads [0, 0, 1, 2] at shift = -0.5.
+    right = ast.parse(
+        "r + 128 - cutlass.Int32(4 * shift) + 4 * cutlass.Int32(shift)", mode="eval"
+    ).body
+    load = ast.parse(
+        "v = (x.iterator + cutlass.Int32(row) * 128 + cutlass.Int32(r + shift)).load()"
+    ).body
+    for integral in (False, True):
+        facts = dataclasses.replace(
+            context, integer_parameters=frozenset({"shift"} if integral else ())
+        )
+        assert _stores_apart(("x", left), ("x", right), layout, facts) is integral
+        assert bool(_vector_accesses(load, {}, layout, "row", facts)) is integral
+
+
+def test_stores_a_constant_apart_share_no_element_of_a_stride() -> None:
+    context = ResidentPassContext(
+        tensor_dtypes={"x": "cutlass.Float32"},
+        rename_groups={},
+        disjoint_pairs=set(),
+        uniform_names=set(),
+        new_var=str,
+    )
+    layout = ResidentReductionLayout(0, 128, 32, 4, 4, "r")
+    # 128 features at a stride of two: the elements 0 to 254.
+    for stride, distance, apart in (
+        (1, 128, True),
+        (1, 127, False),
+        (2, 128, False),
+        (2, 254, False),
+        (2, 255, True),
+    ):
+        left, right = (
+            ast.parse(f"{stride} * r + {offset}", mode="eval").body
+            for offset in (0, distance)
+        )
+        assert _stores_apart(("x", left), ("x", right), layout, context) is apart
+        assert _stores_apart(("x", right), ("x", left), layout, context) is apart
+
+
+def test_a_window_folds_literal_and_proven_strides() -> None:
+    for stride in ("3 - 2", "x.layout.stride[1]"):
+        window = feature_window(
+            ast.parse(f"cutlass.Int32(({stride}) * r)", mode="eval").body,
+            "r",
+            64,
+            {("x", 1): 1},
+            lambda term: _is_integer(term, {"r"}, {}),
+        )
+        assert window is not None and (window.first, window.count) == (0, 64)
+
+
+def test_a_cast_of_a_sum_is_split_only_over_integers() -> None:
+    """``Int32(a + b)`` is ``Int32(a) + Int32(b)`` for integers alone."""
+
+    def window(part: str, inner: str = "") -> FeatureWindow | None:
+        row = f"cutlass.Int32(_cute_python_mod(r, 8){inner})"
+        offset = f"cutlass.Int32(8 * (r // 8) + {row} + {part})"
+        return feature_window(
+            ast.parse(offset, mode="eval").body,
+            "r",
+            1000,
+            {("x", 0): 1000},
+            lambda term: _is_integer(term, {"r", "row"}, {"ids": "cutlass.Int32"}),
+        )
+
+    for part in (
+        "row * 1000",
+        "cutlass.Int32(row) * x.layout.stride[0]",
+        "(ids.iterator + cutlass.Int32(row)).load() * 1000",
+        "cutlass.Int32(row - 0.5)",
+    ):
+        assert window(part) is not None, part
+    # (0.5 off, every feature but the first is read from the one before it)
+    for part in ("-0.5", "row / 2", "bias", "cutlass.Float32(row)"):
+        assert window(part) is None and window("row", f" + {part}") is None, part
+
+
+def test_a_window_does_not_cancel_floats_across_integer_casts() -> None:
+    # At shift = 0.3 this stride is two, not one. Neither a dense window
+    # nor a packed stage can read consecutive elements for it.
+    stride = "1 + cutlass.Int32(4 * shift) - 4 * cutlass.Int32(shift)"
+    for feature in ("r", "32 * (r // 4) + _cute_python_mod(r, 4)"):
+        offset = f"cutlass.Int32(row) * 1024 + cutlass.Int32(({stride}) * ({feature}))"
+        assert (
+            feature_window(
+                ast.parse(offset, mode="eval").body,
+                "r",
+                64,
+                {},
+                lambda term: _is_integer(term, {"r", "row"}, {}),
+                packet=4,
+            )
+            is None
+        )
+
+
+def test_a_window_that_does_not_fit_leaves_the_rows_their_stage() -> None:
+    """Four slots of 10000 fp32 features fit the shared memory, and four of the
+    window beside them do not: the config compiles as it did without windows."""
+    for depth, staged in ((2, True), (4, False)):
+        code = _render(
+            "_padded_rows", 10000, 512, 4, cute_reduction_pipeline_depth=depth
+        )
+        assert "_cute_resident_copy_async(x," in code
+        assert ("_cute_resident_copy_within(flat," in code) is staged
+
+
+def test_a_masked_cast_and_its_square_take_a_whole_packet() -> None:
+    code = _render("_row_moments", 100, 32, 8)
+    assert "resident_state" in code
+    assert "_cute_resident_copy_async(x," in code
+
+
+def test_a_padded_row_is_staged_as_a_window() -> None:
+    """1000 features in runs of 62 of 64 elements: a window of 1032, or 1040
+    where it starts inside a packet, of which the features read their
+    elements in the stage."""
+    for name, window in (("_padded_rows", 1032), ("_reversed_rows", 1040)):
+        head, loop = _row_loop(_render(name, 1000, 64, 8))
+        assert f"cute.make_layout({2 * window})" in head
+        extent = _args(name, 1000)[1].numel()
+        copies = re.findall(
+            r"_cute_resident_copy_within\(flat, (\w+), .*, 8, (\d+)\)", head + loop
+        )
+        assert copies and {end for _stage, end in copies} == {str(extent)}
+        assert "flat.iterator" not in loop
+        assert re.search(r"resident_shared\w*\.iterator \+ .* // 62\)", loop), loop
+
+
+def test_packed_copies_do_not_displace_a_window_that_fit() -> None:
+    # A contiguous x can use _cute_resident_copy_async instead of a window
+    # when the sweep guards whole packets. Stride two requires a window of
+    # 240 fp32 elements. Two stages fit in 2 KiB, but not the bf16 packets too.
+    x, flat = _args("_permuted_rows", 120)
+    x = x.new_empty((*x.shape, 2))[..., 0]
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _KERNELS["_permuted_rows"].bind((x, flat))
+        config = _config(bound, 32, 4)
+        both = bound.to_code(config)
+    assert "_cute_resident_copy_within(x," in both
+    assert "_cute_resident_copy_within(flat," in both
+    with cpu_render_target(reduction_smem_budget_bytes=2048):
+        code = bound.to_code(config)
+    assert "_cute_resident_copy_within(x," in code
+    assert "flat.iterator" in code
+    assert "_cute_resident_copy_within(flat," not in code
+
+
+@pytest.mark.parametrize(("hidden", "packet"), [(120, 8), (60, 4)])
+def test_a_permuted_row_is_staged_in_feature_order(hidden: int, packet: int) -> None:
+    # The stage copies a whole packet even when a thread reads half of it.
+    head, loop = _row_loop(_render("_permuted_rows", hidden, 32, packet // 2))
+    # The global address jumps a plane between chunks. The stage does not.
+    copy = next(
+        line for line in head.splitlines() if "_cute_resident_copy_within(flat," in line
+    )
+    assert f"// {hidden // 5}" in copy
+    assert copy.endswith(f", {packet}, {_ROWS * _SPLITS * hidden})")
+    assert "flat.iterator" not in loop
+    assert not re.search(r"resident_shared\w*\.iterator .* // ", loop)
+
+
+@pytest.mark.parametrize(
+    ("offset", "features", "packet", "packed"),
+    [
+        ("128 * (r // 12) + _cute_python_mod(r, 12)", 48, 4, True),
+        ("128 * (r // 12) + _cute_python_mod(r, 12)", 48, 8, False),
+        ("128 * (r // 8) + _cute_python_mod(r, 8)", 47, 8, False),
+        ("129 * (r // 8) + _cute_python_mod(r, 8)", 48, 8, False),
+        ("128 * (r // 8) + _cute_python_mod(r, 4)", 48, 8, False),
+        ("1073741824 * (r // 8) + _cute_python_mod(r, 8)", 48, 8, False),
+        # Overlapping reads are fine: each packet has its own destination.
+        ("128 * _cute_python_mod(r // 8, 2) + _cute_python_mod(r, 8)", 48, 8, True),
+    ],
+)
+def test_only_whole_contiguous_packets_cross_gaps(
+    offset: str, features: int, packet: int, packed: bool
+) -> None:
+    expr = ast.parse(f"row * 8 + {offset}", mode="eval").body
+    window = feature_window(
+        expr,
+        "r",
+        features,
+        {},
+        lambda term: _is_integer(term, {"r", "row"}, {}),
+        packet=packet,
+    )
+    if not packed:
+        assert window is None
+    else:
+        assert window is not None and window.packed
+        assert window.count == features and window.position == "r"
+        original = compile(ast.Expression(expr), "<packet>", "eval")
+        for row in (0, 3):
+            addresses = [
+                eval(original, {"row": row, "r": r, "_cute_python_mod": operator.mod})
+                for r in range(features)
+            ]
+            assert addresses == [
+                addresses[r - r % packet] + r % packet for r in range(features)
+            ]
+
+
+@pytest.mark.parametrize("offset", [-16, -8, -5, -1, 0, 3, 32, 37, 40, 2**31 - 8])
+def test_a_window_copies_the_elements_that_the_tensor_has(offset: int) -> None:
+    """A copy of 8 elements of a tensor of 40, at an offset below it, inside
+    it, across its end and at the end of Int32: element by element where the
+    tensor has not all of them, and none that it has not."""
+    extent, width = 40, 8
+    read: list[int] = []
+    stage: dict[int, int] = {}
+
+    class Int32(int):
+        """An offset whose sums wrap, as on the device."""
+
+        def __add__(self, other: int) -> Int32:
+            return Int32((int(self) + int(other) + 2**31) % 2**32 - 2**31)
+
+    @dataclasses.dataclass(frozen=True)
+    class Pointer:
+        cells: dict[int, int] | None
+        at: int = 0
+
+        def __add__(self, step: int) -> Pointer:
+            return Pointer(self.cells, self.at + int(step))
+
+        def load(self) -> int:
+            read.append(self.at)
+            return self.at
+
+        def store(self, value: int) -> None:
+            assert self.cells is not None
+            self.cells[self.at] = value
+
+    def whole(source, destination, start, to, count) -> None:
+        for lane in range(count):
+            (destination.iterator + to + lane).store(
+                (source.iterator + start + lane).load()
+            )
+
+    definition = ast.parse(inspect.getsource(_cute_resident_copy_within)).body[0]
+    assert isinstance(definition, ast.FunctionDef)
+    definition.decorator_list = []
+    namespace: dict[str, Any] = {
+        "cutlass": SimpleNamespace(range_constexpr=range, Int32=Int32),
+        "_cute_resident_copy_async": whole,
+    }
+    source = "from __future__ import annotations\n" + ast.unparse(definition)
+    exec(source, namespace)
+    namespace["_cute_resident_copy_within"](
+        SimpleNamespace(iterator=Pointer(None)),
+        SimpleNamespace(iterator=Pointer(stage)),
+        Int32(offset),
+        16,
+        width,
+        extent,
+    )
+    present = [at for at in range(offset, offset + width) if 0 <= at < extent]
+    assert sorted(read) == present
+    assert stage == {16 + at - offset: at for at in present}
+
+
+@pytest.mark.parametrize(
+    ("offset", "extent", "staged"),
+    [
+        ("cutlass.Int32(row) * 64 + cutlass.Int32(63 - r)", 4096, True),
+        # The same separated runs of 4 floats: only copy them in packets
+        # if each row starts at a multiple of 4 elements.
+        ("cutlass.Int32(row * 4 + 32 * (r // 4) + _cute_python_mod(r, 4))", 4096, True),
+        (
+            "cutlass.Int32(row * 5 + 32 * (r // 4) + _cute_python_mod(r, 4))",
+            4096,
+            False,
+        ),
+        # A uniform float inside a cast need not give an aligned base,
+        # even when the coefficient in front of it is a whole packet.
+        (
+            (
+                "cutlass.Int32(4 * shift) + cutlass.Int32(row) * 64 + "
+                "cutlass.Int32(32 * (r // 4) + _cute_python_mod(r, 4))"
+            ),
+            4096,
+            False,
+        ),
+        (
+            (
+                "cutlass.Int32(cutlass.Int64(4 * shift)) + "
+                "cutlass.Int32(32 * (r // 4) + _cute_python_mod(r, 4))"
+            ),
+            4096,
+            False,
+        ),
+        # The copies' offsets are Int32: no row part of 64 bits.
+        ("cutlass.Int64(row) * 64 + cutlass.Int32(63 - r)", 4096, False),
+        # A tensor with elements that no Int32 names, or of unknown length.
+        ("cutlass.Int32(row) * 64 + cutlass.Int32(63 - r)", 2**31, False),
+        ("cutlass.Int32(row) * 64 + cutlass.Int32(63 - r)", None, False),
+    ],
+)
+def test_window_offsets_are_int32_and_packed_bases_aligned(
+    offset: str, extent: int | None, staged: bool
+) -> None:
+    load = ast.parse(f"(x.iterator + {offset}).load()", mode="eval").body
+    assert isinstance(load, ast.Call)
+    context = SimpleNamespace(
+        tensor_dtypes={"x": "cutlass.Float32"},
+        tensor_extents={} if extent is None else {"x": extent},
+        tensor_alignments={"x": 16},
+        tensor_strides={},
+        constexpr_values={},
+        tensor_size_names=frozenset(),
+        uniform_names={"shift"},
+    )
+    layout = SimpleNamespace(index_name="r", feature_extent=64)
+    access = _window_access(
+        load,
+        {},
+        cast("ResidentReductionLayout", layout),
+        "row",
+        cast("ResidentPassContext", context),
+    )
+    assert (access is not None) is staged
+
+
+@pytest.mark.parametrize(
+    ("offset", "window"),
+    [
+        # Runs of 62 of 64 elements, the row's part of the offset apart.
+        ("64 * (r // 62) + _cute_python_mod(r, 62) + 1088 * row", (0, 1032)),
+        # A reversed row, and one that starts inside a tensor.
+        ("cutlass.Int32(row) * 1000 + (999 - r)", (0, 1000)),
+        ("2 * row + (r + 13)", (8, 1008)),
+        # (its last row starts below the tensor: ``_cute_resident_copy_within``)
+        ("16259 - 1084 * row - r", (15256, 1008)),
+        ("0 * row + 0 * r + r + pitch", (0, 1000)),
+        # One element in four: mostly padding.
+        ("4 * r + row", None),
+        # The features' part depends on the row, or on a value of unknown range.
+        ("r * row", None),
+        ("r // row", None),
+        ("order[r] + row", None),
+        # Below the row's start, and past Int32.
+        ("row - r", None),
+        ("row + r * 4294967296", None),
+        # A product that wraps on the way to a small value.
+        ("row * 1024 + (r * 2147483647) // 2147483647 + 16", None),
+        # A divisor that is negative as an Int32.
+        ("row * 1024 + (r + 16) // cutlass.Int32(2147483649) + 16", None),
+        # A negative dividend.
+        ("row * 1000 + (r - 5) // 3 + 8", None),
+    ],
+)
+def test_the_window_that_the_features_read(
+    offset: str, window: tuple[int, int] | None
+) -> None:
+    found = feature_window(
+        ast.parse(offset, mode="eval").body,
+        "r",
+        1000,
+        {},
+        lambda term: _is_integer(term, {"r", "row"}, {"ids": "cutlass.Int32"}),
+    )
+    assert (found and (found.first, found.count)) == window
+    if found is not None:
+        code = f"({found.base}) + {found.first} + ({found.position})"
+
+        class Cutlass:
+            Int32 = int
+
+        for row in (0, 3):
+            names = {
+                "row": row,
+                "pitch": 512,
+                "cutlass": Cutlass,
+                "_cute_python_mod": operator.mod,
+            }
+            for r in range(1000):
+                assert eval(code, names | {"r": r}) == eval(offset, names | {"r": r})
+                assert 0 <= eval(found.position, names | {"r": r}) < found.count
+
+
+def _expected(name: str, args: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    if name == "_centered_rows":
+        grad, x, weight, scale = args
+        g, x_hat = grad.float(), x * scale[..., None]
+        weighted = g * weight
+        centered = weighted - weighted.mean(-1, keepdim=True)
+        dot = (centered * x_hat).mean(-1)
+        return (
+            (centered - x_hat * dot[..., None]).to(grad.dtype),
+            centered,
+            dot,
+            torch.stack([(g * x_hat).sum(1), centered.sum(1)]),
+        )
+    if name == "_spread_sums":
+        (x,) = args
+        return x - x.sum(-1, keepdim=True) * 0.5, x.sum(1)
+    if name == "_row_moments":
+        x = args[0].float()
+        return x.sum(-1), (x * x).sum(-1), x.sum(1)
+    if name == "_last_rows":
+        (x,) = args
+        return x[:, -1] - x[:, -1].sum(-1, keepdim=True), x.sum(1)
+    if name == "_bounded_rows":
+        (x,) = args
+        return x - (x / (1 + x.abs())).sum(-1, keepdim=True), x.sum(1)
+    if name == "_activated_rows":
+        (x,) = args
+        size = torch.copysign(torch.hypot(x, 2.0 * x), x) + torch.abs(x)
+        size = size + torch.nn.functional.gelu(x)
+        size = size + torch.nn.functional.softplus(torch.fmax(x, 0.5 * x))
+        size = size + torch.nn.functional.elu(x) + torch.erfc(x)
+        values = size * size.mean(-1, keepdim=True)
+        return values, values.sum(1)
+    if name == "_composed_rows":
+        (value,) = args
+        value = torch.logaddexp(torch.maximum(value, -value), 0.5 * value)
+        value = torch.logaddexp(torch.maximum(value, 1.0 - value), 0.5 * value)
+        value = torch.nn.functional.silu(value) - torch.tanh(value)
+        value = value * value.mean(-1, keepdim=True)
+        return value, value.sum(1)
+    if name == "_dropped_rows":
+        (x,) = args
+        rows = torch.arange(_SPLITS * _ROWS, device=x.device).view(_SPLITS, _ROWS, 1)
+        return torch.where(rows % 3 == 0, x, x - x.sum(-1, keepdim=True)), x.sum(1)
+    if name == "_looked_up_rows":
+        x, table, ids = args
+        row = x + table[ids]
+        return row - row.sum(-1, keepdim=True), row.sum(1)
+    if name == "_permuted_rows":
+        x, flat = args
+        values = flat.view(5, _SPLITS, _ROWS, -1).movedim(0, 2).flatten(2).float()
+        product = values * x
+        return values - product.sum(-1, keepdim=True), product.sum(1)
+    x, flat, weight = args
+    hidden = x.shape[-1]
+    column = torch.arange(hidden, device=x.device)
+    column = _RUN * (column // _KEPT) + column % _KEPT
+    rows = torch.arange(_SPLITS * _ROWS, device=x.device).view(_SPLITS, _ROWS, 1)
+    if name == "_padded_rows":
+        values = flat[column + _pitch(name, hidden) * rows].float()
+    else:
+        values = flat[flat.numel() - 1 - column - _pitch(name, hidden) * rows].float()
+    product = values * x
+    return values - (product * weight).sum(-1, keepdim=True), product.sum(1)
+
+
+# The schedules over rows that whole steps of the threads fill (1024), rows
+# that end in a step only some threads have (1000, 96), and a row shorter than
+# the threads' packets (70): one row at a time, groups that the five rows of a
+# split end inside of, a deeper stage, and each place a row-invariant load can
+# wait in.  Then rows that a loaded index names, and rows that store over each
+# other, on one warp and on two; and padded rows: a window of whole copies
+# (1000), one whose last copy ends past the tensor (1001), one whose first one
+# starts below it (reversed), a group of rows, and the loads without a stage.
+# The moments of 100 bf16 values leave half a packet next to inf padding.
+# Chunk-first rows use 8 bf16 values per copy in a partial row group and
+# 4 fp32 values per copy in runs that are not multiples of 8 elements.
+# Then a row's sum that reads the magnitudes of its features, and a condition on
+# the row's index that a group of rows computes again behind the row's sum.
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("name", "hidden", "threads", "vec", "knobs"),
+    [
+        ("_centered_rows", 1024, 64, 4, {}),
+        ("_centered_rows", 1024, 64, 4, {"rows": 2, "reload": "auto"}),
+        (
+            "_centered_rows",
+            1024,
+            64,
+            4,
+            {"rows": 2, "cute_reduction_repeated_loads": "block"},
+        ),
+        (
+            "_centered_rows",
+            1000,
+            64,
+            4,
+            {"reload": "auto", "cute_reduction_repeated_loads": "block"},
+        ),
+        (
+            "_centered_rows",
+            1024,
+            64,
+            8,
+            {"schedule": "resident", "cute_reduction_repeated_loads": "block"},
+        ),
+        (
+            "_centered_rows",
+            1024,
+            64,
+            4,
+            {"rows": 2, "cute_reduction_row_values": "register"},
+        ),
+        ("_centered_rows", 96, 32, 8, {"cute_reduction_row_values": "register"}),
+        (
+            "_centered_rows",
+            1024,
+            64,
+            8,
+            {"rows": 3, "cute_reduction_pipeline_depth": 4},
+        ),
+        ("_centered_rows", 1024, 64, 8, {"schedule": "resident", "reload": "gmem"}),
+        ("_centered_rows", 1000, 64, 4, {"rows": 2, "reload": "gmem"}),
+        ("_centered_rows", 1000, 256, 4, {"schedule": "resident", "rows": 2}),
+        (
+            "_centered_rows",
+            1000,
+            64,
+            4,
+            {"rows": 2, "cute_reduction_row_schedule": "serial"},
+        ),
+        ("_centered_rows", 96, 32, 8, {"rows": 4}),
+        ("_centered_rows", 70, 32, 4, {"rows": 2}),
+        ("_row_moments", 100, 32, 8, {"rows": 2}),
+        ("_permuted_rows", 120, 32, 4, {"rows": 2}),
+        ("_permuted_rows", 60, 32, 2, {}),
+        ("_padded_rows", 1000, 64, 8, {}),
+        ("_padded_rows", 1001, 64, 8, {}),
+        ("_reversed_rows", 1000, 64, 8, {}),
+        ("_padded_rows", 1024, 256, 4, {"rows": 2}),
+        ("_padded_rows", 1000, 64, 4, {"schedule": "resident"}),
+        ("_looked_up_rows", 1024, 64, 4, {"rows": 2}),
+        ("_bounded_rows", 1024, 64, 4, {"rows": 2}),
+        ("_activated_rows", 1024, 64, 4, {"rows": 2}),
+        ("_activated_rows", 1000, 64, 4, {"reload": "gmem"}),
+        ("_composed_rows", 1024, 64, 4, {"rows": 2}),
+        ("_dropped_rows", 1024, 64, 4, {"rows": 2}),
+        ("_dropped_rows", 1024, 64, 4, {"schedule": "resident", "rows": 3}),
+        ("_spread_sums", 1024, 64, 4, {"rows": 2}),
+        ("_spread_sums", 1000, 64, 4, {"schedule": "resident"}),
+        # A packet wider than a thread's part of the row.
+        ("_last_rows", 1024, 256, 8, {}),
+        ("_last_rows", 96, 32, 4, {}),
+        ("_last_rows", 1024, 64, 4, {"schedule": "resident"}),
+    ],
+)
+def test_sweeps_match_eager(
+    name: str, hidden: int, threads: int, vec: int, knobs: dict[str, Any]
+) -> None:
+    args = _args(name, hidden, DEVICE)
+    bound = _KERNELS[name].bind(args)
+    config = _config(bound, threads, vec, **knobs)
+    code = bound.to_code(config)
+    assert "resident_state" in code
+    if name in ("_padded_rows", "_reversed_rows", "_permuted_rows"):
+        staged = knobs.get("schedule") != "resident"
+        assert ("_cute_resident_copy_within(flat" in code) is staged
+    outputs = bound.compile_config(config)(*args)
+    for out, expected in zip(outputs, _expected(name, args), strict=True):
+        assert out.dtype == expected.dtype and out.shape == expected.shape
+        if name == "_row_moments" and out.shape == (_SPLITS, _ROWS):
+            # The first row is all -0.0. assert_close ignores the sign.
+            assert torch.signbit(out[0, 0]) == torch.signbit(expected[0, 0])
+        lowp = out.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            out.float(),
+            expected.float(),
+            rtol=2e-2 if lowp else 2e-4,
+            atol=2e-2 if lowp else 2e-4,
+        )

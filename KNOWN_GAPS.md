@@ -16989,15 +16989,18 @@ these labelled lines.
 
 ## cute-persistent-lane-sums-chain
 
-- Area: the CuTe backend's persistent reductions (`lane_loops/split.py`'s
-  accumulate pass), float32 sums, at configs that leave a thread many lanes:
-  a persistent rdim without packets stays on one warp (the 32-thread cap of
-  `CutePersistentReductionEmitter`), so at the default config (32 rdims per
-  CTA) an rdim of 8192 gives each thread 256 lanes.
+- Area: the CuTe backend's persistent reductions, float32 sums, at configs that
+  leave a thread many lanes. In `lane_loops/split.py`'s accumulate pass, an rdim
+  without packets stays on one warp (the 32-thread cap of
+  `CutePersistentReductionEmitter`), so at the default config (32 rdims per CTA)
+  an rdim of 8192 gives each thread 256 lanes. The rows of
+  `cute_reduction_schedule` "resident" and "pipelined"
+  (`resident_reductions.py`) have no such cap, and add up the same way without
+  `cute_reduction_local_tree`.
 - What is wrong: a thread adds its lanes into one accumulator in lane
   order, `acc = acc + v` across the lane loop, where stock Inductor's
   Triton kernel of the same graph folds a thread's elements in a tree. A
-  chain of k adds of one value rounds from the third add on (3c needs more
+  chain of k adds of one value can round from the third add on (3c needs more
   bits than c), and a tree of a power-of-two count does not, so a constant
   rdim's sum is inexact where stock's is exact. welford_vs_stock on GB300
   with main's lane fold (a5e5b3a09's; default config, float32, 10 seeds): a
