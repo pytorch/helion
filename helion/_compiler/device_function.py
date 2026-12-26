@@ -618,6 +618,8 @@ class DeviceFunction:
             if x.startswith("_triton_config_")
         )
         self._variable_renames: dict[str, list[str]] = {}
+        # The FX value of each merged variable (``merge_variable_names``).
+        self.merged_values: dict[str, object] = {}
         self.dce_vars: list[str] = []
         # Arg names referenced only by fusion placeholder strings
         # (<STORE_OUTPUT_*>, <LOAD_INPUT_*>), not by the AST body.
@@ -1094,13 +1096,16 @@ class DeviceFunction:
         # pyrefly: ignore [bad-return]
         return expr.xreplace(var_map)
 
-    def merge_variable_names(self, a: str, b: str) -> None:
+    def merge_variable_names(self, a: str, b: str, value: object = None) -> None:
+        """Give ``a`` and ``b`` one name in the end; ``value`` is the FX value
+        of the merged variable."""
         name_group = [
             *self._variable_renames.get(a, [a]),
             *self._variable_renames.get(b, [b]),
         ]
         for n in name_group:
             self._variable_renames[n] = name_group
+            self.merged_values[n] = value
 
     def variable_aliases(self, name: str) -> tuple[str, ...]:
         return tuple(self._variable_renames.get(name, [name]))

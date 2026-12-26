@@ -1215,6 +1215,7 @@ class DeviceGridState(DeviceLoopOrGridState):
                 return self.wrap_body(body)
             for relocation in self.pending_relocations:
                 relocation.apply(body)
+                relocation.restore(body, self.strategy.fn)
             placement = self._full_nest(body, setup_by_lane, extents)
         elif backend.demote_grid_tile_vec_stores(self, body, placement):
             return self.wrap_body(body)

@@ -1796,10 +1796,11 @@ class _HoistedPacket:
     loop that loads the same packet."""
 
     name: str
-    # Tensors the packet reads (None: unresolved) and names its address reads.
+    # Tensors the packet reads (None: unresolved) and the names that its
+    # address and its guard read.
     roots: frozenset[str] | None
     names: frozenset[str]
-    # Whether its address reads an element of a name (``offs[0]``; a layout's
+    # Whether one of them reads an element of a name (``offs[0]``; a layout's
     # ``stride[0]`` is no fragment).
     reads_elements: bool
 
@@ -2094,14 +2095,18 @@ class _BranchLocalPersistentVectorizer:
         through the tail's constants."""
         assert isinstance(loop.target, ast.Name)
         lane_var = loop.target.id
-        # ``names_written`` adds the targets of the loops nested in the lane
-        # loop, which ``ReadWrites`` skips: an address reading an inner loop's
-        # index changes inside the lane loop, so it stays there.
-        all_local_writes = {
-            self._canonical(name)
+        # What each statement changes, at any depth.  ``binding_names`` adds the
+        # targets of the loops nested in the lane loop, which ``ReadWrites``
+        # skips: an address reading an inner loop's index changes inside the
+        # lane loop, so it stays there.
+        changes = [
+            {
+                self._canonical(name)
+                for name in {*ReadWrites.from_ast(stmt).writes, *binding_names(stmt)}
+            }
             for stmt in loop.body
-            for name in set(ReadWrites.from_ast(stmt).writes) | names_written(stmt)
-        }
+        ]
+        all_local_writes = set().union(*changes)
         fragments = {
             self._canonical(name)
             for stmt in loop.body
@@ -2127,6 +2132,8 @@ class _BranchLocalPersistentVectorizer:
                 if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
             }
         definitions: dict[str, ast.expr] = {}
+        # Each definition's own name and the names it reads.
+        definition_names: dict[str, set[str]] = {}
 
         @cache
         def outer_definitions() -> dict[str, ast.expr]:
@@ -2281,7 +2288,8 @@ class _BranchLocalPersistentVectorizer:
                             if hoisted is not None:
                                 # Nothing since the earlier loop's packet was
                                 # loaded may have written it or rebound a
-                                # name of its address (``_invalidate_hoisted``).
+                                # name of its address or its guard
+                                # (``_invalidate_hoisted``).
                                 vec_names.append(hoisted.name)
                                 continue
                             vec_name = self._fresh("_persistent_branch_vec")
@@ -2326,14 +2334,26 @@ class _BranchLocalPersistentVectorizer:
                                     value=vector_load,
                                 )
                             )
+                            # The later loop below takes no packet of the first:
+                            #
+                            #     vec = _cute_load_v16b_if(base, keep, 8, ...)
+                            #     for synthetic_lane_1 in ...: ...
+                            #     keep = operator.ge(indices_0, 2)
+                            #     for synthetic_lane_1 in ...: ...
+                            reads = [base] if guard is None else [base, guard]
                             self.hoisted[key] = _HoistedPacket(
                                 vec_name,
                                 self._pointer_roots(base),
-                                frozenset(map(self._canonical, names_read(base))),
+                                frozenset(
+                                    self._canonical(name)
+                                    for read in reads
+                                    for name in names_read(read)
+                                ),
                                 any(
                                     isinstance(node, ast.Subscript)
                                     and isinstance(node.value, ast.Name)
-                                    for node in ast.walk(base)
+                                    for read in reads
+                                    for node in ast.walk(read)
                                 ),
                             )
                         packet, element_index = (
@@ -2493,7 +2513,21 @@ class _BranchLocalPersistentVectorizer:
                     continue
 
             rewritten_body.append(stmt)
-            definitions.update(_single_name_definitions([stmt]))
+            # A definition holds until its name or one that it reads changes,
+            # in a branch or a nested loop too (inside of them the code reads
+            # copies, which have no definition here)::
+            #
+            #     keep = operator.lt(r, 512)
+            #     if flag:
+            #         keep = operator.ge(r, 512)  # ``r < 512`` guards no packet
+            for name, names in list(definition_names.items()):
+                if not names.isdisjoint(changes[stmt_index]):
+                    del definitions[name], definition_names[name]
+            for name, value in _single_name_definitions([stmt]).items():
+                definitions[name] = value
+                definition_names[name] = set(
+                    map(self._canonical, {name, *names_read(value)})
+                )
             if collector is not None:
                 sunk[stmt_index] = (collector, after[flushes_from:])
 
@@ -2598,9 +2632,9 @@ class _BranchLocalPersistentVectorizer:
     def _invalidate_hoisted(self, statement: ast.stmt) -> None:
         """Forget the hoisted packets ``statement`` may write (a call that
         may write memory it does not name, ``call_write_roots``, writes all
-        of them) or whose address names it rebinds.  A store into an element,
-        through any name, ends the packets whose address reads an element of
-        a name: another name may hold the fragment
+        of them) or whose address or guard names it rebinds.  A store into an
+        element, through any name, ends the packets of which one reads an
+        element of a name: another name may hold the fragment
         (``alias = offs; alias[0] = 8``)."""
         if not self.hoisted:
             return
