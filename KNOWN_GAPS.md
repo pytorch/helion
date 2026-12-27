@@ -18549,42 +18549,6 @@ these labelled lines.
   the stand-ins and reads its inherited dispositions.
 - Pinned by: none.
 
-## benchmark-worker-signals-a-reaped-group
-
-- Area: the benchmark worker (`helion/autotuner/benchmark_worker.py`), a
-  spawned `multiprocessing` child of the searching process that leads a
-  process group; every search that benchmarks in a worker process.
-- What is wrong: `BenchmarkWorker._kill` sends SIGKILL to the worker's
-  process group by the worker's pid (`process_utils.signal_process_tree`,
-  `os.killpg`), for what the worker started and left in its group, and
-  it does so after the worker may have been reaped. `shutdown` first
-  asks the worker to exit and waits for it with `_wait_for_exit`, which
-  reaps it through `process.is_alive()`; `alive` and the other bounded
-  waits reap the same way. When nothing is left in the group, the reap
-  has freed the group's id before that SIGKILL, and the system may have
-  given the number to a new process group, which `os.killpg` then
-  signals. Measured on `main` at "[cutedsl] Expect no unjoined branch
-  outputs in conditional attention (#5513)": with `os.killpg` replaced
-  by one that reports its target, `BenchmarkWorker(0)._start()` and then
-  `shutdown()` call `os.killpg(pid, SIGKILL)` for a pid that is no child
-  of the process any more and has no entry in `/proc`. Reaching another
-  group takes the process ids to wrap around to the worker's between
-  the reap and the signal, which was not reproduced.
-- Since: on `main` when the entry was added.
-- Why deferred: the wait has to see that the worker exited without
-  reaping it, so that the worker's pid holds the group's id until the
-  last signal is sent, which is what `process_utils.SupervisedWorker`
-  is for. Putting the benchmark worker under a supervisor changes how
-  the worker of every search is started and ended: its connection has
-  to reach a worker that the supervisor starts, and its start timeout,
-  its refusal to start beside a worker it could not kill and its list
-  of workers that are still exiting are built on the process object.
-  The time a search spends starting and ending workers has to be
-  measured on a device with it. It is a project of its own. Leaving
-  out the signal for a worker that was reaped would leave alive what
-  the worker started.
-- Pinned by: none.
-
 ## triton-fixed-tile-block-not-a-power-of-two
 
 - Area: Triton and backends that share its range lowering, including
