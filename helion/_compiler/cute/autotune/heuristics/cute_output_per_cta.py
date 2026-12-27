@@ -100,7 +100,7 @@ class CuteOutputPerCtaHeuristic(AutotunerHeuristic):
     name = "cute_output_per_cta"
     backend = "cute"
     # Last: the default of the MMA DAG (5) would replace one ahead of it.
-    priority = 117
+    priority = 118
     promote_seed_to_default = True
     PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata", "config_num_sm"})

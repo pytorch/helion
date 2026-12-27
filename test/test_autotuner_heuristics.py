@@ -4562,6 +4562,7 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_coalesced_transpose_copy",
     "cute_fragment_register_lanes",
     "cute_fragment_register_warp_sums",
+    "cute_vector_product",
     "cute_output_per_cta",
 )
 

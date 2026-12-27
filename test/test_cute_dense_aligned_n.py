@@ -1934,8 +1934,15 @@ def test_a_skinny_product_runs_transposed() -> None:
     assert padded(3072)
     assert not padded(3080)
     assert not padded(3072, b_offset=8)
-    # A K-major b loads 128-byte rows either way: only an M under the one-CTA
-    # tile's 64 rows (zero-filled as written) transposes.
+    # Only N-major weights gain wider TMA rows from transposing.
+    # With K-major weights, the grid and the weight row stride
+    # decide outside the plain swap range.
+    assert transposes(48, 4096, 4088, b_n_major=False)
+    assert not transposes(49, 4096, 4088, b_n_major=False)
+    assert transposes(49, 4096, 4096, b_n_major=False)
+    assert transposes(49, 4096, 4112, b_n_major=False)
+    assert not transposes(49, 8192, 4096, b_n_major=False)
+    assert transposes(49, 4096, 4096, b_n_major=True)
     assert transposes(32, 1280, 960, b_n_major=False)
     assert not transposes(128, 768, 768, b_n_major=False)
     # The warp-MMA family runs 16x768x768 as written (16-row tiles), the SIMT
@@ -3539,6 +3546,19 @@ def test_the_swapped_pair_flips_only_an_n_no_64_column_tile_divides() -> None:
         transposed.config_spec._cute_tcgen05_config.cluster_m2_search_constraints
         is None
     )
+
+
+def test_pair_tile_prices_staging_a_residual() -> None:
+    # A partial row tile precludes an epilogue load at width 224.
+    # At the next whole row tile it can stage the same matrix.
+    plan = transposed_pair_tile_orientation
+    assert plan(1000, 4096, 4096, sm_pairs=76).plain_store_macs > 0
+    assert plan(1024, 4096, 4096, sm_pairs=76).plain_store_macs == 0
+    # N=448 fills two physical tiles even with a 256-column carrier.
+    assert plan(65024, 448, 2560, sm_pairs=76).plain_store_macs == 0
+    # A transposed dot can already stage a lone matrix in its epilogue.
+    same = plan(16384, 1280, 8192, sm_pairs=76, column_major_aux=True)
+    assert same.plain_store_macs == 0
 
 
 def test_a_tie_goes_to_the_orientation_the_warm_up_runs_on() -> None:

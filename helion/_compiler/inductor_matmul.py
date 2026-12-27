@@ -52,11 +52,25 @@ class MatmulFacts:
     capability: tuple[int, int] | None = None
     # The other operand is written directly to aligned intermediate rows.
     aligned_peer: bool = False
+    # Row stride and storage offset of a row-major residual, in elements.
+    # Pass n for a packed matrix. None means no residual was given,
+    # in which case the tile reports capabilities for a packed one.
+    aux_stride: int | None = None
+    aux_offset: int = 0
+    # Lowering already transposed a dot with a lone residual. Its
+    # epilogue sees the same column-major layout for both matrices.
+    column_major_aux: bool = False
     # Is the transform considered for the dot in A's loads rather than B's?
     prologue_left: bool = False
+    # Do the matrices that it reads store K together, as x of [M, K] does and
+    # a w of [K, N] does not?
+    prologue_by_k: bool = True
     # The dtypes of the matrices it reads: (dtype,) for relu(x), two for
     # x + y, and (fp32,) for x.bfloat16() of an fp32 x.
     prologue_inputs: tuple[torch.dtype, ...] = ()
+    # The same for a transform of the other operand in the same K loop. None if
+    # the dot loads that operand as it is.
+    peer_inputs: tuple[torch.dtype, ...] | None = None
     # The operands that a loop of several products computes, e.g. relu(x).
     transforms: tuple[OperandTransform, ...] = ()
     # The dtypes in which it stores the products and what it computes from them.
@@ -67,6 +81,8 @@ class MatmulFacts:
     indexed_operand: bool = False
     # The epilogue loads an additional input.
     epilogue_load: bool = False
+    # The epilogue computes, e.g. out[y, x] = relu(acc), with or without a load.
+    epilogue: bool = False
     # Side of the common load, or None for disjoint products.
     shared_rhs: bool | None = None
     # Row pitches (bytes) of stores combining products in the
@@ -104,7 +120,11 @@ class MatmulTile:
     a_rows: int
     a_columns: int
     a_ctas: int
+    # Dense auxiliary reads, including masked edge tiles.
+    aux_load: bool = False
     rates: MatmulRates | None = None
+    # Can the epilogue itself stage the load on the representative grid?
+    aux_epilogue: bool = False
     # Output tile of one product in the proposed group. This can
     # be a shared-input MMA or one of several serial K loops.
     # None means scalar updates.
@@ -186,6 +206,9 @@ class MatmulPlan:
     may_rewrite: bool = False
     # Lower as the transposed product: (b.T @ a.T).T, (b.mT @ a.mT).mT for bmm.
     transpose: bool = False
+    # Equivalent multiply-adds saved by `transpose`. None if the backend
+    # transposes for another reason than the time of its plain tiles.
+    transpose_macs: float | None = None
     # Copy b to a K-major (column-major) buffer.
     copy_b_k_major: bool = False
     # Row strides of aligned copies of a and b; None reads an operand as it is.
@@ -227,6 +250,9 @@ class MatmulPlan:
     # Equivalent multiply-adds on a short grid, including idle SMs.
     # Only reported for padding queries with direct operand loads.
     padding_macs: int | None = None
+    # Equivalent multiply-adds saved by moving the residual out of the
+    # dot. None outside the pair model, including backend-specific swaps.
+    plain_store_macs: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -237,6 +263,14 @@ class MatmulRates:
     launch: float = 1.05e-6  # seconds per launch, measured with one-warp kernels
     # The longer start of a tcgen05 kernel than of a warp MMA, in seconds.
     pipeline: float = 1.4e-6
+    # A transform in the K loop of a tcgen05 dot that reads more than it writes,
+    # e.g. an fp32 x in x.bfloat16() @ w.T, fitted on GB300 to 75 products of
+    # 16 to 65536 rows: a later start, the share of the bandwidth that one SM can
+    # take, in multiples of its even part, and the bandwidth of the L2 cache, in
+    # multiples of that of the memory.
+    wide_start: float = 0.25e-6
+    sm_share: float = 6.0
+    cached: float = 2.5
     # A dot whose transformed operand rules out its fast path, measured on
     # GB300 with K from 26 to 6696. In SM cycles per element of K:
     #   staged    a warp MMA, where each warp stages both operands and waits

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 
 import torch
 from torch._inductor import config as inductor_config
@@ -17,8 +18,10 @@ from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops
 
 from .. import config as helion_config
+from ..choices import PADDED_PRODUCT
 from ..choices import HelionChoices
 from ..choices import align_matrix_rows
+from ..choices import realize_repeated_vector
 from ..support import HALF_DTYPES
 
 if TYPE_CHECKING:
@@ -29,11 +32,60 @@ aten = torch.ops.aten
 ADDMM = (aten.addmm.default, aten.baddbmm.default)
 
 
-def _rounded_to_dtype(value: ir.IRNode) -> Any:  # noqa: ANN401
-    dtype = value.get_dtype()
+def _rounded_to_dtype(value: ir.IRNode, dtype: torch.dtype) -> Any:  # noqa: ANN401
     return make_pointwise(
-        lambda x: ops.to_dtype(ops.to_dtype(x, dtype, use_compute_types=False), dtype)
+        lambda x: ops.to_dtype(ops.to_dtype(x, dtype, use_compute_types=False), dtype),
+        override_return_dtype=dtype,
     )(value)
+
+
+def _sum_over_k(mat1: ir.IRNode, mat2: ir.IRNode, dtype: torch.dtype) -> Any:  # noqa: ANN401
+    """Lower the product of one row or one column as the reduction it is.
+
+        torch.mm(x, w.T)  # [1, 2048] and [1000, 2048], bf16
+
+        for tile_x in hl.tile(1000):
+            tmp0 = in0[:].to(torch.float32)
+            tmp1 = in1[tile_x, :].to(torch.float32)
+            tmp2 = tmp0 * tmp1
+            tmp3 = torch.sum(tmp2, -1)
+            out0[tile_x] = tmp3.to(torch.bfloat16)
+
+    A dot would run on tensor core tiles with one row of 64 in use. Those tiles
+    have 128 columns, so that eight SMs read all of w. Here each SM reads a part.
+    The sum also takes any transform of x and w and a bias. With two of these a dot
+    of one row has no tensor core tile.
+    """
+    k = len(mat1.get_size()) - 1
+    m, n = mat1.get_size()[-2], mat2.get_size()[-1]
+    if m == 1:
+        realize_repeated_vector(mat1, int(n))
+    else:
+        realize_repeated_vector(mat2, int(m))
+    half = mat1.get_dtype()
+    if half != torch.float32:
+        # Round both operands, as eager and a dot do. Under BF16 autocast,
+        # F.linear(x, w) of [[1.00390625, 1.0]] and [[1.0, -1.0]] is 0. Without
+        # this the kernel sums the fp32 values,
+        #     tmp0 = in0[:]
+        #     tmp1 = in1[tile_x, :]
+        #     tmp2 = tmp0 * tmp1
+        # and gives 0.00390625. A load in bf16 is not rounded again
+        # (HelionCSEProxy.to_dtype()).
+        mat1, mat2 = _rounded_to_dtype(mat1, half), _rounded_to_dtype(mat2, half)
+    a = lowerings[aten.unsqueeze](mat1, -1)
+    b = lowerings[aten.unsqueeze](mat2, k - 1)
+    if half != torch.float32:
+        convert = lowerings[torch.ops.prims.convert_element_type]
+        a, b = convert(a, torch.float32), convert(b, torch.float32)
+    out = lowerings[aten.sum](lowerings[aten.mul](a, b), [k])
+    if k == 2:
+        # In bmm(q, k.view(196, 48, 64).transpose(0, 1).mT).softmax(-1) the
+        # columns of k are farther apart than its batches. Inductor would write
+        # the sums in that order, and softmax would read a row with a stride:
+        #     buf0 = empty_strided_cuda((48, 1, 196), (1, 9408, 48), ...)
+        out = ir.ExternKernel.require_stride_order(out, [2, 1, 0])
+    return out if dtype == torch.float32 else _rounded_to_dtype(out, dtype)
 
 
 def _register_product(
@@ -55,22 +107,33 @@ def _register_product(
         op: torch._ops.OpOverload, previous: Callable[..., Any] | None
     ) -> Callable[..., Any]:
         def lower(mat1: ir.IRNode, mat2: ir.IRNode, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            if (
+                isinstance(V.choices, HelionChoices)
+                and inductor_config.cuda_backend == "helion"
+                and mat1.get_device_or_error().type == "cuda"
+                and V.choices.sums_matmul(mat1, mat2)
+            ):
+                dtype = args[0] if args else kwargs.get("out_dtype")
+                return _sum_over_k(mat1, mat2, dtype or mat1.get_dtype())
             if previous is not None:
                 result = previous(mat1, mat2, *args, **kwargs)
                 if result is not None:
                     return result
+            rounds = mat1.get_size()[-1] == 1 and mat1.get_dtype() in (
+                torch.float16,
+                torch.bfloat16,
+            )
             if (
                 isinstance(V.choices, HelionChoices)
                 and inductor_config.cuda_backend == "helion"
                 and mat1.get_device_or_error().type == "cuda"
                 and helion_config.backend == "cute"
-                and mat1.get_size()[-1] == 1
-                and mat1.get_dtype() in (torch.float16, torch.bfloat16)
+                and rounds
                 and V.choices.use_native_matmul(mat1, mat2)
             ):
                 product = lowerings[op](mat1, mat2, *args, **kwargs)
                 if product.get_dtype() == mat1.get_dtype():
-                    return _rounded_to_dtype(product)
+                    return _rounded_to_dtype(product, product.get_dtype())
                 return product
             return None
 
@@ -162,6 +225,33 @@ def register_mm() -> None:
     _register_product(aten.mm, lower_mm)
 
 
+def _padded_product(
+    multiply: Callable[..., Any], mat1: ir.IRNode, mat2: ir.IRNode
+) -> ir.IRNode:
+    """The rows and columns of an FP32 product that mat1 and mat2 keep of theirs.
+
+    tcgen05 has no tile for [103, 3] outputs. The dot stores the [104, 8] of
+    the padded copies, and another kernel adds the bias without a mask:
+
+        for tile_y, tile_x in hl.tile([103, 3]):
+            tmp0 = in0[tile_x].to(torch.float32)
+            tmp1 = in1[tile_y, tile_x]
+            tmp2 = tmp0 + tmp1
+            out0[tile_y, tile_x] = tmp2.to(torch.bfloat16)
+    """
+    rows, columns = mat1.get_size()[-2], mat2.get_size()[-1]
+    args = cast("tuple[torch.fx.Node, ...]", V.graph.current_node.args[-2:])
+    # An operand without padding may be a view that the program itself takes.
+    whole = [
+        ir.TensorBox(mat.unwrap_view()) if arg.meta.get(PADDED_PRODUCT) else mat
+        for arg, mat in zip(args, (mat1, mat2), strict=True)
+    ]
+    product = multiply(*whole, torch.float32)
+    for dim, size in ((-2, rows), (-1, columns)):
+        product = lowerings[aten.slice](product, dim, 0, size)
+    return product
+
+
 def lowering_of_addmm(
     op: torch._ops.OpOverload, replaced: Callable[..., Any] | None
 ) -> Callable[..., Any]:
@@ -213,19 +303,47 @@ def lowering_of_addmm(
             and inductor_config.cuda_backend == "helion"
             and mat1.get_device_or_error().type == "cuda"
             and alpha
-            and rounds
-            and V.choices.use_native_matmul(mat1, mat2)
         ):
             return None
-        if helion_config.backend == "cute":
-            V.choices.realize_addmm_bias(inp, mat1, mat2)
-        product = multiply(mat1, mat2, torch.float32)
+        sums = V.choices.sums_matmul(mat1, mat2)
+        if not sums and not (rounds and V.choices.use_native_matmul(mat1, mat2)):
+            return None
+        if not rounds:
+            # Inductor's own lowering calls lowerings[aten.mm], which knows
+            # nothing of _sum_over_k(). Without a bias, eager rounds the scaled
+            # sum once: 0.25 * (400 * 400) fits FP16, and 400 * 400 does not.
+            dtype = mat1.get_dtype()
+            product = _sum_over_k(mat1, mat2, dtype if beta else torch.float32)
+            if alpha != 1:
+                product = lowerings[aten.mul](alpha, product)
+            if beta == 0:
+                if dtype != torch.float32:
+                    product = _rounded_to_dtype(product, dtype)
+                return product
+            if beta != 1:
+                inp = lowerings[aten.mul](beta, inp)
+            return lowerings[aten.add](inp, product)
+        leaves_bias = False
+        if sums:
+            product = _sum_over_k(mat1, mat2, torch.float32)
+        else:
+            if helion_config.backend == "cute":
+                V.choices.realize_addmm_bias(inp, mat1, mat2)
+                leaves_bias = V.choices.leave_addmm_bias(inp, mat1, mat2)
+            if V.graph.current_node.meta.get(PADDED_PRODUCT):
+                product = _padded_product(multiply, mat1, mat2)
+            else:
+                product = multiply(mat1, mat2, torch.float32)
         if alpha != 1:
             product = lowerings[aten.mul](alpha, product)
         inp = convert(inp, torch.float32)
         if beta != 1:
             inp = lowerings[aten.mul](beta, inp)
         out = convert(lowerings[aten.add](inp, product), mat1.get_dtype())
+        if leaves_bias:
+            # The readers add the bias to an fp32 product:
+            #     tmp3 = in3[tile_y].to(torch.float32) + in2[tile_y]
+            return out
         out.realize()
         # For return z.float().sum(-2), z.mT, Inductor marks z as
         # dislike_padding, but the sum can freeze its layout first.

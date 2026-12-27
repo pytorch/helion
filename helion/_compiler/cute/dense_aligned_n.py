@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
 import functools
 import math
 from typing import TYPE_CHECKING
@@ -422,6 +423,9 @@ def _batched_pair_tile_terms(
     )
 
 
+PAIR_TILE_FIXED_WORK = TCGEN05_PAIR_TILE_FIXED_KBLOCKS * TCGEN05_TWO_CTA_BLOCK_N
+
+
 def _pair_tile_pipeline(
     k: int, *, width: int, block_m: int, stream_cost: float = 1.0
 ) -> float:
@@ -433,8 +437,7 @@ def _pair_tile_pipeline(
         width * block_m / TCGEN05_TWO_CTA_BLOCK_M,
         TCGEN05_PAIR_TILE_STREAM_RATIO * (block_m + width),
     )
-    fixed = TCGEN05_PAIR_TILE_FIXED_KBLOCKS * TCGEN05_TWO_CTA_BLOCK_N
-    return k_blocks * k_block * stream_cost + fixed
+    return k_blocks * k_block * stream_cost + PAIR_TILE_FIXED_WORK
 
 
 def batched_transposed_pair_tile_gain(
@@ -541,6 +544,11 @@ class PairTileOrientation:
     # previous call's last wave leaves idle)
     written_warms: bool = False
     transposed_warms: bool = False
+    # Equivalent multiply-adds saved by leaving the load of a dense
+    # residual to a consumer. Excludes the consumer's extra store.
+    plain_store_macs: float = 0.0
+    # Equivalent multiply-adds saved by the transposed product.
+    transposed_macs: float = 0.0
 
     @property
     def transposes(self) -> bool:
@@ -567,7 +575,13 @@ class PairTileOrientation:
 
 
 def transposed_pair_tile_orientation(
-    m: int, n: int, k: int, *, sm_pairs: int, b_n_major: bool = False
+    m: int,
+    n: int,
+    k: int,
+    *,
+    sm_pairs: int,
+    b_n_major: bool = False,
+    column_major_aux: bool = False,
 ) -> PairTileOrientation:
     """How the 16-bit pair runs an ``m`` x ``n`` x ``k`` GEMM over a K-major
     ``a`` as written and as its transpose (``n`` x ``m`` x ``k``, out.T =
@@ -581,6 +595,12 @@ def transposed_pair_tile_orientation(
     76 SM pairs: 64 x 4 = 256 tiles of 256x256 (four waves) against 4 x 74
     = 296 tiles of 256x224 transposed (four waves of 7/8 the work): 1.13
     (measured: ``HelionChoices.transpose_matmul``).
+
+    ``plain_store_macs`` estimates the extra work to stage a matrix on
+    that grid, in equivalent multiply-adds. Zero means no modeled gain,
+    including when the pair model does not cover both orientations.
+    Set ``column_major_aux`` when the transposed product can also stage
+    that matrix, for example b.T @ a.T with a lone residual r.T.
 
     Over an N-major ``b`` (``b_n_major``: b stored [K, N]) the as-written
     pair runs only the widths whose half rows of B hold whole 64-byte
@@ -724,13 +744,14 @@ def transposed_pair_tile_orientation(
 
     def best(
         rows: int, cols: int, *, output_column_major: bool, n_major_b: bool
-    ) -> tuple[float, bool]:
-        """The orientation's least cost, and whether the warm-up runs on a
+    ) -> tuple[float, float, bool]:
+        """Report the least cost, the least cost with a staged residual
+        and whether the warm-up runs on a
         256-row pair grid of that cost: the plain pair the search runs either
         way round, unlike the 128-row pairs priced above (bf16 320x1600x384
         transposed admits none)."""
         if rows % TCGEN05_TWO_CTA_BLOCK_M and not whole_k:
-            return math.inf, False
+            return math.inf, math.inf, False
         tilings = [
             *(
                 (width, TCGEN05_TWO_CTA_BLOCK_M)
@@ -745,7 +766,7 @@ def transposed_pair_tile_orientation(
             ),
         ]
         if not tilings:
-            return math.inf, False
+            return math.inf, math.inf, False
         costs = [
             pair_tile_wave_cost(
                 rows,
@@ -782,18 +803,45 @@ def transposed_pair_tile_orientation(
                 )
             )
 
-        return cost, any(
-            warms(width, block_m)
-            for (width, block_m), tiling_cost in zip(tilings, costs, strict=True)
-            if tiling_cost == cost and block_m == TCGEN05_TWO_CTA_BLOCK_M
+        # The producer can stage a residual at the public tile width.
+        # A narrower physical tile needs the epilogue ring and either
+        # whole physical or whole carrier tiles. A column-major residual
+        # requires that ring and a narrower physical tile.
+        staged = min(
+            (
+                price
+                for (width, bm), price in zip(tilings, costs, strict=True)
+                if bm == TCGEN05_TWO_CTA_BLOCK_M
+                and (
+                    (not output_column_major and width == carrier_n(width))
+                    or (
+                        width != carrier_n(width)
+                        and rows % bm == 0
+                        and (cols % width == 0 or cols % carrier_n(width) == 0)
+                        and whole_k
+                    )
+                )
+            ),
+            default=math.inf,
+        )
+        return (
+            cost,
+            staged,
+            any(
+                warms(width, block_m)
+                for (width, block_m), tiling_cost in zip(tilings, costs, strict=True)
+                if tiling_cost == cost and block_m == TCGEN05_TWO_CTA_BLOCK_M
+            ),
         )
 
     # (the transposed product stores out.T, a column-major output; its B
     # operand is a.T, K-major)
-    as_written, written_warms = best(
+    as_written, staged, written_warms = best(
         m, n, output_column_major=False, n_major_b=b_n_major
     )
-    transposed, transposed_warms = best(n, m, output_column_major=True, n_major_b=False)
+    transposed, transposed_staged, transposed_warms = best(
+        n, m, output_column_major=True, n_major_b=False
+    )
     if math.inf in (as_written, transposed):
         # an orientation the pair cannot tile (a partial last 256-row tile
         # over a K tail) runs other tiles, which the model does not price
@@ -802,7 +850,21 @@ def transposed_pair_tile_orientation(
         # Only K-major operands warm (``cute_mma._tcgen05_pdl_l2_warmup_kblocks``):
         # as written b is an N-major B, and transposed b.T an M-major A.
         written_warms = transposed_warms = False
-    return PairTileOrientation(as_written / transposed, written_warms, transposed_warms)
+    # Convert pair_tile_wave_cost's columns per K block into the
+    # equivalent number of multiply-adds across all SM pairs.
+    macs = sm_pairs * TCGEN05_TWO_CTA_BLOCK_M * DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+    orientation = PairTileOrientation(
+        as_written / transposed,
+        written_warms,
+        transposed_warms,
+        transposed_macs=(as_written - transposed) * macs,
+    )
+    plain = transposed if orientation.transposes else as_written
+    if column_major_aux:
+        staged = min(staged, transposed_staged)
+    if staged == math.inf:
+        return orientation
+    return replace(orientation, plain_store_macs=(staged - plain) * macs)
 
 
 def n_major_b_one_wave_pair128_gain(
