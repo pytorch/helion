@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 from dataclasses import dataclass
 from functools import cached_property
 import itertools
@@ -26,15 +27,18 @@ from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import extract_read_writes
 from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
+from torch._inductor.ir import Buffer
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import IRNode
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE
+from torch._inductor.ir import NonOwningLayout
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import ReductionHint
 from torch._inductor.runtime.runtime_utils import next_power_of_2
+from torch._inductor.scheduler import MixOrderReduction
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.shape_propagation import ShapePropagationOpsHandler
 from torch._inductor.utils import IndentedBuffer
@@ -42,6 +46,7 @@ from torch._inductor.utils import prefix_is_reduction
 from torch._inductor.utils import sympy_product
 from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
+from torch._prims_common import make_contiguous_strides_for
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Identity
@@ -51,6 +56,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
+from ..support import MIX_ORDER_LAYOUTS
 from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
@@ -151,14 +157,64 @@ def tile_axes(shape: Iterable[str | int] | None) -> list[str]:
     return [TILE_AXES[str(dim)] for dim in shape or () if dim != 1]
 
 
-def scope_shape(axes: Iterable[str], scope: Sequence[str]) -> TileShape:
+def scope_shape(
+    axes: Iterable[str], scope: Sequence[str], *, full_rank: bool = False
+) -> TileShape:
     """Shape of a value over `axes` that broadcasts against the tiles of `scope`,
-    e.g. (tile_y, 1) for {y} in (y, x)."""
+    e.g. (tile_y, 1) for {y} in (y, x). With `full_rank`, a shape that holds a 1
+    has the leading 1s as well: (1, tile_y, 1) in (z0_, y, x)."""
     present = [axis for axis in scope if axis in axes]
     if not present:
         return ()
     start = scope.index(present[0])
+    if full_rank and len(present) < len(scope) - start:
+        start = 0
     return tuple(TILE_NAMES[axis] if axis in present else 1 for axis in scope[start:])
+
+
+def misplaces_a_term(
+    index: sympy.Basic,
+    term_axes: Mapping[sympy.Symbol, Collection[str]],
+    scope: Sequence[str],
+) -> bool:
+    """Whether Helion takes a term of the flat index `index` for one over other
+    tiles of `scope`, with the shape of each symbol (over its `term_axes`) from
+    scope_shape().
+
+    Helion places an operand of a lower rank dim by dim: a tile at its own dim,
+    and a 1 at the first dim of size 1 (TileStrategyDispatch.broadcast_expand_dims();
+    KNOWN_GAPS.md, lower-rank-operand-placed-at-the-first-dim-of-its-size, whose
+    fix makes this function needless). That dim is ahead of the operand's own
+    where the sum so far skips an axis there. For (x + z.t()).sum(0) over 1025
+    rows, the index is
+        tile_z.index.reshape([tile_z, 1, 1, 1])
+            + 128*tile_r.index.reshape([tile_r, 1])
+            + 13184*tile_x.index
+            + 26240*tile_y.index.reshape([tile_y, 1, 1])
+    and tile_y joins last. In [tile_z, 1, tile_r, 1], the 1 behind tile_r goes to
+    tile_y's dim: Triton got v[None, :, :, None], with tile_r where tile_y belongs,
+    and no config compiled ("Loop-carried variable acc has initial type
+    <1, 1, 1> but is re-assigned to <1, 128, 1>")."""
+    summed: set[int] = set()
+    for arg in index.args:  # in the order that the printer writes them
+        if misplaces_a_term(arg, term_axes, scope):
+            return True
+        symbols = arg.free_symbols
+        term = {
+            scope.index(axis)
+            for symbol, axes in term_axes.items()
+            if symbol in symbols
+            for axis in axes
+        }
+        if summed and term:
+            higher, lower = sorted((summed, term), key=min)
+            first = min(lower)
+            if len(lower) < len(scope) - first and not higher.issuperset(
+                range(min(higher), first)
+            ):
+                return True
+        summed |= term
+    return False
 
 
 # The ops of an Inductor loop body whose result jumps where an operand
@@ -1099,6 +1155,88 @@ def partials_sum_source(splits: int, rnumel: int) -> str:
     return "\n".join(lines)
 
 
+def partial_order(term: SchedulerNode) -> list[int]:
+    """The dims of the result of `term`, a reduction over x, in the order in
+    which a mix-order kernel loops over them, the outermost first: that of the
+    values in its partial. Dims of size 1 have no loop. With x [4096, 100, 130]
+    and w, b [100, 130], the loops of
+        (x * w + b).transpose(1, 2).sum(0)      # [130, 100]
+    follow the reads, over the 100 of dim 1 and in it the 130 of dim 0: [1, 0]."""
+    # Inductor takes a split of the reduction back before it emits the pair,
+    # and the reduction then stores into a contiguous layout.
+    split = MixOrderReduction.is_split_reduction(term)
+    term = copy.copy(term)
+    # (which caches its unsplit loops)
+    node = term.node = copy.copy(term.node)
+    term.cancel_reduction_split()
+    assert isinstance(node, ComputedBuffer)
+    shape = [int(size) for size in node._original_ranges or node.get_size()]
+    strides = node.get_stride()
+    if split:
+        strides = make_contiguous_strides_for(shape)
+    body = term._body
+    steps = V.graph.sizevars.stride_vars(
+        body.get_write_expr(node.get_name()), body.iter_vars
+    )
+    order = []
+    for size, step in zip(body.sizes[0], steps, strict=True):
+        # Inductor merges the loops over dims that are neighbors in every access.
+        low, high = int(step), int(step * size)
+        dims = [
+            dim
+            for dim, stride in enumerate(strides)
+            if shape[dim] != 1 and low <= int(stride) < high
+        ]
+        order += sorted(dims, key=lambda dim: -strides[dim])
+    return order
+
+
+def partial_is_result(term: SchedulerNode) -> bool:
+    """Whether the partials of `term`, a reduction over x, hold the values of
+    its result in the order in which its buffer stores them."""
+    (output,) = term.get_outputs()
+    if MixOrderReduction.is_split_reduction(term):
+        second = output.users[0].node
+        assert isinstance(second, SchedulerNode)
+        (output,) = second.get_outputs()
+    layout = output.node.get_layout()
+    order = partial_order(term)
+    return order == sorted(order) and (
+        isinstance(layout, NonOwningLayout) or layout.is_contiguous()
+    )
+
+
+def in_buffer_order(buffer: str, result: str, order: list[int]) -> str:
+    """`result`, the reduction of a partial over the splits, a flat vector in
+    the order of the kernel's loops (partial_order()), as the tensor `buffer`.
+    Inductor's wrapper only gives it the shape of the buffer:
+        buf0 = workspace_0[...].view(256, 13000).sum(dim=0).view([130, 100])
+    With loops over dim 1 and then dim 0, that takes the sums for other
+    elements. The view has to follow the loops:
+        buf0 = workspace_0[...].view(256, 13000).sum(dim=0)
+            .view([100, 130]).permute([1, 0]).view([130, 100])
+    It has the strides of the buffer, (1, 130), where Inductor stores it as the
+    reduction reads its input. An output of the graph is stored as [130, 100],
+    and takes a copy:
+        buf0 = empty_strided_cuda((130, 100), (100, 1), torch.float32)
+        buf0 = buf0.copy_(workspace_0[...]...)"""
+    node = V.graph.get_buffer(buffer)
+    assert isinstance(node, Buffer)
+    layout = node.get_layout()
+    shape = [int(size) for size in layout.size]
+    dims, loops = sorted(order), [shape[dim] for dim in order]
+    strides = tuple(int(layout.stride[dim]) for dim in order)
+    if order != dims:
+        result += f".view({loops}).permute({[order.index(dim) for dim in dims]})"
+    # The wrapper copies into a part of another buffer (cat) by itself.
+    if isinstance(layout, NonOwningLayout) or (
+        strides == make_contiguous_strides_for(loops)
+    ):
+        return result
+    V.graph.wrapper_code.codegen_allocation(node)
+    return f"{buffer}.copy_({result}.view({shape}))"
+
+
 class HelionKernel(SIMDKernel[CSEVariable]):
     """A Helion kernel: pointwise range trees become one hl.tile loop and the
     reduction range tree an inner hl.tile loop, or, in a persistent reduction
@@ -1269,6 +1407,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.rdim_reads: dict[str, OrderedSet[str]] = {}
         # Dot accumulators and the casts of them that run after the K loop.
         self.dot_results: OrderedSet[CSEVariable] = OrderedSet()
+        # The order of the values in each partial of a mix-order pair, by the
+        # buffer of its reduction over x (partial_order()).
+        self.partial_orders: dict[str, list[int]] = {}
         # Values stored outside the current reduction loop; see disable_reduction().
         self.outer_stores: dict[str, CSEVariable] = {}
         # The 16-bit-rounded copy of each stored float32 value that a later
@@ -1703,6 +1844,23 @@ class HelionKernel(SIMDKernel[CSEVariable]):
     def mix_order_partial_finishes(
         self, ws_name: str, nsplit: str, rnumel: str, rename: dict[str, str]
     ) -> list[tuple[str, str]]:
+        """The reductions of a mix-order pair's partials over the splits
+        (partial_reductions()), each in the order of its buffer."""
+        results = self.partial_reductions(ws_name, nsplit, rnumel, rename)
+        if MIX_ORDER_LAYOUTS:
+            return results
+        orders = {
+            rename.get(buffer, buffer): order
+            for buffer, order in self.partial_orders.items()
+        }
+        return [
+            (buffer, in_buffer_order(buffer, result, orders[buffer]))
+            for buffer, result in results
+        ]
+
+    def partial_reductions(
+        self, ws_name: str, nsplit: str, rnumel: str, rename: dict[str, str]
+    ) -> list[tuple[str, str]]:
         """Inductor's reduction of each mix-order partial over the splits, the
         wrapper's torch.sum of the partial's [splits, r] slice of the
         workspace, with a sum's taken by a Helion kernel of its own instead
@@ -1717,7 +1875,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             buf3 = helion_partials_sum_1(workspace_0[0 : 2304000].view(4500, 512)).view([512])
         A product keeps torch.prod."""
         # A PyTorch whose mix-order codegen asks no kernel for its finishes
-        # never calls this.
+        # never calls its caller.
         # pyrefly: ignore [missing-attribute]
         finishes = super().mix_order_partial_finishes(ws_name, nsplit, rnumel, rename)
         # Unsearched, the kernel's default config is slower than torch.sum.
@@ -2047,23 +2205,24 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         [tile_r, tile_x]; align_args() reshapes values as ops combine them."""
         return tuple(TILE_NAMES[axis] for axis in self.axes if axis in axes)
 
-    def index_tensor(self, axis: str, scope: Sequence[str]) -> str:
+    def index_tensor(
+        self, axis: str, scope: Sequence[str], *, full_rank: bool = False
+    ) -> str:
         name = f"{TILE_NAMES[axis]}.index"
         if axis == "r0_" and self.persistent_reduction:
             # The whole row's indices, e.g. for a flat index:
             #     in1[1024*tile_x.index.reshape([tile_x, 1]) + hl.arange(rdim)]
             name = f"hl.arange({self.rdim_code()})"
-        axes = scope[scope.index(axis) :]
-        if len(axes) == 1:
+        shape = scope_shape([axis], scope, full_rank=full_rank)
+        if len(shape) == 1:
             return name
         # reshape() rather than slicing: Helion's tcgen05 store path proves the
         # layout of a store subscript only through reshape, +, *, // and %.
-        shape = ", ".join(
-            self.dim_code(TILE_NAMES[a]) if a == axis else "1" for a in axes
-        )
-        return f"{name}.reshape([{shape}])"
+        return f"{name}.reshape([{self.dims_code(shape)}])"
 
-    def align(self, value: CSEVariable, target: TileShape) -> str:
+    def align(
+        self, value: CSEVariable, target: TileShape, *, full_rank: bool = False
+    ) -> str:
         shape = tuple(value.shape or ())
         present = tile_axes(shape)
         target_axes = tile_axes(target)
@@ -2073,7 +2232,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             raise NotImplementedError(f"Cannot broadcast Helion {shape} to {target}")
         if not present:
             return str(value)
-        aligned = scope_shape(present, target_axes)
+        aligned = scope_shape(present, target_axes, full_rank=full_rank)
         if aligned == shape:
             return str(value)
         return f"{value}.reshape([{self.dims_code(aligned)}])"
@@ -4215,10 +4374,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                     widen = True
                     break
         suffix = ".to(torch.int64)" if widen else ""
-        replacements = {
-            self.symbols[axis]: sympy.Symbol(self.index_tensor(axis, scope) + suffix)
-            for axis in axes
-        }
         # A value read as an index broadcasts like a tile index: in
         # F.embedding(i, w).t(), over [tile_y, tile_x], tmp1 of tmp0 =
         # in0[tile_x] indexes w at
@@ -4227,9 +4382,31 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # value's tiles come first is a view instead, in1[tmp1, tile_r] or
         # in1[tmp1, :], gather_subscript().)
         shape = self.value_shape(scope)
-        for symbol, var in indirect.items():
-            replacements[symbol] = sympy.Symbol(self.align(var, shape))
-        expr = HelionPrinter().doprint(index.xreplace(replacements), simplify=False)
+
+        def written(*, full_rank: bool) -> dict[sympy.Symbol, sympy.Symbol]:
+            terms = {
+                self.symbols[axis]: self.index_tensor(axis, scope, full_rank=full_rank)
+                + suffix
+                for axis in axes
+            }
+            for symbol, var in indirect.items():
+                terms[symbol] = self.align(var, shape, full_rank=full_rank)
+            return {symbol: sympy.Symbol(term) for symbol, term in terms.items()}
+
+        terms = written(full_rank=False)
+        # In CuTe and Metal each thread computes the address of its own element,
+        # and no operand is placed.
+        if helion_config.backend == "triton":
+            term_axes: dict[sympy.Symbol, Collection[str]] = {
+                terms[self.symbols[axis]]: [axis] for axis in axes
+            }
+            for symbol, var in indirect.items():
+                term_axes[terms[symbol]] = tile_axes(var.shape)
+            if misplaces_a_term(index.xreplace(terms), term_axes, scope):
+                # An operand of the full rank is not placed. The terms without a
+                # 1 keep their shape: they lie on the last axes.
+                terms = written(full_rank=True)
+        expr = HelionPrinter().doprint(index.xreplace(terms), simplify=False)
         # Broadcast to the tiles of `axes` the index skips, e.g. those of a store's
         # value or a load's mask: (tile_x.index // 2).expand(tile_y, tile_x), or
         # hl.full([tile_x], 0, dtype=torch.int32) for the index 0.

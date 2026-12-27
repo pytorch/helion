@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import gc
 import importlib
@@ -106,6 +107,7 @@ from helion.inductor.codegen.kernel import partials_sum_source
 from helion.inductor.codegen.kernel import stock_persistent_variant
 from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
+from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import MIX_ORDER_REDUCTION
 import helion.language as hl
 from helion.runtime.kernel import Kernel
@@ -352,7 +354,8 @@ def kernel(in_out0: torch.Tensor, out0: torch.Tensor) -> None:
 def pin_blocks(r_block: int):
     """A patch of helion.kernel that pins each kernel's blocks: 1 for its outer
     tiles and r_block for the tile of its inner loop (tile_r, or a mix-order
-    kernel's tile_x). A split's first kernel tiles its x and chunks of R,
+    kernel's tile_x), if it has one. A split's first kernel tiles its x and
+    chunks of R,
         for tile_y, tile_x in hl.tile([8, 64]):
     its second kernel x alone."""
     kernel = helion.kernel
@@ -361,11 +364,27 @@ def pin_blocks(r_block: int):
         if fn is None:  # @helion.kernel(backend=..., ...)
             return functools.partial(pinned, **kwargs)
         source = inspect.getsource(fn)
-        outer = re.search(r"for (.*) in hl\.tile\(", source).group(1)
-        blocks = [1] * (outer.count(",") + 1) + [r_block]
+        outer, *inner = re.findall(r"for (.*) in hl\.tile\(", source)
+        blocks = [1] * (outer.count(",") + 1) + [r_block] * bool(inner)
         return kernel(fn, config=helion.Config(block_sizes=blocks), **kwargs)
 
     return patch("helion.kernel", pinned)
+
+
+@contextlib.contextmanager
+def pin_config(**values):
+    """Pin every kernel written inside to helion.Config(**values), and give the
+    list of the kernels it was used for."""
+    kernel, pinned = helion.kernel, []
+
+    def with_config(fn=None, **kwargs):
+        if fn is None:  # @helion.kernel(backend=..., ...)
+            return functools.partial(with_config, **kwargs)
+        pinned.append(fn)
+        return kernel(fn, config=helion.Config(**values), **kwargs)
+
+    with patch("helion.kernel", with_config):
+        yield pinned
 
 
 def split_as_on_gb300():
@@ -1095,6 +1114,38 @@ class InductorBackendTestCase(TestCase):
         self.assertRegex(source, r"part(\d) = part\1 \* torch\.prod\(")
         self.assertRegex(source, r"ws\[2, tile_y, :\] = part2")
         self.assertIn(".sum(dim=0)", self.code)
+
+    def check_mix_order_result_order(self, backend):
+        """A sum over x of t beside the one over the rest of t. The kernel runs
+        over the rest as t is stored, and an aten op, or who gets the sum,
+        reads it by its strides. Whole numbers, whose sums are exact."""
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+
+        def matmul(s):
+            return s.double() @ torch.ones(s.shape[1], 3, device=DEVICE).double()
+
+        for shape, transposed, read in (
+            ((8192, 12, 64), True, lambda s: s),
+            ((8192, 12, 64), True, lambda s: s.cumsum(0)),
+            ((8192, 12, 64), True, matmul),
+            ((4096, 64, 64), True, lambda s: s),
+            ((4096, 64, 64), True, lambda s: s.cumsum(0)),
+            # Rows of 1030 values are stored 1056 apart for these two.
+            ((4096, 12, 1030), True, matmul),
+            ((4096, 12, 1030), False, lambda s: s.t() + s.new_ones(1030, 12)),
+        ):
+
+            def fn(x, w, transposed=transposed, read=read):
+                t = x * w
+                s = t.permute(2, 1, 0).sum(2) if transposed else t.sum(0)
+                return read(s), t.sum((1, 2))
+
+            x = torch.randint(-3, 4, shape, device=DEVICE, dtype=torch.float32)
+            w = torch.randint(-2, 3, (1, *shape[1:]), device=DEVICE).float()
+            aten = read is matmul  # no Helion backend multiplies FP64 matrices
+            self.compile(fn, x, w, tol=0, backend=backend, expect_helion=not aten)
+            if MIX_ORDER_FINISHES:
+                self.assertIn("workspace_0", self.code)
 
     def under_emulation(self, fn, *args, backend):
         """`fn`'s output with Inductor's emulate_precision_casts on: from
@@ -2622,6 +2673,9 @@ class TestInductorCute(InductorBackendTestCase):
 
     def test_mix_order_reduction(self):
         self.check_mix_order_reduction("cute")
+
+    def test_mix_order_result_order(self):
+        self.check_mix_order_result_order("cute")
 
     def test_mix_order_extension_with_prologue(self):
         # The wrapper used to pass y to the pair before allocating it.
@@ -5072,6 +5126,46 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         first, _ = self.compile(lambda x: x.sum(0), x, tol=1e-3)
         self.assertIn("for tile_r in hl.tile(", first)
 
+    def test_column_sums_of_a_transposed_operand(self):
+        # x + z.t() over rows that Inductor splits unevenly, 1025 into 5 x 205
+        # and 205 into 103 + 102 for the loop, and 4097 into 17 x 241. Written
+        # as tile_r.index.reshape([tile_r, 1]), the loop's index was placed on
+        # another axis, and Triton refused the kernel at every config tried:
+        # "Loop-carried variable acc has initial type <1, 1, 1> but is
+        # re-assigned to <1, 128, 1>". The column sums are exact.
+        self.enterContext(split_as_on_gb300())
+        for rows, columns in ((1025, 128), (4097, 31)):
+            with self.subTest(rows=rows):
+                x = torch.randint(-4, 5, (rows, columns), device=DEVICE).float()
+                z = torch.randint(-4, 5, (columns, rows), device=DEVICE).float()
+                first, *_ = self.compile(lambda x, z: (x + z.t()).sum(0), x, z, tol=0)
+                self.assertIn("tile_r.index.reshape([1, 1, tile_r, 1])", first)
+
+    def test_a_sum_over_rows_read_from_a_tensor(self):
+        # The index of w sums the terms of z, i's value, y and x in this order:
+        #     in2[tile_z.index.reshape([tile_z, 1, 1, 1])
+        #         + 6*tmp6.reshape([1, 1, rdim, 1])
+        #         + 42*tile_y.index.reshape([1, tile_y, 1, 1]) + 210*tile_x.index]
+        # tmp6.reshape([rdim, 1]) lay at tile_y's dim, and Triton refused the
+        # kernel: "Expected pointer argument to have shape [1, 64, 1] but got
+        # [1, 1, 1]".
+        def rows(x, w, i):
+            return (x + w[:, :, i].permute(3, 1, 2, 0)).sum(2)
+
+        x = torch.randint(-9, 10, (6, 5, 40, 16), device=DEVICE).float()
+        w = torch.randint(-9, 10, (16, 5, 7, 6), device=DEVICE).float()
+        i = torch.randint(0, 7, (40,), device=DEVICE)
+        for blocks in ([1, 1, 16], [4, 4, 4]):
+            with (
+                self.subTest(blocks=blocks),
+                fresh_cache(),
+                pin_config(block_sizes=blocks) as pinned,
+                config.patch(assert_indirect_indexing=False),
+            ):
+                (source,) = self.compile(rows, x, w, i, tol=0)
+                self.assertEqual(len(pinned), 1)
+                self.assertRegex(source, r"6\*tmp\d+\.reshape\(\[1, 1, rdim, 1\]\)")
+
     def test_long_rdim_named_by_input(self):
         # A persistent rdim past UNROLLED_RDIM_MAX that the kernel names, for the
         # arange it broadcasts over the rdim, takes the dim of an input's full
@@ -5083,17 +5177,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         fn = lambda x: (x * torch.arange(4096, device=x.device)).sum(-1)  # noqa: E731
         (source,) = self.compile(fn, torch.randn(64, 4096, device=DEVICE), tol=1e-3)
         self.assertIn("rdim = in0[tile_x, :].size(1)", source)
-        kernel, configs = helion.kernel, []
-
-        def rolled(fn=None, **kwargs):
-            if fn is None:  # @helion.kernel(backend=..., ...)
-                return functools.partial(rolled, **kwargs)
-            configs.append(helion.Config(block_sizes=[1], reduction_loops=[512]))
-            return kernel(fn, config=configs[-1], **kwargs)
-
-        with patch("helion.kernel", rolled):
+        with pin_config(block_sizes=[1], reduction_loops=[512]) as pinned:
             self.compile(fn, torch.randn(32, 4096, device=DEVICE), tol=1e-3)
-        self.assertEqual(len(configs), 1)
+        self.assertEqual(len(pinned), 1)
 
     def test_inspected_kernel_counts_once(self):
         # A persistent rdim past UNROLLED_RDIM_MAX is emitted once to tell what
@@ -5160,6 +5246,10 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         # tiles that take Triton and ptxas over 14 minutes, past CI's 180 s timeout.
         with pin_blocks(8):
             self.check_mix_order_reduction("triton")
+
+    def test_mix_order_result_order(self):
+        with pin_blocks(8):
+            self.check_mix_order_result_order("triton")
 
     def test_mix_order_reduction_off(self):
         # config.triton.mix_order_reduction off: the sum over x is a kernel of
