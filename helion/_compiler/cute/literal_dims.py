@@ -16,11 +16,12 @@ a loop carry updated by one of those.
 (``helion/_compiler/literal_dims.py``): held by a tile block, by size (the
 reduction block of its extent), or the same everywhere along it (a factory,
 an iota whose lowering matches the active block of its extent itself, a
-broadcast).  It refuses (``BackendUnsupported``)
+broadcast).  A reduction of a tile-held literal dim runs over the tile's
+block (``reduced_tile_block``).  It refuses (``BackendUnsupported``)
 a program that combines a tile-held literal dim with a size-held one or with
 another tile, that hands a tile-held literal dim to an op it does not model
-(a reduction or a reshape among them: they find a block for the dim by its
-size), and a loop carry whose literal dim holds the loop's own tile (a
+(a reshape among them, which finds a block for the dim by its size), and a
+loop carry whose literal dim holds the loop's own tile (a
 per-thread scalar cannot carry a lane loop's elements across iterations, and
 the tile is gone after the loop).  A store, atomic or mask checks its value
 against the blocks its subscript addresses (``check_literal_slot_dims``).
@@ -39,6 +40,7 @@ from ...language._tracing_ops import _phi
 from ...language.memory_ops import load
 from ...language.view_ops import subscript as hl_subscript
 from ..compile_environment import CompileEnvironment
+from ..inductor_lowering import ReductionLowering
 from ..literal_dims import CONTROL_FLOW_TARGETS
 from ..literal_dims import FREE
 from ..literal_dims import IDENTITY_TARGETS
@@ -68,6 +70,7 @@ _SUFFIX = (
 class _CuteLiteralDims(LiteralDimAnalysis):
     def check(self, info: GraphInfo, node: Node) -> None:
         from ..device_ir import ForLoopGraphInfo
+        from ..device_ir import ReductionLoopGraphInfo
 
         value = self.value(node)
         target = node.target
@@ -111,22 +114,85 @@ class _CuteLiteralDims(LiteralDimAnalysis):
             # ``check_literal_slot_dims``; an op without a tile result
             # (``sym_size``) reads no elements.
             return
+        lowering = node.meta.get("lowering")
         for operand in node.all_input_nodes:
             operand_val = self.value(operand)
             for dim, tile in self.tile_held(operand):
                 assert operand_val is not None
+                if (
+                    isinstance(lowering, ReductionLowering)
+                    and dim in lowering.reduced_dims(node, operand_val)
+                    and not isinstance(info, ReductionLoopGraphInfo)
+                ):
+                    # Reduced over the tile's block (``reduced_tile_block``).
+                    if self.holds_whole_tile(tile, operand_val.shape[dim], node):
+                        continue
+                    self.refuse(
+                        f"{target} reduces {operand_val.shape[dim]} elements of "
+                        f"block id {tile}'s tile, whose threads hold another number"
+                    )
                 self.refuse(
                     f"{target} reads {operand.name} (shape "
                     f"{list(operand_val.shape)}), whose literal dim {dim} "
                     f"holds block id {tile}'s tile: {_SUFFIX}"
                 )
 
+    def holds_whole_tile(
+        self, tile: int, extent: int | torch.SymInt, node: Node
+    ) -> bool:
+        """Whether reduction ``node`` can fold ``extent`` elements of ``tile``
+        over all of the tile's threads. For windows of 64 columns a tile of
+        128 holds two, which its 128 threads would add up as one:
+
+            t = x[m, n].reshape(m.block_size * (n.block_size // 64), 64)
+            sums = t.sum(1)
+
+        Only the tcgen05 epilogue folds a part of its tile."""
+        from .aux_tensor import _tcgen05_aux_detector_mma_nodes
+        from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+
+        assert self.config is not None
+        size = self.env.block_sizes[tile].from_config(self.config)
+        return (
+            not isinstance(size, int)
+            or self.env.known_equal(size, extent)
+            or any(
+                sink.reduction is node
+                for matmul in _tcgen05_aux_detector_mma_nodes(self.graphs)
+                for sink in tcgen05_row_reduction_sinks(self.graphs, matmul)
+            )
+        )
+
+    def extent(self, size: int | torch.SymInt) -> int | torch.SymInt:
+        # ``tile.view(parts, 16, tile_n)`` with ``parts = tile_m.block_size //
+        # 16`` keeps the rows on their threads under a block size of 16.
+        from .cute_reshape import _resolve_tile_extent
+
+        assert self.config is not None
+        extent = _resolve_tile_extent(size, self.env, self.config)
+        return size if extent is None else extent
+
     def refuse(self, reason: str) -> None:
         raise exc.BackendUnsupported("cute", reason)
 
     def run(self) -> None:
+        from ..device_ir import ReductionLoopGraphInfo
+        from ..host_function import HostFunction
+
+        assert self.config is not None
         self.propagate()
+        rolled = HostFunction.current().device_ir._rolled_reduction_block_ids(
+            self.config
+        )
         for info in self.graphs:
+            # The list also holds the loops of other configs. For the maximum
+            # of a window of 32 columns, held by a tile of 32, this one emits
+            #     amax = warp_reduction_max(x, threads_in_group=32)
+            # A loop over the window that no statement runs must not refuse it.
+            if isinstance(info, ReductionLoopGraphInfo) and set(rolled).isdisjoint(
+                info.block_ids
+            ):
+                continue
             for node in info.graph.nodes:
                 self.check(info, node)
         for node, holders in self.holders.items():
@@ -144,6 +210,16 @@ def annotate_literal_dims(graphs: Sequence[GraphInfo], config: Config) -> None:
     """Record ``CUTE_LITERAL_DIMS_META`` and refuse the programs whose literal
     dims a tile and a size hold at once (see the module docstring)."""
     _CuteLiteralDims(graphs, config).run()
+
+
+def reduced_tile_block(node: Node, dim: int) -> int | None:
+    """The tile block whose elements reduction ``node`` folds, when a literal
+    dim ``dim`` of its operand holds them."""
+    for operand in node.all_input_nodes:
+        holders = operand.meta.get(CUTE_LITERAL_DIMS_META)
+        if holders is not None and isinstance(holders[dim], int):
+            return holders[dim]
+    return None
 
 
 def check_literal_slot_dims(

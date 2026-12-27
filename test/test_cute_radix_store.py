@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from typing import Any
 
 import pytest
@@ -31,16 +32,20 @@ from helion._testing.cute_radix_store import head_merge_bmm
 from helion._testing.cute_radix_store import head_split_args
 from helion._testing.cute_radix_store import head_split_mm
 from helion._testing.cute_radix_store import literal_reshape_mm
+from helion._testing.cute_radix_store import narrow_head_split_mm
 from helion._testing.cute_radix_store import overflowing_head_split_mm
 from helion._testing.cute_radix_store import pure_view_mm
 from helion._testing.cute_radix_store import scaled_head_split_mm
+from helion._testing.cute_radix_store import seq77_head_split_mm
 from helion._testing.cute_radix_store import seq384_head_split_mm
 from helion._testing.cute_radix_store import short_head_split_mm
 from helion._testing.cute_radix_store import skewed_mm
 from helion._testing.cute_radix_store import transposed_head_merge_bmm
 from helion._testing.cute_radix_store import transposed_store_mm
 from helion._testing.cute_radix_store import wrapped_constant_mm
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import BackendUnsupported
+from helion.exc import InvalidConfig
 from helion.language import memory_ops
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -213,7 +218,9 @@ def test_box_crossing_runs_and_fanout_are_refused():
     fanout = fanout_head_split_mm._bind_isolated(
         (a, b, torch.empty((a.shape[0], b.shape[1]), dtype=torch.bfloat16), out)
     )
-    with pytest.raises(BackendUnsupported, match="fused epilogues"):
+    assert not fanout.config_spec.tcgen05.search_enabled
+    fanout.to_code(fanout.config_spec.default_config())
+    with pytest.raises(InvalidConfig, match="tcgen05-enabled"):
         fanout.to_code(ONE_CTA_CONFIG)
     stores = [
         node
@@ -324,7 +331,7 @@ def test_batched_head_merge_defaults_store_through_the_layout(
 ) -> None:
     """A batched head merge defaults to the widest one-CTA tile whose CTA
     tiles partition its layout and whose store boxes sit inside its runs
-    (``RadixStoreLayout.one_cta_tile``), at the deepest k-block dividing K,
+    (``RadixStoreLayout.one_cta_tiles``), at the deepest k-block dividing K,
     on small grids too (the 128-row pairs' epilogue subtile does not render
     it): before, the small-grid pair, the 64-row tile of K = 96 and of
     M = 192 refused the store, and the batched 128-row pair families
@@ -387,6 +394,56 @@ def test_rank2_head_splits_render_through_the_layout(
     one-CTA 128x256 tile without an explicit epilogue tile (the automatic
     radix subtile) store through the layout; each raised before."""
     assert "d_hier_layout" in kernel._bind_isolated(args()).to_code(config)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape"),
+    (
+        (head_split_mm, {"batch": 1, "heads": 12, "k": 768}),
+        (head_split_mm, {"batch": 32, "heads": 12, "k": 768}),
+        (seq384_head_split_mm, {"batch": 2, "heads": 12, "k": 48, "seq": 384}),
+        (short_head_split_mm, {"batch": 1, "heads": 1, "k": 768, "seq": 64}),
+    ),
+    ids=("small_grid", "large_grid", "seq384_k48", "one_tile"),
+)
+def test_rank2_head_split_starts_from_tiles_that_store_it(
+    kernel: helion.Kernel, shape: dict[str, Any]
+) -> None:
+    """The default, the tuner's reference and the samples of its search store
+    a head split. The small grid's 128-row CTA pair, the base 16-column tile
+    (the reference) and the register-direct store were refused: the program
+    compiled neither with nor without autotuning."""
+    bound = kernel._bind_isolated(head_split_args(**shape))
+    spec = bound.config_spec
+    generation = ConfigGeneration(spec)
+    state = random.getstate()
+    random.seed(0)
+    configs = [spec.default_config(), spec.autotune_reference_config()]
+    configs += [generation.random_config() for _ in range(6)]
+    random.setstate(state)
+    for config in configs:
+        if config.config.get("cute_matmul_family", "tcgen05") == "tcgen05":
+            assert "d_hier_layout" in bound.to_code(config), config
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape"),
+    (
+        (seq77_head_split_mm, {"seq": 77}),
+        (narrow_head_split_mm, {"heads": 16, "head": 16}),
+        (head_split_mm, {"k": 1000}),
+    ),
+    ids=("seq77", "head16", "k_tail"),
+)
+def test_head_split_without_a_tile_keeps_the_generic_store(
+    kernel: helion.Kernel, shape: dict[str, Any]
+) -> None:
+    """No tcgen05 tile stores runs shorter than a TMA box, or a K tail. Every
+    config of the kernel was refused; now the other lowerings store it."""
+    bound = kernel._bind_isolated(head_split_args(**shape))
+    spec = bound.config_spec
+    for config in (spec.default_config(), spec.autotune_reference_config()):
+        assert "d_hier_layout" not in bound.to_code(config)
 
 
 @pytest.mark.parametrize(("k", "radix"), [(48, False), (64, True)])

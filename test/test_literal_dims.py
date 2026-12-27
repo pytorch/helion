@@ -25,6 +25,7 @@ from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import pairwise
 import helion.language as hl
 
 
@@ -152,6 +153,66 @@ def tile_plus_constants(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True)
+def reduced_windows(
+    x: torch.Tensor, width: hl.constexpr, op: hl.constexpr
+) -> torch.Tensor:
+    """A reduction of every ``width`` columns. The rows of the tile are merged
+    with its windows."""
+    m, n = x.shape
+    out = torch.empty([m, n // width], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        windows = tile_n.block_size // width
+        t = x[tile_m, tile_n].reshape(tile_m.block_size * windows, width)
+        reduced = t.sum(1) if op == "sum" else t.amax(1)
+        column = tile_n.begin // width + hl.arange(windows)
+        hl.store(
+            out,
+            [tile_m.index[:, None], column[None, :]],
+            reduced.reshape(tile_m.block_size, windows),
+        )
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def reduced_chunks(
+    x: torch.Tensor, rows: hl.constexpr, op: hl.constexpr
+) -> torch.Tensor:
+    """``x`` reduced over every ``rows`` rows. A tile holds whole chunks."""
+    m, n = x.shape
+    out = torch.empty([m // rows, n], dtype=torch.float32, device=x.device)
+    block_m = hl.register_block_size(rows, 4 * rows)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, None]):
+        parts = tile_m.block_size // rows
+        chunks = x[tile_m, tile_n].view(parts, rows, tile_n)
+        if op == "sum":
+            value = chunks.sum(1)
+        elif op == "amax":
+            value = chunks.amax(1)
+        else:
+            value = chunks.argmax(1).to(torch.float32)
+        out[tile_m.begin // rows + hl.arange(0, parts), tile_n] = value
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def product_chunk_sums(
+    a: torch.Tensor, b: torch.Tensor, rows: hl.constexpr
+) -> torch.Tensor:
+    """``a @ b`` summed over every ``rows`` rows."""
+    m, n = a.size(0), b.size(1)
+    out = torch.empty([m // rows, n], dtype=torch.float32, device=a.device)
+    block_m = hl.register_block_size(rows, 2 * rows)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, None]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        parts = tile_m.block_size // rows
+        chunks = acc.view(parts, rows, tile_n)
+        out[tile_m.begin // rows + hl.arange(0, parts), tile_n] = chunks.sum(1)
+    return out
+
+
 def _ints(*shape: int) -> torch.Tensor:
     # Integer values keep the sums exact in any order.
     return torch.randint(-4, 5, shape, device=DEVICE).to(torch.float32)
@@ -191,10 +252,68 @@ class TestLiteralDims(RefEagerTestBase, TestCase):
         self._assert_refused_on_cute(literal_store_into_tile, (x, y), y)
 
     def test_tile_reshaped_to_literal_width(self) -> None:
-        # The reshape made the tile's block size the literal 64 everywhere;
-        # the sum found the reduction block of 64 for the tile's dim.
+        # The reshape made the tile's block size the literal 64 everywhere.
+        # The sum still runs over the tile, not the reduction block of 64.
         x = _ints(96, 64)
-        self._assert_refused_on_cute(reshaped_tile_row_sum, (x,), x.sum(1))
+        _code, result = code_and_output(reshaped_tile_row_sum, (x,))
+        torch.testing.assert_close(result, x.sum(1))
+
+    def test_reductions_over_the_chunks_of_a_tile(self) -> None:
+        # The 16 rows of a chunk are the tile's. CuTe reduced them over a
+        # block of 16 of its own, where each thread held one row of the tile
+        # and the block's threads added that row 16 times.
+        configs: dict[str, dict[str, object]] = {
+            "default": {},
+            "tile": {"block_sizes": [0, 16]},
+            # A loop over the 16 rows in steps of 8 added the tile twice.
+            "loop": {"block_sizes": [0, 4], "reduction_loops": [8]},
+        }
+        # Both widths around a warp, each operation and each way to reduce the
+        # rows: 9 of the 27 combinations have all pairs.
+        for rows, op, name in pairwise(
+            rows=(16, 64, 128), op=("sum", "amax", "argmax"), config=tuple(configs)
+        ):
+            x = _ints(4 * rows, 64)
+            chunks = x.view(4, rows, 64)
+            config = dict(configs[name])
+            if config:
+                config["block_sizes"] = [rows, config["block_sizes"][1]]
+            with self.subTest(rows=rows, op=op, config=name):
+                _code, result = code_and_output(reduced_chunks, (x, rows, op), **config)
+                if op == "sum":
+                    expected = chunks.sum(1)
+                elif op == "amax":
+                    expected = chunks.amax(1)
+                else:
+                    # Equal values leave the row open.
+                    result = chunks.gather(1, result[:, None].long())
+                    expected = chunks.amax(1, keepdim=True)
+                torch.testing.assert_close(result, expected)
+
+    def test_reductions_over_the_windows_of_a_tile(self) -> None:
+        # x[m, n].reshape(m.block_size * windows, 32) holds the columns of the
+        # tile in its literal dim, too. The loop over 32 columns that another
+        # config would run refused this one.
+        x = _ints(48, 256)
+        for width, op, rows in pairwise(
+            width=(8, 32, 64), op=("sum", "amax"), rows=(1, 4)
+        ):
+            windows = x.view(48, -1, width)
+            expected = windows.sum(2) if op == "sum" else windows.amax(2)
+            with self.subTest(width=width, op=op, rows=rows):
+                _code, result = code_and_output(
+                    reduced_windows, (x, width, op), block_sizes=[rows, width]
+                )
+                torch.testing.assert_close(result, expected)
+
+    def test_sums_over_the_chunks_of_a_product(self) -> None:
+        for rows in (16, 128):
+            a, b = _ints(4 * rows, 96), _ints(96, 64)
+            expected = (a @ b).view(4, rows, 64).sum(1)
+            with self.subTest(rows=rows):
+                args = (a.bfloat16(), b.bfloat16(), rows)
+                _code, result = code_and_output(product_chunk_sums, args)
+                torch.testing.assert_close(result, expected)
 
     def test_tile_reshaped_to_literal_width_and_stored(self) -> None:
         # The store's index is still the tile.  CuTe looked for it by the

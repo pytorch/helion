@@ -2638,6 +2638,33 @@ class Backend(abc.ABC):
         of this backend; the default plan lowers it as written."""
         return MatmulPlan()
 
+    def supports_matmul_store(
+        self,
+        facts: MatmulFacts,
+        addresses: Callable[..., torch.Tensor],
+        output_dtype: torch.dtype,
+    ) -> bool:
+        """Can the product's tile write its result through a view or permute?
+
+        addresses(y, x), or addresses(z, y, x) for a batch, gives the element
+        of the output that receives acc[y, x] for vectors of coordinates.
+        False asks for a plain matrix and a separate copy.
+        """
+        return True
+
+    def supports_stores_beside_matmul(self, facts: MatmulFacts) -> bool:
+        """Can the product's kernel store elements that are not in its tile?
+
+            for tile_r in hl.tile(K):
+                acc = torch.addmm(acc, tmp0, tmp1)
+            out0[tile_y, tile_x] = acc
+            for tile_r in hl.tile(K):
+                out1[tile_r, tile_x] = ...
+
+        False asks for a separate kernel that stores out1.
+        """
+        return True
+
     def inductor_rules_key(self) -> str:
         """A key of the code :meth:`inductor_matmul_plan` runs, part of
         Inductor's FX graph cache key."""
@@ -2984,11 +3011,11 @@ class Backend(abc.ABC):
         return None
 
     def reduction_active_block_id(
-        self, state: CodegenState, node: torch.fx.Node, size: object
+        self, state: CodegenState, node: torch.fx.Node, dim: int, size: object
     ) -> int | None:
-        """The active tile block a non-reduction-dim reduction over ``size``
-        reduces across (a block-level reduction strategy); ``None`` keeps the
-        node's own block."""
+        """The active tile block that a reduction over dim ``dim`` of extent
+        ``size`` reduces across (a block-level reduction strategy); ``None``
+        keeps the node's own block."""
         return None
 
     def handler_op_overrides(self) -> HandlerOpOverrides:

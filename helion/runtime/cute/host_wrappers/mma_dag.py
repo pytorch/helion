@@ -8,7 +8,6 @@ from __future__ import annotations
 import bisect
 import operator
 from typing import TYPE_CHECKING
-from typing import NoReturn
 from typing import cast
 
 import torch
@@ -23,6 +22,8 @@ from .flash import ROW_MMA_DEPENDENCIES
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
+
+    from ...kernel import _ByteLayout
 
 
 def tensor_byte_span(tensor: torch.Tensor) -> int:
@@ -201,8 +202,8 @@ class MmaDagAliasGuard:
     the stores on that proof.  The proof is over the fake tensors the
     kernel is compiled against (one storage per argument), so a caller
     passing one tensor, or two views of one buffer, under two names is
-    only visible here: the byte span of every stored argument must not
-    overlap any other tensor argument's.  Two loads may alias freely (the
+    only visible here: every stored argument must be byte-disjoint from
+    every other tensor argument.  Two loads may alias freely (the
     engine passes views of one tensor and the same tensor twice).
 
     A grouped worklist whose bind does not prove its stored tensors apart
@@ -218,7 +219,9 @@ class MmaDagAliasGuard:
     workload's fresh outputs) is not checked again.  A stored span overlaps
     another iff more than one span (its own) begins before it ends and
     does not end before it begins: two bisections per store over the
-    sorted begins and ends; only a failure names the pair.
+    sorted begins and ends. Only then do we compare the views within
+    the intersecting spans. Only a pair of static views matching the
+    kernel's baked layouts (``strided_views``) can pass that check.
 
     A plan may name the layout that its kernel was compiled for
     (``compiled_dtypes``, ``compiled_sizes`` and ``compiled_strides``, by
@@ -233,6 +236,7 @@ class MmaDagAliasGuard:
         "aligned",
         "family",
         "indices",
+        "layouts",
         "names",
         "passed",
         "pick",
@@ -241,13 +245,17 @@ class MmaDagAliasGuard:
     )
 
     def __init__(self, plan: dict[str, object], args: tuple[object, ...]) -> None:
+        from ...kernel import _byte_layout
+
         indices = plan.get("tensor_idx")
         names = plan.get("tensor_names")
         stored = plan.get("stored")
+        views = plan.get("strided_views", {})
         if (
             not isinstance(indices, list)
             or not isinstance(names, list)
             or not isinstance(stored, list)
+            or not isinstance(views, dict)
             or len(indices) != len(names)
             or len(indices) != len(stored)
         ):
@@ -267,6 +275,7 @@ class MmaDagAliasGuard:
         kept_names: list[str] = []
         stores: list[int] = []
         spans: list[int] = []
+        layouts: list[_ByteLayout | None] = []
         aligned: list[tuple[int, int]] = []
         for index, name, is_store in zip(indices, names, stored, strict=True):
             if type(index) is not int or not isinstance(name, str):
@@ -303,6 +312,16 @@ class MmaDagAliasGuard:
             kept.append(index)
             kept_names.append(name)
             spans.append(span)
+            # A direct call of compile_config's result can pass views with
+            # different strides. The kernel still uses the compiled strides.
+            layout = None
+            if name in views and views[name] == (
+                tuple(tensor.shape),
+                tensor.stride(),
+                tensor.element_size(),
+            ):
+                layout = _byte_layout(tensor)
+            layouts.append(layout)
         # The kernel family that the refusal names. A plan may state its own:
         # the block-scaled contraction's alias plan does, and its names are
         # tensor roles.
@@ -310,6 +329,7 @@ class MmaDagAliasGuard:
         self.indices = tuple(kept)
         self.names = tuple(kept_names)
         self.spans = tuple(spans)
+        self.layouts = tuple(layouts)
         self.stores = tuple(stores)
         self.aligned = tuple(aligned)
         # The guarded tensors of a launch (``args[index]`` for each index).
@@ -345,28 +365,36 @@ class MmaDagAliasGuard:
                 - bisect.bisect_right(sorted_ends, begins[store])
                 > 1
             ):
-                self.refuse(store, begins, ends)
+                self._check_overlaps(store, begins, ends)
         if len(self.passed) >= ALIAS_PASSED_LIMIT:
             self.passed.clear()
         self.passed.add(begins)
 
-    def refuse(
+    def _check_overlaps(
         self, store: int, begins: tuple[int, ...], ends: tuple[int, ...]
-    ) -> NoReturn:
-        other = next(
-            index
-            for index in range(len(begins))
-            if index != store
-            and begins[index] < ends[store]
-            and begins[store] < ends[index]
-        )
-        first, second = sorted((store, other))
-        raise exc.BackendUnsupported(
-            "cute",
-            f"{self.family} arguments {self.names[first]!r} and "
-            f"{self.names[second]!r} alias (their storage overlaps); the "
-            "kernel reads and writes them as distinct tensors",
-        )
+    ) -> None:
+        from ...kernel import _bytes_meet
+
+        # stack([a @ w, b @ w], -1) stores to out[..., 0] and out[..., 1].
+        # Their spans intersect, but neither store touches the other's bytes.
+        left = self.layouts[store]
+        for other, begin in enumerate(begins):
+            if other == store or begin >= ends[store] or begins[store] >= ends[other]:
+                continue
+            right = self.layouts[other]
+            if (
+                left is not None
+                and right is not None
+                and not _bytes_meet(begin - begins[store], left, right)
+            ):
+                continue
+            first, second = sorted((store, other))
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{self.family} arguments {self.names[first]!r} and "
+                f"{self.names[second]!r} alias (their storage overlaps); the "
+                "kernel reads and writes them as distinct tensors",
+            )
 
 
 def mma_dag_alias_guard(

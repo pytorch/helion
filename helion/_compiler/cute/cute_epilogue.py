@@ -29,10 +29,9 @@ classifier that produces a renderable inline expression over per-thread
   :class:`_RuntimeScalarExpr` tile-uniform scalars.
 - Position-remapping ops (``flip``, ``transpose``, ``roll``, ``gather``),
   coordinate-dependent ``index_expr`` (``mi.index``, ``ni.index``), RNG ops,
-  non-floating store destinations (``bool``, integer outputs), ``float64`` /
-  ``int64`` intermediates, and unsupported auxiliary load shapes still bail to
-  ``None`` so ``fragment_epilogue`` or the loud-failure diagnostic handles
-  them.
+  ``float64`` / ``int64`` intermediates, and unsupported auxiliary loads still
+  bail to ``None`` so ``fragment_epilogue`` or the loud-failure diagnostic
+  handles them.
 
 The classifier is intentionally side-effect-free; the splice site in
 ``_codegen_cute_store_tcgen05_tile`` is responsible for substituting the
@@ -71,6 +70,8 @@ from .cute_fx_walk import aux_tensor_load_kind
 from .cute_fx_walk import build_inner_outputs_index
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import walk_carrier_to_tcgen05_matmul
+from .dtypes import CUTLASS_POINTER_DTYPE_NAME
+from .dtypes import FP8_DTYPES
 from .dtypes import narrow_common_dtype
 from .dtypes import round_scalar
 from .gelu_tanh_approx import FAST_MATH_UNARY_OPS
@@ -79,6 +80,7 @@ from .gelu_tanh_approx import gelu_tanh_cute_template
 from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import float_literal
 from .tcgen05.pointwise_epilogue import PointwiseInputSpec
+from .tcgen05.pointwise_epilogue import is_tensorssa_dtype
 from .tcgen05.pointwise_epilogue import lower_pointwise_to_tensorssa
 from .tcgen05.pointwise_epilogue import silu_div_step_template
 from .tcgen05_constants import Tcgen05RowvecAuxRow
@@ -128,6 +130,23 @@ _FLOAT_CAST_TYPES = {
     torch.float16: "cutlass.Float16",
     torch.bfloat16: "cutlass.BFloat16",
     torch.float32: "cutlass.Float32",
+}
+
+
+_INTEGER_OPERAND_DTYPES = frozenset(
+    {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}
+)
+
+
+# A final cast is performed after the FP32 accumulator has been read.
+# The storage type sizes the shared-memory ring and the TMA descriptor.
+# Float64 is valid here even though the pointwise engine cannot compute
+# in it. A torch.bool destination uses a byte, not a one-bit predicate.
+TCGEN05_STORE_DTYPES = {
+    dtype: name
+    for dtype, name in CUTLASS_POINTER_DTYPE_NAME.items()
+    if dtype in (*_FLOAT_CAST_TYPES, torch.float64, *FP8_DTYPES)
+    or (not dtype.is_floating_point and is_tensorssa_dtype(dtype))
 }
 
 
@@ -953,15 +972,40 @@ _TO_FLOAT32_STEP = _UnaryOp(
 )
 
 
-def _promote_bool_operand(
+def _integer_to_float(source: torch.dtype, target: torch.dtype) -> _UnaryOp:
+    """The FP32 values of an integer operand. A 16-bit ``target`` rounds them,
+    as torch does."""
+    value = "({inner})"
+    if source is torch.uint8:
+        # One element of a Uint8 tensor converts as a signed byte, 200 to -56.
+        value = "(({inner}).to(cutlass.Int32) & cutlass.Int32(255))"
+    template = _round_epilogue_expression(f"{value}.to(cutlass.Float32)", target)
+    return _UnaryOp(op_name=f"integer_to_{target}", template=template)
+
+
+def _promote_operand(
     expr: _TensorExpr, node: torch.fx.Node, result_dtype: torch.dtype | None
 ) -> _TensorExpr | None:
     """Return ``expr`` as the floating operand torch makes of ``node``.
 
-    A boolean operand of a floating-point result is promoted; a boolean
-    operand anywhere else (a boolean result, or no dtype) is not modelled.
+    A boolean or integer operand of a floating-point result is promoted; a
+    boolean operand anywhere else (a boolean result, or no dtype) is not
+    modelled. Without the conversion, ``acc * rows[tile_m][:, None]`` of a
+    uint8 ``rows`` leaves it to CuTe:
+
+        tcgen05_chain_step = tcgen05_acc_loaded * tcgen05_aux_loaded_0
+
+    which reads the one value of a row as a signed byte.
     """
-    if _node_tensor_dtype(node) != torch.bool:
+    dtype = _node_tensor_dtype(node)
+    if dtype in _INTEGER_OPERAND_DTYPES and result_dtype in _FLOAT_CAST_TYPES:
+        return _UnaryTensorExpr(
+            step=_integer_to_float(
+                cast("torch.dtype", dtype), cast("torch.dtype", result_dtype)
+            ),
+            operand=expr,
+        )
+    if dtype != torch.bool:
         return expr
     if result_dtype is None or not result_dtype.is_floating_point:
         return None
@@ -982,7 +1026,8 @@ def _common_dtype_operand(
     ):
         return expr
     common = narrow_common_dtype(node, other)
-    if common is None or val.dtype in (common, torch.bool):
+    # _promote_operand() has rounded a boolean or an integer.
+    if common is None or val.dtype == common or not val.dtype.is_floating_point:
         return expr
     return _UnaryTensorExpr(
         step=_UnaryOp(
@@ -1025,7 +1070,8 @@ def _fold_scalar_literal(arg: object) -> object:
     """A 0-d constant as the literal it holds; any other argument unchanged.
 
     Inductor lowers a constant operand of a pointwise op to a 0-d FP32
-    ``hl.full`` (``x * 0.5`` -> ``x * hl.full([], 0.5, dtype=torch.float32)``),
+    ``hl.full`` (``x * 0.5`` -> ``x * hl.full([], 0.5, dtype=torch.float32)``,
+    ``mask == 0`` -> ``mask == hl.full([], 0, dtype=torch.int64)``),
     and a Python number where torch needs a tensor (``torch.where(m, acc,
     0.0)``) traces to ``aten.scalar_tensor``; the chain treats both like the
     number.
@@ -1039,7 +1085,10 @@ def _fold_scalar_literal(arg: object) -> object:
         and len(arg.args) >= 2
         and isinstance(val, torch.Tensor)
         and val.ndim == 0
-        and val.dtype is torch.float32
+        and (
+            val.dtype is torch.float32
+            or (type(arg.args[1]) is int and val.dtype in _INTEGER_OPERAND_DTYPES)
+        )
     ):
         value = arg.args[1]
     elif (
@@ -1116,6 +1165,27 @@ def _boolean_mask_cast(node: torch.fx.Node) -> torch.fx.Node | None:
     ):
         return node.args[0]
     return None
+
+
+def _integer_cast_step(
+    node: torch.fx.Node,
+) -> tuple[_UnaryOp, torch.fx.Node] | None:
+    """The conversion of an integer operand to a floating type, as in
+    ``(x @ w) * mask[:, None].to(torch.float32)`` of an int64 padding mask,
+    and that operand. A 16-bit type rounds the FP32 value, as torch does."""
+    if (
+        node.op != "call_function"
+        or node.target is not torch.ops.prims.convert_element_type.default
+        or node.kwargs
+        or len(node.args) != 2
+        or node.args[1] not in _FLOAT_CAST_TYPES
+        or not isinstance(node.args[0], torch.fx.Node)
+        or _node_tensor_dtype(node.args[0]) not in _INTEGER_OPERAND_DTYPES
+    ):
+        return None
+    operand = node.args[0]
+    source = cast("torch.dtype", _node_tensor_dtype(operand))
+    return _integer_to_float(source, cast("torch.dtype", node.args[1])), operand
 
 
 def _extract_scalar(arg: object) -> float | None:
@@ -1699,17 +1769,29 @@ def _auxiliary_tensor_expr_operands(
     return _tensor_expr_leaves(expr, _AuxiliaryTensorLoadExpr)
 
 
+def _is_float_colvec(leaf: _AuxiliaryTensorLoadExpr) -> bool:
+    """Whether ``leaf`` is a column vector (``broadcast_axis == 2``) of
+    floating values.
+
+    A select or a general pointwise operation needs one representation of its
+    operands for every config. It loads a boolean or integer column, such as
+    the padding mask of ``(x @ w).masked_fill(mask[:, None], 0)``, as a
+    ``TensorSSA`` fragment (``colvec_leaves_needing_tensor_ssa``)."""
+    if leaf.broadcast_axis != 2:
+        return False
+    dtype = _node_tensor_dtype(leaf.load_node)
+    return dtype is None or dtype.is_floating_point
+
+
 def _contains_colvec_leaf(expr: _TensorExpr) -> bool:
-    """Whether ``expr`` reads any column-vector (``broadcast_axis == 2``) leaf.
+    """Whether ``expr`` reads any floating column-vector leaf.
 
     ``store_epilogue`` materializes column vectors either as a per-row scalar
     or as a full ``TensorSSA`` fragment depending on the config's epilogue tile
     geometry, so forms that require a fixed scalar-vs-fragment representation
-    must decline expressions containing a column-vector leaf.
+    must decline expressions containing such a leaf (``_is_float_colvec``).
     """
-    return any(
-        leaf.broadcast_axis == 2 for leaf in _auxiliary_tensor_expr_operands(expr)
-    )
+    return any(_is_float_colvec(leaf) for leaf in _auxiliary_tensor_expr_operands(expr))
 
 
 def _select_has_tensor_branch(expr: _SelectTensorExpr) -> bool:
@@ -2266,7 +2348,8 @@ class Tcgen05UnaryEpilogueChain:
 
     def colvec_leaves_needing_tensor_ssa(self) -> frozenset[_AuxiliaryTensorLoadExpr]:
         """Column-vector leaves that feed a non-scalar-safe unary op (e.g.
-        ``relu``).
+        ``relu``), and boolean or integer ones that a select or a general
+        pointwise operation reads: ``where(mask[:, None], 0, acc)``.
 
         ``cute.where`` requires at least one ``TensorSSA`` value operand, so
         ``store_epilogue`` materializes these leaves onto the carrier's layout
@@ -2293,6 +2376,12 @@ class Tcgen05UnaryEpilogueChain:
                     _mark_colvec(expr.operand)
                 _visit(expr.operand)
                 return
+            if isinstance(expr, (_SelectTensorExpr, _PointwiseTensorExpr)):
+                needed.update(
+                    leaf
+                    for leaf in _auxiliary_tensor_expr_operands(expr)
+                    if leaf.broadcast_axis == 2 and not _is_float_colvec(leaf)
+                )
             for child in _tensor_expr_children(expr):
                 _visit(child)
 
@@ -2792,11 +2881,11 @@ def _classify_binary(
         carrier: torch.fx.Node
         forward_form: bool
         if lhs_expr is not None and rhs_expr is None:
-            aux_expr = _promote_bool_operand(lhs_expr, lhs, _node_tensor_dtype(cur))
+            aux_expr = _promote_operand(lhs_expr, lhs, _node_tensor_dtype(cur))
             carrier = rhs
             forward_form = False  # carrier is the right operand
         elif rhs_expr is not None and lhs_expr is None:
-            aux_expr = _promote_bool_operand(rhs_expr, rhs, _node_tensor_dtype(cur))
+            aux_expr = _promote_operand(rhs_expr, rhs, _node_tensor_dtype(cur))
             carrier = lhs
             forward_form = True  # carrier is the left operand
         else:
@@ -2878,10 +2967,10 @@ def _has_tensor_leaf(expr: _TensorExpr) -> bool:
     """Whether the auxiliary ``expr`` renders as a tensor: a tile-uniform
     scalar or a per-row value read once per thread (``scale[()]``, a column
     broadcast on one M row) renders as a scalar, so it needs an exact-shape
-    or row-broadcast leaf."""
+    or row-broadcast leaf. A select also loads a boolean or integer column
+    as a tensor."""
     return any(
-        leaf.broadcast_axis in (None, 0, 1)
-        for leaf in _auxiliary_tensor_expr_operands(expr)
+        not _is_float_colvec(leaf) for leaf in _auxiliary_tensor_expr_operands(expr)
     )
 
 
@@ -3476,6 +3565,9 @@ def _classify_auxiliary_tensor_expr_node(
                 return _RuntimeScalarExpr(node)
         elif kind is not None:
             broadcast_axis = kind[1] if kind[0] == "broadcast" else None
+            if broadcast_axis is None and _node_tensor_dtype(node) == torch.int64:
+                # The staged copies of a whole matrix have no 8-byte form.
+                return None
             return _AuxiliaryTensorLoadExpr(
                 load_node=load_node,
                 broadcast_axis=broadcast_axis,
@@ -3539,7 +3631,7 @@ def _classify_auxiliary_tensor_expr_fast(
             allow_colvec_pointwise=allow_colvec_pointwise,
             colvec_mode=colvec_mode,
         )
-    if not colvec_mode and (mask := _boolean_mask_cast(node)) is not None:
+    if (mask := _boolean_mask_cast(node)) is not None:
         # A boolean mask (dropout): ``mask.to(torch.bool)`` is the mask, and
         # its floating conversion the exact 0/1 promotion.
         operand_expr = _classify_auxiliary_tensor_expr_impl(
@@ -3556,6 +3648,22 @@ def _classify_auxiliary_tensor_expr_fast(
         if operand_expr is None or node.args[1] is torch.bool:
             return operand_expr
         return _UnaryTensorExpr(step=_BOOL_TO_FLOAT_STEP, operand=operand_expr)
+    if (integer_cast := _integer_cast_step(node)) is not None:
+        unary_step, unary_operand = integer_cast
+        operand_expr = _classify_auxiliary_tensor_expr_impl(
+            unary_operand,
+            carrier_tile_shape=carrier_tile_shape,
+            carrier_tile_index_nodes=carrier_tile_index_nodes,
+            carrier_global_shape=carrier_global_shape,
+            depth=depth + 1,
+            memo=memo,
+            max_depth=max_depth,
+            allow_colvec_pointwise=allow_colvec_pointwise,
+            colvec_mode=colvec_mode,
+        )
+        if operand_expr is None:
+            return None
+        return _UnaryTensorExpr(step=unary_step, operand=operand_expr)
     cast_step = _floating_cast_step(node)
     if cast_step is not None:
         unary_step, unary_operand = cast_step
@@ -3676,8 +3784,8 @@ def _classify_auxiliary_tensor_expr_fast(
         result_dtype = _node_tensor_dtype(node)
         if result_dtype not in _FLOAT_CAST_TYPES:
             return None
-        lhs_expr = _promote_bool_operand(lhs_expr, lhs, result_dtype)
-        rhs_expr = _promote_bool_operand(rhs_expr, rhs, result_dtype)
+        lhs_expr = _promote_operand(lhs_expr, lhs, result_dtype)
+        rhs_expr = _promote_operand(rhs_expr, rhs, result_dtype)
         if (
             lhs_expr is None
             or rhs_expr is None
@@ -3697,7 +3805,7 @@ def _classify_auxiliary_tensor_expr_fast(
         assert isinstance(lhs, torch.fx.Node)
         scalar = _extract_scalar(rhs)
         result_dtype = _node_tensor_dtype(node)
-        lhs_expr = _promote_bool_operand(lhs_expr, lhs, result_dtype)
+        lhs_expr = _promote_operand(lhs_expr, lhs, result_dtype)
         if (
             scalar is None
             or lhs_expr is None
@@ -3718,7 +3826,7 @@ def _classify_auxiliary_tensor_expr_fast(
         assert isinstance(rhs, torch.fx.Node)
         scalar = _extract_scalar(lhs)
         result_dtype = _node_tensor_dtype(node)
-        rhs_expr = _promote_bool_operand(rhs_expr, rhs, result_dtype)
+        rhs_expr = _promote_operand(rhs_expr, rhs, result_dtype)
         if (
             scalar is None
             or rhs_expr is None
@@ -3749,7 +3857,7 @@ def _classify_comparison(
 ) -> _TensorExpr | None:
     """Classify an elementwise comparison of floating auxiliary expressions.
 
-    The result is boolean; the consumer's promotion (``_promote_bool_operand``)
+    The result is boolean; the consumer's promotion (``_promote_operand``)
     turns it back into a floating mask.  Boolean operands of a comparison and
     comparisons of non-floating operands are not modelled.
 
@@ -4068,8 +4176,8 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
     integer/bool/FP8 casts — lowers through :func:`_classify_carrier_dag` and
     :mod:`tcgen05.pointwise_epilogue`. Unsupported aux load shapes (3-D
     collapsed loads, mismatched indices, leading-axis rank-1 ``bias[tile_m]``),
-    index-remapping ops, coordinate-dependent ops, non-floating store
-    destinations, and unsupported dtypes (``float64``/``int64``) return
+    index-remapping ops, coordinate-dependent ops, and unsupported
+    intermediate dtypes (``float64``/``int64``) return
     ``None`` so ``fragment_epilogue`` or the loud-failure backstop handles them.
 
     Intermediate FP16/BF16/FP32 casts remain explicit steps whose rendered value
@@ -4122,18 +4230,17 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
     if not isinstance(chain_input, torch.fx.Node):
         return None
 
-    # Reject non-floating final store destinations (e.g., bare boolean
-    # comparisons or integer outputs), except explicit floating -> torch.bool
-    # terminal casts supported by tcgen05 uint8/bool TMA store staging.
+    if value_dtype is not None and value_dtype not in TCGEN05_STORE_DTYPES:
+        return None
+    # Bool stores stage predicates as 0 or 1 and test floating values
+    # for nonzero, e.g. out[tm, tn] = x <= 0 or x.to(torch.bool).
     if value_dtype is not None and not value_dtype.is_floating_point:
-        chain_src_dtype = _node_tensor_dtype(chain_input)
-        if not (
-            value_dtype is torch.bool
-            and stripped_terminal_cast
-            and chain_src_dtype is not None
-            and chain_src_dtype.is_floating_point
-        ):
+        if value_dtype is not torch.bool and not stripped_terminal_cast:
             return None
+        if stripped_terminal_cast and value_dtype is torch.bool:
+            src = _node_tensor_dtype(chain_input)
+            if src is None or not src.is_floating_point:
+                return None
 
     if inner_outputs_by_graph_id is None:
         if state is None:
@@ -4178,19 +4285,36 @@ def _analyze_tcgen05_unary_epilogue_chain_impl(
         carrier_tile_index_nodes = store_index_nodes
 
     steps: list[_AuxiliaryTensorExprStep] = []
-    # When a trailing float cast converted a bool, integer, or FP8 TensorSSA to
-    # a different floating destination dtype, widen to Float32 first so
-    # ``store_epilogue`` always casts from Float32 to ``target_dtype``.
+    # Convert predicates and FP8 values through Float32 before the
+    # final store, including FP8 converted to a narrow integer.
     chain_input_dtype = _node_tensor_dtype(chain_input)
-    if (
-        stripped_terminal_cast
-        and chain_input_dtype is not None
-        and chain_input_dtype not in _FLOAT_CAST_TYPES
-        and chain_input_dtype is not value_dtype
+    direct_bool = value_dtype is torch.bool and not stripped_terminal_cast
+    # An integer cast to a different integer or to FP64 must not widen
+    # through FP32. int32(16777217).double() must preserve the low bit.
+    if chain_input_dtype is not None and (
+        direct_bool
+        or (
+            stripped_terminal_cast
+            and chain_input_dtype not in _FLOAT_CAST_TYPES
+            and chain_input_dtype is not value_dtype
+            and value_dtype is not None
+            and (
+                (value_dtype.is_floating_point and value_dtype is not torch.float64)
+                or chain_input_dtype is torch.bool
+                or chain_input_dtype.is_floating_point
+            )
+        )
     ):
         widen_step = (
             _BOOL_TO_FLOAT_STEP if chain_input_dtype is torch.bool else _TO_FLOAT32_STEP
         )
+        if value_dtype in FP8_DTYPES and not chain_input_dtype.is_floating_point:
+            # As in dtypes._integer_as_float32_text, keep MLIR from
+            # folding i8 -> f32 -> fp8 into a bit reinterpretation.
+            # The plus zero is exact: int8(49) goes to 48, not 0.5625.
+            widen_step = dataclasses.replace(
+                widen_step, template=f"({widen_step.template} + cutlass.Float32(0.0))"
+            )
         steps.append(
             _AuxiliaryTensorExprStep(
                 expr=_UnaryTensorExpr(

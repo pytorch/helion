@@ -34,6 +34,10 @@ class MatmulFacts:
     b_strides: tuple[int, ...] | None = None
     a_offset: int | None = None
     b_offset: int | None = None
+    # Number of dot updates in each K loop of a proposed fusion.
+    products_per_loop: tuple[int, ...] = ()
+    # The epilogue loads an additional input.
+    epilogue_load: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

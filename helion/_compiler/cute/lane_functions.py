@@ -24,8 +24,8 @@ as the thread's coordinate and passing a view's operand through; eager
 PyTorch places values by their dims.  The two agree when every dim along
 which the value varies follows the tile whose size it has.  An expression
 that moves one tile's index to the other's dim (``lane.index[:, None]``
-expanded over two tiles of 32, KNOWN_GAPS.md
-cute-shape-op-moves-a-tile-dim-to-another-tile) has no value.
+expanded over two tiles of 32) is exchanged between threads
+(``rebound_dims.renamed_tile_dims``) and has no value here.
 
 A Python number or a 0-d tensor operand that does not fit the dtype in
 which eager computes the operation has no value either: eager and the CuTe

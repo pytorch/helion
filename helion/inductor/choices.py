@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -45,7 +46,9 @@ from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Identity
+from torch.utils._sympy.functions import ModularIndexing
 
 from .._compiler.backend import Backend
 from .._compiler.backend_registry import get_backend
@@ -72,6 +75,7 @@ from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
 from .support import dot_layouts
 from .support import factory_names_rdim
+from .support import is_native_matmul
 from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
@@ -1225,6 +1229,283 @@ def project_dot_prologue(
         producer, (frozenset(producer.get_operation_names()), state)
     )
     return score
+
+
+def _index_value(expr: sympy.Basic, loops: dict[object, Any]) -> Any:  # noqa: ANN401
+    """An index of a view (sums, products, a // b and a // b % c) on tensors
+    of loop coordinates."""
+    if isinstance(expr, sympy.Integer):
+        return int(expr)
+    if isinstance(expr, sympy.Symbol):
+        return loops[expr]
+    args = [_index_value(arg, loops) for arg in expr.args]
+    if expr.is_Add:
+        return sum(args)
+    if expr.is_Mul:
+        return math.prod(args)
+    assert isinstance(expr, (FloorDiv, ModularIndexing))
+    quotient = args[0] // args[1]
+    return quotient if isinstance(expr, FloorDiv) else quotient % args[2]
+
+
+def _is_static_view(dep: MemoryDep) -> bool:
+    return (
+        all(isinstance(size, (int, sympy.Integer)) for size in dep.size)
+        and dep.index.free_symbols <= {*dep.var_names}
+        and all(
+            isinstance(function, (FloorDiv, ModularIndexing))
+            for function in dep.index.atoms(sympy.Function)
+        )
+    )
+
+
+def _affine_strides(dep: MemoryDep) -> list[int] | None:
+    strides = [dep.index.coeff(var) for var in dep.var_names]
+    rest = dep.index - sum(  # pyrefly: ignore [unsupported-operation]
+        stride * var for stride, var in zip(strides, dep.var_names, strict=True)
+    )
+    if rest != 0 or not all(stride.is_Integer and stride > 0 for stride in strides):
+        return None
+    return [int(stride) for stride in strides]
+
+
+@functools.lru_cache(maxsize=1024)
+def _writes_from_tile(
+    backend: str,
+    facts: MatmulFacts,
+    rows_on_x: bool,
+    dtype: torch.dtype,
+    product: MemoryDep,
+    path: tuple[tuple[MemoryDep, MemoryDep], ...],
+) -> bool:
+    """Can the backend store acc[y, x] where the nodes of path, each a read
+    of its producer and a write, put that element of the product?"""
+    m, n = facts.m, facts.n
+    assert m is not None and n is not None
+
+    def element(dep: MemoryDep, flat: torch.Tensor) -> torch.Tensor:
+        loops = torch.unravel_index(flat, tuple(map(int, dep.size)))
+        return _index_value(dep.index, dict(zip(dep.var_names, loops, strict=True)))
+
+    def iteration(read: MemoryDep, at: torch.Tensor) -> torch.Tensor:
+        # The loops [20, 1500, 64] of a copy read 64 * h + 1280 * s + d.
+        # Element 1400 is their iteration (h, s, d) = (1, 1, 56).
+        strides = _affine_strides(read)
+        assert strides is not None
+        flat = torch.zeros_like(at)
+        for axis in sorted(range(len(strides)), key=strides.__getitem__, reverse=True):
+            inner = math.prod(map(int, read.size[axis + 1 :]))
+            flat = flat + at // strides[axis] * inner
+            at = at % strides[axis]
+        return flat
+
+    def addresses(*tile: torch.Tensor) -> torch.Tensor:
+        # The dot's loops walk its rows, or its columns where lowering
+        # wrote a @ b as (b.T @ a.T).T.
+        y, x = tile[-2][:, None], tile[-1]
+        flat = x * m + y if rows_on_x else y * n + x
+        if len(tile) == 3:
+            flat = flat + tile[0][:, None, None] * (m * n)
+        at = element(product, flat)
+        for read, write in path:
+            at = element(write, iteration(read, at))
+        return at
+
+    return get_backend(backend).supports_matmul_store(facts, addresses, dtype)
+
+
+def unsupported_dot_view(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Would fusing a view or permute of a product take its tile store?
+
+    A copy q = (x @ w).view(b, s, h, d).transpose(1, 2).contiguous() shares
+    all its data with the product. Fused, the kernel stores
+
+        out0[d * (y % s) + s * d * (x // d) + n * s * (y // s) + x % d] = acc
+
+    CuTe writes it from a tile only if whole store boxes fit in the runs of s
+    rows and d columns. For s = 77 none does. The kernel then computes acc
+    with thread loops. Keep out0[tile_y, tile_x] = acc and copy it in a
+    second kernel, as for a bias that the tile store cannot add there.
+    """
+    dots = [node for node in nodes if is_native_matmul(node)]
+    if not dots:
+        return False
+    names = OrderedSet(node.get_name() for node in nodes)
+    products = OrderedSet(node.get_name() for node in dots)
+    writers = {name: node for node in nodes for name in node.get_buffer_names()}
+
+    def path_from_dot(
+        node: SchedulerNode,
+    ) -> tuple[SchedulerNode, MemoryDep, list[tuple[MemoryDep, MemoryDep]]] | None:
+        (write, *others) = node.read_writes.writes
+        if others or not isinstance(write, MemoryDep) or not _is_static_view(write):
+            return None
+        if is_native_matmul(node):
+            return node, write, []
+        for read in node.read_writes.reads:
+            producer = writers.get(read.name)
+            if (
+                isinstance(read, MemoryDep)
+                and isinstance(producer, SchedulerNode)
+                # A reduction is no copy: y == y.amax() reads one element of
+                # the maximum at every element of the product.
+                and (
+                    is_native_matmul(producer)
+                    or (not producer.is_reduction() and products & producer.ancestors)
+                )
+                and _is_static_view(read)
+                and _affine_strides(read) is not None
+                and (source := path_from_dot(producer)) is not None
+            ):
+                dot, product, path = source
+                return dot, product, [*path, (read, write)]
+        return None
+
+    for node in nodes:
+        if (
+            not isinstance(node, SchedulerNode)
+            or not isinstance(node.node, ComputedBuffer)
+            or node.is_reduction()
+            or node.group[1] != (dots[0].group[1][0], 1)
+            or not products & node.ancestors
+            or all(
+                node.scheduler.can_buffer_be_removed_through_fusion(name, names)
+                for name in node.get_buffer_names()
+            )
+            or (source := path_from_dot(node)) is None
+        ):
+            continue
+        dot, product, path = source
+        sizes, depth = dot.get_ranges()
+        if len(sizes) < 2 or not all(
+            isinstance(size, (int, sympy.Integer)) for size in (*sizes, *depth)
+        ):
+            continue
+        ((rows_on_x, _),) = dot_layouts(dot)
+        *batch, m, n = map(int, sizes)
+        if rows_on_x:
+            m, n = n, m
+        loads = {
+            read.name
+            for sn in nodes
+            if isinstance(sn, SchedulerNode)
+            and not is_native_matmul(sn)
+            and (sn is node or sn.get_name() in node.ancestors)
+            for read in sn.read_writes.reads
+        }
+        assert isinstance(dot.node, ComputedBuffer)
+        assert isinstance(dot.node.data, Reduction)
+        facts = _facts(
+            dot.node.data.src_dtype,
+            dot.node.get_device_or_error(),
+            dot.node.data.dtype,
+            rank=3 if batch else 2,
+            batch=math.prod(batch) if batch else None,
+            m=m,
+            n=n,
+            k=int(sympy_product(depth)),
+            products_per_loop=(len(dots),),
+            epilogue_load=not loads <= writers.keys(),
+        )
+        # The answer does not depend on the names of the buffers.
+        if not _writes_from_tile(
+            config.backend,
+            facts,
+            rows_on_x,
+            node.node.get_dtype(),
+            dataclasses.replace(product, name=""),
+            tuple(
+                (
+                    dataclasses.replace(read, name=""),
+                    dataclasses.replace(write, name=""),
+                )
+                for read, write in path
+            ),
+        ):
+            return True
+    return False
+
+
+def unsupported_stores_beside_dot(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Would fusing a store of other elements take the tile of a product?
+
+    The gradient of a weight [N, K] is g.T @ x. For a batch of one row it is
+    the pointwise g[n] * x[k], as large as the loops [1, N, K] of the layer's
+    own product. Inductor fuses the two:
+
+        for tile_y, tile_x in hl.tile([1, 512]):
+            for tile_r in hl.tile(512):
+                acc = torch.addmm(acc, tmp0, tmp1)
+            out0[tile_y, tile_x] = acc.to(torch.bfloat16)
+            for tile_r in hl.tile(512):
+                out1[tile_y, tile_r, tile_x] = ...
+
+    CuTe stores out0 from the tile of its tcgen05 pipeline, which runs the
+    rest of the body once per thread. No configuration can write out1 there.
+    Beside a product of one row the same holds for h.relu() in x @ w + h,
+    h.relu(): it stores the vector out1[tile_x], not a tile.
+    """
+    dots = [node for node in nodes if is_native_matmul(node)]
+    if not dots:
+        return False
+    numel, k = cast("tuple[sympy.Expr, sympy.Expr]", dots[0].group[1])
+    names = OrderedSet(node.get_name() for node in nodes)
+    products = OrderedSet(node.get_name() for node in dots)
+    operands = {name for dot in dots for name in dot.ancestors}
+    vector = any(shape for _, shape in dot_layouts(dots[0]))
+    tile = beside = epilogue = False
+    for node in nodes:
+        if not isinstance(node, SchedulerNode) or node.get_name() in operands:
+            continue
+        stored = not all(
+            node.scheduler.can_buffer_be_removed_through_fusion(name, names)
+            for name in node.get_buffer_names()
+        )
+        of_product = bool(products & node.ancestors)
+        if is_native_matmul(node):
+            tile |= stored
+        elif node.group[1] == (numel, 1):
+            epilogue = True
+            tile |= stored and of_product
+            beside |= stored and vector and not of_product
+        # pyrefly: ignore [unsupported-operation]
+        elif node.group[1] == (numel * k, 1) and stored:
+            # x @ w, w * 0.9 has out1[tile_r, tile_x] = ... in the loop of
+            # the product (HelionScheduling.generate_node_schedule). Threads
+            # then compute the product too, and may store anything.
+            if not (epilogue or of_product):
+                return False
+            beside = True
+    if not (tile and beside) or not all(
+        isinstance(size, (int, sympy.Integer)) for size in (numel, k)
+    ):
+        return False
+    product = dots[0].node
+    assert isinstance(product, ComputedBuffer) and isinstance(product.data, Reduction)
+    *batch, m, n = map(int, product.get_size())
+    facts = _facts(
+        product.data.src_dtype,
+        product.get_device_or_error(),
+        product.data.dtype,
+        rank=3 if batch else 2,
+        batch=math.prod(batch) if batch else None,
+        m=m,
+        n=n,
+        k=int(k),
+    )
+    if get_backend(config.backend).supports_stores_beside_matmul(facts):
+        return False
+    # Inductor reads a short K whole, up to 1024 elements where every access
+    # is contiguous. tcgen05 does not take that product:
+    #     tmp2 = torch.mm(in0[tile_y, :], in1[:, tile_x])
+    #     out1[tile_y, :, tile_x] = ...
+    contiguous = all(
+        isinstance(dep, MemoryDep) and dep.normalize().is_contiguous()
+        for dep in dots[0].read_writes.reads_and_writes()
+    )
+    return int(k) > (1024 if contiguous else 64) or dot_keeps_k_loop(
+        SIMDKernelFeatures([*dots], numel, k)
+    )
 
 
 def masked_loads(sn: BaseSchedulerNode) -> int:
@@ -2965,7 +3246,9 @@ class HelionChoices(InductorChoices):
         (project_dot_prologue).
         The projected producer may only fuse into its consumer. A terminal
         matrix reduction finishes its group. A full row writes the
-        result directly, a fold uses just its partials."""
+        result directly, a fold uses just its partials.
+        A pointwise reader that stores the product through a view can prevent
+        the backend from keeping the dot (unsupported_dot_view)."""
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
             and HelionChoices.matmul_reduction(group.get_nodes())
@@ -2978,6 +3261,9 @@ class HelionChoices(InductorChoices):
             and (device := node1.get_device()) is not None
             and device.type == "cuda"
         ):
+            nodes = [*node1.get_nodes(), *node2.get_nodes()]
+            if unsupported_dot_view(nodes) or unsupported_stores_beside_dot(nodes):
+                return False
             if projected_operand(node2):
                 return False
             if projected_operand(node1):

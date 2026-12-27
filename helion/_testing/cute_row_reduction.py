@@ -286,3 +286,15 @@ def bmm_xy_partials(
             s = v.sum(0)
             y[z.begin, i.id, j] = s.relu() if post == "relu" else s
     return out, x, y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def scale_by_row_sum(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = x.size()
+    n = w.size(0)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[:, t].T)
+        y = acc.to(x.dtype).float()
+        out[i, :] = (y * y.sum(1)[:, None]).to(x.dtype)

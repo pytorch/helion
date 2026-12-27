@@ -1953,6 +1953,8 @@ class DeviceIR:
         for their loads/stores in the indexing config; those of a reduction dim
         the roller refuses are dropped.
         """
+        from .literal_dims import tile_reductions
+
         env = CompileEnvironment.current()
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_ROLLING_BEGIN, self.host_function, self
@@ -1976,6 +1978,10 @@ class DeviceIR:
         # free range or a tie (``_legacy_loop_graphs``), with the original
         # graphs of their loops.
         retired: dict[int, set[int]] = {}
+        # No loop over such a dim indexes the elements that it reduces.
+        tile_dims = {
+            node.meta["lowering"].block_index for node in tile_reductions(self.graphs)
+        }
         for rdim in rdims:
             graph_to_info: dict[int, RolledReductionInfo] = {}
             allow_loop = False
@@ -1983,7 +1989,7 @@ class DeviceIR:
             # Check if any graph contains matmul, fixed indexing or dev_prts
             # stacking with rdim, or uses rdim along a non-tile (hl.arange)
             # axis that cannot be sliced inside the reduction loop.
-            can_roll_graphs = not any(
+            can_roll_graphs = rdim.block_id not in tile_dims and not any(
                 ReductionRoller(
                     self, rdim, {}, allow_unbound_alias_facts=True
                 ).cannot_roll_graph(graph_info.graph)

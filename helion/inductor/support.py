@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import functools
 from typing import TYPE_CHECKING
+from typing import TypeGuard
+from typing import cast
 import weakref
 
 import sympy
@@ -52,6 +54,19 @@ def storage_range(buffer: IRNode) -> tuple[sympy.Expr, sympy.Expr]:
 
 def python_wrapper() -> bool:
     return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
+
+
+def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
+    """Whether `node` is one native matmul. A group can also start with a
+    template: in add_kernel(x, y).relu(), where the program calls a
+    @helion.kernel, nodes[0].node is a HelionTemplateBuffer, for which
+    SchedulerNode.is_native_matmul() raises
+        AssertionError: type(self.node)=<class '...HelionTemplateBuffer'>"""
+    return (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ComputedBuffer)
+        and node.is_native_matmul()
+    )
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.
@@ -252,13 +267,9 @@ def dot_layouts(
     """
     layouts: OrderedSet[tuple[bool, tuple[sympy.Expr, ...]]] = OrderedSet()
     for snode in node.get_nodes():
-        if not (
-            isinstance(snode, SchedulerNode)
-            and isinstance(snode.node, ComputedBuffer)
-            and snode.is_native_matmul()
-        ):
+        if not is_native_matmul(snode):
             continue
-        size = snode.node.get_size()
+        size = cast("ComputedBuffer", snode.node).get_size()
         if 1 in size[-2:]:
             shape = size[1:] if len(size) == 3 and size[0] == 1 else size
             layouts.add((False, tuple(shape)))
@@ -267,7 +278,7 @@ def dot_layouts(
         pointwise = list(body.var_ranges)[: len(snode._sizes[0])]
         (store,) = body.memory_usage[MemoryUsageType.STORE_REDUCTION]
         index = body.indexing_exprs[store.index_name]
-        row_stride = snode.node.get_layout().stride[-2]
+        row_stride = cast("ComputedBuffer", snode.node).get_layout().stride[-2]
         rows_on_x = len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride
         layouts.add((rows_on_x, ()))
     return layouts

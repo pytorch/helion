@@ -41,9 +41,11 @@ from ....language._gelu_tanh_approx import _gelu_erf
 from ....language._gelu_tanh_approx import _gelu_tanh_approx
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import _symint_expr
+from ...host_function import HostFunction
 from ...inductor_lowering import FakeGraphLowering
 from ...inductor_lowering import PointwiseLowering
 from ...inductor_lowering import rounds_its_quotient
+from ...rebound_dims import node_may_rebind_block_ids
 from ..gelu_tanh_approx import gelu_erf_cute_template
 from ..gelu_tanh_approx import gelu_tanh_cute_template
 from ..math_templates import SIGMOID_TEMPLATE
@@ -69,6 +71,11 @@ _TENSORSSA_DTYPE_STR: dict[torch.dtype, str] = {
     torch.int8: "cutlass.Int8",
     torch.uint8: "cutlass.Uint8",
 }
+
+# An operand may also be int64, as the padding mask of
+# ``(x @ w) * mask[:, None]`` is. It converts to a floating type or to bool, or
+# compares with a constant (``mask == 0``); no result is int64.
+_OPERAND_DTYPES = frozenset({*_TENSORSSA_DTYPE_STR, torch.int64})
 
 _FLOAT_COMPUTE_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
 _LOW_PRECISION_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16})
@@ -165,6 +172,18 @@ def _is_negative_zero(value: object) -> bool:
     return isinstance(value, float) and value == 0.0 and math.copysign(1.0, value) < 0.0
 
 
+def narrow_integer_cast(expr: str, dtype: torch.dtype, *, tensor: bool) -> str:
+    # Float -> i8 is out of range for 128.0. Truncate the integer word
+    # instead so the result wraps to -128, including in an intermediate
+    # acc.to(int8).float(). PyTorch converts floats to bytes through Int64
+    # (e.g. 2**32 + 512 is in range), and to signed narrow ints through Int32.
+    word = "cutlass.Int32" if dtype.is_signed else "cutlass.Int64"
+    target = _TENSORSSA_DTYPE_STR[dtype]
+    if tensor:
+        return f"({expr}).to({word}).to({target})"
+    return f"{target}({word}({expr}))"
+
+
 def _wrap_int(value: int, dtype: torch.dtype) -> int:
     if dtype == torch.uint8:
         return value & 0xFF
@@ -185,6 +204,8 @@ def _format_const(value: float | bool, dtype: torch.dtype) -> str:
         return "True" if bool(value) else "False"
     if dtype in _INT_DTYPES:
         return f"{_TENSORSSA_DTYPE_STR[dtype]}({_wrap_int(int(value), dtype)})"
+    if dtype == torch.int64:
+        return f"cutlass.Int64({int(value)})"
     if dtype in _FLOAT_COMPUTE_DTYPES or dtype in _FP8_DTYPES:
         fval = float(value)
         if _is_negative_zero(fval):
@@ -320,11 +341,8 @@ class _TensorSSAOpsHandler(DefaultHandler):
         if dtype in (torch.uint8, torch.int8, torch.int16) and (
             val.dtype.is_floating_point
         ):
-            # CuTeDSL scalar float -> narrow-int conversions route through Int32.
             return _Val(
-                f"{_TENSORSSA_DTYPE_STR[dtype]}(cutlass.Int32({val.expr}))",
-                dtype,
-                False,
+                narrow_integer_cast(val.expr, dtype, tensor=False), dtype, False
             )
         return _Val(f"{_TENSORSSA_DTYPE_STR[dtype]}({val.expr})", dtype, False)
 
@@ -340,7 +358,7 @@ class _TensorSSAOpsHandler(DefaultHandler):
             if val.dtype.is_floating_point:
                 vf = self._ensure_float32(val)
                 return self._bind(f"(({vf.expr}) != 0.0)", torch.bool, True)
-            if val.dtype in _INT_DTYPES:
+            if val.dtype in (*_INT_DTYPES, torch.int64):
                 return self._bind(
                     f"(({val.expr}) != {_format_const(0, val.dtype)})",
                     torch.bool,
@@ -351,13 +369,23 @@ class _TensorSSAOpsHandler(DefaultHandler):
             )
         self.uses_tensor_only_ops = True
         src = val.expr
-        if val.dtype in (torch.bool, *_INT_DTYPES) and dtype in (
+        if val.dtype.is_floating_point and dtype in (
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+        ):
+            return self._bind(narrow_integer_cast(src, dtype, tensor=True), dtype, True)
+        if val.dtype in (torch.bool, *_INT_DTYPES, torch.int64) and dtype in (
             _LOW_PRECISION_FLOAT_DTYPES | _FP8_DTYPES
         ):
             # Route bool/int -> 16-bit/FP8 through Float32 to avoid unsupported
             # direct narrow-int/bool -> half/FP8 vector conversions in MLIR.
-            f32 = self._bind(f"({src}).to(cutlass.Float32)", torch.float32, True)
-            src = f32.expr
+            wide = f"({src}).to(cutlass.Float32)"
+            if dtype in _FP8_DTYPES:
+                # As in dtypes._integer_as_float32_text: MLIR folds i8 -> f32
+                # -> fp8 into a reinterpretation of the bits.
+                wide = f"({wide} + cutlass.Float32(0.0))"
+            src = self._bind(wide, torch.float32, True).expr
         return self._bind(f"({src}).to({_TENSORSSA_DTYPE_STR[dtype]})", dtype, True)
 
     def _to_dtype_val(self, val: _Val, dtype: torch.dtype) -> _Val:
@@ -444,7 +472,7 @@ class _TensorSSAOpsHandler(DefaultHandler):
             and abs(value) <= 32767
         ):
             dtype = torch.int32
-        if dtype not in _TENSORSSA_DTYPE_STR:
+        if dtype not in _OPERAND_DTYPES:
             raise _UnsupportedPointwiseOp(f"unsupported constant dtype {dtype}")
         return _Val(_format_const(value, dtype), dtype, False, value)
 
@@ -497,6 +525,11 @@ class _TensorSSAOpsHandler(DefaultHandler):
             and not val.dtype.is_floating_point
         ):
             dtype = torch.int32
+        if dtype == torch.int64 and val.dtype in _OPERAND_DTYPES:
+            if val.dtype == torch.bool or val.dtype in _INT_DTYPES:
+                return self._to_dtype_val(val, torch.int32)
+            if val.dtype == torch.int64:
+                return val
         if dtype not in _TENSORSSA_DTYPE_STR:
             raise _UnsupportedPointwiseOp(f"unsupported cast target {dtype}")
         if dtype in _LOW_PRECISION_FLOAT_DTYPES and val.is_tensor:
@@ -876,7 +909,31 @@ class _TensorSSAOpsHandler(DefaultHandler):
         return self._bind(f"cute.where({vc_t.expr}, {va.expr}, {vb.expr})", dt, True)
 
     def _compare(self, a: object, b: object, op: str) -> _Val:
-        va, vb, dt = self._coerce_arithmetic_pair(_unwrap_val(a), _unwrap_val(b))
+        operands = _unwrap_val(a), _unwrap_val(b)
+        if any(v.dtype == torch.int64 and v.const is None for v in operands):
+            exprs = []
+            for v in operands:
+                if v.dtype == torch.int64:
+                    exprs.append(v.expr)
+                elif isinstance(v.const, int):
+                    exprs.append(_format_const(v.const, torch.int64))
+                else:
+                    raise _UnsupportedPointwiseOp(f"unsupported int64 {op} {v.dtype}")
+            return self._bind(
+                f"(({exprs[0]}) {op} ({exprs[1]}))",
+                torch.bool,
+                any(v.is_tensor for v in operands),
+            )
+        va, vb, dt = self._coerce_arithmetic_pair(
+            *(
+                _Val(_format_const(v.const, torch.int32), torch.int32, False, v.const)
+                if v.dtype == torch.int64
+                and isinstance(v.const, int)
+                and _wrap_int(v.const, torch.int32) == v.const
+                else v
+                for v in operands
+            )
+        )
         is_tensor = va.is_tensor or vb.is_tensor
         if dt == torch.bool and op in ("<", "<=", ">", ">="):
             # CuTe ``Boolean`` is signed 1-bit (True == -1), so ``cmpi``
@@ -1016,15 +1073,25 @@ def lower_pointwise_to_tensorssa(
     if not isinstance(val, torch.Tensor):
         return None
     result_dtype = val.dtype
-    if result_dtype is torch.int64 and narrow_bounded_int64:
+    if result_dtype is torch.int64 and (
+        narrow_bounded_int64
+        # mask == 0 of a boolean mask compares mask.to(torch.int64). Every
+        # value of a narrower type fits 32 bits.
+        or (
+            node.target is torch.ops.prims.convert_element_type.default
+            and all(
+                spec.actual_dtype == torch.bool or spec.actual_dtype in _INT_DTYPES
+                for spec in input_specs
+            )
+        )
+    ):
         result_dtype = torch.int32
     if result_dtype not in _TENSORSSA_DTYPE_STR:
         return None
     if len(input_specs) != len(lowering.input_names):
         return None
     if any(
-        spec.fx_dtype not in _TENSORSSA_DTYPE_STR
-        or spec.actual_dtype not in _TENSORSSA_DTYPE_STR
+        spec.fx_dtype not in _OPERAND_DTYPES or spec.actual_dtype not in _OPERAND_DTYPES
         for spec in input_specs
     ):
         return None
@@ -1137,16 +1204,12 @@ def lower_where_to_tensorssa(
         raw = f"{{arg{spec.operand_index}}}"
         if spec.actual_dtype == target_dt:
             return raw
-        if spec.is_tensor:
-            if target_dt in (torch.uint8, torch.int8, torch.int16) and (
-                spec.actual_dtype.is_floating_point
-            ):
-                return f"({raw}).to(cutlass.Int32).to({t_name})"
-            return f"({raw}).to({t_name})"
         if target_dt in (torch.uint8, torch.int8, torch.int16) and (
             spec.actual_dtype.is_floating_point
         ):
-            return f"{t_name}(cutlass.Int32({raw}))"
+            return narrow_integer_cast(raw, target_dt, tensor=spec.is_tensor)
+        if spec.is_tensor:
+            return f"({raw}).to({t_name})"
         return f"{t_name}({raw})"
 
     c_expr = _arg_expr(c_spec, torch.bool)
@@ -1543,6 +1606,14 @@ def lower_fx_dag_to_tensorssa(
             specs[node] = aliased_spec
             return aliased_spec
         if node in visiting or node.op != "call_function":
+            return None
+        # Views below pass their input through and keep one value per row or
+        # per column. With 128 x 128 tiles,
+        #   acc - torch.sum(acc, 1)[None, :]
+        # subtracts the sum of row c from column c. This would subtract row
+        # r's own sum from every column, as for [:, None]. Facts recorded
+        # at bind come from outside the host function; codegen asks again.
+        if HostFunction.has_current() and node_may_rebind_block_ids(env, node):
             return None
         visiting.add(node)
         try:

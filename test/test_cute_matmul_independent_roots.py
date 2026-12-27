@@ -23,6 +23,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_sibling_roots import BATCHED_PRODUCTS
 from helion._testing.cute_sibling_roots import ROW_MAXIMA_CONFIG
 from helion._testing.cute_sibling_roots import row_maxima_beside_a_matmul
 from helion._testing.cute_sibling_roots import two_transposed_gemm_roots
@@ -503,3 +504,26 @@ def test_control_flow_graph_queries_skip_incomplete_calls() -> None:
         (_tracing_ops._if, (True, "not_graph_id", 2, [], [])),
     ):
         assert control_flow_child_graph_ids(graph.call_function(target, args)) == ()
+
+
+@skipIfRefEager("tests the generated kernel")
+@skipIfNotCUDA()
+@pytest.mark.parametrize("case", BATCHED_PRODUCTS)
+def test_a_batched_product_outside_its_own_launch_finishes(case: str) -> None:
+    # The kernels hung in a launch without the warps of the tcgen05 pipeline.
+    fn, settings, _ = BATCHED_PRODUCTS[case]
+    kernel = helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        config=helion.Config(**settings) if settings else None,
+    )
+    a = torch.randint(-3, 4, (4, 512, 256), device=DEVICE).to(torch.bfloat16)
+    b = torch.randint(-3, 4, (4, 256, 512), device=DEVICE).to(torch.bfloat16)
+    out = torch.empty(4, 512, 512, device=DEVICE)
+    x = torch.arange(4096.0, device=DEVICE)
+    kernel(a, b, out, x, 1)
+    assert torch.equal(out, torch.bmm(a.float(), b.float()))
+    doubled = torch.arange(4096.0, device=DEVICE) * (2 if "loop" in case else 1)
+    assert torch.equal(x, doubled)

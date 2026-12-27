@@ -4772,66 +4772,6 @@ these labelled lines.
   element. The first kernel, the loop-carried one and the block of 1
   are pinned by none.
 
-## cute-shape-op-moves-a-tile-dim-to-another-tile
-
-- Area: CuTe backend: the lowering of `expand`
-  (`aten_lowering.codegen_expand_cute`, which returns its operand's
-  per-thread value) and of `reshape` and `view`
-  (`cute_reshape.codegen_cute_reshape`) in a root of two tiles of the
-  same literal block size, and whatever reads their result: a store, a
-  pointwise op, a gather from the registers of a warp
-  (`warp_gather.can_gather_warp_registers` checks through
-  `lane_functions.LaneGrid` that each dim of its index follows its own
-  tile, and so of the subscript of a store at a row or column that the
-  lane chooses, but not the dims of its source or of the stored value).
-- What is wrong: with both block sizes literal, tracing accepts a shape
-  op that puts a dim of one tile where the other tile's dim stands
-  (`[u0, 1]` expanded to `[u1, u0]`, `[u0]` reshaped to `[u1, 1]`). The
-  CuTe code keeps the operand's per-thread value, which follows the
-  first tile's thread coordinate, and the result's dim is read as the
-  second tile's:
-
-  ```python
-  for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
-      t = x[row, lane]
-      out[row, lane] = lane.index[:, None].expand_as(t) + t * 0
-  ```
-
-  Eager stores `lane.index[r]` at `[r, c]`; the CuTe code stores the
-  lane's coordinate `indices_0` there, so only the diagonal is right.
-  Rendered on CPU on origin/main (c6ac8d2f4) with a [32, 32] Int32
-  input: the same `indices_0` for
-  `torch.broadcast_to(lane.index[:, None], (row.block_size,
-  lane.block_size))`, `lane.index.reshape(row.block_size, 1)` and
-  `lane.index.view(row.block_size, 1)`, and the row's coordinate
-  `indices_1` for the row's index moved to the lane's dim,
-  `row.index[None, :].expand_as(t)`. Triton renders the first kernel and
-  the reshape with the lane's index along dim 0 (`indices_0[:, None]`
-  broadcast to `[_BLOCK_SIZE_1, _BLOCK_SIZE_0]`, `tl.reshape(indices_0,
-  [_BLOCK_SIZE_1, 1])`), which is right. With the row block size taken
-  from the config, tracing refuses the first kernel ("expand: attempting
-  to expand a dimension of length u0 -> u1!"). Nothing ran on a GPU.
-
-  A gather from the registers of a warp reads such a value as a store
-  does: `torch.gather(lane.index[:, None].expand_as(t) + t * 0, 1, ix)`,
-  `ix` the lane index xor 13, renders a shuffle of `indices_0` where
-  eager gathers the row's value. Before that gather the scalar lowering
-  refused every computed source ("torch.gather input").
-- Since: on `main` when this entry was added.
-- Why deferred: these lowerings do not know which tile each dim of
-  their result stands for: `expand` passes its operand through, and the
-  reshape keeps the coordinate of the operand's tile. A fix compares the
-  tile of every dim of more than one element before and after each
-  shape op, and moves the value between threads, as the exchange of a
-  pointwise operand at another block's position does
-  (`cute_reshape.codegen_cute_rebound_exchange`), or refuses; or tracing
-  refuses the shape, which Triton lowers right today. Either changes
-  kernels that compile today in lowerings of their own, among them right
-  ones whose value does not vary along the moved dim (a fill expanded
-  across both tiles), so it needs these shape ops compared over the
-  suite before and after, with device runs.
-- Pinned by: none.
-
 ## one-tiles-index-tensor-at-two-dims-indexes-by-block
 
 - Area: compiled kernels and reference mode: a subscript that holds one
@@ -11306,9 +11246,9 @@ these labelled lines.
   refuse the kernel: "a batched contraction that loads or stores a batch
   at a scalar of its batch tile other than the tile's begin". Refused so
   are the store at the tile's end into an output of a batch more, of a
-  plain value and of a compared one and beside a loop of its own, and the
-  operands or the store at the end of a tile over a root from batch 1
-  that runs its contraction under `if batch.end < batches:`.
+  plain value and of a compared one, and the operands or the store at the
+  end of a tile over a root from batch 1 that runs its contraction under
+  `if batch.end < batches:`.
   The second loads one entry of a table at a scalar of the batch tile
   under the stored value, `(acc * scale[batch.end]).to(out.dtype)`, at
   the tile's begin as at its end. At the tile's begin the epilogue takes
@@ -11349,7 +11289,11 @@ these labelled lines.
   wider tile (the config's width under a config of two batches,
   `block_size=[2, None, None]`, an argument bound with 4) no plan is
   asked, and a kernel of the first and of the third kind renders the
-  generic lowering, as on `main`. On a target with warp MMA alone, with
+  generic lowering, as on `main`. No plan is asked either where the launch
+  lacks a warp for each role of the tcgen05 pipeline: over a tile that an
+  argument bound with 1 sizes, and beside another loop of the kernel. A
+  kernel of the first kind renders the generic lowering there. On a target
+  with warp MMA alone, with
   the universal MMA alone and without tensor cores a kernel of the first,
   the third and the fourth kind is no candidate of the search, and its
   default config renders the generic lowering, as on `main`. The bind of
@@ -11406,116 +11350,6 @@ these labelled lines.
   (the third) and
   `test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin` (the
   fourth).
-
-## cute-gemm-scaled-by-a-tile-scalar-default-refused
-
-- Area: the CuTe tcgen05 pipeline (the contraction's matcher in
-  `helion/_compiler/cute/cute_mma.py`, the store's code generation in
-  `helion/_compiler/cute/memory_ops.py` and
-  `helion/_compiler/cute/tcgen05/store_epilogue.py`), on a target with
-  tcgen05: a plain GEMM whose stored value is scaled by one entry of a
-  table at a scalar of a tile, or whose value is stored into one plane of
-  an output of rank 3.
-- What is wrong: the kernel
-
-      for tile_m, tile_n in hl.tile([m, n]):
-          acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-          for tile_k in hl.tile(k):
-              acc = torch.addmm(acc, a[tile_m, tile_k], w[tile_k, tile_n])
-          out[tile_m, tile_n] = (acc * scale[tile_m.begin]).to(out.dtype)
-
-  is a candidate of the tcgen05 search, and its default config is refused
-  where the store is generated ("tcgen05 MMA path does not yet emit
-  per-block-id indices and masks for non-whitelisted fused epilogues that
-  follow the MMA"). So the kernel does not compile under its own default
-  (`autotune_effort="none"`), though the generic lowering compiles it.
-  Bound without a device for a B200 and a GB300 (BF16 operands of
-  512 x 256 and 256 x 512, a table of 512 entries): the default config
-  (block sizes [256, 256, 64], `pid_type="persistent_interleaved"`) and
-  the 12 seeds of the search are refused with that text, and so are the
-  block sizes [16, 16, 16], [64, 64, 64] and [128, 128, 64] under a flat
-  and under the default `pid_type`. `Config(block_sizes=[256, 256, 64],
-  pid_type="flat")` and the block sizes [512, 512, 256] render the generic
-  lowering: a tile above the pipeline's one-CTA tile under a flat
-  `pid_type` is not the pipeline's. The refusal has its own error; no
-  config computes a wrong result.
-  A second kernel has the same cause, a plain GEMM that stores its value
-  into one plane of an output of rank 3, the plane a number or a scalar of
-  the M tile (`out[0, tile_m, tile_n] = acc.to(out.dtype)`, or the same at
-  `out[tile_m.end, tile_m, tile_n]`). The store's subscripts are not the
-  contraction's tiles, so the contraction has no store analysis, and the
-  kernel is a candidate all the same. Bound without a device for a B200
-  (BF16 operands of 256 x 256, an output of 257 x 256 x 256; the plane 0
-  and the tile's end), its default config (the same block sizes and
-  `pid_type`) and the 6 seeds of its search are refused at another place
-  of the store's code generation ("tcgen05 matmul store requires the
-  exact zero-offset output tile axes"). Of seven block sizes from
-  [16, 16, 16] to [256, 256, 64], each alone and under each of the four
-  values of `pid_type`, the five configs with [256, 256, 64] render the
-  generic lowering, which stores at the subscript that the source names,
-  and the other thirty are refused with that text.
-- Since: on `main` at `a157afaba` when the entry was added.
-- Why deferred: the candidate question and the default take the kernel
-  for the pipeline's, and the code generation that the default selects
-  refuses it. For the first kernel the fragment epilogue's extraction
-  refuses the region; for both the store analysis of the contraction
-  (`_analyze_mma_output_stores`) is None, and the kernel is a candidate
-  all the same, because the matcher asks for a store analysis of batched
-  and of doubly transposed contractions alone
-  (`needs_output_store_analysis` in `analyze_cute_mma_node`). A fix alters
-  the generated code and the launches of programs that work today, in
-  the plain contraction's candidate question, which the change that
-  found the defect leaves alone, and judging it takes a device.
-  For the first kernel a fix has to ask a store analysis of every plain
-  contraction, and the analysis is None today for kernels that the
-  pipeline renders as well: a GEMM stored into every second column of a
-  wider output (`out[:, ::2]`, neither trailing stride 1) has none, and
-  its default config and 5 seeds render a text with tcgen05 instructions.
-  Telling the two apart takes a census over every GEMM kernel of the test
-  lanes and of the benchmarks, with their defaults and seeds.
-  For the second kernel the fix is a check of the store in
-  `analyze_cute_mma_node`: a contraction without a batch axis whose value
-  is stored into an output of rank 3 at an integer or a scalar, its M
-  tile and its N tile is no candidate, as the kernel's doubly transposed
-  twin is none today. The check asks no second answer of the store
-  analysis and takes no view store. Tried in a tree that was not
-  committed (BF16 operands of 256 x 256; the planes 0 and 7 and the
-  tile's end), it takes these kernels alone of ten that were bound (the
-  others: the first kernel, a plain GEMM, the GEMM into `out[:, ::2]`,
-  and `colliding_mm`, `skewed_mm`, `head_split_mm` and
-  `fanout_head_split_mm` of `helion/_testing/cute_radix_store.py`), and
-  it changes what the kernel's configs render.
-  The five configs that work today, those that render the generic
-  lowering, `Config(block_sizes=[256, 256, 64], pid_type="flat")` among
-  them, lose `cute.arch.griddepcontrol_wait()`,
-  `cute.arch.griddepcontrol_launch_dependents()` and
-  `_helion_cute_use_pdl = True`: they do not name `cute_pdl`, whose
-  default is on while the kernel is a tcgen05 candidate and off once it
-  is none.
-  For the plane at the tile's end, the configs of the collective MMA
-  family that the kernel's search then starts from render today as well,
-  when a config names them, and the 184 of those 236 that name an M block
-  of 32 or 64 render an M block of 128 today, the least that the
-  candidate's M block takes, and the block that they name under the
-  check.
-  For the plane at a number the default config becomes the MMA DAG's
-  tcgen05 text (`cute_mma_dag='tcgen05'`, block sizes [128, 128, 128],
-  TMA loads and a staged store), which no config of the kernel can name
-  today ("cute_mma_dag is available only for matched warp-MMA state
-  recurrence kernels"), so that no device has run it for this kernel.
-  For the plane at the tile's end the default becomes the generic
-  lowering at [16, 16, 16].
-  Every text of the default and the seeds under the check, read on a
-  CPU, addresses the plane that the source names; the launches without
-  PDL and the results of the tensor-core texts are a device's to judge.
-- Pinned by: `test/test_cute_gemm_scaled_by_a_tile_scalar.py`,
-  `test_a_gemm_scaled_by_a_tile_scalar_is_refused_under_its_default_pin`
-  (the candidate, the default and the seeds refused, the config that
-  renders the generic lowering) and, for the second kernel,
-  `test_a_gemm_stored_into_one_plane_is_refused_under_its_default_pin`
-  (no store analysis, the candidate, the default and the first seed
-  refused, the config that renders the generic lowering and its store at
-  the plane that the source names).
 
 ## cute-gather-rereads-loaded-tiles
 
@@ -18586,4 +18420,58 @@ these labelled lines.
   a search: `tcgen05_grouped_d_shift` stores through a descriptor that
   spans memory outside the output (`grouped_d_shift.py`), and only the
   user's overrides may turn it on.
+- Pinned by: none.
+
+## cute-ptxas-lost-quotient
+
+- Area: the CuTe backend on GB300 (sm_103a) with ptxas 13.4.59, which
+  nvidia-cutlass-dsl 4.8.1 embeds, at -O2 and -O3 (its default). Seen at a
+  searched config of an elementwise kernel that runs 32 lanes per thread
+  without a loop and splits a flat index into `i // 385` and `i % 385`.
+- What is wrong: some lanes store to a wrong column. The PTX is right. This
+  kernel, with `static_shapes=True`,
+
+      for m, n in hl.tile([385, 511]):
+          value = x[m, n].to(torch.float32)
+          largest = torch.maximum(value, y[n, m].T)
+          out0[m, n] = largest
+          out1[m, n] = largest > 0
+          out2[m, n] = (-value).to(torch.int32).to(torch.uint8)
+
+  has a column-major float64 x, a row-major float32 y, and row-major outputs
+  of float32, bool and uint8. At `block_sizes=[128, 256]`,
+  `num_threads=[4, 256]`, `loop_orders=[[1, 0]]`, `flatten_loops=[True]`,
+  `cute_vector_widths=[16, 16]`, `cute_lane_unroll=16`,
+  `cute_proven_bounds=True` and `cute_fmnmx_extrema=True`, about 24,700
+  elements of out0, 16,500 of out1 and 24,700 of out2 are wrong, of 196,735
+  each, on `main` at 2cf43d4d7. So it is in three fresh processes with three
+  launches each, at ptxas's default level, at -O3 and at -O2
+  (`cute_ptxas_opt_level`). At -O1 and -O0 every launch is right.
+
+  In four of the 32 lanes ptxas computes the column again before the store,
+  but without its multiplication, and shifts the remainder instead:
+
+      // PTX, i = 32 * thread + lane
+      mul.hi.u32 %r156, %r155, 1427937179
+      shr.u32    %r39, %r156, 7            // n = i // 385
+      mul.lo.s32 %r157, %r39, 385
+      sub.s32    %r38, %r155, %r157        // m = i % 385
+
+      // -O3
+      IMAD.HI.U32 R14, R15, 0x551c979b, RZ
+      SHF.R.U32.HI R14, RZ, 0x7, R14       // i // 385
+      IMAD R14, R14, -0x181, R15           // m
+      SHF.R.U32.HI R16, RZ, 0x7, R14       // m >> 7, stored as n
+
+  This is another event than in `cute-ptxas-lost-spill`, where a value that
+  was loaded back from the stack is overwritten. These kernels spill, too.
+  Whether both have one cause in ptxas is not known.
+- Since: on `main` when the entry was added; seen at ebd2f0080 as well. The
+  default config is right. A search drops the config, because its accuracy
+  check compares the outputs with those of the default config, unless the
+  outputs that the caller passes in already hold the right values. A config
+  that somebody names is not checked.
+- Why deferred: the defect is in ptxas. -O1 is right here, but it changes the
+  code and the timing of every CuTe kernel. A form of `//` and `%` that keeps
+  ptxas from computing the quotient again has not been tried.
 - Pinned by: none.

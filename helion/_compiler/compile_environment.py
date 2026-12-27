@@ -2530,6 +2530,15 @@ class CompileEnvironment:
             (origin, origin in self._fresh_allocation_storages) for origin in origins
         )
 
+    def tensor_storage_origins(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.UntypedStorage, ...]:
+        """The traced storages that ``tensor`` may have: several where a host
+        branch chose the tensor. Unlike ``tensor_storage_provenance`` they
+        survive an opaque host call, which could rebind any of them."""
+        storage = tensor.untyped_storage()
+        return self._joined_tensor_storage_origins.get(storage, (storage,))
+
     def fresh_allocation_is_disjoint_from_input(
         self, allocation: torch.Tensor, tensor: torch.Tensor
     ) -> bool:

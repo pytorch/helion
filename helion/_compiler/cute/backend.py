@@ -448,6 +448,31 @@ def _reject_dropped_root_threads(
         )
 
 
+def _reject_launch_unfit_for_matmul_sums(
+    sums: Sequence[tuple[int, int]], dims: Sequence[int], *, shared: bool
+) -> None:
+    """Refuse a launch without the threads that share a product's sum.
+
+    With eight threads for K, the scalar dot emits
+
+        k = tile_k + thread_idx()[0] * 32 + lane
+        dot_acc = dot_acc + a[k] * b[k]
+        acc = base + warp_reduction_sum(dot_acc, threads_in_group=8)
+
+    Under a launch of (4, 64, 1) two rows of four threads add the same half of
+    the products. Under a wider launch, which loops can share, other groups
+    add products of the next tile and store them to the same element.
+    """
+    for axis, threads in sums:
+        launched = dims[axis] if axis < len(dims) else 1
+        if launched < threads or (shared and launched != threads):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"{threads} threads on axis {axis} share the sum of a product "
+                f"but the launch {tuple(dims)} runs {launched} there",
+            )
+
+
 def _reject_launch_unfit_for_shared_reductions(
     statements: Sequence[ast.AST], dims: Sequence[int]
 ) -> None:
@@ -2878,11 +2903,20 @@ class CuteBackend(Backend):
         return completed_matmul_sum_input(ctx, node)
 
     def reduction_active_block_id(
-        self, state: CodegenState, node: torch.fx.Node, size: object
+        self, state: CodegenState, node: torch.fx.Node, dim: int, size: object
     ) -> int | None:
+        from ..compile_environment import CompileEnvironment
+        from ..inductor_lowering import ReductionLowering
         from .active_blocks import match_active_reduction_block_id
+        from .literal_dims import reduced_tile_block
 
-        return match_active_reduction_block_id(state, node, size)
+        lowering = node.meta["lowering"]
+        assert isinstance(lowering, ReductionLowering)
+        block_id = reduced_tile_block(node, dim)
+        block = CompileEnvironment.current().block_sizes[lowering.block_index]
+        if block_id is None and not block.reduction:
+            block_id = match_active_reduction_block_id(state, node, size)
+        return block_id
 
     def handler_op_overrides(self) -> HandlerOpOverrides:
         from .handler_ops import CuteHandlerOpOverrides
@@ -2965,8 +2999,10 @@ class CuteBackend(Backend):
         # Local imports: at module level, cute.repeated_block_ids ->
         # completed_matmul_sum -> device_ir -> ``from helion import Config``
         # fails while helion/__init__ is still importing.
+        from ..compile_environment import CompileEnvironment
         from ..inductor_lowering import PointwiseLowering
         from ..rebound_dims import REBOUND_CHECK_TARGETS
+        from ..rebound_dims import renamed_tile_dims
         from .cute_reshape import check_pointwise_rebound_block_ids
         from .repeated_block_ids import check_repeated_block_ids
         from .view_subtile import check_view_coord_consumers
@@ -2976,6 +3012,9 @@ class CuteBackend(Backend):
         if (
             isinstance(node.meta["lowering"], PointwiseLowering)
             or node.target in REBOUND_CHECK_TARGETS
+            or renamed_tile_dims(
+                CompileEnvironment.current(), node, cg.device_function.config
+            )
         ):
             return check_pointwise_rebound_block_ids(cg, node, operand_env=operand_env)
         return {}
@@ -4771,6 +4810,23 @@ class CuteBackend(Backend):
         from .inductor_plan import matmul_plan
 
         return matmul_plan(facts)
+
+    def supports_matmul_store(
+        self,
+        facts: MatmulFacts,
+        addresses: Callable[..., torch.Tensor],
+        output_dtype: torch.dtype,
+    ) -> bool:
+        from .inductor_plan import supports_matmul_store
+
+        return supports_matmul_store(facts, addresses, output_dtype)
+
+    def supports_stores_beside_matmul(self, facts: MatmulFacts) -> bool:
+        from .inductor_plan import takes_tcgen05
+
+        # That pipeline runs the body around the product once per thread.
+        # The SIMT lowerings loop over the elements of every other store.
+        return not takes_tcgen05(facts, small_n=True)
 
     def inductor_rules_key(self) -> str:
         from .inductor_plan import rules_key
@@ -7228,12 +7284,19 @@ class CuteBackend(Backend):
             and not kernel_has_mma
         ):
             _reject_multi_root_reduction_surplus(device_function, dims)
-        if (
-            tcgen05_compact_dims is None
-            and not specialized_root_tcgen05
-            and not kernel_has_mma
-        ):
+        if tcgen05_compact_dims is None and not specialized_root_tcgen05:
+            # This holds beside a cute.gemm, too. The loops of a kernel share
+            # one launch. With num_threads=[2, 64, 1, 4, 32, 1] a product on
+            # the MMA launched block=(2, 64, 1). The next loop reads 32 threads
+            # on axis 0,
+            #     indices_4 = tile_offset_4 + thread_idx()[0]
+            # and left 30 of every 32 columns of its output unwritten.
             _reject_dropped_root_threads(dims, root_read_axes)
+            _reject_launch_unfit_for_matmul_sums(
+                device_function.cute_state.lanes.matmul_sum_threads,
+                dims,
+                shared=len(device_ir.grid_block_ids) > 1,
+            )
         if tcgen05_compact_dims is not None and any(
             launched < planned
             for launched, planned in zip(dims, tcgen05_compact_dims, strict=True)

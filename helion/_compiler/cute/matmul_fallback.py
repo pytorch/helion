@@ -474,6 +474,10 @@ def _emit_cute_grouped_sum_reduction(
     reduce_extent = axis_sizes.get(thread_axis, 1)
     if reduce_extent <= 1:
         return input_name
+    if getattr(cg, "host_function", None) is not None:
+        DeviceFunction.current().cute_state.lanes.matmul_sum_threads.append(
+            (thread_axis, reduce_extent)
+        )
 
     pre = 1
     for axis in range(thread_axis):

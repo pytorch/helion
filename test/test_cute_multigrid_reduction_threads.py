@@ -881,3 +881,121 @@ def test_a_sibling_loop_sits_above_its_reduction() -> None:
     assert "cute.gemm(" in code
     row, column = re.findall(r"indices_[34] = .*?thread_idx\(\)\[(\d)\]", code)
     assert (row, column) == ("1", "0")
+
+
+def _product_and_row_maxima(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    x: torch.Tensor,
+    product: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for tile_m, tile_n in hl.tile(product.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc
+    for tile_i in hl.tile(x.size(0)):
+        out[tile_i] = torch.amax(x[tile_i, :], -1)
+
+
+def _product_and_doubled(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    x: torch.Tensor,
+    product: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    for tile_m, tile_n in hl.tile(product.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc
+    for tile_i, tile_j in hl.tile(x.shape):
+        out[tile_i, tile_j] = x[tile_i, tile_j] * 2
+
+
+def _two_products_and_row_maxima(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    x: torch.Tensor,
+    product: torch.Tensor,
+    out: torch.Tensor,
+    first: torch.Tensor,
+) -> None:
+    """The first product sums over four elements, too few for tcgen05."""
+    for tile_m, tile_n in hl.tile(first.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        first[tile_m, tile_n] = acc
+    for tile_m, tile_n in hl.tile(product.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        product[tile_m, tile_n] = acc
+    for tile_i in hl.tile(x.size(0)):
+        out[tile_i] = torch.amax(x[tile_i, :], -1)
+
+
+_BESIDE_A_PRODUCT = [
+    _product_and_row_maxima,
+    _product_and_doubled,
+    _two_products_and_row_maxima,
+]
+
+
+def _args_beside_a_product(
+    fn: Callable[..., None], device: str
+) -> tuple[torch.Tensor, ...]:
+    def ints(*size: int) -> torch.Tensor:
+        return torch.randint(-3, 4, size, device=device).float()
+
+    outputs = [torch.empty(136, 200, device=device)]
+    outputs.append(torch.empty((100, 1004)[: 1 + (fn is _product_and_doubled)]))
+    if fn is _two_products_and_row_maxima:
+        outputs.append(torch.empty(136, 200))
+    return (
+        ints(136, 96).bfloat16(),
+        ints(96, 200).bfloat16(),
+        ints(100, 1004),
+        *(output.to(device) for output in outputs),
+    )
+
+
+@pytest.mark.parametrize("fn", _BESIDE_A_PRODUCT)
+def test_a_product_beside_a_loop_of_its_launch_keeps_the_ordinary_search(
+    fn: Callable[..., None],
+) -> None:
+    # The search for the tcgen05 pipeline, which such a kernel cannot run, held
+    # the tile of the product at 64x8 or more. Beside a row reduction the
+    # default did not bind:
+    #     reduction axis 0 has no thread budget left
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    args = _args_beside_a_product(fn, "cpu")
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        assert not bound.config_spec.tcgen05.search_enabled
+        default = bound.config_spec.default_config()
+        assert default.config["block_sizes"][0] < 64
+        assert "pid_shared" in bound.to_code(default)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("fn", _BESIDE_A_PRODUCT)
+def test_cuda_a_product_beside_a_loop_of_its_launch_matches_eager(
+    fn: Callable[..., None],
+) -> None:
+    kernel = helion.kernel(
+        fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    args = _args_beside_a_product(fn, str(DEVICE))
+    kernel(*args)
+    a, b, x, product, out, *first = args
+    assert torch.equal(product, a.float() @ b.float())
+    assert torch.equal(out, x * 2 if out.ndim == 2 else x.amax(-1))
+    for small in first:
+        assert torch.equal(small, a[:, :4].float() @ b[:4].float())

@@ -35,6 +35,7 @@ from ...program_id import _bounded_l2_group_width
 from ...program_id import _clone_stmt
 from ...program_id import _prune_dead_side_effect_free_generated_assignments
 from ...program_id import _stmt_name_uses
+from ..aux_tensor import one_store_reads
 from ..cutedsl_compat import emit_pipeline_advance
 from ..device_state import CuteTcgen05MatmulPlan
 from ..emitters.role_item_loop import RoleItemLoop
@@ -7431,13 +7432,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             and store_merge_plan.has_store_warp
             and not store_merge_plan.has_c_input_warp
             and bool(store_merge_plan.c_input_aux_tensor_descriptors)
-            and len(
-                {
-                    d.store_value_node
-                    for d in store_merge_plan.c_input_aux_tensor_descriptors
-                }
-            )
-            <= 1
+            and one_store_reads(store_merge_plan.c_input_aux_tensor_descriptors)
             and aux_plan_for_merge is not None
             and aux_plan_for_merge.use_tma_load
         )
@@ -7690,7 +7685,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # Multi-store fan-out guard mirrors the same check in
         # ``cute_mma._emit_mma_pipeline``: the productive body
         # only emits when every aux descriptor for this matmul
-        # comes from a single ``store_value_node``. The
+        # comes from a single store (``one_store_reads``). The
         # cute_mma path uses the same predicate to gate the
         # ``c_pipeline_aux`` allocation; both must agree or the
         # role-local while will try to access a missing
@@ -7699,8 +7694,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             plan is not None
             and plan.has_c_input_warp
             and plan.c_input_aux_tensor_descriptors
-            and len({d.store_value_node for d in plan.c_input_aux_tensor_descriptors})
-            <= 1
+            and one_store_reads(plan.c_input_aux_tensor_descriptors)
         ):
             c_input_phases = (
                 ("full", "edge") if use_full_edge_scheduler_split else ("all",)
@@ -7794,6 +7788,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             if (
                 plan_for_order.has_c_input_warp
                 and plan_for_order.c_input_aux_tensor_descriptors
+                and one_store_reads(plan_for_order.c_input_aux_tensor_descriptors)
             ):
                 active_ctrl.add(plan_for_order.c_input_warp_id)
             if plan_for_order.has_prologue_coop_fwd_warp:

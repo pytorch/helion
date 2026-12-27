@@ -468,18 +468,18 @@ def test_second_contraction_keeps_the_lowering_of_the_first(second: str) -> None
     args = (OPS.a, OPS.w, OPS.row_scale, out, torch.empty_like(out), gated, second)
     bound = two_contractions._bind_isolated(args)
     state = bound.config_spec.tcgen05
-    # The plain product keeps its tcgen05 search.  The second product keeps
-    # what it had: the generic lowering where it has no split, and with one,
-    # where the plan could not own the region beside the first, the refusal
-    # of that lowering.
-    assert state.search_enabled
+    # The launch that the products share has no warp for each role of a
+    # tcgen05 pipeline, so both take the generic lowering.  With a split,
+    # where the plan could not own the region beside the first product, that
+    # lowering refuses the second one.
+    assert not state.search_enabled
     assert state.epilogue_decline is not None
     default = bound.config_spec.default_config()
-    assert names_tcgen05_option(default.config)
+    assert not names_tcgen05_option(default.config)
     if second == "scaled":
         assert state.epilogue_decline.code == "E-LIMIT"
         code = bound.to_code(default)
-        assert "tcgen05" in code
+        assert "nvgpu.tcgen05" not in code
         assert cute_epilogue.FRAGMENT_LOOP not in code
     else:
         assert state.epilogue_decline.code == "E-REGION"
@@ -624,21 +624,21 @@ def test_effect_beside_the_contraction_is_not_planned(statement: str) -> None:
 def test_write_in_another_root_loop_is_not_beside_the_contraction(where: str) -> None:
     # Another root loop is a grid of its own, emitted whatever the matmul's
     # loop becomes: its store is no statement beside the contraction, and
-    # the kernel keeps its thread-local epilogue.
+    # nothing declines the thread-local epilogue for it.
     kept = torch.empty([512], dtype=torch.int32)
     args = (OPS.a, OPS.w, kept, torch.empty_like(kept))
     if where == "nowhere":
         bound = write_beside._bind_isolated((*args, ""))
-        config = bound.config_spec.default_config()
+        code = bound.to_code(bound.config_spec.default_config())
+        assert cute_epilogue.FRAGMENT_LOOP in code
     else:
         bound = write_in_another_root._bind_isolated(args)
-        # The copy's tile, then the product's.
+        # The copy's tile, then the product's. The loops share a launch, which
+        # has no warp for each role of the epilogue's pipeline.
         config = cute_epilogue.dense_config(block_sizes=[64, 128, 128, 64])
-    state = bound.config_spec.tcgen05
-    assert state.search_enabled
-    assert state.epilogue_decline is None
-    code = bound.to_code(config)
-    assert cute_epilogue.FRAGMENT_LOOP in code
+        with pytest.raises(exc.InvalidConfig, match="tcgen05-enabled"):
+            bound.to_code(config)
+    assert bound.config_spec.tcgen05.epilogue_decline is None
     program_store, others = _writes(bound)
     assert len(others) == (where == "another root loop")
     graphs = bound.host_function.device_ir.graphs

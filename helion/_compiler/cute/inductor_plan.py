@@ -20,7 +20,9 @@ from . import cp_async_operand
 from . import cute_mma_dag
 from . import cute_warp_mma_gemm
 from . import dense_aligned_n
+from . import radix_store
 from . import stage_aligned_operands
+from . import strategies
 from . import tcgen05_constants
 from .cute_mma_dag import mma_dag_takes_row
 from .dense_aligned_n import dense_aligned_n_sixteen_bit
@@ -43,6 +45,8 @@ from .tcgen05.search_plan import tcgen05_transposes_wave_quantized_batched_produ
 from .tcgen05.search_plan import tcgen05_transposes_wide_tf32_product
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
 
     from ..inductor_matmul import MatmulFacts
@@ -56,7 +60,9 @@ RULE_MODULES = (
     cute_mma_dag,
     cute_warp_mma_gemm,
     dense_aligned_n,
+    radix_store,
     stage_aligned_operands,
+    strategies,
     search_plan,
     tcgen05_constants,
     sys.modules[__name__],
@@ -70,6 +76,58 @@ def rules_key() -> str:
         pathlib.Path(str(module.__file__)).read_bytes() for module in RULE_MODULES
     )
     return hashlib.sha256(b"".join(sources)).hexdigest()
+
+
+def takes_tcgen05(facts: MatmulFacts, *, small_n: bool = False) -> bool:
+    """Do the types and the shape admit the tcgen05 pipeline? small_n counts
+    the 16-bit products of 2 to 7 columns it computes in a tile of 8."""
+    m, n, k = facts.m, facts.n, facts.k
+    assert m is not None and n is not None and k is not None
+    return (
+        facts.major == 10
+        and (dense_aligned_n_sixteen_bit(facts.dtype) or facts.tf32)
+        and not tcgen05_shape_rejected(
+            m,
+            n,
+            k,
+            facts.dtype,
+            tf32=facts.tf32,
+            batch=facts.batch,
+            small_n_supported=small_n
+            and facts.batch is None
+            and not facts.tf32
+            and n > 1
+            and (n > 4 or tcgen05_small_n_zero_fills(m, n, k, facts.dtype)),
+        )
+    )
+
+
+def supports_matmul_store(
+    facts: MatmulFacts,
+    addresses: Callable[..., torch.Tensor],
+    output_dtype: torch.dtype,
+) -> bool:
+    m, n, k = facts.m, facts.n, facts.k
+    assert m is not None and n is not None and k is not None
+    # The SIMT lowerings write any address from each thread. Only a
+    # product that can run on tcgen05 has a tile store to lose.
+    if not takes_tcgen05(facts):
+        return True
+    extents = (m, n) if facts.batch is None else (facts.batch, m, n)
+    layout = radix_store.store_layout(addresses, extents, whole=False)
+    if layout is None:
+        return False
+    # A transposed or padded matrix has one stride per axis. The kernel
+    # writes it as an [M, N] tensor, with no layout to prove.
+    if all(len(modes) <= 1 for modes in (layout.rows, layout.cols, layout.batch)):
+        return True
+    return (
+        sum(facts.products_per_loop) == 1
+        and not facts.epilogue_load
+        and radix_store.radix_tile_exists(
+            layout, k, facts.dtype.itemsize, output_dtype.itemsize
+        )
+    )
 
 
 def transposed_product_wins(

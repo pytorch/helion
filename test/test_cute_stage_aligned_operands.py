@@ -1173,6 +1173,34 @@ def test_cp_async_a_pairs_m_subtiles_on_one_b_stage() -> None:
     ) in code
 
 
+def test_cp_async_a_second_subtile_starts_past_a_short_output() -> None:
+    bound = _bind(residual_gemm, *_x_transposed_args(100, 128))
+    config = helion.Config(
+        **{
+            **bound.config_spec.default_config().config,
+            "block_sizes": [256, 128, 64],
+            "tcgen05_ab_stages": 4,
+        }
+    )
+    code = bound.to_code(config)
+    # Rows 128 to 255 hold no output. Static extents of 100 rows make one tile
+    # of 128 whose stride is zero, so the second subtile passed for rows 0 to
+    # 127 and stored rows 128 to 227:
+    #     cute.local_tile(cute.make_identity_tensor((100, 128)), (128, 128), (1, 0))
+    assert "for _tcgen05_msub in cutlass.range(2, unroll_full=True):" in code
+    assert "cute.make_identity_tensor((cutlass.Int32(100), 128))" in code
+
+
+@pytest.mark.parametrize(("m", "block_m"), ((100, 128), (126, 128), (130, 256)))
+def test_cp_async_a_default_pairs_subtiles_only_past_128_rows(
+    m: int, block_m: int
+) -> None:
+    bound = _bind(bmm_into, *_batched_m_major_args(300, m, 64, 512))
+    config = bound.config_spec.default_config()
+    assert config.config["block_sizes"][:2] == [1, block_m]
+    assert "'a_cp_async': True" in bound.to_code(config)
+
+
 def test_cp_async_a_needs_a_16_byte_aligned_bound_base() -> None:
     # ``x[:, 1:1019].T`` starts 2 bytes into ``x``: the producer's 16-byte
     # copies cannot address it, so the host stages A as before (the fake
@@ -1756,6 +1784,28 @@ class TestCuteCpAsyncOperandGpu(RefEagerTestDisabled, TestCase):
         # M=890: the last pair's second subtile (rows 896-1023) lies wholly
         # past M, as on 30522 rows.
         self._check(890, 890, 256)
+
+    def test_rows_behind_a_short_output_stay(self) -> None:
+        # M=100: the second subtile (rows 128-255) lies past the whole output.
+        # It stored rows 128-227, here into the rows behind the output.
+        for m in (2, 100, 126):
+            a = torch.randn(512, m, device=DEVICE, dtype=torch.bfloat16).T
+            b = torch.randn(512, 128, device=DEVICE, dtype=torch.bfloat16)
+            rows = torch.empty(256, 128, device=DEVICE, dtype=torch.bfloat16)
+            bound = _gemm_into.bind((a, b, rows[:m]))
+            default = bound.config_spec.default_config()
+            for block_m in (128, 256):
+                config = helion.Config(
+                    **{**default.config, "block_sizes": [block_m, 128, 64]}
+                )
+                self.assertIn("cp_async_mbarrier_arrive_noinc", bound.to_code(config))
+                bound.set_config(config)
+                rows.fill_(7.0)
+                bound(a, b, rows[:m])
+                torch.testing.assert_close(
+                    rows[:m].float(), a.float() @ b.float(), rtol=1e-2, atol=5e-2
+                )
+                self.assertTrue(bool((rows[m:] == 7.0).all()), f"{m} {block_m}")
 
     def test_paired_default_on_whole_tiles(self) -> None:
         # 30720 rows of 30722-wide storage: whole 256-row tiles fill the SMs,

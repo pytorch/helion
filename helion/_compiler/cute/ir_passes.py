@@ -420,6 +420,30 @@ def cse_device_graphs_pass(
         cse_device_ir(device_ir)
 
 
+def order_overwriting_stores_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Store over an input after the epilogue stores that still read it."""
+    from ..literal_dims import MATMUL_TARGETS
+    from ..runtime_tensor_guards import register_tensor_alias_specializations
+    from .register_loads import has_opaque_inline_asm
+    from .store_order import order_overwriting_stores
+
+    if not any(
+        info.graph.find_nodes(op="call_function", target=target)
+        for info in device_ir.graphs
+        for target in MATMUL_TARGETS
+    ) or has_opaque_inline_asm(device_ir.graphs):
+        return
+    assert func is not None
+    # The order holds for arguments that do not overlap, so keep that fact in
+    # the key of the bound kernel.
+    register_tensor_alias_specializations(CompileEnvironment.current())
+    with func:
+        for info in device_ir.graphs:
+            order_overwriting_stores(info.graph)
+
+
 def collapse_unit_m_shared_weight_batch_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -960,6 +984,56 @@ def refresh_active_blocks_pass(
         )
 
 
+def reduce_over_tile_threads_pass(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Leave a reduction over a tile's elements to the threads of the tile.
+
+    ``torch.sum(t.view(parts, 16, tile_n), 1)`` combines the threads that hold
+    the rows of ``t`` (``literal_dims.reduced_tile_block``). Threads of the
+    reduction block of 16 would each repeat that sum, so it gets none. The
+    combine takes every row of the tile, which can then only be 16 rows tall.
+    The tcgen05 epilogue alone sums two parts, of 128 rows each.
+    """
+    from ..active_blocks import _memory_slice_extents
+    from ..inductor_lowering import ReductionLowering
+    from ..literal_dims import tile_reductions
+    from .aux_tensor import _tcgen05_aux_detector_mma_nodes
+    from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+
+    held = tile_reductions(device_ir.graphs)
+    if not held:
+        return
+    env = CompileEnvironment.current()
+    used: set[int | None] = set()
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            lowering = node.meta.get("lowering")
+            if isinstance(lowering, ReductionLowering) and node not in held:
+                used.add(lowering.block_index)
+            elif node.target is torch.ops.prims.iota.default:
+                used.update(map(env.resolve_block_id, node.meta["val"].shape))
+            used.update(map(env.resolve_block_id, _memory_slice_extents(node)))
+    active = device_ir.codegen_active_block_ids
+    if active is None:
+        active = frozenset(block.block_id for block in env.block_sizes)
+    device_ir.codegen_active_block_ids = active - (
+        {node.meta["lowering"].block_index for node in held} - used
+    )
+    sinks = {
+        sink.reduction
+        for matmul in _tcgen05_aux_detector_mma_nodes(device_ir.graphs)
+        for sink in tcgen05_row_reduction_sinks(device_ir.graphs, matmul)
+    }
+    sizes = env.config_spec.block_sizes
+    for node, (tile, extent) in held.items():
+        if node not in sinks and tile in sizes.valid_block_ids():
+            spec = sizes.block_id_lookup(tile)
+            if spec.min_size <= extent and extent.bit_count() == 1:
+                spec.update_min(extent)
+                spec.update_max(extent)
+
+
 def mark_rolled_graph_nodes_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -1073,6 +1147,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     DeviceIRStage.AFTER_EPILOGUE_SUBTILE_DETECTION: (
         search_surface.detect_collective_knobs,
         cse_device_graphs_pass,
+        order_overwriting_stores_pass,
         collapse_unit_m_shared_weight_batch_pass,
         refresh_active_blocks_pass,
     ),
@@ -1088,6 +1163,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     ),
     DeviceIRStage.REDUCTION_LOOPS_REGISTERED: (
         search_surface.register_indexed_reduction_blocks,
+        reduce_over_tile_threads_pass,
     ),
     DeviceIRStage.AFTER_MULTI_ROOT_PID_RESTRICTION: (
         search_surface.restrict_tcgen05_multi_root_search,

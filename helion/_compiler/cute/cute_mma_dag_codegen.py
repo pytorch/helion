@@ -210,10 +210,12 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
     the stores on that proof.  It is a proof over the fake tensors the
     kernel is compiled against, which have one storage per argument: a
     caller passing one tensor (or two views of one buffer) under two names
-    is only visible at launch, where the guard refuses it.
+    is only visible at launch. For views with holes the guard can check
+    the bytes within the span if the launch matches the baked layout.
     """
     names: list[str] = []
     stored: list[bool] = []
+    views = {}
     for access in program.accesses:
         name = df.tensor_arg(access.fake, prefer_name=access.name).name
         is_store = _is_call(access.node, memory_ops.store)
@@ -223,6 +225,17 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
             continue
         names.append(name)
         stored.append(is_store)
+        shape = tuple(access.fake.shape)
+        if len(shape) == len(access.strides) and all(isinstance(n, int) for n in shape):
+            # access.strides are this config's numbers. Asking the traced
+            # tensor whether it is dense would guard a stride that is
+            # symbolic there, and the next config would keep this value.
+            span = 1 + sum(
+                (n - 1) * stride
+                for n, stride in zip(shape, access.strides, strict=True)
+            )
+            if span != math.prod(shape):
+                views[name] = (shape, access.strides, access.dtype.itemsize)
     for fake, prefer in program.side_tensors:
         # (The index tables and the scalar reductions' inputs are read
         # ahead of the stores as well.)
@@ -230,7 +243,14 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
         if name not in names:
             names.append(name)
             stored.append(False)
-    return {"kind": ALIAS_KIND, "tensor_names": names, "stored": stored}
+    plan: dict[str, object] = {
+        "kind": ALIAS_KIND,
+        "tensor_names": names,
+        "stored": stored,
+    }
+    if views:
+        plan["strided_views"] = views
+    return plan
 
 
 class WarpMmaDagEmitter(MmaDagEmitterBase):

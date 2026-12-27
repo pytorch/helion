@@ -17,8 +17,15 @@ from helion._testing.cute_mixed_stores import bmm_three_stores
 from helion._testing.cute_mixed_stores import bmm_three_stores_args
 from helion._testing.cute_mixed_stores import mm_and_copy
 from helion._testing.cute_mixed_stores import mm_and_copy_args
+from helion._testing.cute_mixed_stores import mm_and_decay
+from helion._testing.cute_mixed_stores import mm_exchange
 from helion._testing.cute_mixed_stores import mm_mixed_stores
 from helion._testing.cute_mixed_stores import mm_mixed_stores_args
+from helion._testing.cute_mixed_stores import mm_momentum
+from helion._testing.cute_mixed_stores import mm_reload_copy
+from helion._testing.cute_mixed_stores import mm_store_twice
+from helion.autotuner.config_generation import ConfigGeneration
+import helion.language as hl
 
 pytestmark = [
     skipUnlessBackends(["cute"]),
@@ -131,3 +138,68 @@ def test_aux_only_store_on_other_epilogue_paths_matches_torch(config_kind: str) 
     bound(*args, False)
     torch.testing.assert_close(acc_out, a.float() @ b.float(), atol=1e-2, rtol=1e-3)
     torch.testing.assert_close(aux_out, aux.float() * 2.0, atol=0, rtol=0)
+
+
+# TMA stores on whole tiles, direct stores on partial ones.
+@pytest.mark.parametrize("m, n", ((1024, 512), (1000, 264)))
+def test_in_place_updates_read_the_old_values(m: int, n: int) -> None:
+    a = torch.randint(-1, 2, (m, 256), device=DEVICE).bfloat16()
+    b = torch.randint(-1, 2, (256, n), device=DEVICE).bfloat16()
+    first, second = torch.randint(-3, 4, (2, m, n), device=DEVICE).float()
+    acc = a.float() @ b.float()
+    buf, param = first.clone(), second.clone()
+    mm_momentum(a, b, buf, param)
+    expected = first * 0.5 + acc
+    torch.testing.assert_close(buf, expected, atol=0, rtol=0)
+    torch.testing.assert_close(param, second - expected * 0.25, atol=0, rtol=0)
+    h, c = first.clone(), second.clone()
+    mm_exchange(a, b, h, c)
+    torch.testing.assert_close(h, acc + second, atol=0, rtol=0)
+    torch.testing.assert_close(c, acc - first, atol=0, rtol=0)
+    h, out = first.clone(), second.clone()
+    mm_and_decay(a, b, h, out)
+    torch.testing.assert_close(out, acc + first, atol=0, rtol=0)
+    torch.testing.assert_close(h, first * 0.5, atol=0, rtol=0)
+    acc_out, copy, total = first.clone(), first.clone(), first.bfloat16()
+    aux = second.bfloat16()
+    mm_reload_copy(a, b, aux, acc_out, copy, total)
+    torch.testing.assert_close(acc_out, acc, atol=0, rtol=0)
+    torch.testing.assert_close(copy, second, atol=0, rtol=0)
+    torch.testing.assert_close(total, (acc + second).bfloat16(), atol=0, rtol=0)
+
+
+def test_a_search_finishes_when_one_value_has_two_stores() -> None:
+    """Its first config staged ``c`` in a ring that the loop of the second
+    store waited on forever."""
+    a = torch.randint(-1, 2, (4096, 512), device=DEVICE).bfloat16()
+    b = torch.randint(-1, 2, (512, 1024), device=DEVICE).bfloat16()
+    c = torch.randint(-3, 4, (4096, 1024), device=DEVICE).float()
+    expected = (a.float() @ b.float()) * c
+    out = torch.empty_like(c)
+    bound = mm_store_twice.bind((a, b, c, out))
+    _, first = ConfigGeneration(bound.config_spec).seed_flat_config_pairs()[0]
+    bound.set_config(first)
+    bound(a, b, c, out)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(c, expected, atol=0, rtol=0)
+
+
+def test_byte_cast_before_widening() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def wrap(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        out = x.new_empty([x.size(0), w.size(1)], dtype=torch.int16)
+        for i, j in hl.tile(out.shape):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for k in hl.tile(x.size(1)):
+                acc = torch.addmm(acc, x[i, k], w[k, j])
+            out[i, j] = acc.to(torch.uint8).to(torch.int16)
+        return out
+
+    # A direct FP32 -> Uint8 in the accumulator fragment gave 0 for
+    # -1. The byte value 255 must survive the following widening cast.
+    x = torch.zeros((256, 64), dtype=torch.bfloat16, device=DEVICE)
+    w = x.T.contiguous()
+    x[:, 0] = 1
+    w[0] = torch.arange(-128, 128, device=DEVICE)
+    expected = (x @ w).to(torch.uint8).to(torch.int16)
+    torch.testing.assert_close(wrap(x, w), expected, rtol=0, atol=0)

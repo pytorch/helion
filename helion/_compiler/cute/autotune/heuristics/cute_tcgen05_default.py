@@ -300,6 +300,7 @@ def _tile_candidates(
         if (
             efficiency is None
             or k % bk
+            or not facts.radix_store_renders(state, values)
             or (
                 state.cluster_m_search_choices is not None
                 and cluster_m not in state.cluster_m_search_choices
@@ -335,22 +336,6 @@ def _tile_candidates(
             efficiency=efficiency,
             waves=cdiv(batch * cdiv(m, bm) * cdiv(n, bn), slots),
         )
-
-
-def _batched_radix_store(device_ir: DeviceIR) -> tuple[RadixStoreLayout, int] | None:
-    """The batched mixed-radix layout the MMA store analysis proved for the
-    kernel's store (a head merge fused into a bmm's store,
-    ``radix_store``), with the destination's element size."""
-    # ``radix_store`` imports ``helion.language``, which imports this module.
-    from ...radix_store import proven_radix_store_layout
-
-    for graph in device_ir.graphs:
-        for node in graph.graph.nodes:
-            layout = proven_radix_store_layout(node)
-            if layout is not None and layout.batch:
-                tensor = cast("torch.fx.Node", node.args[0]).meta["val"]
-                return layout, tensor.element_size()
-    return None
 
 
 def _batch_slowest(
@@ -515,12 +500,28 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
     def get_seed_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
+        from ...cute_mma import tcgen05_fragment_epilogue_present
+
         picked = cls._pick(env, device_ir)
         if picked is None:
             return None
-        return seeds.size_row_stats_seeds(
-            env.config_spec._cute_tcgen05_config, [picked]
-        )[0]
+        state = env.config_spec._cute_tcgen05_config
+        if tcgen05_fragment_epilogue_present(device_ir.graphs):
+            # A row bias on a 512-column product needs the fragment
+            # heuristic's 128 columns, not the narrow batched seed's 256.
+            # Ordinary batched stores can use a 64-row seed that normalizes
+            # to 128 rows, even when 64 lies outside the search.
+            fragments = facts._matmul_block_fragments(state)
+            tile = facts._matmul_config_tiles(state, picked.config)
+            if (
+                fragments is not None
+                and tile is not None
+                and not knobs._tile_in_fragments(
+                    fragments, cast("tuple[int, int, int]", tile)
+                )
+            ):
+                return None
+        return seeds.size_row_stats_seeds(state, [picked])[0]
 
     @staticmethod
     def _direct_entry_staged_row(state: CuteTcgen05Config) -> Config | None:
@@ -606,6 +607,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         ones (0.93 -> 1.00 of the ATen GEMM). The flat SIMT base default ran
         0.24, the staged (transposing) copy of A 0.54. A batched GEMM counts
         the tiles of all its matrices, and a K tail rides one more k-block.
+        With at most 128 rows the second subtile would be empty.
 
         A short K loop keeps about a quarter of it in flight: where the
         64-deep ring would ask for half the K loop or more at once, the ring
@@ -634,7 +636,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         )
         bm = (
             2 * TCGEN05_CP_ASYNC_A_TILE_M
-            if 4 * paired_tiles >= 3 * state.device_sm_count
+            if m > TCGEN05_CP_ASYNC_A_TILE_M
+            and 4 * paired_tiles >= 3 * state.device_sm_count
             and repair.cp_async_a_paired_rows_allowed(state)
             else TCGEN05_CP_ASYNC_A_TILE_M
         )
@@ -1103,7 +1106,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         power of two holding N up to 128 columns, else 128 (at most 64 where
         the search caps N there: ``one_row_tile_narrow_n``; a head merge's:
         the widest tile partitioning its layout whose store boxes sit inside
-        its runs, ``RadixStoreLayout.one_cta_tile``), the deepest of 64-,
+        its runs, ``RadixStoreLayout.one_cta_tiles``), the deepest of 64-,
         32- or 16-deep k-blocks dividing K, else 64 (32 below 64); flat with
         two AB stages (one over a single k-block), the persistent loop with
         four from eight k-blocks on over whole tiles, walking the batches
@@ -1131,7 +1134,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         )
         if radix is not None:
             layout, element_bytes = radix
-            tile = layout.one_cta_tile(element_bytes)
+            bm, bn = layout.one_cta_tiles(element_bytes)[0]
         else:
             # Rows not whole in ``rows`` take 64-row tiles, the last partial
             # in each matrix, and columns not whole in a tile width the
@@ -1148,10 +1151,6 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             if state.one_row_tile_narrow_n:
                 # the search's N ceiling for these products: 64-wide tiles
                 bn = min(bn, TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N)
-            tile = (bm, bn)
-        if tile is None:
-            return None
-        bm, bn = tile
         persistent = (
             not flat_only
             and k // bk >= _NARROW_BATCHED_PERSISTENT_MIN_K_TILES
@@ -1552,9 +1551,17 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             return Config(**_promoted_values(unit_n[0]))
         batch = state.matmul_leading_work_multiplier
         small_grid = batch * cdiv(m, 128) * cdiv(n, 128) < state.device_sm_count
+        # A head split of a rank-2 product keeps the candidates below on a
+        # large grid, where a 256x256 pair whole in its runs is one of them.
         # A batch of one still proves its batch mode (``((1, 0),)``), and its
         # default takes the narrow one-CTA tiles as for any batch.
-        radix = _batched_radix_store(device_ir)
+        radix = state.matmul_radix_store
+        if radix is not None and not (
+            radix[0].batch
+            or small_grid
+            or not radix[0].renders(256, 256, two_cta=True, element_bytes=radix[1])
+        ):
+            radix = None
         if radix is not None or (
             batch > 1
             and (min(m, n) < 128 or k % 64 or m % 64 or n % 32)

@@ -184,6 +184,50 @@ def test_per_element_statements_beside_collective_matmul_are_refused(
         bound.to_code(_config(compute, [64, 64, 32]))
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _batched_store_beside(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+    side: torch.Tensor,
+    vector: hl.constexpr,
+) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(list(out.shape)):
+        acc = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(2)):
+            acc = torch.baddbmm(
+                acc, a[tile_z, tile_y, tile_k], b[tile_z, tile_k, tile_x]
+            )
+        value = x[tile_z, tile_y, tile_x]
+        if vector == "y":
+            value = value * scale[tile_y].reshape([tile_y, 1])
+        elif vector == "zy":
+            value = value * x[tile_z, tile_y, 0].reshape([tile_z, tile_y, 1])
+        out[tile_z, tile_y, tile_x] = torch.tanh(acc)
+        side[tile_z, tile_y, tile_x] = value
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("vector", ["none", "y", "zy"])
+def test_the_default_of_a_batch_can_store_a_scaled_tile(vector: str) -> None:
+    # The tcgen05 epilogue stores side[tile] = x[tile] along with tanh(acc). For
+    # x[tile] * scale[tile_y] it has no element of scale to load. Code generation
+    # refused every tcgen05 config of that kernel, and the default was one.
+    args = (
+        torch.empty(4, 128, 256, dtype=torch.bfloat16),
+        torch.empty(4, 256, 512, dtype=torch.bfloat16),
+        torch.empty(128),
+        *(torch.empty(4, 128, 512) for _ in range(3)),
+        vector,
+    )
+    with mock_cuda_unavailable(), cpu_target():
+        bound = _batched_store_beside._bind_isolated(args)  # pyrefly: ignore [missing-attribute]
+        code = bound.to_code(bound.config_spec.default_config())
+    assert ("tcgen05" in code) is (vector == "none")
+
+
 @helion.kernel(**_KERNEL)
 def _index_sum_in_a_branch(
     a: torch.Tensor, b: torch.Tensor, w: torch.Tensor, side: torch.Tensor

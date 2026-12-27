@@ -1106,8 +1106,9 @@ def test_a_body_the_detector_declines_is_not_admitted(
                 bound.host_function.device_ir, k_product, separate_launches=False
             )
         )
+    others = [16] * (len(bound.config_spec.block_sizes) - 3)
     with pytest.raises(InvalidConfig, match="not admitted|tcgen05-enabled"):
-        _strict(bound, _warp_config([16, 8, 32], 1))
+        _strict(bound, _warp_config([16, 8, 32, *others], 1))
 
 
 def _scale_then_gemm(

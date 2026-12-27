@@ -4178,8 +4178,15 @@ class CuteBlockReductionEmitter(
             # its extent, such as an output word axis whose threads are
             # replicas of one another, and the combine summed those.
             reduced_axis: int | None = None
+            reduced_block_id: int | None = None
             if 0 <= normalized_dim < fake_input.ndim:
-                reduced_block_id = env.resolve_block_id(fake_input.size(normalized_dim))
+                # The literal 64 of ``t.view(parts, 64, tile_n)`` can also be
+                # the length of the loop over the columns.
+                reduced_block_id = (
+                    strategy.block_index
+                    if strategy.block_index in active_block_axes
+                    else env.resolve_block_id(fake_input.size(normalized_dim))
+                )
                 if reduced_block_id is not None:
                     reduced_axis = active_block_axes.get(reduced_block_id)
             for dim_idx in range(fake_input.ndim):
@@ -4191,7 +4198,11 @@ class CuteBlockReductionEmitter(
                 taken_axes = used_axes | withheld
                 dim_size = fake_input.size(dim_idx)
                 candidates: dict[tuple[int, int, int], int] = {}
-                block_id = env.resolve_block_id(dim_size)
+                block_id = (
+                    reduced_block_id
+                    if dim_idx == normalized_dim
+                    else env.resolve_block_id(dim_size)
+                )
                 if block_id is not None and block_id in active_block_axes:
                     axis = active_block_axes[block_id]
                     extent = block_thread_extent_hint(block_id)

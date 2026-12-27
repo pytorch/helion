@@ -100,6 +100,7 @@ def host_load_is_readonly(
     env: CompileEnvironment,
     graphs: Sequence[GraphInfo],
     *,
+    exempt: Collection[Node] = (),
     allow_unbound: bool = False,
 ) -> bool:
     """Removing the load barrier must not reorder a possibly aliased write.
@@ -109,6 +110,7 @@ def host_load_is_readonly(
     DAG. This deliberately declines even same-index writes: shape equality is
     not an address or cross-lane ordering proof. Local shared atomics cannot
     alias a host storage; their normal initialization/update barriers remain.
+    The caller answers for the order of the writes in ``exempt``.
     """
     from .local_atomic import _reachable_graphs
 
@@ -124,11 +126,14 @@ def host_load_is_readonly(
     if not any(node.graph is graph.graph for graph in graphs):
         return False
     return all(
-        target is not None
-        and not host_storages_may_alias(
-            env, source, target, allow_unbound=allow_unbound
+        effect in exempt
+        or (
+            target is not None
+            and not host_storages_may_alias(
+                env, source, target, allow_unbound=allow_unbound
+            )
         )
-        for _effect, target in _host_memory_effects(graphs, loads=False)
+        for effect, target in _host_memory_effects(graphs, loads=False)
     )
 
 

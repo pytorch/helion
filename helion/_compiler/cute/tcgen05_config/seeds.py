@@ -4505,6 +4505,17 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
         return False
     if not (bn_fragment.low <= TCGEN05_TWO_CTA_BLOCK_N <= bn_fragment.high):
         return False
+    # The pair's (128, 32) store boxes stay inside the runs of a head split
+    # of 512 tokens, not of one of 384, which its 256 rows straddle.
+    if state.matmul_radix_store is not None:
+        layout, element_bytes = state.matmul_radix_store
+        if not layout.renders(
+            TCGEN05_TWO_CTA_BLOCK_M,
+            TCGEN05_TWO_CTA_BLOCK_N,
+            two_cta=True,
+            element_bytes=element_bytes,
+        ):
+            return False
     bk = full_tile_direct_entry_seed_bk(state)
     if bk is None:
         return False
@@ -6022,7 +6033,7 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
         or state.persistent_reserved_sms > 0
         or not state.matmul_inputs_tma_provable
         or state.split_k_reduction == "none"
-        or state.matmul_radix_store
+        or state.matmul_radix_store is not None
         or not surface.split_k_search_choices(state)
     ):
         return []

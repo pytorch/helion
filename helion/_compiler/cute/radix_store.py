@@ -35,15 +35,21 @@ from torch.utils._python_dispatch import _disable_current_modes
 
 from ...language import tile_index
 from ..compile_environment import CompileEnvironment
+from .strategies import tcgen05_epilogue_subtile_m
+from .strategies import tcgen05_explicit_epilogue_tile_supported
 from .tcgen05_constants import TCGEN05_RADIX_STORE_BOX_N
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
 # Elements of the ([B,] M, N) problem the proof evaluates, and per chunk.
 _MAX_PROOF_ELEMENTS = 1 << 28
 _CHUNK_ELEMENTS = 1 << 22
+# Steps along each axis of the grid that stands for the whole problem while
+# helion.inductor chooses what to fuse.
+_GRID_COORDINATES = 64
 # A TMA descriptor addresses at most five dimensions.
 _TMA_MAX_RANK = 5
 
@@ -124,21 +130,41 @@ class RadixStoreLayout:
             tile //= extent
         return tile == 1
 
-    def one_cta_tile(self, element_bytes: int) -> tuple[int, int] | None:
-        """The widest one-CTA ``bm x bn`` tile (``bm`` 128 or 64 rows, ``bn``
-        256, 128, 64 or 32 columns) whose CTA tiles partition the layout and
-        whose epilogue subtile stores ``(bm, 32)`` boxes inside its runs: the
-        tile a batched store's default takes (``_narrow_batched_default``),
-        or ``None``."""
-        for rows in (128, 64):
-            for cols in (256, 128, 64, 32):
-                if self.tiles(rows, cols) and self.tma_store_supported(
-                    rows_per_store=rows,
-                    cols_per_store=TCGEN05_RADIX_STORE_BOX_N,
-                    element_bytes=element_bytes,
-                ):
-                    return rows, cols
-        return None
+    def renders(
+        self,
+        bm: int,
+        bn: int,
+        *,
+        two_cta: bool,
+        element_bytes: int,
+        subtile: tuple[int | None, int | None] = (None, None),
+    ) -> bool:
+        """Whether a ``bm x bn`` MMA tile stores through the layout: its CTA
+        tiles partition the runs, and the epilogue subtile keeps its TMA box
+        inside them. A radix store takes 32-column subtiles as tall as the
+        CTA's rows where no config names one (``subtile``)."""
+        rows = subtile[0] or tcgen05_epilogue_subtile_m(bm=bm, is_two_cta=two_cta)
+        cols = subtile[1] or TCGEN05_RADIX_STORE_BOX_N
+        return (
+            tcgen05_explicit_epilogue_tile_supported(
+                is_two_cta=two_cta, bm=bm, bn=bn, tile_shape=(rows, cols, cols)
+            )
+            and self.tiles(bm, bn)
+            and self.tma_store_supported(
+                rows_per_store=rows, cols_per_store=cols, element_bytes=element_bytes
+            )
+        )
+
+    def one_cta_tiles(self, element_bytes: int) -> list[tuple[int, int]]:
+        """The one-CTA ``bm x bn`` tiles that ``renders`` the layout, the
+        widest first: 128 or 64 rows by 256, 128, 64 or 32 columns. No tile
+        does without one of them: a CTA pair's 256 rows are whole in 128."""
+        return [
+            (rows, cols)
+            for rows in (128, 64)
+            for cols in (256, 128, 64, 32)
+            if self.renders(rows, cols, two_cta=False, element_bytes=element_bytes)
+        ]
 
     def tiles(self, rows_per_tile: int, cols_per_tile: int) -> bool:
         """Whether ``cute.local_tile`` partitions the layout into
@@ -167,6 +193,31 @@ class RadixStoreLayout:
                 if stride != 1 and extent > 1
             )
         )
+
+
+def radix_tile_exists(
+    layout: RadixStoreLayout, depth: object, input_bytes: int, element_bytes: int
+) -> bool:
+    """Whether some tcgen05 tile of a matmul of ``depth`` K elements stores
+    through ``layout``.
+
+    The TMA store addresses a contiguous innermost column run, or a row run
+    under a batched store's column-major D tile. Its boxes stay inside the
+    runs: heads of 16 columns hold no 32-column box, and sequences of 77 rows
+    no 64-row one. The tiles are whole: K divides into the MMA's 32-byte
+    steps (16 elements of 16 bits, 32 of FP8, and at least the search's 16),
+    for most schedules store the tail of a K they do not divide without TMA.
+    The lowering proves the layout element by element, up to
+    ``_MAX_PROOF_ELEMENTS``.
+    """
+    modes = (*layout.rows, *layout.cols, *layout.batch)
+    return (
+        type(depth) is int
+        and math.prod(extent for extent, _stride in modes) <= _MAX_PROOF_ELEMENTS
+        and depth % max(32 // input_bytes, 16) == 0
+        and (layout.cols[0][1] == 1 or (layout.column_major and bool(layout.batch)))
+        and bool(layout.one_cta_tiles(element_bytes))
+    )
 
 
 def _mixed_radix(values: torch.Tensor) -> tuple[tuple[int, int], ...] | None:
@@ -380,7 +431,6 @@ def prove_radix_store_layout(
         or tensor.storage_offset() != 0
         # an empty problem stores nothing to lay out
         or any(extent <= 0 for extent in extents)
-        or math.prod(extents) > _MAX_PROOF_ELEMENTS
     ):
         return None
     indices = cast("list[Node]", list(subscript))
@@ -409,17 +459,64 @@ def prove_radix_store_layout(
         reach[:] = [max(old, new + 1) for old, new in zip(reach, largest, strict=True)]
         return (stacked * strides).sum(dim=-1)
 
-    # Real CPU tensors: no fake mode, and no Helion factory padding mode.
-    with unset_fake_temporarily(), _disable_current_modes():
-        try:
-            layout = _prove(addresses, extents)
-        except _Unsupported:
-            return None
+    layout = store_layout(addresses, extents)
     return None if layout is None else dataclasses.replace(layout, reach=tuple(reach))
 
 
+def store_layout(
+    addresses: Callable[..., torch.Tensor],
+    extents: tuple[int, ...],
+    *,
+    whole: bool = True,
+) -> RadixStoreLayout | None:
+    """The mixed-radix layout of a store that writes ``acc[(z,) y, x]`` to
+    ``addresses((z,) y, x)``, or ``None``. A proof evaluates the whole
+    problem. Without ``whole`` a grid of its coordinates decides whether the
+    axes separate: enough to choose what to fuse, before the kernel whose
+    store the lowering proves."""
+    if whole and math.prod(extents) > _MAX_PROOF_ELEMENTS:
+        return None
+    # Real CPU tensors: no fake mode, and no Helion factory padding mode.
+    with unset_fake_temporarily(), _disable_current_modes():
+        try:
+            return _prove(addresses, extents, whole)
+        except _Unsupported:
+            return None
+
+
+def _coordinate_chunks(
+    ranges: Sequence[torch.Tensor], whole: bool
+) -> Iterator[list[torch.Tensor]]:
+    """The products of coordinates on which the axes must separate."""
+    if not whole:
+        yield [
+            coords[:: max(1, (coords.numel() - 1) // _GRID_COORDINATES)]
+            for coords in ranges
+        ]
+        return
+    # Every coordinate, in chunks: the trailing axes whole while they fit a
+    # chunk, the next one sliced, any outer ones a coordinate at a time.
+    extents = [coords.numel() for coords in ranges]
+    axis = len(extents) - 1
+    inner = 1
+    while axis > 0 and inner * extents[axis] <= _CHUNK_ELEMENTS:
+        inner *= extents[axis]
+        axis -= 1
+    step = max(1, _CHUNK_ELEMENTS // inner)
+    for prefix in itertools.product(*(range(extent) for extent in extents[:axis])):
+        for start in range(0, extents[axis], step):
+            yield [
+                *(
+                    ranges[outer][index : index + 1]
+                    for outer, index in enumerate(prefix)
+                ),
+                ranges[axis][start : start + step],
+                *ranges[axis + 1 :],
+            ]
+
+
 def _prove(
-    addresses: Callable[..., torch.Tensor], extents: tuple[int, ...]
+    addresses: Callable[..., torch.Tensor], extents: tuple[int, ...], whole: bool
 ) -> RadixStoreLayout | None:
     """Separate the evaluated addresses into one layout per coordinate."""
     ranges = [
@@ -433,37 +530,20 @@ def _prove(
         line = list(origin)
         line[axis] = coords
         maps.append(addresses(*line).reshape(-1))
-    # Every coordinate, in chunks: the trailing axes whole while they fit a
-    # chunk, the next one sliced, any outer ones a coordinate at a time.
-    axis = len(extents) - 1
-    inner = 1
-    while axis > 0 and inner * extents[axis] <= _CHUNK_ELEMENTS:
-        inner *= extents[axis]
-        axis -= 1
-    step = max(1, _CHUNK_ELEMENTS // inner)
-    for prefix in itertools.product(*(range(extent) for extent in extents[:axis])):
-        for start in range(0, extents[axis], step):
-            chunk = [
-                *(
-                    ranges[outer][index : index + 1]
-                    for outer, index in enumerate(prefix)
-                ),
-                ranges[axis][start : start + step],
-                *ranges[axis + 1 :],
-            ]
-            expected = sum(
-                (
-                    maps[dim][coords].reshape(
-                        [-1 if other == dim else 1 for other in range(len(chunk))]
-                    )
-                    for dim, coords in enumerate(chunk)
-                ),
-                torch.zeros((), dtype=torch.int64, device="cpu"),
-            )
-            if not torch.equal(
-                addresses(*chunk), expected.expand(*(c.numel() for c in chunk))
-            ):
-                return None
+    for chunk in _coordinate_chunks(ranges, whole):
+        expected = sum(
+            (
+                maps[dim][coords].reshape(
+                    [-1 if other == dim else 1 for other in range(len(chunk))]
+                )
+                for dim, coords in enumerate(chunk)
+            ),
+            torch.zeros((), dtype=torch.int64, device="cpu"),
+        )
+        if not torch.equal(
+            addresses(*chunk), expected.expand(*(c.numel() for c in chunk))
+        ):
+            return None
     layouts = [_mixed_radix(values) for values in maps]
     if any(layout is None for layout in layouts):
         return None

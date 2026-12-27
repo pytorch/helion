@@ -51,12 +51,15 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
+from helion._testing import default_cute_mma_support
 from helion._testing import in_ref_eager_mode
+from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -1841,6 +1844,57 @@ class TestSingletonMatmul(TestCase):
         self.assertIn(" * ", source)
         self.assertEqual(source.count("torch.addmm("), 1)
 
+    def test_stores_beside_one_row(self):
+        linear = torch.nn.functional.linear
+
+        # For one row, y.T @ x is y[n] * x[k]: as large as the loops of the
+        # product. In a second loop over K it left that product no config,
+        # and so did a vector out1[tile_x] stored beside its tile.
+        def gradient(x, w, h):
+            y = linear(x, w) + h
+            return y, y.T @ x
+
+        def activation(x, w, h):
+            return linear(x, w) + h, h.relu()
+
+        # w * 0.9 is stored in the loop of the product, which threads compute.
+        def decay(x, w, h):
+            return linear(x, w), w * 0.9
+
+        for fn, k, dtype, split in (
+            (gradient, 512, torch.bfloat16, True),
+            (activation, 512, torch.bfloat16, True),
+            (decay, 512, torch.bfloat16, False),
+            # Too short for tcgen05.
+            (gradient, 64, torch.bfloat16, False),
+            # TF32 reads K whole up to 1024 elements of a row.
+            (gradient, 2048, torch.float32, True),
+            (gradient, 512, torch.float32, False),
+        ):
+            with (
+                self.subTest(fn=fn.__name__, k=k, dtype=dtype),
+                patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"),
+            ):
+                shapes = ((1, k), (512, k), (1, 512))
+                args = [cuda_tensor(*shape, dtype=dtype) for shape in shapes]
+                dot, *rest = helion_sources(fn, *args)
+                self.assertRegex(dot, r"torch\.(?:addmm|mm)\(|hl\.dot\(")
+                self.assertEqual(len(rest), split)
+                if not split or dtype != torch.bfloat16:
+                    continue
+                x, w, h = (torch.empty(shape, dtype=dtype) for shape in shapes)
+                # relu(h) keeps y + h with it, in the second kernel.
+                bias = () if fn is activation else (h[0],)
+                with (
+                    gb300_target(),
+                    patch_cute_mma_support(default_cute_mma_support()),
+                ):
+                    bound = cpu_bind(
+                        PyCodeCache.load(dot).kernel, (x, w.T, *bias, h.clone())
+                    )
+                    code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn("tcgen05", code)
+
     def test_opposite_vectors(self):
         # One flat output axis for both products, with different matrix axes.
         a = cuda_tensor(1, 512, dtype=torch.bfloat16)
@@ -2641,6 +2695,25 @@ class TestMatmulFusion(TestCase):
                 self.assertEqual("in2[" in dot, not with_row)
                 self.assertEqual(" + " in row, with_row)
 
+    @skipUnlessBackends(["cute"])
+    def test_scalar_of_a_product_beside_it(self):
+        # The second kernel reduces the product and reads the scalar first.
+        # Tracing that scalar back to the dot as if it were a copy of the
+        # product found no element to follow.
+        def product(reader):
+            return lambda x, w: reader(x @ w)
+
+        x = cuda_tensor(2048, 1000, dtype=torch.bfloat16)
+        w = cuda_tensor(1000, 16, dtype=torch.bfloat16)
+        for reader in (
+            lambda y: y.amax() - y,
+            lambda y: y.mean() * y,
+            lambda y: (y.amax(), y.amax() == y),
+        ):
+            sources = helion_sources(product(reader), x, w)
+            self.assertEqual(len(sources), 2)
+            self.assertIn("torch.addmm(", sources[0])
+
     def test_keep_side_output_rounding(self):
         def fp16(a, b, r):
             h = a @ b + r
@@ -2877,6 +2950,67 @@ class TestMatmulFusion(TestCase):
         self.assertIn("torch.relu(", operand)
         self.assertIn("torch.addmm(", dot)
         self.assertNotIn("torch.relu(", dot)
+
+    @skipUnlessBackends(["cute"])
+    def test_head_split_joins_a_product_that_stores_it(self):
+        def split(y, seq, head):
+            return y.view(-1, seq, y.size(1) // head, head).transpose(1, 2)
+
+        def heads(seq, head):
+            return lambda x, w: split(x @ w, seq, head).contiguous()
+
+        def biased(x, w, b):
+            return split(torch.addmm(b, x, w), 512, 64).contiguous()
+
+        def projections(x, *weights):
+            return tuple(split(x @ w, 77, 64).contiguous() for w in weights)
+
+        def merge(q, k, v):
+            y = torch.bmm(torch.bmm(q, k), v)
+            return y.view(-1, 4, *y.shape[1:]).transpose(1, 2).flatten(2)
+
+        def bf16(*shape):
+            return cuda_tensor(*shape, dtype=torch.bfloat16)
+
+        # The TMA store writes 128 or 64 rows by 32 columns at a time. Only
+        # runs that hold such boxes let the dot's tile store the split.
+        x, w = bf16(2048, 768), bf16(768, 768)
+        (dot,) = helion_sources(heads(512, 64), x, w)
+        self.assertIn("% 512", dot)
+        self.assertIn("% 64", dot)
+        y = bf16(4 * 77, 768)
+        for fn, args in (
+            # 77 tokens leave no run of 64 rows, 16-column heads none of 32.
+            (heads(77, 64), (y, w)),
+            (heads(512, 16), (x, w)),
+            # K = 1000 ends in a tail, which the split's store cannot take.
+            (heads(512, 64), (bf16(2048, 1000), bf16(1000, 768))),
+            (biased, (x, w, bf16(768))),
+        ):
+            with self.subTest(rows=args[0].size(0), k=args[0].size(1)):
+                dot, copy = helion_sources(fn, *args)
+                self.assertIn("out0[tile_y, tile_x]", dot)
+                self.assertNotIn("torch.addmm(", copy)
+        sources = helion_sources(projections, y, w, bf16(768, 768), bf16(768, 768))
+        for source in sources:
+            self.assertFalse("torch.addmm(" in source and " % " in source)
+
+        # SIMT stores each element at any address. A plain matrix has no
+        # runs to check, not even in a batch of 2**29 elements.
+        (dot,) = helion_sources(heads(77, 64), y.float(), w.float())
+        self.assertIn("% 77", dot)
+        q, k = bf16(32, 4096, 128), bf16(32, 128, 4096)
+        self.assertEqual(len(helion_sources(lambda q, k: q @ k * 0.5, q, k)), 1)
+
+        # The heads of a batched product merge the same way.
+        q, v = bf16(32, 256, 64), bf16(32, 256, 64)
+        *_, dot = helion_sources(merge, q, q.mT, v)
+        self.assertIn("torch.baddbmm(", dot)
+        self.assertIn(" % 4", dot)
+        v = bf16(32, 256, 16)
+        *_, dot, copy = helion_sources(merge, q, q.mT, v)
+        self.assertIn("out0[tile_z, tile_y, tile_x]", dot)
+        self.assertNotIn("torch.baddbmm(", copy)
 
 
 class TestMatmulPlan(TestCase):

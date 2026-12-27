@@ -337,7 +337,7 @@ def _transposed_self_read(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 def _read_then_write(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     # ``v`` is read before the ``+=`` and stored after it: a lazily rendered
-    # load would observe the write
+    # load would observe the write, so ``out2`` is stored first
     n = a.size(0)
     k = b.size(2)
     out = torch.zeros([n, 16, k], dtype=torch.float32, device=a.device)
@@ -348,6 +348,26 @@ def _read_then_write(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         cols = 0 + hl.arange(16)
         v = out[tile_n, rows, tile_k]
         out[tile_n, rows, tile_k] += hl.dot(
+            a[tile_n, rows, cols], b[tile_n, rows, tile_k]
+        )
+        out2[tile_n, rows, tile_k] = v + a[tile_n, rows, tile_k]
+    return out, out2
+
+
+def _exchange(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # each store reads the window that the other one writes: no order of the
+    # two serves a lazily rendered load
+    n = a.size(0)
+    k = b.size(2)
+    out = torch.zeros([n, 16, k], dtype=torch.float32, device=a.device)
+    out2 = torch.zeros([n, 16, k], dtype=torch.float32, device=a.device)
+    block_k = hl.register_block_size(k)
+    for tile_n, tile_k in hl.tile([n, k], block_size=[1, block_k]):
+        rows = 0 + hl.arange(16)
+        cols = 0 + hl.arange(16)
+        v = out[tile_n, rows, tile_k]
+        v2 = out2[tile_n, rows, tile_k]
+        out[tile_n, rows, tile_k] = v2 + hl.dot(
             a[tile_n, rows, cols], b[tile_n, rows, tile_k]
         )
         out2[tile_n, rows, tile_k] = v + a[tile_n, rows, tile_k]
@@ -473,7 +493,7 @@ def _chain_args(dtype: torch.dtype):
         (_int_arg_window, (*_small_args(), 16), {}, "runtime value"),
         (_plain_dot, _small_args(), {"static_shapes": False}, "must be static"),
         (_transposed_self_read, _small_args(), {}, "another layout"),
-        (_read_then_write, _small_args(), {}, "used after it"),
+        (_exchange, _small_args(), {}, "used after it"),
         (_f16_chain, _chain_args(torch.float16), {}, "float16"),
         (_col_norm_dot, _small_args(), {}, "over the last dim"),
         (_row_norm_nokeep, _small_args(), {}, "keepdim=True"),
@@ -488,6 +508,13 @@ def test_refusals(fn, args, settings, needle) -> None:
     assert _program_ is None and reason is not None and needle in reason, reason
     with pytest.raises(InvalidConfig, match="available only for roots"), bound.env:
         bound.config_spec.normalized_config(_config(bound, **{KEY: family.MODE_ON}))
+
+
+def test_a_store_that_reads_an_old_value_comes_before_its_update() -> None:
+    program, reason = _program(_bind(_read_then_write, _small_args()))
+    assert program is not None, reason
+    (item,) = program.items
+    assert [store.ref.name for store in item.stores] == ["out2", "out"]
 
 
 def _cross_layout_read_back(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -1208,6 +1235,21 @@ def test_backward_gram_matches_float64(bk: int) -> None:
     refs = _gram2_reference(*inputs, scale)
     for out, ref in zip(outs, refs, strict=True):
         assert _rel(out, ref) < TF32_REL
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="the register sub-block family runs mma.sync tf32 (sm_80+)",
+)
+@pytest.mark.cuda
+@pytest.mark.parametrize("family_on", [True, False])
+def test_a_value_read_before_its_update_stays_old(family_on: bool) -> None:
+    torch.manual_seed(0)
+    a = torch.randint(-3, 4, (32, 64, 128), device=DEVICE).float()
+    b = torch.randint(-3, 4, (32, 64, 128), device=DEVICE).float()
+    out, out2 = _run(_read_then_write, (a, b), family_on=family_on)
+    assert torch.equal(out, a[:, :16, :16] @ b[:, :16])
+    assert torch.equal(out2, a[:, :16])
 
 
 _BITWISE_BASE: dict[str, tuple[tuple, tuple]] = {}

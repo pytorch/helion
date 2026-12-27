@@ -242,8 +242,8 @@ def test_other_reductions_are_no_sinks(case: str) -> None:
             )
             == ()
         )
-    with pytest.raises(exc.BackendUnsupported):
-        bound.to_code(bound.config_spec.default_config())
+    assert not bound.config_spec.tcgen05.search_enabled
+    bound.to_code(bound.config_spec.default_config())
 
 
 # How the TMEM load spreads a CTA's rows over the epilogue threads: one row

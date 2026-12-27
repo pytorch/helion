@@ -1809,16 +1809,14 @@ class ReductionLowering(InductorLowering):
             # TODO(jansel): combine multiple inputs into a single fake value
             raise NotImplementedError("reductions with >1 input")
 
-        dims = self._get_reduction_dims(node.meta["orig_node"], repr_input)
+        dims = self.reduced_dims(node, repr_input)
         if len(dims) != 1:
             raise exc.MultipleReductionDims
 
         env = CompileEnvironment.current()
 
-        active_block_id = (
-            env.backend.reduction_active_block_id(state, node, repr_input.size(dims[0]))
-            if not env.block_sizes[self.block_index].reduction
-            else None
+        active_block_id = env.backend.reduction_active_block_id(
+            state, node, dims[0], repr_input.size(dims[0])
         )
         if active_block_id is not None:
             strategy = env.backend.create_block_reduction_strategy(
@@ -1885,6 +1883,10 @@ class ReductionLowering(InductorLowering):
             # accumulator. A plain interpreter cast can drop a subnormal.
             return env.backend.cast_where_arm(result_ast, torch.float32, desired_dtype)
         return env.backend.cast_ast(result_ast, desired_dtype)
+
+    def reduced_dims(self, node: torch.fx.Node, fake_input: torch.Tensor) -> list[int]:
+        """The dims of ``fake_input``, the operand of ``node``, that it reduces."""
+        return self._get_reduction_dims(node.meta["orig_node"], fake_input)
 
     def get_masked_value(self, node: torch.fx.Node) -> float | bool | None:
         # reduction types that preserve zeroness
