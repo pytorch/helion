@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import functools
 from typing import TYPE_CHECKING
+import weakref
 
+import sympy
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import BackendFeature
@@ -28,10 +30,24 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Sequence
 
-    import sympy
+    from torch._inductor.ir import IRNode
     from torch._inductor.scheduler import BaseSchedulerNode
 
 MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+
+# The storage_range() of each graph input that a view leaves, by its name.
+VIEWED_RANGES: weakref.WeakKeyDictionary[
+    object, dict[str, tuple[sympy.Expr, sympy.Expr]]
+] = weakref.WeakKeyDictionary()
+
+
+def storage_range(buffer: IRNode) -> tuple[sympy.Expr, sympy.Expr]:
+    """The first element of `buffer`'s storage that a kernel may read, counted
+    from `buffer`'s own first, and the one after the last: 0 and storage_size()
+    unless an as_strided of this graph input leaves it, or may leave it if the
+    sizes are dynamic (lowering.strided_inputs)."""
+    viewed = VIEWED_RANGES.get(V.graph, {}).get(buffer.get_name())
+    return viewed or (sympy.S.Zero, buffer.get_layout().storage_size())
 
 
 def python_wrapper() -> bool:

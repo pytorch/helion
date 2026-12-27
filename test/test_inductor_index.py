@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import itertools
 from types import SimpleNamespace
 import unittest
@@ -42,6 +43,7 @@ from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import run_cpu_reference
 from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import inductor_names_z0
 from helion._testing.inductor_cpu import stock_inductor_fusion
@@ -49,6 +51,7 @@ from helion._testing.inductor_cpu import symbolic_size
 from helion.inductor.codegen.kernel import HelionKernel
 from helion.inductor.codegen.kernel import misplaces_a_term
 from helion.inductor.codegen.unroll_runs import unroll_runs
+from helion.runtime.settings import _get_backend
 
 pytestmark = pytest.mark.cpu_only
 
@@ -647,6 +650,118 @@ class TestSpanSubscript(TestCase):
             source,
         )
         self.assertIn(".permute(0, 2, 1)", source)
+
+
+@skipUnlessBackends(["triton", "cute"])
+class TestStridedInputs(TestCase):
+    """Views of a graph input that leave it."""
+
+    @staticmethod
+    def code(fn, x):
+        return helion_output_code(fn, x, backend=_get_backend())
+
+    def test_a_kernel_takes_what_the_views_read(self):
+        for fn in (
+            lambda x: x.as_strided((3,), (2,)) + 1,
+            lambda x: torch.as_strided_copy(x, (3,), (2,)) + 1,
+            lambda x: F.pad(x.as_strided((3,), (2,)), (0, 2)) + 1,
+        ):
+            code = self.code(fn, cuda_tensor(2))
+            # Not in0[2*tile_x.index] of the two elements of x.
+            self.assertIn("reinterpret_tensor(arg0_1, (3, ), (2, ), 0)", code)
+            self.assertRegex(code, r"in0(\[tile_x\]|, \[tile_x\])")
+
+        # The view starts at the first element of the storage, x at the third.
+        x = cuda_tensor(8)[2:3]
+        for fn, subscript in (
+            (lambda x: x.as_strided((4,), (1,), 0) + 1, "tile_x"),
+            (
+                lambda x: x.as_strided((4,), (1,), 0).flip(0) + 1,
+                "3 + ((-1)*tile_x.index)",
+            ),
+        ):
+            code = self.code(fn, x)
+            self.assertIn("reinterpret_tensor(arg0_1, (4, ), (1, ), -2)", code)
+            self.assertIn(f"in0[{subscript}]", code)
+
+    def test_a_dynamic_input_may_be_shorter_than_its_view(self):
+        mode, n = symbolic_size(28)
+        x = cuda_tensor(n, mode=mode)
+        code = self.code(lambda x: x.as_strided((3,), (1,)).flip(0) + 1, x)
+        self.assertRegex(code, r"reinterpret_tensor\(arg0_1, \(max\(3, s\d+\), \)")
+
+    def test_a_view_at_a_dynamic_offset(self):
+        def beside_another_read(x, y):
+            # ATen sorts the view, which may start before x or past it.
+            part = x.as_strided((2,), (1,), y.size(0))
+            return x.flip(0) + 1, part.sort()[0]
+
+        def cut_at_a_static_one(x, y, start):
+            n = y.size(0)
+            return x.as_strided((16,), (1,), n)[start - n : start + 3 - n] + 1
+
+        def of_an_input_at_one(x, y):
+            s = x.size(0)
+            torch._check(s >= 18)
+            torch._check(s <= 29)
+            return x.as_strided((16,), (1,), 0)[s - 17 : s - 14] + 1
+
+        mode, n = symbolic_size(24)
+        data, y = cuda_tensor(64, mode=mode), cuda_tensor(n, mode=mode)
+        x = data[27:35]
+        for fn, args, expected in (
+            # The storage of x starts at -27, so in0 does.
+            (beside_another_read, (x, y), "in0[34 + ((-1)*tile_x.index)]"),
+            (
+                functools.partial(cut_at_a_static_one, start=34),
+                (x, y),
+                "reinterpret_tensor(arg0_1, (3, ), (1, ), 7)",
+            ),
+            (
+                functools.partial(cut_at_a_static_one, start=24),
+                (x, y),
+                "reinterpret_tensor(arg0_1, (3, ), (1, ), -3)",
+            ),
+            (
+                of_an_input_at_one,
+                (data.as_strided((n,), (0,), n), y),
+                "reinterpret_tensor(arg0_1, (3, ), (1, ), -17)",
+            ),
+        ):
+            code = helion_output_code(fn, *args, backend=_get_backend())
+            self.assertIn(expected, code)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_a_view_at_an_offset_that_a_kernel_computes(self):
+        def fn(x):
+            y = x.flip(0) + 1
+            n = y[0].item()
+            torch._check(n >= 0)
+            torch._check(n <= 7)
+            part = x.as_strided((16,), (1,), n)
+            return y, part.sort()[0], part[7 - n : 10 - n] + 1
+
+        # The flip runs before u0 = buf0.item(): NameError for a view of x that
+        # ends at u0 + 16, for 16 it is fine.
+        code = helion_output_code(
+            fn,
+            cuda_tensor(64, dtype=torch.int32, mode=symbolic_size(5)[0])[:2],
+            backend=_get_backend(),
+        )
+        self.assertIn("(reinterpret_tensor(arg0_1, (16, ), (1, ), 0), buf0)", code)
+        self.assertIn("(reinterpret_tensor(arg0_1, (3, ), (1, ), 7), ", code)
+
+    def test_a_view_inside_its_input_changes_nothing(self):
+        code = self.code(lambda x: x.as_strided((3,), (2,)).flip(0) + 1, cuda_tensor(6))
+        self.assertIn("(arg0_1, buf0)", code)
+        self.assertIn("in0[4 + ((-2)*tile_x.index)]", code)
+
+    def test_an_empty_view_changes_nothing(self):
+        def fn(x):
+            return x.as_strided((0, 3), (1, 1)), x + 1
+
+        code = helion_output_code(fn, cuda_tensor(6), backend=_get_backend())
+        self.assertRegex(code, r"helion_\w+\(arg0_1, ")
 
 
 @z0_axis
