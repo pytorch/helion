@@ -73,8 +73,10 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_NARROW_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
+from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
+from ..tcgen05_constants import supports_unfixed_prologue_k
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
 from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
 from ..tcgen05_constants import tcgen05_swap_ab_block_ks
@@ -1691,6 +1693,94 @@ def _one_wave_pairs(m: int, n: int, *, plain_16bit: bool) -> int:
 
 def _pairs_fill_quarter_wave(pairs: int, num_sms: int) -> bool:
     return pairs >= num_sms // 4
+
+
+def prologue_covers(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    *,
+    batch: int | None,
+    left: bool,
+    inputs: tuple[torch.dtype, ...],
+    residual: bool,
+    num_sms: int,
+    b_by_n: bool = True,
+) -> bool:
+    """Whether the first candidates of a 16-bit dot with a transform in the loads
+    of one operand, e.g. ``torch.relu(in0[tile_y, tile_r])``, reach an MMA.
+
+    ``inputs`` holds the dtype of each matrix that the transform reads. The
+    transform fills whole K tiles, and tiles of 64 rows and 64 columns. A partial
+    tile at the end of M or N needs one of these:
+
+    - The operand's own TMA box, for one input of the dot's dtype. A batch, or a
+      ``residual`` that the epilogue loads, rules it out. No candidate has this
+      tile yet where 64 does not divide M. The answer keeps such a transform in
+      the loop, as in ``relu(x) @ w.T, abs(x) @ v.T``, which register MMA runs.
+    - Pairs of CTAs. ``x + y`` and ``x.bfloat16()`` of an fp32 x need them. The
+      search mostly tries 256-row pairs where they fill a quarter of the
+      device. A batch also starts from 128-row pairs (``batched_pair128_matrix``).
+    - In a batch, one CTA of 128 rows, where N alone has a tail and A carries
+      the transform.
+
+    A dot of at most 32 rows runs transposed, over whole 64-column tiles. For
+    ``(x + y) @ w`` that needs w stored as [N, K] (``b_by_n``). ``relu(x) @ w``
+    can use the TMA box of x instead. What is left needs a narrower tile
+    (``narrow_prologue_tile``), or it leaves ``dot_acc = dot_acc + dot_product``
+    in each thread.
+    """
+    size = TCGEN05_ONE_CTA_MIN_BLOCK_M
+    if not supports_unfixed_prologue_k(k):
+        return False
+    converts = any(source != dtype for source in inputs)
+    if m <= TCGEN05_PROLOGUE_SWAP_AB_MAX_M:
+        if left and not b_by_n and inputs not in ((), (dtype,)):
+            return False
+        return n % size == 0 and not residual and (batch is None or not converts)
+    # Without a residual, a tile can be as narrow as N, e.g. 32 columns.
+    columns = size if residual else min(size, next_power_of_2(n))
+    if m % size == 0 and n % columns == 0:
+        return True
+    if batch is None:
+        if residual or inputs in ((), (dtype,)):
+            return not residual
+        if m % size == 0 or min(m, n) < TCGEN05_TWO_CTA_BLOCK_N:
+            return False
+        if converts and len(inputs) == 1:
+            # The search keeps these pairs on any grid (pair_only_prologue).
+            # They clip N as well.
+            widths = TCGEN05_TWO_CTA_PAIR_BLOCK_NS
+            return _pair_tile_columns(n, widths)[1] == TCGEN05_TWO_CTA_BLOCK_N
+        rows = -(-m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK)
+        columns = n // min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS)
+        return n % TCGEN05_TWO_CTA_BLOCK_N == 0 and _pairs_fill_quarter_wave(
+            rows * columns, num_sms
+        )
+    pairs = batch * -(-m // TCGEN05_TWO_CTA_BLOCK_M) * -(-n // TCGEN05_TWO_CTA_BLOCK_N)
+    if _pairs_fill_quarter_wave(pairs, num_sms) and batched_pair_matrix(
+        itemsize=dtype.itemsize,
+        rank3_operand=True,
+        static_m=m,
+        static_n=n,
+        static_k=k,
+        ab_tma=True,
+    ):
+        return True
+    if residual:
+        return False
+    if not converts and batched_pair128_matrix(
+        itemsize=dtype.itemsize,
+        rank3_operand=True,
+        static_m=m,
+        static_n=n,
+        static_k=k,
+        ab_tma=True,
+        batch=batch,
+    ):
+        return True
+    return left and m % TCGEN05_ONE_CTA_MAX_BLOCK_M == 0 and n >= size and n % 16 == 0
 
 
 def member_grid_supported(

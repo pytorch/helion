@@ -19,6 +19,7 @@ from typing import cast
 
 import torch
 
+from ...._utils import cdiv
 from ....exc import InvalidConfig
 from ....runtime.config import Config
 from ..cute_simt_gemv import simt_gemv_bm_for_m
@@ -161,6 +162,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
+from ..tcgen05_constants import narrow_prologue_tile
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
 from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_subtile
@@ -7265,6 +7267,134 @@ def swapped_decode_prologue_seed_configs(state: CuteTcgen05Config) -> list[Confi
     return out
 
 
+def _prologue_tile_fits(state: CuteTcgen05Config, values: dict[str, Any]) -> bool:
+    """Whether the transform of an operand fills the tiles of ``values``. A
+    pair of CTAs clips its last tile. One CTA transforms whole tiles only."""
+    extents = state.matmul_compile_time_static_extents
+    tiles = facts._matmul_config_tiles(state, values)
+    if (
+        extents is None
+        or not isinstance(m := extents[0], int)
+        or not isinstance(n := extents[1], int)
+        or tiles is None
+        or state.prologue_raw_mode in ("row_gather", "tma_shifted")
+        # Sums over the rows of x beside the product have rules of their own.
+        or state.a_side_k_reduction
+    ):
+        return True
+    bm, bn, _ = cast("tuple[int, int, int]", tiles)
+    if values.get("tcgen05_cluster_m") == 2:
+        config = {**values, "block_sizes": list(values["block_sizes"])}
+        repair._fix_cluster_m2_search_config(state, config)
+        if config["tcgen05_cluster_m"] == 2:
+            return True
+        # Too few pairs for the device: the search runs one CTA instead.
+        bm = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    return facts.one_cta_prologue_fits(
+        m,
+        n,
+        bm=bm,
+        bn=bn,
+        side=state.prologue_side or "A",
+        edges=False,
+        batched=state.prologue_is_batched,
+        swapped=state.swap_ab,
+    )
+
+
+def _whole_prologue_tiles(
+    state: CuteTcgen05Config, seeds: list[Config]
+) -> list[Config]:
+    """Leave out the tiles that the transform of an operand cannot fill.
+
+    For
+
+        F.linear(x, w)    # x: [256, 768] bf16, w: [192, 768] fp32
+
+    the first seed was block_sizes=[128, 256, 64]. Its partial tile leaves
+    the whole product to the threads:
+
+        dot_acc = dot_acc + dot_product
+
+    That took 7760 us on a GB300, and [128, 64, 64] takes 6.3 us."""
+    return [seed for seed in seeds if _prologue_tile_fits(state, seed.config)]
+
+
+def untuned_prologue_config(state: CuteTcgen05Config) -> Config | None:
+    """The tile of an untuned product that transforms an operand:
+
+        acc = torch.addmm(acc, x[tile_y, tile_r], w[tile_r, tile_x].bfloat16())
+
+    Every CTA converts the part of w under its own columns. A K step waits for
+    that load, for about as long as it takes to convert 40 columns. The wide
+    tiles of the first seeds leave most SMs idle on a small grid: 6 CTAs of
+    [128, 256, 64] took 91.9 us for 256 x 768 outputs and K = 3072 (GB300),
+    and 96 of [128, 16, 128] take 12.1. A transform of x costs the same for
+    each row."""
+    extents = state.matmul_compile_time_static_extents
+    specs = facts._matmul_axis_specs(state)
+    if (
+        state.swap_ab
+        or state.prologue_is_batched
+        or state.prologue_paired_k
+        or state.a_side_k_reduction
+        or state.prologue_raw_mode in ("row_gather", "tma_shifted")
+        or extents is None
+        or not all(isinstance(size, int) for size in extents)
+        or specs is None
+        or any(index is None for index, _ in specs)
+    ):
+        return None
+    m, n, k = cast("tuple[int, int, int]", extents)
+    pipelines: dict[object, dict[str, Any]] = {}
+    for seed in prologue_seed_configs(state):
+        if (
+            seed.config["tcgen05_cluster_n"] == 1
+            and seed.config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1) == 1
+            and seed.config["tcgen05_cta_group"] == "auto"
+            # A pair that stages A in TMEM takes K tiles of 64 only. As the
+            # template of (x + y) @ w it left one CTA of [128, 128, 128]:
+            # 21.6 us for 1024 x 4096 outputs and K = 1024 (GB300), where
+            # the pair of [256, 256, 128] takes 14.9.
+            and seed.config.get(TCGEN05_A_SOURCE_CONFIG_KEY) != TCGEN05_A_SOURCE_TMEM
+        ):
+            pipelines.setdefault(seed.config["tcgen05_cluster_m"], seed.config)
+    best: tuple[tuple[int, int], Config] | None = None
+    for ctas, bm, bn in (
+        *((1, bm, bn) for bm in (64, 128) for bn in (16, 32, 64, 128, 256)),
+        *((2, 256, bn) for bn in (64, 128, 256)),
+    ):
+        bk = 128 if k % 128 == 0 else 64
+        ab_stages = smem.max_ab_stages_that_fit(
+            state, bm=bm, bn=bn, bk=bk, cluster_m=ctas
+        )
+        if (
+            ctas not in pipelines
+            or ab_stages < 2
+            or not facts.matmul_tile_admitted(state, (bm, bn, bk))
+        ):
+            continue
+        values = dict(pipelines[ctas])
+        values["block_sizes"] = list(values["block_sizes"])
+        for (index, _), size in zip(specs, (bm, bn, bk), strict=True):
+            values["block_sizes"][cast("int", index)] = size
+        values["tcgen05_ab_stages"] = ab_stages
+        values[TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY] = 8
+        if not _prologue_tile_fits(state, values):
+            continue
+        waves = cdiv(ctas * cdiv(m, bm) * cdiv(n, bn), state.config_spec.num_sm)
+        width = {"A": bm, "B": bn}.get(state.prologue_side or "A", bm + bn) // ctas
+        cost = waves * (40 + width), bn
+        if best is not None and best[0] <= cost:
+            continue
+        try:
+            state.config_spec.normalize(values)
+        except InvalidConfig:
+            continue
+        best = cost, Config.from_dict(values)
+    return best[1] if best is not None else None
+
+
 def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Compiler seeds for unified operand-A / operand-B tcgen05 prologues."""
     if state.swap_ab:
@@ -7350,6 +7480,29 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             (64, 128, 1, 1, "persistent_blocked", 4),
         )
     )
+    extents = state.matmul_compile_time_static_extents
+    if extents is not None and not facts.one_cta_prologue_edges(state):
+        static_m, static_n = extents[:2]
+        narrow = (
+            narrow_prologue_tile(static_m, static_n)
+            if isinstance(static_m, int) and isinstance(static_n, int)
+            else None
+        )
+        if narrow is not None:
+            # Tiles of 128 or 256 columns end N = 136 or 192 in a partial tile,
+            # which a transform in a separate box or in a batch cannot fill.
+            candidates.append((*narrow, 1, 1, "persistent_blocked", 4))
+            if narrow[1] == 64:
+                candidates.append((256, 64, 2, 1, "persistent_blocked", 4))
+    if state.batched_pair128_matrix:
+        # The transform fills each matrix's partial tile on a pair of
+        # 128 rows, as the plain dot does.
+        candidates.extend(
+            (
+                (128, 128, 2, 1, "persistent_blocked", 4),
+                (128, 64, 2, 1, "persistent_blocked", 4),
+            )
+        )
     if state.a_side_k_reduction:
         candidates.append((256, 256, 2, 2, "persistent_interleaved", 4))
     # Paired-K prologues merge two half_k halves into one hardware bk = 2 * bk
@@ -7377,7 +7530,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         bn = min(max(bn_req, n_lo), n_hi)
         if state.a_side_k_reduction and bm < 128:
             continue
-        if cm == 2 and bm < 256:
+        if cm == 2 and bm < bm_req:
             cm, cn = 1, 1
         ab = smem.max_ab_stages_that_fit(
             state, bm=bm, bn=bn, bk=eff_bk, cluster_m=cm, cluster_n=cn
@@ -7411,7 +7564,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             cfg["tcgen05_flat_role_coordinates"] = False
             cfg["tcgen05_cluster_m"] = cm
             cfg["tcgen05_cluster_n"] = cn
-            cfg["tcgen05_cta_group"] = "auto"
+            cfg["tcgen05_cta_group"] = "two" if cm == 2 and bm == 128 else "auto"
             cfg["tcgen05_ab_stages"] = ab
             cfg["tcgen05_c_stages"] = 2
             if TCGEN05_A_SOURCE_CONFIG_KEY in cfg:
@@ -7960,7 +8113,7 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 break
     if tmem_extra:
         out = [*out[:2], *tmem_extra, *out[2:]]
-    return out
+    return _whole_prologue_tiles(state, out)
 
 
 def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:

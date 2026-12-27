@@ -513,8 +513,14 @@ class HelionCSEProxy(CSEProxy):
             # the same: bf16 and fp16 values are exact in fp32 and tf32, and the
             # dot accumulates in fp32 either way.
             return kernel.as_tensor(x)
+        # A compute cast to bf16 must keep tmp1.to(torch.float32) for
+        # arithmetic. Only a request for the narrow dtype can use tmp1.
         source = kernel.cast_sources.get(x.name)
-        if source is not None and source.dtype == dtype:
+        if (
+            source is not None
+            and source.dtype == dtype
+            and (not use_compute_types or upcast_compute_type(dtype) == dtype)
+        ):
             # A cast back to a value's dtype, through one that holds each of
             # its values exactly, is the value: any(x.to(torch.int64).to(
             # torch.bool)) reads the bool x, where each lane would widen to
@@ -522,13 +528,21 @@ class HelionCSEProxy(CSEProxy):
             return source
         if not (kernel.rolled and x in kernel.dot_results):
             value = self._typed_cast(x, dtype, kwargs)
+            # Keep the rounded operand of a widening. A dot can read tmp1
+            # directly, while a pointwise consumer still computes on tmp2:
+            #     tmp1 = tmp0.to(torch.bfloat16)
+            #     tmp2 = tmp1.to(torch.float32)
+            #     acc = torch.addmm(acc, tmp1, rhs)
+            # Recasting tmp2 to bf16 for the dot repeats the conversion.
             # Where a cast to bf16 or fp16 rounds through that dtype
             # (rounds_narrow_casts()), int16 to bf16 and back rounds, where
             # computed in float32 it would not.
             through = dtype if rounds_narrow_casts() else value.dtype
-            if exact_cast(x.dtype, through):
-                kernel.cast_sources[value.name] = x
             self._note_rounded_value(kernel, x, dtype, kwargs, value)
+            if exact_cast(x.dtype, through) or (
+                x.dtype is not None and kernel.rounded_values.get(value.name) == x.dtype
+            ):
+                kernel.cast_sources[value.name] = x
             return value
         # A bf16 matmul output saved for backward is rounded between the dot and
         # its reduction. Emitted in the K loop, the rounding reads the running sum

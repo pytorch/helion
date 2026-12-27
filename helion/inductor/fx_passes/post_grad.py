@@ -39,6 +39,7 @@ from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
 from .explicit_casts import restore_conversions
 from .online_softmax import online_softmax_patterns
+from .widened_products import multiply_before_widening
 
 
 class HelionPostGradPrePass(CustomGraphPass):
@@ -360,6 +361,44 @@ def _keep_k_padding(
     return left, right
 
 
+def _prefer_output_padding(
+    product: torch.fx.Node,
+    left: torch.fx.Node,
+    right: torch.fx.Node,
+    a: torch.fx.Node,
+    b: torch.fx.Node,
+    exits: list[torch.fx.Node],
+) -> bool:
+    """Move an M or N pad across a small product if its fringe costs less.
+
+    For (x @ pad(w.T, [0, 3]))[:, :61], w has 61 contiguous rows of
+    K elements. In pad(x @ w.T, [0, 3])[:, :61] only the last three
+    columns need zeros. Charge those writes: topk reads a slice of
+    a padded allocation, with a separate 40 x 3 zero fill. A fused
+    reader can eliminate the fill, as for a column reduction.
+    """
+    # Move a single private pad. Two input pads would require filling
+    # both rows and columns, potentially in separate kernels.
+    if a is not left and b is not right:
+        return False
+    source, pad = (left, a) if a is not left else (right, b)
+    x, y = left.meta["val"], right.meta["val"]
+    if (
+        len(pad.users) != 1
+        # Even pad_mm's own slice can expose the fringe if returned.
+        # In the original product inf * 0 could have written NaNs there.
+        or any(needs_cat_storage(node) for node in exits)
+        or x.stride(-1) != 1
+        or y.stride(-2) != 1
+        or not HelionChoices.direct_matmul_loads(x, y, require_k_loop=False)
+        or HelionChoices.direct_matmul_loads(a.meta["val"], b.meta["val"])
+    ):
+        return False
+    copied = source.meta["val"].nbytes + pad.meta["val"].nbytes
+    fringe = product.meta["val"].nbytes - exits[0].meta["val"].nbytes
+    return 0 < fringe < copied
+
+
 def _computed_k_tail(
     a: torch.fx.Node, left: torch.fx.Node, right: torch.fx.Node
 ) -> bool:
@@ -536,7 +575,8 @@ def remove_matmul_padding(graph: torch.fx.Graph) -> bool:
 
     The padded graph needs a separate copy of w and masked bias loads.
     If the original K rows are unaligned, retain the copies needed for
-    aligned loads of one or both operands.
+    aligned loads of one or both operands. For a small plain product,
+    move a private M or N pad to the output when that costs less.
     """
     aten = torch.ops.aten
     if not graph.find_nodes(
@@ -558,8 +598,6 @@ def remove_matmul_padding(graph: torch.fx.Graph) -> bool:
             continue
         x, y = left.meta["val"], right.meta["val"]
         direct = HelionChoices.direct_matmul_loads(x, y)
-        if not direct and (a is left or b is right):
-            continue
         if not direct and not all(
             isinstance(d, int)
             for t in (x, y, a.meta["val"], b.meta["val"])
@@ -611,7 +649,13 @@ def remove_matmul_padding(graph: torch.fx.Graph) -> bool:
         ):
             continue
         changed = [product]
-        if not direct:
+        move_pad = not direct and x.size(-1) == a.meta["val"].size(-1)
+        if move_pad:
+            if bias or not _prefer_output_padding(product, left, right, a, b, exits):
+                continue
+        elif not direct:
+            if a is left or b is right:
+                continue
             pair = _keep_k_padding(product, left, right, a, b, changed)
             if pair is None:
                 continue
@@ -621,6 +665,22 @@ def remove_matmul_padding(graph: torch.fx.Graph) -> bool:
             updater = FakeTensorUpdater(graph.owning_module)
         padded = product.meta["val"]
         product.args = (*bias, left, right)
+        if move_pad:
+            # Keep the slices and the materialization boundary between
+            # the small dot and the computation on its cropped result.
+            dm = padded.size(-2) - x.size(-2)
+            dn = padded.size(-1) - y.size(-1)
+            users = list(product.users)
+            with graph.inserting_after(product):
+                pad = graph.call_function(
+                    aten.constant_pad_nd.default, (product, [0, dn, 0, dm])
+                )
+            if "custom" in product.meta:
+                pad.meta["custom"] = product.meta["custom"].copy()
+            for user in users:
+                user.replace_input_with(product, pad)
+            updater.incremental_update_from_nodes([product, pad])
+            continue
         for exit_node in exits:
             if exit_node is not product:
                 changed.extend(
@@ -790,6 +850,9 @@ class HelionPostGradPass(CustomGraphModulePass):
                 and not inductor_config.cpp_wrapper
                 and not inductor_config.fx_wrapper
             ):
+                if multiply_before_widening(gm.graph):
+                    gm.graph.lint()
+                    gm.recompile()
                 if remove_matmul_padding(gm.graph):
                     gm.graph.lint()
                     gm.recompile()

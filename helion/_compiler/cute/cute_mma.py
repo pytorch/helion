@@ -21535,18 +21535,17 @@ def _tcgen05_operand_prologue_planned(
             bn=bn,
             bk=eff_bk,
         )
-        m_tail_ok = is_row_gather and match.side == "A"
-        n_tail_ok = (
-            match.is_batched
-            and match.side == "A"
-            and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
-            and bn >= 64
-            and n_size > 0
-            and n_size % 16 == 0
-            and not candidate.operands.swapped
-        )
-        if (m_size % bm != 0 and not m_tail_ok) or (
-            n_size % bn != 0 and not padded_n_ok and not n_tail_ok
+        if not facts.one_cta_prologue_fits(
+            m_size,
+            n_size,
+            bm=bm,
+            bn=bn,
+            side=match.side,
+            edges=False,
+            row_gather=is_row_gather,
+            batched=match.is_batched,
+            swapped=candidate.operands.swapped,
+            padded_n=padded_n_ok,
         ):
             return False
     xw = cfg.get(TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY, 4)
@@ -21564,6 +21563,13 @@ def _tcgen05_operand_prologue_planned(
     elif xw not in TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES:
         return False
     env = CompileEnvironment.current()
+    if secondary is None:
+        # In addmm(acc, relu(x), w) only x is covered by the prologue.
+        # If w has an odd 16-bit row stride, its TensorMap fails after we
+        # discard the SIMT loads, leaving no way to emit the addmm.
+        peer = candidate.operands.rhs if match.side == "A" else candidate.operands.lhs
+        if not _tcgen05_tma_operand_is_aligned(env, peer):
+            return False
     return all(
         p.tensors_base_aligned(env) for p in candidate.operands.all_prologues
     ) and (

@@ -201,6 +201,11 @@ def _bound_base_misaligned(env: CompileEnvironment, tensor: torch.Tensor) -> boo
     )
 
 
+def stages_by_default(numel: int) -> bool:
+    """Whether an unaligned operand warrants an unconditional copy."""
+    return numel >= STAGING_MIN_ELEMENTS
+
+
 def _needs_staging(
     tensor: torch.Tensor, *, bound_misaligned: bool = False
 ) -> int | None:
@@ -221,7 +226,7 @@ def _needs_staging(
     offset = tensor.storage_offset()
     if not all(type(value) is int for value in (*strides, *sizes, offset)):
         return None
-    if math.prod(sizes) < STAGING_MIN_ELEMENTS:
+    if not stages_by_default(math.prod(sizes)):
         return None
     if any(
         size != 1 and stride == 0 for size, stride in zip(sizes, strides, strict=True)

@@ -22,8 +22,8 @@ from .tcgen05_constants import TCGEN05_COL_REDUCTION_TWO_CTA_SYNC_BYTES
 from .tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from .tcgen05_constants import TCGEN05_TMEM_A_STAGES
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
-from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import Tcgen05RowvecAuxRow
+from .tcgen05_constants import prologue_n_pair
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 from .tcgen05_constants import tcgen05_aux_ring_smem_bytes_per_cta
 from .tcgen05_constants import tcgen05_c_smem_bytes_per_cta
@@ -877,15 +877,8 @@ def tcgen05_prologue_w2c2_admitted(
         and cluster_m == 2
         and cluster_n == 2
         and bm == TCGEN05_TWO_CTA_BLOCK_M
-        and bn == 2 * TCGEN05_TWO_CTA_BLOCK_N
         and eff_bk == 64
-        and isinstance(m_size, int)
-        and isinstance(n_size, int)
-        and isinstance(k_size, int)
-        and m_size % TCGEN05_TWO_CTA_BLOCK_M == 0
-        and n_size >= 4 * TCGEN05_TWO_CTA_BLOCK_N
-        and n_size % (4 * TCGEN05_TWO_CTA_BLOCK_N) == 0
-        and k_size % 64 == 0
+        and prologue_n_pair(m_size, n_size, k_size) == (bn, cluster_n)
     )
 
 

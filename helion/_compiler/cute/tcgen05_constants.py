@@ -22,6 +22,19 @@ if TYPE_CHECKING:
 
 # Warp MMA tiles that can compete with a native tile on scalar copies.
 COLLECTIVE_M_SIZES = (32, 64, 128)
+# (M, N, K) tiles offered by CuteCollectiveMatmulHeuristic and priced by Inductor.
+COLLECTIVE_SEED_TILES = (
+    (64, 32, 64),
+    (64, 64, 64),
+    (32, 32, 64),
+    (32, 32, 32),
+    (128, 32, 64),
+    (64, 32, 32),
+    (128, 64, 128),
+    (64, 64, 128),
+    (32, 64, 32),
+    (32, 64, 64),
+)
 
 # Validated CtaGroup.TWO autotune/runtime envelope for the B200 CuTe path.
 # Re-verify the K-cap runtime and guard-boundary tests before raising the
@@ -1421,6 +1434,28 @@ TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
 # cluster is gang-scheduled, so a CTA that waits for its peers' partials
 # never waits on a CTA that has not started.
 TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+TCGEN05_PROLOGUE_GROUP_K_SIZES = frozenset({64, 128, 256})
+
+
+def supports_unfixed_prologue_k(k_size: int) -> bool:
+    """Can a transform cover K with whole tiles without a fixed group loop?"""
+    width = min(TCGEN05_PROLOGUE_GROUP_K_SIZES)
+    return k_size >= width and k_size % width == 0
+
+
+def narrow_prologue_tile(m: int, n: int) -> tuple[int, int] | None:
+    """The one-CTA tile that divides M and an N such as 136 or 192, for a transform
+    that cannot fill a partial tile. Its N is the widest power of two in N:
+        for tile_z, tile_y, tile_x in hl.tile([16, 64, 136]):  # [1, 64, 8]
+            ... tmp1 = torch.relu(in1[tile_z, tile_r, tile_x]) ...
+    Repair widens tiles of 8 columns under a longer N, e.g. 504, to 16, which
+    leaves a partial tile again."""
+    width = n & -n
+    if m % 64 or not 8 <= width < min(n, 128) or n // width > 32:
+        return None
+    return 128 if m % 128 == 0 else 64, width
+
+
 # Dedicated transform-warp count (4 or 8) for unified operand-A / operand-B
 # pointwise and weight-dequant prologues.
 TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"
@@ -3216,3 +3251,26 @@ def tcgen05_swapped_prologue_padded_n(
         and 0 < n < bn
         and k % bk == 0
     )
+
+
+def prologue_n_pair(
+    m: object, n: object, k: object, *, shifted: bool = False
+) -> tuple[int, int] | None:
+    """Widest N-paired A transform and its cooperative cluster width.
+
+    A pair can use a trailing N subtile. Sharing the transform of
+    a[tile_y, tile_r] with the next pair via DSMEM needs two whole
+    N tiles and an unmasked K slice.
+    """
+    bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
+    if not (
+        isinstance(m, int)
+        and isinstance(n, int)
+        and isinstance(k, int)
+        and m % TCGEN05_TWO_CTA_BLOCK_M == 0
+        and n >= bn
+        and n % TCGEN05_TWO_CTA_BLOCK_N == 0
+        and (shifted or k % 64 == 0)
+    ):
+        return None
+    return bn, 2 if n % (2 * bn) == 0 and k % 64 == 0 else 1

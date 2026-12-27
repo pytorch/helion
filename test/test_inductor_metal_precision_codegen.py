@@ -128,3 +128,18 @@ def test_cast_back_skips_only_exact_casts(
     with config.patch(emulate_precision_casts=emulate), mps_kernel() as (_, ops):
         back = ops.to_dtype(ops.to_dtype(value, torch.bfloat16), source)
     assert (back is value) is exact
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cast_back_respects_the_consumers_compute_type(dtype: torch.dtype) -> None:
+    # A dot takes value directly. A pointwise op still reads the widened
+    # float32 value, even if both request the same 16-bit result dtype.
+    value = variable(dtype)
+    with mps_kernel() as (_, ops):
+        V.interpreter.current_node.users = [
+            SimpleNamespace(target="dot"),
+            SimpleNamespace(target="add"),
+        ]
+        wide = ops.to_dtype(value, torch.float32)
+        assert ops.to_dtype(wide, dtype, use_compute_types=False) is value
+        assert ops.to_dtype(wide, dtype).dtype == torch.float32

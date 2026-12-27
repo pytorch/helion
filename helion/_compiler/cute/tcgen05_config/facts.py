@@ -242,6 +242,25 @@ def _matmul_axis_specs(
     return specs[0], specs[1], specs[2]
 
 
+def matmul_tile_admitted(state: CuteTcgen05Config, tile: tuple[int, int, int]) -> bool:
+    """Whether the kernel's M, N and K block sizes can be ``tile``.
+
+    The search range alone does not say so. With
+    ``hl.register_block_size(128, 256)`` for a K of 320, the search caps K
+    at 64 and its range is [64, 64], but normalization raises a 64 to 128
+    (``BlockSizeSpec._normalize``)."""
+    specs = _matmul_axis_specs(state)
+    fragments = _matmul_block_fragments(state)
+    if specs is None or fragments is None:
+        return False
+    blocks = state.config_spec.block_sizes
+    return all(
+        fragment.low <= size <= fragment.high
+        and (index is None or blocks[index].min_size <= size)
+        for (index, _), fragment, size in zip(specs, fragments, tile, strict=True)
+    )
+
+
 def _matmul_block_indices(state: CuteTcgen05Config) -> tuple[int, int, int] | None:
     if state.matmul_block_ids is None:
         return None
@@ -2939,6 +2958,62 @@ def radix_store_renders(state: CuteTcgen05Config, config: dict[str, object]) -> 
 
 
 PROLOGUE_PERSISTENT_PID_REASON = "operand prologues lower on persistent schedules"
+
+
+def one_cta_prologue_edges(state: CuteTcgen05Config) -> bool:
+    """The transform stays in the input TMA box and has no separate stores."""
+    return (
+        state.prologue_active
+        and state.prologue_side in ("A", "B")
+        and state.prologue_raw_mode == "inplace"
+        and not state.prologue_is_batched
+        and not state.prologue_paired_k
+        and not state.prologue_has_side_store
+        and not state.prologue_side_2d_modes
+        and not state.a_side_k_reduction
+        and not state.swap_ab
+        and not state.has_reduction_sink
+        and not state.aux_kernel_detected
+    )
+
+
+def one_cta_prologue_fits(
+    m: int,
+    n: int,
+    *,
+    bm: int,
+    bn: int,
+    side: str,
+    edges: bool,
+    row_gather: bool = False,
+    shifted_rows: bool = False,
+    batched: bool = False,
+    swapped: bool = False,
+    padded_n: bool = False,
+) -> bool:
+    """Whether a transform fills each M x N tile that one CTA computes.
+
+    A transform with a TMA box or shared memory of its own writes whole tiles:
+    256 x 192 outputs take tiles of 128 x 64, not of 128 x 128, whose second
+    column of tiles is half empty. With ``edges`` it may end in a partial tile.
+    A pair of CTAs clips its last tile instead."""
+    rows = m % bm == 0 or edges or ((row_gather or shifted_rows) and side == "A")
+    columns = (
+        n % bn == 0
+        or padded_n
+        or edges
+        or shifted_rows
+        or (
+            batched
+            and side == "A"
+            and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
+            and bn >= 64
+            and n > 0
+            and n % 16 == 0
+            and not swapped
+        )
+    )
+    return rows and columns
 
 
 def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:

@@ -180,6 +180,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
 from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import prologue_n_pair
 from ..tcgen05_schedule_facts import Tcgen05FullTileScheduleFacts
 from ..tcgen05_schedule_facts import native_tma_schedule_supported
 from . import facts
@@ -420,7 +421,6 @@ def widen_prologue_n_pair_search(state: CuteTcgen05Config) -> bool:
     operand-A pointwise prologue kernels whose static extents admit N-paired
     (``wide_n=2``, ``block_n=512``) two-CTA tiles (whole or partial trailing
     256-column subtile)."""
-    pair_bn = 2 * TCGEN05_TWO_CTA_BLOCK_N
     ext = state.matmul_compile_time_static_extents
     mb = state.matmul_block_ids
     if (
@@ -432,17 +432,14 @@ def widen_prologue_n_pair_search(state: CuteTcgen05Config) -> bool:
         or state.aux_kernel_detected
         or mb is None
         or ext is None
-        or not isinstance(ext[0], int)
-        or not isinstance(ext[1], int)
-        or not isinstance(ext[2], int)
-        or ext[0] % TCGEN05_TWO_CTA_BLOCK_M != 0
-        or ext[1] < pair_bn
-        or ext[1] % TCGEN05_TWO_CTA_BLOCK_N != 0
-        or (state.prologue_raw_mode != "tma_shifted" and ext[2] % 64 != 0)
     ):
         return False
-    if facts._config_block_index(state, mb[1]) is None:
+    pair = prologue_n_pair(
+        ext[0], ext[1], ext[2], shifted=state.prologue_raw_mode == "tma_shifted"
+    )
+    if pair is None or facts._config_block_index(state, mb[1]) is None:
         return False
+    pair_bn, _ = pair
     block = state.config_spec.block_sizes.block_id_lookup(mb[1])
     if (
         block.registered_bounds is not None
