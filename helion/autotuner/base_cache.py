@@ -215,7 +215,8 @@ class LooseAutotuneCacheKey(BoundKernelInMemoryCacheKey):
         hashes stay byte-identical to entries written before this field existed.
     search_policy_hash: Hash of the input-cloning, accuracy, search and timing
         policy. Current searches include the clone version on every backend,
-        including ordinary one-bank searches, and enabled AccuracyCheck policy.
+        including ordinary one-bank searches, explicit accuracy tolerances,
+        enabled AccuracyCheck policy and the presence of unkeyed callbacks.
         The empty default remains readable for historical keys, but those keys
         do not match newly constructed searches.
     """

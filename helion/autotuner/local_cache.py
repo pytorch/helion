@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from typing import Callable
 
+    from ..runtime.settings import Settings
     from ..runtime.structural_policy import StructuralPolicy
     from .base_search import BaseSearch
 
@@ -150,13 +151,31 @@ def _hash_search_policy(encoded: bytes, banks: int = 1) -> str:
     return hashlib.sha256(version + encoded).hexdigest()
 
 
+def _accuracy_partition(settings: Settings) -> str:
+    """What sets an enabled accuracy check apart from the default one, whose
+    winners may have passed by its fp16/bf16 roundoff allowance. Empty for the
+    default, whose keys stay as they were. (An AccuracyCheck has its own key.)"""
+    parts = (
+        settings.autotune_baseline_atol,
+        settings.autotune_baseline_rtol,
+        settings.autotune_baseline_fn is not None,
+        settings.autotune_baseline_accuracy_check_fn
+        is not keyable_accuracy_check(settings),
+    )
+    if not settings.autotune_accuracy_check or parts == (None, None, False, False):
+        return ""
+    return f"helion.tolerances.v1:{parts!r}"
+
+
 def _explicit_aot_policy(autotuner: BaseSearch) -> dict[str, object]:
     # Explicit AOT artifacts belong to the user's kernel/data namespace. Unlike
     # automatic winner caches, their shape identifiers must survive a new search
     # instance. Unkeyable provider/callback changes require artifact regeneration.
     autotuner._search_policy_cacheable = False
     accuracy = keyable_accuracy_check(autotuner.settings)
+    partition = _accuracy_partition(autotuner.settings)
     return {
+        **({"accuracy_partition": partition} if partition else {}),
         "schema": "explicit_aot_artifact_v1",
         "search_class": f"{type(autotuner).__module__}.{type(autotuner).__qualname__}",
         "input_banks": autotuner.settings.autotune_benchmark_input_banks,
@@ -178,14 +197,18 @@ def _search_policy_hash(
     L2 flushes with the sweep (``autotune_l2_flush_sweep``): such a search
     ranks hinted candidates without the L2 lines their earlier calls pinned,
     so its winners get keys of their own, which neither a search without the
-    sweep reads nor it reads theirs. Every key of a search without it stays
-    what it was, and so do the stable identifiers of explicit AOT artifacts.
+    sweep reads nor it reads theirs. The sweep leaves the identifiers of
+    explicit AOT artifacts unchanged.
     """
     digest = _search_and_timing_policy_hash(
         autotuner,
         cute_flash_search_enabled=cute_flash_search_enabled,
         explicit_aot=explicit_aot,
     )
+    partition = _accuracy_partition(autotuner.settings)
+    # The policy of a flash search names its accuracy check.
+    if partition and not cute_flash_search_enabled:
+        digest = _hash_search_policy(f"{partition}\0".encode() + digest.encode())
     if explicit_aot or not autotuner.settings.autotune_l2_flush_sweep:
         return digest
     return _hash_search_policy(b"helion.l2_flush_sweep.v1\0" + digest.encode())

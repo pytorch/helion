@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import ClassVar
 from typing import Literal
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -19,6 +20,7 @@ from .kernel_args import _input_tree_leaves
 if TYPE_CHECKING:
     from typing import Callable
     from typing import Iterator
+    from typing import TypeGuard
 
     from ..runtime.settings import Settings
 
@@ -456,6 +458,77 @@ def same_values(new: torch.Tensor, old: torch.Tensor) -> bool:
     )
 
 
+DEFAULT_TOL = 1e-2
+TensorLimits = dict[int, tuple[float, float]]
+
+
+class RoundoffLimits(NamedTuple):
+    outputs: TensorLimits | None = None
+    args: TensorLimits | None = None
+
+
+def roundoff_limits(
+    expected: object, repeat: object = None, slots: list[int] | None = None
+) -> TensorLimits:
+    """Map flat output indices (or written argument ``slots``) to limits on
+    excess in units of the capped peak ULP and relative L2. Allow twice
+    the observed variation if that would still reject all zeros.
+    """
+    tensors, spec = tree_flatten(expected)
+    other, other_spec = tree_flatten(repeat)
+    limits: TensorLimits = {}
+    for i, t in enumerate(tensors):
+        if not isinstance(t, torch.Tensor) or (slots is not None and i not in slots):
+            continue
+        if t.dtype not in (torch.float16, torch.bfloat16):
+            continue
+        excess, l2 = 1.0, torch.finfo(t.dtype).eps / 2
+        x = other[i] if spec == other_spec else None
+        if _same_tensor_metadata(x, t) and not torch.equal(x, t):
+            e, r = _roundoff_error(x, t)
+            if math.isfinite(e) and 2 * r < 1:
+                excess, l2 = max(excess, 2 * e), max(l2, 2 * r)
+        limits[i] = excess, l2
+    return limits
+
+
+def _same_tensor_metadata(a: object, b: torch.Tensor) -> TypeGuard[torch.Tensor]:
+    return (
+        isinstance(a, torch.Tensor)
+        and a.shape == b.shape
+        and a.dtype == b.dtype
+        and a.device == b.device
+        and a.layout == b.layout
+    )
+
+
+def _roundoff_error(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float]:
+    """Maximum excess over the default tolerance in capped peak ULPs, and relative L2."""
+    size = _accuracy_chunk_size(b, 2**22)
+    floor = _scaled_atol(b, DEFAULT_TOL, size, "rms")
+    # A cast before cancellation can round at a larger magnitude than
+    # the result. Cap its allowance so one outlier cannot hide large errors.
+    peak = torch.tensor(_chunked_peak(b, size), dtype=torch.float64, device="cpu")
+    allowance = min(float(_ulp(peak, b.dtype)), 8 * floor)
+    dtype = torch.float32 if b.device.type in ("mps", "tpu") else torch.float64
+    excess = error = norm = 0.0
+    for x, y in _comparison_chunks(a, b, size):
+        x, y = x.to(dtype), y.to(dtype)
+        # Equal signed infinities and paired NaNs contribute nothing.
+        same = (x == y) | (x.isnan() & y.isnan())
+        delta = torch.where(same, 0.0, x - y)
+        y = torch.where(y.isfinite(), y.abs(), 0.0)
+        local = float((delta.abs() - (floor + DEFAULT_TOL * y)).amax())
+        if not math.isfinite(local):
+            return math.inf, math.inf
+        excess = max(excess, local)
+        error += float(delta.square().sum())
+        norm += float(y.square().sum())
+    if not norm or not math.isfinite(norm):
+        return excess / allowance, math.inf if error else 0.0
+    return excess / allowance, math.sqrt(error / norm)
+
+
 def assert_close(
     actual: object,
     expected: object,
@@ -465,6 +538,7 @@ def assert_close(
     scale_atol_by_expected_rms: bool = False,
     atol_scale: AtolScale | None = None,
     fp8_accuracy: str = "bitwise",
+    roundoff: TensorLimits | None = None,
 ) -> None:
     """Like torch.testing.assert_close, with packed floats and large tensor handling.
 
@@ -486,6 +560,11 @@ def assert_close(
     reduction (e.g. all split_k > 1 matmul configs). The scaling never
     tightens the check. On MPS and TPU, an overflow in the float32 sum
     of squares leaves the original atol in effect.
+
+    ``roundoff`` gives selected fp16/bf16 leaves a second test when the
+    default check fails. Use only with the default RMS-scaled tolerances.
+    Both the maximum excess over that tolerance in capped peak ULPs and
+    the leaf's relative L2 error must fit their limits.
 
     With ``atol_scale="peak"`` the floor is instead
     ``atol * max(|expected|)`` over the finite elements of each floating-point
@@ -511,6 +590,7 @@ def assert_close(
         atol_scale=atol_scale,
         fp8_accuracy=fp8_accuracy,
         compared_records={},
+        roundoff=roundoff,
     )
 
 
@@ -522,6 +602,7 @@ def _assert_close_records(
     *,
     atol_scale: AtolScale | None,
     fp8_accuracy: str,
+    roundoff: TensorLimits | None = None,
     compared_records: dict[tuple[int, int], tuple[object, object]],
 ) -> None:
     if fp8_accuracy not in FP8_ACCURACY_MODES:
@@ -538,7 +619,9 @@ def _assert_close_records(
             f"  expected: {expected_spec} ({len(expected_flat)} leaves)"
         )
 
-    for actual_leaf, expected_leaf in zip(actual_flat, expected_flat, strict=True):
+    for index, (actual_leaf, expected_leaf) in enumerate(
+        zip(actual_flat, expected_flat, strict=True)
+    ):
         actual_operands = _callback_tensor_values(actual_leaf)
         expected_operands = _callback_tensor_values(expected_leaf)
         if actual_operands is not None or expected_operands is not None:
@@ -641,6 +724,7 @@ def _assert_close_records(
                 atol=atol,
                 rtol=rtol,
                 atol_scale=atol_scale,
+                roundoff=roundoff.get(index) if roundoff else None,
             )
         elif actual_kind == "str":
             if actual_leaf != expected_leaf:
@@ -892,8 +976,8 @@ class AccuracyCheck:
       elementwise.
     - ``atol_scale="rms"``: ``atol`` is scaled per tensor to
       ``atol * max(1, rms(expected))``, the default check's scaling:
-      ``AccuracyCheck(atol=1e-2, rtol=1e-2, atol_scale="rms")`` is the default
-      check of outputs that are not fp8.
+      ``AccuracyCheck(atol=1e-2, rtol=1e-2, atol_scale="rms")`` selects the ordinary
+      elementwise test alone, without the default fp16/bf16 roundoff check.
     - ``atol_scale="peak"``: ``atol`` is scaled per tensor to
       ``atol * max(|expected|)``.  Rounding error in low-precision outputs and
       accumulation-order differences scale with a tensor's peak; with
@@ -1108,8 +1192,8 @@ def _scaled_atol(
     return atol
 
 
-def _fp8_ulp(magnitude: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """The spacing of ``dtype`` at each non-negative float32 ``magnitude``.
+def _ulp(magnitude: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The spacing of ``dtype`` at each non-negative floating-point ``magnitude``.
 
     ``magnitude = m * 2**e`` with ``m`` in [0.5, 1) puts it in the binade whose
     spacing is ``eps * 2**(e - 1)``; below the smallest normal the spacing is
@@ -1198,7 +1282,7 @@ def _assert_close_fp8_ulp(
             ).abs()
             within = distance <= 1
         else:
-            tolerance = _fp8_ulp(torch.maximum(a.abs(), b.abs()), dtype) + atol
+            tolerance = _ulp(torch.maximum(a.abs(), b.abs()), dtype) + atol
             if rtol:
                 tolerance = tolerance + rtol * b.abs()
             within = diff <= tolerance
@@ -1268,6 +1352,7 @@ def _chunked_assert_close(
     rtol: float,
     chunk_size: int = 2**22,
     atol_scale: AtolScale | None = None,
+    roundoff: tuple[float, float] | None = None,
 ) -> None:
     """Memory-efficient assert_close for large tensors."""
     if actual.shape != expected.shape:
@@ -1300,10 +1385,9 @@ def _chunked_assert_close(
         )
     ):
         return
-    if actual.numel() <= chunk_size:
-        _assert_close_equal_nan(actual, expected, atol=atol, rtol=rtol)
-        return
-    if actual.dtype != expected.dtype or actual.device != expected.device:
+    if (roundoff is None and actual.numel() <= chunk_size) or not _same_tensor_metadata(
+        actual, expected
+    ):
         _assert_close_equal_nan(actual, expected, atol=atol, rtol=rtol)
         return
     if actual.device.type == "tpu":
@@ -1315,7 +1399,7 @@ def _chunked_assert_close(
     for actual_chunk, expected_chunk in _comparison_chunks(
         actual, expected, chunk_size
     ):
-        if actual.device.type == "tpu":
+        if actual.device.type == "tpu" or roundoff is not None:
             if actual.dtype.is_floating_point or actual.dtype.is_complex:
                 if _allclose_equal_nan(
                     actual_chunk, expected_chunk, atol=atol, rtol=rtol
@@ -1323,4 +1407,12 @@ def _chunked_assert_close(
                     continue
             elif torch.equal(actual_chunk, expected_chunk):
                 continue
+        if roundoff is not None:
+            # A reduction can straddle a bf16 midpoint. A subtraction after
+            # rounding can magnify one step relative to the final result.
+            excess, l2 = _roundoff_error(actual, expected)
+            if excess <= roundoff[0] and l2 <= roundoff[1]:
+                return
+            if actual.numel() <= chunk_size:
+                actual_chunk, expected_chunk = actual, expected
         _assert_close_equal_nan(actual_chunk, expected_chunk, atol=atol, rtol=rtol)
