@@ -16,21 +16,29 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import helion
 from helion._compiler.triton.backend import TileIRBackend
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
+from helion._testing import skipIfRefEagerMark
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import base_search
 from helion.autotuner import benchmark_provider
 from helion.autotuner.base_cache import LooseAutotuneCacheKey
+from helion.autotuner.base_search import BenchmarkResult
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import _code_digest
 from helion.autotuner.base_search import _code_text
 from helion.autotuner.base_search import _normalize_spec_key_str
+from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import Category
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import ListOf
 from helion.autotuner.config_fragment import NumThreadsFragment
+from helion.autotuner.config_fragment import PowerOfTwoFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
@@ -45,9 +53,12 @@ from helion.autotuner.llm_search import LLMGuidedSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import SavedBestConfig
 from helion.autotuner.local_cache import iter_cache_entries
+from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.pattern_search import PatternSearch
+from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 from helion.exc import InvalidConfig
+import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.config_cache import ConfigSet
 from helion.runtime.kernel import _persistent_key_text
@@ -2536,6 +2547,83 @@ class TestDefaultTheOverridesRuleOut(unittest.TestCase):
                     and not pad_random,
                 )
                 self.assertNotIn("None of the 0 seed/default/cache configs", log)
+
+
+def _scaled(x: torch.Tensor) -> torch.Tensor:
+    factor = hl.register_tunable("chosen", PowerOfTwoFragment(1, 4))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _shifted(x: torch.Tensor) -> torch.Tensor:
+    offset = hl.register_tunable("chosen", IntegerFragment(0, 3))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + offset
+    return out
+
+
+def _doubled_or_not(x: torch.Tensor) -> torch.Tensor:
+    double = hl.register_tunable("chosen", BooleanFragment())
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        if double:
+            out[tile] = x[tile] * 2
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEagerMark("ref mode compiles no search space")
+@pytest.mark.parametrize("search_type", [LFBOTreeSearch, PatternSearch])
+@pytest.mark.parametrize(
+    "fn,value", [(_scaled, 0), (_scaled, 0.5), (_shifted, 0.5), (_doubled_or_not, 1)]
+)
+def test_a_search_goes_on_from_a_seed_that_it_would_not_draw(search_type, fn, value):
+    timed: list[Config] = []
+
+    def is_the_seed(config: Config) -> bool:
+        return repr(config["chosen"]) == repr(value)
+
+    def benchmark_batch(configs: list[Config], **_: object) -> list[BenchmarkResult]:
+        # The seed is the fastest, so the search tries its neighbors.
+        timed.extend(configs)
+        return [
+            BenchmarkResult(
+                config=config,
+                fn=len,
+                perf=1.0 if is_the_seed(config) else 2.0,
+                status="ok",
+                compile_time=0.1,
+            )
+            for config in configs
+        ]
+
+    seed = Config.from_dict({"block_sizes": [32, 32], "chosen": value})
+    kernel = helion.kernel(fn, static_shapes=True, autotune_seed_configs=[seed])
+    args = (torch.empty(512, 512),)
+    with cpu_target():
+        search = search_type(
+            cpu_bind(kernel, args),
+            args,
+            initial_population=3,
+            copies=1,
+            max_generations=1,
+        )
+        search._autotune_metrics = AutotuneMetrics()
+        search.benchmark_provider = MagicMock(batch_first_compile_error=None)
+        search.benchmark_provider.take_effective_source_repairs.return_value = None
+        with (
+            patch.object(search, "benchmark_batch", benchmark_batch),
+            patch.object(search, "rebenchmark_population"),
+            patch.object(search, "_finalize", lambda: search.best.config),
+        ):
+            assert is_the_seed(search._autotune())
+    assert not all(map(is_the_seed, timed))
 
 
 if __name__ == "__main__":

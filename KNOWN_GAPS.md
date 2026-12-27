@@ -18581,3 +18581,42 @@ these labelled lines.
   one. Keeping them apart takes a barrier in each, in every kernel that
   converts an integer.
 - Pinned by: none.
+
+## searches-drop-options-they-do-not-search
+
+- Area: a search that starts from a config it did not draw, on every
+  backend: the user's `autotune_seed_configs` in any search, and cached
+  configs under `autotune_initial_population_strategy="from_best_available"`
+  and in `helion.from_cache()`.
+- What is wrong: a search holds a config as a row with one slot per option
+  that it searches (`ConfigGeneration.flatten`). An option without a slot
+  is dropped, and nothing says so: a control file while
+  `autotune_search_acf` is empty, or an option that only
+  `autotune_config_overrides` of an earlier search set. The search then
+  times, and can return, another config than the one it was given:
+
+  ```python
+  seed = helion.Config(block_sizes=[32], advanced_controls_file="old.acf")
+
+  @helion.kernel(autotune_seed_configs=[seed])
+  def double(x):
+      out = torch.empty_like(x)
+      for i in hl.tile(x.size(0)):
+          out[i] = x[i] * 2
+      return out
+  ```
+
+  `RandomSearch` and `PatternSearch`, the latter with either initial
+  population, time `block_sizes=[32]` without the file, and so does
+  `CachedFiniteSearch` for a cached config that names it (on `main` at
+  747ade5ea, on CPU, Triton and CuTe).
+- Since: on `main` when the entry was added.
+- Why deferred: to keep the option, everything that copies, moves, encodes,
+  compares, saves or reads back a row has to carry it beside the row: the
+  populations, their neighbors and mutations, the surrogate, the finalists
+  and the `flat_config` of a cache entry. It also takes a rule per option.
+  CuTe leaves some options without a slot so that no start brings them into
+  a search: `tcgen05_grouped_d_shift` stores through a descriptor that
+  spans memory outside the output (`grouped_d_shift.py`), and only the
+  user's overrides may turn it on.
+- Pinned by: none.
