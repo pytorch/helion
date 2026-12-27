@@ -2660,3 +2660,26 @@ def test_a_draw_does_not_copy_a_tunables_choice() -> None:
     spec.user_defined_tunables["choice"] = EnumFragment((_Uncopied(),))
     generator = ConfigGeneration(spec)
     generator.shrink_config(generator.default_flat(), 32)
+
+
+def test_a_seed_comes_with_the_config_that_its_row_gives() -> None:
+    # The seed has no block sizes, with or without the override.
+    with cpu_render_target():
+        spec = _bound(_doubled, (4096,)).config_spec
+        search = ConfigGeneration(spec, overrides={"cute_pdl": True})
+        pair = search.transfer_seed(helion.Config(num_threads=[32]))
+        assert pair is not None
+        assert search.unflatten(pair[0]) == pair[1]
+
+
+def test_a_seed_is_timed_with_the_block_sizes_of_an_override() -> None:
+    # The default's block of 32 has no room for 256 threads, but the block of
+    # the override has.
+    with cpu_render_target():
+        bound = _bound(_doubled, (4096,))
+        search = ConfigGeneration(bound.config_spec, overrides={"block_sizes": [256]})
+        pair = search.transfer_seed(helion.Config(num_threads=[256]))
+        assert pair is not None
+        code = bound.to_code(helion.Config(block_sizes=[256], num_threads=[256]))
+        assert "block=(256, 1, 1)" in code
+        assert bound.to_code(pair[1]) == code

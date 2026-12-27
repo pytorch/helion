@@ -185,6 +185,10 @@ def _policy(config: helion.Config) -> tuple[object, object, object, object]:
     )
 
 
+def _without_policy(config: helion.Config) -> dict[str, object]:
+    return {key: value for key, value in config.items() if key not in NAMES}
+
+
 def _paired(config: helion.Config) -> bool:
     return config.get("cute_mma_dag_pass_warps") == "attention_paired"
 
@@ -246,13 +250,14 @@ def test_unsearched_config_is_declined_as_a_search_declines_its_seeds(
             for _flat, config in ConfigGeneration(spec).seed_flat_config_pairs()
             if _paired(config)
         ]
-        searched = [
-            config
-            for _flat, config in spec.create_config_generation(
-                overrides=overrides
-            ).seed_flat_config_pairs()
-            if _paired(config)
-        ]
+        generation = spec.create_config_generation(overrides=overrides)
+        searched = []
+        for flat, config in generation.seed_flat_config_pairs():
+            # The search times the config that the row decodes to, and looks
+            # its seeds up by the config beside the row.
+            assert generation.unflatten(flat) == config
+            if _paired(config):
+                searched.append(config)
         assert seeded and len(searched) == len(seeded)
         for seed, candidate in zip(seeded, searched, strict=True):
             assert _policy(seed) == POLICY
@@ -260,15 +265,15 @@ def test_unsearched_config_is_declined_as_a_search_declines_its_seeds(
             selected = spec.unsearched_config(seed, overrides)
             # The config a cache holds is never edited.
             assert selected is not seed and seed.to_json() == before
-            assert _policy(candidate) == policy
-            assert spec.normalized_config(selected) == candidate
+            # (The candidate can hold the policy's options at their defaults.)
+            normalized = spec.normalized_config(selected)
+            assert _policy(candidate) == _policy(normalized) == policy
+            assert _without_policy(normalized) == _without_policy(candidate)
             # Asked again, the hook leaves its own result alone: a cache hit
             # passes through it in the cache and once more in the backend.
             assert spec.unsearched_config(selected, overrides) is selected
             # Only the dependent-launch options differ from the seed.
-            assert {k: v for k, v in selected.items() if k not in NAMES} == {
-                k: v for k, v in seed.items() if k not in NAMES
-            }
+            assert _without_policy(selected) == _without_policy(seed)
 
 
 @pytest.mark.parametrize(

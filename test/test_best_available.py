@@ -43,12 +43,14 @@ from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import FlattenLoopSpec
+from helion.autotuner.config_spec import L2GroupingSpec
 from helion.autotuner.config_spec import LoopOrderSpec
 from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import RangeUnrollFactorSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.autotuner.external import UserConfigSpec
 from helion.autotuner.external import autotune
+from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.llm_search import LLMGuidedSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import SavedBestConfig
@@ -2088,6 +2090,103 @@ class TestGenerateBestAvailablePopulation(unittest.TestCase):
             [any(config is seed for config in untimed) for seed in seeds],
             [recorded for _, _, recorded in cases],
         )
+
+    @pytest.mark.cpu_only
+    def test_a_seed_is_read_under_the_overrides(self):
+        spec = self._make_config_gen().config_spec
+        spec.grid_block_ids = [0]
+        spec.range_unroll_factors.append(RangeUnrollFactorSpec([0]))
+        spec.l2_groupings.append(L2GroupingSpec([0]))
+        spec.l2_groupings.append(L2GroupingSpec([1]))
+        spec.enable_cross_loop_pipeline()
+        blocks = {"block_sizes": [32, 64]}
+        persistent = {**blocks, "pid_type": "persistent_blocked"}
+        static = {"cross_loop_schedule": "static_pipeline"}
+        for overrides, seed, row in (
+            # ``normalize`` refuses a seed without block sizes.
+            (blocks, {"l2_grouping": 4}, {"l2_groupings": [4, 1]}),
+            (blocks, {"l2_groupings": [4]}, {"l2_groupings": [4, 1]}),
+            (blocks, static, {"cross_loop_pipeline": "static"}),
+            # A flat launch has no such options.
+            (persistent, {"num_sm_multiplier": 4}, {"num_sm_multiplier": 4}),
+            (
+                persistent,
+                {**blocks, "range_unroll_factors": [2], "num_sm_multiplier": None},
+                {"range_unroll_factors": [2]},
+            ),
+            # The override decides, by whichever name either of them uses.
+            (
+                {**blocks, "l2_groupings": [2, 1]},
+                {"l2_grouping": 4, **static},
+                {"l2_groupings": [2, 1], "cross_loop_pipeline": "static"},
+            ),
+            (
+                {**blocks, "l2_grouping": 2},
+                {"l2_groupings": [4, 1], **static},
+                {"l2_groupings": [2, 1], "cross_loop_pipeline": "static"},
+            ),
+            ({**blocks, **static}, {}, {"cross_loop_pipeline": "static"}),
+        ):
+            with self.subTest(overrides=overrides, seed=seed):
+                config_gen = ConfigGeneration(spec, overrides=overrides)
+                pair = config_gen.transfer_seed(Config.from_dict(seed))
+                assert pair is not None
+                for key, value in {"block_sizes": [32, 64], **row}.items():
+                    self.assertEqual(pair[1][key], value)
+                self.assertEqual(config_gen.unflatten(pair[0]), pair[1])
+
+    @pytest.mark.cpu_only
+    def test_a_search_goes_on_under_an_override_that_no_slot_holds(self):
+        # A search draws chunks from 8 up.
+        spec = self._make_config_gen().config_spec
+        spec.reduction_loops.append(ReductionLoopSpec(block_id=2, size_hint=1024))
+        config_gen = ConfigGeneration(spec, overrides={"reduction_loops": [4]})
+        pair = config_gen.transfer_seed(Config(block_sizes=[32, 64], num_warps=8))
+        assert pair is not None
+        row, config = pair
+        self.assertEqual((config.reduction_loops, config.num_warps), ([4], 8))
+        self.assertEqual(config_gen.unflatten(row), config)
+        # The cache saves the winner's row without the overrides.
+        self.assertEqual(
+            config_gen.unflatten(ConfigGeneration(spec).flatten(config)), config
+        )
+        moves = config_gen.coordinate_neighbor_projections(row)
+        self.assertIn("candidate", [move.outcome for move in moves])
+        for move in moves:
+            if move.config is not None:
+                self.assertEqual(move.config.reduction_loops, [4])
+
+    @pytest.mark.cpu_only
+    def test_a_seed_can_have_fewer_loads_than_the_kernel(self):
+        spec = self._make_config_gen().config_spec
+        spec.epilogue_subtile_candidate_enabled = True
+        spec.store_indices = [1]
+        spec.indexing = ListOf(spec.indexing.inner, length=2)
+        subtile = {"epilogue_subtile": 2}
+        short = {"indexing": ["pointer"]}
+        config_gen = ConfigGeneration(spec, overrides=subtile)
+        pair = config_gen.transfer_seed(Config(block_sizes=[32, 64], **short))
+        assert pair is not None
+        self.assertEqual(pair[1].indexing, ["pointer", "tensor_descriptor"])
+        # An override is taken as it is.
+        config_gen = ConfigGeneration(spec, overrides={**subtile, **short})
+        with pytest.raises(InvalidConfig, match="no entry for some"):
+            config_gen.unflatten(config_gen.default_flat())
+
+    @pytest.mark.cpu_only
+    def test_an_external_tunable_only_has_its_name_in_common(self):
+        spec = create_user_config_spec(
+            {
+                "block_size": EnumFragment((16, 32)),
+                "block_sizes": EnumFragment((64, 128)),
+                "reduction_loops": EnumFragment(((8,), (None,))),
+            }
+        )
+        overrides = {"block_sizes": 128, "reduction_loops": (None,)}
+        config_gen = ConfigGeneration(spec, overrides=overrides)
+        pair = config_gen.transfer_seed(Config.from_dict({"block_size": 32}))
+        assert pair is not None
+        self.assertEqual(pair[1].config, {"block_size": 32, **overrides})
 
     def test_duplicate_configs_deduplicated(self):
         """Duplicate cached configs are discarded."""

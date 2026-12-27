@@ -27,6 +27,7 @@ from ..runtime.config import _copy_config_structure
 from ..runtime.config_cache import ConfigSet
 from .block_id_sequence import BlockIdSequence
 from .compiler_coverage import same_value
+from .config_fragment import BlockSizeFragment
 from .config_fragment import Category
 from .config_fragment import ConfigSpecFragment
 from .config_fragment import EnumFragment
@@ -702,6 +703,18 @@ class ConfigGeneration:
         assert len(flat_values) == len(self.flat_spec)
         if repair:
             self.extension.repair_flat_config(flat_values)
+        slots, is_sequence = self._key_to_flat_indices.get(
+            "reduction_loops", ((), False)
+        )
+        if is_sequence and "reduction_loops" in self._override_values:
+            # The row of an override ``reduction_loops=[4]`` holds the 4, which
+            # the slot refuses (``ReductionLoopSpec``: 8 and up). Read it as the
+            # 8: the override is written over it below.
+            for i in slots:
+                chunk, choices = flat_values[i], self.flat_spec[i]
+                assert isinstance(chunk, int)
+                assert isinstance(choices, BlockSizeFragment)
+                flat_values[i] = min(max(chunk, choices.low), choices.high)
         count: itertools.count[int] = itertools.count()
         if self._field_view is not None or not fix_invalid:
             config = self.config_spec._flat_config_from_fields(
@@ -872,6 +885,18 @@ class ConfigGeneration:
         """
         return self._fragment_default_flat()
 
+    def _seed_pair(self, flat: FlatConfig) -> tuple[FlatConfig, Config]:
+        """``canonicalize_flat`` of a seed's row, with the config that a search
+        times for the row it returns."""
+        flat, config = self.canonicalize_flat(flat)
+        if self._override_values:
+            # A decode writes the overrides last, so the row that holds them can
+            # decode to another config. ``cute_pdl=True`` over a row without
+            # dependent launch gives a config without ``cute_pdl_release``, and
+            # the row with it one that names ``cute_pdl_release="auto"``.
+            config = self.unflatten(_copy_config_structure(flat))
+        return flat, config
+
     def transfer_seed(
         self,
         config: Config,
@@ -889,14 +914,30 @@ class ConfigGeneration:
         defends its title in the final selection
         (``PopulationBasedSearch._resolve_defending_default``) share this
         transfer, so that default resolves to the config of the seed it is.
-        A directly callable seed starts from its ordinary normalized values.
+        A directly callable seed starts from its ordinary normalized values,
+        and under overrides from those of the config that the kernel runs then.
+        An override can set what the seed leaves out, its ``block_sizes`` say,
+        or what one of its options needs: ``normalize`` keeps the unroll factor
+        of a grid loop only under a persistent ``pid_type``.
         """
+        if self._override_values:
+            # (Not every seed goes with the overrides. The others are read
+            # alone, and the decode of their row applies the overrides.)
+            with contextlib.suppress(*_SEED_ERRORS):
+                run = self.config_spec._config_from_requested_values(
+                    {
+                        key: _copy_config_structure(value)
+                        for key, value in config.config.items()
+                    }
+                )
+                self.config_spec._use_own_names(run.config)
+                return self._seed_pair(self.flatten(self._apply_overrides(run)))
         try:
             # A donor that fails direct-call normalization can still project
             # onto this search's fields and fixed overrides.
             with contextlib.suppress(*_SEED_ERRORS):
                 config = self.config_spec.normalized_config(config)
-            return self.canonicalize_flat(self.flatten(config))
+            return self._seed_pair(self.flatten(config))
         except _SEED_ERRORS as e:
             if log_func is not None:
                 log_func(f"Failed to transfer {label}: {e}")

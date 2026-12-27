@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -2585,6 +2586,11 @@ class ConfigSpec:
             return
         indexing = config.get("indexing")
         if isinstance(indexing, list):
+            if len(indexing) <= max(self.store_indices, default=-1):
+                raise InvalidConfig(
+                    f"indexing={indexing!r} has no entry for some of the "
+                    "kernel's loads and stores"
+                )
             for i in self.store_indices:
                 indexing[i] = "tensor_descriptor"
 
@@ -3314,21 +3320,11 @@ class ConfigSpec:
             )
             self.warn_override_persistence_refused(refusal)
 
-    def _normalize_values(
-        self,
-        config: dict[str, object],
-        *,
-        _fix_invalid: bool,
-        _cute_register_tiles: bool,
-        _override_persistence: bool,
-        _wide_persistent_rows: bool,
+    def _use_own_names(
+        self, config: dict[str, object], *, fix_invalid: bool = False
     ) -> None:
-        """``normalize`` of a config's values, keeping the reductions the
-        override marks persistent where ``_override_persistence``, and those
-        the backend holds wide in registers where ``_wide_persistent_rows``."""
-        surface = self.search_surface
-        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
-
+        """Rename in ``config`` what it gives by another name of an option:
+        ``l2_grouping=4`` is ``l2_groupings=[4]``."""
         # ``cross_loop_schedule`` was the former public name. Accept old configs
         # only at this boundary, then keep ``cross_loop_pipeline`` as the sole
         # internal key.
@@ -3343,14 +3339,14 @@ class ConfigSpec:
                 else None
             )
             if legacy_pipeline is None:
-                if not _fix_invalid:
+                if not fix_invalid:
                     raise InvalidConfig(
                         "cross_loop_schedule must be one of "
                         "('barrier', 'static_pipeline')"
                     )
             elif "cross_loop_pipeline" not in config:
                 config["cross_loop_pipeline"] = legacy_pipeline
-            elif config["cross_loop_pipeline"] != legacy_pipeline and not _fix_invalid:
+            elif config["cross_loop_pipeline"] != legacy_pipeline and not fix_invalid:
                 raise InvalidConfig(
                     "cross_loop_schedule and cross_loop_pipeline select "
                     "conflicting execution policies"
@@ -3381,6 +3377,23 @@ class ConfigSpec:
                     config[names] = [value for _ in range(len(self.reduction_loops))]
                 else:
                     config[names] = [value]
+
+    def _normalize_values(
+        self,
+        config: dict[str, object],
+        *,
+        _fix_invalid: bool,
+        _cute_register_tiles: bool,
+        _override_persistence: bool,
+        _wide_persistent_rows: bool,
+    ) -> None:
+        """``normalize`` of a config's values, keeping the reductions the
+        override marks persistent where ``_override_persistence``, and those
+        the backend holds wide in registers where ``_wide_persistent_rows``."""
+        surface = self.search_surface
+        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
+
+        self._use_own_names(config, fix_invalid=_fix_invalid)
 
         # A config saved before the kernel lost its cross-loop dependencies:
         # its cross_loop_pipeline goes, and cross_loop_tmem_prefetch, whose
@@ -4546,7 +4559,8 @@ class ConfigSpec:
         """``overrides`` (Settings.autotune_config_overrides) as they apply to
         this kernel.  The scalar ``reduction_loop`` becomes the
         ``reduction_loops`` list that normalize() spreads it to, which a
-        generated config, holding that list, takes in its place.  Entries of
+        generated config, holding that list, takes in its place, and so does
+        every other name that normalize() reads as an option's.  Entries of
         None past the kernel's reduction_loops slots go: they ask reductions
         without a loop to roll to stay persistent, which they are.  An entry
         of None that no persistent reduction of the backend can hold
@@ -4554,9 +4568,12 @@ class ConfigSpec:
         the autotuning reference config, a chunk for a row that wide, so the
         generated configs roll it too."""
         result = dict(overrides)
+        # (every config refuses overrides that give an option by both names)
+        with contextlib.suppress(InvalidConfig):
+            named = dict(overrides)
+            self._use_own_names(named)
+            result = named
         slots = len(self.reduction_loops)
-        if "reduction_loop" in result and "reduction_loops" not in result:
-            result["reduction_loops"] = [result.pop("reduction_loop")] * max(slots, 1)
         loops = result.get("reduction_loops")
         if not isinstance(loops, (list, tuple)):
             return result
