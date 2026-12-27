@@ -4121,6 +4121,19 @@ class CompileEnvironment:
             self._symint_cache[key] = result
         return result
 
+    def input_stride_symbol(
+        self, tensor: torch.Tensor, dim: int
+    ) -> torch.SymInt | None:
+        """Return the independent symbol of an explicit input stride read, if any."""
+        if (
+            not self._input_symint_cache
+            or (source := self.input_sources.get(tensor)) is None
+        ):
+            return None
+        return self._input_symint_cache.get(
+            TensorPropertySource(source, TensorProperty.STRIDE, dim)
+        )
+
     def input_symint(self, value: int | torch.SymInt, source: Source) -> torch.SymInt:
         """Represent an input property with an independent symbolic value.
 

@@ -15124,8 +15124,10 @@ these labelled lines.
 - What is wrong: the ordinary mutation record can still omit a write
   behind a helper, a computed destination, a layout observation such
   as `out.stride(0)`, or other host code outside the checked form.
-  A resultless kernel with such a keyword write still declares no
-  effect and can be removed. A kernel can also write a tensor and
+  A resultless kernel with an unrecorded keyword write can be
+  removed. For tensor-bearing containers, capture can now record
+  direct destinations from the bound graph, including a tensor
+  unpacked into a local name. A kernel can also write a tensor and
   return a runtime-selected input or a fresh tensor;
   if that returned value is discarded, AOT can remove the unrecorded write.
   For instance, take `out = items[0]`, write `src + 1` to it with
@@ -15147,8 +15149,8 @@ these labelled lines.
   HOP. A cloned returned input is a different Python object, while replacing
   a sampled input can lose a genuine fresh result. Preserving all these
   paths needs a return-alias and effect contract that survives AOT dead-code
-  elimination. The direct-input amendment leaves other wrappers on the
-  existing capture path.
+  elimination. The existing capture path remains for runtime-selected
+  aliases in flat containers.
 - Pinned by: `test_unrecorded_resultless_keyword_layout_observer`,
   `test_runtime_selected_output_keeps_the_existing_capture` and
   `test_discarded_runtime_selected_output_can_lose_a_keyword_write` in
@@ -18172,47 +18174,106 @@ these labelled lines.
 - Pinned by: none. `test_trial_faults_share_aliases_without_retaining_callables`
   in `test/test_autotuner_rebenchmark.py` checks the weak-reference case.
 
+## torch-compile-freezes-compound-output-hints
+
+- Area: `infer_output_spec` in `helion/_compiler/_dynamo/variables.py`
+  with dynamic inputs on every backend that captures the Helion
+  higher-order operator, including `backend="eager"`. The container
+  path now guards a compound result before
+  using its hint. Calls without a tensor-bearing container still use
+  the old fallback.
+- What is wrong: compile `lambda x: call(x)` with
+  `torch.compile(dynamic=True, fullgraph=True)`, where `call` runs
+  this kernel as `out, count = rows(x, [8])` and returns `out + count`.
+
+  ```python
+  @helion.kernel(static_shapes=False, autotune_effort="none")
+  def rows(x, dims):
+      assert x.size(1) == dims[0]
+      out = torch.empty_like(x)
+      for t in hl.tile(x.size()):
+          out[t] = x[t] + 1
+      return out, x.size(0) + 1
+  ```
+
+  On a B200 with Triton and PyTorch 2.17, a call with a 3-by-8
+  tensor followed by a 4-by-8 tensor of consecutive floats starting
+  at 0 returns 5 at the first element twice with both the eager
+  graph backend and Inductor. The second call should
+  return 6. Capture maps exact input dimensions back to the caller,
+  but keeps the first hint of a compound expression.
+- Since: reproduced at `3e1c3deaf`.
+- Why deferred: adding guards on every such dimension across the
+  non-container path can specialize previously dynamic graphs on each
+  batch size. Keeping these results symbolic requires constructing
+  traceable expressions for the scalar return as well as symbolic
+  tensor strides and sizes across the supported PyTorch versions.
+  See the compatibility findings on PR #5639.
+- Pinned by: none for the non-container form. The container equivalent
+  is in `test_container_and_separate_constant_with_compound_result`
+  in `test/test_torch_compile.py`.
+
 ## torch-compile-loses-the-leaves-of-container-arguments
 
-- Area: the capture of a Helion kernel's container arguments (tuples,
-  lists and dicts that hold a tensor) under torch.compile, on every
-  backend that captures kernels as the Helion HOP:
-  `call_function` and `_bind_param_tensors` in
-  `helion/_compiler/_dynamo/variables.py`, and `_rebuild_container_args`
-  and `plain_constant_args` in `helion/_compiler/_dynamo/higher_order_ops.py`.
-- What is wrong: measured with `torch.compile(..., backend="inductor",
-  fullgraph=True)`, CUDA tensors and fresh compiler caches on an MI350, on
-  origin/main and with `plain_constant_args`:
-  - A container argument is captured item by item, while
-    `_rebuild_container_args` unflattens the leaves of
-    `pytree.tree_flatten(var.as_proxy())`. A kernel taking
-    `arg: tuple[torch.Tensor, list[int]]`, called with `(y, [64])`,
-    raises `TypeError: unsupported argument type: immutable_list`: the
-    list is one item, which the graph node holds as an `immutable_list`
-    and the binding rejects. With the items turned back into lists as
-    well, the kernel received `[[8]]` for `(y, [8])` ("TypeInferenceError:
-    Eq not supported on SequenceType([SymIntType(u0)]) and LiteralType(8)"
-    from its `shape[0] == x.size(1)`).
-  - The tensors of a container argument are not tracked as mutated inputs
-    (`_bind_param_tensors` keeps the top-level tensor parameters). A kernel
-    taking `arg: tuple[torch.Tensor]` that writes `dst[tile] = 1.0` into
-    its tensor and returns None, called with `(dst,)` on a zero `dst`,
-    leaves `dst` and the compiled function's `dst.clone()` all zeros.
-    Because a call that binds could lose such a write, `plain_constant_args`
-    leaves every constant of a call with a container argument as the graph
-    node holds it, so its list and dict constants keep raising the
-    TypeError above.
-- Since: on `main` (`4c10a917f`) when this entry was added.
-- Why deferred: the fix is one traversal of a container argument that gives
-  the numbered leaves, the treespec and the names that mutation and alias
-  detection track, by pytree's rules (a symbolic `torch.Size` is one leaf,
-  named tuples and registered dataclasses are nodes, a named tuple's
-  treespec needs a serialized type name), with the tensors among the
-  leaves tracked as mutated inputs through the capture, functionalization
-  and Inductor's mutation outputs: a redesign of how the HOP captures
-  container arguments, which every backend's torch.compile path reads, the
-  first meaning of too large in `AGENTS.md` (Fix What You Find).
-- Pinned by: none.
+- Area: `torch.compile` under `aot_eager` or Inductor on backends that
+  capture the Helion higher-order operator. In
+  `helion/_compiler/_dynamo/variables.py`, `infer_output_spec` and
+  `_container_writes` can still miss writes to a leaf of an existing
+  flat tensor container.
+- What is wrong: a kernel with a runtime choice of return alias may
+  still lose an unrecorded write if the caller discards the tensor
+  result. See `torch-compile-drops-keyword-stores` for a reproducer.
+  If the device graph instead shows a write to a container leaf and
+  there is no tensor result and no declared mutation, functionalization
+  now refuses the call. This includes unpacking `dst = items[0]`,
+  reading `off = src.storage_offset()` in the wrapper and writing
+  `dst[t] = src[t] + off + 1` with no return. On CPU at `3e1c3deaf`,
+  `aot_eager` left a zero destination unchanged for `src = torch.arange(4.)`.
+
+  Other calls left on the existing path include nested Dynamo traces,
+  omitted tensor defaults, opaque operations, host mutations, unproven
+  write destinations, reads of external tensors, and combinations with
+  host aliases or returned views. A runtime choice between an input and
+  a fresh result also needs the existing path. See
+  `torch-compile-drops-keyword-stores` for a discarded result that
+  loses a write, and the live result that must keep its identity.
+
+  Capture now numbers ordinary container leaves consistently with
+  reconstruction and tracks writes from the bound device graph. A
+  tensor and `[8]` can be passed together in a tuple or as a one-tensor
+  tuple and a separate list. A resultless kernel assigning
+  `dst[t] = 1.0` to `dst = items[0]` updates the caller's tensor in
+  `aot_eager` and Inductor on a B200. Newly unpacked calls with
+  unproven effects are refused. Named tuple constants have their own
+  entry below.
+
+  An omitted tuple default containing a tensor is not a graph input.
+  For example, let `fallback=(held,)` be that default, copy a supplied
+  tuple's tensor to a fresh temporary in a device loop and return
+  `fallback[0]`. On B200 at `3e1c3deaf`, Inductor writes the default's
+  repr into the call and raises `NameError: name 'tensor' is not defined`.
+  Supporting that case needs an actual tensor operand with guards on
+  the default and its aliases, including when a cached wrapper is loaded
+  in another process.
+- Since: on `main` at `4c10a917f`.
+- Why deferred: the functional call clones the written values. A clone
+  can have a different stride, offset, identity or relationship to
+  aliases outside the graph. A nested trace or an omitted argument can
+  hide the storage needed to guard that relationship. The captured
+  device graph alone cannot prove the effects of external code or host
+  mutations. Fixing the general case requires representing shared backing
+  storage through capture and functionalization and preserving the
+  runtime choice of return alias through lowering.
+- Pinned by: `test_container_writes_reach_aot`,
+  `test_container_writes_reach_inductor`,
+  `test_refuse_resultless_unrecorded_container_store`,
+  `test_container_capture_unproven_effects`,
+  `test_container_fallback_preserves_live_writes` and
+  `test_discarded_runtime_selected_output_can_lose_a_keyword_write` in
+  `test/test_stack_tensor_store_call.py`, plus
+  `test_nested_container_tracks_dynamic_input_shape` and
+  `test_container_and_separate_constant_with_compound_result` in
+  `test/test_torch_compile.py`.
 
 ## inductor-rejects-a-named-tuple-constant-of-a-kernel
 

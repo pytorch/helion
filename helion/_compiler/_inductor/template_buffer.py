@@ -61,6 +61,7 @@ from .._dynamo.higher_order_ops import get_helion_kernel
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_functional
 from .._dynamo.higher_order_ops import helion_kernel_wrapper_mutation
 from .._dynamo.higher_order_ops import plain_constant_args
+from .._dynamo.variables import _CONTAINER_WRITES
 from .._dynamo.variables import _DEVICE_HOST_ALIAS_FULL_STORAGE
 from .._dynamo.variables import _HOST_SEMANTIC_FINGERPRINT
 from .._dynamo.variables import _HOST_SEMANTIC_INPUT_NORMALIZATION
@@ -2189,8 +2190,18 @@ def lower_helion_kernel(
                 flat_leaves[i] = flat_leaves[repeated[i]]
                 continue
             spec_shape = cast("list[int | sympy.Expr]", spec.get("shape", []))
-            if not sampled_repeat and not any(
-                not isinstance(s, int) for s in spec_shape
+            # Nested tensors can retain Helion's private symbols even
+            # after guards made the corresponding Inductor sizes static.
+            if (
+                not sampled_repeat
+                and not (
+                    "__container_specs" in constant_args
+                    and any(
+                        isinstance(s, torch.SymInt)
+                        for s in (*leaf.shape, *leaf.stride())
+                    )
+                )
+                and not any(not isinstance(s, int) for s in spec_shape)
             ):
                 continue
             # build_multi_outputs aliases repeated example objects. The same
@@ -2327,6 +2338,19 @@ def lower_helion_kernel_functional(
         else tb
         for n, tb in tensor_args.items()
     }
+    # Match the functional HOP's strided copies, before sharing a clone
+    # among aliases. A source that was itself a producer needs a layout.
+    if _CONTAINER_WRITES in output_spec:
+        for name in tensors_to_clone:
+            if name in same or not isinstance(tensor_args.get(name), TensorBox):
+                continue
+            source = TemplateBuffer.realize_template_input(tensor_args[name])
+            required = ExternKernel.require_exact_strides(
+                cloned[name], source.get_stride()
+            )
+            cloned[name] = (
+                required if isinstance(required, TensorBox) else TensorBox(required)
+            )
     for alias, owner in same.items():
         cloned[alias] = cloned[owner]
     for name in cast(
