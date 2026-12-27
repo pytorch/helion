@@ -170,7 +170,7 @@ class TestMppRegisters(unittest.TestCase):
         float64's of the half-rounded weights within fp16 rounding: 3- to
         7-bit codes at 16 and 32 rows, K split over 2 to 8 SIMD groups, and
         a K tail, whose steps that may pass K keep their masked reads."""
-        windows = coop_layout.gpu_family() == "M5"
+        windows = coop_layout.gpu_family() in ("M5", "M6")
         for bits, rows, block, warps, k in (
             (3, 16, [16, 32, 128], 8, 1024),
             (5, 32, [32, 32, 64], 2, 1024),
@@ -202,7 +202,7 @@ class TestMppRegisters(unittest.TestCase):
         of (the next word read unclamped) give the elements' reads' outputs
         exactly, and float64's of the half-rounded weights within fp16
         rounding."""
-        windows = coop_layout.gpu_family() == "M5"
+        windows = coop_layout.gpu_family() in ("M5", "M6")
         config = register_config([32, 32, 128], num_warps=8)
         for bits, words, padded in (
             (5, torch.uint8, False),

@@ -659,15 +659,18 @@ class TestRegisterCodegen(TestCase):
 
     def test_fast_half_families(self) -> None:
         """The affine split's GPU table, read from the device's name: on for
-        the M5 family on macOS 26.2 or newer, off for the M1 to M4 and for a
-        device whose family isn't listed."""
+        the M5 and M6 families on macOS 26.2 or newer, off for the M1 to M4
+        and for a device whose family isn't listed."""
         for name, macos, fast in (
             ("Apple M5", True, True),
             ("Apple M5 Max", True, True),
             ("Apple M5 Max", False, False),
             ("Apple M4 Max", True, False),
             ("Apple M1", True, False),
-            ("Apple M6 Pro", True, False),
+            ("Apple M6", True, True),
+            ("Apple M6 Pro", True, True),
+            ("Apple M6", False, False),
+            ("Apple M7", True, False),
             ("Apple Paravirtual device", True, False),
         ):
             with (
