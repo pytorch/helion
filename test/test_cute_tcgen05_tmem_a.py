@@ -5,6 +5,8 @@ TMEM-A (``tcgen05_a_source='tmem'`` / TS MMA) on unified operand-A prologues
 from __future__ import annotations
 
 import ast
+import re
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -138,6 +140,79 @@ def _tmem_b_prologue_mm(
             acc = torch.addmm(acc, x[tm, tk], bs)
         out[tm, tn] = acc.to(x.dtype)
     return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="cute",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def _tmem_scaled_rows_plus_residual(
+    x: torch.Tensor, s: torch.Tensor, wt: torch.Tensor, h: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    out = torch.empty([m, n], dtype=h.dtype, device=h.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            scaled = x[tm, tk].to(torch.float32) * s[tm].to(torch.float32)[:, None]
+            acc = torch.addmm(acc, scaled.to(x.dtype), wt[tk, tn])
+        out[tm, tn] = (acc + h[tm, tn]).to(h.dtype)
+    return out
+
+
+def test_tmem_a_ring_loads_the_residual_in_reading_order() -> None:
+    # Two accumulators of 256 columns overlap beside A in TMEM, so the epilogue
+    # reads the subtiles of every other tile backwards. The ring loaded h
+    # forwards, and the kernel waited for a subtile that nobody had loaded.
+    bf = torch.bfloat16
+    args = (
+        torch.empty(4096, 1024, dtype=bf),
+        torch.empty(4096, dtype=bf),
+        torch.empty(1024, 2048, dtype=bf),
+        torch.empty(4096, 2048, dtype=bf),
+    )
+    with gb300_target():
+        bound = cpu_bind(_tmem_scaled_rows_plus_residual, args)
+        seeds = bound.config_spec.compiler_seed_configs
+        seed = next(
+            seed
+            for seed in seeds
+            if seed.config.get("tcgen05_a_source") == "tmem"
+            and seed.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        )
+        code = bound.to_code(seed)
+    read = re.findall(r"_tcgen05_subtile = (.+)", code)
+    more = re.findall(r"if (.+) < tcgen05_subtile_count:", code)
+    loads = re.findall(r"tma_gmem_part_0\[None, (.+?)\], tcgen05_aux_tma_smem", code)
+    assert len(read) == len(more) == 1
+    first, refill, following = loads
+
+    def value(source: str, tile: int, position: int) -> int:
+        names = {
+            "cutlass": SimpleNamespace(Int32=int),
+            "min": min,
+            "tcgen05_subtile_count": 8,
+            "tcgen05_acc_consumer_state": SimpleNamespace(phase=tile % 2),
+            "_tcgen05_ord": position,
+            "_tcgen05_aux_prefetch": position,
+        }
+        return eval(source, names)
+
+    issued = [(0, value(first, 0, position)) for position in range(2)]
+    used = 0
+    for tile in range(3):
+        for position in range(8):
+            # The load that this subtile waits for is on its way.
+            subtile = value(read[0], tile, position)
+            assert issued[used : used + 1] == [(tile, subtile)]
+            used += 1
+            if value(more[0], tile, position) < 8:
+                issued.append((tile, value(refill, tile, position)))
+            elif tile < 2:
+                issued.append((tile + 1, value(following, tile, position)))
+    assert len(issued) == used
 
 
 def test_tmem_a_codegen_seeds_kvec_and_guards() -> None:
@@ -397,6 +472,32 @@ def test_tmem_a_kvec_and_residual_sm100_parity() -> None:
     )
     out_res = b_res.compile_config(clc_seed)(x, res, g_bf, wt)
     torch.testing.assert_close(out_res, ref_res_out, atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize("shape", [(512, 64, 512), (8192, 64, 4096)])
+def test_tmem_a_ring_sm100_parity(shape: tuple[int, int, int]) -> None:
+    # One tile of 256 x 256 per pair of CTAs, and six or seven.
+    m, k, n = shape
+    bf = torch.bfloat16
+    torch.manual_seed(0)
+    x, s, wt = (
+        torch.randint(-1, 2, size, device=DEVICE).to(bf)
+        for size in ((m, k), (m,), (k, n))
+    )
+    h = torch.randint(-3, 4, (m, n), device=DEVICE).float()
+    bound = _tmem_scaled_rows_plus_residual.bind((x, s, wt, h))
+    seed = next(
+        seed
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.config.get("tcgen05_a_source") == "tmem"
+        and seed.config["block_sizes"] == [256, 256, 64]
+    )
+    ring = helion.Config(**{**seed.config, "tcgen05_aux_load_mode": "epi_tma"})
+    out = bound.compile_config(ring)(x, s, wt, h)
+    assert torch.equal(out, (x.float() * s.float()[:, None]) @ wt.float() + h)
 
 
 @pytest.mark.cuda

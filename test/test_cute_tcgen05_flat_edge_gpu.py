@@ -41,7 +41,9 @@ from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
+from helion._testing.cute_dense_tcgen05 import clustered_edge_config
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
+from helion._testing.cute_dense_tcgen05 import paired_m_hybrid_store_config
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import promoted_bias_mm_into
@@ -131,6 +133,19 @@ def _gemm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Ten
 # The direct (register-to-global) store of
 # ``test_batched_256_row_pairs_run_aligned_widths``.
 _DIRECT: dict[str, object] = {"tcgen05_c_store_mode": "direct"}
+
+
+def _check_bias_mm(m: int, n: int, k: int, config: helion.Config) -> None:
+    def sample(*size: int) -> torch.Tensor:
+        return torch.randint(-2, 3, size, device=DEVICE, dtype=torch.bfloat16)
+
+    a, b, bias = sample(m, k), sample(n, k).T, sample(n)
+    out = torch.full((m, n), torch.nan, dtype=a.dtype, device=DEVICE)
+    bound = bias_mm_into.bind((a, b, bias, out))
+    bound.set_config(config)
+    bound(a, b, bias, out)
+    expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 def _flat_config(block_sizes: list[int], stages: int = 4) -> helion.Config:
@@ -442,6 +457,11 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             torch.testing.assert_close(
                 out, torch.bmm(a.float(), b.float()), rtol=1e-2, atol=1e-1
             )
+
+    def test_multicast_pair_straddling_an_n_edge(self) -> None:
+        # More clusters than resident slots. Publishing the last pair of
+        # columns in different phases can multicast A from a different row.
+        _check_bias_mm(3904, 3928, 488, clustered_edge_config(2))
 
     def test_ragged_batched_pairs_split_full_and_fringe_tiles(self) -> None:
         # Attention scores over 300-row matrices on the pairs, with the
@@ -3069,6 +3089,11 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
 
 @skipIfNotCUDA()
 class TestCuteTcgen05AlignedExtendedEpilogue(RefEagerTestDisabled, TestCase):
+    def test_paired_m_hybrid_store_preserves_both_rows_of_tiles(self) -> None:
+        # Four stages and an odd number of epilogue subtiles expose premature
+        # reuse of the first half's SMEM while its TMA stores are in flight.
+        _check_bias_mm(3072, 3328, 968, paired_m_hybrid_store_config())
+
     def test_elementwise_epilogues_run_aligned_width_pairs(self) -> None:
         # A ReLU of the accumulator on the 256x224 pair, over N = 4096: 18
         # whole tiles and a clipped one (64 wide).

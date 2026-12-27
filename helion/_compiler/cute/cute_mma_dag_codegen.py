@@ -991,9 +991,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             return
         from .cute_mma_dag_tcgen05 import ATOM_MAX_BYTES
         from .cute_mma_dag_tcgen05 import TMA_MAX_MAPS
-        from .cute_mma_dag_tcgen05 import TMA_MAX_RANK
         from .cute_mma_dag_tcgen05 import TmaSpec
         from .cute_mma_dag_tcgen05 import _tma_dims
+        from .cute_mma_dag_tcgen05 import fits_tensor_map
 
         for store in plan.staged_stores:
             if not self.program.loops[store.loop].innermost:
@@ -1023,7 +1023,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 continue
             dims = _tma_dims(access)
             tile_dims = [access.subscript_index(p) for p in access.tile_positions]
-            if len(dims) > TMA_MAX_RANK or dims[0] != tile_dims[1]:
+            if not fits_tensor_map(access) or dims[0] != tile_dims[1]:
                 continue
             slab_elems = atom // es
             box = tuple(

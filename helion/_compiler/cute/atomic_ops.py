@@ -56,6 +56,7 @@ from .dtypes import cute_unsigned_read
 from .iota_utils import ATOMIC_RANGE_COPIES
 from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
+from .thread_budget import refuse_row_of_ranks
 from .warp_atomic import warp_atomic_candidate
 
 if TYPE_CHECKING:
@@ -364,6 +365,9 @@ def _codegen_cute_atomic_rmw(
     # value right-aligned to the index as ``tl.atomic_*`` receives it) would
     # need another thread's element; the per-thread RMW has no exchange.
     indexed_block_ids = _cute_atomic_indexed_blocks(state, index)
+    for block_id in indexed_block_ids or ():
+        if loops := state.codegen.active_device_loops.get(block_id):
+            refuse_row_of_ranks(state.codegen, loops[-1].strategy, cute_func)
     for position in range(2, len(state.ast_args) - 2):
         operand = state.proxy_arg(position)
         if not isinstance(operand, torch.Tensor) or operand.ndim == 0:

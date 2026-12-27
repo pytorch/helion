@@ -8,6 +8,8 @@ axis, so the column tile's reduction runs widened to the launch the roots
 share.  ``two_transposed_gemm_roots`` holds two GEMM roots whose tiles the
 CuTe launch tests (``test/test_cute_matmul_independent_roots.py`` and
 ``test/test_cute_launch_thread_coverage.py``) size apart.
+``row_maxima_beside_a_matmul`` reduces rows beside a collective matmul, for
+the same codegen test and ``test/test_cute_matmul_independent_roots.py``.
 """
 
 from __future__ import annotations
@@ -36,6 +38,28 @@ def row_sums_beside_a_wider_tile(
     for tile_m in hl.tile(m):
         out[tile_m] = y[tile_m, :].sum(-1)
     return partial, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def row_maxima_beside_a_matmul(
+    a: torch.Tensor, b: torch.Tensor, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty((a.size(0), b.size(1)), device=a.device, dtype=torch.float32)
+    maxima = torch.empty(x.size(0), device=x.device, dtype=x.dtype)
+    for m, n in hl.tile([a.size(0), b.size(1)]):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(a.size(1)):
+            acc = hl.dot(a[m, k], b[k, n], acc)
+        out[m, n] = acc
+    for row in hl.tile(x.size(0)):
+        maxima[row] = torch.amax(x[row, :], -1)
+    return out, maxima
+
+
+# The search can ask for the collective matmul in this kernel.
+ROW_MAXIMA_CONFIG = helion.Config(
+    block_sizes=[1, 1, 16, 2], reduction_loops=[None], cute_collective_mma=True
+)
 
 
 def two_transposed_gemm_roots(

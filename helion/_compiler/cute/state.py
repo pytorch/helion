@@ -275,6 +275,10 @@ class CuteCodegenState:
     gather_device_range_guards: dict[
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
+    # The storage byte behind a boolean load or dtype view.
+    bool_storage_bytes: dict[torch.fx.Node, str] = dataclasses.field(
+        default_factory=dict
+    )
     # Original offset and bounds of a source read replayed by a pointer-table copy.
     table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (
         dataclasses.field(default_factory=dict)

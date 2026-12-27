@@ -90,6 +90,7 @@ from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import output_alias_reading_mm
 from helion._testing.cute_dense_tcgen05 import output_reading_mm
+from helion._testing.cute_dense_tcgen05 import paired_m_hybrid_store_config
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
@@ -3720,6 +3721,20 @@ def _additive_bind(kind: str, m: int, n: int, k: int):
         return bias_mm_into._bind_isolated(
             (a, b, torch.empty((n,), dtype=torch.bfloat16), out)
         )
+
+
+def test_paired_m_hybrid_store_counts_each_tma_subtile_once() -> None:
+    # The last 40 columns take the predicated store. The full branch increments
+    # the counter inside the paired M loop, so the stage already includes msub.
+    bound = _additive_bind("bias", 1024, 520, 264)
+    code = bound.to_code(paired_m_hybrid_store_config())
+    assert "for _tcgen05_msub in cutlass.range(2," in code
+    assert "if tcgen05_full_tile:" in code
+    assert (
+        "tcgen05_c_buffer = (tcgen05_tma_store_role_tile * "
+        "cutlass.Int32(tcgen05_subtile_count) + cutlass.Int32(_tcgen05_subtile)) "
+        "% cutlass.Int32(4)"
+    ) in code
 
 
 @pytest.mark.parametrize("kind", ("residual", "bias"))

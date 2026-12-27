@@ -1486,6 +1486,9 @@ def _cute_combined_mask(
     def active_local_coord(block_id: int) -> str | None:
         return _cute_active_local_coord(state, block_id, honor_override=True)
 
+    def lane_owner(block_id: int) -> int:
+        return env.canonical_block_id(_cute_remap_block_id(state, block_id))
+
     def tile_begin_expr(block_id: int) -> str:
         return _cute_tile_begin_var_or_lifted(
             state, block_id, fallback="0", honor_override=True
@@ -1781,7 +1784,21 @@ def _cute_combined_mask(
                     env.known_equal(dim, extent) for dim in idx.shape
                 ):
                     candidates = [bid for bid in candidates if bid in own_blocks]
+                # For x[m, k] @ w[ids[k], n], the table height can equal
+                # M. Testing M's local coordinate then reads indices_m
+                # before the collective enters its M loop. Only a lane
+                # of the index tile itself can run past its domain.
+                index_block = (
+                    env.get_block_id(idx.shape[0])
+                    if not for_store
+                    and not include_tensor_index_masks
+                    and idx.ndim == 1
+                    else None
+                )
+                owner = None if index_block is None else lane_owner(index_block)
                 for bid in candidates:
+                    if owner is not None and lane_owner(bid) != owner:
+                        continue
                     local_coord = active_local_coord(bid)
                     if local_coord is not None:
                         lane_bound = (

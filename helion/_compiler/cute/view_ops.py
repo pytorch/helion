@@ -1243,6 +1243,11 @@ def _(state: CodegenState) -> list[ast.AST]:
     from .cute_reshape import _get_node_dim_local_coord
     from .cute_reshape import _get_tile_shape
     from .cute_reshape import _subtile_coord_expr
+    from .cute_reshape import _tile_smem_load
+    from .cute_reshape import _tile_smem_masks
+    from .cute_reshape import _tile_smem_storage
+    from .cute_reshape import _tile_smem_store
+    from .cute_reshape import _tile_smem_value
     from .cute_reshape import check_flattened_view_coord
     from .cute_reshape import resolve_cute_shape_chain_value_at
     from .indexing import CuteShapeChainView
@@ -1318,7 +1323,7 @@ def _(state: CodegenState) -> list[ast.AST]:
         src_flat,
         [lo_flat, hi_flat],
     )
-    dtype_str = env.backend.dtype_str(input_val.dtype)
+    dtype_str = _tile_smem_storage(input_val.dtype)
     smem_ptr = df.new_var("split_smem_ptr")
     smem = df.new_var("split_smem")
 
@@ -1340,11 +1345,20 @@ def _(state: CodegenState) -> list[ast.AST]:
         raise exc.BackendUnsupported(
             "cute", f"hl.split of an unresolved view chain: {input_node.name}"
         )
-    stage = statement_from_string(f"{smem}[{src_flat}] = {{_inp}}", _inp=staged)
-    reads = [
-        statement_from_string(f"{lo_var} = {smem}[{lo_flat}]"),
-        statement_from_string(f"{hi_var} = {smem}[{hi_flat}]"),
-    ]
+    stage = statement_from_string(
+        f"{smem}[{src_flat}] = {{_inp}}", _inp=_tile_smem_value(input_val.dtype, staged)
+    )
+    mask, read_mask = _tile_smem_masks(cg, src_flat, out_flat_base)
+    (stage,) = _tile_smem_store(mask, [stage])
+    reads = []
+    for var, index in ((lo_var, lo_flat), (hi_var, hi_flat)):
+        read = _tile_smem_load(
+            read_mask,
+            dtype_str,
+            f"{smem}[{index}]",
+            predicate=input_val.dtype is torch.bool,
+        )
+        reads.append(statement_from_string(f"{var} = {read}"))
     if verified:
         # The check proved, over every thread and lane iteration, that each
         # slot read was staged in the same iteration ahead of the barrier;

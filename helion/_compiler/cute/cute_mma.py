@@ -13149,13 +13149,20 @@ def _local_mma_coord_expr(
     """
     coord = _physical_mma_coord_expr(cg, block_id)
     grid_state = cg.current_grid_state
-    if grid_state is None or grid_state.block_thread_axes.get(block_id) is None:
+    if grid_state is None:
         return coord
 
     strategy = grid_state.strategy
     lane_vars = getattr(strategy, "_lane_var_by_block", None)
     if not isinstance(lane_vars, dict) or block_id not in lane_vars:
         return coord
+
+    if grid_state.block_thread_axes.get(block_id) is None:
+        # With one thread on an axis the lane is the entire coordinate.
+        # For a 32x8 tile over 32x1 threads, read C[thread, lane_1] in
+        # the eight stores. C[thread, 0] would repeat the first column
+        # when the MMA has already computed the whole tile.
+        return f"cutlass.Int32({lane_vars[block_id]})"
 
     elements_per_thread_fn = getattr(strategy, "_elements_per_thread_for_block", None)
     if not callable(elements_per_thread_fn):

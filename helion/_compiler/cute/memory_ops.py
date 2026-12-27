@@ -171,6 +171,7 @@ from .table_column_masks import serial_table_destination
 from .tcgen05.row_placement_store import codegen_row_placement_store
 from .tcgen05.store_epilogue import _codegen_cute_store_tcgen05_tile
 from .tcgen05.worklist_program_store import codegen_worklist_program_store
+from .thread_budget import row_of_ranks_guard
 from .tile_ops import cute_masked_block_end
 from .tile_ops import cute_tile_begin_expr
 from .topk_store_mask import cute_topk_store_mask_lane
@@ -1425,6 +1426,12 @@ def _cute_register_unroll_vec_hoist(
     if non_lane is not None:
         guard_terms.append(non_lane)
     if strategy._mask_var is not None:
+        from .thread_budget import row_thread_guard
+
+        # The hoist rebuilds the lane mask above the vector loop. Its
+        # thread bound still applies even if the next chunk is in range.
+        if row_guard := row_thread_guard(state.codegen, strategy):
+            guard_terms.append(row_guard)
         guard_terms.append(strategy.cute_chunk_in_bounds_expr(state))
     guard = " and ".join(f"({term})" for term in guard_terms) or None
     anchor_ptr_expr = (
@@ -2354,6 +2361,7 @@ class StackTensorAddress:
         extra_mask: ast.AST | None,
         *,
         for_store: bool,
+        raw_bool: bool = False,
     ) -> StackTensorAddress:
         stack_tensor_ast = state.ast_args[0]
         assert isinstance(stack_tensor_ast, tuple)
@@ -2368,7 +2376,7 @@ class StackTensorAddress:
         offset_expr = _cute_stack_tensor_offset_expr(state, tensor_like, index_exprs)
         target_dtype = CompileEnvironment.current().backend.dtype_str(tensor_like.dtype)
         pointer = _cute_stack_tensor_pointer_expr(
-            target_dtype, dev_ptrs_ast, offset_expr
+            "cutlass.Uint8" if raw_bool else target_dtype, dev_ptrs_ast, offset_expr
         )
         mask_indices = _cute_resolve_full_slices(
             state, tensor_like, subscript, index_exprs, "store" if for_store else "load"
@@ -5396,47 +5404,270 @@ def _load_access_site(
     return AccessSite(tensor_name, index_exprs, regions, mask_expr)
 
 
-def is_raw_e4m3fn_load_value(node: object) -> bool:
-    """True when ``node`` carries a raw ``cutlass.Uint8`` loaded from a
-    ``torch.float8_e4m3fn`` tensor, walking through pass-through view/copy ops
-    that preserve raw storage bytes (``permute``, ``transpose``, ``t``,
-    ``clone``, ``contiguous``, ``view``, ``reshape``, ``squeeze``/``unsqueeze``,
-    ``expand``, ``alias``, ``_new_var``, ``hl.subscript``)."""
-    cur = node
-    seen: set[int] = set()
-    while isinstance(cur, torch.fx.Node) and id(cur) not in seen:
-        seen.add(id(cur))
-        if cur.op != "call_function":
-            return False
-        if cur.target is load:
-            src_val = cur.meta.get("val")
-            return isinstance(src_val, torch.Tensor) and (
-                src_val.dtype is torch.float8_e4m3fn
-            )
-        if (
-            cur.target
-            in (
-                torch.ops.aten.permute.default,
-                torch.ops.aten.transpose.int,
-                torch.ops.aten.t.default,
-                torch.ops.aten.clone.default,
-                torch.ops.aten.contiguous.default,
-                torch.ops.aten.view.default,
-                torch.ops.aten.reshape.default,
-                torch.ops.aten.squeeze.default,
-                torch.ops.aten.squeeze.dim,
-                torch.ops.aten.squeeze.dims,
-                torch.ops.aten.unsqueeze.default,
-                torch.ops.aten.expand.default,
-                torch.ops.aten.alias.default,
-                _tracing_ops._new_var,
-                view_ops.subscript,
-            )
-            and cur.args
-        ):
-            cur = cur.args[0]
+def _storage_byte_view(node: torch.fx.Node) -> bool:
+    from ..aten_lowering import is_full_slice
+    from .handler_ops import _SAME_ELEMENTS
+
+    if node.target is torch.ops.aten.view.dtype:
+        source = node.args[0]
+        return (
+            node.args[1] is torch.bool
+            and isinstance(source, torch.fx.Node)
+            and source.meta["val"].dtype is torch.bool
+        )
+    return (
+        is_full_slice(node)
+        or node.target in _SAME_ELEMENTS
+        or node.target
+        in (
+            torch.ops.aten.contiguous.default,
+            torch.ops.aten.t.default,
+            torch.ops.aten.transpose.int,
+            torch.ops.aten._unsafe_view.default,
+        )
+    )
+
+
+def _needs_bool_byte(node: torch.fx.Node) -> bool:
+    """Only keep a second value when a view observes the stored bits."""
+    return any(
+        (user.target is torch.ops.aten.view.dtype and user.args[1] is not torch.bool)
+        or (_storage_byte_view(user) and _needs_bool_byte(user))
+        for user in node.users
+    )
+
+
+def _tuple_byte_inputs(
+    call: torch.fx.Node, index: int, device_function: DeviceFunction
+) -> list[torch.fx.Node]:
+    """The inputs that can feed one result, including earlier scan steps."""
+    from ...language.reduce_ops import _reduce
+    from ...language.scan_ops import _associative_scan
+
+    if call.target not in (_associative_scan, _reduce):
+        return call.all_input_nodes
+    graph_id, inputs = call.args[:2]
+    assert isinstance(graph_id, int) and isinstance(inputs, (tuple, list))
+    graph = device_function.codegen.codegen_graphs[graph_id].graph
+    (output,) = graph.find_nodes(op="output")
+    results = torch.utils._pytree.tree_leaves(output.args)
+    # A scan seeds result i from input i. The combine can also read other
+    # streams: left and right placeholder j both lead to input and result j.
+    arguments = graph.find_nodes(op="placeholder")
+    streams = {arg: i % len(inputs) for i, arg in enumerate(arguments)}
+    needed = {index}
+    pending = [results[index]]
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        value = pending.pop()
+        if not isinstance(value, torch.fx.Node) or value in seen:
             continue
-        return False
+        seen.add(value)
+        if value in streams:
+            slot = streams[value]
+            needed.add(slot)
+            pending.append(results[slot])
+        elif value.target is torch.ops.aten.where.self:
+            # where(mask, a, b) can pass on a or b, never the byte of mask.
+            pending.extend(value.args[1:3])
+        elif _storage_byte_view(value):
+            pending.append(value.args[0])
+    return [cast("torch.fx.Node", inputs[i]) for i in needed]
+
+
+def _joined_representations(
+    node: torch.fx.Node, device_function: DeviceFunction, dtype: torch.dtype
+) -> set[bool]:
+    """What can reach this value through loops and branches: a storage byte
+    (True), a value computed in its own dtype (False), or both."""
+    from ..device_ir import NodeArgsGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from ..node_masking import if_result_source
+
+    found: set[bool] = set()
+    pending = [node]
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        value = pending.pop()
+        if value in seen:
+            continue
+        seen.add(value)
+        if value.op == "placeholder":
+            info = device_function.graph_info(value.graph)
+            if not isinstance(info, NodeArgsGraphInfo):
+                # What the argument of any other graph stands for is not
+                # known. Decline a bool and keep Float8E4M3FN(value).
+                found.add(dtype is torch.bool)
+                continue
+            outer = info.placeholder_to_outer_arg(value)
+            pending.append(outer)
+            # From iteration two on, a carried argument holds the update,
+            # e.g. flags = x.view(bool), even if initially flags = x > 0.
+            for phi in outer.users:
+                if phi.target is not _tracing_ops._phi or phi.args[0] is not outer:
+                    continue
+                update = phi.args[1]
+                if (
+                    isinstance(update, torch.fx.Node)
+                    and update.target is operator.getitem
+                ):
+                    loop = update.args[0]
+                    if (
+                        isinstance(loop, torch.fx.Node)
+                        and loop.target is not _tracing_ops._if
+                        and info.graph_id in control_flow_child_graph_ids(loop)
+                    ):
+                        pending.append(update)
+        elif value.target is _tracing_ops._phi or (
+            # Each thread keeps one of the two rows of hl.join(a, b).
+            dtype is torch.float8_e4m3fn and value.target is view_ops.join
+        ):
+            pending.extend(value.all_input_nodes)
+        elif value.target is operator.getitem:
+            call, index = value.args
+            if not isinstance(call, torch.fx.Node) or not isinstance(index, int):
+                found.add(True)
+                continue
+            children = control_flow_child_graph_ids(call)
+            if not children:
+                # torch.sort reads its keys as x[row, k], a Float8E4M3FN.
+                # hl.split loads the byte of a pair element again.
+                if dtype is torch.float8_e4m3fn and call.target is not view_ops.split:
+                    found.add(False)
+                    continue
+                # A split or tuple scan can exchange a computed predicate
+                # (x > 0) or a stored byte (x.view(bool)). Only the latter
+                # would change bits when staged as Uint8(predicate).
+                for arg in _tuple_byte_inputs(call, index, device_function):
+                    tensor = arg.meta.get("val")
+                    if isinstance(tensor, torch.Tensor) and tensor.dtype is dtype:
+                        pending.append(arg)
+                continue
+            graphs = device_function.codegen.codegen_graphs
+            if call.target is _tracing_ops._if:
+                source = if_result_source(call, index, graphs)
+                if source is None:
+                    continue
+                if isinstance(source, torch.fx.Node):
+                    pending.append(source)
+                    continue
+                graph_id, index = source
+            else:
+                graph_id = children[1 if call.target is _tracing_ops._while_loop else 0]
+            (output,) = graphs[graph_id].graph.find_nodes(op="output")
+            result = torch.utils._pytree.tree_leaves(output.args)[index]
+            if isinstance(result, torch.fx.Node):
+                pending.append(result)
+        elif _storage_byte_view(value):
+            pending.append(cast("torch.fx.Node", value.args[0]))
+        elif value.target is load:
+            # A pointer table gives a typed Float8E4M3FN. A loop can
+            # assign it as-is. An ordinary E4M3 load gives a Uint8.
+            found.add(dtype is torch.bool or not isinstance(value.args[0], tuple))
+        else:
+            # A byte viewed as bool keeps its storage separately. A view
+            # into E4M3 already produces a typed Float8E4M3FN bitcast.
+            found.add(dtype is torch.bool and value.target is torch.ops.aten.view.dtype)
+    return found
+
+
+def bool_byte_source(
+    node: torch.fx.Node,
+    env: Mapping[torch.fx.Node, object],
+    device_function: DeviceFunction,
+) -> torch.fx.Node | None:
+    """A copy can give a scalar a new name. A shape change must pass it through."""
+    same_thread = True
+    while _storage_byte_view(node):
+        parent = node.args[0]
+        if not isinstance(parent, torch.fx.Node):
+            return None
+        if node.target not in (
+            _tracing_ops._new_var,
+            torch.ops.aten.clone.default,
+            torch.ops.aten.lift_fresh_copy.default,
+            torch.ops.aten.contiguous.default,
+        ):
+            same_thread &= env.get(parent) is not None and env.get(parent) is env.get(
+                node
+            )
+        node = parent
+    # A loop captures `flags = byte != 0` alone. Staging Uint8(flags)
+    # in the child would silently turn 0x80 into 1.
+    if (
+        node.op == "placeholder" or node.target in (_tracing_ops._phi, operator.getitem)
+    ) and True in _joined_representations(node, device_function, torch.bool):
+        raise exc.BackendUnsupported(
+            "cute", "captured bool or exchanged bool without its storage byte"
+        )
+    # A numeric-to-bool view introduces its own storage byte. An identity
+    # bool view was transparent to the walk above.
+    if (
+        node.target not in (load, torch.ops.aten.view.dtype)
+        or node.meta["val"].dtype is not torch.bool
+    ):
+        return None
+    if not same_thread:
+        raise exc.BackendUnsupported("cute", "bool byte moved between threads")
+    return node
+
+
+def _load_bool_byte(state: CodegenState, read: str, mask: str | None) -> ast.AST:
+    assert state.fx_node is not None
+    raw = _cute_masked_value_expr(read, mask, dtype=torch.uint8, zero="cutlass.Uint8")
+    return preserve_bool_byte(state.codegen, state.fx_node, raw)
+
+
+def preserve_bool_byte(cg: GenerateAST, node: torch.fx.Node, raw: ast.AST) -> ast.AST:
+    # Keep the byte before the predicate conversion. For a stored 0x80,
+    # `byte != 0` is true but `Uint8(byte != 0)` would give 1.
+    byte = cg.device_function.new_var("bool_byte")
+    cg.add_statement(statement_from_string(f"{byte} = {{value}}", value=raw))
+    cute_codegen_state(cg).bool_storage_bytes[node] = byte
+    return expr_from_string(f"{byte} != cutlass.Uint8(0)")
+
+
+def is_raw_e4m3fn_load_value(node: object, device_function: DeviceFunction) -> bool:
+    """Does this E4M3 value still hold the byte loaded by CuTe?
+
+    Its uses reinterpret a loaded ``cutlass.Uint8``. The constructor
+    ``Float8E4M3FN(row)`` would convert the number, 0x01 to 0x38, and
+    NVVM has no such conversion.
+    """
+    from .handler_ops import _value_read
+
+    while isinstance(node, torch.fx.Node):
+        if node.target is load:
+            val = node.meta.get("val")
+            return isinstance(val, torch.Tensor) and val.dtype is torch.float8_e4m3fn
+        if _storage_byte_view(node) and node.args:
+            node = node.args[0]
+            continue
+        # A read-only capture of x[t, :] still holds a Uint8. Emit
+        # row.bitcast(Uint8), including through a no-op full slice.
+        if node.op == "placeholder":
+            source = _value_read(node, device_function)
+            if source is not None:
+                node = source
+                continue
+        if node.op != "placeholder" and node.target not in (
+            _tracing_ops._phi,
+            operator.getitem,
+            view_ops.join,
+        ):
+            return False
+        val = node.meta.get("val")
+        if not isinstance(val, torch.Tensor) or val.dtype is not torch.float8_e4m3fn:
+            return False
+        # row = x[t, :] on every path stays a Uint8, and q = q * 0.5
+        # with a computed seed stays a Float8E4M3FN(q). No single
+        # expression reads a row that is x[t, :] on one path only.
+        found = _joined_representations(node, device_function, torch.float8_e4m3fn)
+        if len(found) > 1:
+            raise exc.BackendUnsupported(
+                "cute", "E4M3 value that is a loaded byte on some paths only"
+            )
+        return found == {True}
     return False
 
 
@@ -5449,8 +5680,8 @@ def _store_access_site(
 ) -> tuple[AccessSite, bool, _TopkStoreLanes | None]:
     """The ``AccessSite`` of an ``hl.store`` and the two value-driven
     re-addressings: whether an ``hl.split`` view coordinate replaced a
-    full-slice address (``_apply_cute_value_coord_meta``; the mask then
-    treats that dim as always in bounds) and the topk lane guard
+    full-slice address (``_apply_cute_value_coord_meta``; the value's
+    own lanes then decide the mask) and the topk lane guard
     (``_cute_topk_store_index_exprs``)."""
     tensor_name = state.device_function.tensor_arg(tensor).name
     index_exprs = _cute_index_exprs(
@@ -5505,6 +5736,16 @@ def _store_access_site(
     mask_expr = _cute_combined_mask(
         state, mask_subscript, extra_mask, tensor=tensor, for_store=True
     )
+    if topk is None:
+        _, slot_blocks = _subscript_slot_dims(state, tensor, subscript)
+        for block_id in slot_blocks:
+            loops = (
+                None
+                if block_id is None
+                else state.codegen.active_device_loops.get(block_id)
+            )
+            if loops and (own := row_of_ranks_guard(state.codegen, loops[-1].strategy)):
+                mask_expr = f"({mask_expr}) and ({own})" if mask_expr else own
     mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
     site = AccessSite(tensor_name, index_exprs, regions, mask_expr)
     return site, value_readdressed, topk
@@ -5941,7 +6182,7 @@ def _(state: CodegenState) -> ast.AST:
     if (
         converted is None
         and tensor.dtype is torch.float8_e4m3fn
-        and is_raw_e4m3fn_load_value(value_node)
+        and is_raw_e4m3fn_load_value(value_node, state.device_function)
     ):
         # ``float8_e4m3fn`` loads (including through pass-through view/alias/
         # squeeze/permute/transpose/clone/_new_var/subscript ops) carry raw
@@ -10444,8 +10685,8 @@ def _apply_cute_value_coord_meta(
     in ``CUTE_DIM_LOCAL_COORD_META``. A full-slice store of such a value would
     otherwise be addressed by an unrelated reduction dim of the same size, so
     substitute the value's coordinate. Returns the subscript to build the
-    mask from: re-addressed dims are always in bounds and drop their block
-    mask.
+    mask from: a re-addressed dim drops the original slice's mask.
+    A narrower source row still needs its own thread mask.
 
     The value's dims are the trailing dims of the access: ``hl.store`` takes
     a value of fewer dims than its subscript and broadcasts it over the
@@ -10460,10 +10701,12 @@ def _apply_cute_value_coord_meta(
     from ``StackTensorAddress`` and does not come here: the same check
     refuses a view dim of it on a full slice.
     """
+    from ..host_function import HostFunction
     from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
     from .cute_reshape import _get_block_local_coord
     from .cute_reshape import _get_tile_shape
     from .cute_reshape import _subtile_coord_expr
+    from .split_exchange import tile_thread_limits
     from .view_subtile import block_lane
     from .view_subtile import view_lane_conflict
 
@@ -10535,7 +10778,16 @@ def _apply_cute_value_coord_meta(
             index_exprs[tensor_dim] = (
                 f"({index_exprs[tensor_dim]}) - ({own_coord}) + ({coord})"
             )
-        mask_subscript[positions[tensor_dim]] = 0
+        # A split of a 16-column row stores column x % 8. Under a
+        # 32-thread launch x=16 holds a masked zero and would overwrite
+        # x=0. Keep the source block's mask before the coordinate wraps.
+        source = info["block_id"]
+        mask_subscript[positions[tensor_dim]] = (
+            env.block_sizes[source].var
+            if len(HostFunction.current().device_ir.grid_block_ids) > 1
+            and tile_thread_limits(cg, coord)
+            else 0
+        )
         readdressed[tensor_dim] = dim
     # The other dims of the access keep the lane of their own block: none of
     # them, and no two coordinates, may ride one thread axis where a thread
@@ -11110,11 +11362,26 @@ def _(state: CodegenState) -> object:
             leading_sizes=stack_dev_ptrs.shape,
         )
 
+    member = tensor[0] if isinstance(tensor, tuple) else tensor
+    raw_bool = (
+        isinstance(member, torch.Tensor)
+        and member.dtype is torch.bool
+        and state.fx_node is not None
+        and _needs_bool_byte(state.fx_node)
+    )
     if isinstance(tensor, tuple):
         address = StackTensorAddress.from_site(
-            state, tensor, subscript, ast_subscript, extra_mask, for_store=False
+            state,
+            tensor,
+            subscript,
+            ast_subscript,
+            extra_mask,
+            for_store=False,
+            raw_bool=raw_bool,
         )
         read = f"({ast.unparse(address.pointer)}).load()"
+        if raw_bool:
+            return _load_bool_byte(state, f"cutlass.Uint8({read})", address.mask)
         restored = cute_unsigned_read("{value}", tensor[0].dtype)
         if (
             restored == "{value}"
@@ -11269,6 +11536,15 @@ def _(state: CodegenState) -> object:
             extra_mask,
             eviction_suffix,
         )
+    if raw_bool:
+        read = _cute_scalar_load_expr(
+            site.tensor_name,
+            site.index_exprs,
+            torch.uint8,
+            eviction_suffix=eviction_suffix,
+        )
+        return _load_bool_byte(state, read, site.mask_expr)
+
     load_expr: str | None = None
     load_placeholders: dict[str, ast.AST] = {}
     # The finished value of a packet load that needs no masked-lane select.

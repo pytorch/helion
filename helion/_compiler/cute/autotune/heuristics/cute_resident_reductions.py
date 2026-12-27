@@ -17,6 +17,7 @@ from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ... import target_facts
 from ...loop_nesting import tile_loop_paths
+from ...thread_budget import MAX_REGISTERS_PER_THREAD
 from ...thread_budget import MAX_THREADS_PER_BLOCK
 from ..search_surface import host_sum_choices
 from .cute import _seq_config_list
@@ -221,11 +222,10 @@ def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
     return 16 // size if size in (2, 4) else None
 
 
-# The registers of an SM's file and the most one thread addresses, and those
+# The register count per SM and the registers
 # a thread of a resident row uses beside its features' values (indices,
 # pointers, the row's scalars), as the rendered kernels show them.
 _REGISTER_FILE = 65536
-_THREAD_REGISTERS = 255
 _THREAD_REGISTER_OVERHEAD = 20
 
 
@@ -266,7 +266,7 @@ def _spills(features: int, threads: int, values: int) -> bool:
     32768 fp32 features over 256 threads in coarse tiles of 32 rows: 2267 us
     against 365 us reloading them)."""
     return (features // threads) * values + _THREAD_REGISTER_OVERHEAD > min(
-        _THREAD_REGISTERS, _REGISTER_FILE // threads
+        MAX_REGISTERS_PER_THREAD, _REGISTER_FILE // threads
     )
 
 

@@ -46,6 +46,9 @@ from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
 from ..loop_nesting import k_loop_branches
 from ..loop_nesting import k_loop_in_a_loop
+from ..pdl_coverage import global_names
+from ..pdl_coverage import reads_need_a_wait
+from ..pdl_coverage import waits_cover_global_reads
 from ..split_k_exchange import render_split_k_prologue_persistent
 from ..state import cute_env_state
 from ..strategies import TCGEN05_BATCH_RASTER_DEFAULT
@@ -1651,12 +1654,18 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         else:
             m_coord, n_coord = grouped_pair_coords(virtual_pid, m_pid, n_pid)
 
-        m_extent = pid_numel_expr(m_pid)
-        n_extent = pid_numel_expr(n_pid)
-        return (
-            f"({m_coord}) < (({m_extent}) // ({m_pid.block_size_var})) and "
-            f"({n_coord}) < (({n_extent}) // ({n_pid.block_size_var}))"
-        )
+        m_full = f"(({pid_numel_expr(m_pid)}) // ({m_pid.block_size_var}))"
+        n_full = f"(({pid_numel_expr(n_pid)}) // ({n_pid.block_size_var}))"
+        if cluster_n > 1:
+            # The peers multicast A, so both must publish the same M tile
+            # in the same phase. At N=1000, BN=256, columns 2 and 3 would
+            # split at n < 3. Send both through the guarded fringe pass
+            # with n < (3 // 2 * 2) as the interior test.
+            if self._tcgen05_scheduler_axes()[1] == 0:
+                m_full = f"({m_full} // {cluster_n} * {cluster_n})"
+            else:
+                n_full = f"({n_full} // {cluster_n} * {cluster_n})"
+        return f"({m_coord}) < {m_full} and ({n_coord}) < {n_full}"
 
     def _require_tcgen05_plan(self) -> CuteTcgen05MatmulPlan:
         # ``Tcgen05PersistentProgramIDs`` is only instantiated when the kernel
@@ -7535,14 +7544,27 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                     plan_for_order is not None
                     and plan_for_order.has_prologue_xform_warps
                     and predicate == self._tcgen05_prologue_xform_role_predicate()
-                    and cute_state.tcgen05.prologue_xform_role_pdl_wait
                     and phase != "edge"
+                    and (
+                        cute_state.tcgen05.prologue_xform_role_pdl_wait
+                        or reads_need_a_wait(device_function)
+                        and not waits_cover_global_reads(
+                            [*dependency_stmts, *current_stmts],
+                            global_names(device_function),
+                        )
+                    )
                 ):
                     # Wait once at xform role entry before the persistent loop
                     # so stats-cache workspace probes never race a preceding
                     # launch's reset (CLC launches set use_pdl=True and 2-CTA
                     # kernels release dependents after their last MMA even when
-                    # cute_pdl=False).
+                    # cute_pdl=False). In (x / norm) @ w these warps load norm,
+                    # which the launch before may still write:
+                    #     if warp_idx() >= 8 and warp_idx() < 16:
+                    #         cute.arch.griddepcontrol_wait()
+                    #         scale = cutlass.Float32(in1[cutlass.min(row, 255)])
+                    # The operand x itself comes from the TMA-load warp, which
+                    # waits, so relu(x) @ w needs no wait here.
                     role_prelude_stmts = [
                         *(role_prelude_stmts or []),
                         statement_from_string("cute.arch.griddepcontrol_wait()"),
@@ -7705,6 +7727,21 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
                 # ``inline_aux_only`` is False here, so the builder returns the
                 # full role-local while statement (not the merge tuple).
                 assert isinstance(c_input_while, ast.stmt)
+                if (
+                    isinstance(c_input_while, ast.If)
+                    and c_input_phase != "edge"
+                    and reads_need_a_wait(device_function)
+                ):
+                    # In a @ b + r this warp copies r into shared memory for the
+                    # warps that store the result. The launch before may still
+                    # write r:
+                    #     if warp_idx() == 7:
+                    #         cute.arch.griddepcontrol_wait()
+                    #         while tcgen05_c_input_warp_valid:
+                    #             cute.copy(copy_atom, r_gmem, r_smem)
+                    c_input_while.body.insert(
+                        0, statement_from_string("cute.arch.griddepcontrol_wait()")
+                    )
                 if xform_reg_budget is not None and isinstance(c_input_while, ast.If):
                     c_input_while.body.insert(
                         0,

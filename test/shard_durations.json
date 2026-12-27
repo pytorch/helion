@@ -484,6 +484,7 @@
  "test/test_cute_tcgen05_one_cta_cluster_split_k.py": 18.1,
  "test/test_cute_tcgen05_online_softmax_gpu.py": 14.3,
  "test/test_cute_tcgen05_operand_prologue_gpu.py": 46.4,
+ "test/test_cute_tcgen05_pdl_gpu.py": 24.0,
  "test/test_cute_tcgen05_persistent_residual.py": 0.6,
  "test/test_cute_tcgen05_persistent_split_k_gpu.py": 44.1,
  "test/test_cute_tcgen05_prologue_schedules_gpu.py": 47.8,

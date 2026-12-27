@@ -15,7 +15,12 @@ from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import roll_loops
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_sibling_roots import ROW_MAXIMA_CONFIG
+from helion._testing.cute_sibling_roots import row_maxima_beside_a_matmul
 from helion._testing.cute_sibling_roots import row_sums_beside_a_wider_tile
 from helion._testing.cute_sibling_roots import sibling_config
 import helion.language as hl
@@ -727,3 +732,152 @@ def test_cuda_device_loops_of_three_roots_match_eager() -> None:
     for out, arg in zip(kernel(*args), args, strict=True):
         ref = arg.float() - arg.float().sum(-1, keepdim=True)
         torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_and_swap(x: torch.Tensor, out: torch.Tensor, sums: torch.Tensor) -> None:
+    h = x.size(1) // 2
+    for i in hl.tile(x.size(0)):
+        total = x[i, :].sum(-1)
+        out[i, :h] = -x[i, h:] * total[:, None]
+        out[i, h:] = x[i, :h] * total[:, None]
+        sums[i] = total
+
+
+@pytest.mark.parametrize("width", [128, 256])
+def test_slice_beside_row_reduction(width) -> None:
+    x = torch.empty(1024, width)
+    sums = torch.empty(x.size(0))
+    with gb300_target():
+        bound = cpu_bind(_sum_and_swap, (x, torch.empty_like(x), sums))
+        config = bound._unsearched_default_config()
+        source = bound.to_code(config)
+        assert "_helion_lane_reduce" not in source
+        # A rolled retry can leave every reduction thread writing the sum.
+        assert not roll_loops(source)
+
+        # The next slice would reload a row that the first slice overwrote.
+        alias = cpu_bind(_sum_and_swap, (x, x, sums))
+        with pytest.raises(exc.BackendUnsupported, match="lane owner"):
+            alias.to_code(config)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("shape", [(1024, 128), (385, 64), (127, 256)])
+def test_slice_beside_row_reduction_cuda(shape) -> None:
+    x = (
+        torch.arange(shape[0] * shape[1], device=DEVICE, dtype=torch.float32) % 17 - 8
+    ).reshape(shape)
+    out = torch.full_like(x, float("nan"))
+    sums = torch.full((shape[0],), float("nan"), device=DEVICE)
+    _sum_and_swap(x, out, sums)
+    left, right = x.chunk(2, -1)
+    expected = torch.cat((-right, left), -1) * x.sum(-1, keepdim=True)
+    torch.testing.assert_close(sums, x.sum(-1), rtol=0, atol=0)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sibling_store(
+    x: torch.Tensor, out: torch.Tensor, other: torch.Tensor, sums: torch.Tensor
+) -> None:
+    for i in hl.tile(x.size(0)):
+        other[i, :] = x[i, : other.size(1)]
+    for i in hl.tile(x.size(0)):
+        total = x[i, :].sum(-1)
+        sums[i] = total
+        out[i, :] = x[i, : out.size(1)] * total[:, None]
+
+
+def test_slice_beside_row_reduction_sibling_store() -> None:
+    with gb300_target():
+        args = (
+            torch.empty(1024, 128),
+            torch.empty(1024, 32),
+            torch.empty(1024, 16),
+            torch.empty(1024),
+        )
+        bound = cpu_bind(_sibling_store, args)
+        with pytest.raises(exc.BackendUnsupported, match="lane owner"):
+            bound.to_code(bound._unsearched_default_config())
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    autotune_config_overrides={"reduction_loops": [None]},
+)
+def _clock_and_slice(x: torch.Tensor, out: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        ticks = hl.inline_asm_elementwise(
+            "mov.u32 $0, %clock;", "=r,r", [x[i, :].int()], torch.int32, True, 1
+        )
+        total = ticks.float().sum(-1)
+        out[i, :] = x[i, : out.size(1)] * total[:, None]
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    autotune_config_overrides={"reduction_loops": [None]},
+)
+def _rows_through_pointers(x: torch.Tensor, p: torch.Tensor, out: torch.Tensor) -> None:
+    hl.specialize(p.size(0))
+    for i in hl.tile(x.size(0)):
+        total = x[i, :].sum(-1)
+        rows = hl.stacktensor_like(out, p[:])
+        rows[i, :] = (x[i, : out.size(1)] * total[:, None])[None]
+
+
+def test_slice_beside_opaque_row_reduction() -> None:
+    with gb300_target():
+        x, out = torch.empty(1024, 128), torch.empty(1024, 64)
+        # A clock read can change across iterations even if marked pure.
+        # A pointer table can reach the input. Both retain the existing
+        # rolled fallback instead of replaying a persistent sum.
+        clock = cpu_bind(_clock_and_slice, (x, out))
+        ptrs = torch.empty(2, dtype=torch.uint64)
+        stack = cpu_bind(_rows_through_pointers, (x, ptrs, out))
+        for bound in (clock, stack):
+            assert roll_loops(bound.to_code(bound._unsearched_default_config()))
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tiled_slice(x: torch.Tensor, out: torch.Tensor, sums: torch.Tensor) -> None:
+    for i, j in hl.tile([out.size(0), out.size(1)]):
+        total = x[i, :].sum(-1)
+        out[i, j, :] = x[i, :64][:, None, :] * total[:, None, None]
+        sums[i] = total
+
+
+def test_slice_beside_serial_sum_and_threaded_tile() -> None:
+    with gb300_target():
+        args = torch.empty(8, 128), torch.empty(8, 4, 64), torch.empty(8)
+        bound = cpu_bind(_tiled_slice, args)
+        # The four j threads would all write the same sums[i].
+        config = helion.Config(
+            block_sizes=[4, 4],
+            num_threads=[1, 4, 1, 1],
+            reduction_loops=[None],
+            cute_vector_widths=[1, 1, 1, 1],
+        )
+        with pytest.raises(exc.BackendUnsupported, match="lane owner"):
+            bound.to_code(config)
+
+
+def test_a_sibling_loop_sits_above_its_reduction() -> None:
+    """The rows and the columns that their amax reads take two thread axes.
+    On one axis a thread would only compare the elements of a diagonal."""
+    args = (
+        torch.empty(513, 8, dtype=torch.float16),
+        torch.empty(8, 15, dtype=torch.float16),
+        torch.empty(32, 31),
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = row_maxima_beside_a_matmul.bind(args).to_code(ROW_MAXIMA_CONFIG)
+    assert "cute.gemm(" in code
+    row, column = re.findall(r"indices_[34] = .*?thread_idx\(\)\[(\d)\]", code)
+    assert (row, column) == ("1", "0")

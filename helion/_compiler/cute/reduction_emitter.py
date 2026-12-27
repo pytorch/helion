@@ -67,6 +67,7 @@ from ..device_function import find_block_size_symbols
 from ..device_function import substitute_configured_block_sizes
 from ..host_function import HostFunction
 from ..indexing_strategy import is_block_size_index
+from ..loop_dependency_checker import reaches_through_pointers
 from ..matmul_utils import kernel_has_half_precision_matmul
 from ..matmul_utils import matmul_contraction_block_ids
 from ..reduction_strategy import BlockReductionEmitter
@@ -124,6 +125,7 @@ from .reduction_lanes import takes_slice_packets
 from .reduction_lanes import tiled_row_threads
 from .reduction_lanes import unrolled_masked_row_lanes
 from .reduction_lanes import whole_vector_lanes
+from .register_loads import has_opaque_inline_asm
 from .register_tile_admission import RegisterTileUnsupported
 from .resident_reductions import ResidentReductionLayout
 from .resident_reductions import feature_index_expression
@@ -159,12 +161,19 @@ class CutePersistentReductionStrategy(PersistentReductionStrategy):
         self, state: CodegenState, block_size_var: str, numel: sympy.Expr
     ) -> None:
         current_grid = state.codegen.current_grid_state
-        if self._synthetic_cute_lane_var is None or current_grid is None:
-            super()._codegen_index(state, block_size_var, numel)
-            return
         emitter = self.emitter
         assert isinstance(emitter, CutePersistentReductionEmitter), type(emitter)
-        emitter.emit_synthetic_lane_preamble(state, current_grid, numel, block_size_var)
+        guard = thread_budget.row_thread_guard(state.codegen, self)
+        if guard is not None:
+            emitter.ensure_row_mask()
+        if self._synthetic_cute_lane_var is None or current_grid is None:
+            # With one element per thread, index < numel is already
+            # the thread bound. No separate predicate is needed.
+            super()._codegen_index(state, block_size_var, numel)
+            return
+        emitter.emit_synthetic_lane_preamble(
+            state, current_grid, numel, block_size_var, f"{guard} and " if guard else ""
+        )
 
 
 def reduction_emitter_for(strategy: ReductionStrategy) -> ReductionEmitter[Any]:
@@ -525,6 +534,21 @@ class CuteReductionEmitter(ReductionEmitter[S]):
     Constructed for a bare ``ReductionStrategy``; the three strategy-kind
     emitters below extend it.
     """
+
+    def ensure_row_mask(self) -> None:
+        """Keep a full slice's mask when a sibling root widens its axis.
+
+        For a 16-column row on 32 threads, even a full trip needs a
+        predicate: thread 16 would store column zero of the next row.
+        With several trips or lanes, index < numel alone lets thread 16
+        write thread zero's next element. Bound the thread before adding
+        the offset, for scalar and whole-vector accesses alike.
+        """
+        strategy = self.strategy
+        if strategy._mask_var is None:
+            strategy._mask_var = strategy.fn.new_var(
+                f"mask_{strategy.block_index}", dce=True
+            )
 
     def claims_thread_axis(self) -> bool:
         # A reduction left with a single live thread claims no axis (see
@@ -2026,12 +2050,76 @@ class CutePersistentReductionEmitter(
                 )
             )
 
+    def _inner_reduction_lane(self) -> str | None:
+        """The reduction lane that independent full slices can wrap.
+
+        For y[i, :h] = x[i, h:] * x[i, :].sum(-1)[:, None], creating the
+        lanes in load order puts the sum inside the half-row loop. Keep
+        the sum innermost so the splitter folds the entire row and guards
+        the stores against redundant threads on either axis.
+        """
+        fn = self.strategy.fn
+        lanes = [
+            s
+            for s in fn.tile_strategy.strategies
+            if isinstance(s, PersistentReductionStrategy)
+            and s._synthetic_cute_lane_var is not None
+            and s._cute_reduction_vec_width == 1
+            and not s._cute_constexpr_lanes
+        ]
+        if len(lanes) < 2:
+            return None
+        # The splitter only proves stores in this grid. A sibling grid
+        # could write z[i, x] from every y thread of the combined launch.
+        graphs = fn.codegen.codegen_graphs
+        reduced = reduced_block_ids(fn.codegen)
+        if (
+            len(reduced) != 1
+            or len(HostFunction.current().device_ir.grid_block_ids) != 1
+            or has_opaque_inline_asm(graphs)
+            or any(
+                reaches_through_pointers(node.args[0])
+                for node in _kernel_calls(fn, (memory_ops.load, memory_ops.store))
+            )
+            or _kernel_calls(fn, (_reduce, _associative_scan, *ATOMIC_OPS))
+        ):
+            return None
+        owner = next((s for s in lanes if s.block_index in reduced), None)
+        if owner is None or owner._thread_count > _CUTE_WARP_REDUCTION_THREADS:
+            return None
+        # A serial sum has no group marker to guard s[i] against
+        # threads that visit another slice or j in out[i, j, :].
+        if not owner._claims_thread_axis() and any(
+            threads > 1
+            for s in fn.tile_strategy.strategies
+            for threads in s.thread_block_sizes()
+        ):
+            return None
+        env = CompileEnvironment.current()
+        if any(
+            _cute_blocks_share_a_value(env, s.block_index, owner.block_index)
+            for s in lanes
+            if s is not owner
+        ):
+            return None
+        # A repeated sum must not read an earlier slice's stores.
+        reads, writes = fn.get_tensor_read_write_names()
+        disjoint = fn.proven_disjoint_tensor_pairs()
+        if any(
+            frozenset((name, other)) not in disjoint
+            for name in writes
+            for other in reads | (writes - {name})
+        ):
+            return None
+        return owner._synthetic_cute_lane_var
+
     def emit_synthetic_lane_preamble(
         self,
         state: CodegenState,
         current_grid: DeviceGridState,
         numel: sympy.Expr,
         block_size_var: str,
+        guard: str,
     ) -> None:
         strategy = self.strategy
         env = CompileEnvironment.current()
@@ -2119,9 +2207,14 @@ class CutePersistentReductionEmitter(
             # wrappers becomes a trace-time loop OUTSIDE those wrappers
             # (a per-thread register tile: one vector transaction per
             # lane, every lane's loads issued before the first store).
-            # Otherwise the lane keeps its rolled innermost position.
+            # Independent slices can wrap a rolled row reduction.
+            # A register tile puts the sum outside its vector wrappers.
+            # A separate runtime lane would then force a retry with a
+            # rolled sum, whose scalar store several threads repeat.
+            inner = self._inner_reduction_lane()
             register_tile = (
-                strategy._cute_register_tile_predicted
+                inner != synthetic_lane_var
+                and strategy._cute_register_tile_predicted
                 and current_grid.nest_reduction_lane_outside_vector_tiles(
                     block_idx,
                     synthetic_lane_var,
@@ -2151,6 +2244,14 @@ class CutePersistentReductionEmitter(
                     block_idx,
                     synthetic_lane_var,
                     strategy._synthetic_cute_lane_extent,
+                    position=next(
+                        (
+                            i
+                            for i, (lane, _) in enumerate(current_grid.lane_loops)
+                            if lane == inner
+                        ),
+                        None,
+                    ),
                 )
             index_expr = (
                 f"({strategy._index_init_expr(block_size_var, env.index_type(), block_idx)})"
@@ -2197,7 +2298,7 @@ class CutePersistentReductionEmitter(
                     )
             current_grid.lane_setup_statements.append(
                 statement_from_string(
-                    f"{mask_var} = {masked_index} < {strategy.fn.sympy_expr(numel)}"
+                    f"{mask_var} = {guard}{masked_index} < {strategy.fn.sympy_expr(numel)}"
                 )
             )
 
@@ -3462,11 +3563,19 @@ class CuteLoopedReductionEmitter(
                 inner_body[0] = statement_from_string(
                     f"{index_var} = {offset_var} + {strategy._index_init_expr(f'({block_size_var})', env.index_type(), block_index)} + cutlass.Int32({reduction_lane_var}) * {strategy._thread_count}"
                 )
+        guard = ""
+        if (
+            bound := thread_budget.row_thread_guard(state.codegen, strategy)
+        ) is not None:
+            self.ensure_row_mask()
+            guard = f"{bound} and " if bound else ""
+            if consume_unroll:
+                self.plan_chunk_mask(block_index, strategy._mask_var)
         chunk_mask_stmts: list[ast.AST] = []
         if (mask_var := strategy._mask_var) is not None:
             numel_expr = state.sympy_expr(numel)
             if consume_unroll and context.base_index_var is not None:
-                chunk_in_bounds = strategy.cute_chunk_in_bounds_expr(state)
+                chunk_in_bounds = guard + strategy.cute_chunk_in_bounds_expr(state)
                 if strategy._cute_reduction_chunk_uniform_mask:
                     # ``numel % V == 0``: the chunk base decides every lane of
                     # the chunk, so the mask is defined once above the V-loop
@@ -3492,7 +3601,9 @@ class CuteLoopedReductionEmitter(
                     )
             if not strategy._cute_reduction_chunk_uniform_mask or not chunk_mask_stmts:
                 inner_body.append(
-                    statement_from_string(f"{mask_var} = {index_var} < {numel_expr}")
+                    statement_from_string(
+                        f"{mask_var} = {guard}{index_var} < {numel_expr}"
+                    )
                 )
         body: list[ast.AST] = inner_body
         if reduction_lane_var is not None:

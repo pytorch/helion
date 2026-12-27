@@ -63,6 +63,7 @@ from .indexing import is_cute_shape_chain_target
 from .literal_dims import check_literal_slot_dims
 from .scalar_lowering import scalar_lowering_context
 from .split_exchange import emitted_definitions
+from .split_exchange import tile_thread_limits
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -101,6 +102,65 @@ def _shape_chain_only_users(node: Node) -> bool:
         and (is_cute_shape_chain_target(user.target) or user.target is split)
         for user in node.users
     )
+
+
+def _tile_smem_masks(
+    cg: GenerateAST, write_index: str, read_index: str
+) -> tuple[str | None, str | None]:
+    """Stage and consume only the slots owned by this tile, before and
+    after an unconditional block barrier. A read may drop a staged axis."""
+
+    def emit(limits: dict[int, int]) -> str | None:
+        if not limits:
+            return None
+        terms = [
+            f"cutlass.Int32(cute.arch.thread_idx()[{axis}]) < {extent}"
+            for axis, extent in limits.items()
+        ]
+        mask = cg.device_function.new_var("tile_active")
+        cg.add_statement(statement_from_string(f"{mask} = {' and '.join(terms)}"))
+        return mask
+
+    writes = tile_thread_limits(cg, write_index)
+    reads = tile_thread_limits(cg, read_index)
+    mask = emit(writes)
+    return mask, mask if writes == reads else emit(reads)
+
+
+def _tile_smem_store(mask: str | None, stores: list[ast.stmt]) -> list[ast.stmt]:
+    if mask is None:
+        return stores
+    return [
+        ast.If(test=cast("ast.expr", expr_from_string(mask)), body=stores, orelse=[])
+    ]
+
+
+def _tile_smem_storage(dtype: torch.dtype) -> str:
+    # A predicate occupies one byte in a tensor. For hl.split(x > 0),
+    # alloc_smem(Boolean, 32) would derive a zero alignment from i1.
+    if dtype is torch.bool:
+        return "cutlass.Uint8"
+    return CompileEnvironment.current().backend.dtype_str(dtype)
+
+
+def _tile_smem_value(dtype: torch.dtype, value: ast.AST) -> ast.AST:
+    if dtype is torch.bool:
+        return expr_from_string(
+            "cutlass.Uint8(1) if {value} else cutlass.Uint8(0)", value=value
+        )
+    return value
+
+
+def _tile_smem_load(
+    mask: str | None, dtype: str, read: str, *, predicate: bool = False
+) -> str:
+    if predicate:
+        test = f"({read} != cutlass.Uint8(0))"
+        return test if mask is None else f"{test} if {mask} else cutlass.Boolean(False)"
+    if mask is None:
+        return read
+    # A Uint8 buffer reads Int8. Match the storage type on both branches.
+    return f"{dtype}({read}) if {mask} else {dtype}(0)"
 
 
 def _get_tile_shape(
@@ -1830,7 +1890,7 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
         assert isinstance(tensor, ast.AST)
         return tensor
 
-    dtype_str = env.backend.dtype_str(input_val.dtype)
+    dtype_str = _tile_smem_storage(input_val.dtype)
 
     smem_ptr = df.new_var("reshape_smem_ptr")
     smem = df.new_var("reshape_smem")
@@ -1863,9 +1923,19 @@ def codegen_cute_reshape(ctx: LoweringContext, node: Node) -> object:
     if not isinstance(tensor, ast.AST):
         raise TypeError(f"Expected AST for CuTe reshape input, got {type(tensor)}")
     ctx.cg.add_statement(statement_from_string(f"{input_name} = {{_inp}}", _inp=tensor))
-    ctx.cg.add_statement(statement_from_string(f"{smem}[{src_flat}] = {input_name}"))
+    mask, read_mask = _tile_smem_masks(ctx.cg, src_flat, output_flat)
+    value = _tile_smem_value(input_val.dtype, expr_from_string(input_name))
+    stage = statement_from_string(f"{smem}[{src_flat}] = {{value}}", value=value)
+    for stmt in _tile_smem_store(mask, [stage]):
+        ctx.cg.add_statement(stmt)
     ctx.cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
-    ctx.cg.add_statement(statement_from_string(f"{result} = {smem}[{output_flat}]"))
+    read = _tile_smem_load(
+        read_mask,
+        dtype_str,
+        f"{smem}[{output_flat}]",
+        predicate=input_val.dtype is torch.bool,
+    )
+    ctx.cg.add_statement(statement_from_string(f"{result} = {read}"))
 
     return expr_from_string(result)
 
@@ -2789,14 +2859,8 @@ def codegen_cute_rebound_exchange(
     numel = 1
     for extent in value_shape:
         numel *= extent
-    if value_val.dtype is torch.bool:
-        storage = "cutlass.Uint8"
-        staged_value = expr_from_string(
-            "cutlass.Uint8(1) if {value} else cutlass.Uint8(0)", value=value
-        )
-    else:
-        storage = env.backend.dtype_str(value_val.dtype)
-        staged_value = value
+    storage = _tile_smem_storage(value_val.dtype)
+    staged_value = _tile_smem_value(value_val.dtype, value)
     smem_ptr = df.new_var("rebind_smem_ptr")
     smem = df.new_var("rebind_smem")
     staged = df.new_var("rebind_staged")
@@ -2823,21 +2887,10 @@ def codegen_cute_rebound_exchange(
     )
     cg.add_statement(statement_from_string("cute.arch.sync_threads()"))
     read = f"{smem}[{_flat_index_from_coords(read_coords, value_shape)}]"
-    if value_val.dtype is torch.bool:
-        cg.add_statement(
-            statement_from_string(
-                f"{result} = ({read} != cutlass.Uint8(0)) if {reads} "
-                "else cutlass.Boolean(False)"
-            )
-        )
-    else:
-        # The element read has the buffer's DSL type only up to signedness
-        # (a Uint8 buffer reads Int8); both branches need the storage type.
-        cg.add_statement(
-            statement_from_string(
-                f"{result} = {storage}({read}) if {reads} else {storage}(0)"
-            )
-        )
+    loaded = _tile_smem_load(
+        reads, storage, read, predicate=value_val.dtype is torch.bool
+    )
+    cg.add_statement(statement_from_string(f"{result} = {loaded}"))
     # Unconditional: an enclosing device or persistent loop runs the consumer
     # again and must not overwrite the buffer before every read of it.
     cg.add_statement(statement_from_string("cute.arch.sync_threads()"))

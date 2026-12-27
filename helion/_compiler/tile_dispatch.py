@@ -1192,8 +1192,15 @@ class TileStrategyDispatch:
         )
 
     def collective_sibling_thread_axis(self, target: TileStrategy) -> int | None:
-        """Return the explicit axis override for an independent collective sibling."""
-        return self._collective_sibling_thread_axes.get(target)
+        """The axis of a loop beside a collective matmul, above the reductions.
+
+        ``_normalize_collective_sibling_threads`` picks the axis before the
+        kernel has reduction strategies. For ``out[row] = amax(x[row, :])`` in
+        a loop of its own it picks 0, which the amax takes as well: each
+        thread would then compare the elements (0, 0), (1, 1), ... alone.
+        """
+        axis = self._collective_sibling_thread_axes.get(target)
+        return None if axis is None else axis + self.reserved_reduction_axes()
 
     def thread_axis_for_strategy(
         self, target: TileStrategy, root_grid: TileStrategy | None = None

@@ -644,27 +644,26 @@ def test_a_refused_unrolled_row_renders_rolled(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _sum_beside_a_slice(
-    x: torch.Tensor, y: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _sum_beside_an_updated_slice(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    # In place, so that the sum cannot run once for each lane of the slice: a
+    # repeated load may see the update. The row of x is rolled instead.
     sums = torch.empty(x.size(0), device=x.device, dtype=torch.float32)
-    doubled = torch.empty_like(y)
     for t in hl.tile(x.size(0), block_size=4):
         sums[t] = x[t, :].float().sum(-1)
-        doubled[t, :] = y[t, :] * 2
-    return sums, doubled
+        y[t, :] = y[t, :] * 2
+    return sums
 
 
 def test_refused_row_counts_the_fixed_tile_on_retry() -> None:
     x = torch.empty(3, 384)
-    bound = cpu_bind(_sum_beside_a_slice, (x, torch.empty(3, 128)))
+    bound = cpu_bind(_sum_beside_an_updated_slice, (x, torch.empty(3, 128)))
     config = bound.config_spec.default_config()
     assert config.reduction_loops == [None]
     code = bound.to_code(config)
     assert "for roffset_" in code
     assert bound._normalized_config_copy(config).reduction_loops == [256]
     # On a slice that fits the row's warp the persistent layout works.
-    narrow = cpu_bind(_sum_beside_a_slice, (x, torch.empty(3, 32)))
+    narrow = cpu_bind(_sum_beside_an_updated_slice, (x, torch.empty(3, 32)))
     assert "for roffset_" not in narrow.to_code()
 
 
@@ -691,9 +690,10 @@ def test_retry_ignores_a_fixed_tile_on_another_root() -> None:
 def test_refused_row_and_sibling_slice_on_a_fixed_tile() -> None:
     x = torch.randint(-5, 6, (3, 384), device=DEVICE).float()
     y = torch.arange(3 * 128, device=DEVICE, dtype=torch.float32).view(3, 128)
-    sums, doubled = _sum_beside_a_slice(x, y)
+    doubled = y * 2
+    sums = _sum_beside_an_updated_slice(x, y)
     torch.testing.assert_close(sums, x.sum(-1), rtol=0, atol=0)
-    torch.testing.assert_close(doubled, y * 2, rtol=0, atol=0)
+    torch.testing.assert_close(y, doubled, rtol=0, atol=0)
 
 
 @helion.kernel(backend="cute", static_shapes=True)

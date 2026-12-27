@@ -2778,6 +2778,31 @@ def _codegen_cute_store_tcgen05_tile(
             for ring_idx in range(len(epi_tma_rings))
         ]
 
+    def _epi_tma_aux_subtile(position: str, *, next_tile: bool = False) -> str:
+        """The subtile that the epilogue reads at ``position`` of a tile.
+
+        Two accumulators of 256 columns overlap beside 128 columns of A in
+        TMEM. The epilogue then reads every other tile backwards
+        (``tma_store_subtile_loop_header``)::
+
+            _tcgen05_subtile = (
+                cutlass.Int32(tcgen05_subtile_count - 1) - _tcgen05_ord
+                if tcgen05_acc_consumer_state.phase == cutlass.Int32(0)
+                else _tcgen05_ord
+            )
+
+        and h of ``(x * s) @ w + h`` must arrive in that order. The refill
+        ``if _tcgen05_subtile + 2 < tcgen05_subtile_count`` loads nothing at
+        the last two subtiles, which such a tile reads first: its third wait
+        never ended."""
+        if not acc_overlap_active:
+            return f"cutlass.Int32({position})"
+        return (
+            f"(cutlass.Int32({subtile_count} - 1) - cutlass.Int32({position}) "
+            f"if {tcgen05_acc_stage_index_expr} == cutlass.Int32({int(next_tile)}) "
+            f"else cutlass.Int32({position}))"
+        )
+
     def _epi_tma_aux_issue_lines(
         indent: str, subtile_expr: str, gmem_parts: list[str] | None = None
     ) -> list[str]:
@@ -2856,7 +2881,9 @@ def _codegen_cute_store_tcgen05_tile(
             )
         stage_count = aux_pipeline_plan_obj.stage_count
         issue = "".join(
-            _epi_tma_aux_issue_lines("        ", "cutlass.Int32(_tcgen05_aux_prefetch)")
+            _epi_tma_aux_issue_lines(
+                "        ", _epi_tma_aux_subtile("_tcgen05_aux_prefetch")
+            )
         )
         # The previous tile issued these stages in its last refills
         # (``_epi_tma_aux_refill_source``) when this tile is its successor.
@@ -3012,11 +3039,11 @@ def _codegen_cute_store_tcgen05_tile(
         issue = "".join(
             _epi_tma_aux_issue_lines(
                 indent + "        ",
-                f"cutlass.Int32(_tcgen05_subtile + {stage_count})",
+                _epi_tma_aux_subtile(f"{subtile_ord_var} + {stage_count}"),
             )
         )
         source = (
-            f"{indent}if _tcgen05_subtile + {stage_count} < {subtile_count}:\n"
+            f"{indent}if {subtile_ord_var} + {stage_count} < {subtile_count}:\n"
             f"{indent}    if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
             f"{issue}"
         )
@@ -3039,8 +3066,11 @@ def _codegen_cute_store_tcgen05_tile(
         next_issue = "".join(
             _epi_tma_aux_issue_lines(
                 indent + "        ",
-                f"cutlass.Int32(_tcgen05_subtile + min({stage_count}, "
-                f"{subtile_count}) - {subtile_count})",
+                _epi_tma_aux_subtile(
+                    f"{subtile_ord_var} + min({stage_count}, "
+                    f"{subtile_count}) - {subtile_count}",
+                    next_tile=True,
+                ),
                 gmem_parts=epi_tma_next_gmem_parts,
             )
         )
@@ -6509,11 +6539,12 @@ def _codegen_cute_store_tcgen05_tile(
             else ""
         ) + "cutlass.Int32(_tcgen05_local)"
     elif tcgen05_value.role_local_tile_counter:
-        if tcgen05_subtile_count > 1:
-            # The role-local tile counter advances once per WORK tile; fold
-            # the paired-subtile index in so the C-ring parity stays
-            # continuous across the two drained subtiles regardless of
-            # subtile_count parity.
+        # An all-TMA store counts work tiles, so include the paired subtile.
+        # A hybrid store increments the counter inside the _tcgen05_msub
+        # loop on each TMA path and skips the SIMT path. Counting msub again
+        # starts the second half at 3 * subtiles instead of 1 * subtiles,
+        # reusing a C stage before producer_acquire has drained its store.
+        if tcgen05_subtile_count > 1 and not tcgen05_value.tma_store_full_tiles_only:
             tma_c_buffer_expr = (
                 f"{tcgen05_value.role_local_tile_counter} * "
                 f"cutlass.Int32({tcgen05_subtile_count}) * "
