@@ -1350,6 +1350,7 @@ def cached_masked_value(
     if node.op == "placeholder":
         from .device_ir import DeviceIR
         from .device_ir import ForLoopGraphInfo
+        from .device_ir import HelperFunctionGraphInfo
         from .device_ir import NodeArgsGraphInfo
 
         """
@@ -1361,6 +1362,10 @@ def cached_masked_value(
             if node.graph is graph_info.graph and isinstance(
                 graph_info, NodeArgsGraphInfo
             ):
+                # Combine parameters are scalar slots supplied by the
+                # operation, with no corresponding outer graph argument.
+                if isinstance(graph_info, HelperFunctionGraphInfo):
+                    return None
                 outer_node = graph_info.placeholder_to_outer_arg(node)
                 node.meta["masked_value"] = result = cached_masked_value(outer_node)
                 if result is not None and isinstance(graph_info, ForLoopGraphInfo):

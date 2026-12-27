@@ -7008,7 +7008,9 @@ these labelled lines.
   Pallas, Metal and FlyDSL share (`codegen_where`,
   `helion/_compiler/aten_lowering.py`): a where whose two arms have
   different dtypes. CuTe's lowering (`codegen_where_cute`) converts both
-  arms to the where's dtype and is not reached.
+  arms to the where's dtype and is not reached. In Triton's uniform
+  pointwise callbacks traced on scalars, reductions and 1-D scans
+  convert tensor arms to the traced dtype before selection.
 - What is wrong: the trace types the where as PyTorch does: it promotes
   the two arms (an Int8 beside a UInt8 is an Int16), and a 0-d tensor does
   not raise a tile's dtype within its category (an Int64 element beside an
@@ -8140,38 +8142,56 @@ these labelled lines.
 
 ## triton-scalar-view-rank-in-scan-combines
 
-- Area: Triton lowering and debugging of rank-changing temporaries inside
-  a custom scan callback.
-- What is wrong: use `return (a.unsqueeze(0) * b).squeeze(0)` as the
-  reverse-scan combine over three bf16 values. The PyTorch 2.17/Triton
-  3.9 CPU debugger sees a scalar, but the emitted operand indexes it
-  with `param_0[None, :]` and raises “too many indices for tensor of rank
-  0.” Native Triton 3.8 on GB300 can instead reject a `tensor<1xbf16>`
-  combine result where `tt.scan` requires a scalar `bf16`.
-- Since: the debugger failure and native rejection reproduce on main
-  `cf3ff1757` and with the numerical bf16 word operators. The direct
-  `hl.join`/ `hl.split` variant also reaches the existing
-  `NotAllowedInHelperFunction` check before bf16 arithmetic.
-- Why deferred: callback tracing represents slots with a one-element
-  fake shape, whereas the native and interpreter scan regions receive
-  scalars. Correcting shape-changing operators requires preserving
-  true scalar rank through the callback graph and restoring the declared
-  rank at its outputs across both code generators. A numeric helper
-  cannot repair an invalid index emitted before it runs.
-- Pinned by: none. The one-element view rejection was reproduced in the
-  Triton 3.9 CPU interpreter and the Triton 3.8 native verifier.
+- Area: rank-changing views in multidimensional Triton scans, callbacks
+  that require a vector trace, and scans and reductions with varying
+  intermediate lanes. The compiler can fold views of uniform values in
+  callbacks traced on scalars, including expanded scalars and constant fills.
+- What is wrong: use this combine in a reverse `hl.associative_scan` over
+  float32 `[2, 3, 4]` with block size 4:
+
+  ```python
+  def combine(a, b):
+      weights = torch.arange(1, 3, device=b.device).view(2, 1)
+      return (a.unsqueeze(0) * b * weights)[0, 0]
+  ```
+
+  Selecting the product with weight 1 should give `[24, 12, 4]`.
+  Binding for the CPU interpreter or B200 raises `InductorLoweringError`
+  because `aten.select.int` returned a `ReinterpretView` where the
+  lowering expects a storage box.
+
+  In a 2-by-2 int32 tile scan along dim 1, even a simple
+  `return (a.unsqueeze(0) * b).squeeze(0)` fails native Triton
+  compilation on B200. The helper treats a scalar as a block.
+- Since: reproduced on main `2a0362bc2` and with uniform views folded.
+- Why deferred: the combine receives scalar slots. A varying vector like
+  `weights` cannot be represented by one scalar. Handling these graphs
+  takes a lowering that tracks which element each consumer reads through
+  indexing, broadcasting and reshaping, or supports vector temporaries
+  inside Triton's scalar combine region. A multidimensional scan passes
+  slices in reference mode. Their extents depend on the tile and its
+  tail. Treating a whole slice as one element can change whether
+  `squeeze(0)` removes an axis and therefore which dtype wins. In a
+  scan of two rows of `[256, 1]`, folding a squeeze of one arm of a
+  `where` changed both final values from 257 to 1. Correct folding needs
+  the slice shapes for each configuration and tail.
+- Pinned by: none for varying lanes. The uniform case is covered by
+  `test/test_padded_range_reduction.py::test_uniform_views_preserve_scalar_promotion`.
 
 ## triton-interpreter-bfloat16-custom-comparison-and-constant
 
-- Area: CPU `TRITON_INTERPRET=1` execution of user-defined scan combines
-  with bfloat16 comparisons or ordinary mixed scalar constants, and, in
-  the interpreters of Triton 3.8.0 and triton-xpu 3.7.2, of `torch.max`
-  and `torch.min` over a dim of a bfloat16 row, whose value names a
-  bfloat16 constant.
+- Area: CPU `TRITON_INTERPRET=1` execution of user-defined scan and
+  reduction combines, including singleton views, with bfloat16 comparisons
+  or ordinary mixed scalar constants. In the interpreters of Triton 3.8.0
+  and triton-xpu 3.7.2, this also affects `torch.max` and `torch.min` over
+  a dim of a bfloat16 row, whose value names a bfloat16 constant.
 - What is wrong: scan the bf16 row `[-1, -2, -3]` in reverse with
   `return torch.where(a > b, a, b)`. The interpreter compares the
   unsigned storage words and produces `[-3, -3, -3]` instead of
-  `[-1, -2, -3]`. A different callback, `return a + b + 1.0`, on
+  `[-1, -2, -3]`. With `hl.reduce` over `[-1, -2, -3, -4]`,
+  `torch.where(a.unsqueeze(0) > b, a, b).squeeze(0)` similarly
+  gives -4 in the interpreter and -1 on B200. A different callback,
+  `return a + b + 1.0`, on
   three zeros fails at the generated `tl.full([], 1.0, tl.bfloat16)`
   because the Triton 3.8 interpreter builder has no `get_bf16`. So does
   `v, i = torch.max(x[rows, :], -1)` in `for rows in hl.tile(m):` of a
@@ -8192,7 +8212,7 @@ these labelled lines.
   rules, and the separate typed-constant construction and promotion of
   mixed operands on supported interpreter versions. The numerical word
   path for operations receiving two physical bf16 operands handles
-  addition and multiplication. The native Triton programs use their
+  addition, subtraction and multiplication. The native Triton programs use their
   original comparison and constant handling.
 - Pinned by: none. The three-word results and builder exception were
   reproduced in the real CPU interpreter.
@@ -8208,6 +8228,8 @@ these labelled lines.
   `.to(torch.float32)`, for the reductions it computes in fp32 such as
   `torch.amax`, and for the value of `torch.max` and `torch.min` over a
   dim of a bfloat16 row.
+  The interpreter variants of scan and reduction combines widen
+  explicit bf16-to-fp32 casts through their storage words.
 - What is wrong: the interpreter converts a bfloat16 subnormal to the
   wrong fp32 value (`cast_impl` and `_convert_float` in
   `triton/runtime/interpreter.py`), where eager keeps its value. One
@@ -8240,8 +8262,9 @@ these labelled lines.
   `test/test_triton_ldexp.py` leaves bfloat16 subnormals out of its
   interpreter runs for this reason.
 - Since: on `main` when this entry was added.
-- Why deferred: the conversion is the interpreter's, and every widening
-  of a bfloat16 value in an interpreted kernel goes through it. A fix in
+- Why deferred: the combine variants and the extrema and argreduce
+  helpers widen storage words themselves. Other generated casts still
+  use the interpreter's conversion. A fix in
   Helion replaces each conversion of a bfloat16 value to fp32 that the
   Triton backend emits, its own and those of Inductor's lowerings (the
   upcast of loads and of reduction operands), with a widening of the

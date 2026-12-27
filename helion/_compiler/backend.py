@@ -2743,6 +2743,11 @@ class Backend(abc.ABC):
         ...
 
     @property
+    def trace_scalar_combines(self) -> bool:
+        """Trace scalar reduction and 1-D scan operands at their eager rank."""
+        return False
+
+    @property
     def helper_decorator(self) -> str:
         """Expression string for the decorator of the device helper functions a
         kernel calls (combine functions, outlined helpers)."""
