@@ -31,6 +31,7 @@ from helion._compiler.tile_dispatch import TileStrategyDispatch
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import skipIfFn
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 import helion.language as hl
@@ -136,6 +137,7 @@ class TestIndexWidening(TestCase):
 
 
 class TestMisplacesATerm(TestCase):
+    @skipIfRefEager("reads the shapes while the Triton code is generated")
     @skipUnlessBackends(["triton"])
     def test_finds_the_terms_that_helion_misplaces(self):
         """The sum of each two operands over four tiles, against the dims where
