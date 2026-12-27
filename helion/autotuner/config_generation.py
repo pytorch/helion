@@ -380,7 +380,10 @@ class ConfigGeneration:
 
     def flatten(self, config: Config) -> FlatConfig:
         """Inverse of unflatten: convert a Config to a FlatConfig."""
-        result = self._fragment_default_flat()
+        # Without the backend's repair, which is for the default's block sizes:
+        # an option that ``config`` leaves out would come back with what the
+        # repair chose for them.
+        result = self._slot_defaults()
         flat_fields = self._flat_fields()
         for key, (indices, is_sequence) in self._key_to_flat_indices.items():
             if key not in config.config:
@@ -851,9 +854,13 @@ class ConfigGeneration:
         Returns:
             The default flat configuration values.
         """
+        config = self._slot_defaults()
+        self.extension.repair_flat_config(config)
+        return config
+
+    def _slot_defaults(self) -> FlatConfig:
         config = [spec.default() for spec in self.flat_spec]
         self._shrink_for_numel_constraints(config)
-        self.extension.repair_flat_config(config)
         return config
 
     def default_flat(self) -> FlatConfig:
