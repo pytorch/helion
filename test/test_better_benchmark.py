@@ -9200,6 +9200,28 @@ def test_a_statistics_port_defines_its_kernels_by_the_fast_math_setting(
         )
 
 
+def test_the_fp32_layernorm_port_has_one_form(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PORTING.md, "Counts and statistics": var_mean_bc6c8d6fc71e takes its
+    # statistics in fp32 whatever the fast_math setting, the form of the
+    # baseline it is timed against. (The other port of that decision,
+    # var_mean_0b4143d6fc46, is with the ports that launch fewer kernels
+    # than Inductor, below.)
+    monkeypatch.delenv("HELION_FAST_MATH", raising=False)
+    for backend in ("cute", "cute_fast_math"):
+        # The kernel takes the graph's two reductions of the row it holds,
+        # and between them the mean of the deviations from the first mean;
+        # it reads no output back.
+        port = common.load_port("var_mean_bc6c8d6fc71e", backend)
+        assert not hasattr(port, "FAST_MATH")
+        (row,) = common.port_kernels(port).values()
+        source = inspect.getsource(row.fn)
+        assert "torch.float64" not in source and "hl.reduce" not in source
+        assert source.count("torch.mean(") == 3 and "torch.rsqrt(" in source
+        assert "= add_out[" not in source
+
+
 def _reference_port(repro: str, monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     """The port of ``repro`` with its kernels in Helion's reference mode
     (``HELION_INTERPRET=1``), which runs their statements in eager PyTorch on
@@ -9216,14 +9238,17 @@ def _reference_port(repro: str, monkeypatch: pytest.MonkeyPatch) -> types.Module
 def _fold_in_blocks_of_32(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cut the reference mode's tiles into blocks of 32, the ports' default.
     The reference mode takes a dim in one tile, where a compiled kernel folds
-    a row into its running sum once per block of its config."""
+    a row into its running sum once per block of its config; a block size
+    that a port registers is the dim there too."""
     whole = hl.tile._ref_fn
     assert whole is not None
     monkeypatch.setattr(
         hl.tile,
         "_ref_fn",
         lambda begin_or_end, end_or_none=None, block_size=None: whole(
-            begin_or_end, end_or_none, 32 if block_size is None else block_size
+            begin_or_end,
+            end_or_none,
+            32 if block_size is None else min(32, block_size),
         ),
     )
 
@@ -9270,6 +9295,93 @@ def test_an_online_softmax_port_rescales_its_running_sum_in_fp64(
     exact = torch.exp(step - step[-1]).sum().item()
     assert 2048 - exact == pytest.approx(16 * 2.0**-13, rel=0.02)
     assert abs(row_sum.item() - exact) <= 2.0**-13
+
+
+def test_an_online_softmax_port_holds_its_running_sum_at_an_integer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PORTING.md, "Long split sums": two ports hold the running sum at the
+    # row maximum rounded up to an integer, so that the factor that rescales
+    # it is 1 or the fp32 exp of an integer.
+    port = _reference_port("amax_sum_sum_1d3ecc85e538", monkeypatch)
+    _fold_in_blocks_of_32(monkeypatch)
+    # The row of the test above, a row whose maximum rises by 1 from each
+    # block to the next, and 2016 columns of 0 before one block of 17,
+    # whose exp(-17) a factor of 1 + expm1 would round at 2**-25.
+    blocks = torch.arange(64, dtype=torch.float64).repeat_interleave(32)
+    late = torch.zeros(64 * 32, dtype=torch.float64)
+    late[-32:] = 17.0
+    rows = torch.stack([blocks * 2.0**-25, blocks, late])
+    logits = rows.to(torch.bfloat16)
+    assert torch.equal(logits.double(), rows)
+    bias = torch.zeros([64 * 32], dtype=torch.bfloat16)
+    row_max, row_sum, biased = port.bias_add_online_softmax_stats(logits, bias)
+    assert torch.equal(biased, logits)
+    assert row_max.tolist() == [63 * 2.0**-25, 63.0, 17.0]
+    exact = torch.exp(rows - rows.amax(dim=-1, keepdim=True)).sum(dim=-1)
+    assert exact.tolist() == pytest.approx([2047.998, 50.6233, 32.0000835], rel=1e-6)
+    # Within four fp32 ulps of the sum of exp(x - max), whatever the last
+    # bit of the host's exp: the exp of the elements, the exp of an integer
+    # where the shift moves and the exp the sum is divided by round once
+    # each. An fp32 exp(old_max - new_max) is 16 ulps off in the first row,
+    # and 1 + expm1 in its place 22 in the last.
+    ulps = (row_sum.double() - exact).abs() / common.ulp_of(torch.float32, exact)
+    assert ulps.max().item() <= 4.0, ulps.tolist()
+    # Rows of one term: a maximum of k/64 or -k/64 before columns of -60.
+    # The sum at the integer is the exp it is divided by: 1, to the last bit
+    # of an exp that may differ between a block of 32 and a row's one value.
+    peak = torch.cat([torch.arange(1, 64) / 64, -torch.arange(1, 64) / 64])
+    logits = torch.full([len(peak), 64 * 32], -60.0, dtype=torch.bfloat16)
+    logits[:, 0] = peak
+    row_max, row_sum, _ = port.bias_add_online_softmax_stats(logits, bias)
+    assert torch.equal(row_max, peak)
+    assert (row_sum - 1.0).abs().max().item() <= 2.0**-23
+
+
+def test_an_integer_shift_port_returns_the_log_softmax(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The other port that holds its running sum at an integer returns no
+    # sum: its log-softmax, of the bf16 logits it stores about the maximum
+    # and the log-sum of the fp32 ones (PORTING.md, "Same math").
+    port = _reference_port("amax_sum_sum_04ddf882ff17", monkeypatch)
+    _fold_in_blocks_of_32(monkeypatch)
+    generator = torch.Generator().manual_seed(0)
+    # One bias for every block of 32 columns, 0 in a block's first column.
+    bias = torch.randn([32], generator=generator)
+    bias[0] = 0.0
+    bias = bias.repeat(16)
+    logits = torch.randn([5, 16 * 32], generator=generator).to(torch.bfloat16)
+    # A maximum on an integer in the fifth block; block maxima that rise by
+    # 3/4, so that the integer moves in three blocks of four; a row of -inf
+    # but for its last block; and the bias alone, every block's maximum.
+    logits[1, 4 * 32] = 12.0
+    logits[2] = (torch.arange(16).repeat_interleave(32) * 0.75 - 20.0).to(
+        torch.bfloat16
+    )
+    logits[2, ::32] += 20.0
+    logits[3, :-32] = float("-inf")
+    logits[4] = 0.0
+    x = logits.float() + bias
+    block_max = x.view(5, 16, 32).amax(dim=-1)
+    assert block_max[1].argmax().item() == 4 and block_max[1, 4].item() == 12.0
+    assert block_max[2].tolist() == [0.75 * block for block in range(16)]
+    assert block_max[3, :-1].tolist() == [float("-inf")] * 15
+    assert block_max[4].tolist() == [bias.max().item()] * 16
+    biased, log_probs = port.bias_add_log_softmax(logits, bias)
+    assert torch.equal(biased, x.to(torch.bfloat16))
+    row_max = x.double().amax(dim=-1, keepdim=True)
+    exact = (biased.double() - row_max) - torch.logsumexp(
+        x.double() - row_max, dim=-1, keepdim=True
+    )
+    finite = torch.isfinite(exact)
+    assert int(finite.sum()) == 4 * 512 + 32
+    assert torch.equal(torch.isfinite(log_probs), finite)
+    assert torch.equal(log_probs[~finite], exact[~finite].to(torch.bfloat16))
+    # Within a bf16 ulp of the exact value (half of one, and the fp32
+    # rounding of the two differences and of the log before the store).
+    error = (log_probs.double() - exact).abs()[finite]
+    assert bool((error <= common.ulp_of(torch.bfloat16, exact.abs())[finite]).all())
 
 
 def test_a_row_of_minus_infinity_has_no_log_sum(
@@ -9354,7 +9466,7 @@ def _rescaled_sums(path: Path) -> dict[str, tuple[str, list[str]]]:
 
 def test_a_port_holds_the_sums_it_rescales_in_fp64() -> None:
     # PORTING.md, "Long split sums" and "Counts and statistics": the tests
-    # above run two ports; this one reads the statements in every port.
+    # above run four ports; this one reads the statements in every port.
     sums = {
         path.stem: _rescaled_sums(path)
         for path in sorted(common.KERNELS_DIR.glob("*.py"))
@@ -9380,17 +9492,44 @@ def test_a_port_holds_the_sums_it_rescales_in_fp64() -> None:
         if any(dtype != "torch.float64" for dtype, _ in found.values())
     }
     assert not narrow
-    # The folds are the sums whose factor is an exp, and the exp is of an
-    # fp64 difference. A fold written in a form that the reading above
-    # misses would leave their number.
+    # The folds are the sums whose factor is an exp. A fold written in a
+    # form that the reading above misses would leave their number.
     folds = {
         repro: [exp for _, exps in found.values() for exp in exps]
         for repro, found in sums.items()
         if any(exps for _, exps in found.values())
     }
     assert len(folds) == 28
+    # Two of them hold the sum at the row maximum rounded up to an integer:
+    # the factor is the fp32 exp of a difference of two integers (exact in
+    # fp32 below 2**24, and the exp of a larger one is 0 or inf as it is),
+    # and the sum is divided once, behind the loop, by the exp that is its
+    # largest term. In the others the exp is of an fp64 difference.
+    integers = {
+        "amax_sum_sum_04ddf882ff17": ("row_sum", "row_max"),
+        "amax_sum_sum_1d3ecc85e538": ("run_sum", "run_max"),
+    }
     for repro, arguments in folds.items():
-        assert len(arguments) == 1 and ".to(torch.float64) - " in arguments[0], repro
+        if repro not in integers:
+            assert len(arguments) == 1 and ".to(torch.float64) - " in arguments[0], (
+                repro
+            )
+            continue
+        total, largest = integers[repro]
+        assert arguments == [f"torch.ceil({largest}) - shift"], repro
+        assigned: dict[str, list[str]] = {}
+        for node in ast.walk(ast.parse(common.port_path(repro).read_text())):
+            if isinstance(node, ast.Assign):
+                assigned.setdefault(ast.unparse(node.targets[0]), []).append(
+                    ast.unparse(node.value)
+                )
+        assert assigned["shift"] == [
+            "torch.where(new_max == float('-inf'), 0.0, torch.ceil(new_max))"
+        ], repro
+        assert (
+            f"{total} / torch.exp({largest} - torch.ceil({largest}))" in assigned[total]
+        ), repro
+    assert integers.keys() <= folds.keys()
 
 
 def test_the_sink_softmax_subtracts_the_row_maximum_it_stores(
@@ -9445,6 +9584,172 @@ def test_the_causal_sink_softmax_subtracts_the_row_maximum_it_stores(
     assert out[0, 0].tolist() == pytest.approx([0.0, 1 / 3, 1 / 3, 1 / 3], abs=2e-3)
     assert out[0, 1].tolist() == [0.0, 0.0, 0.5, 0.5]
     assert out[0, 2, :3].tolist() == [0.0, 0.0, 0.0] and out[0, 2, 3].item() == 1.0
+
+
+# PORTING.md, "Same kernels, same traffic": three ports launch fewer kernels
+# than Inductor, each in its oracle's structure. Their statements, in
+# reference mode, against the repro's graph: in float64 for the LayerNorm,
+# whose statistics are fp32 ("Counts and statistics"), and in eager PyTorch
+# for the other two.
+def test_the_fused_layernorm_port_normalizes_the_sum_it_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One kernel where Inductor launches four: the bf16 sum in the stream's
+    # layout, and the LayerNorm of that stored sum in three views of one
+    # buffer.
+    port = _reference_port("var_mean_0b4143d6fc46", monkeypatch)
+    assert list(common.port_kernels(port)) == ["residual_add_layernorm"]
+    tokens, hidden = 6, 384
+    generator = torch.Generator().manual_seed(0)
+    stream = torch.randn([tokens, hidden], generator=generator) + 3.0
+    positions = 0.25 * torch.randn([tokens, hidden], generator=generator)
+    # A row of one value; a row whose fp32 sums, 1 to 1 + 3 * 2**-10, the
+    # bf16 store rounds to 1; a row with an infinity; and a row of 2**120,
+    # 384 of which overflow an fp32 sum.
+    stream[1], positions[1] = 1000.0, 0.0
+    stream[2] = 1.0
+    positions[2] = (torch.arange(hidden) % 4) * 2.0**-10
+    stream[3, 13] = float("inf")
+    stream[4], positions[4] = 2.0**120, 0.0
+    stream, positions = stream.to(torch.bfloat16), positions.to(torch.bfloat16)
+    weight = 1.0 + 0.25 * torch.randn([hidden], generator=generator)
+    bias = 0.5 * torch.randn([hidden], generator=generator)
+    weight, bias = weight.to(torch.bfloat16), bias.to(torch.bfloat16)
+    # The stream as the repro hands it over: a [1, T, C] view of [1, C, T].
+    stream_ct = stream.t().contiguous().view(1, hidden, tokens)
+    shape = [tokens, hidden]
+    summed, *views = port.forward(
+        [positions, stream_ct.permute(0, 2, 1), weight, bias, [1, *shape], *[shape] * 3]
+    )
+    expected_sum = (stream.float() + positions.float()).to(torch.bfloat16)
+    assert summed.stride() == (tokens * hidden, 1, tokens)
+    assert torch.equal(summed[0], expected_sum)
+    assert expected_sum[2].tolist() == [1.0] * hidden
+    assert len(views) == 3
+    out = views[0]
+    for view in views:
+        assert view.shape == (tokens, hidden) and view.stride() == (hidden, 1)
+        assert view.data_ptr() == out.data_ptr()
+    # A row of one stored value has no variance: the bias. A LayerNorm of
+    # the sum before its store would scale the second by 2**-10 * rstd, and
+    # an fp32 sum of the third would be infinite, where eager's var_mean
+    # keeps the mean.
+    for row in (1, 2, 4):
+        assert torch.equal(out[row], bias), row
+    assert bool(torch.isnan(out[3]).all())
+    # The other rows against the graph's LayerNorm of the stored sum in
+    # float64 (eps the fp32 constant): within the anchored gate's allowance,
+    # a bf16 unit in the last place or 1e-5 of the largest output.
+    rows = [0, 5]
+    x = expected_sum[rows].double()
+    centered = x - x.mean(dim=-1, keepdim=True)
+    var = (centered * centered).mean(dim=-1, keepdim=True)
+    eps = torch.tensor(1e-5, dtype=torch.float32).item()
+    exact = centered * torch.rsqrt(var + eps) * weight.double() + bias.double()
+    error = (out[rows].double() - exact).abs()
+    floor = 1e-5 * max(exact.abs().max().item(), 1.0)
+    unit = common.ulp_of(torch.bfloat16, exact.abs())
+    assert bool(((error <= unit) | (error <= floor)).all())
+    # Rows whose mean is below 2**-117, where a quotient scaled down by the
+    # kernel's 2**-9 would be subnormal: 384 values of 2**-126 with one a
+    # bf16 step higher, under a weight of 2**126. The other channels are
+    # 2**-133 / 384 below the mean: -0.0064, and 0 if the mean were 2**-126.
+    step = torch.arange(tokens)
+    tiny = torch.full([tokens, hidden], 2.0**-126)
+    tiny[step, step] += 2.0**-133
+    tiny = tiny.to(torch.bfloat16)
+    nothing = torch.zeros_like(tiny)
+    weight = torch.full_like(weight, 2.0**126)
+    stream_ct = tiny.t().contiguous().view(1, hidden, tokens)
+    summed, out, *_ = port.forward(
+        [
+            nothing,
+            stream_ct.permute(0, 2, 1),
+            weight,
+            nothing[0],
+            [1, *shape],
+            *[shape] * 3,
+        ]
+    )
+    assert torch.equal(summed[0], tiny)
+    x = tiny.double()
+    centered = x - x.mean(dim=-1, keepdim=True)
+    var = (centered * centered).mean(dim=-1, keepdim=True)
+    exact = centered * torch.rsqrt(var + eps) * weight.double()
+    assert exact[0, 1].item() == pytest.approx(-0.006434, rel=1e-3)
+    error = (out.double() - exact).abs()
+    assert bool((error <= common.ulp_of(torch.bfloat16, exact.abs())).all())
+
+
+def test_the_fused_shuffle_port_stores_both_branches_shuffled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = _reference_port("pointwise_ba25986618ef", monkeypatch)
+    assert list(common.port_kernels(port)) == ["shuffle_cat_batchnorm_relu"]
+    n, channels, h, w = 2, 58, 3, 2
+    generator = torch.Generator().manual_seed(0)
+
+    def bf16(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=generator).to(torch.bfloat16)
+
+    mean, weight, bias = bf16(channels), bf16(channels), bf16(channels)
+    var = (bf16(channels).float().abs() + 0.5).to(torch.bfloat16)
+    x = bf16(n, channels, h, w)
+    # The first branch as the repro hands it over: a slice of a wider tensor.
+    first = bf16(n, 2 * channels, h, w)[:, :channels]
+    inputs = [mean, x, var, weight, bias, first]
+    shapes = [[n, 2, channels, h, w], [n, 2 * channels, h, w]]
+    out0, out1 = port.forward([*inputs, *shapes])
+    # The graph in float64, rounded once: the port's fp32 statements are
+    # within a bf16 unit in the last place of it.
+    wide = [t.double()[:, None, None] for t in (mean, var, weight, bias)]
+    y = (x.double() - wide[0]) * (wide[1] + 1e-05).sqrt().reciprocal()
+    y = torch.relu(y * wide[2] + wide[3])
+    cat = torch.cat([first.double(), y], 1)
+    shuffled = cat.view(n, 2, channels, h, w).permute(0, 2, 1, 3, 4).reshape(shapes[1])
+    for out, exact in zip((out0, out1), shuffled.split(58, 1), strict=True):
+        assert out.dtype == torch.bfloat16 and out.shape == exact.shape
+        # Eager returns the halves of one [N, 2C, H, W] tensor.
+        assert out.stride() == (2 * channels * h * w, h * w, w, 1)
+        error = (out.double() - exact).abs()
+        assert bool((error <= common.ulp_of(torch.bfloat16, exact.abs())).all())
+    assert out1.data_ptr() == out0.data_ptr() + channels * h * w * 2
+    # The first branch passes through unchanged, to the even channels.
+    both = torch.cat([out0, out1], 1)
+    assert torch.equal(both[:, 0::2], first)
+    assert bool((both[:, 1::2] >= 0).all())
+    # A layout the one kernel does not shuffle is refused before a launch.
+    with pytest.raises(ValueError, match="two branches of equal width"):
+        port.forward([*inputs, [n, 4, 29, h, w], shapes[1]])
+
+
+def test_the_fused_pool_port_pools_the_relu_of_each_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = _reference_port("pointwise_dfa214dc993f", monkeypatch)
+    assert list(common.port_kernels(port)) == ["relu_cat_max_pool"]
+    n, channels, size = 2, 3, 7
+    generator = torch.Generator().manual_seed(0)
+    x0 = torch.randn([n, channels, size, size], generator=generator)
+    x1 = torch.randn([n, channels, size, size], generator=generator) - 1.0
+    x0, x1 = x0.to(torch.bfloat16), x1.to(torch.bfloat16)
+    (out,) = port.forward([x0, x1, [3, 3], [2, 2]])
+    cat = torch.relu(torch.cat([x0, x1], 1)).float()
+    exact = torch.nn.functional.max_pool2d(cat, 3, 2, ceil_mode=True)
+    assert out.dtype == torch.bfloat16 and out.is_contiguous()
+    assert torch.equal(out.float(), exact)
+    # A window of negative values pools to the ReLU's zero, and a NaN is
+    # the maximum of every window that holds it.
+    x1[0, 1, :3, :3] = -2.0
+    x0[1, 2, 2, 2] = float("nan")
+    (out,) = port.forward([x0, x1, [3, 3], [2, 2]])
+    assert out[0, channels + 1, 0, 0].item() == 0.0
+    assert bool(out[1, 2, :2, :2].isnan().all())
+    assert int(out.isnan().sum()) == 4
+    with pytest.raises(ValueError, match="two branches of one shape"):
+        port.forward([x0, x1[:, :2], [3, 3], [2, 2]])
+    with pytest.raises(ValueError, match="overhang"):
+        port.forward([x0[..., :6], x1[..., :6], [3, 3], [2, 2]])
 
 
 def test_a_bench_pins_a_record_of_its_own_mode(

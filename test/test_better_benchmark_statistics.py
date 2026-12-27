@@ -1,8 +1,9 @@
-"""Statistics of the better-benchmark ports that take them in fp64.
+"""Statistics of the better-benchmark ports that take them in fp64, and of
+the ports that state an fp32 form.
 
-Twelve of them are split BatchNorm training ports. Inductor's kernels for
-these repros run Welford recurrences in fp32. The
-ports take each block's sum and its second moment about a pivot in fp64
+Twelve of the fp64 ports are split BatchNorm training ports. Inductor's
+kernels for these repros run Welford recurrences in fp32. The ports take
+each block's sum and its second moment about a pivot in fp64
 instead, pass them on in fp64, and round only what they return or store in
 fp32 (``benchmarks/cute/better_benchmark/PORTING.md``, "Counts and
 statistics"). The tests run each port's statistics kernels and compare every
@@ -20,11 +21,11 @@ spread, where moments that are not taken about a pivot cancel. One port
 (``var_mean_841c9dfd6146``) takes the statistics of an fp32 sum of two
 activations: its kernels read the same values in fp32.
 
-Six ports take fp64 statistics in other forms and have structures and tests
+Four ports take fp64 statistics in other forms and have structures and tests
 of their own, on the same inputs: a BatchNorm whose one kernel loops over
-each channel's elements (``LOOPED_BATCHNORMS``); two LayerNorms whose one
+each channel's elements (``LOOPED_BATCHNORMS``); a LayerNorm whose one
 kernel takes the statistics of each row of an fp32 sum (``LAYERNORMS``); and
-a LayerNorm and two InstanceNorms that split like the BatchNorms and whose
+two InstanceNorms that split like the BatchNorms and whose
 fp64 statistics end at the fp32 mean and m2 that their combine stores
 (``SPLITS``).
 
@@ -54,10 +55,26 @@ it on, their first statistics level is Inductor's recurrence in fp32
 (PORTING.md, "The fast-math mode"), which is faster on a GB300 and less
 accurate. Two tests run that mode of the five (``common.load_port`` with the
 backend's fast-math name) beside the default one in the same process: the
-first level stores fp32 Welford partials, and the statistics ``forward``
-returns stay within the errors measured for the mode at the ports' shape
-points, which the default mode's half an ulp is not held to there. The other
-ports have the one form.
+first level stores fp32 Welford partials, a channel of one value has that
+value as its mean and no variance however large the value (1e25, whose
+square overflows fp32), and the statistics ``forward`` returns stay within
+the errors measured for the mode at the ports' shape points, which the
+default mode's half an ulp is not held to there. A third test folds blocks
+of 7 rows in the three ports whose block is a dim, where the Triton backend
+pads a lane. The other ports have the one form.
+
+Two ports take their statistics in fp32 by default, as the baselines they
+are timed against do (PORTING.md, "Counts and statistics": the user's
+decision of 2026-12-26), and are held to what those forms give.
+``var_mean_0b4143d6fc46``, a LayerNorm in one kernel where Inductor launches
+four (PORTING.md, "Same kernels, same traffic"), takes the two reductions of
+each row it holds: ``test_the_fused_layernorm_normalizes_the_sum_it_stored``
+holds what it returns to the graph's LayerNorm of the bf16 sum it stores.
+``var_mean_bc6c8d6fc71e`` (``FP32_LAYERNORM``), a LayerNorm behind a
+dropout, takes the two reductions of the graph's ``var_mean`` in fp32 on each
+row its kernel holds, as Inductor's persistent kernels and the repro's oracle
+do, with the mean of the deviations from the first mean added to it: a row
+of one fp32 value is centered exactly.
 """
 
 from __future__ import annotations
@@ -105,7 +122,8 @@ KEEP = 0.9
 _Partials = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 _Bounds = list[tuple[int, int]]
 # What a looped LayerNorm port returns: the fp32 sum it normalizes, each
-# row's rstd, and each row's mean or, in its place, the normalized sum.
+# row's rstd, and each row's mean or, in its place, the normalized sum (the
+# fp32 LayerNorm port: its mean and its LayerNorm output).
 _RowStatistics = tuple[
     torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None
 ]
@@ -283,7 +301,9 @@ def _forward_layernorm(
     sum it stores (output ``add``), each row's rstd (output ``rstd``, which
     the graph divides by ``rstd_divisor``, a power of two) and its mean
     (output ``mean``) or, where the graph returns ``(sum - mean) * rstd`` in
-    the mean's place, that product (output ``normalized``). ``dropout`` for a
+    the mean's place, that product (output ``normalized``; a port that
+    returns the mean as well names both, and ``normalized`` is then whatever
+    output it names: the fp32 port's bf16 LayerNorm output). ``dropout`` for a
     port that drops elements of the bf16 activation first: the random
     tensor's shape is one more shape parameter, and the mask's seeds are
     drawn from PyTorch's global generator, which is seeded here."""
@@ -610,22 +630,27 @@ LAYERNORMS: dict[str, _LayerNorm] = {
             add=0, rstd=3, normalized=1, rstd_divisor=2048.0
         ),
     ),
-    # The graph returns the dropout's seeds and mask, the fp32 sum, the mean
-    # and rstd.
-    "var_mean_bc6c8d6fc71e": _LayerNorm(
-        hidden=1872,
-        eps=1e-5,
-        forward_statistics=_forward_layernorm(add=2, rstd=4, mean=3, dropout=True),
-    ),
 }
+
+# The LayerNorm port that takes its rows' statistics in fp32 (the graph's two
+# reductions, of the row its kernel holds). The graph returns the dropout's
+# seeds and mask, the fp32 sum, the mean and rstd.
+FP32_LAYERNORM = "var_mean_bc6c8d6fc71e"
+FP32_LAYERNORM_SPEC = _LayerNorm(
+    hidden=1872,
+    eps=1e-5,
+    forward_statistics=_forward_layernorm(
+        add=2, rstd=4, mean=3, normalized=5, dropout=True
+    ),
+)
 
 # The config of the LayerNorm ports' kernels on Triton: a row per program on
 # eight warps, their default on H100 and B200, where the reduction seed is
 # promoted. On other GPUs (the A10G) Helion's default is its base config, 32
-# rows on four warps, and there var_mean_bc6c8d6fc71e's kernel, which draws a
-# Philox number for each of the 2048 lanes of a row (some 960 int64
-# statements), holds 512 draws per thread: an 11.8 MB PTX, which ptxas takes
-# minutes over.
+# rows on four warps, and there var_mean_bc6c8d6fc71e's kernel
+# (``FP32_LAYERNORM``), which draws a Philox number for each of the 2048 lanes
+# of a row (some 960 int64 statements), holds 512 draws per thread: an 11.8 MB
+# PTX, which ptxas takes minutes over.
 _LAYERNORM_CONFIG = helion.Config(block_sizes=[1], num_warps=8)
 
 
@@ -646,17 +671,17 @@ def _layernorm_port(repro: str) -> types.ModuleType:
 
 @dataclasses.dataclass(frozen=True)
 class _Split:
-    """How to run the statistics kernels of a split LayerNorm or
-    InstanceNorm port. Its combine stores each group's mean and m2 (the sum
-    of squared deviations) in fp32, and the fp64 statistics end there: the
-    kernel that normalizes divides m2 by the count, adds eps and takes rsqrt
-    in fp32, the statements of Inductor's kernel on the same fp32 inputs.
+    """How to run the statistics kernels of a split InstanceNorm port. Its
+    combine stores each group's mean and m2 (the sum of squared deviations)
+    in fp32, and the fp64 statistics end there: the kernel that normalizes
+    divides m2 by the count, adds eps and takes rsqrt in fp32, the
+    statements of Inductor's kernel on the same fp32 inputs.
 
     ``rows`` and ``levels`` are `_Port`'s, with one level. ``first_level``
     runs the partials kernel on a ``[rows, groups]`` activation, whose
-    columns are a LayerNorm's rows or an InstanceNorm's channels, and returns
-    its partials as ``[blocks, groups]``; ``combine`` runs the combine on
-    such partials and returns each group's mean and m2.
+    columns are the InstanceNorm's channels, and returns its partials as
+    ``[blocks, groups]``; ``combine`` runs the combine on such partials and
+    returns each group's mean and m2.
     """
 
     rows: int
@@ -692,25 +717,12 @@ def _instance_combine(
     return port.in_welford_combine(*(p.t().contiguous() for p in partials))
 
 
-# Three ports, one case each, for the reason of the twelve above: a port's
-# kernels are its own copy. The LayerNorm's blocks are a dim of a
-# ``[blocks, elements, rows]`` view and its combine reads ``[blocks, rows]``;
-# the InstanceNorms' blocks are rows of ``[channels * blocks, elements]`` and
-# their combines read ``[channels, blocks]``, here with the ports' 8 blocks
-# and with 16. The configs and the row counts are chosen as those above.
+# Two ports, one case each, for the reason of the twelve above: a port's
+# kernels are its own copy. The InstanceNorms' blocks are rows of
+# ``[channels * blocks, elements]`` and their combines read
+# ``[channels, blocks]``, here with the ports' 8 blocks and with 16. The
+# configs and the row counts are chosen as those above.
 SPLITS: dict[str, _Split] = {
-    # 3 blocks of 1281 elements, the port's number of blocks.
-    "var_mean_0b4143d6fc46": _Split(
-        rows=3 * 1281,
-        levels=[_bounds(3 * 1281, 1281)],
-        first_level=lambda port, x: output_only(
-            port.ln_welford_partials,
-            (x.view(3, 1281, x.size(1)),),
-            block_sizes=[4, 16],
-            reduction_loops=[8],
-        ),
-        combine=lambda port, partials: port.ln_welford_combine(*partials),
-    ),
     # 8 blocks of 482 elements.
     "var_mean_02476d05a5a4": _Split(
         rows=8 * 482,
@@ -745,13 +757,22 @@ def _activation(rows: int) -> torch.Tensor:
     )
     # Small values, whose variance is about 2**-18 (3.8e-6): 0.004 of the eps
     # 1e-3 of five ports, where rstd follows eps, and 0.38 of the other
-    # seven's 1e-5, where eps is the larger term of `var + eps`.
+    # seven's 1e-5 (and of ``FP32_LAYERNORM``'s), where eps is the larger
+    # term of `var + eps`.
     x = torch.where(family == 4, 2.0**-9 * (z + 1.0), x)
     x[rows // 2 + 1, INFINITY] = float("inf")
     x[:, HUGE] = 1e25
     x[rows // 3, HUGE_ONE] = 1e25
     x[:, CONSTANT] = 1000.0
     return x.to(torch.bfloat16)
+
+
+def _ordinary_channels() -> torch.Tensor:
+    """The channels of ``_activation`` whose fp32 statistics are finite: all
+    but the one with an infinity and the two with 1e25."""
+    ordinary = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
+    ordinary[[INFINITY, HUGE, HUGE_ONE]] = False
+    return ordinary
 
 
 def _block_moments(values: torch.Tensor, bounds: _Bounds) -> _Partials:
@@ -1186,6 +1207,24 @@ _PADDED_FOLDS = frozenset(
 )
 
 
+def _assert_one_value_channels(
+    mean: torch.Tensor, m2: torch.Tensor, x: torch.Tensor, *, exact_mean: bool
+) -> None:
+    """The fp32 partials of the two channels that hold one value (1e25 and
+    1000) in every block: no m2, and the value as the mean, or within the
+    bound of the other channels' means where ``exact_mean`` is off."""
+    for channel in (HUGE, CONSTANT):
+        value = x[0, channel].to(torch.float32)
+        error = mean[:, channel] - value
+        bound = 0.0 if exact_mean else 1e-5 * value.abs()
+        if (m2[:, channel] == 0).all() and (error.abs() <= bound).all():
+            continue
+        raise AssertionError(
+            f"channel {channel}: mean - value {error.tolist()}, "
+            f"m2 {m2[:, channel].tolist()}"
+        )
+
+
 @onlyOn(["cuda", "xpu"])
 @skipIfRefEager(_COMPILED_FOLD)
 @pytest.mark.parametrize("repro", list(FIRST_LEVEL))
@@ -1211,8 +1250,7 @@ def test_fast_math_folds_a_block_with_the_fp32_recurrence(repro: str) -> None:
     )
     assert (weight == exact_weight).all()
     # (the 1e25 channels are beyond what fp32 squares hold: below)
-    ordinary = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
-    ordinary[[INFINITY, HUGE, HUGE_ONE]] = False
+    ordinary = _ordinary_channels()
     # fp32 statistics of the block, however a config folds it: far from the
     # 1e-13 the default mode's fp64 partials are held to, and within what
     # an fp32 chain of this length loses.
@@ -1221,6 +1259,17 @@ def test_fast_math_folds_a_block_with_the_fp32_recurrence(repro: str) -> None:
     assert (error <= 1e-5 * (exact_mean[:, ordinary].abs() + spread)).all()
     error = (m2.to(torch.float64) - exact_m2)[:, ordinary].abs()
     assert (error <= 1e-4 * exact_m2[:, ordinary]).all()
+    # A block of one value has that value as its mean and no m2, however
+    # large the value: a partial without elements (mean 0, weight 0) adds
+    # nothing, because the ports' welford_combine multiplies by the weights
+    # before it squares the difference of the means (squared first, 1e25
+    # gives inf * 0). Such a partial is the start of a looped block's fold
+    # and each of its masked rows, on both backends (a padded lane of the
+    # Triton backend is the next test's). The mean is the value where a
+    # weight divided by itself is 1 (PORTING.md, "The fast-math mode"),
+    # which CI's XPU device does not return for the blocks of one port.
+    exact = not (is_xpu() and repro == "var_mean_mean_e790938418f4")
+    _assert_one_value_channels(mean, m2, x, exact_mean=exact)
     # The squared deviation of one 1e25 among ordinary values overflows fp32:
     # the block's m2 is no finite number, where the default mode's fp64
     # moment is.
@@ -1237,6 +1286,24 @@ def test_fast_math_folds_a_block_with_the_fp32_recurrence(repro: str) -> None:
         i for i, (lo, hi) in enumerate(spec.levels[0]) if lo < spec.rows // 2 + 1 < hi
     )
     assert not torch.isfinite(mean[block, INFINITY])
+
+
+@onlyOn(["cuda", "xpu"])
+@skipIfRefEager(_COMPILED_FOLD)
+@pytest.mark.parametrize("repro", sorted(_PADDED_FOLDS))
+def test_fast_math_folds_a_padded_block_without_a_nan(repro: str) -> None:
+    # Blocks of 7 rows, which the Triton backend folds as a tree over 8
+    # lanes, one of them padded: a partial of mean 0 and weight 0 beside
+    # the 1e25 of a channel, as at the ports' blocks of 120 and 83 rows,
+    # whose Triton kernels the test above leaves to CuTe. Squared before
+    # it is weighted, that difference is inf * 0 and the block's m2 NaN.
+    port = _fast_math_port(repro)
+    name, _ = FIRST_LEVEL[repro]
+    x = _activation(8 * 7)
+    mean, m2, weight = getattr(port, name)(x.view(8, 7, CHANNELS))
+    assert (weight == 7).all()
+    # (the equality of the mean was not measured on an XPU device)
+    _assert_one_value_channels(mean, m2, x, exact_mean=not is_xpu())
 
 
 # What ``forward`` of the fast-math mode may lose on the test images: the mean
@@ -1294,11 +1361,15 @@ def test_fast_math_forward_stays_within_the_measured_errors(repro: str) -> None:
     old_mean = running_mean.to(torch.float64)
     old_var = running_var.to(torch.float64)
     mean, rstd = spec.forward_statistics(port, x, running_mean, running_var)
-    # Without the channels of 1e25: their squared deviations overflow fp32
-    # (from a masked row's zero, in the looped ports, for a constant channel
-    # too), and the mode leaves them without a usable rstd.
-    ordinary = torch.ones([CHANNELS], dtype=torch.bool, device=DEVICE)
-    ordinary[[INFINITY, HUGE, HUGE_ONE]] = False
+    # A channel of one value has that value as its mean and no variance,
+    # however large the value.
+    assert mean[HUGE] == rows[0, HUGE].to(torch.float32)
+    assert mean[CONSTANT] == 1000.0
+    assert rstd[HUGE] == rstd[CONSTANT] and torch.isfinite(rstd[CONSTANT])
+    # The bounds are for the other channels. One 1e25 among ordinary values
+    # has a squared deviation that overflows fp32, and the mode leaves its
+    # channel without a usable rstd.
+    ordinary = _ordinary_channels()
     exact_mean, exact_var, exact_rstd = _statistics_of(
         rows.to(torch.float64)[:, ordinary], spec.eps
     )
@@ -1375,7 +1446,7 @@ def _padded_dot_partials(repro: str) -> tuple[int, int, list[torch.Tensor]]:
     return block, 1, [dot.t()]
 
 
-# CUDA only, as the six tests below that carry skipIfNotCUDA: written and run
+# CUDA only, as the tests below that carry skipIfNotCUDA: written and run
 # on CUDA, not tried on XPU; onlyOn needs an XPU run first.
 @skipIfNotCUDA()
 @pytest.mark.parametrize("repro", PADDED_SPLIT_SUMS)
@@ -1449,6 +1520,127 @@ def test_a_split_norm_stores_the_mean_and_m2_rounded_once(repro: str) -> None:
     _assert_correctly_rounded("offset m2", m2, exact[2][0])
 
 
+@skipIfNotCUDA()
+def test_the_fused_layernorm_normalizes_the_sum_it_stored() -> None:
+    # var_mean_0b4143d6fc46 is one kernel where Inductor launches four
+    # (PORTING.md, "Same kernels, same traffic"). It stores the bf16 sum of
+    # the stream and the position embeddings in the stream's layout and
+    # returns the LayerNorm of that stored sum, each row's statistics taken
+    # in fp32.
+    port = _port("var_mean_0b4143d6fc46")
+    tokens, hidden = 48, 384  # the repro's hidden size
+    constant, rounded, infinite, huge, huge_one = 5, 6, 7, 8, 9
+    generator = torch.Generator(device=DEVICE).manual_seed(hidden)
+    z = torch.randn([tokens, hidden], generator=generator, device=DEVICE)
+    # Rows that are centered, ReLU outputs, a coarse grid and an offset of
+    # 30 standard deviations.
+    family = torch.arange(tokens, device=DEVICE)[:, None] % 4
+    stream = torch.where(
+        family == 0,
+        z,
+        torch.where(
+            family == 1,
+            torch.relu(z),
+            torch.where(family == 2, 3.0 + 0.1 * z, z + 30.0),
+        ),
+    )
+    positions = 0.25 * torch.randn([tokens, hidden], generator=generator, device=DEVICE)
+    stream[constant], positions[constant] = 1000.0, 0.0
+    # fp32 sums of 1 to 1 + 3 * 2**-10, which the bf16 store rounds to 1.
+    stream[rounded] = 1.0
+    positions[rounded] = (torch.arange(hidden, device=DEVICE) % 4) * 2.0**-10
+    stream[infinite, 13] = float("inf")
+    # 384 values of 2**120 overflow an fp32 sum.
+    stream[huge], positions[huge] = 2.0**120, 0.0
+    stream[huge_one, 21] = 1e25
+    stream, positions = stream.to(torch.bfloat16), positions.to(torch.bfloat16)
+    weight = 1.0 + 0.25 * torch.randn([hidden], generator=generator, device=DEVICE)
+    bias = 0.5 * torch.randn([hidden], generator=generator, device=DEVICE)
+    weight, bias = weight.to(torch.bfloat16), bias.to(torch.bfloat16)
+
+    # The stream as the repro hands it over: a [1, T, C] view of [1, C, T].
+    stream_ct = stream.t().contiguous().view(1, hidden, tokens)
+    shape = [tokens, hidden]
+    summed, *normalized = port.forward(
+        [positions, stream_ct.permute(0, 2, 1), weight, bias, [1, *shape], *[shape] * 3]
+    )
+    expected_sum = (stream.float() + positions.float()).to(torch.bfloat16)
+    assert summed.shape == (1, tokens, hidden)
+    assert summed.stride() == (tokens * hidden, 1, tokens)
+    assert torch.equal(summed[0], expected_sum)
+    assert torch.equal(expected_sum[rounded], torch.ones_like(expected_sum[rounded]))
+    # Three views of one contiguous [T, C] buffer.
+    assert len(normalized) == 3
+    out = normalized[0]
+    for view in normalized:
+        assert view.dtype == torch.bfloat16 and view.shape == (tokens, hidden)
+        assert view.stride() == (hidden, 1) and view.data_ptr() == out.data_ptr()
+
+    # A row of one stored value is its own mean and has no variance: the
+    # bias. So are the row whose fp32 sums differ before the store, which a
+    # LayerNorm of the unrounded sum would scale by 2**-10 * rstd, and the
+    # row of 2**120, whose mean eager's var_mean keeps finite. One 1e25
+    # among ordinary values overflows the fp32 sum of squares, as in eager:
+    # rstd is 0. An infinity leaves a row of NaN.
+    for row in (constant, rounded, huge, huge_one):
+        assert torch.equal(out[row], bias), row
+    assert torch.isnan(out[infinite]).all()
+
+    # The other rows: the graph's LayerNorm of the stored sum in float64,
+    # eps the fp32 constant it is in the graph. Every element is within the
+    # anchored gate's allowance of it, a bf16 unit in the last place or 1e-5
+    # of the largest output (the fp32 mean of a row at an offset of 30 is
+    # up to 1e-6 from the float64 one, more than a bf16 unit of an output
+    # near zero), and nearly all are its rounding: the kernel's fp32
+    # statistics, rsqrt and affine move an element that lies within their
+    # error of a rounding boundary, 5 of the 16512 on either backend at the
+    # default configs on a GB300.
+    ordinary = torch.ones([tokens], dtype=torch.bool, device=DEVICE)
+    ordinary[[constant, rounded, infinite, huge, huge_one]] = False
+    x = expected_sum[ordinary].to(torch.float64)
+    centered = x - x.mean(dim=-1, keepdim=True)
+    var = (centered * centered).mean(dim=-1, keepdim=True)
+    exact = centered * torch.rsqrt(var + _f32(1e-5)) * weight.double() + bias.double()
+    error = (out[ordinary].double() - exact).abs()
+    floor = 1e-5 * max(exact.abs().max().item(), 1.0)
+    unit = _common().ulp_of(torch.bfloat16, exact.abs())
+    assert bool(((error <= unit) | (error <= floor)).all())
+    moved = out[ordinary] != exact.to(torch.bfloat16)
+    assert int(moved.sum()) <= 64, int(moved.sum())
+
+    # Rows whose mean is below 2**-117, where a quotient scaled down by the
+    # kernel's 2**-9 would be subnormal and lose its last bits: 384 values
+    # of 2**-126 with one a bf16 step higher, under a weight of 2**126. The
+    # 383 other channels are 2**-133 / 384 below the mean, -0.0064 in the
+    # output (0 if the mean were 2**-126), and the one is 2.46.
+    step = torch.arange(tokens, device=DEVICE)
+    tiny = torch.full([tokens, hidden], 2.0**-126, device=DEVICE)
+    tiny[step, step] += 2.0**-133
+    tiny = tiny.to(torch.bfloat16)
+    nothing = torch.zeros_like(tiny)
+    weight = torch.full_like(weight, 2.0**126)
+    stream_ct = tiny.t().contiguous().view(1, hidden, tokens)
+    summed, out, *_ = port.forward(
+        [
+            nothing,
+            stream_ct.permute(0, 2, 1),
+            weight,
+            nothing[0],
+            [1, *shape],
+            *[shape] * 3,
+        ]
+    )
+    assert torch.equal(summed[0], tiny)
+    x = tiny.to(torch.float64)
+    centered = x - x.mean(dim=-1, keepdim=True)
+    var = (centered * centered).mean(dim=-1, keepdim=True)
+    exact = centered * torch.rsqrt(var + _f32(1e-5)) * weight.double()
+    assert exact[0, 1].item() == pytest.approx(-0.006434, rel=1e-3)
+    assert exact[0, 0].item() == pytest.approx(2.4642, rel=1e-3)
+    error = (out.double() - exact).abs()
+    assert bool((error <= _common().ulp_of(torch.bfloat16, exact.abs())).all())
+
+
 def _row_statistics(
     spec: _LayerNorm,
     port: types.ModuleType,
@@ -1483,9 +1675,8 @@ def test_a_looped_layernorm_returns_its_rows_statistics_rounded_once(
 ) -> None:
     # forward() end to end. A row of the LayerNorm is a channel of the test
     # activation, handed over as two halves, which bf16 and fp32 hold
-    # exactly: the sum is the activation, or behind a dropout the activation
-    # times 0.5 where it drops and times 1.0556 where it keeps. A row that
-    # holds an infinity gets NaN statistics.
+    # exactly: the sum is the activation. A row that holds an infinity gets
+    # NaN statistics.
     spec = LAYERNORMS[repro]
     port = _layernorm_port(repro)
     half = (_activation(spec.hidden) * 0.5).t().contiguous()
@@ -1504,9 +1695,9 @@ def test_a_looped_layernorm_returns_its_rows_statistics_rounded_once(
 def test_a_looped_layernorm_takes_its_moments_about_a_pivot(repro: str) -> None:
     # Rows whose offset is a million times their spread: sums of the values
     # and of their squares would lose the variance. They are the fp32 input,
-    # beside a bf16 input of zeros, so that the sum is the fp32 input with or
-    # without a dropout. And an infinity in a row's first element, the
-    # pivot, reaches the statistics as NaN like any other.
+    # beside a bf16 input of zeros, so that the sum is the fp32 input. And an
+    # infinity in a row's first element, the pivot, reaches the statistics as
+    # NaN like any other.
     spec = LAYERNORMS[repro]
     port = _layernorm_port(repro)
     generator = torch.Generator(device=DEVICE).manual_seed(spec.hidden)
@@ -1519,6 +1710,141 @@ def test_a_looped_layernorm_takes_its_moments_about_a_pivot(repro: str) -> None:
     summed, rstd, _, _ = _row_statistics(spec, port, x, residual, finite)
     assert torch.equal(summed, residual)
     assert torch.isnan(rstd[INFINITY])
+
+
+# What ``forward`` of the fp32 LayerNorm port may lose on the test rows: the
+# mean |error| in fp32 ulps, over the ordinary rows, of the mean and of rstd
+# against the float64 statistics of the fp32 sum the port stored. They are an
+# fp32 sum of 1872 elements, a correctly rounded division, the fp32 sums of
+# the deviations and of their squares and the GPU's fp32 rsqrt, and the
+# order of the adds is the config's. On a GB300 the mean reads 0.28 and rstd
+# 0.47 on Triton (a row a program, a tree over its lanes), and 0.79 and 0.90
+# at CuTe's default config: the sparse ReLU rows read 2.7 and 1.7 there, the
+# other families 0.25 to 0.43 and 0.33 to 1.2.
+FP32_LAYERNORM_BOUNDS = (0.5, 0.75)
+CUTE_FP32_LAYERNORM_BOUNDS = (1.2, 1.5)
+
+
+@skipIfNotCUDA()
+def test_the_dropout_layernorm_takes_its_rows_statistics_in_fp32() -> None:
+    # forward() end to end, on the rows of the looped LayerNorm's test: behind
+    # the dropout the sum is the activation times 0.5 where it drops and
+    # times 1.0556 where it keeps. The statistics are the graph's two
+    # reductions in fp32, as Inductor's persistent kernels take them: within
+    # fp32's rounding of the float64 statistics of the sum.
+    spec = FP32_LAYERNORM_SPEC
+    port = _layernorm_port(FP32_LAYERNORM)
+    half = (_activation(spec.hidden) * 0.5).t().contiguous()
+    summed, rstd, mean, normalized = spec.forward_statistics(
+        port, half, half.to(torch.float32)
+    )
+    assert mean is not None and normalized is not None
+    assert mean.dtype == rstd.dtype == torch.float32
+    ordinary = _ordinary_channels()
+    exact_mean, _, exact_rstd = _statistics_of(
+        summed[ordinary].to(torch.float64).t(), spec.eps
+    )
+    mean_bound, rstd_bound = (
+        CUTE_FP32_LAYERNORM_BOUNDS
+        if _get_backend() == "cute"
+        else FP32_LAYERNORM_BOUNDS
+    )
+    nonzero = exact_mean != 0
+    errors = _ulp_errors(mean[ordinary][nonzero], exact_mean[nonzero])
+    assert errors.abs().mean().item() <= mean_bound
+    assert _ulp_errors(rstd[ordinary], exact_rstd).abs().mean().item() <= rstd_bound
+    # A row that holds an infinity gets NaN statistics, kept or dropped (the
+    # fp32 half of the sum holds it too): the deviations from an infinite
+    # first mean are not numbers. A squared deviation of 1e25 overflows fp32:
+    # such a row has a finite mean, an infinite variance and a zero rstd.
+    assert torch.isnan(mean[INFINITY]) and torch.isnan(rstd[INFINITY])
+    assert torch.isnan(normalized[INFINITY]).all()
+    assert torch.isfinite(mean[HUGE_ONE]) and rstd[HUGE_ONE] == 0
+
+
+@skipIfNotCUDA()
+def test_the_dropout_layernorm_centers_rows_of_one_and_of_two_values() -> None:
+    # Rows of one fp32 value each, of 24 significant bits and of magnitudes
+    # from 2**-10 to 2**20, as the fp32 input beside a bf16 input of zeros
+    # (the sum is the fp32 input, with or without the dropout). The fp32 sum
+    # of 1872 such values is no fp32 number, so their first mean is an ulp or
+    # two off the value; the mean of the deviations brings it back. The row's
+    # mean is its value, its variance 0 and the LayerNorm output the bias
+    # (here 0), as eager's and Inductor's recurrences return them: a mean an
+    # ulp off would leave the output at 316 times that ulp (0.02 at 1024).
+    spec = FP32_LAYERNORM_SPEC
+    port = _layernorm_port(FP32_LAYERNORM)
+    generator = torch.Generator(device=DEVICE).manual_seed(spec.hidden)
+    mantissa = 1.0 + torch.rand([CHANNELS], generator=generator, device=DEVICE)
+    exponent = torch.arange(CHANNELS, device=DEVICE) % 31 - 10
+    value = torch.ldexp(mantissa, exponent).to(torch.float32)
+    value[::2] = -value[::2]
+    value[0] = 1024.0 - 2.0**-14
+    residual = value[:, None].expand(CHANNELS, spec.hidden).contiguous()
+    x = torch.zeros_like(residual, dtype=torch.bfloat16)
+    stream = [8, CHANNELS // 8, spec.hidden]
+    torch.manual_seed(spec.hidden)
+    _, _, summed, mean, rstd, normalized = port.forward(
+        [
+            x,
+            residual.view(stream),
+            *_affine(spec.hidden),
+            stream,
+            stream,
+            [CHANNELS, spec.hidden],
+        ]
+    )
+    eps = _f32(spec.eps)
+    # Rows of two adjacent fp32 values in turn: their mean lies halfway, the
+    # deviations are half an ulp, and a variance about the mean rounded to
+    # either value would be twice the row's (rstd 87 for 119 at 2**17).
+    step = torch.nextafter(value, 2.0 * value) - value
+    turn = (torch.arange(spec.hidden, device=DEVICE) % 2).to(torch.float32)
+    adjacent = value[:, None] + step[:, None] * turn[None, :]
+
+    def centered(rows: torch.Tensor, outputs: tuple[torch.Tensor, ...]) -> None:
+        summed, mean, rstd, normalized = (
+            t.reshape(CHANNELS, -1).squeeze(1) for t in outputs
+        )
+        assert torch.equal(summed, rows)
+        # The mean is the row's float64 mean rounded once, and rstd that of
+        # its float64 variance, within the GPU's fp32 rsqrt.
+        exact_mean, exact_var, _ = _statistics_of(rows.to(torch.float64).t(), eps)
+        _assert_correctly_rounded("mean", mean, exact_mean)
+        exact_rstd = torch.rsqrt(exact_var + eps)
+        assert (_ulp_errors(rstd, exact_rstd).abs() <= 2).all()
+        # The LayerNorm output (weight 1, bias 0): the fp32 statements on
+        # the mean and rstd the kernel returned.
+        expected = (rows - mean[:, None]) * rstd[:, None]
+        assert torch.equal(normalized, expected.to(normalized.dtype))
+
+    assert torch.equal(mean.reshape(CHANNELS), value)
+    assert (normalized == 0).all()
+    centered(residual, (summed, mean, rstd, normalized))
+    outputs = port.forward(
+        [
+            x,
+            adjacent.view(stream),
+            *_affine(spec.hidden),
+            stream,
+            stream,
+            [CHANNELS, spec.hidden],
+        ]
+    )
+    centered(adjacent, outputs[2:])
+    if _get_backend() == "cute":
+        # One thread a row: it adds the row's 1872 values in a few chains, and
+        # the first mean is tens of ulps off, where the default config's is
+        # one or two. The deviations from it are still exact.
+        seeds = torch.zeros([2], dtype=torch.int64, device=DEVICE)
+        for rows in (residual, adjacent):
+            outputs = output_only(
+                port.dropout_residual_add_layernorm,
+                (x, seeds, rows, *_affine(spec.hidden), 0),
+                block_sizes=[256],
+                num_threads=[256, 1],
+            )
+            centered(rows, outputs[1:])
 
 
 def _looped_batchnorm(

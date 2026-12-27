@@ -18,7 +18,12 @@ emits two looped reductions:
   block (``online_softmax_combine`` on every element, then
   ``online_softmax_reduce`` across the lanes after the loop) and the port per
   row (each block's max, then the sum rescaled to it: one ``exp`` per element
-  either way). The second reloads the stored bf16 biased logits (not the two
+  either way). The port's sum is of ``exp(x - ceil(max))`` until the loop
+  ends: Inductor's fp32 factor ``exp(old_max - new_max)`` rounds once per
+  block that raises the maximum, the port's is 1 or the ``exp`` of an
+  integer, and one division per row by ``exp(max - ceil(max))``, the
+  sum's largest term, gives the sum the log reads. The second reloads the
+  stored bf16 biased logits (not the two
   inputs) and stores ``(x - max) - log(sum)`` in bf16, the log-softmax
   output. So the statistics come from the fp32 sums and the log-softmax from
   their bf16 rounding, and the kernel reads the two inputs and its own first
@@ -61,9 +66,10 @@ def bias_add_log_softmax(
     block_v = hl.register_block_size(vocab)
     for tile_r in hl.tile(rows):
         row_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
-        # The running sum and the factor that rescales it are fp64
-        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
-        # many blocks the row is folded in.
+        # The running sum is fp64 and is held at the row maximum rounded up
+        # to an integer (PORTING.md, "Long split sums"): the factor that
+        # rescales it is exactly 1 until that integer moves and the fp32 exp
+        # of an integer then, so neither rounds once per block.
         row_sum = hl.zeros([tile_r], dtype=torch.float64)
         for tile_v in hl.tile(vocab, block_size=block_v):
             x = logits[tile_r, tile_v].to(torch.float32) + bias[tile_v]
@@ -73,11 +79,15 @@ def bias_add_log_softmax(
             # (exp(-inf - -inf) = nan) and keeps a zero sum, where Inductor's
             # combine counts its elements; its log-softmax is NaN either
             # way, as in eager.
-            shift = torch.where(new_max == float("-inf"), 0.0, new_max)
-            row_sum = row_sum * torch.exp(
-                row_max.to(torch.float64) - shift
-            ) + torch.sum(torch.exp(x - shift[:, None]), dim=-1)
+            shift = torch.where(new_max == float("-inf"), 0.0, torch.ceil(new_max))
+            row_sum = row_sum * torch.exp(torch.ceil(row_max) - shift) + torch.sum(
+                torch.exp(x - shift[:, None]), dim=-1
+            )
             row_max = new_max
+        # The sum of exp(x - row_max): the sum at the integer over the exp
+        # that is its largest term, so the quotient is at least 1, as a sum
+        # that holds exp(0) is.
+        row_sum = row_sum / torch.exp(row_max - torch.ceil(row_max))
         log_sum = torch.log(row_sum.to(torch.float32))
         for tile_v in hl.tile(vocab, block_size=block_v):
             # Inductor's second loop reads the bf16 sums it stored back from

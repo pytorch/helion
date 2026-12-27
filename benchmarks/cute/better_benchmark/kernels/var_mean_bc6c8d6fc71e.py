@@ -27,28 +27,18 @@ with two passes over each row:
 - the second reloads the stored fp32 sum (not the inputs) with the fp32
   weight and bias and stores ``(sum - mean) * rstd * weight + bias`` in bf16.
 
-So per element the kernel loads the residual and the sublayer output once
+So per element that kernel loads the residual and the sublayer output once
 each, draws once, stores the mask and the fp32 sum, reads the stored sum back
 once, loads the weight and the bias and stores the bf16 output; per row it
-stores the mean and ``rstd``. The port's kernel makes the same loads, draws,
-stores and read-back, in that order. Inductor's fp fusion contracts two
-products into the adds that read them: the dropout scale, ``fma(mask * x,
-1.1111111111111112, residual)``, and the affine, ``fma(normalized, weight,
-bias)``. The port states them with ``torch.add(..., alpha=)`` and
-``torch.addcmul``; written as a product and an add, Helion's Triton backend
-rounds both twice (a quarter of the fp32 sums an ulp off Inductor's), and with
-them the port's sum equals Inductor's bit for bit.
-
-Both backends compile the kernel with this traffic. On CuTe a row that holds
-an ``hl.rand`` draw stays persistent and runs in lanes, in two passes like
-Inductor's two loops. The first pass loads the inputs, draws the mask, stores
-the mask and the sum and folds the row's moments: the lane-loop split issues
-stores that read no reduction in its accumulate pass, and runs the pivot's
-draw (below) once ahead of it. The statistics and their stores follow once,
-then one barrier, and the second pass reads the stored sum back. Normalizing
-the sum the kernel still holds instead of reading it back would make that
-second pass load both inputs and draw the mask again, where Inductor's second
-loop loads the stored sum.
+stores the mean and ``rstd``. The port's kernel makes the same loads, draws
+and stores, in that order, and does not read the stored sum back (below).
+Inductor's fp fusion contracts two products into the adds that read them: the
+dropout scale, ``fma(mask * x, 1.1111111111111112, residual)``, and the
+affine, ``fma(normalized, weight, bias)``. The port states them with
+``torch.add(..., alpha=)`` and ``torch.addcmul``; written as a product and an
+add, Helion's Triton backend rounds both twice (a quarter of the fp32 sums an
+ulp off Inductor's), and with them the port's sum equals Inductor's bit for
+bit.
 
 ``hl.rand([tile, hidden], seed)`` uses the row-major flat index as its Philox
 offset, like Inductor, and ``cute_rng_stream="word0"`` keeps Inductor's stream
@@ -59,27 +49,69 @@ draws ``inductor_seeds`` from another range (``randint(2**63 - 1)``) and
 outputs with Inductor's compiled outputs (``common.AnchoredGate``), the seeds
 and the mask exactly.
 
-The row statistics are not computed the way Inductor's kernel computes them.
-Inductor runs a Welford recurrence in fp32 (``welford_reduce`` per element in
-lanes, a ``welford_combine`` tree over the lanes). The port takes a row's
-moments in one pass and in fp64: the sum of the elements' deviations from the
-row's first element (the pivot) and the sum of their squares. The mean (the
-pivot plus the mean deviation), the variance (``(sum_sq - sum * sum / hidden)
-/ hidden``, whose cancellation is harmless about a pivot that is one of the
-row's values) and ``rstd = rsqrt(var + eps)`` are fp64 values, each rounded
-once to fp32, with the graph's eps as the fp32 constant it is in the graph:
-the fp32 sums' deviations and their squares round at 2**-53 there, far below
-an fp32 ulp, and fp64 ``rsqrt`` is within an fp64 ulp where fp32's is the
-GPU's approximation. The pivot is the sum's first element formed again from
-its inputs, with the element's own Philox draw (``hl.rand`` at the explicit
-offset ``row * hidden``): two one-element loads and one draw per row beside
-the row's ``2 * hidden`` loads and ``hidden`` draws. On the repro's inputs the
-mean and ``rstd`` are 0.25 ulp from an exact evaluation of the stored sums on
-average (Inductor's: about 9 and 0.5; the rows are centered, so its mean is
-small). The normalize and the affine are fp32, as in Inductor's kernel. A row
-that holds an infinity or a NaN gets NaN for the mean, ``rstd`` and the
-LayerNorm output, which is what Inductor's recurrence returns (inf - inf)
-unless the infinity is the last element it folds (eager's mean is infinite).
+The row statistics and the normalize are those of Inductor's persistent
+kernel for this graph, not of the looped one. The looped kernel folds a
+row's ``var_mean`` with a Welford recurrence in fp32 (``welford_reduce`` per
+element in lanes, a ``welford_combine`` tree over the lanes) and normalizes
+the stored sum it reads back. A persistent kernel of Inductor's takes the
+graph's ``var_mean`` in its two reductions instead (``welford_reduce_fallback``:
+the sum over the count, then the sum of the squared deviations from that
+mean) and normalizes the row it holds, with no read-back: it is the compile
+``inductor_cdmk`` times at this shape point, and the repro's hand-written
+oracle, the fastest baseline here, computes the same statements. The port's
+kernel takes those two reductions too, in fp32: ``torch.mean`` of the sum,
+the mean of the squared deviations from it, ``rsqrt(var + 1e-5)`` and the
+normalize of the row it holds. Between the two reductions it takes one
+more, the mean of the deviations from the first mean: what the fp32 sum
+lost. It is added to the first mean, and taken from the deviations before
+they are squared. With that a row of one fp32 value (whose sum does not
+overflow) has its value as the mean and no variance, as a Welford
+recurrence gives them, at any config,
+and a row of two adjacent fp32 values in equal numbers the variance of
+half an ulp's deviations: the sum of 2560 equal values is no fp32 number in
+general, so the plain two reductions, the oracle's and the persistent
+kernel's, leave such a row's mean an ulp off (hundreds where one thread
+adds a row in order) and its LayerNorm output at 316 times that instead
+of the bias. The correction has limits of its own. Each deviation is
+rounded once, at up to half an ulp of the deviation, so where the first
+mean as computed is below a quarter of an ulp of every element of the row
+the deviations are the elements and the correction adds that first mean a
+second time. And the first sum is a plain fp32 sum, as the oracle's and the
+persistent kernel's: a finite row whose sum overflows (2560 values above
+1.3e35) is NaN, where eager's and Inductor's recurrences keep its mean.
+Taking the row's statistics in fp32 is the user's decision of 2026-12-26
+for this port (PORTING.md, "Counts and statistics"); the correction is the
+port's own, a trade of the mean's readings below for the rows of one and of
+two values. Before that decision the
+port took the row's moments about a pivot in fp64, exact and rounded once,
+and kept the looped kernel's read-back, which cost its kernel some 7 us of
+43 on a GB300.
+With fp32 statistics the CuTe backend takes neither the recurrence nor the
+read-back here: it has no lowering for an ``hl.reduce`` combine function
+over a row that holds an ``hl.rand`` draw (such a row stays persistent, split
+across per-thread lanes), and it declines two reductions followed by a
+read-back of the stored sum; an inner loop over the row with a Welford fold
+of each chunk compiles, and at the default config its mean and ``rstd`` are
+eight times further from the default compile's than Inductor's other
+compiles are.
+
+On the repro's inputs the gate reads the port's mean 3.5e-8 and its ``rstd``
+1.2e-7 from the default compile's (the largest difference of a row, at the
+pick of a cold search), where it reads Inductor's other compiles 1.5e-8 to
+2.1e-8 and 1.2e-7, and the fp64 moments 1.5e-8 and 1.2e-7. Against the
+float64 statistics of the sum a call stored, the mean is 1.0e-8 off on
+average at that pick and ``rstd`` 0.46 ulp, where Inductor's compiles read
+2.1e-9 to 2.8e-9 and 0.46 to 0.49 ulp and the plain two reductions 2.3e-9
+and 0.46: the correction's own fp32 sum is the difference on these centered
+rows, a tenth of an fp32 ulp of their values. The order of the fp32 adds is
+the config's: on rows that are not centered (ReLU outputs, a coarse grid)
+the mean and ``rstd`` are 0.28 and 0.47 ulp from the exact ones on Triton
+and 0.79 and 0.90 at CuTe's default config
+(``test/test_better_benchmark_statistics.py``).
+A row that holds an infinity or a NaN gets NaN for the mean, ``rstd`` and
+the LayerNorm output (the deviations from an infinite first mean are not
+numbers), which is what Inductor's recurrence returns unless the infinity
+is the last element it folds.
 """
 
 from __future__ import annotations
@@ -88,11 +120,6 @@ import torch
 
 import helion
 import helion.language as hl
-
-# The graph's eps as the fp32 constant it is in its fp32 add, in eager on CUDA
-# and in Inductor's kernel alike. The kernel adds it in fp64, where the
-# literal 1e-05 would be another number.
-EPS = torch.tensor(1e-05, dtype=torch.float32).item()
 
 
 @helion.kernel(static_shapes=True, cute_rng_stream="word0")
@@ -103,7 +130,6 @@ def dropout_residual_add_layernorm(
     weight: torch.Tensor,
     bias: torch.Tensor,
     seed_index: hl.constexpr,
-    eps: hl.constexpr,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # x: [rows, hidden] bf16; residual: [rows, hidden] fp32; weight, bias:
     # [hidden] fp32; seeds: Inductor's int64 seed table.
@@ -128,40 +154,25 @@ def dropout_residual_add_layernorm(
         )
         keep_out[tile_r, :] = keep
         add_out[tile_r, :] = summed
-        # The pivot of the row's fp64 moments: the sum's first element formed
-        # again from its inputs, with the element's own draw (flat index
-        # row * hidden).
-        keep_first = (
-            hl.rand([], seed=seed, offsets=tile_r.index.to(torch.int64) * hidden)
-            > 0.10009765625
-        )
-        pivot = torch.add(
-            residual[tile_r, 0],
-            keep_first.to(torch.float32) * x[tile_r, 0].to(torch.float32),
-            alpha=1.1111111111111112,
-        ).to(torch.float64)
-        # The row's moments about the pivot, in fp64: the deviations of the
-        # fp32 sums and their squares round at 2**-53 there.
-        shifted = summed.to(torch.float64) - pivot[:, None]
-        shifted_sum = torch.sum(shifted, dim=-1)
-        shifted_sq = torch.sum(shifted * shifted, dim=-1)
-        offset = shifted_sum / hidden
-        var = (shifted_sq - shifted_sum * offset) / hidden
-        # A row that holds an infinity has an infinite or NaN mean here and a
-        # NaN variance (inf - inf); its mean is stored as NaN, as Inductor's
-        # recurrence returns it.
-        mean64 = pivot + offset
-        spread = mean64 - mean64
-        # The mean and rstd round once, to fp32. fp64 rsqrt is within an fp64
-        # ulp; fp32 rsqrt is the GPU's approximation (in Inductor's too).
-        mean = torch.where(torch.isnan(spread), spread, mean64).to(torch.float32)
-        rstd = torch.rsqrt(var + eps).to(torch.float32)
+        # The row's statistics in the reductions of the graph's var_mean, in
+        # fp32: the mean of the sum, then the mean of the squared deviations
+        # from it. Between the two, the mean of the deviations from the first
+        # mean says what the fp32 sum lost. It is added to the first mean for
+        # the mean the kernel returns and normalizes with, and it is taken
+        # from the deviations before they are squared (before the mean is
+        # rounded: a row of two adjacent fp32 values in equal numbers has
+        # deviations of half an ulp). A row of one value has that value as
+        # its mean and no variance, as a Welford recurrence gives them.
+        first = torch.mean(summed, dim=-1)
+        shifted = summed - first[:, None]
+        offset = torch.mean(shifted, dim=-1)
+        mean = first + offset
+        deviation = shifted - offset[:, None]
+        var = torch.mean(deviation * deviation, dim=-1)
+        rstd = torch.rsqrt(var + 1e-05)
         mean_out[tile_r] = mean
         rstd_out[tile_r] = rstd
-        # Inductor's second loop normalizes the fp32 sum it stored, read back
-        # from the output buffer.
-        stored = add_out[tile_r, :]
-        normalized = (stored - mean[:, None]) * rstd[:, None]
+        normalized = (summed - mean[:, None]) * rstd[:, None]
         # mul(mul_2, weight) + bias as Inductor's kernel computes it: fp
         # fusion contracts the product into the add,
         # fma(normalized, weight, bias).
@@ -183,7 +194,7 @@ def forward(inputs: list) -> tuple[torch.Tensor, ...]:
         limits.min, limits.max, [2], dtype=torch.int64, device=x.device
     )
     keep, add, mean, rstd, norm = dropout_residual_add_layernorm(
-        x, seeds, residual.view(batch * seq, hidden), weight, bias, 0, EPS
+        x, seeds, residual.view(batch * seq, hidden), weight, bias, 0
     )
     return (
         seeds,

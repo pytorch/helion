@@ -135,10 +135,13 @@ _Welford = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def welford_combine(left: _Welford, right: _Welford) -> _Welford:
     # The recurrence of Inductor's
     # torch._inductor.runtime.triton_helpers.welford_combine, the combine
-    # function of the Welford form's first level. (The helper itself, in
-    # PyTorch 2.17, also takes a zero delta for equal means, which keeps
-    # two infinite means from a NaN, and spells the two updates as tl.fma;
-    # this is the recurrence without either.)
+    # function of the Welford form's first level, without the helper's zero
+    # delta for equal means (which keeps two infinite means from a NaN).
+    # The weights' product multiplies delta before delta's square is
+    # formed, where the helper squares first: a partial without elements
+    # (the fold's start, a masked element, a padded lane of the Triton backend:
+    # mean 0 and weight 0) then adds 0 to m2 beside any finite mean, also
+    # one whose square overflows fp32 (inf * 0 otherwise).
     mean_1, m2_1, weight_1 = left
     mean_2, m2_2, weight_2 = right
     delta = mean_2 - mean_1
@@ -146,7 +149,7 @@ def welford_combine(left: _Welford, right: _Welford) -> _Welford:
     w2_over_w = torch.where(new_weight == 0.0, 0.0, weight_2 / new_weight)
     return (
         mean_1 + delta * w2_over_w,
-        m2_1 + m2_2 + delta * delta * weight_1 * w2_over_w,
+        m2_1 + m2_2 + delta * (delta * (weight_1 * w2_over_w)),
         new_weight,
     )
 

@@ -10,12 +10,16 @@ reductions:
   per row, one pass over V blocks that loads the sliced logits and the bias,
   adds them in fp32, stores the sum as the bf16 biased logits, and runs an
   online softmax (``prepare_softmax_online``) over the fp32 sums (not over
-  their bf16 rounding) the way Inductor's
-  ``online_softmax_reduce_scalar_combine`` does: reduce the block to its own
-  max and its sum of ``exp(x - block_max)``, then combine with the running
-  state, rescaling whichever side has the smaller max by
-  ``exp(-|max_a - max_b|)``. The final state is stored to two fp32 ``[B*S]``
-  workspaces.
+  their bf16 rounding). Inductor's ``online_softmax_reduce_scalar_combine``
+  reduces the block to its own max and its sum of ``exp(x - block_max)``,
+  then combines with the running state, rescaling whichever side has the
+  smaller max by the fp32 ``exp(-|max_a - max_b|)``, which rounds once per
+  block. The port keeps the running (max, sum) per row with the sum of
+  ``exp(x - ceil(max))``: each block's max, then the sum rescaled to the new
+  ``ceil(max)`` by 1 or the ``exp`` of an integer, the block's elements
+  added at it (one ``exp`` per element either way), and one division per
+  row by ``exp(max - ceil(max))``, the sum's largest term, for the sum that
+  is stored. The final state is stored to two fp32 ``[B*S]`` workspaces.
 - ``triton_red_fused_add_convert_element_type_div_full_gather_log_ne_neg_slice_squeeze_sub_sum_unsqueeze_view_where_1``:
   one program reducing over all ``B*S`` rows: gathers each row's logit and
   the bias at its label (``where(label != -100, label, 0)``) from the two
@@ -49,31 +53,31 @@ def bias_add_online_softmax_stats(
     biased = torch.empty([rows, vocab], dtype=logits.dtype, device=logits.device)
     for tile_r in hl.tile(rows):
         run_max = hl.full([tile_r], float("-inf"), dtype=torch.float32)
-        # The running sum and the factor that rescales it are fp64
-        # (PORTING.md, "Long split sums"): neither rounds in fp32, however
-        # many blocks the row is folded in.
+        # The running sum is fp64 and is held at the row maximum rounded up
+        # to an integer (PORTING.md, "Long split sums"): the factor that
+        # rescales it is exactly 1 until that integer moves and the fp32 exp
+        # of an integer then, so neither rounds once per block.
         run_sum = hl.zeros([tile_r], dtype=torch.float64)
         for tile_v in hl.tile(vocab):
             x = logits[tile_r, tile_v].to(torch.float32) + bias[tile_v].to(
                 torch.float32
             )
-            # online_softmax_reduce: the block's max and sum of exp(x - max);
-            # an all -inf block uses 0 instead of -inf - -inf = nan.
-            block_max = torch.amax(x, dim=-1)
-            delta = torch.where(
-                block_max[:, None] == float("-inf"), 0.0, x - block_max[:, None]
+            new_max = torch.maximum(run_max, torch.amax(x, dim=-1))
+            # A row that is still all -inf shifts by 0 instead of -inf
+            # (exp(-inf - -inf) = nan) and keeps a zero sum, where Inductor's
+            # combine counts its elements; its loss is NaN either way, as in
+            # eager. A +inf makes the sum NaN, as Inductor's combine does.
+            shift = torch.where(new_max == float("-inf"), 0.0, torch.ceil(new_max))
+            run_sum = run_sum * torch.exp(torch.ceil(run_max) - shift) + torch.sum(
+                torch.exp(x - shift[:, None]), dim=-1
             )
-            block_sum = torch.sum(torch.exp(delta), dim=-1)
-            # online_softmax_combine_with_sum
-            new_max = torch.maximum(run_max, block_max)
-            scale = torch.exp(-torch.abs(run_max.to(torch.float64) - block_max))
-            run_scale = torch.where(run_max == new_max, 1.0, scale)
-            block_scale = torch.where(block_max == new_max, 1.0, scale)
-            new_sum = run_sum * run_scale + block_sum * block_scale
-            run_sum = torch.where(new_max == float("inf"), float("nan"), new_sum)
             run_max = new_max
             biased[tile_r, tile_v] = x.to(biased.dtype)
         row_max[tile_r] = run_max
+        # The sum of exp(x - run_max): the sum at the integer over the exp
+        # that is its largest term, so the quotient is at least 1, as a sum
+        # that holds exp(0) is.
+        run_sum = run_sum / torch.exp(run_max - torch.ceil(run_max))
         row_sum[tile_r] = run_sum.to(torch.float32)
     return row_max, row_sum, biased
 

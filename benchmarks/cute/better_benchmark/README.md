@@ -750,6 +750,8 @@ pointwise_dfa214dc993f       11.1 us    (kept)     unhinted reads 12.0 us
 The second port's `unhinted` form read 3.8% and 4.5% ahead in two earlier
 runs of the pass on the same picks and 2.9% in this one: below the
 threshold either way, and not measured in a bench.
+(pointwise_dfa214dc993f was two kernels then; its port is one kernel since,
+PORTING.md, "Same kernels, same traffic".)
 
 ### Launch forms: chosen by the port's time
 
@@ -1026,7 +1028,8 @@ with every kernel pinned, the first search's column sums on 4, 5 and 6
 CTAs a SM read 85.0, 72.5 and 76.8 us, which is why the pass times each
 count for each kernel. sum_sum_sum_65c3d9f36fd9 and
 pointwise_dfa214dc993f kept their picks in `cold_us` comparisons (every
-form read slower or within 0.5%): the kernels of the second each read
+form read slower or within 0.5%): the kernels of the second, two as its
+port then was, each read
 what the one before wrote, and the pointwise kernel of the first, which
 leaves the two small sums ahead of it, reads what the port's first kernel
 wrote, so no two kernels that share their reads run side by side.

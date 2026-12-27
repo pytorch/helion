@@ -67,11 +67,45 @@ edit as well until its point is autotuned again.
   wrapper's `aten.sort.stable` does: Helion's `torch.sort` compares every
   pair of elements, which the Triton backend cannot compile at that length).
   Both implementations then spend the same time in the library, and the
-  comparison stays one of the kernels. One departure is prescribed: the
-  split statistics of "Counts and statistics" pass four workspaces where
-  Inductor passes three, three of them in fp64 (28 bytes per block and
-  channel against 12); that traffic is part of the port's time. (Their
-  fast-math mode passes Inductor's three.)
+  comparison stays one of the kernels.
+  One departure is prescribed: the split statistics of "Counts and
+  statistics" pass four workspaces where Inductor passes three, three of
+  them in fp64 (28 bytes per block and channel against 12); that traffic is
+  part of the port's time. (Their fast-math mode passes Inductor's three.)
+  Three ports launch fewer kernels than Inductor, by the user's decision of
+  2026-12-26 for them, each in the structure of its repro's oracle:
+  `var_mean_0b4143d6fc46` and `pointwise_ba25986618ef` (one kernel for
+  four) and `pointwise_dfa214dc993f` (one for two). At each the oracle is
+  the fastest baseline, and Inductor's kernel list keeps a port behind it:
+  - `var_mean_0b4143d6fc46` (a residual add and a LayerNorm over the outer
+    dim of the sum's memory) by its launches. The oracle is one row
+    kernel, 4.5 us on a GB300. Four launches of a kernel that does no work
+    take 4.8 us there as a port's kernels are launched (programmatic
+    dependents; 4.3 to 5.1 us over the timers and launch forms measured),
+    so four kernels are at 0.94 of the oracle before they have read an
+    element, and the port stood at 0.55. As one kernel (the add, its bf16
+    store, the statistics of the stored row and the normalize, for a tile
+    of tokens) it takes 4.4 us and is level with the oracle: 1.01 to 1.04
+    in four runs of three and of nine bench processes on two cards, whose
+    24 processes read 0.95 to 1.07.
+  - the two pointwise ports by traffic that the oracle never moves: a
+    shuffled temporary and a concatenation, stored and read back. With
+    their kernels at that traffic's rate the ports stood at 0.60 and 0.93
+    of their oracles on a GB300. Each now stores what the graph returns
+    from the kernel that computes it, and they read 1.82 and 1.19.
+
+  The statements are Inductor's, on values that are no longer stored
+  between kernels; each docstring names Inductor's kernels and what the
+  port leaves out. One thing goes beyond a merge: `var_mean_0b4143d6fc46`
+  holds each row whole, and takes its statistics as a kernel that does
+  ("Counts and statistics": in fp32, where its split kernels took fp64
+  moments).
+  Do not merge another port's kernels to move a number.
+  `sum_sum_sum_3ff81c8b8d35`, which the decision names too, keeps
+  Inductor's kernels: no form of it between them and its oracle's one
+  producer reached the oracle, and the CuTe backend has no lowering for
+  that producer, a tile that takes its row sums, stores along the dim
+  they reduce and accumulates column partials over its rows.
 - **Same math.** Load in the input dtype, compute in fp32 like Inductor
   (`.to(torch.float32)` at loads, cast to the output dtype at stores), keep
   the graph's op order and constants, and use the functions the graph names
@@ -87,7 +121,7 @@ edit as well until its point is autotuned again.
   uses the same formulas as the graph. The split statistics of the next
   rule, and one port's split sums and the online softmax's running sum
   with its rescale factor in the rule after it, are the exceptions: they
-  are taken in fp64.
+  are taken in fp64 (the factor of two ports as that rule says).
   Keep the fusion of the captured shape point at every shape: which values
   stay in fp32 between the graph's bf16 casts and which pass through a bf16
   store that more math reads back. Where Inductor compiles another shape
@@ -224,8 +258,7 @@ edit as well until its point is autotuned again.
   of the activation, rounded once).
   The fp64 statistics end at what Inductor's statistics kernels store. Where
   they store the mean and m2 and leave the variance to the kernel that
-  normalizes (a split LayerNorm or InstanceNorm:
-  `kernels/var_mean_0b4143d6fc46.py`, `kernels/var_mean_02476d05a5a4.py`,
+  normalizes (a split InstanceNorm: `kernels/var_mean_02476d05a5a4.py`,
   `kernels/var_mean_129ad79a9b02.py`), the port's combine stores the fp64
   mean and m2 rounded once to those fp32 buffers, and the normalizing kernel
   is ported like any other of Inductor's kernels: it divides the stored m2
@@ -267,6 +300,73 @@ edit as well until its point is autotuned again.
   on Triton, 1.1 to 1.3 times it on near-constant rows at 3 of 6 random
   CuTe configs. Converting them to the fp64 moments above is open.
 
+  Two ports take their statistics in fp32 by the user's decision of
+  2026-12-26, which is for these two alone. On a GB300 the fp64 moments
+  kept each behind a baseline that takes fp32 statistics, and the decision
+  lets each compute its statistics the way the baseline it is timed
+  against does. What it holds them to is fp32 statistics of that kind,
+  inside the gate on the repro's inputs with the readings their docstrings
+  give beside the baselines', and the general case (README, Excluded
+  baselines): not Inductor's kernel at every config, which the rule above
+  asks of every other port.
+  - `kernels/var_mean_0b4143d6fc46.py`, a LayerNorm whose bar is the
+    repro's oracle, is split in Inductor's kernels and one kernel in the
+    port ("Same kernels, same traffic"; with the fp64 moments kept in
+    that kernel a cold search read 10.2 us, 0.44 of the oracle). It holds
+    each row whole and takes a persistent reduction's statistics, the
+    first rule of this item: the row's mean and the sum of its squared
+    deviations, two reductions, as Inductor's persistent LayerNorm
+    kernels and the oracle take them. Its mean is the quotient of a
+    `torch.mean`, the sum over the count correctly rounded, with both
+    scaled by a power of two (2**-9 at 384 channels: the sum of
+    `x * 2**-9` over 0.75, stated with `torch.addcdiv`, whose quotient is
+    the correctly rounded one). The scaling is exact for bf16 values and
+    leaves the quotient what it is; without it the fp32 sum of a finite
+    row of values above 8.9e35 overflows and the row is NaN where eager's
+    `var_mean` and Inductor's recurrence return finite values (the
+    oracle's sum overflows).
+  - `kernels/var_mean_bc6c8d6fc71e.py`, a LayerNorm behind a dropout whose
+    bar is the repro's oracle (0.93 of it with the fp64 moments, after the
+    hillclimb that made the exact sums as cheap as it could), takes the
+    two reductions of the graph's `var_mean` in fp32
+    on the row its kernel holds (`torch.mean` of the sum, the mean
+    of the squared deviations from it, `torch.rsqrt` in fp32) and
+    normalizes that row, as the oracle and Inductor's persistent kernels
+    do (`welford_reduce_fallback`). Between the two it takes the mean of
+    the deviations from the first mean, adds it to that mean and takes it
+    from the deviations it squares: the fp32 sum of 2560 equal values is
+    no fp32 number in general, and without the correction a row of one
+    value is not centered, which eager's and Inductor's recurrences do
+    exactly. That is a trade, and the port's own: the correction is an
+    fp32 sum of its own, of deviations that are each rounded once, at up
+    to half an ulp of the deviation, and on the repro's centered rows the
+    mean is 1.0e-8 from the exact one on average where Inductor's compiles
+    and the plain two reductions are 2.1e-9 to 2.8e-9 (the gate reads
+    3.5e-8 for their 1.5e-8 to 2.1e-8).
+    Where the first mean as computed is below a quarter of an ulp of
+    every element of a row, the deviations are the elements themselves
+    and the correction adds that mean a second time. The first sum is a
+    plain fp32 sum, as the oracle's and the persistent kernel's: a finite
+    row whose sum overflows (2560 values above 1.3e35) is NaN, where
+    eager's and Inductor's recurrences and the fp64 moments keep its
+    mean. It is an
+    exception to "Same kernels, same traffic" too: Inductor's kernel at
+    the ported point is looped, folds a Welford recurrence and normalizes
+    the stored sum it reads back, and the port reads nothing back. On the
+    CuTe backend a row that holds an `hl.rand` draw takes neither an
+    `hl.reduce` combine function nor two reductions with a read-back
+    behind them.
+
+  Neither is fp32 moments about a pivot in one pass (`sum_sq -
+  sum * sum / n`): in fp32 that cancels by the square of the pivot's
+  distance from the mean in standard deviations, which one outlying first
+  element makes large, and it would put a port outside the gate on inputs
+  that eager and Inductor's kernels pass. Their docstrings give the gate's
+  readings, and `test/test_better_benchmark_statistics.py` holds each to
+  what its form gives
+  (`test_the_fused_layernorm_normalizes_the_sum_it_stored`,
+  `FP32_LAYERNORM`).
+
   **The fast-math mode.** Five ports state a second form of their split
   statistics, for Helion's `fast_math` setting: `var_mean_42fad1ece813`,
   `var_mean_var_mean_mean_0efb69a14422`, `var_mean_mean_5a1b8c788e4b`,
@@ -284,11 +384,12 @@ edit as well until its point is autotuned again.
     both backends, at the default and the tuned configs).
   - With it on, the first level folds each block with the recurrence of
     Inductor's `welford_combine` in fp32 (as the ports spell it: without
-    the zero delta for equal means and the `tl.fma` spelling that the
-    helper has in PyTorch 2.17), `hl.reduce` with that combine function
-    over the block's dim (inside the loop over the tile's dim where a port
-    loops over a block's rows, a masked row with weight 0), and writes
-    Inductor's three fp32 workspaces: mean, m2, weight. The levels above
+    the helper's zero delta for equal means, and with the weights
+    multiplied into the difference of the means before it is squared),
+    `hl.reduce` with that combine function over the block's dim (inside
+    the loop over the tile's dim where a port loops over a block's rows, a
+    masked row with weight 0), and writes Inductor's three fp32
+    workspaces: mean, m2, weight. The levels above
     read those partials and are otherwise the default mode's: the n-way
     combine about the first block's mean, the variance, `rsqrt(var + eps)`
     and the momentum updates in fp64, each result rounded once, and a
@@ -319,9 +420,15 @@ edit as well until its point is autotuned again.
   on the same draws. Cells are the mean |error| in fp32 ulps (bias) over
   the seven families that are not centered; the batch mean is shown on the
   centered ones, where it is small against the spread. The default mode is
-  the same at every config and on both backends: correctly rounded. At the
-  selected shape points (the tuned config is the pick of a cold full
-  autotune of each mode):
+  the same at every config and on both backends: correctly rounded. The
+  mode's cells were measured with the difference of the means squared
+  before the weights were multiplied in; with the weights first the same
+  three products round in another order, and on the repro's inputs at the
+  five selected points the gate reads the mode's largest errors as it did
+  (both backends at their default configs and CuTe at the tuned ones; one
+  output of `var_mean_var_mean_mean_0efb69a14422` at CuTe's default config
+  reads 2.4e-7 for 1.8e-7). At the selected shape points (the tuned config
+  is the pick of a cold full autotune of each mode):
 
   | port (rows a block at its selected point) | statistic | default mode | fast-math, default config | fast-math, tuned config | fast-math, two random configs | fast-math on Triton | Inductor's kernel |
   | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -430,10 +537,36 @@ edit as well until its point is autotuned again.
   - Beyond precision: a finite element whose squared deviation overflows
     fp32 (1e25 among ordinary values, say) leaves its channel without a
     usable rstd, 0 or NaN, where the default mode's fp64 moments give the
-    correctly rounded one. Inductor's kernel fails the same way. In the
-    two ports that loop over a block's rows a deviation is also taken from
-    a masked row's zero, so there one element above about 1.8e19 in
-    magnitude is enough, in a channel of one constant value too.
+    correctly rounded one. Inductor's kernel fails the same way. A partial
+    without elements is no such deviation. The fold meets partials of
+    mean 0 and weight 0: a padded lane of the Triton backend where a block
+    is a dim, and in the two ports that loop over a block's rows the
+    fold's start and every masked row, on both backends. Squared first, as
+    Inductor's helper has it, the difference between such a zero and a
+    mean of 1e25 is infinite, and times the weight 0 it is NaN. The ports'
+    `welford_combine` multiplies the difference by the weights before it
+    squares it, so such a partial
+    adds 0 beside any finite mean, and a channel of one value has no NaN
+    and an m2 of 0 in every block, at 1e25 too (on a GB300; the tests
+    assert it on every device they run on). Its mean is the value, and
+    its rstd that of a zero variance, where the quotient of a weight by
+    itself is 1 (the first partial's mean is `delta * w2_over_w`, the value
+    times k / k): on a GB300, at both backends' default configs and at
+    every CuTe config measured. The Triton backend's fast-math division
+    does not return 1 for every k. In `var_mean_mean_e790938418f4` a block of 41,
+    47 or 55 rows folded with a row tile of 64 or 128, and one of 107 rows
+    with a tile of 128, had a mean one ulp from the value, at 1e25, 2**40,
+    1000 and 0.1 alike (blocks of 13, 40, 61, 83 and 97 rows were exact,
+    and so was every block at a tile of 16; on CI's Intel XPU device the
+    blocks of the port's test are not exact at the default config, by
+    how much was not read). The levels above read such a
+    block beside an exact one as a spread between the blocks: for 721 rows
+    in blocks of 680 and 41, evaluated in float64 on the kernel's
+    partials, rstd is 6.6e-5 for a channel of 2**40 and 3.7e-18 for one
+    of 1e25 where a zero variance gives 31.6 (channels of 1000 and 0.1
+    keep 31.6: the square of their ulp is far below eps). So on Triton, at
+    a config that takes such a block in one tile, the mode leaves a
+    channel of one large value without a NaN and without a usable rstd.
   - Time, on a GB300 (a cold full CuTe autotune of each mode, both modes
     timed against the same baselines in the same nine bench processes;
     the fastest of the Inductor compiles and the oracle over the port,
@@ -450,15 +583,19 @@ edit as well until its point is autotuned again.
     block one element a trip on one thread, the looped ports read 0.92
     and 0.04 in the mode.) These ratios move with Inductor's pick of a
     process: at `var_mean_var_mean_5cc92f5d49c1` the mode's 52.9 us read
-    1.32 to 1.75 in the nine.
+    1.32 to 1.75 in the nine. Those searches folded with the difference
+    of the means squared first. With the weights multiplied in first, the
+    mode pinned to their picks takes what it took, in three bench
+    processes of each form: 9.7 us for 9.8, 27.9 for 28.2, 69.7 for 69.7,
+    94.8 for 94.8 and 52.6 for 53.2, in the order above.
 
   Do not give another port a second form to move a number: this one is the
   user's decision for these five, and the rule above (a port is not less
   accurate than Inductor's kernel) is what a port's default mode is held
-  to everywhere. Every other port that takes split statistics, those
-  ported since among them, has the one form above; under a fast-math
-  backend name it is the same statements with Helion's own approximate
-  lowerings.
+  to everywhere but in the two ports of the decision of 2026-12-26. Every
+  other port that takes split statistics, those ported since among them,
+  has the one form above; under a fast-math backend name it is the same
+  statements with Helion's own approximate lowerings.
 - **Long split sums.** The order of a sum's adds is the search's ("Same
   math"), and step 4's gate bounds it: where an fp32 sum fails the gate at
   a config the search can pick, the port accumulates it in fp64 and rounds
@@ -499,13 +636,45 @@ edit as well until its point is autotuned again.
   maximum rises by 2**-25 in each of its last 512 blocks of 32 was 1.5
   times the gate's floor of 1e-5 from eager with it (`exp(-2**-25)`
   rounds to 1 in fp32).
+  Two ports take the factor another way, by the user's decision of
+  2026-12-26 for these two: `amax_sum_sum_04ddf882ff17` and
+  `amax_sum_sum_1d3ecc85e538`.
+  At the configs a hillclimb had tuned for them with an fp32 factor their
+  kernels fold a row of 30522 columns 120 times in each of 32 threads,
+  and on a GB300 the fp64 `exp` was 3.7 and 4.5 ms of the ports' 5.1 and
+  5.3 there; searched with the fp64 `exp` the ports took 2652 and 896
+  us, and take 1436 and 676 as they are. They hold the fp64 running sum
+  at the row maximum rounded up to an integer, as the sum of
+  `exp(x - ceil(max))`. The factor is then the fp32
+  `exp(ceil(old_max) - ceil(new_max))`, of
+  a difference of two integers, which fp32 holds exactly below 2**24
+  (the `exp` of a larger one is 0 as it is): 1 while the integer stays,
+  and at most `exp(-1)` when it moves, where the fp32 `exp` (libdevice's,
+  within 2 ulp) is that close to its own value and not to 1. A sum takes
+  such a factor once per move, and a move divides everything before it
+  by at least e, so the factors of a row add up to at most about
+  2 ln(columns) fp32 ulps, however many blocks it is folded in. One fp64
+  division per row, behind the loop, by the fp32 `exp(max - ceil(max))`
+  gives the sum of `exp(x - max)` that the log or the store reads: that
+  `exp` is the sum's largest term, so the quotient is at least 1, and 1
+  for a row of one term, as a sum that holds `exp(0)` is. Measured at
+  30522 columns on rows that rise by 2**-25, a half or 1 per block,
+  among others: in reference mode on the CPU at blocks of 1 to 4096
+  within 2 fp32 ulps of the exact sum, where the fp64 factor is within
+  1.3 (but for a row whose peak comes first, where both are 3 to 5 off
+  at blocks of 256 and more, by the block's own fp32 sum); compiled on a
+  GB300 at blocks of 32, on both backends, within 1.5 on such rows and
+  3.2 on a row whose maximum moves through twelve integers behind 30000
+  equal columns, where the fp64 factor is within 0.8 on the same rows.
+  The other ports that fold keep the fp64 factor.
   The block's maximum, the `exp` of its elements and its sum stay fp32:
   their rounding is of one block's terms and does not grow with the
-  number of blocks. The cost is an fp64 `exp` and an fp64 multiply-add
-  per block and row. A port that returns the sum or its log returns NaN
-  for a row that is all `-inf`, as eager's `exp(x - amax)` is there: the
-  fold's guard for a block that is all `-inf` counts its elements, which
-  a later finite block scales to 0 and a row without one would return.
+  number of blocks. The cost is an fp64 multiply-add per block and row,
+  and in the other ports an fp64 `exp`. A port that returns the sum or
+  its log returns NaN for a row that is all `-inf`, as eager's
+  `exp(x - amax)` is there: the fold's guard for a block that is all
+  `-inf` counts its elements, which a later finite block scales to 0 and
+  a row without one would return.
 - **Let the autotuner tile.** `@helion.kernel(static_shapes=True)` with no
   config. Tile parallel dimensions with `hl.tile`, and express reductions as
   torch reductions over full slices (`x[tile_m, :].sum(-1)`, `torch.amax`,
