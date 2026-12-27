@@ -131,7 +131,7 @@ discovery files.
 | `row_amax_cute` | Maximum of each FP32 row at 16384 × 3072 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `mask_padded_routes_cute` | Padding mask for expert IDs, FP32 scores and the score gradient at 262144 tokens and 6, 8, 10 or 16 routes per token (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
 | `shared_expert_gate_cute` | BF16 forward gate on 16,384 tokens at widths 2048, 2560, 3072, 4096 and 8192 (GB300) | Eager PyTorch and [TorchTitan's Triton kernel](https://github.com/SherlockNoMad/torchtitan_kernels/tree/d2e40da01c980a82b92371dbfd8122a6963aaba3) when installed |
-| `pointwise_cute` | Threshold, hardsigmoid, heaviside and addcdiv on 67,108,864 FP32 or 33,554,432 BF16 values (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
+| `pointwise_cute` | Threshold, hardsigmoid, heaviside, addcdiv, sinc, where, and `cosh_`, `log1p_` and `rsqrt_` in place, on 67,108,864 FP32 or 33,554,432 BF16 values (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
 | `vector_norm_cute` | Euclidean norm of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `l2_normalize_cute` | BF16 row normalization with the inverse L2 norm saved in FP32 at 262144 × 128 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `logsumexp_cute` | Log of the sum of exponentials of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
