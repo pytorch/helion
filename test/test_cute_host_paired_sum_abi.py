@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 import inspect
 import json
 from typing import TYPE_CHECKING
@@ -87,7 +88,7 @@ def test_actual_bound_host_production_factory_and_pointer_stream_reuse(
     for kernel in (producer, paired_sum_cast_kernel):
         for key, value in (
             ("_helion_cute_compiled_launchers", {}),
-            ("_helion_cute_launch_arg_cache", {}),
+            ("_helion_cute_launch_arg_cache", OrderedDict()),
             ("_helion_cute_last_launch_cache", None),
             ("_helion_cute_fastpath", None),
         ):

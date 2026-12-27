@@ -13,7 +13,8 @@ capture, and :meth:`CompiledCuteLauncher.release_kernel` unloads at a point
 its caller chooses.  Leaf module of the launcher: it imports
 ``source_dependencies``, ``launch_descriptor`` and ``launch_caches`` only,
 and, to compile, the standalone launcher's ``_standalone_compile``
-(``compile_with_options``).
+(``compile_with_options``) and its lock, which a reload and the JIT of a C-API
+twin hold too.
 """
 
 from __future__ import annotations
@@ -54,9 +55,6 @@ _CUTLASS_SHUTDOWN_PATCHED = False
 # Modules whose finalizer left their CUDA libraries loaded because a CUDA
 # graph capture may have been underway (``skipped_capture_unloads``).
 _SKIPPED_CAPTURE_UNLOADS = 0
-# Held while a compiled wrapper JITs its C-API twin
-# (``CompiledCuteLauncher.capi_function``), rarely and once per wrapper.
-_CAPI_JIT_LOCK = threading.Lock()
 
 
 def skipped_capture_unloads() -> int:
@@ -65,6 +63,15 @@ def skipped_capture_unloads() -> int:
     underway or beginning, or while another thread held the capture gate
     for driver calls of its own (``patch_cutlass_jit_shutdown_unload``)."""
     return _SKIPPED_CAPTURE_UNLOADS
+
+
+def _unload(module: Any) -> None:  # noqa: ANN401
+    """``module.unload()``, without the lock that it takes from CuTe DSL 4.9.0 on: that of
+    the DSL's compiles. Nothing else uses the module any more. The callers hold the
+    capture gate, and would hold it until another thread's compile ends. One of them is
+    the finalizer, which can have interrupted a thread that holds a lock which that
+    compile waits for."""
+    inspect.unwrap(type(module).unload)(module)
 
 
 def _leave_libraries_loaded(module: Any) -> None:  # noqa: ANN401
@@ -104,8 +111,8 @@ def patch_cutlass_jit_shutdown_unload() -> None:
 
     Interpreter shutdown: on B200 the unload can hang during Python
     finalization after a CuTe kernel has already finished executing. Skipping
-    it lets the process exit cleanly. CuTe DSL 4.8.1 skips it there itself
-    (4.7.0 did not); the check here stays as a second guard.
+    it lets the process exit cleanly. From 4.8.1 on the CuTe DSL skips it
+    there itself; the check here stays as a second guard.
 
     A CUDA graph capture: the collector runs wherever an allocation crosses
     its threshold, also between a capture's begin and end, and CUDA refuses
@@ -143,13 +150,6 @@ def patch_cutlass_jit_shutdown_unload() -> None:
     except ImportError:
         return
 
-    module_type = cuda_jit_executor.CudaDialectJitModule
-    if getattr(module_type, "_helion_shutdown_patch", False):
-        _CUTLASS_SHUTDOWN_PATCHED = True
-        return
-
-    original_del = cast("Any", module_type.__del__)
-
     def _helion_del(self: object) -> None:
         module = cast("Any", self)
         if sys.is_finalizing():
@@ -158,12 +158,14 @@ def patch_cutlass_jit_shutdown_unload() -> None:
             return
         with outside_captures(wait=False) as safe:
             if safe:
-                original_del(module)
+                _unload(module)
             else:
                 _leave_libraries_loaded(module)
 
-    module_type.__del__ = _helion_del
-    module_type._helion_shutdown_patch = True
+    # (Two threads may each do this. Neither calls the finalizer that it finds: around
+    # the other's it would hold the capture gate that this one asks for, and every
+    # library would stay loaded.)
+    cuda_jit_executor.CudaDialectJitModule.__del__ = _helion_del
     _CUTLASS_SHUTDOWN_PATCHED = True
 
 
@@ -211,6 +213,7 @@ class CompiledCuteLauncher:
         "_proven_grids",
         "_kernel_name",
         "_launch_devices",
+        "_launch_lock",
         "_sass_checks",
     )
 
@@ -245,6 +248,7 @@ class CompiledCuteLauncher:
         # Indices of the CUDA devices this launcher launched on
         # (``unload_libraries`` waits for them).
         self._launch_devices: set[int] = set()
+        self._launch_lock = threading.Lock()
 
     def capi_function(self) -> object:
         """The compiled function in its C-API (``JitExecutor``) form.
@@ -258,9 +262,10 @@ class CompiledCuteLauncher:
         into the same object a cache hit produces; the TVM-FFI function keeps
         serving the slow path.
 
-        One JIT at a time (``_CAPI_JIT_LOCK``): the fast relaunch builds of
-        two launch metadata that share this wrapper can run on two threads,
-        and a twin JITed beside the one kept here would escape
+        One JIT at a time, as for every use of the DSL's one object
+        (``standalone_launcher._STANDALONE_COMPILE_LOCK``): the fast relaunch
+        builds of two launch metadata that share this wrapper can run on two
+        threads, and a twin JITed beside the one kept here would escape
         ``unload_libraries``.
         """
         compiled = self._compiled
@@ -268,7 +273,9 @@ class CompiledCuteLauncher:
             return compiled
         twin = self._capi_compiled
         if twin is None:
-            with _CAPI_JIT_LOCK:
+            from .standalone_launcher import _STANDALONE_COMPILE_LOCK
+
+            with _STANDALONE_COMPILE_LOCK:
                 twin = self._capi_compiled
                 if twin is None:
                     twin = self._jit_cuda_dialect_function(
@@ -350,8 +357,9 @@ class CompiledCuteLauncher:
             module
             for compiled in (self._compiled, self._capi_compiled)
             # A function that never launched has no module yet, and a TVM-FFI
-            # function never gets one: its library is unloaded by its own
-            # module's destructor.
+            # function never gets one: its library stays loaded. (Its module
+            # has a destructor for it, which neither CuTe DSL 4.8.1 nor 4.9.0
+            # runs when the function is dropped.)
             if isinstance(
                 module := getattr(compiled, "jit_module", None),
                 executor.CudaDialectJitModule,
@@ -387,12 +395,17 @@ class CompiledCuteLauncher:
                 self._proven_grids.proven.clear()
             self._launch_devices.clear()
             for module in modules:
-                module.unload()
+                _unload(module)
 
-    def __call__(self, *args: object) -> object:
-        compiled = self._compiled
-        if compiled is None:
-            if self._cache_key is not None:
+    def _first_function(self, args: tuple[object, ...]) -> object:
+        """The compiled function for the first call, reloaded from disk or
+        compiled: one for the threads that make it together, since a second one
+        would escape ``unload_libraries``."""
+        from .standalone_launcher import _STANDALONE_COMPILE_LOCK
+
+        with _STANDALONE_COMPILE_LOCK:
+            compiled = self._compiled
+            if compiled is None and self._cache_key is not None:
                 compiled = self._reload_from_disk()
             if compiled is None:
                 compiled = compile_with_options(
@@ -406,15 +419,26 @@ class CompiledCuteLauncher:
                 if self._cache_key is not None:
                     self._persist_to_disk(compiled)
             self._compiled = compiled
-        if self._proven_grids is not None:
-            self._proven_grids.check(cast("Any", compiled), args)
-        if torch.cuda.is_initialized():
-            # The launch goes to the current device's stream (the last
-            # argument); the fast relaunch built from it stays on that
-            # device, which its tensors are on. Recorded before the launch:
-            # one that fails may leave kernels running.
-            self._launch_devices.add(torch.cuda.current_device())
-        return cast("Any", compiled)(*args)
+        return compiled
+
+    def __call__(self, *args: object) -> object:
+        compiled = self._compiled
+        if compiled is None:
+            compiled = self._first_function(args)
+        # One launch at a time. In CuTe DSL 4.8.1 the executor of a C-API function has
+        # one cell for the CUDA status of every thread's launch and reads it after the
+        # launch, so a failed one could read the success of another
+        # (``fast_relaunch.PackedLaunch``).
+        with self._launch_lock:
+            if self._proven_grids is not None:
+                self._proven_grids.check(cast("Any", compiled), args)
+            if torch.cuda.is_initialized():
+                # The launch goes to the current device's stream (the last
+                # argument); the fast relaunch built from it stays on that
+                # device, which its tensors are on. Recorded before the launch:
+                # one that fails may leave kernels running.
+                self._launch_devices.add(torch.cuda.current_device())
+            return cast("Any", compiled)(*args)
 
     def persist_compiled(self) -> None:
         """Persist the already-compiled module into the current on-disk cache dir.
@@ -682,7 +706,8 @@ def disk_cache_key(
     pointer alignments, baked shapes/strides, constexpr values), launch shape
     (block/cluster), CuTe compile options,
     the IR-affecting
-    ``CUTE_DSL_*`` env vars (target SM arch among them), and the cutlass version.
+    ``CUTE_DSL_*`` env vars (target SM arch among them), the architecture that
+    the DSL compiles for in this process, and the cutlass version.
 
     ``num_sm`` is the device SM count the persistent flash wrapper bakes into
     its grid clamp as a literal (``cute.compile`` lowers that literal into the
@@ -733,10 +758,15 @@ def disk_cache_key(
         checker = ((sass_checks, checker_sources),)
     try:
         import cutlass
+        from cutlass.cutlass_dsl.cutlass import CuTeDSL
 
         cutlass_version = getattr(cutlass, "__version__", "")
+        # The one that the DSL compiles for in this process, also where the environment
+        # names that of another GPU (``_ensure_cute_dsl_arch_env``).
+        arch = CuTeDSL._get_dsl().envar.arch
     except Exception:
-        cutlass_version = ""
+        log.debug("No on-disk cache without the CuTe DSL's architecture", exc_info=True)
+        return None
     payload = repr(
         (
             "helion-cute-cache-v4",
@@ -754,6 +784,7 @@ def disk_cache_key(
             compile_options or "",
             cache_relevant_env(),
             cutlass_version,
+            arch,
             num_sm,
             use_pdl(cute_kernel),
             *(("cooperative",) if cooperative(cute_kernel) else ()),

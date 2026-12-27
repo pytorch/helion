@@ -1,18 +1,13 @@
-"""The names of a launch: its host wrapper's symbol and its kernel's."""
+"""The names of a launch: its host wrapper's symbol and source, and its kernel's."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from importlib.util import module_from_spec
-from importlib.util import spec_from_file_location
 import inspect
 import re
-import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
-from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from cutlass.cutlass_dsl.cutlass import CuTeDSL
@@ -20,17 +15,15 @@ import pytest
 import torch
 
 import helion
-from helion._testing import cpu_render_target
 from helion._testing import cute_offline
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
-from helion.runtime.cute import standalone_launcher
+from helion.runtime.cute import launcher
 from helion.runtime.cute.launcher import _create_cute_wrapper
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from types import ModuleType
 
 pytestmark = pytest.mark.cpu_only
 
@@ -157,7 +150,7 @@ def test_ptxas_sees_no_kernel_name_with_cutlass(tmp_path: Path) -> None:
         source,
         "_cutlass_double",
         args,
-        target=cpu_render_target,
+        target=cpu_target,
         arch="sm_100a",
         num_sm=148,
         ptx_dir=tmp_path / "ptx",
@@ -166,57 +159,27 @@ def test_ptxas_sees_no_kernel_name_with_cutlass(tmp_path: Path) -> None:
     (name,) = re.findall(r"\.entry (\w+)", ptx.read_text())
     assert "cutlass" not in name
     assert "_cutedsl_double" in name
+    # The DSL holds no function that it traced, and so no module's namespace.
+    dsl = cast("Any", CuTeDSL)._get_dsl()
+    assert dsl.funcBody is None and not dsl.preprocessor.processed_functions
 
 
-def _launcher_copy(name: str) -> ModuleType:
-    """The launcher's file once more, as every exported module holds it."""
-    spec = spec_from_file_location(name, standalone_launcher.__file__)
-    assert spec is not None and spec.loader is not None
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def test_wrappers_of_two_devices_keep_their_sources() -> None:
+    """The DSL reads a wrapper's source by the name of its file, when the wrapper
+    compiles. By then another thread can have made the one of another device, whose
+    grid has another limit."""
+    kernel = SimpleNamespace(
+        __name__="kernel", _helion_cute_wrapper_plans=[{"kind": "tcgen05_d_tma"}]
+    )
 
+    def limit_grid(body: list[str], *_args: object, num_sm: int, **_: object) -> None:
+        body.append(f"    grid_x = cutlass.Int32({num_sm})")
 
-def test_a_thread_keeps_neutral_names_while_another_copy_finishes() -> None:
-    """The DSL's class is one for the process, and every exported module compiles
-    through a copy of the launcher of its own. The second copy's compile starts
-    inside the first one's and outlives it: its names stay neutral to the end,
-    and a thread that does not compile for Helion has the DSL's names."""
-    dsl = CuTeDSL()  # the one of the process
-    signature = inspect.signature(lambda: None)
-
-    def name() -> str:
-        return cast(
-            "str", cast("Any", dsl).mangle_name("my_cutlass_gemm", (), signature)
-        )
-
-    first_inside, second_inside, first_done = (threading.Event() for _ in range(3))
-
-    def first() -> str:
-        first_inside.set()
-        assert second_inside.wait(30)
-        return name()
-
-    def second() -> list[str]:
-        names = [name()]
-        second_inside.set()
-        assert first_done.wait(30)
-        return [*names, name()]
-
-    copies = [_launcher_copy(f"_helion_launcher_copy_{index}") for index in range(2)]
-    compiled = MagicMock()
-    compiled.__getitem__.return_value = lambda wrapper: wrapper()
-    with (
-        patch.object(standalone_launcher.cute, "compile", compiled),
-        ThreadPoolExecutor(2) as threads,
-    ):
-        outer = threads.submit(copies[0]._standalone_compile, first, (), None)
-        assert first_inside.wait(30)
-        inner = threads.submit(copies[1]._standalone_compile, second, (), None)
-        assert second_inside.wait(30)
-        assert name().startswith("cutlass_my_cutlass_gemm")
-        names = [outer.result(30)]
-        first_done.set()
-        names += inner.result(30)
-    assert all(text.startswith("cutedsl_my_cutedsl_gemm") for text in names), names
-    assert name().startswith("cutlass_my_cutlass_gemm")
+    with patch.object(launcher, "_append_cute_wrapper_plan", limit_grid):
+        wrappers = {
+            num_sm: _create_cute_wrapper(kernel, (), (32, 1, 1), num_sm=num_sm)
+            for num_sm in (148, 132)
+        }
+    for num_sm, wrapper in wrappers.items():
+        source = inspect.getsource(cast("Any", wrapper).__wrapped__)
+        assert f"Int32({num_sm})" in source

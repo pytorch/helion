@@ -9,7 +9,6 @@ module never requires a CuTe/cutlass install.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import ctypes
 from dataclasses import dataclass
 from dataclasses import field
@@ -147,6 +146,10 @@ from .launch_caches import LaunchArgCacheEntry as _CuteLaunchArgCacheEntry
 from .launch_caches import cached_exchange_workspace as _cached_exchange_workspace
 from .launch_caches import cuda_stream_capture_context as _cuda_stream_capture_context
 from .launch_caches import cute_cuda_graph as cute_cuda_graph
+from .launch_caches import drop_oldest
+from .launch_caches import kept_for_launch
+from .launch_caches import kernel_cache
+from .launch_caches import mark_newest
 from .launch_caches import (
     track_cuda_graph_cache_entry as _track_cute_cuda_graph_cache_entry,
 )
@@ -556,7 +559,10 @@ def _create_cute_wrapper(
         emitter = HOST_WRAPPER_EMITTERS[cast("str", plan["kind"])]
         if emitter.namespace is not None:
             namespace.update(emitter.namespace(plan))
-    filename = f"<helion_cute_launcher:{kernel_tag}:{schema_key!r}:{block!r}>"
+    # (the DSL reads the source back by this name, and one of another device can
+    # differ in the grid that it caps to)
+    symbol_key = hashlib.sha256(repr((source, schema_key)).encode()).hexdigest()
+    filename = f"<helion_cute_launcher:{kernel_tag}:{symbol_key}>"
     linecache.cache[filename] = (
         len(source),
         None,
@@ -573,10 +579,8 @@ def _create_cute_wrapper(
     # which are not valid in its unquoted TVM FFI symbols. Generic Pointer
     # annotations omit dtype and alignment, so include the full schema along
     # with the source's kernel identity and launch geometry.
-    symbol_key = repr((source, schema_key)).encode()
     jit_func.set_name_prefix(
-        f"_helion_cute_launch_{hashlib.sha256(symbol_key).hexdigest()}",
-        keep_mangled_name=False,
+        f"_helion_cute_launch_{symbol_key}", keep_mangled_name=False
     )
     return jit_func
 
@@ -594,6 +598,17 @@ def _cute_device_from_arch_args(
         if isinstance(arg, torch.Tensor) and arg.device.type == "cuda":
             return arg.device
     return None
+
+
+def _cute_other_device(args: tuple[object, ...]) -> torch.device | None:
+    """The GPU that a launch has to run on where the current one holds none of its
+    tensors: that of the first tensor."""
+    devices = [arg.device for arg in args if isinstance(arg, torch.Tensor)]
+    devices = [device for device in devices if device.type == "cuda"]
+    if not devices:
+        return None
+    current = torch.cuda.current_device()
+    return None if any(device.index == current for device in devices) else devices[0]
 
 
 def _cute_num_sm_from_arch_args(arch_args: tuple[object, ...] | None) -> int | None:
@@ -679,13 +694,7 @@ def _get_compiled_cute_launcher(
         arch_args,
         cluster_shape,
     )
-    try:
-        # pyrefly: ignore [missing-attribute]
-        cache = cute_kernel._helion_cute_compiled_launchers
-    except AttributeError:
-        cache = {}
-        # pyrefly: ignore [missing-attribute]
-        cute_kernel._helion_cute_compiled_launchers = cache
+    cache = kernel_cache(cute_kernel, "_helion_cute_compiled_launchers")
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
@@ -756,8 +765,9 @@ def _get_compiled_cute_launcher(
         kernel_name=getattr(cast("Any", cute_kernel), "__name__", "cute_kernel"),
         expected_grid_x=expected_grid_x,
     )
-    cache[cache_key] = launcher
-    return launcher
+    # Threads that make the first call of the kernel together share the launcher
+    # that one of them made, and so its one compile.
+    return cache.setdefault(cache_key, launcher)
 
 
 _CUTE_LAUNCHER_IMPORTS: tuple[object, ...] | None = None
@@ -795,10 +805,10 @@ def _cute_current_stream() -> object:
 # ``standalone_launcher._standalone_ensure_cuda_context``, imported on the first
 # launch after torch initializes CUDA: that module loads cutlass and
 # ``cuda.bindings``, which a CPU-only process may not have.
-_STANDALONE_ENSURE_CUDA_CONTEXT: Callable[[], None] | None = None
+_STANDALONE_ENSURE_CUDA_CONTEXT: Callable[[], int] | None = None
 
 
-def _ensure_cuda_context() -> None:
+def _ensure_cuda_context() -> int | None:
     """Make the current device's primary CUDA context current on this thread,
     before every launch (the fast relaunch included).
 
@@ -814,6 +824,7 @@ def _ensure_cuda_context() -> None:
     (``standalone_launcher._standalone_ensure_cuda_context``, one
     ``cuCtxGetCurrent`` call when a context is current, which keeps that
     module Helion-free), imported and run once torch has initialized CUDA.
+    Returns the context that is current, or None before that.
     """
     global _STANDALONE_ENSURE_CUDA_CONTEXT
     check = _STANDALONE_ENSURE_CUDA_CONTEXT
@@ -822,11 +833,11 @@ def _ensure_cuda_context() -> None:
             # No CUDA work in this process yet (a stub launch in a CPU-only
             # test): nothing to make current, and libcuda may not even be
             # installed.
-            return
+            return None
         from .standalone_launcher import _standalone_ensure_cuda_context as check
 
         _STANDALONE_ENSURE_CUDA_CONTEXT = check
-    check()
+    return check()
 
 
 @dataclass(frozen=True)
@@ -1155,7 +1166,6 @@ def _tcgen05_split_k_workspace(
         device=device,
         nbytes=partial_bytes + counter_bytes,
         zero_from=partial_bytes,
-        capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
 
@@ -1179,7 +1189,6 @@ def _tcgen05_merged_sync_workspace(
         device=device,
         nbytes=nbytes,
         zero_from=0,
-        capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
 
@@ -1223,7 +1232,6 @@ def _tcgen05_side_k_stats_workspace(
         device=device,
         nbytes=stats_bytes + flag_bytes,
         zero_from=stats_bytes,
-        capture_id=capture_id,
         limit=_TCGEN05_SPLIT_K_WORKSPACE_CACHE_LIMIT,
     )
 
@@ -1264,7 +1272,6 @@ def _mma_dag_fixup_workspace(
         device=device,
         nbytes=partial_bytes + counter_bytes,
         zero_from=0,
-        capture_id=capture_id,
         limit=_MMA_DAG_FIXUP_WORKSPACE_CACHE_LIMIT,
     )
 
@@ -1298,38 +1305,17 @@ def _tcgen05_grouped_dynamic_tensormap_workspace(
     # A captured graph embeds this raw pointer and can outlive the launch LRU.
     # cute_cuda_graph ties tracked entries to graph lifetime; raw captures stay
     # conservatively retained by this cache because their graph is unobservable.
-    try:
-        cache = cast(
-            "OrderedDict[tuple[object, ...], torch.Tensor]",
-            cast("Any", cute_kernel)._helion_tcgen05_dynamic_tensormap_workspace_cache,
-        )
-    except AttributeError:
-        cache = OrderedDict()
-        cast(
-            "Any", cute_kernel
-        )._helion_tcgen05_dynamic_tensormap_workspace_cache = cache
-    workspace = cache.get(cache_key)
-    if workspace is not None:
-        return workspace
-    workspace = torch.empty(
-        (workspace_rows, tensormap_count, 128 // 8),
-        dtype=torch.int64,
-        device=device,
+    return kept_for_launch(
+        cute_kernel,
+        "_helion_tcgen05_dynamic_tensormap_workspace_cache",
+        cache_key,
+        lambda: torch.empty(
+            (workspace_rows, tensormap_count, 128 // 8),
+            dtype=torch.int64,
+            device=device,
+        ),
+        _TCGEN05_DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT,
     )
-    cache[cache_key] = workspace
-    if capture_id is not None:
-        _track_cute_cuda_graph_cache_entry(
-            cute_kernel,
-            "_helion_tcgen05_dynamic_tensormap_workspace_cache",
-            cache_key,
-            workspace,
-            (workspace,),
-        )
-    else:
-        eager_keys = [key for key in cache if key[-1] is None]
-        while len(eager_keys) > _TCGEN05_DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT:
-            cache.pop(eager_keys.pop(0))
-    return workspace
 
 
 def _tcgen05_grouped_static_layout_arg(
@@ -3949,18 +3935,6 @@ def _append_tcgen05_grouped_static_mutation_guards(
             )
 
 
-def _tcgen05_grouped_static_metadata_cache(
-    cute_kernel: object,
-) -> OrderedDict[tuple[object, ...], _Tcgen05GroupedStaticMetadataCacheEntry] | None:
-    try:
-        return cast(
-            "OrderedDict[tuple[object, ...], _Tcgen05GroupedStaticMetadataCacheEntry]",
-            cast("Any", cute_kernel)._helion_tcgen05_grouped_static_metadata_cache,
-        )
-    except AttributeError:
-        return None
-
-
 def _tcgen05_grouped_static_metadata_cache_entry(
     cute_kernel: object,
     cache_key: tuple[object, ...],
@@ -3968,16 +3942,12 @@ def _tcgen05_grouped_static_metadata_cache_entry(
     n_sizes: torch.Tensor | None,
     k_sizes: torch.Tensor | None = None,
 ) -> _Tcgen05GroupedStaticMetadataCacheEntry | None:
-    cache = _tcgen05_grouped_static_metadata_cache(cute_kernel)
-    if cache is None:
-        return None
+    cache = kernel_cache(cute_kernel, "_helion_tcgen05_grouped_static_metadata_cache")
     cached = cache.get(cache_key)
-    if cached is not None and cached.matches(layout, n_sizes, k_sizes):
-        cache.move_to_end(cache_key)
-        return cached
-    if cached is not None:
-        cache.pop(cache_key, None)
-    return None
+    if cached is None or not cached.matches(layout, n_sizes, k_sizes):
+        return None
+    mark_newest(cache, cache_key)
+    return cached
 
 
 def _build_tcgen05_grouped_static_metadata(
@@ -3998,10 +3968,7 @@ def _build_tcgen05_grouped_static_metadata(
         k_sizes_arg,
         args,
     )
-    cache = _tcgen05_grouped_static_metadata_cache(cute_kernel)
-    if cache is None:
-        cache = OrderedDict()
-        cast("Any", cute_kernel)._helion_tcgen05_grouped_static_metadata_cache = cache
+    cache = kernel_cache(cute_kernel, "_helion_tcgen05_grouped_static_metadata_cache")
     cached = _tcgen05_grouped_static_metadata_cache_entry(
         cute_kernel,
         cache_key,
@@ -4551,9 +4518,8 @@ def _build_tcgen05_grouped_static_metadata(
         result=result,
     )
     cache[cache_key] = entry
-    cache.move_to_end(cache_key)
-    while len(cache) > _TCGEN05_GROUPED_STATIC_METADATA_CACHE_LIMIT:
-        cache.popitem(last=False)
+    mark_newest(cache, cache_key)
+    drop_oldest(cache, _TCGEN05_GROUPED_STATIC_METADATA_CACHE_LIMIT)
     return entry
 
 
@@ -4652,6 +4618,7 @@ def _retain_cute_capture_owned_launch_tensors(
         capture_contexts,
         capture_tensors,
         owned_tensors,
+        cast("int", capture_contexts[0][3]),
     )
 
 
@@ -4691,13 +4658,7 @@ def _build_cached_cute_schema_and_args(
         dynamic_tensormap_contexts=dynamic_tensormap_contexts,
         signature=signature,
     )
-    try:
-        # pyrefly: ignore [missing-attribute]
-        cache = cute_kernel._helion_cute_launch_arg_cache
-    except AttributeError:
-        cache = {}
-        # pyrefly: ignore [missing-attribute]
-        cute_kernel._helion_cute_launch_arg_cache = cache
+    cache = kernel_cache(cute_kernel, "_helion_cute_launch_arg_cache")
     cached = cache.get(cache_key)
     if cached is not None:
         if isinstance(
@@ -4705,14 +4666,14 @@ def _build_cached_cute_schema_and_args(
         ) and _cute_grouped_static_metadata_matches(
             cached.grouped_static_metadata, cute_kernel, args
         ):
-            cache[cache_key] = cache.pop(cache_key)
+            mark_newest(cache, cache_key)
             _retain_cute_capture_owned_launch_tensors(
                 cute_kernel,
                 grouped_launch_contexts=grouped_launch_contexts,
                 owned_tensors=cached.owned_tensors,
             )
             return cached
-        cache.pop(cache_key)
+        cache.pop(cache_key, None)
 
     built = _build_cute_schema_and_args(cute_kernel, args, grid, signature=signature)
     cache[cache_key] = built
@@ -4722,8 +4683,7 @@ def _build_cached_cute_schema_and_args(
             grouped_launch_contexts=grouped_launch_contexts,
             owned_tensors=built.owned_tensors,
         )
-    if len(cache) > _CUTE_LAUNCH_ARG_CACHE_LIMIT:
-        cache.pop(next(iter(cache)))
+    drop_oldest(cache, _CUTE_LAUNCH_ARG_CACHE_LIMIT)
     return built
 
 
@@ -5310,7 +5270,10 @@ def _cute_maybe_build_fastpath(
         signature=signature,
     )
     if state is None:
-        setattr(cute_kernel, _FASTPATH_ATTRIBUTE, False)
+        devices = {arg.device for arg in args if isinstance(arg, torch.Tensor)}
+        if len(devices) <= 1:
+            setattr(cute_kernel, _FASTPATH_ATTRIBUTE, False)
+        # (Else a later launch, with its tensors on one GPU, may have one.)
         return
     setattr(
         cute_kernel,
@@ -5433,8 +5396,10 @@ def _cute_build_fast_relaunch(
         if fact.data_ptr % alignment != 0:
             return None
         tensors.append((fact.index, cast("torch.Tensor", args[fact.index]), alignment))
-    if device_index is None:
-        device_index = torch.cuda.current_device()
+    if device_index is None or device_index != torch.cuda.current_device():
+        # The next launch without a tensor may run on another current device. (And of
+        # tensors on two GPUs the launch runs on the current one.)
+        return None
     try:
         # Resolved after the structural checks: a fresh TVM-FFI compile JITs
         # its C-API twin here, which is wasted on kernels that cannot relaunch.
@@ -5622,6 +5587,8 @@ def _cute_build_fast_relaunch(
             packed_launch=cast(
                 "_CutePackedLaunch | None", _cute_packed_launch(executor, exe_args)
             ),
+            launch_lock=compiled._launch_lock,
+            context=_ensure_cuda_context(),
             # The metadata guards above pin the spans the alias guard
             # computed from this launch's tensors.
             alias_guard=_mma_dag_alias_guard(cute_kernel, args),
@@ -5758,21 +5725,23 @@ def default_cute_launcher(
     *args: object,
     **kwargs: object,
 ) -> object:
-    _ensure_cuda_context()
+    context = _ensure_cuda_context()
     pending = prepare_capture_launch(cute_kernel, args, grid)
     # The relaunch of a kernel launched before, compared as the host code
     # spells the launch (every tensor and scalar argument still guarded).  It
     # is tried here, not in a function of its own: a call that passes the
     # launch's arguments on packs them again, at every launch.
     fastpath = getattr(cute_kernel, _FASTPATH_ATTRIBUTE, None)
+    tried = None
     hit = False
     result = None
-    if fastpath.__class__ is _CuteFastRelaunch:
+    if fastpath.__class__ is _CuteFastRelaunch and fastpath.context == context:
+        tried = fastpath
         hit, result = fastpath.try_launch_raw(args, grid, kwargs)
     if not hit:
         try:
             result = _default_cute_launcher_normalized(
-                cute_kernel, grid, args, kwargs, dict(kwargs), fastpath
+                cute_kernel, grid, args, kwargs, dict(kwargs), tried, context
             )
         except Exception as error:
             # The CuTe DSL traces the kernel here: a use of an unloaded host
@@ -5817,11 +5786,13 @@ def _default_cute_launcher_normalized(
     kwargs: dict[str, object],
     raw_kwargs: dict[str, object],
     tried: object = None,
+    context: int | None = None,
 ) -> object:
     """The launch after the entry's relaunch of ``tried`` (the kernel's
     current fast relaunch state when the entry ran) missed: the current
     state on the normalized launch, the kernel's other states, else the
-    marshalled path."""
+    marshalled path.  ``context`` is the current CUDA context: a state of
+    another one is not tried."""
     block = kwargs.pop("block", (256, 1, 1))
     cute_compile_options = kwargs.pop("cute_compile_options", None)
     if cute_compile_options is not None and not isinstance(cute_compile_options, str):
@@ -5865,7 +5836,7 @@ def _default_cute_launcher_normalized(
             fastpath is not tried
             or fastpath.raw_grid != grid
             or fastpath.raw_kwargs != raw_kwargs
-        ):
+        ) and fastpath.context == context:
             hit, result = fastpath.try_launch(
                 args_tuple, grid_xyz, block_xyz, cute_compile_options
             )
@@ -5886,6 +5857,7 @@ def _default_cute_launcher_normalized(
                         grid_xyz,
                         block_xyz,
                         cute_compile_options,
+                        context,
                     )
                     # (Not once ``drop_relaunch_state`` has dropped the table:
                     # a state of the dropped table stays dropped.)
@@ -5900,6 +5872,20 @@ def _default_cute_launcher_normalized(
                 cute_kernel, grid, raw_kwargs, grid_xyz, block_xyz, cute_compile_options
             )
             return result
+    device = None if context is None else _cute_other_device(args_tuple)
+    if device is not None:
+        # A kernel faults on the memory of another GPU, and so does a launch from the
+        # context of one.
+        with torch.cuda.device(device):
+            return _default_cute_launcher_normalized(
+                cute_kernel,
+                grid,
+                args,
+                dict(raw_kwargs),
+                raw_kwargs,
+                None,
+                _ensure_cuda_context(),
+            )
     # Negative views never reach the compiled wrapper either: the fast path's
     # tensor guard rejected them above (``compile_fastpath_tensor_guard``).
     _cute_refuse_negative_views(args_tuple)

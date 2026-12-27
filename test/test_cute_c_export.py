@@ -10,6 +10,8 @@ launches it without Python.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import dataclasses
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -46,6 +49,7 @@ from helion.experimental.cute_export import CuteKernelLaunch
 from helion.experimental.cute_export import CuteKernelTensor
 import helion.language as hl
 from helion.runtime.cute import _c_export
+from helion.runtime.cute import launcher
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -578,6 +582,36 @@ def test_the_checks_of_an_exported_launch() -> None:
     assert export.m is None and export.ranges == () and export.bounds is None
     with pytest.raises(ValueError, match="fixed shapes"):
         export.range_of(4)
+
+
+def test_a_failed_launch_of_an_export_does_not_read_the_success_of_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In CuTe DSL 4.8.1 the executor of the compiled function has one cell for the CUDA
+    status of all its launches, which it reads after each."""
+    launched = threading.Event()
+    status: list[int] = []
+    codes = iter((1, 0))
+
+    def run(*args: object) -> None:
+        status[:] = [next(codes)]
+        launched.set()
+        threading.Event().wait(0.1)
+        if status[0]:
+            raise RuntimeError(f"CUDA error {status[0]}")
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(launcher, "_ensure_cuda_context", lambda: None)
+    monkeypatch.setattr(launcher, "_cute_current_stream", lambda: None)
+    imports = (None, None, None)
+    monkeypatch.setattr(launcher, "_get_cute_launcher_imports", lambda: imports)
+    launch = _launch(parameters=(), _compiled=run)
+    with ThreadPoolExecutor(1) as thread:
+        failed = thread.submit(launch._run, (), (1, 1, 1), ())
+        assert launched.wait(30)
+        launch._run((), (1, 1, 1), ())
+        with pytest.raises(RuntimeError, match="CUDA error 1"):
+            failed.result(30)
 
 
 @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)

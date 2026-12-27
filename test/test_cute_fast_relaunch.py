@@ -95,6 +95,21 @@ def _cute_kernel(bound: helion.runtime.kernel.BoundKernel) -> object:
 
 @onlyBackends(["cute"])
 class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two CUDA devices")
+    def test_a_launch_runs_on_the_gpu_of_its_tensors(self) -> None:
+        """Also where that is not the current one: a launch from the context of another
+        GPU faults on them. A state is tried in its own context only."""
+        x = torch.arange(1.0, 257.0, device=torch.device(DEVICE.type, 1))
+        for warm in (False, True):
+            add_pair = _make_add_pair()
+            for current in (1, 1, 0, 0, 1) if warm else (0, 0, 1, 0):
+                with (
+                    self.subTest(warm=warm, current=current),
+                    torch.cuda.device(current),
+                ):
+                    torch.testing.assert_close(add_pair(x, x), x + x)
+                    self.assertEqual(torch.cuda.current_device(), current)
+
     def test_fresh_compile_builds_packed_fast_relaunch(self) -> None:
         """A fresh ``cute.compile`` yields a TVM-FFI function; the relaunch
         must still build (through the lazily JIT-ed C-API twin) and launch

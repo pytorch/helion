@@ -382,6 +382,7 @@ def _mock_cuda_driver(monkeypatch: pytest.MonkeyPatch) -> None:
             else original_import(name)
         ),
     )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     # CPU-only torch builds (Metal, XPU, TPU, Pallas interpret) do not define
     # the CUDA stream accessor; create it for the mocked launch either way.
     monkeypatch.setattr(
@@ -390,6 +391,25 @@ def _mock_cuda_driver(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda device: 0xD00,
         raising=False,
     )
+
+
+def test_a_launch_without_a_tensor_has_no_fast_relaunch(
+    fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It runs on the current device, which can be another one the next time."""
+    _mock_cuda_driver(monkeypatch)
+    kernel = SimpleNamespace()
+    launch = launcher._build_cute_schema_and_args(kernel, (2,), (1, 1, 1))
+    fastpath = launcher._cute_build_fast_relaunch(
+        kernel,
+        (2,),
+        (1, 1, 1),
+        (32, 1, 1),
+        None,
+        launch,
+        _compiled(_Executor(False), False),
+    )
+    assert fastpath is None
 
 
 @pytest.mark.parametrize("by_reference", [False, True])
@@ -726,6 +746,7 @@ def test_direct_launch_setup_failure_keeps_run_compiled_program(
     kernel = SimpleNamespace()
     original = _cuda_tensor(0x1000)
     launch = launcher._build_cute_schema_and_args(kernel, (original,), (1, 1, 1))
+    compiled = _compiled(executor, False)
     fastpath = launcher._cute_build_fast_relaunch(
         kernel,
         (original,),
@@ -733,9 +754,11 @@ def test_direct_launch_setup_failure_keeps_run_compiled_program(
         (32, 1, 1),
         None,
         launch,
-        _compiled(executor, False),
+        compiled,
     )
     assert fastpath is not None and fastpath.packed_args is None
+    # The launches of the executor write their status to one cell.
+    assert fastpath.lock is compiled._launch_lock
     assert fastpath.try_launch(
         (_cuda_tensor(0x2000),), (1, 1, 1), (32, 1, 1), None
     ) == (True, 0)

@@ -16900,9 +16900,9 @@ these labelled lines.
 
 ## cute-ptxas-lost-spill
 
-- Area: the CuTe backend with ptxas 13.4.59, which nvidia-cutlass-dsl 4.8.1
-  embeds, at -O2 and -O3 (its default), for a kernel whose values do not fit
-  in its registers. ptxas then saves registers to the stack: `nvdisasm -c`
+- Area: the CuTe backend with ptxas 13.4.59, which nvidia-cutlass-dsl 4.8.1 and
+  4.9.0 embed, at -O2 and -O3 (its default), for a kernel whose values do not
+  fit in its registers. ptxas then saves registers to the stack: `nvdisasm -c`
   marks the instructions `(*"SpillRefill"*)`. Configs come there by many
   threads a CTA, wide vector lanes, `cute_reduction_reloads="register"`, and
   what lowers the register limit (`cute_min_blocks_per_mp`,
@@ -16910,10 +16910,12 @@ these labelled lines.
 - What is wrong: ptxas can overwrite a value that such a kernel still needs.
   The values are then wrong in the same elements in every launch. The PTX is
   right. On a B200 this kernel, on float16 `torch.randn` inputs x [32, 64,
-  256], pos [64, 256], weight [256] and bias [256],
+  256], pos [64, 256], weight [256] and bias [256] and a float16 out [32, 64,
+  256],
 
   ```python
   @helion.kernel(
+      backend="cute",
       static_shapes=True,
       config=helion.Config(
           block_sizes=[16, 32],
@@ -16953,9 +16955,9 @@ these labelled lines.
       LDL.LU R11, [R1]                             // another value, in R11
       FMUL2 R14, R14.F32x2.HI_LO, R10.F32x2.HI_LO  // first read of the pair
 
-  A search does not choose such a config: its accuracy check
-  (`Settings.autotune_accuracy_check`) compares the outputs with the default
-  config's. A config that somebody names is not checked.
+  The accuracy check of a search (`Settings.autotune_accuracy_check`) rejects
+  a config whose wrong values it sees. A config that somebody names is not
+  checked.
 - Since: on `main` when the entry was added (reproduced on d357bab86).
 - Why deferred: the defect is in ptxas, and no option was found that avoids
   it at an acceptable cost. -O0 was right wherever it was tried, but on a
@@ -18678,4 +18680,31 @@ these labelled lines.
   a search: `tcgen05_grouped_d_shift` stores through a descriptor that
   spans memory outside the output (`grouped_d_shift.py`), and only the
   user's overrides may turn it on.
+- Pinned by: none.
+
+## cute-one-architecture-per-process
+
+- Area: CuTe in a process that runs kernels on GPUs of two architectures, such
+  as an H100 and a B200.
+- What is wrong: the DSL reads `CUTE_DSL_ARCH` when `cutlass.cute` is imported,
+  and without it asks for the architecture of device 0. Helion sets the variable
+  for the device of each launch (`_ensure_cute_dsl_arch_env()`), after that
+  import, so it has no effect on the DSL:
+
+      import cutlass.cute
+      os.environ["CUTE_DSL_ARCH"] = "sm_100a"
+      CuTeDSL._get_dsl().envar.arch  # that of device 0
+
+  Every kernel is compiled for device 0, and does not run on the other GPU. (The
+  disk cache keys it by both architectures, so a process that has only the other GPU
+  does not load that one.) Two threads that launch on the two GPUs
+  can also read the value that the other one set, and two such GPUs with as many
+  SMs share one launcher, whose key has no architecture.
+- Since: on `main` when this entry was added. From reading the code and from the
+  lines above: no machine with two architectures was at hand.
+- Why deferred: the DSL has one architecture for a process. Its compile takes a
+  target (`cute.GPUArch`), but refuses to build a module that runs for one that a
+  GPU of `envar.arch` cannot run. So Helion would have to switch the DSL's own
+  setting for each compile, under the compile lock, and keep a launcher for each
+  architecture. Judging that takes a machine with two.
 - Pinned by: none.
