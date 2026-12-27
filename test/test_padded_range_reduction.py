@@ -1237,6 +1237,34 @@ def _scalar_right_product(a, b):
     return (a.unsqueeze(0) * b.float().squeeze()).squeeze(0)
 
 
+def _sum_and_cast_to_bfloat16(a0, a1, b0, b1):
+    return a0 + b0, b0.to(torch.bfloat16) + a1
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_integer_scan_rounds_once_to_bfloat16(tmp_path, monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, y, sums, converted):
+        for t in hl.tile(2, block_size=2):
+            a, b = hl.associative_scan(_sum_and_cast_to_bfloat16, (x[t], y[t]), 0)
+            sums[t] = a
+            converted[t] = b
+        return sums, converted
+
+    # One above a bf16 midpoint. Eager on some PyTorch versions rounds
+    # through fp32. Native Triton performs the conversion in one rounding.
+    x = torch.tensor([0, 33685505], dtype=torch.int32)
+    y = torch.zeros(2, dtype=torch.bfloat16)
+    args = (x, y, torch.empty_like(x), torch.empty_like(y))
+    with cpu_render_target():
+        bound = cpu_bind(scan, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, args, tmp_path / "integer_scan.py", monkeypatch)
+    assert args[-1].tolist() == [0.0, 33816576.0]
+
+
 def _subtract_negative(a, b):
     return a - (-b)
 

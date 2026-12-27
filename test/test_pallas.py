@@ -3912,6 +3912,23 @@ class TestPallas(TestCase):
         torch.testing.assert_close(result, x + offsets[None, :])
         self.assertIn("jnp.arange", code)
 
+    def test_where_rounds_scalar_before_widening(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True, debug_dtype_asserts=False)
+        def select(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x, dtype=torch.float32)
+            for t in hl.tile(x.size(0)):
+                out[t] = torch.where(x[t] < 0, y[0], x[t])
+            return out
+
+        x = torch.arange(-64, 64, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.full((128,), 0.3, device=DEVICE, dtype=torch.float32)
+        _, result = code_and_output(select, (x, y), block_size=128)
+        # TPU eager keeps the scalar in fp32 here. CPU eager rounds
+        # the zero-dimensional tensor to bf16 before widening.
+        host = x.cpu()
+        expected = torch.where(host < 0, y.cpu()[0], host).float()
+        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
     def test_bool_view_expand_where(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)
         def pallas_bool_view_expand_where(x: torch.Tensor) -> torch.Tensor:

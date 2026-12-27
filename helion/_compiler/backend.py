@@ -2289,6 +2289,12 @@ class Backend(abc.ABC):
 
     # -- expression printer: tensors, reductions and casts ---------------------
 
+    def cast_where_arm(
+        self, value: ast.AST, original: torch.dtype, dtype: torch.dtype
+    ) -> ast.AST:
+        """Convert an operand before the backend chooses a selection dtype."""
+        return value if original == dtype else self.cast_ast(value, dtype)
+
     def where_expr(self, mask: str, true_val: str, false_val: str) -> str:
         """Generate a backend-specific conditional select expression."""
         raise exc.BackendUnsupported(self.name, "where")
