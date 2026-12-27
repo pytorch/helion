@@ -148,7 +148,9 @@ def plan_tiling(
         _analyze_indexing_expressions(graph_info, config, local_access_keys)
 
 
-def plan_grid_scalar_indices(graphs: list[GraphInfo], config: Config) -> None:
+def plan_grid_scalar_indices(
+    graphs: list[GraphInfo], config: Config, tile_strategy: TileStrategyDispatch
+) -> None:
     """Find tensor panels selected by scalar metadata indexed by a grid axis.
 
     A source pattern such as ``table[panel_ids[work], :, :]`` can be represented
@@ -166,7 +168,14 @@ def plan_grid_scalar_indices(graphs: list[GraphInfo], config: Config) -> None:
     from ..device_function import DeviceFunction
     from ..device_function import PallasMemorySpace
     from ..device_ir import control_flow_parent_entries
+    from ..host_function import HostFunction
+    from ..tile_strategy import FlattenedTileStrategy
+    from ..variable_origin import GridOrigin
+    from ..variable_origin import TileBeginOrigin
 
+    ir = HostFunction.current().device_ir
+    root_axes = {axis for grid in ir.grid_block_ids for axis in grid}
+    root_axes.difference_update(ir.noncanonical_task_origin_block_ids)
     parent_entries = control_flow_parent_entries(graphs)
     placeholder_to_outer: dict[torch.fx.Node, torch.fx.Node] = {}
     for graph_info in graphs:
@@ -205,6 +214,9 @@ def plan_grid_scalar_indices(graphs: list[GraphInfo], config: Config) -> None:
             or index_node.op != "call_function"
             or index_node.target is not memory_ops.load
             or len(index_node.args) < 2
+            # The launcher's index map reads the raw metadata and
+            # cannot evaluate the predicate of a masked selector.
+            or (len(index_node.args) > 2 and index_node.args[2] is not None)
         ):
             return None
         metadata_node, metadata_subscript = index_node.args[:2]
@@ -226,6 +238,24 @@ def plan_grid_scalar_indices(graphs: list[GraphInfo], config: Config) -> None:
                 and patterns[0].offset != 0
             )
         ):
+            return None
+        # The map indexes its metadata by program number. A tile's
+        # begin can differ by a stride and a start offset.
+        bid = patterns[0].block_id
+        if (
+            bid not in root_axes
+            or DeviceFunction.current().resolved_block_size(bid) != 1
+        ):
+            return None
+        strategy = tile_strategy.block_id_to_strategy.get_any(bid)
+        if isinstance(strategy, FlattenedTileStrategy) and len(strategy.block_ids) > 1:
+            # The launcher would see the combined program number.
+            return None
+        coordinate = metadata_subscript[0]
+        if isinstance(coordinate, torch.fx.Node):
+            coordinate = coordinate.meta.get("val")
+        origin = _maybe_get_symbol_origin(coordinate)
+        if origin is None or type(origin.origin) not in (GridOrigin, TileBeginOrigin):
             return None
         return GridScalarIndex(
             metadata_tensor=metadata,

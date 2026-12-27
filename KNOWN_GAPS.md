@@ -3617,8 +3617,6 @@ these labelled lines.
   tunable, a coordinate of a loop). On the Triton and CuTe backends: such
   an entry outside its dim when the kernel runs, and a literal entry
   outside its dim; and the tile of a loop that begins below 0 as an entry.
-  On Pallas: a 0-d index tensor below 0 as the entry of a rolled scalar
-  load.
 - What is wrong: eager PyTorch counts a negative integer index from the
   end of its dim and raises for one outside `[-size, size)`. Triton's and
   CuTe's code count a symbolic integer in `[-size, 0)` from the end
@@ -3705,17 +3703,11 @@ these labelled lines.
   first dim and in the last; `-1` and `-size`; static and dynamic shapes)
   28 equal eager and 4 are refused (a load with the entry in the first dim
   under dynamic shapes: "Pallas VMEM scalar load requires a static
-  resident extent"). A 0-d index tensor is no integer of the program, and
-  Pallas's rolled scalar load uses its element as it is: with a last dim
-  of 65 elements, which the load pads to 128 lanes, the roll counts a
-  negative element from the end of the 128 lanes, so -1 reads a padding
-  lane (zeros) and -65 reads column 63, for a tensor that the host holds
-  and for an element that the body loads (interpret mode; on origin/main
-  as well), where an int argument of -1 or -65 reads eager's column. That
-  is what `index-tensor-out-of-bounds` lists of an index tensor's
-  elements on Triton and CuTe; its area names this Pallas case and
-  points here. Metal's code is rendered and not run: it has Triton's
-  select.
+  resident extent"). Pallas direct and rolled local
+  scalar loads count valid negative tensor indices from the logical
+  extent before padding. See `index-tensor-out-of-bounds` for offsets
+  outside that range.
+  Metal's rendered code has Triton's select.
 - Since: on `main` when this entry was added.
 - Why deferred: an index outside its dim is `index-tensor-out-of-bounds`'s
   question asked of a scalar: what device code does with an index for
@@ -3727,21 +3719,16 @@ these labelled lines.
   What such a tile addresses (the elements from the end, nothing, or a
   refusal where the begin is known to be negative) is a decision about
   the language, and its code a select in every access through a tile.
-  What a 0-d index tensor below 0 selects on Pallas is
-  `index-tensor-out-of-bounds`'s question itself, asked of one more
-  backend. For a literal, a check when the kernel is compiled is no fix
-  either: a statement that never runs is no error in eager, and a kernel
+  For a literal, a check when the kernel is compiled is no fix either.
+  A statement that never runs is no error in eager, and a kernel
   may hold one (`bounds[1]` of a tensor of one element in a loop that may
   run zero times,
   `test/test_cute_mma_dag_uniform_bounds.py::test_loop_local_bound_without_bounds_proof_is_not_speculated`).
 - Pinned by: `test/test_zero_dim_index_subscripts.py::
   test_a_negative_symbolic_int_index_counts_from_the_end` (the select's
   text, which keeps an index below `-size` as it is; no test runs an index
-  outside its dim), and `test/test_pallas_load_store.py::
-  TestPallasVmemScalarLoad::test_a_zero_dim_index_tensor_keeps_the_roll_alone`
-  (the roll's text for a 0-d index tensor, run at an element inside its
-  dim). The test of `bounds[1]` above binds a kernel with a literal past
-  its dim.
+  outside its dim). The test of `bounds[1]` above binds a kernel with a
+  literal past its dim.
 
 ## load-through-scalars-is-rank-0
 
@@ -9735,14 +9722,13 @@ these labelled lines.
 - Area: Pallas backend, a root `hl.grid` with a begin or a step whose
   index addresses a dim that a BlockSpec tiles: the launcher's BlockSpec
   of the dim (`_index_for_dim` in `helion/runtime/pallas/launcher.py`),
-  the panel that a loaded index selects (its scalar-prefetch selector),
   and the BlockSpecs of the tensors that an inner `emit_pipeline` loop
   stages (`_outer_pid_*` of `_codegen_emit_pipeline` in
   `helion/_compiler/pallas/tracing_ops.py`). Measured under
   `pallas-interpret`; nothing ran on a TPU.
 - What is wrong: a wrong result without an error. Program `p` streams the
-  block `p` of the dim, the last block for a `p` past it, and the panel
-  of the index tensor's element `p`, where the kernel's index is
+  block `p` of the dim, the last block for a `p` past it, where the
+  kernel's index is
   `begin + p * step`, counted from the end below zero.
 
   ```python
@@ -9759,10 +9745,11 @@ these labelled lines.
   writes rows 0 to 2 and leaves rows 3 to 5 NaN. Wrong as well: a grid
   whose programs visit the blocks of its indices in another order where
   the kernel reads the index as a number (`hl.grid(5, -1, -1)` with
-  `out[i, :, :] = x[i, :, :] + i` adds `5 - p` to row `p`), and the panel
-  of a loaded index (`out[:, :] = table[ids[i], :, :]` under
-  `hl.grid(1, 2)` and `unroll`, one program, takes `ids[0]`'s). Right: a
-  grid whose index addresses
+  `out[i, :, :] = x[i, :, :] + i` adds `5 - p` to row `p`). A scalar
+  panel selector now skips prefetch for a shifted or stepped grid.
+  Under `hl.grid(1, 2)` and `unroll`, `table[ids[i], :, :]` uses `ids[1]`
+  (see `test_grid_selector_with_nonzero_start`). Also right: a grid whose
+  index addresses
   no block (a whole ref, an arithmetic subscript such as `out[2 * i]`, a
   tensor that an inner `fori_loop` stages in HBM, whose DMAs take the
   index) and one whose programs visit the blocks of their indices without
@@ -9770,7 +9757,7 @@ these labelled lines.
   -1)` with the plain store).
 - Since: on `main` when this entry was added.
 - Why deferred: the fix gives program `p` the block of its index: for
-  each of the three readers an entry `begin + p * step`, counted from the
+  each of the two readers an entry `begin + p * step`, counted from the
   end below zero, with the begin and the step as host code where they are
   values of the call. A first version of it, measured apart from this
   list, has to get right what it did not: the launcher's cache, keyed
@@ -10419,9 +10406,8 @@ these labelled lines.
 ## index-tensor-out-of-bounds
 
 - Area: compiled kernels, Triton and CuTe backends: a load or a store in a
-  device loop through an index tensor. Pallas backend: a rolled scalar
-  load through a 0-d index tensor below 0, which
-  `negative-symbolic-int-index-not-normalized` measures.
+  device loop through an index tensor. On Pallas, scalar loads, stores and atomics,
+  one-hot gathers and stores, and indirect DMA accesses outside the tensor.
 - What is wrong: compiled code does not consistently bound tensor indices.
   The CuTe scalar exchange for compressed split panels bounds explicit
   scalar coordinates, masked gathers and stores on both sides. An unmasked
@@ -10543,9 +10529,25 @@ these labelled lines.
   nothing, where eager raises. Measured under `pallas-interpret`, which
   has no other lowering, with index tensors of one dim that fill their
   block. An int32 store through an index tensor is refused by name, and
-  an atomic through one raises `NotImplementedError`. A 0-d index
-  tensor is a scalar index, not a gather:
-  `negative-symbolic-int-index-not-normalized`.
+  an atomic through one raises `NotImplementedError`.
+
+  An unmasked local scalar load on Pallas can read data for an index outside
+  `[-size, size)`. For example, with 65 columns, a roll by a scalar
+  tensor holding 128 selects column 0 because the rotate uses a padded
+  width of 128. Eager raises. A valid negative scalar index counts
+  from the last logical column. With an explicit `extra_mask`, local
+  and staged loads check scalar tensor offsets against `[0, size)`
+  and read zero outside it. Symbolic
+  input sizes use the original extent. Local references without a host
+  origin fall back to the reference shape, which can include padding.
+  See `test/test_pallas_load_store.py::TestPallasVmemScalarLoad`.
+
+  Scalar tensor stores, atomics and scalar window addresses in a `fori_loop`
+  count valid negative indices from the end as well. A grid index map
+  that reads scalar metadata counts from the end of the panel axis.
+  Grid selections and scalar DMA window transfers clamp their physical
+  addresses. Unmasked accesses outside `[-size, size)` can still read
+  or write a real panel where eager raises.
 
   Under Pallas's DMA lowering (`pallas_indirect_access_mode="dma"`, on
   a TPU only, and the default for a table too large for the one-hot

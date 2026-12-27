@@ -1343,6 +1343,11 @@ class PallasBackend(Backend):
                 dims_info = device_fn.pallas_pad_info.get(id(arg.fake_value))
                 if dims_info is not None:
                     for dim, blocks in dims_info.items():
+                        size = arg.fake_value.size(dim)
+                        if isinstance(size, int) and size == 0 and not blocks:
+                            # A scalar tensor offset into an empty dim:
+                            # keep a single zero lane for the masked load.
+                            result.append((i, dim, 1, 1))
                         # One entry per distinct block size.  The launcher
                         # pads entries in turn and a pad never shrinks the
                         # dim, so the result covers every loop's last tile.
@@ -2259,7 +2264,7 @@ class PallasBackend(Backend):
 
         from .plan_tiling import plan_grid_scalar_indices
 
-        plan_grid_scalar_indices(graphs, config)
+        plan_grid_scalar_indices(graphs, config, tile_strategy)
 
         from .view_ops import plan_resident_ref_views
 
