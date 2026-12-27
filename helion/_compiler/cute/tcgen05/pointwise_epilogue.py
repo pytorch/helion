@@ -35,6 +35,7 @@ from torch._inductor.virtualized import V
 from .... import exc
 from ....language import _gelu_tanh_approx as _gelu_ops
 from ....language import _tracing_ops
+from ....language import creation_ops
 from ....language import memory_ops
 from ....language import view_ops
 from ....language._gelu_tanh_approx import _gelu_erf
@@ -1343,6 +1344,44 @@ _TRANSPARENT_VIEW_TARGETS = frozenset(
 )
 
 
+def transparent_source(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The value ``node`` hands on unchanged, for a view, a mask or a copy.
+
+    ``scale.reshape([tile_y, 1])`` names the tile's extent in its shape. Only
+    ``scale`` is an operand.
+    """
+    if (
+        node.op == "call_function"
+        and (
+            node.target in _TRANSPARENT_VIEW_TARGETS
+            or node.target is _tracing_ops._mask_to
+            or node.target is _tracing_ops._new_var
+            or _is_transparent_broadcast_subscript(node)
+        )
+        and node.args
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        return node.args[0]
+    return None
+
+
+def is_constant_fill(node: torch.fx.Node) -> bool:
+    """A tensor filled with one Python number, e.g. ``hl.full([], -1.0)``."""
+    if node.target is torch.ops.aten.scalar_tensor.default:
+        return len(node.args) == 1 and isinstance(node.args[0], (int, float, bool))
+    return (
+        node.target
+        in (
+            torch.ops.aten.full.default,
+            torch.ops.aten.full_like.default,
+            creation_ops.full,
+        )
+        and len(node.args) >= 2
+        and isinstance(node.args[1], (int, float, bool))
+        and (node.target is not creation_ops.full or bool(node.args[0] == []))
+    )
+
+
 def _round_materialized_const(value: float | bool, dtype: torch.dtype) -> float | bool:
     """Round a scalar constant materialized into a low-precision tensor
     (``scalar_tensor`` / ``full`` / ``full_like``) to its exact storage dtype."""
@@ -1650,17 +1689,7 @@ def lower_fx_dag_to_tensorssa(
         try:
             tgt = node.target
             node_narrow = narrow_bounded_int64 or (node in narrow_int64_nodes)
-            if (
-                (
-                    tgt in _TRANSPARENT_VIEW_TARGETS
-                    or tgt is _tracing_ops._mask_to
-                    or tgt is _tracing_ops._new_var
-                    or _is_transparent_broadcast_subscript(node)
-                )
-                and node.args
-                and isinstance(node.args[0], torch.fx.Node)
-            ):
-                src = node.args[0]
+            if (src := transparent_source(node)) is not None:
                 src_spec = _visit(src)
                 if src_spec is None:
                     return None
@@ -1718,20 +1747,10 @@ def lower_fx_dag_to_tensorssa(
 
             # Materialized scalar constants (0-D ``scalar_tensor`` or ``full`` /
             # ``full_like`` of any shape with a Python scalar fill value):
-            # round to declared 16-bit/fp8 dtype.
-            if (
-                tgt is torch.ops.aten.scalar_tensor.default
-                and len(node.args) == 1
-                and isinstance(node.args[0], (int, float, bool))
-            ) or (
-                tgt
-                in (
-                    torch.ops.aten.full.default,
-                    torch.ops.aten.full_like.default,
-                )
-                and len(node.args) >= 2
-                and isinstance(node.args[1], (int, float, bool))
-            ):
+            # Round to the declared dtype before widening. For example,
+            # torch.maximum(x, hl.full([], 1.00390625, dtype=torch.bfloat16))
+            # must compare x with 1.0 even if x is FP32.
+            if is_constant_fill(node):
                 val = node.meta.get("val")
                 if not isinstance(val, torch.Tensor):
                     return None

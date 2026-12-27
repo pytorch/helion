@@ -1202,6 +1202,12 @@ def test_row_stats_fission_stage1_prologue_and_tmem_a_hoisted_mn_vecs() -> None:
                 ),
                 None,
             )
+            if m % 128:
+                # A search has too few pairs here and turns this seed into one
+                # CTA of [128, 256, 64]. Its partial tile of 1000 rows cannot
+                # hold the transform, and scalar threads would run the product.
+                assert tmem_seed is None
+                continue
             assert tmem_seed is not None
             tmem_src = bound.to_code(tmem_seed)
             assert "tcgen05_tmem_t_pipe" in tmem_src

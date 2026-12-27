@@ -1518,6 +1518,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         decode_pro = seeds.swapped_decode_prologue_seed_configs(state)
         if decode_pro:
             return Config(**_promoted_values(decode_pro[0]))
+        if state.prologue_active and env.settings.autotune_effort == "none":
+            untuned = seeds.untuned_prologue_config(state)
+            if untuned is not None:
+                return Config(**_promoted_values(untuned))
         if state.prologue_active and state.prologue_raw_mode in (
             "tma_shifted",
             "compact_tma",

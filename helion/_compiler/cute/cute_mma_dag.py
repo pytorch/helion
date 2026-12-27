@@ -1289,6 +1289,58 @@ MMA_DAG_K_STEP = 16
 MMA_DAG_INT8_K_STEP = 32
 
 
+def _rewrites_tile(source: torch.dtype, operand: torch.dtype) -> bool:
+    """Whether a pass can rewrite a staged tile of ``source`` elements into one of
+    ``operand`` elements, e.g. for relu(x) or x.to(operand)."""
+    if operand == torch.float32:
+        # The int32 convert pass writes fp32 packets (``group_sum.to(float32)``).
+        # Bytes widen into 16-bit operands only: natural and transposed fp32
+        # tiles would need a different packet protocol.
+        return source in (*_OPERAND_DTYPES, torch.int32)
+    return source in (*_OPERAND_DTYPES, torch.float32, torch.int8, torch.uint8)
+
+
+def mma_dag_stores(dtypes: Iterable[torch.dtype]) -> bool:
+    """Whether cute_mma_dag stores matrices of these dtypes, e.g. acc.to(bf16)."""
+    return all(dtype in _STORE_DTYPES for dtype in dtypes)
+
+
+def mma_dag_takes_transform(
+    k: int,
+    operand: torch.dtype,
+    loads: Sequence[tuple[torch.dtype, tuple[int, int] | None]],
+    *,
+    masks: bool,
+) -> bool:
+    """Whether cute_mma_dag computes an operand in the loads of a K loop, such as
+    x + pos for two products:
+        for tile_r in hl.tile(256):
+            tmp2 = (in0[tile_y, tile_r] + in1[tile_y, tile_r]).to(torch.bfloat16)
+            acc = torch.addmm(acc, tmp2, in2[tile_r, tile_x])
+            acc1 = torch.addmm(acc1, tmp2, in3[tile_r, tile_x])
+    ``loads`` are the dtypes and the (row, K) strides of what it reads, with None
+    for in0[tmp0, tile_r] of an index tmp0. A plain operand may end in a partial
+    K tile, which its packets fill with zeros. No pass fills a computed one, so
+    K = 1000 leaves the loop to scalar threads. So do ``masks``
+    computed from positions (a pad, x.tril()) or from two matrices (x > y)."""
+    if k % MMA_DAG_K_STEP or masks:
+        return False
+    matrices = []
+    for dtype, strides in loads:
+        if strides is None:
+            return False
+        if 0 in strides:
+            if dtype not in _SIDE_DTYPES:
+                return False
+        elif strides.count(1) != 1:
+            return False
+        else:
+            matrices.append(dtype)
+    if len(matrices) > 1:
+        return all(dtype in _AUX_DTYPES for dtype in (operand, *matrices))
+    return all(_rewrites_tile(dtype, operand) for dtype in matrices)
+
+
 def mma_dag_takes_row(extent: int) -> bool:
     """Whether cute_mma_dag takes a reduction row of ``extent`` elements read
     as one block as it is, such as the K of helion.inductor's stored bmm
@@ -1300,6 +1352,22 @@ def mma_dag_takes_row(extent: int) -> bool:
     contracts dots over tiles loaded from memory (``padded_rows_zero_filled``),
     and declines elsewhere."""
     return extent > 0 and not extent & (extent - 1) and extent % MMA_DAG_K_STEP == 0
+
+
+def operand_block(
+    m: int,
+    n: int,
+    k: int,
+    a: tuple[int, ...],
+    b: tuple[int, ...],
+    itemsize: int,
+) -> tuple[int, int]:
+    """Price full warp fragments over K-major rows, including padded K."""
+    if m % MMA_DAG_MIN_BM or n % MMA_DAG_MIN_BN or a[1] != 1 or b[0] != 1:
+        return 1, 1
+    if not mma_dag_loads_whole_k(k, a, b, itemsize):
+        return 1, 1
+    return MMA_DAG_MIN_BM, MMA_DAG_MIN_BN
 
 
 def mma_dag_loads_whole_k(
@@ -9468,23 +9536,7 @@ class _Matcher:
         # source; the in-place pass rewrites 16-bit packets only).
         if not pointwise and access.dtype != val.dtype:
             raise _NotMine
-        if pointwise and access.dtype not in (
-            *_OPERAND_DTYPES,
-            torch.float32,
-            torch.int8,
-            torch.uint8,
-            torch.int32,
-        ):
-            raise _NotMine
-        # An int32 tile reaches an operand only as fp32 (``group_sum.to(
-        # float32)``: the int32 convert pass writes fp32 packets).
-        if pointwise and access.dtype == torch.int32 and val.dtype != torch.float32:
-            raise _NotMine
-        if pointwise and access.dtype == val.dtype == torch.float32:
-            raise _NotMine
-        # Byte packets widen into 16-bit operands only. Both natural and
-        # transposed fp32 destinations require a different packet protocol.
-        if access.dtype in (torch.int8, torch.uint8) and val.dtype == torch.float32:
+        if pointwise and not _rewrites_tile(access.dtype, val.dtype):
             raise _NotMine
         trans = k_source_pos == rows_pos
         # The int32 convert pass writes the natural, K-contiguous tile only.

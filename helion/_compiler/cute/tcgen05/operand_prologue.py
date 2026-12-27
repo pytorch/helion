@@ -46,14 +46,18 @@ from ...indexing_strategy import exact_tile_block_ids
 from ...inductor_lowering import PointwiseLowering
 from ..memory_ops import tensor_has_specialized_base_alignment
 from ..register_loads import host_load_is_readonly
+from ..tcgen05_constants import TCGEN05_PROLOGUE_GROUP_K_SIZES as _GROUP_K_SIZES
 from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_BARRIER_ID
+from ..tcgen05_constants import supports_unfixed_prologue_k
 from .pointwise_epilogue import LoweredFxDag
 from .pointwise_epilogue import PointwiseInputSpec
 from .pointwise_epilogue import _is_transparent_broadcast_subscript
 from .pointwise_epilogue import emit_fx_dag
+from .pointwise_epilogue import is_constant_fill
 from .pointwise_epilogue import is_tensorssa_dtype
 from .pointwise_epilogue import lower_fx_dag_to_tensorssa
+from .pointwise_epilogue import transparent_source
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -100,7 +104,6 @@ _VEC_DTYPES = frozenset(
         torch.int32,
     }
 )
-_GROUP_K_SIZES = frozenset({64, 128, 256})
 _MAX_SIDE_2D = 2
 
 _DTYPE_STR: dict[torch.dtype, str] = {
@@ -270,6 +273,19 @@ class PrologueVecLeaf:
     row_major_2d: bool
     is_batched: bool
     batch_dim_indices: tuple[int, ...] = ()
+
+    def load_row(self, arg_name: str, row: str) -> str:
+        """Load the entry of output row ``row`` of an unbatched MN vector. A
+        one-element tensor such as ``scale[()]`` holds the entry of every row."""
+        if self.tensor.numel() == 1:
+            load = f"{arg_name}.iterator.load()"
+        elif self.ndim == 2:
+            zero = "cutlass.Int32(0)"
+            index = f"{zero}, {row}" if self.row_major_2d else f"{row}, {zero}"
+            load = f"{arg_name}[({index})]"
+        else:
+            load = f"{arg_name}[{row}]"
+        return f"{dtype_str(self.dtype)}({load})"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1330,6 +1346,19 @@ def _classify_load_leaf(
             k_stride_factor=k_stride_factor,
         )
 
+    # One value for the whole operand, e.g. scale[()].
+    if len(unit_dims) == tensor.ndim and tensor.dtype in _VEC_DTYPES:
+        return PrologueVecLeaf(
+            load_node=load_node,
+            tensor=tensor,
+            tensor_name=tensor_name,
+            dtype=tensor.dtype,
+            axis="mn",
+            ndim=tensor.ndim,
+            row_major_2d=False,
+            is_batched=False,
+        )
+
     # Case 2: Group-K scale/zero-point leaf: 1 MN dim + 1 group-K dim (no batch).
     if (
         len(mn_dims) == 1
@@ -2226,7 +2255,7 @@ def match_operand_prologue(
         fixed_raw = _fixed_block_size_of(env, k_block_id)
         if fixed_raw is not None and fixed_raw not in _GROUP_K_SIZES:
             return None
-        if fixed_raw is None and (k_size < 64 or k_size % 64 != 0):
+        if fixed_raw is None and not supports_unfixed_prologue_k(k_size):
             return None
         owned_inner_rg: set[Node] = set(rg_extra_k)
         cur_rg = operand_node
@@ -2689,24 +2718,19 @@ def match_operand_prologue(
                 return False
             owned_inner.add(n)
             return True
-        if tgt in (
-            torch.ops.aten.scalar_tensor.default,
-            torch.ops.aten.full.default,
-            torch.ops.aten.full_like.default,
-        ):
-            fill_idx = 0 if tgt is torch.ops.aten.scalar_tensor.default else 1
-            if len(n.args) <= fill_idx or not isinstance(
-                n.args[fill_idx], (int, float, bool)
-            ):
-                return False
+        # Ask the lowering below which nodes it passes through or folds.
+        # Inductor writes a row scale as scale[tile_y].reshape([tile_y, 1])
+        # and a clamp as torch.maximum(x, hl.full([], -1.0)).
+        if is_constant_fill(n):
             owned_inner.add(n)
             return True
+        if (source := transparent_source(n)) is not None:
+            owned_inner.add(n)
+            return _collect_inner(source)
 
         # Reject non-pointwise / reduction / side-effect ops cleanly.
         if (
-            tgt not in _TRANSPARENT_WRAPPERS
-            and not _is_transparent_broadcast_subscript(n)
-            and tgt is not torch.ops.aten.where.self
+            tgt is not torch.ops.aten.where.self
             and not isinstance(n.meta.get("lowering"), PointwiseLowering)
             and tgt not in (_gelu_ops._gelu_erf, _gelu_ops._gelu_tanh_approx)
         ):
@@ -2894,7 +2918,7 @@ def match_operand_prologue(
         return None
     if fixed_k_phys is not None and fixed_k_phys not in _GROUP_K_SIZES:
         return None
-    if fixed_k_phys is None and (k_size < 64 or k_size % 64 != 0):
+    if fixed_k_phys is None and not supports_unfixed_prologue_k(k_size):
         return None
 
     return OperandPrologueMatch(
@@ -3509,15 +3533,9 @@ def _emit_mn_vec_preload_and_hoist(
                 else:
                     slots[rem[0]] = row_expr
                 idx_expr = ", ".join(slots)
-            elif mv.ndim == 2:
-                idx_expr = (
-                    f"(cutlass.Int32(0), {row_expr})"
-                    if mv.row_major_2d
-                    else f"({row_expr}, cutlass.Int32(0))"
-                )
+                lines.append(f"{sv} = {mv_dt}({arg_name}[{idx_expr}])")
             else:
-                idx_expr = row_expr
-            lines.append(f"{sv} = {mv_dt}({arg_name}[{idx_expr}])")
+                lines.append(f"{sv} = {mv.load_row(arg_name, row_expr)}")
             slot_names.append(sv)
         mn_vec_slot_vars.append(slot_names)
 

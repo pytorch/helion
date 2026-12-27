@@ -62,7 +62,49 @@ import helion.language as hl
 pytestmark = pytest.mark.cpu_only
 
 
+@helion.kernel(static_shapes=True, backend="cute")
+def _sum_a(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=w.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk] + y[tm, tk], w[tk, tn])
+        out[tm, tn] = acc.to(w.dtype)
+    return out
+
+
+def _untuned(kernel):
+    return helion.kernel(
+        kernel.fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+
+
 class TestCuteTcgen05OperandPrologueCPU(TestCase):
+    @onlyBackends(["cute"])
+    def test_operand_prologue_peer_alignment(self) -> None:
+        x = torch.empty(128, 512, dtype=torch.bfloat16)
+        w = torch.empty(512, 128, dtype=x.dtype)
+        wt = w.T.contiguous()
+        odd = torch.empty(512, 129, dtype=x.dtype)[:, :128]
+        shifted = torch.empty(128, 520, dtype=x.dtype)[:, 1:513]
+        with gb300_target(), forbid_cuda_work():
+            for fn, args, aligned in (
+                (k_gelu_a, (x, odd), False),
+                (k_gelu_a, (x, w), True),
+                (k_b_gelu_nk_inplace, (shifted, wt), False),
+                (k_b_gelu_nk_inplace, (x, wt), True),
+            ):
+                with self.subTest(kernel=fn, aligned=aligned):
+                    bk = cpu_bind(fn, args)
+                    self.assertTrue(bk.config_spec.tcgen05.prologue_active)
+                    code = bk.to_code(bk.config_spec.default_config())
+                    if aligned:
+                        self.assertIn("tcgen05_prologue_ready_mbar", code)
+                    else:
+                        self.assertIn("dot_acc = dot_acc +", code)
+
     @onlyBackends(["cute"])
     def test_side_a_prologues_codegen(self) -> None:
         bf = torch.empty(512, 512, dtype=torch.bfloat16)
@@ -136,6 +178,78 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                     ast.parse(code)
                     for marker in markers:
                         self.assertIn(marker, code)
+
+    @onlyBackends(["cute"])
+    def test_prologue_on_columns_between_powers_of_two(self) -> None:
+        # One CTA converts whole tiles only: 32 or 64 columns for 96 and 192.
+        # A seed of 128 columns left the whole product to scalar threads.
+        for m, n, k, first, default in (
+            (256, 96, 768, [128, 32, 64], [64, 16, 128]),
+            (256, 192, 768, [128, 64, 64], [64, 16, 128]),
+            (1024, 384, 384, [128, 128, 64], [128, 32, 128]),
+            # The pairs of the search are too few for 256 columns.
+            (4096, 192, 768, [128, 64, 64], [256, 64, 128]),
+        ):
+            x = torch.empty(m, k, dtype=torch.bfloat16)
+            w = torch.empty(n, k)
+            for fn, rhs in ((k_weight_cast_nk, w), (k_weight_cast_kn, w.T)):
+                with (
+                    self.subTest(m=m, n=n, k=k, fn=fn),
+                    gb300_target(),
+                    forbid_cuda_work(),
+                ):
+                    bound = cpu_bind(fn, (x, rhs.contiguous()))
+                    seeds = ConfigGeneration(bound.config_spec).seed_flat_config_pairs()
+                    tiles = [seed.config["block_sizes"] for _, seed in seeds]
+                    self.assertEqual(tiles[0], first)
+                    for bm, bn, _ in tiles:
+                        self.assertEqual((m % bm, n % bn), (0, 0))
+                    # Without tuning, narrower tiles fill the device.
+                    untuned = cpu_bind(_untuned(fn), (x, rhs.contiguous()))
+                    start = untuned.config_spec.default_config()
+                    self.assertEqual(start.config["block_sizes"], default)
+                    # Render the seed of one layout and the default of the other.
+                    config = seeds[0][1] if fn is k_weight_cast_nk else start
+                    code = bound.to_code(config)
+                    self.assertIn("cute.gemm(", code)
+                    self.assertNotIn("dot_acc = dot_acc +", code)
+
+    @onlyBackends(["cute"])
+    def test_untuned_prologue_tile_fills_the_device(self) -> None:
+        # The tile with the least waves x (40 + columns that a CTA converts).
+        for fn, m, n, k, tile in (
+            (k_weight_cast_kn, 256, 768, 3072, [128, 16, 128]),
+            (k_weight_cast_kn, 1024, 640, 2560, [256, 64, 128]),
+            (k_weight_cast_kn, 4096, 320, 320, [256, 64, 64]),
+            # A transform of x costs the same for each row.
+            (k_gelu_a, 128, 4096, 1024, [64, 64, 128]),
+        ):
+            x = torch.empty(m, k, dtype=torch.bfloat16)
+            args = (x, torch.empty(k, n))
+            if fn is k_gelu_a:
+                args = (x, torch.empty(n, k, dtype=x.dtype).T)
+            with (
+                self.subTest(m=m, n=n, k=k, fn=fn),
+                gb300_target(),
+                forbid_cuda_work(),
+            ):
+                spec = cpu_bind(_untuned(fn), args).config_spec
+                config = spec.default_config().config
+                self.assertEqual(config["block_sizes"], tile)
+                self.assertEqual(config["tcgen05_prologue_xform_warps"], 8)
+                # A search keeps the default that it had.
+                config = cpu_bind(fn, args).config_spec.default_config().config
+                self.assertNotEqual(config["block_sizes"], tile)
+        # The first pairs of (x + y) @ w stage x + y in TMEM, which takes K tiles
+        # of 64 only. With their pipeline as the template the rule refused the
+        # pair of K tiles of 128 and picked one CTA of [128, 128, 128].
+        x = torch.empty(1024, 1024, dtype=torch.bfloat16)
+        w = torch.empty(4096, 1024, dtype=torch.bfloat16)
+        with gb300_target(), forbid_cuda_work():
+            spec = cpu_bind(_untuned(_sum_a), (x, x.clone(), w.T)).config_spec
+            config = spec.default_config().config
+        self.assertEqual(config["block_sizes"], [256, 256, 128])
+        self.assertEqual(config["tcgen05_cluster_m"], 2)
 
     @onlyBackends(["cute"])
     def test_side_b_prologues_codegen(self) -> None:

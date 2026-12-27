@@ -7,6 +7,21 @@ import dataclasses
 
 import torch
 
+# The longest K that Inductor reads as one block, tmp0 = in0[tile_y, :], where the
+# backend asks for no loop (should_use_persistent_reduction(), no multi_kernel).
+WHOLE_K_MAX = 64
+
+
+@dataclasses.dataclass(frozen=True)
+class OperandTransform:
+    """What the K loop of a dot reads to compute an operand, e.g. x + pos."""
+
+    # The dtypes and the (row, K) strides of the loads. None stands for an
+    # address that is not linear, e.g. x[index[y], r].
+    loads: tuple[tuple[torch.dtype, tuple[int, int] | None], ...]
+    # Does it compute a mask from positions, as a pad, or from two matrices?
+    masks: bool = False
+
 
 @dataclasses.dataclass(frozen=True)
 class MatmulFacts:
@@ -37,9 +52,18 @@ class MatmulFacts:
     capability: tuple[int, int] | None = None
     # The other operand is written directly to aligned intermediate rows.
     aligned_peer: bool = False
+    # Is the transform considered for the dot in A's loads rather than B's?
+    prologue_left: bool = False
+    # The dtypes of the matrices it reads: (dtype,) for relu(x), two for
+    # x + y, and (fp32,) for x.bfloat16() of an fp32 x.
+    prologue_inputs: tuple[torch.dtype, ...] = ()
+    # The operands that a loop of several products computes, e.g. relu(x).
+    transforms: tuple[OperandTransform, ...] = ()
+    # The dtypes in which it stores the products and what it computes from them.
+    output_dtypes: frozenset[torch.dtype] = frozenset()
     # Number of dot updates in each K loop of a proposed fusion.
     products_per_loop: tuple[int, ...] = ()
-    # A read with no matrix stride proof needs per-thread indexing.
+    # The projected transform indexes its input per thread.
     indexed_operand: bool = False
     # The epilogue loads an additional input.
     epilogue_load: bool = False
@@ -75,6 +99,11 @@ class MatmulTile:
     bk: int
     ctas: int
     itemsize: int
+    # One transformed A tile can serve more columns than a plain dot.
+    # Count all CTAs sharing it as a unit. B serves bm rows per tile.
+    a_rows: int
+    a_columns: int
+    a_ctas: int
     rates: MatmulRates | None = None
     # Output tile of one product in the proposed group. This can
     # be a shared-input MMA or one of several serial K loops.
@@ -83,6 +112,8 @@ class MatmulTile:
     # Tiles that a single loop of all products can use on register MMA, from
     # the smallest one up. Their sums fit in registers.
     register_tiles: tuple[tuple[int, int], ...] = ()
+    # Can such a loop also compute the transforms and store the output_dtypes?
+    register_covers: bool = True
     # Only TMA fills this tile, e.g. 8 columns for x @ w with 4. Where threads
     # have to copy w, the dot accumulates scalars.
     tma_columns: bool = False
@@ -98,10 +129,50 @@ class MatmulTile:
     # unsplit grid leaves idle SMs. Each uses an FP32 workspace.
     k_splits: tuple[int, ...] = ()
 
+    # May a transform stay inline, including on the ordinary lowering path?
+    operand_prologue: bool = True
+    scalar_prologue: bool = False
+    # A collective stages both operands per output tile, without CTA sharing.
+    collective_prologue: tuple[int, int] | None = None
+    # The tcgen05 tile that a transform leaves to the dot, where it cannot use
+    # bm x bn, e.g. 64 x 8 for N = 136.
+    narrow_prologue: tuple[int, int] | None = None
+
+    def operand_elements(self, *, left: bool, shared: bool = True) -> float:
+        """Transform work on scalar outputs or on full waves of tiles."""
+        if self.scalar_prologue:
+            return self.batch * self.m * self.n * self.k
+        tile = self
+        if self.collective_prologue is not None:
+            bm, bn = self.collective_prologue
+            tile = dataclasses.replace(self, bm=bm, bn=bn, ctas=1)
+        elif left:
+            tile = dataclasses.replace(
+                self,
+                bm=self.a_rows,
+                bn=self.a_columns if shared else self.bn,
+                ctas=self.a_ctas if shared else self.ctas,
+            )
+        width = tile.bm if left else tile.bn
+        return tile.waves * width * self.k * self.sm_count / tile.ctas
+
+    @property
+    def mma_steps(self) -> int:
+        """MMAs along K. One takes 16 columns of a 16-bit dtype and 8 of TF32."""
+        return -(-self.k * self.itemsize // 32)
+
     @property
     def register_loop(self) -> bool:
         """Do the products of loop_tile run on register MMA?"""
         return self.loop_tile is not None and self.loop_tile in self.register_tiles[:1]
+
+    @property
+    def programs(self) -> int:
+        return self.batch * (-(-self.m // self.bm)) * (-(-self.n // self.bn))
+
+    @property
+    def waves(self) -> int:
+        return -(-self.programs * self.ctas // self.sm_count)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -123,6 +194,8 @@ class MatmulPlan:
     row_alignment: int = 1
     # All supplied strides admit direct tile loads without alignment copies.
     direct_loads: bool = False
+    # The same, or the kernel itself copies a large operand to aligned rows.
+    tile_loads: bool = False
     # Even after materializing the transform, the plain dot must load
     # its other input with per-thread copies.
     scalar_peer: bool = False
@@ -141,6 +214,15 @@ class MatmulPlan:
     # Can pointwise consumers use tile coordinates as values without
     # losing the planned dot implementation?
     epilogue_coordinates: bool = True
+    # How a dot without a tile runs once an operand is transformed, where the
+    # plain dot is faster: "staged" for a warp MMA that waits for its own loads,
+    # "scalar" for an operand held in registers, "loads" and "waits" for the
+    # loops of an exact fp32 dot and of a batch of them.
+    transformed_dot: str | None = None
+    sm_count: int = 0
+    # M and N outputs sharing a transform, including when the
+    # prologue loses the dense tile. Scalar dots share nothing.
+    operand_block: tuple[int, int] = (1, 1)
     tile: MatmulTile | None = None
     # Equivalent multiply-adds on a short grid, including idle SMs.
     # Only reported for padding queries with direct operand loads.
@@ -153,6 +235,27 @@ class MatmulRates:
     bandwidth: float  # bytes/s
     mma: float  # multiply-adds/s
     launch: float = 1.05e-6  # seconds per launch, measured with one-warp kernels
+    # The longer start of a tcgen05 kernel than of a warp MMA, in seconds.
+    pipeline: float = 1.4e-6
+    # A dot whose transformed operand rules out its fast path, measured on
+    # GB300 with K from 26 to 6696. In SM cycles per element of K:
+    #   staged    a warp MMA, where each warp stages both operands and waits
+    #   paired    the same with x[y, r] and s[y, r] of a TF32 x * s side by side
+    #   scalar    one thread per output, which reads and adds one by one
+    #   convert   each conversion in such a loop
+    #   indirect  a load at a loaded index in it, e.g. w[idx[r], x]
+    # In issue slots per multiply-add:
+    #   register  K read whole, relu(x[y, :]) held in registers
+    #   load      an exact fp32 dot without its tiles in shared memory
+    #   hidden    math that costs nothing beside two global loads
+    staged_cycles: int = 31
+    paired_cycles: int = 14
+    scalar_cycles: int = 200
+    convert_cycles: int = 10
+    indirect_cycles: int = 150
+    register_slots: int = 80
+    load_slots: int = 20
+    hidden_slots: int = 15
     # A K loop of several products on register MMA (register_loop_seconds) or
     # on tcgen05 (tcgen05_loop_seconds), fitted on GB300 to 22 loops and 33
     # kernels with K from 64 to 4096. Both start later than a one-warp kernel.
@@ -162,6 +265,10 @@ class MatmulRates:
     load_cycles: int = 40
     mma_cycles: int = 16
     pipeline_cycles: int = 50
+    # Per element of K, one of the matrices that a scalar thread waits for. With
+    # their launch, loops of two products with a common input take 1.4, 2.6, 8.2
+    # and 33.6 us for K = 24, 64, 256 and 1000.
+    thread_cycles: int = 19
     # Bytes/s of the outputs. Two products of 13701 x 1000 elements and K = 32
     # take 28.5 us in one register loop, whose threads store pairs, and 12.6 us
     # in two kernels with TMA stores.

@@ -536,17 +536,8 @@ def build_tmem_a_xform_role_stmts(
                 for mi, (mv_leaf, mv_arg) in enumerate(
                     zip(a_prologue.mn_vecs, mn_vec_arg_names, strict=True)
                 ):
-                    mv_dt_str = _cutlass_dtype_str(mv_leaf.dtype)
-                    if mv_leaf.ndim == 2:
-                        idx_e = (
-                            f"(cutlass.Int32(0), {row_v})"
-                            if mv_leaf.row_major_2d
-                            else f"({row_v}, cutlass.Int32(0))"
-                        )
-                    else:
-                        idx_e = row_v
                     mv_v = df.new_var(f"_ta_mv{mi}_r{r_idx}")
-                    lines_mn.append(f"{mv_v} = {mv_dt_str}({mv_arg}[{idx_e}])")
+                    lines_mn.append(f"{mv_v} = {mv_leaf.load_row(mv_arg, row_v)}")
                     mn_row_inputs[r_idx][mv_leaf.load_node] = mv_v
                 if a_prologue.hoisted_mn_dag is not None:
                     h_outs = emit_fx_dag(
@@ -1012,16 +1003,7 @@ def build_tmem_a_xform_role_stmts(
         for mi, (mv_leaf, mv_arg) in enumerate(
             zip(a_prologue.mn_vecs, mn_vec_arg_names, strict=True)
         ):
-            mv_dt_str = _cutlass_dtype_str(mv_leaf.dtype)
-            if mv_leaf.ndim == 2:
-                idx_expr = (
-                    f"(cutlass.Int32(0), {grow_var})"
-                    if mv_leaf.row_major_2d
-                    else f"({grow_var}, cutlass.Int32(0))"
-                )
-            else:
-                idx_expr = grow_var
-            lines.append(f"{mvec_val_vars[mi]} = {mv_dt_str}({mv_arg}[{idx_expr}])")
+            lines.append(f"{mvec_val_vars[mi]} = {mv_leaf.load_row(mv_arg, grow_var)}")
             mn_inputs[mv_leaf.load_node] = mvec_val_vars[mi]
         if a_prologue.mn_vecs:
             if a_prologue.hoisted_mn_dag is not None:

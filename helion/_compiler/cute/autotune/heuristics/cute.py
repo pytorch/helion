@@ -150,6 +150,7 @@ from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import COLLECTIVE_SEED_TILES
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
@@ -4162,18 +4163,7 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         non_matmul_defaults = {
             block_id: fragments[block_id].default() for block_id in non_matmul_axes
         }
-        for bm, bn, bk in (
-            (64, 32, 64),
-            (64, 64, 64),
-            (32, 32, 64),
-            (32, 32, 32),
-            (128, 32, 64),
-            (64, 32, 32),
-            (128, 64, 128),
-            (64, 64, 128),
-            (32, 64, 32),
-            (32, 64, 64),
-        ):
+        for bm, bn, bk in COLLECTIVE_SEED_TILES:
             if any(bk % factor for _, _, _, factor in axes):
                 continue
             values = {

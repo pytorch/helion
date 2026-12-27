@@ -23,6 +23,7 @@ from ..._utils import next_power_of_2
 from ..._utils import prev_power_of_2
 from ...runtime.cute import arg_signature
 from .. import inductor_matmul
+from ..inductor_matmul import WHOLE_K_MAX
 from ..inductor_matmul import MatmulPlan
 from ..inductor_matmul import MatmulTile
 from . import cp_async_operand
@@ -39,7 +40,6 @@ from .cute_mma_dag import mma_dag_takes_row
 from .dense_aligned_n import dense_aligned_n_sixteen_bit
 from .dense_aligned_n import transposed_pair_tile_orientation
 from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
-from .stage_aligned_operands import STAGING_MIN_ELEMENTS
 from .tcgen05 import dual_b
 from .tcgen05 import epilogue_dag
 from .tcgen05 import pointwise_epilogue
@@ -71,6 +71,7 @@ SMALL_MATRIX_WHOLE_K_MAX = 128
 
 # The modules whose code decides the plan, which rules_key() hashes.
 RULE_MODULES = (
+    arg_signature,
     cp_async_operand,
     cute_mma_dag,
     cute_mma_dag_tcgen05,
@@ -219,6 +220,14 @@ def _dag_tile(m: int, n: int, k: int) -> tuple[int, int] | None:
     return None
 
 
+def dag_covers(facts: MatmulFacts, k: int) -> bool:
+    """Whether the MMA DAG computes the operands of a loop and stores its results."""
+    return cute_mma_dag.mma_dag_stores(facts.output_dtypes) and all(
+        cute_mma_dag.mma_dag_takes_transform(k, facts.dtype, t.loads, masks=t.masks)
+        for t in facts.transforms
+    )
+
+
 def _register_tiles(products: int, *, swap: bool) -> tuple[tuple[int, int], ...]:
     """The tiles of the warp MMA DAG that keep the sums of all products in
     registers, with the 16 rows of its smallest one on N if ``swap``."""
@@ -349,34 +358,47 @@ def _shared_loop_tile(
     return (fragment[1], fragment[0]) if swap else fragment
 
 
-def _tf32_products(facts: MatmulFacts, m: int, n: int, k: int) -> MatmulPlan | None:
-    """Compare standalone tcgen05 with the MMA DAG over the same loads."""
+def _tf32_dag_fits(facts: MatmulFacts, m: int, n: int, k: int) -> bool:
+    """Whether the MMA DAG can load the inputs of a TF32 loop: K-major reads on
+    both sides and whole warp fragments. A transposed activation or indirect row
+    may lose it."""
     warp = cute_mma_dag
-    # Require K-major reads on both sides and whole warp fragments.
-    # A transposed activation or indirect row may lose the MMA DAG.
     if (
-        facts.major != 10
-        or len(facts.products_per_loop) != 1
-        or facts.indexed_operand
-        or facts.shared_rhs is None
+        facts.indexed_operand
         or len(facts.member_strides) != facts.products_per_loop[0]
-        or tcgen05_shape_rejected(m, n, k, facts.dtype, tf32=True)
         or m % warp.MMA_DAG_MIN_BM
         or n % warp.MMA_DAG_MIN_BN
         or k % warp.MMA_DAG_K_STEP
         or not _matrix_stores(facts)
     ):
-        return None
+        return False
     common = facts.b_strides if facts.shared_rhs else facts.a_strides
-    member_k = int(facts.shared_rhs)
-    if (
-        common is None
-        or common[1 - member_k] != 1
-        or common[member_k] < k
-        or any(
-            own[member_k] != 1 or own[1 - member_k] < k for own in facts.member_strides
+    member_k = int(bool(facts.shared_rhs))
+    return (
+        common is not None
+        and common[1 - member_k] == 1
+        and common[member_k] >= k
+        and all(
+            own[member_k] == 1 and own[1 - member_k] >= k
+            for own in facts.member_strides
         )
+    )
+
+
+def _tf32_products(facts: MatmulFacts, m: int, n: int, k: int) -> MatmulPlan | None:
+    """Compare standalone tcgen05 with the MMA DAG over the same loads."""
+    warp = cute_mma_dag
+    if (
+        facts.major != 10
+        or len(facts.products_per_loop) != 1
+        or facts.shared_rhs is None
     ):
+        return None
+    # A loop that computes an operand also gets a plan where only register MMA
+    # or scalar threads take it. The scheduler compares the two.
+    fits = _tf32_dag_fits(facts, m, n, k)
+    rejected = tcgen05_shape_rejected(m, n, k, facts.dtype, tf32=True)
+    if (rejected or not fits) and not facts.transforms:
         return None
     size = facts.dtype.itemsize
 
@@ -444,8 +466,16 @@ def _tf32_products(facts: MatmulFacts, m: int, n: int, k: int) -> MatmulPlan | N
             ctas=1,
             k_splits=splits,
             loop_tile=shared,
+            # A loop that also computes an operand, e.g. x + pos, is priced
+            # like one of BF16 products, on this tile.
+            register_tiles=(shared,) if facts.transforms else (),
+            register_covers=fits and dag_covers(facts, k),
+            scalar_prologue=rejected,
             warp_side=side,
             bk=bk,
+            a_rows=bm,
+            a_columns=bn,
+            a_ctas=1,
         ),
     )
 
@@ -456,6 +486,7 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     plan: dict[str, Any] = {
         "may_transpose": sixteen_bit or facts.tf32,
         "may_rewrite": native,
+        "sm_count": facts.sm_count,
         "row_alignment": tcgen05_constants.TCGEN05_TMA_ROW_ALIGN_BYTES
         // facts.dtype.itemsize
         if native
@@ -464,6 +495,8 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     m, n, k = facts.m, facts.n, facts.k
     if m is None or n is None or k is None:
         return MatmulPlan(**plan)
+    if facts.major == 10 and facts.sm_count > 0:
+        plan["transformed_dot"] = _transformed_dot(facts, m, n, k)
     a, b = facts.a_strides, facts.b_strides
     if (
         facts.rank == 2
@@ -561,6 +594,12 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             else:
                 bn = search_plan.tcgen05_n_cover(n, facts.dtype)
             bk = dense_aligned_n.DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+            # The A transform in a plain 2-D product can span two
+            # N subtiles and share the work across cooperating CTA pairs.
+            # Price the same envelope the search can widen to.
+            ctas = 2 if paired else 1
+            pair = c.prologue_n_pair(m, n, k) if facts.rank == 2 and paired else None
+            a_n, cluster_n = pair or (bn, 1)
             min_side = min(tcgen05_constants.COLLECTIVE_M_SIZES)
             spans = (1, 1)
             if not direct:
@@ -572,6 +611,63 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                     return max(1, min(sector, *strides[-2:])) if strides else 1
 
                 spans = (span(a), span(b))
+            # A thread-indexed operand loses the dense TMA tile but
+            # can still share the inputs of a warp MMA instruction.
+            if facts.indexed_operand:
+                plan["operand_block"] = (
+                    cute_mma_dag.MMA_DAG_MIN_BM,
+                    cute_mma_dag.MMA_DAG_MIN_BN,
+                )
+            prologue_k = c.supports_unfixed_prologue_k(k)
+            clipped = False
+            narrow = None
+            if facts.indexed_operand:
+                # w[idx[r], x] in a plain matrix keeps the warp fragments
+                # of operand_block above. With another tensor in the epilogue,
+                # e.g. residual[y, x] + acc, they need whole rows.
+                row_tail = m % c.TCGEN05_ONE_CTA_MIN_BLOCK_M != 0
+                clipped = facts.epilogue_load and row_tail
+                if facts.rank == 2:
+                    # A single fragment of 16 rows or columns has none to share
+                    # the rows with. Every output then loads w[idx[r], x] itself.
+                    covered = min(m, n) > cute_mma_dag.MMA_DAG_MIN_BM
+                    if not covered:
+                        plan["operand_block"] = (1, 1)
+                else:
+                    covered = not row_tail and (
+                        not prologue_k or n % tcgen05_min_n(facts.dtype) == 0
+                    )
+            else:
+                covered = search_plan.prologue_covers(
+                    m,
+                    n,
+                    k,
+                    facts.dtype,
+                    batch=(facts.batch or 1) if facts.rank == 3 else None,
+                    left=facts.prologue_left,
+                    inputs=facts.prologue_inputs,
+                    residual=facts.epilogue_load,
+                    num_sms=facts.sm_count,
+                    b_by_n=b is None or b[-2] == 1,
+                )
+                if prologue_k and not covered:
+                    narrow = c.narrow_prologue_tile(m, n)
+            # Without tcgen05 tiles, the ordinary lowering can still stage
+            # a masked K tail for a warp MMA, e.g.
+            #     b_smem[i] = cute.math.tanh(b[r, x])
+            #     cute.gemm(collective_mma, acc, a, b_smem, acc)
+            # Charge the smallest collective seed within the block bounds.
+            collective = None
+            if not covered and not prologue_k:
+                rows, cols, depth = map(next_power_of_2, (m, n, k))
+                collective = min(
+                    (
+                        (y, x)
+                        for y, x, r in c.COLLECTIVE_SEED_TILES
+                        if y <= rows and x <= cols and r <= depth
+                    ),
+                    default=None,
+                )
             loop_tile = None
             register_tiles: tuple[tuple[int, int], ...] = ()
             if (
@@ -604,12 +700,13 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 bm,
                 bn,
                 bk,
-                2 if paired else 1,
+                ctas,
                 facts.dtype.itemsize,
                 loop_tile=loop_tile,
                 register_tiles=register_tiles,
                 # 5 to 7 columns round up to that tile in any case.
                 tma_columns=small_n and n <= 4,
+                register_covers=dag_covers(facts, k),
                 threads_store=any(
                     max(row, column) * size % c.TCGEN05_TMA_ROW_ALIGN_BYTES
                     for dest in facts.output_strides
@@ -617,6 +714,22 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 ),
                 warp_side=min_side,
                 input_spans=spans,
+                # A narrow A transform can run on the N side of a
+                # swapped dot, reading a[tile_y, tile_r] only across
+                # its covering tile. The plain dot keeps its own bm.
+                a_rows=min(bm, search_plan.tcgen05_n_cover(m, facts.dtype)),
+                a_columns=a_n * cluster_n,
+                a_ctas=ctas * cluster_n,
+                # When the pointwise matcher cannot own K (e.g. an odd
+                # tail), the ordinary kernel still owns both loads.
+                operand_prologue=direct or not prologue_k,
+                collective_prologue=collective,
+                narrow_prologue=narrow,
+                # No tcgen05 tile and no masked K tail fits. The product then
+                # runs on scalar updates.
+                scalar_prologue=collective is None
+                and narrow is None
+                and (clipped or not covered),
             )
         # Asked without the batch: however many small matrices a batch holds,
         # the stored product runs them.
@@ -628,6 +741,8 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             and mma_dag_takes_row(k)
         )
     if facts.rank == 3:
+        if plan.get("direct_loads") is False:
+            plan["scalar_peer"] = _scalar_peer(facts, m, n, k)
         if native and a is not None and b is not None and facts.batch is not None:
             a0, a1, a2 = a
             b0, b1, b2 = b
@@ -666,6 +781,23 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 )
             )
         return MatmulPlan(**plan)
+    if "tile" not in plan and facts.major == 10:
+        # A collective stages the scalar recipe into shared memory, e.g.
+        #     if m < M and r < K:
+        #         packet[lane] = cvt_f32_tf32(x[r, m] * y[m, r])
+        #     cute.gemm(collective_mma, acc, a, b, acc)
+        # It can mask partial tiles and mix row and column loads. No
+        # common input pitch or TMA alignment is needed for this path.
+        # Charge only the reuse within one instruction, as for the DAG.
+        if facts.tf32 and min(m, n, k) >= min(tcgen05_constants.COLLECTIVE_M_SIZES):
+            plan["operand_block"] = (
+                cute_mma_dag.MMA_DAG_MIN_BM,
+                cute_mma_dag.MMA_DAG_MIN_BN,
+            )
+        elif a is not None and b is not None and (sixteen_bit or facts.tf32):
+            plan["operand_block"] = cute_mma_dag.operand_block(
+                m, n, k, a, b, facts.dtype.itemsize
+            )
     if a is not None and b is not None:
         plan["transpose"] = _transposes(facts, m, n, k, (a[0], a[1]), (b[0], b[1]))
         if native:
@@ -739,16 +871,72 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         and plan["stage"] == (None, None)
     ):
         plan["scalar_peer"] = _scalar_peer(facts, m, n, k)
+    if facts.rank == 2 and native:
+        plan["tile_loads"] = _tile_loads(facts, m, n, k)
     return MatmulPlan(**plan)
+
+
+def _transformed_dot(facts: MatmulFacts, m: int, n: int, k: int) -> str | None:
+    """How an fp32 dot runs once an operand is transformed in its K loop, where
+    the plain dot is faster."""
+    if facts.dtype != torch.float32:
+        return None
+    if not facts.tf32:
+        # With a loop over K, the plain dot stages both tiles in shared
+        # memory (simt_gemm). With relu(in0[tile_y, tile_r]) each output
+        # has a K loop of its own, which loads both operands from global
+        # memory. The outputs of a batch always do. A vector reads the
+        # matrix once in either loop.
+        if k <= WHOLE_K_MAX or min(m, n) == 1:
+            return None
+        return "loads" if facts.rank == 2 else "waits"
+    if min(m, n) < cute_mma_dag.MMA_DAG_MIN_BN:
+        return None
+    if k <= WHOLE_K_MAX:
+        # The plain dot loads both rows into shared memory for a warp
+        # MMA, with zeros after a K of 4 or 12. A transform keeps its row
+        # in registers, leaving
+        #     torch.mm(torch.relu(in0[tile_y, :]), in1[:, tile_x])
+        #     torch.mm(in0[tile_y, :] * in1[tile_y, :], in2[:, tile_x])
+        # to scalar FMAs.
+        return "scalar"
+    if facts.rank != 2:
+        return None
+    # With a loop over K, a warp MMA can stage relu(in0[tile_y, tile_r]).
+    # The tcgen05 pipeline loads aligned rows, or a copy of a large operand
+    # (stage_aligned_operands), and it cannot load aligned columns of A.
+    a = facts.a_strides
+    if a is None or tcgen05_shape_rejected(m, n, k, facts.dtype):
+        return None
+    if a[1] != 1 and _tma_aligned_rows(facts, a):
+        return None
+    return "staged" if _tile_loads(facts, m, n, k) else None
+
+
+def _tma_aligned_rows(facts: MatmulFacts, strides: tuple[int, ...]) -> bool:
+    return search_plan._tma_strides_aligned(
+        (strides[0], strides[1]), facts.dtype.itemsize
+    )
+
+
+def _tile_loads(facts: MatmulFacts, m: int, n: int, k: int) -> bool:
+    """Can a tcgen05 kernel load the given operands of a plain dot through TMA, from
+    an aligned copy where they are large (stage_aligned_operands)?"""
+    return all(
+        _tma_aligned_rows(facts, strides)
+        or (0 not in strides and stage_aligned_operands.stages_by_default(rows * k))
+        for strides, rows in ((facts.a_strides, m), (facts.b_strides, n))
+        if strides is not None
+    )
 
 
 def _scalar_peer(facts: MatmulFacts, m: int, n: int, k: int) -> bool:
     """Would a plain dot still need thread loads for the known peer?"""
     a, b = facts.a_strides, facts.b_strides
     if a is not None and b is None:
-        sizes, strides = (m, k), a
+        sizes, strides = (m, k), a[-2:]
     elif b is not None and a is None:
-        sizes, strides = (k, n), b
+        sizes, strides = (k, n), b[-2:]
     else:
         return False
     # A plain dot can use shifted TMA on aligned rows, e.g.
@@ -757,7 +945,9 @@ def _scalar_peer(facts: MatmulFacts, m: int, n: int, k: int) -> bool:
         (strides[0], strides[1]), facts.dtype.itemsize
     ):
         return False
-    return 0 in strides or sizes[0] * sizes[1] < STAGING_MIN_ELEMENTS
+    return 0 in strides or not stage_aligned_operands.stages_by_default(
+        sizes[0] * sizes[1]
+    )
 
 
 def _transposes(
@@ -807,7 +997,11 @@ def _transposes(
 
 def _aligned(facts: MatmulFacts, row_stride: int, offset: int | None) -> bool:
     itemsize = facts.dtype.itemsize
-    return (row_stride * itemsize) % 16 == 0 and ((offset or 0) * itemsize) % 16 == 0
+    align = tcgen05_constants.TCGEN05_TMA_ROW_ALIGN_BYTES
+    return (
+        search_plan._tma_strides_aligned((row_stride, 1), itemsize)
+        and ((offset or 0) * itemsize) % align == 0
+    )
 
 
 def _staged_row_stride(
@@ -827,7 +1021,10 @@ def _staged_row_stride(
         strides is None
         or strides[k_dim] != 1
         or strides[1 - k_dim] == 0
-        or (numel < STAGING_MIN_ELEMENTS and not facts.aligned_peer)
+        or (
+            not stage_aligned_operands.stages_by_default(numel)
+            and not facts.aligned_peer
+        )
         or _aligned(facts, strides[1 - k_dim], offset)
     ):
         return None

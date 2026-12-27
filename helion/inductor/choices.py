@@ -33,9 +33,11 @@ from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
+from torch._inductor.ir import View
 from torch._inductor.ir import get_align_for_dtype
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.ops_handler import MockHandler
+from torch._inductor.ops_handler import OpCounterCSE
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -61,10 +63,12 @@ from torch.utils._sympy.functions import ModularIndexing
 from .._compiler.backend import Backend
 from .._compiler.backend_registry import get_backend
 from .._compiler.inductor_lowering_extra import host_number_read_in
+from .._compiler.inductor_matmul import WHOLE_K_MAX
 from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from .._compiler.inductor_matmul import MatmulRates
 from .._compiler.inductor_matmul import MatmulTile
+from .._compiler.inductor_matmul import OperandTransform
 from .._compiler.inductor_matmul import matmul_rates
 from .._compiler.metal._constants import MAX_THREADS_PER_THREADGROUP
 from . import config
@@ -473,14 +477,9 @@ def matmul_tile(
     device: torch.device,
     *,
     batch: int = 1,
+    **layout: Any,  # noqa: ANN401
 ) -> MatmulTile | None:
-    backend = _backend()
-    if backend is None or device.type != "cuda":
-        return None
-    facts = _facts(
-        dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k
-    )
-    return backend.inductor_matmul_plan(facts).tile
+    return _matmul_plan(m, n, k, dtype, device, batch=batch, **layout).tile
 
 
 def epilogue_dtypes(nodes: Sequence[SchedulerNode]) -> frozenset[torch.dtype]:
@@ -554,8 +553,12 @@ def scalar_ops(body: LoopBody) -> set[str]:
     return found
 
 
-def unsupported_side_output(nodes: Sequence[BaseSchedulerNode]) -> bool:
-    """Check independent stores that survive fusion into the dot's tile."""
+def split_matmul_stores(
+    nodes: Sequence[BaseSchedulerNode],
+    producer: BaseSchedulerNode,
+    reader: BaseSchedulerNode,
+) -> bool:
+    """Check support and price the pointwise stores surviving dot fusion."""
     dots = [
         n
         for n in nodes
@@ -568,18 +571,21 @@ def unsupported_side_output(nodes: Sequence[BaseSchedulerNode]) -> bool:
     products = OrderedSet(n.get_name() for n in dots)
     names = OrderedSet(n.get_name() for n in nodes)
     numel = dots[0].group[1][0]
+    stores = []
     for n in nodes:
         if (
             not isinstance(n, SchedulerNode)
             or not isinstance(n.node, ComputedBuffer)
             or n.group[1] != (numel, 1)
             or n.is_reduction()
-            or products & n.ancestors
             or all(
                 n.scheduler.can_buffer_be_removed_through_fusion(name, names)
                 for name in n.get_buffer_names()
             )
         ):
+            continue
+        stores.append(n)
+        if products & n.ancestors:
             continue
         # For v = x + b followed by return v.relu(), v + a @ w,
         # relu may only read v. After fusion it also needs b[tile_x].
@@ -611,7 +617,88 @@ def unsupported_side_output(nodes: Sequence[BaseSchedulerNode]) -> bool:
             scalar_ops=frozenset().union(*(scalar_ops(sn._body) for sn in chain)),
         ):
             return True
-    return False
+    # Compare materializing one product with adding independent pointwise
+    # stores. Reductions and stores feeding one another have different loops.
+    return (
+        producer is dots[0]
+        and isinstance(reader, FusedSchedulerNode)
+        and len(stores) + 1 == len(nodes)
+        and not any((names - products) & n.ancestors for n in stores)
+        and isinstance(numel, (int, sympy.Integer))
+        and split_repeated_epilogue(dots[0], stores, int(numel))
+    )
+
+
+class _StoreOps(OpCounterCSE):
+    """Name common subexpressions across the stores, once per store."""
+
+    def __init__(self) -> None:
+        super().__init__(MockHandler())
+        self.work: dict[str, int] = {}
+
+    def _default(
+        self, name: str, args: tuple[object, ...], kwargs: dict[str, object]
+    ) -> object:
+        value = super()._default(name, args, kwargs)
+        if isinstance(value, str):
+            self.work[value] = _OPERAND_INSTRUCTIONS.get(name, 1)
+        return value
+
+
+def split_repeated_epilogue(
+    dot: SchedulerNode, stores: Sequence[SchedulerNode], numel: int
+) -> bool:
+    """Does reusing work across the outputs pay for storing the dot?"""
+    product = dot.node
+    assert isinstance(product, ComputedBuffer) and isinstance(product.data, Reduction)
+    seen_reads: set[MemoryDep] = set()
+    seen_ops: set[str] = set()
+    ops = _StoreOps()
+    read_bytes = instructions = 0
+    for store in stores:
+        body = store._body
+        if body.subblocks or body.var_ranges != stores[0]._body.var_ranges:
+            return False
+        # pow(0) can leave a dead sin(load(...)) in the body. Replaying
+        # it would charge both a load and a sine that codegen drops.
+        if any(
+            not op.users and op.op != "output" and op.target != "store"
+            for op in body.root_block.graph.nodes
+        ):
+            return False
+        # The bandwidth estimate assumes the split loop can flatten to
+        # in0[tile_x]. Gaps between rows, e.g. x[:, :n] from [m, 2*n],
+        # can leave in0[tile_y, tile_x] with strided reads across lanes.
+        write = next(iter(store.read_writes.writes), None)
+        if not isinstance(write, MemoryDep) or not write.normalize().is_contiguous():
+            return False
+        for dep in store.read_writes.reads:
+            if not isinstance(dep, MemoryDep) or dep.index != write.index:
+                return False
+            if dep.name != product.get_name():
+                if dep in seen_reads:
+                    read_bytes += V.graph.get_dtype(dep.name).itemsize
+                seen_reads.add(dep)
+        # For f(g) * acc and f(g) * dy the separate subtile loops each
+        # evaluate f. Count common indexed expressions once per store.
+        ops.work.clear()
+        with V.set_ops_handler(ops):
+            body(body.iter_vars, allow_same_symbol_in_index=True)
+        instructions += sum(cost for v, cost in ops.work.items() if v in seen_ops)
+        seen_ops.update(ops.work)
+    if not (read_bytes or instructions) or not any(
+        plan.tile is not None for plan in _dot_plans([dot])
+    ):
+        return False
+    rates = matmul_rates(product.data.src_dtype, product.get_device_or_error())
+    if rates is None:
+        return False
+    return not inline_repeated_work(
+        rates,
+        once=numel,
+        itemsize=product.get_dtype().itemsize,
+        extra=numel * (read_bytes / rates.bandwidth + instructions / rates.scalar),
+    )
 
 
 def _product_epilogue(
@@ -797,6 +884,142 @@ def _product_cast_sources(
         and isinstance(read, MemoryDep)
         and write.index == read.index
     }
+
+
+def computed_operands(
+    parts: Sequence[BaseSchedulerNode], prologue: tuple[int, int]
+) -> tuple[OperandTransform, ...]:
+    """The operands that the K loops of a group compute, e.g. relu(x). Their loops
+    are those of the dot, [M, N, K]."""
+    found = []
+    for node in (node for part in parts for node in part.get_nodes()):
+        if (
+            not isinstance(node, SchedulerNode)
+            or node.group[1] != prologue
+            or node.is_reduction()
+        ):
+            continue
+        body = cast("LoopBody", node._body)
+        for write in node.read_writes.writes:
+            (store,) = body_indices(node, write.name, stores=True)
+            axes = [v for v in body.iter_vars if store.has(v)]
+            if len(axes) == 2:
+                found.append(operand_transform(body, axes))
+    return tuple(found)
+
+
+def one_loop_tile(
+    dots: list[SchedulerNode], parts: Sequence[BaseSchedulerNode]
+) -> MatmulTile | None:
+    """The plan of one K loop for these products, with the operands that ``parts``
+    compute and the dtypes that they store."""
+    first = dots[0].node
+    assert isinstance(first, ComputedBuffer) and isinstance(first.data, Reduction)
+    dtype = first.data.src_dtype
+    (k,) = map(int, first.get_reduction_size())
+    *_, m, n = map(int, first.get_size())
+    prologue = m * n * k, 1
+    return _matmul_plan(
+        m,
+        n,
+        k,
+        dtype,
+        first.get_device_or_error(),
+        products_per_loop=(len(dots),),
+        shared_rhs=False,
+        a_strides=(k, 1),
+        b_strides=(1, k),
+        member_strides=((1, k),) * len(dots),
+        output_strides=(((n, 1, dtype.itemsize),),) * len(dots),
+        transforms=computed_operands(parts, prologue),
+        output_dtypes=frozenset(
+            node.node.get_dtype()
+            for part in parts
+            for node in part.get_nodes()
+            if isinstance(node.node, ComputedBuffer) and node.group[1] != prologue
+        ),
+    ).tile
+
+
+def group_loop_seconds(
+    tile: MatmulTile,
+    rates: MatmulRates,
+    dots: list[SchedulerNode],
+    group: BaseSchedulerNode,
+) -> float:
+    """Time of the K loop of a group of products, without its launch."""
+    count, inputs, parts = len(dots), _product_inputs(dots), group.get_nodes()
+    if count == 1 and not tile.scalar_prologue:
+        # Without a search, a product that computes its operand keeps its
+        # default. In 16 bits that is mostly tcgen05 if K has whole tiles, 64
+        # divides N, and 64 divides M or M is at most 32. Otherwise it is scalar
+        # threads.
+        whole_k = tile.itemsize == 2 and tile.collective_prologue is None
+        whole = whole_k and tile.n % 64 == 0 and (tile.m % 64 == 0 or tile.m <= 32)
+        searched = config.autotune_effort != "none"
+        prologue = tile.m * tile.n * tile.k, 1
+        if searched or whole or not computed_operands(parts, prologue):
+            return tcgen05_loop_seconds(tile, rates, 1)
+        return thread_loop_seconds(tile, rates, inputs)
+    own = one_loop_tile(dots, parts)
+    if own is None or not own.register_covers:
+        return thread_loop_seconds(tile, rates, inputs)
+    return register_loop_seconds(own, rates, count, inputs)[0]
+
+
+def leaves_register_mma(operand: BaseSchedulerNode, group: BaseSchedulerNode) -> bool:
+    """Is it better to store tanh(y) than to compute it in the loop of several
+    products that share register MMA, e.g. x @ w.T and tanh(y) @ w.T under TF32?
+    Scalar threads would then run them all."""
+    dots = [node for node in group.get_nodes() if is_native_matmul(node)]
+    if len(dots) < 2 or not projected_operand(operand):
+        return False
+    first = dots[0].node
+    assert isinstance(first, ComputedBuffer) and isinstance(first.data, Reduction)
+    if len(first.get_size()) != 2:
+        return False
+    rates = matmul_rates(first.data.src_dtype, first.get_device_or_error())
+    plain = one_loop_tile(dots, group.get_nodes())
+    wide = one_loop_tile(dots, [operand, *group.get_nodes()])
+    if (
+        rates is None
+        or plain is None
+        or wide is None
+        or wide.loop_tile is None
+        or not plain.register_covers
+        or wide.register_covers
+    ):
+        return False
+    inputs = _product_inputs(dots)
+    stored, _ = register_loop_seconds(plain, rates, len(dots), inputs)
+    elements = sum(
+        math.prod(map(int, out.node.get_size())) for out in operand.get_outputs()
+    )
+    stored += round_trip_seconds(rates, elements * wide.itemsize)
+    return thread_loop_seconds(wide, rates, inputs) > stored
+
+
+def widens_shared_product(
+    product: BaseSchedulerNode, reader: BaseSchedulerNode
+) -> bool:
+    """x @ w.T and (x @ v.T).double() can share a loop on register MMA, which
+    stores no FP64. The conversion then takes a kernel of its own."""
+    dots = [node for node in product.get_nodes() if is_native_matmul(node)]
+    if not dots or not any(
+        node.node.get_dtype() == torch.float64
+        for node in reader.get_nodes()
+        if isinstance(node.node, ComputedBuffer)
+    ):
+        return False
+    reads = {dep.name for dot in dots for dep in dot.read_writes.reads}
+    return any(
+        is_native_matmul(node)
+        and node not in dots
+        and node.group == dots[0].group
+        and not reads.isdisjoint(dep.name for dep in node.read_writes.reads)
+        for group in dots[0].scheduler.nodes
+        for node in group.get_nodes()
+    )
 
 
 def split_products(left: BaseSchedulerNode, right: BaseSchedulerNode) -> bool:
@@ -994,6 +1217,20 @@ def split_products(left: BaseSchedulerNode, right: BaseSchedulerNode) -> bool:
         )
     )
     rates = matmul_rates(dtype, device)
+    if batches == 1 and rates is not None:
+        wide = one_loop_tile(dots, nodes)
+        if wide is not None and wide.loop_tile is not None and not wide.register_covers:
+            # A loop of several products computes tanh(x) in its loads only on
+            # register MMA. That rewrites no TF32 tile and no partial tile of
+            # K = 1000, and stores no FP64. Scalar threads would run
+            #     acc = torch.addmm(acc, torch.tanh(tmp0), tmp3)
+            #     acc1 = torch.addmm(acc1, torch.abs(tmp0), tmp4)
+            # where a product of its own takes tcgen05.
+            across = crosses_boundary([_product_epilogue(dot, dots)[0] for dot in dots])
+            apart = rates.split_seconds(m * n * dtype.itemsize if across else 0)
+            for members, part in ((lhs, left), (rhs, right)):
+                apart += group_loop_seconds(wide, rates, members, part)
+            return thread_loop_seconds(wide, rates, _product_inputs(dots)) > apart
     serial = bool(joint.scalar_issues and shared is None and len(counts) > 1)
 
     def matrix_inputs(dot: SchedulerNode, *, copied: bool = False) -> bool:
@@ -1056,7 +1293,13 @@ def split_products(left: BaseSchedulerNode, right: BaseSchedulerNode) -> bool:
                 (1,), **{"b_strides" if shared_rhs else "a_strides": common_stride}
             )
             saved = len(dots) * batches * m * n * k / rates.scalar
-            if peer.scalar_peer and saved <= rates.split_seconds(
+            if not peer.scalar_peer:
+                # TMA can load the other operand of a dot alone. The threads
+                # of one loop load both, which still takes less than a launch
+                # for few outputs: 2.2 us for x @ w + x @ v with 4 x 1000
+                # outputs and K = 203, and 7.0 us in two kernels.
+                saved *= rates.load_slots
+            if saved <= rates.split_seconds(
                 batches * m * n * dtype.itemsize if spill else 0
             ):
                 return False
@@ -1131,7 +1374,7 @@ def split_products(left: BaseSchedulerNode, right: BaseSchedulerNode) -> bool:
                 # Q and K read y = x + pos. tcgen05 needs y in memory, and
                 # fuse_repeated_operand() weighs the same two times.
                 once = (n if shared_rhs else m) * k
-                stored += rates.split_seconds(once * dtype.itemsize)
+                stored += round_trip_seconds(rates, once * dtype.itemsize)
             return min(together, stored)
 
         spill = crosses_boundary([_product_epilogue(dot, dots)[0] for dot in dots])
@@ -1200,8 +1443,9 @@ def register_loop_seconds(
                 acc = torch.addmm(acc, tmp0, tmp1)
                 acc1 = torch.addmm(acc1, tmp0, tmp2)
 
-    For every 16 columns of K, a warp waits for its loads and then issues the
-    16 x 8 MMAs of its part of each sum. Its threads store the sums at the end.
+    For every 16 columns of K (8 under TF32), a warp waits for its loads and then
+    issues the 16 x 8 MMAs of its part of each sum. Its threads store the sums at
+    the end.
     A wide tile reads less and leaves SMs idle. Take the fastest one, as the
     search does.
     """
@@ -1216,20 +1460,50 @@ def register_loop_seconds(
         cycles = rates.load_cycles + rates.mma_cycles * products * fragments
         reads = lefts * tile.m * columns + rights * tile.n * rows
         return max(
-            rates.cycles(waves * -(-tile.k // 16) * cycles, tile.sm_count),
+            rates.cycles(waves * tile.mma_steps * cycles, tile.sm_count),
             tile.batch * tile.k * reads * tile.itemsize / rates.bandwidth,
         )
 
-    best = min(tile.register_tiles, key=seconds)
+    tiles = tile.register_tiles
+    if not tiles:
+        # The plan of a TF32 loop without transforms has its largest square only.
+        assert tile.loop_tile is not None
+        tiles = (tile.loop_tile,)
+    best = min(tiles, key=seconds)
     outputs = products * tile.batch * tile.m * tile.n * tile.itemsize
     return rates.mma_start + seconds(best) + outputs / rates.thread_stores, best
+
+
+def thread_loop_seconds(
+    tile: MatmulTile, rates: MatmulRates, inputs: tuple[int, int]
+) -> float:
+    """Time of a K loop without MMAs, without its launch. Each thread computes one
+    element of every product and waits for its loads at each step. ``inputs``
+    counts the matrices on the left and on the right, (1, 2) here:
+
+        for tile_r in hl.tile(1000):
+            tmp2 = (in0[tile_y, tile_r] + in1[tile_y, tile_r]).to(torch.bfloat16)
+            acc = torch.addmm(acc, tmp2, in2[tile_r, tile_x])
+            acc1 = torch.addmm(acc1, tmp2, in3[tile_r, tile_x])
+    """
+    lefts, rights = inputs
+    # An SM holds 2048 threads.
+    waves = -(-tile.batch * tile.m * tile.n // (2048 * tile.sm_count))
+    waits = waves * tile.k * rates.thread_cycles * (lefts + rights)
+    # Neighbors find some of their loads in the L1 cache. As much as 2 x 2 tiles
+    # would share fits 300 x 256 outputs, for K = 256 and 1000.
+    reads = lefts * tile.m * -(-tile.n // 2) + rights * tile.n * -(-tile.m // 2)
+    return max(
+        rates.cycles(waits, tile.sm_count),
+        tile.batch * tile.k * reads * tile.itemsize / rates.bandwidth,
+    )
 
 
 def tcgen05_loop_seconds(
     tile: MatmulTile, rates: MatmulRates, products: int, *, shared_rhs: bool = False
 ) -> float:
     """Time of a K loop of one or more products on tcgen05, without its launch."""
-    steps = products * -(-tile.k // 16)
+    steps = products * tile.mma_steps
     # The plan's bn covers N with the least padding, e.g. 64 for 2049 columns.
     # The search also tries square tiles, which read a less often.
     square = tile.bm, max(tile.bm, tile.bn)
@@ -1871,20 +2145,53 @@ def storage_offset(node: IRNode) -> int:
     return offset
 
 
-# These pointwise operations can cost more than a separate pass once
-# each operand tile is recomputed for many output tiles.
-EXPENSIVE_PROLOGUE_OPS = (
-    "erf",
-    "exp",
-    "exp2",
-    "log",
-    "tanh",
-    "sigmoid",
-    "sin",
-    "cos",
-    "sqrt",
-    "rsqrt",
-)
+# Scalar instructions per element of an operand transform. Count from
+# the first vector load to the last shared store, including conversions
+# and out-of-line math, divided by the number of elements. For example,
+#     tmp = torch.exp2(w[tile_x, tile_r].float()).bfloat16()
+#     acc = torch.addmm(acc, a[tile_y, tile_r], tmp.T)
+# costs about six instructions per element. Charge one for ordinary
+# arithmetic. The loop's bookkeeping and addressing are not arithmetic.
+_OPERAND_INSTRUCTIONS = {
+    "load": 0,
+    "store": 0,
+    "output": 0,
+    "constant": 0,
+    "index_expr": 0,
+    "indirect_indexing": 0,
+    "masked": 0,
+    "to_dtype": 0,
+    "exp2": 6,
+    "rsqrt": 6,
+    "sigmoid": 6,
+    "truediv": 6,
+    "exp": 8,
+    "reciprocal": 9,
+    "tanh": 13,
+    "erf": 14,
+    "cosh": 17,
+    "atan": 20,
+    "asin": 24,
+    "expm1": 25,
+    "log": 27,
+    "log10": 28,
+    "sinh": 28,
+    "log1p": 29,
+    "log2": 29,
+    "acos": 30,
+    "atanh": 36,
+    "sqrt": 41,
+    "acosh": 42,
+    "asinh": 42,
+    "erfc": 48,
+    "fmod": 65,
+    "remainder": 68,
+    "pow": 79,
+    "sin": 82,
+    "cos": 85,
+    "tan": 85,
+    "atan2": 157,
+}
 
 
 def dot_operand_reductions(pw: Pointwise) -> set[str | None]:
@@ -1933,50 +2240,740 @@ def exact_bias_fills(pw: Pointwise) -> bool:
     return exact
 
 
+def tentative_loop_body(buffer: ComputedBuffer) -> LoopBody:
+    """Trace a buffer while its layout and those of its inputs may still change."""
+    # In bmm(bmm(a, w), v).sum(-1) the second dot reads the first, whose
+    # layout stays flexible until its own consumers are known. Reading its
+    # current strides must not freeze them. Trace a copy so the tentative
+    # stores do not enter the real buffer's cached LoopBody either.
+    with patch.object(FlexibleLayout, "allow_indexing", True):
+        _, body, _ = copy.copy(buffer).get_default_sizes_body()
+    return body
+
+
 def padded_operand(pw: Pointwise) -> bool:
     # A pad reads a single tensor. A concatenation can read multiple
     # tensors through masks in one K loop.
     return "masked" in pw.inner_fn_opcount().used_ops and len(pw.get_read_names()) == 1
 
 
-def fuse_repeated_operand(pw: Pointwise, shape: Sequence[Any], extent: int) -> bool:
-    """Use N for a left operand and M for a right operand.
+def epilogue_reads_another_input(dot: ComputedBuffer) -> bool:
+    """Look through pointwise uses that can join a dot's output loop.
 
-    At N=1024 and K=4096 on GB300, gelu(a) @ b took 53.25 us
-    fused and 67.20 us separate at M=8192, but 21.86 us fused and
-    12.92 us separate at M=1024 (sustained). Cheap math can repeat
-    farther. Don't charge a cast or gather like a dense map of an
-    input of the same dtype.
+    Returning h in h = relu(a @ b); return h, h + r gives the relu its
+    own buffer, but the kernel can still read r and write both outputs.
     """
-    if extent == 1:
+    pending = [V.graph.scheduler.name_to_buf[dot.get_name()]]
+    while pending:
+        for user in pending.pop().users:
+            node = user.node
+            if not isinstance(node, SchedulerNode) or node.is_reduction():
+                continue
+            if len(node.read_writes.reads) > 1:
+                return True
+            pending.extend(node.get_outputs())
+    return False
+
+
+def operand_row_pitch(
+    body: LoopBody, read: MemoryDep, dtype: torch.dtype, *, left: bool
+) -> int | None:
+    """Pitch of a transformed operand's inputs, where all read the same rows."""
+    stores = body.memory_usage[MemoryUsageType.STORE]
+    loads = body.memory_usage[MemoryUsageType.LOAD]
+    if (
+        len(body.iter_vars) != 2
+        or len(read.var_names) != 3
+        or len(stores) != 1
+        or not loads
+    ):
+        return None
+    row, r = body.iter_vars
+    y, x, k = read.var_names
+    store = body.indexing_exprs[stores[0].index_name]
+    if store.xreplace({row: y if left else x, r: k}) != read.index:
+        return None
+    # buf[y, k] = transform(a[y, k]) may store contiguous rows even
+    # when a has padding. Price the load from a, not the store to buf.
+    index = body.indexing_exprs[loads[0].index_name]
+    pitch = index.coeff(row)
+    if not isinstance(pitch, sympy.Integer) or index != row * pitch + r:
+        return None
+    if any(
+        body.indexing_exprs[load.index_name] != index
+        or load.buffer_name is None
+        or V.graph.get_dtype(load.buffer_name) != dtype
+        for load in loads
+    ):
+        return None
+    return int(pitch)
+
+
+def indirect_depends_on(body: LoopBody, index: sympy.Expr, axis: sympy.Symbol) -> bool:
+    """Trace an indirect index through nested lookups and masked subblocks."""
+    # For w[z, r, x] * scale[e[z], x] the first load uses r, but
+    # set_indirect0 receives e[z]. Walk only the graph that defines
+    # the subscript of scale, following any further lookups.
+    setters = {f"set_{var}": var for var in body.indirect_vars}
+    sources = {
+        setters[node.target]: node
+        for node in body.get_nodes()
+        if node.target in setters
+    }
+    pending = [node for var, node in sources.items() if index.has(var)]
+    seen = OrderedSet[torch.fx.Node]()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.target == "get_index":
+            expr = body.indexing_exprs[cast("str", node.args[0])]
+            if expr.has(axis):
+                return True
+            pending.extend(n for var, n in sources.items() if expr.has(var))
+        elif node.target in body.subblocks:
+            pending.append(body.subblocks[node.target].graph.output_node())
+        pending.extend(node.all_input_nodes)
+    return False
+
+
+def fuse_repeated_operand(
+    pw: Pointwise,
+    read: MemoryDep,
+    axis: int | None,
+    body: LoopBody,
+    dot: ComputedBuffer,
+    projected: LoopBody,
+    consumer: BaseSchedulerNode,
+) -> bool:
+    """Compare repeated work across the grid with one intermediate and launch."""
+    if axis is None:
         return True
-    ops = pw.inner_fn_opcount().used_ops
-    expensive = any(op in ops for op in EXPENSIVE_PROLOGUE_OPS)
-    if expensive and extent > 2048:
+    # A [1, K] @ [K, N] dot drops M from its loops. The left operand
+    # reads buf[k] over [N, K], so axis zero still repeats it across N.
+    # Use the original dot axes, not the rank of the simplified read.
+    shape = (*dot.get_size(), *dot.get_reduction_size())
+    live = [i for i, dim in enumerate(shape) if dim != 1]
+    extents = tuple(shape[i] for i in live)
+    # The scheduler may reorder a transposed dot's [M, N, K] loops
+    # to [N, M, K]. Match the broadcast in the original operand:
+    #     buf[x, r] repeats across y, even if the scheduler calls
+    #     the same read buf[d0, d2] with d0 indexing columns.
+    deps = dot.get_read_writes().reads
+    repeated = [
+        (i, dep)
+        for dep in deps
+        if isinstance(dep, MemoryDep)
+        and dep.name == read.name
+        and tuple(dep.size) == extents
+        for i, var in zip(live, dep.var_names, strict=True)
+        if not dep.index.has(var)
+    ]
+    if len(repeated) != 1:
+        return True
+    repeat, operand = repeated[0]
+    rank = len(shape)
+    if rank not in (3, 4) or repeat not in (rank - 3, rank - 2):
+        return True
+    m, n, k = map(int, shape[-3:])
+    batch = int(shape[0]) if rank == 4 else 1
+    device = pw.get_device()
+    if device is None:
+        return True
+    left = repeat == rank - 2
+    # (a * b) @ w reads w directly in the transformed K loop:
+    #     tmp4 = in2[tile_r, tile_x]
+    #     acc = torch.addmm(acc, tmp3, tmp4)
+    # At an unaligned base or row pitch, this load can block a
+    # TensorMap. Ask about the view the dot actually reads.
+    layout: dict[str, Any] = {}
+    for dep in deps:
+        if not isinstance(dep, MemoryDep) or dep.name == read.name:
+            continue
+        peer = V.graph.try_get_buffer(dep.name)
+        if peer is None or peer.maybe_get_layout() is None:
+            continue
+        offset, index = dep.index.as_coeff_Add()
+        # Use the operand's axis order, including a zero batch
+        # stride when the weight is shared across the batch.
+        if tuple(dep.size) != extents:
+            continue
+        peer_axes = [i for i in live if i != (rank - 3 if left else rank - 2)]
+        if len(peer_axes) != (3 if batch > 1 else 2):
+            continue
+        axes = [dep.var_names[live.index(i)] for i in peer_axes]
+        strides = [index.coeff(v) for v in axes]
+        if all(isinstance(s, sympy.Integer) for s in [*strides, offset]) and (
+            index == sum(s * v for s, v in zip(strides, axes, strict=True))
+        ):
+            side = "b" if left else "a"
+            if left:
+                strides[-2:] = strides[-2:][::-1]
+            layout[f"{side}_strides"] = tuple(map(int, strides))
+            # For FP16 w at offset 7, w[1:] looks aligned. Inductor either
+            # aligns w with copy_if_misaligned, leaving the slice one element
+            # off, or allows the base alignment to vary between calls.
+            if dep.name not in V.graph.unaligned_buffers:
+                base = 0 if dep.name in V.graph.graph_inputs else storage_offset(peer)
+                layout[f"{side}_offset"] = base + int(offset)
+    # Project into the dot before testing the load. Flattening a
+    # transposed operand can change in0[h, y, d] into
+    #     in0[D*y + S*D*(r // D) + r % D]
+    # even when the producer has no arithmetic at all.
+    operand_axes = [v for i, v in enumerate(projected.iter_vars) if i != axis]
+    # In a @ w[idx], tmp0 = in0[tile_r] makes in1[tmp0, tile_x]
+    # indirect along K. A bias in2[tile_x] also omits r, but is direct.
+    # Leave in1[tmp0, tile_r] eligible for a whole-row copy. Its
+    # index selects the row while the K loop still walks the row.
+    # In bmm the batch precedes the free axis and K. Distinguish
+    # w[z, idx[r], x] from a broadcast scale[e[z], x]. Keep the
+    # existing matrix estimate for any per-column indirect load.
+    indirect_k = (
+        len(operand_axes) == rank - 1
+        and bool(projected.indirect_vars)
+        and any(
+            index.has(operand_axes[-2])
+            and not index.has(operand_axes[-1])
+            and index.has(*projected.indirect_vars)
+            and (rank == 3 or indirect_depends_on(projected, index, operand_axes[-1]))
+            for index in projected.get_read_exprs()
+        )
+    )
+    # A positive offset can become part of a view, e.g. x[:, 8:]
+    # loads in0[tile_y, tile_r] with a base eight elements into x.
+    indexed = indirect_k or (
+        rank == 3
+        and len(operand_axes) == 2
+        and any(
+            all(index.has(v) for v in operand_axes)
+            and memory_order(index, operand_axes, projected.var_ranges, padded=True)
+            is None
+            for load in projected.memory_usage[MemoryUsageType.LOAD]
+            for _, index in [projected.indexing_exprs[load.index_name].as_coeff_Add()]
+        )
+    )
+    aux = epilogue_reads_another_input(dot)
+    matrices = operand_matrices(projected, operand_axes)
+    plan = _matmul_plan(
+        m,
+        n,
+        k,
+        pw.get_dtype(),
+        device,
+        batch=batch,
+        prologue_left=left,
+        prologue_inputs=tuple(matrices),
+        indexed_operand=indexed,
+        epilogue_load=aux,
+        **layout,
+    )
+    if (
+        projected.indirect_vars
+        and plan.may_rewrite
+        and not plan.keep_k_loop
+        and k <= WHOLE_K_MAX
+    ):
+        # A dot that reads K whole runs on the warp MMA with
+        #     tmp0 = in0[tile_y, :]
+        # but not with tmp0 = in0[tmp1, :] of an index tmp1 = in3[tile_y].
         return False
-    names = pw.get_read_names()
-    if len(names) != 1 or ops == OrderedSet(["load"]):
+    tile = plan.tile
+    # The producer writes buf[y, r] in the layout this dot reads.
+    side = "a" if left else "b"
+    axes = (rank - 3, rank - 1) if left else (rank - 1, rank - 2)
+    stored_layout: dict[str, Any] = {}
+    if rank == 3 and all(i in live for i in axes):
+        names = [operand.var_names[live.index(i)] for i in axes]
+        steps = [operand.index.coeff(v) for v in names]
+        if all(isinstance(step, sympy.Integer) for step in steps) and (
+            operand.index == sum(s * v for s, v in zip(steps, names, strict=True))
+        ):
+            stored_layout = {
+                f"{side}_strides": tuple(map(int, steps)),
+                f"{side}_offset": 0,
+            }
+    # Splitting (x * s) @ w cannot fix an odd pitch in w unless the
+    # plain dot can stage it. Otherwise price x[y, r] * s[y] per output.
+    rates = matmul_rates(pw.get_dtype(), device)
+    once = batch * (m if left else n) * k
+    # y = x + r; y @ w.T, y @ v.T computes y once per tile for both products:
+    #     tmp2 = (tmp0 + tmp1).to(torch.bfloat16)
+    #     acc = torch.addmm(acc, tmp2, tmp3)
+    #     acc1 = torch.addmm(acc1, tmp2, tmp4)
+    products = sum(
+        is_native_matmul(user.node)
+        for user in V.graph.scheduler.name_to_buf[read.name].users
+    )
+
+    def loop_tile(count: int) -> MatmulTile | None:
+        return _matmul_plan(
+            m,
+            n,
+            k,
+            pw.get_dtype(),
+            device,
+            products_per_loop=(count,),
+            shared_rhs=not left,
+            a_strides=(k, 1),
+            b_strides=(1, k),
+            member_strides=((1, k) if left else (k, 1),) * count,
+            output_strides=(((n, 1, pw.get_dtype().itemsize),),) * count,
+            plain_products=not aux,
+            epilogue_load=aux,
+            transforms=(operand_transform(projected, operand_axes),),
+        ).tile
+
+    members = sum(map(is_native_matmul, consumer.get_nodes()))
+    if products == 1 and members > 1 and rank == 3 and rates is not None:
+        loop = loop_tile(members)
+        if loop is not None and loop.register_loop and not loop.register_covers:
+            # x @ w.T and y @ w.T already share a loop on register MMA. With
+            # torch.tanh(y) in it, scalar threads would run both products.
+            inputs = (members, 1) if left else (1, members)
+            stored, _ = register_loop_seconds(loop, rates, members, inputs)
+            stored += round_trip_seconds(rates, once * loop.itemsize)
+            return thread_loop_seconds(loop, rates, inputs) <= stored
+    if products > 1 and rank == 3 and rates is not None:
+        # F.linear(x, v) beside F.linear(y, q) and F.linear(y, k), y = x + pos,
+        # reads nothing that they read once y is stored. In their loop it is
+        #     acc2 = torch.addmm(acc2, tmp0, tmp5)
+        # and otherwise a kernel of its own.
+        inputs = {
+            load.buffer_name for load in projected.memory_usage[MemoryUsageType.LOAD]
+        }
+        beside = sum(
+            any(
+                isinstance(dep, MemoryDep)
+                and dep.name in inputs
+                and tuple(dep.size) == extents
+                and not dep.index.has(dep.var_names[live.index(repeat)])
+                for dep in node.read_writes.reads
+            )
+            for group in V.graph.scheduler.nodes
+            for node in group.get_nodes()
+            if is_native_matmul(node)
+        )
+
+        loop, wide = loop_tile(products), loop_tile(products + beside)
+        if loop is not None and loop.loop_tile is not None and wide is not None:
+            # Only register MMA takes the sum in the loads. Its tiles are
+            # small, and storing y costs a launch. But for 2048 x 1024
+            # outputs a loop on tcgen05 gains more than that.
+            count, lefts = products + beside, 1 + (beside > 0)
+            if loop.register_loop:
+                shared = (1, products) if left else (products, 1)
+                stored, _ = register_loop_seconds(loop, rates, products, shared)
+            else:
+                stored = tcgen05_loop_seconds(
+                    loop, rates, products, shared_rhs=not left
+                )
+            if beside:
+                stored += rates.launch + tcgen05_loop_seconds(
+                    loop, rates, beside, shared_rhs=not left
+                )
+            stored += round_trip_seconds(rates, once * loop.itemsize)
+            if not wide.register_covers:
+                # Scalar threads take K = 1000 or in0[tmp0, tile_r] instead. They
+                # still win for K = 24, where a loop is shorter than a launch.
+                # A pad of 418 rows to 424 or a cat makes a loop of each part,
+                #     for tile_y, tile_x in hl.tile([418, 64]):
+                #     for tile_y, tile_x in hl.tile([6, 64]):
+                # whose threads store the operand too. That took 33.7 us, and
+                # 10.7 with the operand stored first.
+                inputs = (lefts, count) if left else (count, lefts)
+                alone = thread_loop_seconds(wide, rates, inputs)
+                return not body.subblocks and alone <= stored
+            kept, (bm, bn) = register_loop_seconds(
+                wide, rates, count, (lefts, count) if left else (count, lefts)
+            )
+            tiles = -(-n // bn) if left else -(-m // bm)
+            kept += repeated_operand_seconds(
+                body, rates, once=once, tiled=once * tiles, itemsize=loop.itemsize
+            )
+            return kept <= stored
+    if tile is None or (rank == 3 and not tile.operand_prologue and plan.scalar_peer):
+        if device.type != "cuda" or _backend() is None:
+            return True
+        # Even without the representative tile, a warp MMA may reuse
+        # transform(a[y, r]) across the columns of one fragment.
+        # Otherwise acc += transform(a[y, r]) * b[r, x] repeats it
+        # for every output, including every batch.
+        width = 1
+        if (
+            rank == 3
+            and layout
+            and all(
+                name == read.name
+                or not isinstance(V.graph.try_get_buffer(name), ComputedBuffer)
+                for name in dot.get_read_names()
+            )
+        ):
+            pitch = operand_row_pitch(body, operand, pw.get_dtype(), left=left)
+            if pitch is not None:
+                layout["a_strides" if left else "b_strides"] = (
+                    (pitch, 1) if left else (1, pitch)
+                )
+                plan = _matmul_plan(m, n, k, pw.get_dtype(), device, **layout)
+            # A collective can share x[r, y] * scale[y, r] across
+            # columns even when the two inputs have different pitches.
+            width = plan.operand_block[1 if left else 0]
+        kind = None
+        if rates is not None and matrices:
+            kind = _matmul_plan(
+                m, n, k, pw.get_dtype(), device, batch=batch, **(layout | stored_layout)
+            ).transformed_dot
+        if rates is not None and kind is not None:
+            if kind == "staged":
+                # A warp MMA can take x[y, r] * s[y, r] from two tiles staged
+                # side by side. It cannot rewrite one fp32 tile, as relu(x) needs.
+                paired = len(matrices) > 1
+                cycles = rates.paired_cycles if paired else rates.staged_cycles
+                slower = staged_dot_seconds(plan, rates, (batch, m, n), k, cycles)
+                slower -= rates.pipeline
+            elif kind == "waits":
+                waits = rates.convert_cycles * emitted_casts(body)
+                if projected.indirect_vars:
+                    waits += rates.indirect_cycles
+                # A kernel of its own costs another launch next to a loop
+                # that fills the device.
+                slower = rates.cycles(k * waits, plan.sm_count) - rates.launch
+            else:
+                slots = rates.load_slots if kind == "loads" else rates.register_slots
+                slower = slots * batch * m * n * k / rates.scalar
+            if slower > round_trip_seconds(rates, once * pw.get_dtype().itemsize):
+                return False
+        extra_loads = 0
+        if rates is not None and kind == "waits":
+            extra_loads = -rates.hidden_slots * batch * m * n * k
+        if tile is not None:
+            # A plain dot still issues per-thread loads into shared
+            # memory, once per tile. In the scalar loop
+            #     acc += (x[y, r] * s[y]) * w[r, col]
+            # both matrix loads repeat for every output instead.
+            tiled_loads = m * -(-n // tile.bn) + n * -(-m // tile.bm)
+            extra_loads = batch * k * (2 * m * n - tiled_loads)
+        return inline_operand(
+            body,
+            rates,
+            once=once,
+            tiled=batch * m * n * k // width,
+            itemsize=pw.get_dtype().itemsize,
+            extra_loads=extra_loads,
+        )
+    if not tile.operand_prologue:
+        return False
+    dense_loads = plan.direct_loads
+    copies = 1
+    if indirect_k:
+        # Splitting only buys a dense dot if the peer is ready or can
+        # be staged. For buf[r, x] the stored pitch may already include
+        # padding. Otherwise allow a copy along an aligned K dimension.
+        aligned = all(
+            stride == 1 or stride % plan.row_alignment == 0
+            for v in operand.var_names
+            for stride in [operand.index.coeff(v)]
+        )
+        dense_loads = (
+            plan.direct_loads or plan.stage[1 if left else 0] is not None
+        ) and (aligned or k % plan.row_alignment == 0)
+        if dense_loads and not aligned:
+            # buf[r, x] needs another read, write and launch to stage it.
+            copies += 1
+    elif indexed and stored_layout:
+        # a[:, ::2] keeps thread loads in the dot. Its stored rows are dense,
+        # and the plain dot can copy large rows of an odd pitch itself.
+        plain = _matmul_plan(
+            m, n, k, pw.get_dtype(), device, **(layout | stored_layout)
+        )
+        dense_loads = plain.tile_loads
+        copies += not plain.direct_loads
+    hidden = 0.0
+    if tile.narrow_prologue is not None and rates is not None:
+        # Each narrow tile reads A and transforms it again.
+        bm, bn = tile.narrow_prologue
+        hidden = matmul_seconds(tile, rates, (tile.bm, tile.bn))
+        tile = dataclasses.replace(
+            tile, bm=bm, bn=bn, ctas=1, a_rows=bm, a_columns=bn, a_ctas=1
+        )
+        hidden -= matmul_seconds(tile, rates, (bm, bn))
+    loses_tiles = tile.collective_prologue is not None or tile.scalar_prologue
+    # Each output loads w[idx[r], x] itself.
+    alone = indexed and rank == 3 and plan.operand_block == (1, 1)
+    if (
+        rates is not None
+        and loses_tiles
+        and products == 1
+        and not indexed
+        # Where its other operand cannot use TMA, the plain dot runs on a
+        # warp MMA too. Storing the transform buys nothing if it also does.
+        and not (plan.scalar_peer and tile.collective_prologue is not None)
+    ):
+        if tile.collective_prologue is None:
+            fused = rates.cycles(k * rates.scalar_cycles, tile.sm_count)
+        else:
+            fused = max(
+                matmul_seconds(tile, rates, tile.collective_prologue),
+                staged_dot_seconds(plan, rates, (batch, m, n), k, rates.staged_cycles),
+            )
+        if plan.scalar_peer:
+            dense = staged_dot_seconds(
+                plan, rates, (batch, m, n), k, rates.staged_cycles
+            )
+        else:
+            dense = matmul_seconds(tile, rates, (tile.bm, tile.bn)) + rates.pipeline
+        if fused - dense > round_trip_seconds(rates, once * tile.itemsize):
+            return False
+    if (
+        rates is not None
+        and indexed
+        and (tile.collective_prologue is not None or dense_loads or alone)
+    ):
+        fused_tile = tile
+        if indirect_k and dense_loads and tile.collective_prologue is not None:
+            # The collective still shares the peer across the tile. But
+            # for w[z, idx[r], x] one thread owns a packet of columns:
+            #     w[z, row, tid * width + lane].load()
+            # Neighbors are a packet apart. A left gather instead
+            # scatters a[z, y, idx[r + lane]] within each packet.
+            # Estimate both spans by the aligned row unit.
+            a, b = tile.input_spans
+            width = plan.row_alignment
+            fused_tile = dataclasses.replace(
+                tile, input_spans=(width, b) if left else (a, width)
+            )
+            block = tile.collective_prologue
+        elif indirect_k and dense_loads:
+            # Charge fragment reuse only for the indexed operand.
+            # A scalar bmm reads w[z, idx[r], x] per output. A plain
+            # matrix with an extra epilogue input can still use warp
+            # fragments even when the scalar prologue is priced.
+            bm, bn = (
+                (1, 1) if rank == 4 and tile.scalar_prologue else plan.operand_block
+            )
+            block = (tile.bm, bn) if left else (bm, tile.bn)
+        else:
+            block = tile.collective_prologue or plan.operand_block
+            if tile.scalar_prologue:
+                block = None
+        fused = matmul_seconds(fused_tile, rates, block)
+        dense = matmul_seconds(tile, rates, (tile.bm, tile.bn))
+        if alone:
+            # Its thread waits for the loads at every step of K.
+            fused = max(fused, rates.cycles(k * rates.scalar_cycles, tile.sm_count))
+            dense += rates.pipeline
+        if not projected.indirect_vars:
+            # For a[:, ::2] each warp waits for its loads at every step of K,
+            # however few outputs there are.
+            waits = staged_dot_seconds(
+                plan, rates, (batch, m, n), k, rates.staged_cycles
+            )
+            fused = max(fused, waits)
+            dense += rates.pipeline
+        transfer = 2 * once * tile.itemsize / rates.bandwidth
+        if fused - dense > copies * (transfer + rates.launch):
+            return False
+    # An extra read after the dot can use the resources for sharing
+    # transformed A across neighboring column tiles. For example,
+    #     out0[y, x] = acc.to(torch.bfloat16) + residual[y, x]
+    # keeps the ordinary N tile. A second transformed input can also
+    # prevent a cooperative load.
+    shared = True
+    if left and tile.a_columns > tile.bn:
+        shared = not aux and all(
+            name == read.name
+            or not isinstance(V.graph.try_get_buffer(name), ComputedBuffer)
+            for name in dot.get_read_names()
+        )
+    tiled = tile.operand_elements(left=left, shared=shared)
+    if indexed and dense_loads:
+        # Smaller fragments can only reduce sharing. Keep the wave
+        # cost for an underfilled grid, e.g. decoding B[r // 2, x]
+        # for fewer rows than one tile.
+        tiled = max(tiled, batch * m * n * k // plan.operand_block[1 if left else 0])
+    if rates is not None and rank == 3 and not loses_tiles:
+        # In one pass over N, gelu(a[y, r]) runs once per element in the dot as
+        # well. Its own warps run it beside the loads and the MMA. A grid too
+        # small for the device makes it take longer, but only past those. Two
+        # dense tiles at most share a transformed A.
+        columns = min(tile.a_columns, 2 * tile.bn) if shared else tile.bn
+        if (n <= columns) if left else (m <= tile.bm):
+            hidden += matmul_seconds(tile, rates, (tile.bm, columns))
+    return inline_operand(
+        body,
+        rates,
+        once=once,
+        tiled=tiled,
+        itemsize=tile.itemsize,
+        copies=copies,
+        hidden=hidden,
+    )
+
+
+def operand_matrices(body: LoopBody, axes: list[sympy.Symbol]) -> list[torch.dtype]:
+    """The dtype of each matrix a transform reads, e.g. of x and y but not of the
+    row factors s in (x[y, r] + y[y, r]) * s[y]."""
+    matrices: dict[tuple[str, sympy.Expr], torch.dtype] = {}
+    for load in body.memory_usage[MemoryUsageType.LOAD]:
+        index = body.indexing_exprs[load.index_name]
+        if load.buffer_name is not None and all(
+            index.has(axis) or indirect_depends_on(body, index, axis)
+            for axis in axes[-2:]
+        ):
+            dtype = V.graph.get_dtype(load.buffer_name)
+            matrices[load.buffer_name, index] = dtype
+    return list(matrices.values())
+
+
+def operand_transform(body: LoopBody, axes: list[sympy.Symbol]) -> OperandTransform:
+    """What a transform reads in the K loop of a dot. ``axes`` ends with K."""
+
+    def strides(index: sympy.Expr) -> tuple[int, int] | None:
+        steps = [index.coeff(axis) for axis in axes[-2:]]
+        # pyrefly: ignore [unsupported-operation]
+        rest = index - sum(s * v for s, v in zip(steps, axes[-2:], strict=True))
+        if rest.free_symbols or not all(step.is_Integer for step in steps):
+            return None
+        row, column = map(int, steps)
+        return row, column
+
+    loads = tuple(
+        (
+            V.graph.get_dtype(load.buffer_name),
+            strides(body.indexing_exprs[load.index_name]),
+        )
+        for load in body.memory_usage[MemoryUsageType.LOAD]
+        if load.buffer_name is not None
+    )
+    return OperandTransform(loads, masks=transform_masks(body, axes))
+
+
+def transform_masks(body: LoopBody, axes: list[sympy.Symbol]) -> bool:
+    """Does a transform compute a mask from positions, as a pad, a cat or x.tril(),
+    or from two matrices, as torch.where(x > y, x, y)?"""
+
+    def reads(value: Any) -> set[str]:  # noqa: ANN401
+        if not isinstance(value, torch.fx.Node):
+            return set()
+        if value.target == "index_expr":
+            return {"positions"}
+        if value.target == "load":
+            entry = cast("torch.fx.Node", value.args[2])
+            index = body.indexing_exprs[cast("str", entry.args[0])]
+            matrix = all(index.has(axis) for axis in axes[-2:])
+            return {"matrices"} if matrix else set()
+        return set().union(*map(reads, value.all_input_nodes))
+
+    for node in body.get_nodes():
+        if node.target in COMPARISONS:
+            left, right = map(reads, node.args[1:3])
+            if "positions" in left | right or "matrices" in left & right:
+                return True
+    return bool(body.subblocks)
+
+
+def emitted_casts(body: LoopBody) -> int:
+    """The casts that a kernel emits for ``body``. Inductor rounds x.half() twice
+    to the same dtype, which leaves one ``tmp0.to(torch.float16)``."""
+    casts = [node for node in body.get_nodes() if node.target == "to_dtype"]
+    return sum(
+        cast.args[1] not in casts or cast.args[2] != cast.args[1].args[2]
+        for cast in casts
+    )
+
+
+def staged_dot_seconds(
+    plan: MatmulPlan,
+    rates: MatmulRates,
+    grid: tuple[int, int, int],
+    k: int,
+    cycles: int,
+) -> float:
+    """A warp MMA over 64x64 tiles, where each warp stages both operands and waits
+    for them before cute.gemm(collective_mma, acc, a_smem, b_smem, acc).
+
+    ``grid`` is batch, M and N. 84 rows take two tiles, as 128 do."""
+    batch, m, n = grid
+    waves = max(1.0, batch * -(-m // 64) * -(-n // 64) / plan.sm_count)
+    return rates.cycles(waves * k * cycles, plan.sm_count)
+
+
+def inline_operand(
+    body: LoopBody,
+    rates: MatmulRates | None,
+    *,
+    once: int,
+    tiled: float,
+    itemsize: int,
+    extra_loads: int = 0,
+    copies: int = 1,
+    hidden: float = 0.0,
+) -> bool:
+    if rates is None:
         return True
-    name = next(iter(names))
-    if V.graph.get_dtype(name) != pw.get_dtype():
-        return True
-    if not expensive:
-        return extent <= 4096
-    if len(shape) != 3:
-        return True
-    rows, cols, k = map(int, shape)
-    if extent <= 512:
-        # With a long K, computing an expensive prologue in every
-        # tile can cost more than a separate pass even over a short
-        # output axis. Favor skinny products with many independent
-        # rows of A (columns of B). At N=512 and K=4096, GELU fused
-        # into A lost at M=256 through 4096 and won at M=8192.
-        return k <= 512 or max(rows, cols) >= 16 * extent
-    # A wide cooperative GEMM can share the transformed tile across
-    # 1024 outputs. It needs full clusters and enough independent
-    # output tiles to fill the GPU. At N=1024, GELU on the input won
-    # for M=8192 and 16384 and lost for M=256, 1024 and 4096.
-    return extent % 1024 == 0 and rows * cols >= 32 * 256 * 1024
+    extra = repeated_operand_seconds(
+        body,
+        rates,
+        once=once,
+        tiled=tiled,
+        itemsize=itemsize,
+        extra_loads=extra_loads,
+    )
+    return inline_repeated_work(
+        rates, once=once, itemsize=itemsize, extra=extra - hidden, copies=copies
+    )
+
+
+def repeated_operand_seconds(
+    body: LoopBody,
+    rates: MatmulRates,
+    *,
+    once: int,
+    tiled: float,
+    itemsize: int,
+    extra_loads: int = 0,
+) -> float:
+    """Seconds that a transform adds to the K loop of a dot, less those that a
+    kernel of its own takes beyond the round trip of its result."""
+    instructions = sum(
+        _OPERAND_INSTRUCTIONS.get(op, 1) * count for op, count in body.op_counts.items()
+    )
+    # The table includes conversions around math. A standalone packed
+    # conversion like a[tile_y, tile_r].bfloat16() converts two lanes.
+    if not instructions and "to_dtype" in body.op_counts:
+        instructions = 0.5
+    # The separate kernel computes the same transform once. Its BF16
+    # output is written and read back, e.g. buf[tile_x] = gelu(a[tile_x])
+    # then acc = torch.addmm(acc, buf[tile_y, tile_r], w[tile_r, tile_x]).
+    # Staging the stored result into aligned rows adds another round
+    # trip and launch. The kernel computes gelu while it loads a and stores
+    # buf, so it takes the longer of the two. round_trip_seconds() counts
+    # one load and the store. A second input, as in gelu_backward(g, a),
+    # is one more load that both kernels need.
+    read = sum(d.itemsize for d in operand_matrices(body, list(body.iter_vars)))
+    kernel = max(
+        once * instructions / rates.scalar, once * (read + itemsize) / rates.bandwidth
+    )
+    saved = max(0.0, kernel - 2 * once * itemsize / rates.bandwidth)
+    # Charge the first pass as far as the loop repeats it. On GB300 gelu(a) @ w
+    # took these times, with gelu in the dot and in a kernel of its own:
+    #     a             w             passes  dot      kernel
+    #     [4096, 2048]  [2048, 1024]     2.4  23.2 us  20.9 us
+    #     [8192, 2048]  [2048, 1024]     1.2  29.0 us  36.5 us
+    again = tiled - once
+    first = min(once, again) * instructions / rates.scalar
+    return (again * instructions + extra_loads) / rates.scalar + max(0.0, first - saved)
+
+
+def inline_repeated_work(
+    rates: MatmulRates, *, once: int, itemsize: int, extra: float, copies: int = 1
+) -> bool:
+    return extra <= copies * round_trip_seconds(rates, once * itemsize)
+
+
+def round_trip_seconds(rates: MatmulRates, nbytes: int) -> float:
+    """Write an intermediate, read it back and launch its kernel."""
+    return 2 * nbytes / rates.bandwidth + rates.launch
 
 
 def _pointwise_storage(operand: TensorBox) -> tuple[StorageBox, Pointwise] | None:
@@ -1988,13 +2985,7 @@ def _pointwise_storage(operand: TensorBox) -> tuple[StorageBox, Pointwise] | Non
     return storage, storage.data
 
 
-def realize_dot_operand(
-    operand: IRNode,
-    *,
-    plan: MatmulPlan | None = None,
-    left: bool = False,
-    shape: Sequence[Any] = (),
-) -> None:
+def realize_dot_operand(operand: IRNode) -> tuple[StorageBox, Pointwise] | None:
     """Expose a pointwise operand to fusion, also under a reshape or transpose.
 
     For gelu(a @ b) @ c this gives the scheduler a chance to attach gelu to
@@ -2004,12 +2995,58 @@ def realize_dot_operand(
     A plain view of an input has no computation to expose.
     """
     if not isinstance(operand, TensorBox):
-        return
+        return None
     pointwise = _pointwise_storage(operand)
-    if pointwise is None:
+    if pointwise is not None:
+        pointwise[0].realize()
+    return pointwise
+
+
+def arrange_dot_operand(
+    operand: TensorBox,
+    storage: StorageBox,
+    pw: Pointwise,
+    *,
+    plan: MatmulPlan,
+    left: bool,
+) -> None:
+    """Choose the order and pitch of a realized pointwise operand, in case the
+    scheduler gives it a kernel of its own."""
+    # A reshape can fold several source axes into K. Let the producer
+    # write the view's logical order so the unfused dot can actually
+    # read buf0[tile_y, tile_r]. Following the source's transposed
+    # strides would leave the same gather even after materialization.
+    if (
+        plan.tile is not None
+        and plan.direct_loads
+        and type(operand.data) is View
+        and len(operand.get_size()) == 2
+        and isinstance(storage.get_layout(), FlexibleLayout)
+        and isinstance(storage.data, ComputedBuffer)
+    ):
+        # Try Inductor's normal fill order first. If it already
+        # gives a matrix, preserve its pitch, e.g. [B, S, K] flattened
+        # into [B*S, K] with padding between rows.
+        trial = copy.copy(storage.data)
+        trial.decide_layout()
+        y, x = sympy.symbols("row col", integer=True, nonnegative=True)
+        ranges = dict(zip((y, x), operand.get_size(), strict=True))
+        indices: Sequence[sympy.Expr] = [y, x]
+        view: IRNode = operand.data
+        while isinstance(view, BaseView):
+            if isinstance(view, ReinterpretView):
+                return
+            indices = view.make_reindexer()(indices)
+            view = view.data
+        index = V.graph.sizevars.simplify_with_ranges(
+            trial.make_indexer()(indices), ranges
+        )
+        if memory_order(index, [y, x], ranges, padded=True) is not None:
+            return
+        storage.freeze_layout_with_stride_order(
+            list(reversed(range(len(storage.get_size()))))
+        )
         return
-    storage, pw = pointwise
-    storage.realize()
     # A pointwise kernel can write its intermediate with aligned rows.
     # For gelu(x) @ w.T with x [336, 451], the product then sees
     #     buf0 = empty_strided_cuda((336, 451), (456, 1), torch.bfloat16)
@@ -2018,8 +3055,7 @@ def realize_dot_operand(
     # Reshaping padded storage could turn the load into a gather. Only
     # a matrix or its permutation reads the same rows.
     if not (
-        plan is not None
-        and plan.keep_k_loop
+        plan.tile is not None
         and plan.row_alignment > 1
         and (plan.direct_loads or plan.stage[1 if left else 0] is not None)
         and isinstance(operand.data, (StorageBox, PermuteView))
@@ -2030,13 +3066,83 @@ def realize_dot_operand(
         return
     if len(pw.get_size()) < 2 or int(pw.get_size()[-1]) % plan.row_alignment == 0:
         return
-    origin = pw.get_origin_node()
+    buffer = V.graph.try_get_buffer(storage.get_name())
+    if not isinstance(buffer, ComputedBuffer):
+        return
+    origin = buffer.get_origin_node()
     if origin is None or origin.meta.get("dislike_padding"):
         return
-    # Staging the opposite input alone cannot enable paired TMA.
-    extent = int(shape[-2] if left else shape[-3])
-    if not fuse_repeated_operand(pw, shape, extent):
+    # If the peer loads directly, align the row and batch strides
+    # without another copy, even when we expect fusion. For example,
+    #     buf[z * 10240 + r * 319 + x]
+    # leaves gaps between batches that prevent projection onto the
+    # dot (memory_order). Aligned rows keep the projection possible
+    # and help a separate dot even if there was no gap. Check every
+    # outer stride: transpose(0, 1) can leave (319, 2560, 1).
+    # Keep the usual decision for K-major weights: a batch gap
+    # can still block fusion there, but changing order adds a transpose.
+    if plan.direct_loads and len(pw.get_size()) > 2:
+        trial = copy.copy(buffer)
+        trial.decide_layout()
+        strides = trial.get_stride()
+        if strides[-1] == 1 and any(
+            int(step) % plan.row_alignment for step in strides[:-1]
+        ):
+            align_matrix_rows(storage, plan.row_alignment)
+            return
+    # If the producer disappears, a copy of the opposite operand on
+    # its own cannot enable paired TMA. Estimate the cost before
+    # scheduling fixes the epilogue.
+    rates = matmul_rates(pw.get_dtype(), pw.get_device_or_error())
+    tile = plan.tile
+    body = tentative_loop_body(buffer)
+    if not inline_operand(
+        body,
+        rates,
+        once=tile.batch * (tile.m if left else tile.n) * tile.k,
+        tiled=tile.operand_elements(left=left),
+        itemsize=tile.itemsize,
+    ):
         align_matrix_rows(storage, plan.row_alignment)
+
+
+def prologue_buffer(operand: IRNode) -> ComputedBuffer | None:
+    """The pointwise buffer behind a dot operand that the scheduler can still
+    move into the K loop."""
+    # An earlier dot's epilogue is stored either way. The scheduler never
+    # broadcasts a direct pad across the other operand's axis.
+    if not isinstance(operand.maybe_get_layout(), FlexibleLayout):
+        return None
+    buffer = V.graph.try_get_buffer(operand.get_name())
+    if (
+        isinstance(buffer, ComputedBuffer)
+        and isinstance(buffer.data, Pointwise)
+        and not padded_operand(buffer.data)
+        and "dot" not in dot_operand_reductions(buffer.data)
+    ):
+        return buffer
+    return None
+
+
+def pending_strides(operand: IRNode) -> tuple[int, ...] | None:
+    """The strides of a pointwise operand in a kernel of its own, once
+    align_matrix_rows() has padded its rows."""
+    buffer = prologue_buffer(operand)
+    view = operand.data if isinstance(operand, TensorBox) else operand
+    if buffer is None or not (
+        isinstance(view, StorageBox)
+        or (isinstance(view, PermuteView) and isinstance(view.data, StorageBox))
+    ):
+        return None
+    trial = copy.copy(buffer)
+    trial.decide_layout()
+    strides = trial.get_stride()
+    alignment = 16 // buffer.get_dtype().itemsize
+    if strides[-1] == 1 and any(int(stride) % alignment for stride in strides[:-1]):
+        strides = aligned_strides(trial, alignment) or strides
+    if isinstance(view, PermuteView):
+        strides = [strides[int(dim)] for dim in view.dims]
+    return tuple(int(stride) for stride in strides)
 
 
 def aligned_strides(matrix: IRNode, alignment: int) -> list[int] | None:
@@ -2259,10 +3365,17 @@ def project_dot_prologue(
             producer, (frozenset(producer.get_operation_names()), state)
         )
         return score
-    if not any(
-        is_native_matmul(sn) and write.name in sn.used_buffer_names()
-        for sn in consumer.get_nodes()
-    ):
+    dot = next(
+        (
+            sn.node
+            for sn in consumer.get_nodes()
+            if isinstance(sn.node, ComputedBuffer)
+            and is_native_matmul(sn)
+            and write.name in sn.used_buffer_names()
+        ),
+        None,
+    )
+    if dot is None:
         return 0
     read = reads[0]
     used = [v for v in read.var_names if v in read.index.free_symbols]
@@ -2293,10 +3406,7 @@ def project_dot_prologue(
     perm = [order.index(v) if v in order else len(order) for v in read.var_names]
     # For A with N=1 (or B with M=1), the dot has no broadcast axis.
     axis = perm.index(len(order)) if len(order) < len(perm) else None
-    extent = int(read.size[axis]) if axis is not None else 1
-    if not fuse_repeated_operand(producer.node.data, read.size, extent):
-        return 0
-
+    original_body = body
     state = producer.snapshot_loop_state()
     # A contiguous [K, N] buffer can be produced in [N, K] loop order.
     # Reindex the flat offset in storage order before splitting into tiles.
@@ -2309,7 +3419,7 @@ def project_dot_prologue(
     producer.apply_loop_reindexing([*dims, sympy.S.One] if axis is not None else dims)
     producer.apply_new_loop_order(perm)
     if axis is not None:
-        producer.expand_dimension_for_pointwise_node(axis, extent)
+        producer.expand_dimension_for_pointwise_node(axis, int(read.size[axis]))
     # A transpose followed by flatten(0, 1) packs batch and head
     # into z. A permutation alone writes (z * M + m) * K + k,
     # whereas the dot reads ((z // H * M + m) * H + z % H) * K + k.
@@ -2341,6 +3451,11 @@ def project_dot_prologue(
         producer.apply_indexing_exprs(
             {key: reindex(expr) for key, expr in body.indexing_exprs.items()}
         )
+    if not fuse_repeated_operand(
+        producer.node.data, read, axis, original_body, dot, producer._body, consumer
+    ):
+        producer.restore_loop_state(state)
+        return 0
     producer.refresh_dependencies(
         normalize=not inductor_config.loop_ordering_after_fusion,
         need_clear_tiling_cache=True,
@@ -3611,23 +4726,38 @@ class HelionChoices(InductorChoices):
             #         acc = torch.addmm(acc, tmp0, tmp1)
             # Inlining the masked load would recompute the pad at each
             # tile_y and lose the aligned input to the tensor core dot.
-            *batch, m, k = mat1.get_size()
-            shape = (*batch, m, mat2.get_size()[-1], k)
+            pending = [mat.maybe_get_layout() is None for mat in (mat1, mat2)]
+            realized = [realize_dot_operand(mat) for mat in (mat1, mat2)]
             for i, operand in enumerate((mat1, mat2)):
+                pointwise = realized[i]
                 other = (mat2, mat1)[i]
-                plan = None
-                if (
-                    operand.maybe_get_layout() is None
-                    and other.maybe_get_layout() is not None
-                ):
-                    plan = self._plan(mat1, mat2, (1 - i,), aligned_peer=True)
-                realize_dot_operand(operand, plan=plan, left=i == 0, shape=shape)
+                if pointwise is None or other.maybe_get_layout() is None:
+                    continue
+                # In relu(x) @ (w * s) both operands can get a kernel. Each
+                # asks for aligned rows as if the other already had them:
+                #     buf0 = empty_strided_cuda((5, 84, 288), (24192, 288, 1), ...)
+                #     buf1 = empty_strided_cuda((5, 288, 2106), (608256, 2112, 1), ...)
+                # TMA cannot load rows of 2106 elements, and a batch has no
+                # aligned copy to fall back on.
+                plan = self._plan(
+                    mat1, mat2, (1 - i,), aligned_peer=True, stored_peer=all(pending)
+                )
+                arrange_dot_operand(
+                    cast("TensorBox", operand), *pointwise, plan=plan, left=i == 0
+                )
         return native
 
     @staticmethod
-    def direct_matmul_loads(a: torch.Tensor, b: torch.Tensor) -> bool:
-        """Ask the backend about a pair of unpadded FX operands."""
-        return HelionChoices.matmul_load_plan(a, b).direct_loads
+    def direct_matmul_loads(
+        a: torch.Tensor, b: torch.Tensor, *, require_k_loop: bool = True
+    ) -> bool:
+        """Ask the backend about a pair of unpadded FX operands.
+
+        Without require_k_loop, test just the row layouts, including
+        those of small products that the backend reads in one block.
+        """
+        plan = HelionChoices.matmul_load_plan(a, b)
+        return plan.direct_loads and (not require_k_loop or plan.keep_k_loop)
 
     @staticmethod
     def matmul_load_plan(
@@ -3669,11 +4799,13 @@ class HelionChoices(InductorChoices):
         operands: Sequence[int] = (),
         *,
         aligned_peer: bool = False,
+        stored_peer: bool = False,
     ) -> MatmulPlan:
         """The backend's plan for mat1 @ mat2 (torch.bmm at rank 3). Without mat2
         it reads mat1's dtype and device only; with it, the sizes, which
         static_layout() proved constant, and the strides and storage offsets of
-        `operands` (0: mat1, 1: mat2), whose layouts the caller has."""
+        `operands` (0: mat1, 1: mat2), whose layouts the caller has. With
+        `stored_peer`, a pointwise one counts as stored (pending_strides())."""
         backend = _backend()
         if backend is None:
             return MatmulPlan()
@@ -3694,6 +4826,10 @@ class HelionChoices(InductorChoices):
             )
             for operand in operands:
                 mat = (mat1, mat2)[operand]
+                if stored_peer and (steps := pending_strides(mat)) is not None:
+                    sizes["ab"[operand] + "_strides"] = steps
+                    sizes["ab"[operand] + "_offset"] = 0
+                    continue
                 # BaseView.get_layout() returns its source layout. After
                 # exposing a pointwise operand, e.g. (x * scale).flatten(0, 1),
                 # that can have four strides for a three-axis bmm. Only a
@@ -3703,19 +4839,8 @@ class HelionChoices(InductorChoices):
                     return MatmulPlan()
                 # A prologue on a graph input can disappear into the dot.
                 # Its tentative strides are no basis for transposing
-                # gelu(a) @ b into b.T @ gelu(a).T. A buffer computed by
-                # an earlier dot's epilogue will be stored either way.
-                # A direct pad also keeps its plan, since the scheduler
-                # never broadcasts it across the other operand's axis.
-                if (
-                    isinstance(mat.get_layout(), FlexibleLayout)
-                    and isinstance(
-                        buf := V.graph.try_get_buffer(mat.get_name()), ComputedBuffer
-                    )
-                    and isinstance(buf.data, Pointwise)
-                    and not padded_operand(buf.data)
-                    and "dot" not in dot_operand_reductions(buf.data)
-                ):
+                # gelu(a) @ b into b.T @ gelu(a).T.
+                if prologue_buffer(mat) is not None:
                     return MatmulPlan()
                 name = "ab"[operand]
                 strides = tuple(int(stride) for stride in mat.get_layout().stride)
@@ -3866,7 +4991,7 @@ class HelionChoices(InductorChoices):
             return None
         plan = self._plan(mat1, mat2, (operand,))
         stage = plan.stage[operand]
-        if stage is not None or not plan.keep_k_loop or plan.row_alignment == 1:
+        if stage is not None or plan.tile is None or plan.row_alignment == 1:
             return stage
         # A private pointwise result can supply one aligned input at
         # no extra copy cost. A second unaligned operand would leave
@@ -4316,7 +5441,7 @@ class HelionChoices(InductorChoices):
         # fusion. Check the same dense reads before and after scheduling.
         # Do not cache the store index on the original buffer before
         # layout selection. The final store may be transposed.
-        _, body, _ = copy.copy(product).get_default_sizes_body()
+        body = tentative_loop_body(product)
         return HelionChoices.matrix_operands(product, body)
 
     @staticmethod
@@ -4718,13 +5843,16 @@ class HelionChoices(InductorChoices):
         ):
             nodes = [*node1.get_nodes(), *node2.get_nodes()]
             if (
-                unsupported_side_output(nodes)
+                split_matmul_stores(nodes, node1, node2)
                 or unsupported_dot_coordinates(nodes)
                 or unsupported_dot_view(nodes)
                 or unsupported_stores_beside_dot(nodes)
             ):
                 return False
-            if split_products(node1, node2):
+            if split_products(node1, node2) or widens_shared_product(node1, node2):
+                return False
+            if leaves_register_mma(node1, node2):
+                restore_unfused_reindex(node1)
                 return False
             if projected_operand(node2):
                 return False

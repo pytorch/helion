@@ -3426,12 +3426,22 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         def fn(a, b):
             return a.tanh() @ b.tanh()
 
-        a = randn(128, 256, dtype=torch.bfloat16)
-        b = randn(256, 128, dtype=torch.bfloat16)
-        # Each torch.tanh(tmp).to(torch.bfloat16) rounds before the dot.
-        # FP32 eager skips both casts and differs near cancellation.
-        (source,) = self.compile(fn, a, b, expected=fn(a, b), backend="cute")
-        self.assertEqual(source.count("torch.tanh("), 2)
+        # Each tanh rounds to bf16 before the dot. FP32 eager skips both
+        # casts and differs near cancellation. A short K keeps both tanhs
+        # in the dot. A longer K can call one pointwise kernel twice:
+        #     tanh(a, buf0)
+        #     tanh(b, buf1)
+        #     mm(buf0, buf1, out)
+        for k in (64, 256):
+            with self.subTest(k=k):
+                a = randn(128, k, dtype=torch.bfloat16)
+                b = randn(k, 128, dtype=torch.bfloat16)
+                sources = self.compile(fn, a, b, expected=fn(a, b), backend="cute")
+                if k == 64:
+                    (source,) = sources
+                    self.assertEqual(source.count("torch.tanh("), 2)
+                else:
+                    self.assertIn("torch.tanh(", self.code)
 
     @needs_native_matmul
     def test_matmul_prologues_and_epilogue(self):
