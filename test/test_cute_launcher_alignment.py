@@ -325,9 +325,16 @@ def _capi_executor_class() -> type:
             self.by_reference = by_reference
             self.pointer_index = pointer_index
             self.error_code = error_code
-            self.cuda_result = ctypes.c_int32(0)
             self._has_cuda_result = True
-            self._cuda_result_addr = ctypes.addressof(self.cuda_result)
+            if isinstance(
+                getattr(jit_executor.JitExecutor, "cuda_result", None), property
+            ):
+                # CuTe DSL 4.9.0 gives each launching thread a status cell of
+                # its own, made at the thread's first launch.
+                self._cuda_result_type = ctypes.c_int32
+            else:
+                self.cuda_result = ctypes.c_int32(0)
+                self._cuda_result_addr = ctypes.addressof(self.cuda_result)
             self._kernel_ptrs = None
             self._num_extra_args = 1
             self._tls = threading.local()
@@ -475,7 +482,7 @@ def test_fast_relaunch_enters_capi_executor_with_owned_packed_args(
     assert len(fastpath.packed_args) == len(fastpath.exe_args) + 1
     status_slot = fastpath.packed_args[len(fastpath.exe_args)]
     assert status_slot == ctypes.addressof(fastpath.cuda_result)
-    assert status_slot != executor._cuda_result_addr
+    assert status_slot != ctypes.addressof(executor.cuda_result)
     assert executor.calls == []
 
     assert fastpath.try_launch(
@@ -521,11 +528,11 @@ def _capi_fastpath(
 def test_fast_relaunch_reads_the_status_of_its_own_launch(
     fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The executor has one status cell for all of its launches, and only the
-    # relaunch takes the relaunch's lock: a launch of the same executor on
-    # another thread, through ``run_compiled_program``, can write the cell
-    # between the relaunch's entry and its read.  The entry here ends with
-    # such a write, of a launch that succeeded.
+    # The executor of CuTe DSL 4.8.1 has one status cell for all of its
+    # launches, and only the relaunch takes the relaunch's lock: a launch of
+    # the same executor on another thread, through ``run_compiled_program``,
+    # can write the cell between the relaunch's entry and its read.  The entry
+    # here ends with such a write, of a launch that succeeded.
     executor = _capi_executor_class()(False, error_code=9)
     common = pytest.importorskip("cutlass.base_dsl.common")
     entry = executor.capi_func
@@ -562,7 +569,16 @@ def test_fast_relaunch_keeps_the_executor_launch_without_a_status_slot(
     # keeps the executor's own launch.
     executor = _capi_executor_class()(False)
     elsewhere = ctypes.c_int32(0)
-    executor._cuda_result_addr = ctypes.addressof(elsewhere)
+    pack = executor._get_invoke_packed_args
+
+    def pack_with_another_cell(
+        exe_args: list[object],
+    ) -> ctypes.Array[ctypes.c_void_p]:
+        packed = pack(exe_args)
+        packed[len(exe_args)] = ctypes.addressof(elsewhere)
+        return packed
+
+    executor._get_invoke_packed_args = pack_with_another_cell
     fastpath = _capi_fastpath(monkeypatch, executor)
     assert fastpath.packed_args is None
     assert fastpath.try_launch(

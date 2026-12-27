@@ -54,23 +54,37 @@ if TYPE_CHECKING:
 # mirror: ``PipelineTmaUmma.create`` / ``PipelineUmmaAsync.create`` minus the
 # serial warp-0 mbarrier init (``MbarrierArray.__init__``'s fields and
 # validation, the ``_compute_*`` mask helpers, ``_get_thread_arrive_count``,
-# ``MbarrierLayout.V0``, ``register_barrier``). 4.8.1 preserves the mirrored
-# constructors and their barrier initialization surface from 4.7.0.
-SPLIT_INIT_VALIDATED_DSL_VERSIONS = frozenset({Version("4.8.1")})
-# The exact surface the mirror was lifted from: ``MbarrierArray.__init__``'s
-# parameters and the two pipeline dataclasses' field order (positional
-# construction below).
-_MBARRIER_ARRAY_INIT_PARAMETERS = (
-    "self",
-    "barrier_storage",
-    "num_stages",
-    "agent",
-    "tx_count",
-    "mbarrier_layout",
-    "name",
-    "loc",
-    "ip",
-)
+# ``MbarrierLayout.V0``, ``register_barrier``), each with the parameters of its
+# ``MbarrierArray.__init__``. 4.9.0 adds ``defer_init``, which skips the same
+# inits, and the payload barriers of ``MbarrierLayout.V1``, which these
+# pipelines do not use; the rest of the surface is 4.8.1's.
+_MBARRIER_ARRAY_INIT_PARAMETERS = {
+    Version("4.8.1"): (
+        "self",
+        "barrier_storage",
+        "num_stages",
+        "agent",
+        "tx_count",
+        "mbarrier_layout",
+        "name",
+        "loc",
+        "ip",
+    ),
+    Version("4.9.0"): (
+        "self",
+        "barrier_storage",
+        "num_stages",
+        "agent",
+        "tx_count",
+        "mbarrier_layout",
+        "name",
+        "defer_init",
+        "loc",
+        "ip",
+    ),
+}
+SPLIT_INIT_VALIDATED_DSL_VERSIONS = frozenset(_MBARRIER_ARRAY_INIT_PARAMETERS)
+# The two pipeline dataclasses' field order (positional construction below).
 _PIPELINE_TMA_UMMA_FIELDS = (
     "sync_object_full",
     "sync_object_empty",
@@ -97,14 +111,14 @@ def _private_surface_matches(installed: Version | None) -> bool:
     it does not, :func:`split_barrier_init_supported` is False and the codegen
     falls back to the DSL constructors (``create(..., defer_sync=True)``, the
     serial warp-0 inits; ``cute_mma`` ``tcgen05_split_barrier_init``)."""
-    if installed not in SPLIT_INIT_VALIDATED_DSL_VERSIONS:
+    if installed is None or installed not in SPLIT_INIT_VALIDATED_DSL_VERSIONS:
         return False
     # The DSL pins a documentation signature ``(self)`` on the decorated
     # ``__init__``; the wrapped function carries the real one.
     init_parameters = tuple(
         inspect.signature(inspect.unwrap(MbarrierArray.__init__)).parameters
     )
-    if init_parameters != _MBARRIER_ARRAY_INIT_PARAMETERS:
+    if init_parameters != _MBARRIER_ARRAY_INIT_PARAMETERS[installed]:
         return False
     tma_umma_fields = tuple(f.name for f in dataclasses.fields(PipelineTmaUmma))
     umma_async_fields = tuple(f.name for f in dataclasses.fields(PipelineUmmaAsync))

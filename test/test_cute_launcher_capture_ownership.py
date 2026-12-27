@@ -437,7 +437,9 @@ def _launched_copy(
 ) -> tuple[Callable[..., torch.Tensor], list[weakref.ReferenceType[object]]]:
     """A copy of the candidate loaded and launched once, as a worker job
     does, and the DSL modules that hold the CUDA libraries it loaded, for
-    every kernel of the generated module."""
+    every kernel of the generated module. Each module refers to itself, as it
+    does through its executor in CuTe DSL 4.8.1 (not in 4.9.0), so that only
+    the collector frees it."""
     fn = _load_compiled_fn(spec)
     fn(*args)
     torch.cuda.synchronize()
@@ -457,7 +459,11 @@ def _launched_copy(
         for module in _library_modules(value)
     ]
     assert _library_modules(kernel)
-    assert all(type(module()).__name__ == "CudaDialectJitModule" for module in modules)
+    for reference in modules:
+        module = reference()
+        assert type(module).__name__ == "CudaDialectJitModule"
+        module.__dict__["_itself"] = module
+    del module
     assert _holding_libraries(modules) == [True] * len(modules)
     return fn, modules
 

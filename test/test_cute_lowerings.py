@@ -20300,7 +20300,7 @@ class TestCuteTcgen05AuxPipelineCycle2a(unittest.TestCase):
 
 @onlyBackends(["cute"])
 class TestCuteDslCompat(unittest.TestCase):
-    """The cute backend hard-requires the 4.8.1 CuTe DSL API (enforced up front
+    """The cute backend hard-requires the CuTe DSL API of 4.8.1 (enforced up front
     by ``CuteBackend.validate_environment``), so the pipeline emitters render
     the native CuTe calls directly with no per-build workarounds."""
 
@@ -20767,7 +20767,7 @@ class TestPerKiterTmaBuilders(unittest.TestCase):
             ),
             self.assertRaisesRegex(
                 exc.BackendUnsupported,
-                "requires exactly nvidia-cutlass-dsl==4.8.1",
+                "requires nvidia-cutlass-dsl 4.8.1 or 4.9.0;",
             ),
         ):
             build("cutlass.BFloat16")

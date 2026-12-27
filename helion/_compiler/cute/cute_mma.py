@@ -93,7 +93,7 @@ from .cute_epilogue import _ZERO_ARG_TARGETS
 from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
 from .cute_epilogue import find_tcgen05_grouped_tail_epilogue_for_mma
 from .cute_reshape import thread_moving_split
-from .cutedsl_compat import CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION
+from .cutedsl_compat import CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES
 from .cutedsl_compat import emit_pipeline_advance
 from .cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from .cutedsl_compat import warn_tcgen05_runtime_n_ptx_fallback
@@ -15328,10 +15328,9 @@ def _build_tcgen05_mma_issue_stmt(
         if not tcgen05_runtime_n_ptx_compatible():
             raise exc.BackendUnsupported(
                 "cute",
-                "runtime UMMA-N raw PTX requires exactly "
-                "nvidia-cutlass-dsl=="
-                f"{CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION}; revalidate the "
-                "PTX before enabling it for another CuTe DSL release",
+                "runtime UMMA-N raw PTX requires nvidia-cutlass-dsl "
+                f"{CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES}; revalidate the PTX "
+                "before enabling it for another CuTe DSL release",
             )
         if (input_dtype_str, acc_dtype_str) != (
             "cutlass.BFloat16",
@@ -15340,7 +15339,7 @@ def _build_tcgen05_mma_issue_stmt(
             raise exc.BackendUnsupported(
                 "cute",
                 "runtime UMMA-N raw PTX is validated only for BF16/FP32 under the "
-                f"CuTe {CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION} "
+                f"CuTe {CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES} "
                 "compatibility contract",
             )
         # This fallback is covered by the central validated CuTe compatibility
