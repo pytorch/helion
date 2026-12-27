@@ -379,5 +379,5 @@ def _grouped_offsets_k64(a: torch.Tensor, weights: torch.Tensor, offsets: torch.
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__grouped_offsets_k64, (2, 1, min((16 * 2 + 2 - 1) // 2 * ((2048 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((1536 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1), max(1, _NUM_SM // 2))), offsets, a, weights, out, block=(32, 8, 1))
+    _launcher(_helion__grouped_offsets_k64, (2, 1, min((16 * 2 + 2 - 1) // 2 * ((2048 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0) * ((1536 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1), max(1, _NUM_SM // 2))), offsets, a, weights, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out

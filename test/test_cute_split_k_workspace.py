@@ -28,6 +28,7 @@ from helion._compiler.cute import target_facts
 from helion._compiler.cute.autotune.heuristics.cute_split_k_workspace import (
     CuteSplitKWorkspaceHeuristic,
 )
+from helion._compiler.cute.compile_options import TCGEN05_PERSISTENT_PTXAS_OPTIONS
 from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._compiler.cute.split_k_workspace import analyze_split_k_workspace
 from helion._compiler.cute.split_k_workspace import atomic_epilogue_geometry
@@ -3129,10 +3130,15 @@ def test_workspace_launches_preserve_compile_options(atomic: bool) -> None:
         and node.func.id == "_launcher"
     ]
     assert len(launches) == 2
-    for launch in launches:
-        options = [
-            ast.literal_eval(keyword.value)
-            for keyword in launch.keywords
-            if keyword.arg == "cute_compile_options"
-        ]
-        assert options == ["--ptxas-options='--apply-controls compile-controls.txt'"]
+    options = [
+        ast.literal_eval(keyword.value)
+        for launch in launches
+        for keyword in launch.keywords
+        if keyword.arg == "cute_compile_options"
+    ]
+    # The second is the producer of the partial products, a persistent kernel.
+    controls = "--apply-controls compile-controls.txt"
+    assert options == [
+        f"--ptxas-options='{controls}'",
+        f"--ptxas-options='{TCGEN05_PERSISTENT_PTXAS_OPTIONS} {controls}'",
+    ]

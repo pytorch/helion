@@ -255,7 +255,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f1_one_shot_role_scheduler)
@@ -533,7 +533,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((1024 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((1024 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (1, 1, min((1024 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((1024 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f1_static_persistent_cluster_m1)
@@ -797,7 +797,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f1_static_persistent_cluster_m2)
@@ -1088,7 +1088,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, block=(32, 6, 1))
+    _launcher(_helion__matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, block=(32, 6, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f2_p1_scheduler_warp_one_cta)
@@ -1409,7 +1409,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (1, 1, min((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, _NUM_SM)), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f2_store_warp_aux_merge)
@@ -1813,7 +1813,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f6_c_input_warp_simt_aux)
@@ -2227,7 +2227,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_f6_c_input_warp_tma_aux)
@@ -2639,7 +2639,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, residual, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_full_edge_scheduler_split)
@@ -3307,7 +3307,7 @@ def _residual_matmul(a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, *
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__residual_matmul, (2, 1, min(((5000 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((5000 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1))
+    _launcher(_helion__residual_matmul, (2, 1, min(((5000 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((5000 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1, max(1, _NUM_SM // 2))), a, b, out, residual, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_p3_clc_cluster_m1)
@@ -3660,7 +3660,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 128
     _BLOCK_SIZE_1 = 128
-    _launcher(_helion__matmul, (1, 1, (4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (1, 1, (4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_p3_clc_cluster_m2)
@@ -4007,7 +4007,7 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__matmul, (2, 1, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (2, 1, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * ((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1) * 1), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
 
 --- assertExpectedJournal(TestRoleLocalRenders.test_p3_clc_cluster_n2)
@@ -4354,5 +4354,5 @@ def _matmul(a: torch.Tensor, b: torch.Tensor, *, _launcher=_default_cute_launche
     _NUM_SM = helion.runtime.get_num_sm(a.device)
     _BLOCK_SIZE_0 = 256
     _BLOCK_SIZE_1 = 256
-    _launcher(_helion__matmul, (2, 2, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * (((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 + 2 - 1) // 2) * 1), a, b, out, block=(32, 8, 1))
+    _launcher(_helion__matmul, (2, 2, ((4096 + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0 * 2 + 2 - 1) // 2 * (((4096 + _BLOCK_SIZE_1 - 1) // _BLOCK_SIZE_1 + 2 - 1) // 2) * 1), a, b, out, block=(32, 8, 1), cute_compile_options="--ptxas-options='--register-usage-level=6'")
     return out
