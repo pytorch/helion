@@ -3266,6 +3266,9 @@ def plan_tcgen05_regions(
         )
     if column > TCGEN05_MAX_TMEM_COLS:
         raise _decline(f"{column} TMEM columns exceed {TCGEN05_MAX_TMEM_COLS}")
+    if len(tma) > TMA_MAX_MAPS:
+        # (As in plan_tcgen05.)
+        raise _decline(f"{len(tma)} tensor maps exceed {TMA_MAX_MAPS}")
     ring_tx = {
         loop: sum(
             (tile.tma or tile.raw_tma).bytes  # type: ignore[union-attr]

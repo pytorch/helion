@@ -1449,9 +1449,32 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         return Config(**values)
 
     @classmethod
+    def _members_default(cls, env: CompileEnvironment) -> Config | None:
+        """The first seed of a members loop that runs as it is written.
+
+        x @ w and x @ v in one loop over K = 1024 otherwise start from
+            block_sizes=[64, 32, 16], tcgen05_ab_stages=2
+        in 64 short K trips behind a ring of two."""
+        state = env.config_spec._cute_tcgen05_config
+        for seed in seeds.autotune_seed_configs(state):
+            values = _promoted_values(seed)
+            if _promotable_seed_view(state, values) is None:
+                continue
+            rendered = _rendered_values(env.config_spec, values)
+            # (an epilogue with a bias runs persistent_blocked)
+            if rendered["pid_type"] != "flat" and all(
+                rendered.get(key) == values.get(key)
+                for key in ("block_sizes", "tcgen05_cluster_m")
+            ):
+                return Config(**values)
+        return None
+
+    @classmethod
     def _pick(cls, env: CompileEnvironment, device_ir: DeviceIR) -> Config | None:
         spec = env.config_spec
         state = spec._cute_tcgen05_config
+        if state.member_count > 1 and state.matmul_inputs_tma_provable:
+            return cls._members_default(env)
         # Only kernels whose pipeline the compiler proved: TMA operands, and
         # the paired-pipeline allocation facts or, for the edge + K-tail
         # family, a plain dense GEMM body (``_edge_k_tail_default``).

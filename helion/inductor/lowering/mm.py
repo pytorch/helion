@@ -22,7 +22,6 @@ from torch._inductor.virtualized import ops
 from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import align_matrix_rows
-from ..choices import realize_dot_operand
 from ..fx_passes.cat_reductions import STORAGE_OPS
 from ..fx_passes.cat_reductions import UNMARKED_VIEWS
 from ..support import HALF_DTYPES
@@ -351,19 +350,6 @@ def register_mm() -> None:
     _register_product(aten.mm, lower_mm)
 
 
-def computes_from_index(value: ir.IRNode) -> bool:
-    """Whether `value` is computed where it is read, with the index of each
-    element, as the masks of a pad or a cat are."""
-    storage = value.data if isinstance(value, ir.TensorBox) else value
-    while isinstance(storage, ir.BaseView):
-        storage = storage.data
-    source = storage.data if isinstance(storage, ir.StorageBox) else storage
-    return (
-        isinstance(source, ir.Pointwise)
-        and "index_expr" in source.inner_fn_opcount().used_ops
-    )
-
-
 def lowering_of_addmm(
     op: torch._ops.OpOverload, replaced: Callable[..., Any] | None
 ) -> Callable[..., Any]:
@@ -419,13 +405,8 @@ def lowering_of_addmm(
             and V.choices.use_native_matmul(mat1, mat2)
         ):
             return None
-        # pad_mm pads a bias as cat([bias, zeros]). In the dot's kernel the
-        # two parts split the loop over columns, which no CuTe MMA runs:
-        #     for tile_y, tile_x in hl.tile([8832, 483]):
-        #     for tile_y, tile_x in hl.tile([8832, 5]):
-        # From a buffer of its own the dot reads it as in2[tile_x].
-        if helion_config.backend == "cute" and computes_from_index(inp):
-            realize_dot_operand(inp)
+        if helion_config.backend == "cute":
+            V.choices.realize_addmm_bias(inp, mat1, mat2)
         product = multiply(mat1, mat2, torch.float32)
         if alpha != 1:
             product = lowerings[aten.mul](alpha, product)

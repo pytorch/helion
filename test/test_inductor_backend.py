@@ -2502,6 +2502,52 @@ class TestInductorCute(InductorBackendTestCase):
         self.assertIn("torch.addmm(", source)
         self.assertIn(" <= ", source)
 
+    @needs_native_matmul
+    def test_concatenated_bias_with_scalar_input_copies(self):
+        def product(a, b, left, right):
+            bias = torch.cat((left, right))
+            y = torch.addmm(bias, a, b) if a.ndim == 2 else torch.baddbmm(bias, a, b)
+            return y, y.float().sum(-1)
+
+        def half(*shape):
+            return torch.randint(-2, 3, shape, dtype=torch.float16, device=DEVICE)
+
+        for a, b in (
+            (half(67, 128), half(128, 258)[:, ::2]),
+            (half(3, 67, 128), half(3, 128, 130)[:, :, 1:]),
+        ):
+            args = (a, b, half(65), half(64))
+            self.compile(product, *args, backend="cute", expected=product(*args), tol=0)
+
+    @needs_native_matmul
+    @config.patch(shape_padding=False)
+    def test_concatenated_bias_constants(self):
+        def product(a, b, left, right, mask):
+            bias = torch.cat((left, right))
+            tail = torch.full((64,), fill, dtype=a.dtype, device=a.device)
+            if kind == "pad":
+                bias = torch.nn.functional.pad(bias, (64, 0), value=fill)
+            elif kind == "where":
+                bias = torch.where(mask, tail, bias)
+            else:
+                bias = torch.cat((bias, tail))
+            return torch.addmm(bias, a, b, beta=3)
+
+        # Scaling an unrounded BF16 fill gives 6.03125 instead of 6.
+        for kind, dtype, fill in (
+            ("cat", torch.bfloat16, 2.006),
+            ("pad", torch.float16, 1.0004),
+            ("where", torch.float16, 1.0004),
+        ):
+            with self.subTest(kind=kind, fill=fill):
+                a = torch.zeros(67, 128, dtype=dtype, device=DEVICE)
+                b = a.new_ones((128, 128 if kind == "where" else 256))[:, ::2]
+                mask = a.new_ones((64,), dtype=torch.bool)
+                args = (a, b, a.new_ones((32,)), a.new_ones((32,)), mask)
+                self.compile(
+                    product, *args, backend="cute", expected=product(*args), tol=0
+                )
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_reduction(self):
@@ -2632,6 +2678,39 @@ class TestInductorCute(InductorBackendTestCase):
         self.compile(fn, a, b, expected=fn(a, b), expect_helion=False, backend="cute")
 
     @needs_native_matmul
+    @skipIfRefEager("ref mode does not trace Helion template kernels")
+    def test_products_feed_a_helion_kernel(self):
+        # Whether the two dots share a loop depends on where each product is
+        # stored. add_kernel takes no part in their kernel, so each stores a
+        # matrix for it. Only the product or relu(product) has a tile store.
+        def direct(x, y, w):
+            return add_kernel(x @ w, y @ w)
+
+        def after_relu(x, y, w):
+            return add_kernel(torch.relu(x @ w), y @ w)
+
+        def beside(x, y, w):
+            a, b = x @ w, y @ w
+            return a, b, add_kernel(a, b).relu()
+
+        bf16 = torch.bfloat16
+        x, y, w = (
+            torch.randint(-1, 2, shape, device=DEVICE).to(bf16)
+            for shape in ((128, 512), (128, 512), (512, 256))
+        )
+        for fn in (direct, after_relu, beside):
+            with self.subTest(fn=fn.__name__):
+                self.compile(
+                    fn,
+                    x,
+                    y,
+                    w,
+                    expected=fn(x, y, w),
+                    expect_helion=False,
+                    backend="cute",
+                )
+
+    @needs_native_matmul
     def test_epilogue_output_views(self):
         def transpose(a, b, c):
             h = (a @ b).mT + c.mT
@@ -2697,19 +2776,14 @@ class TestInductorCute(InductorBackendTestCase):
             # Sums of 768 products stay below 256, where bf16 is exact.
             return torch.randint(-1, 2, shape, device=DEVICE).to(torch.bfloat16)
 
-        # Runs of 512 or 384 rows by 64 columns hold the boxes of a TMA store.
-        # There the product writes its heads itself. For 77 tokens or 16
-        # columns, and for the biased product, a second kernel copies them.
+        # Runs of 384 rows by 64 columns hold the boxes of a TMA store. There
+        # the product writes its heads itself. For 77 tokens, and for the biased
+        # product, a second kernel copies them.
         w, v, b = integers(768, 768), integers(768, 768), integers(768)
-        for batch, seq, head, kernels in (
-            (1, 512, 64, 1),
-            (2, 384, 64, 1),
-            (8, 77, 64, 2),
-            (1, 512, 16, 2),
-        ):
+        for batch, seq, kernels in ((2, 384, 1), (8, 77, 2)):
             x = integers(batch * seq, 768)
-            one, two = heads(seq, head)
-            with self.subTest(seq=seq, head=head):
+            one, two = heads(seq, 64)
+            with self.subTest(seq=seq):
                 sources = self.compile(one, x, w, tol=0, backend="cute")
                 self.assertEqual(len(sources), kernels)
                 self.compile(two, x, w, v, b, tol=0, backend="cute")

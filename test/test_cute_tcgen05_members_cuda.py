@@ -152,7 +152,7 @@ def _inputs(m: int, n: int, k: int, members: int, *, kn: bool = False):
         (500, 488, 256, 128, 2),  # output edges on the pair
         (2048, 197, 256, 32, 2),  # register stores of 16 columns per CTA
         (64, 1024, 64, 32, 1),  # a decode's seed: whole 64-row one-CTA tiles
-        (56, 512, 256, 128, 2),  # a decode's pair seed: one CTA has no rows
+        (56, 8192, 256, 128, 2),  # a decode's pair seed: one CTA has no rows
     ],
 )
 def test_stacked_members_match_their_gemms(m, n, bm, bn, cluster_m):
@@ -165,6 +165,39 @@ def test_stacked_members_match_their_gemms(m, n, bm, bn, cluster_m):
         torch.testing.assert_close(
             y.float(), x.float() @ w.float().t(), atol=2e-2, rtol=2e-2
         )
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (616, 768, 768),  # 36 pairs of 256 x 128: under a quarter of the SMs
+        (700, 1000, 1000),  # every axis ends in a partial tile
+        (1100, 300, 1016),  # output rows that no TMA store addresses
+        (2100, 520, 72),  # one whole K tile and an 8-deep one
+    ],
+)
+def test_the_seeds_of_members_clip_every_edge(m, n, k):
+    # NaN follows column k - 1 of each row. One read of it, by the TMA box of
+    # the last K tile, spoils a row of outputs.
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+
+    def rows(count: int, scale: float) -> torch.Tensor:
+        t = torch.full((count, k + 8), float("nan"), device=DEVICE)
+        t[:, :k] = torch.randn(count, k, device=DEVICE, generator=g) * scale
+        return t.to(torch.bfloat16)[:, :k]
+
+    x, w0, w1 = rows(m, 1.0), rows(n, k**-0.5), rows(n, k**-0.5)
+    bound = members2.bind((x, w0, w1))
+    default = bound.config_spec.default_config()
+    assert "tma_atom_b_m1" in bound.to_code(default)
+    for config in (default, *bound.config_spec.compiler_seed_configs):
+        ys = bound.compile_config(config)(x, w0, w1)
+        for y, w in zip(ys, (w0, w1), strict=True):
+            torch.testing.assert_close(
+                y.float(), x.float() @ w.float().t(), atol=2e-2, rtol=2e-2
+            )
 
 
 @skipIfNotCUDA()
@@ -536,3 +569,57 @@ def test_members_add_the_bias_of_their_own_columns(cluster_m):
     y0, y1 = bound.compile_config(helion.Config.from_dict(config))(*args)
     assert torch.equal(y0, (x.float() @ w0.float().t() + b).bfloat16())
     assert torch.equal(y1, (x.float() @ w1.float().t() - b).bfloat16())
+
+
+def _padded(shape: tuple[int, ...], scale: float, g: torch.Generator) -> torch.Tensor:
+    """Random values inside a larger tensor of NaN."""
+    t = torch.full([size + 8 for size in shape], float("nan"), device=DEVICE)
+    box = tuple(slice(size) for size in shape)
+    t[box] = torch.randn(shape, device=DEVICE, generator=g) * scale
+    return t.to(torch.bfloat16)[box]
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+@pytest.mark.parametrize(
+    "epilogue,m,n,k",
+    [
+        ("bias", 616, 768, 768),
+        ("bias", 197, 768, 768),  # one row of pairs, all of them partial
+        ("bias", 700, 1000, 1000),
+        ("rows", 700, 1000, 1000),
+        ("residual", 700, 1000, 1000),
+    ],
+)
+def test_the_epilogues_of_members_clip_every_edge(epilogue, m, n, k):
+    # NaN lies past the last row and column of every input. An epilogue that
+    # read it would spoil an output.
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    count = 3 if epilogue == "bias" else 2
+    x = _padded((m, k), 1.0, g)
+    ws = [_padded((n, k), k**-0.5, g) for _ in range(count)]
+    dots = [x.float() @ w.float().t() for w in ws]
+    if epilogue == "bias":
+        bs = [_padded((n,), 0.5, g) for _ in ws]
+        args = (x, *ws, *bs)
+        bound = _qkv_bias_act.bind(args)
+        q, key, v = (dot + b.float() for dot, b in zip(dots, bs, strict=True))
+        expected = torch.nn.functional.silu(q), key, v.relu()
+    elif epilogue == "rows":
+        r = _padded((m,), 0.5, g).float()
+        args = (x, *ws, r)
+        bound = _colvec_gemm2.bind(args)
+        expected = (
+            torch.nn.functional.silu(r[:, None] * dots[0]),
+            r[:, None] * dots[1],
+        )
+    else:
+        rs = [_padded((m, n), 0.5, g) for _ in ws]
+        args = (x, *ws, *rs)
+        bound = _members2_res.bind(args)
+        expected = tuple(dot + r.float() for dot, r in zip(dots, rs, strict=True))
+    spec = bound.config_spec
+    for config in (spec.default_config(), *spec.compiler_seed_configs):
+        assert config.config["tcgen05_cluster_m"] == 2
+        for y, ref in zip(bound.compile_config(config)(*args), expected, strict=True):
+            torch.testing.assert_close(y.float(), ref, atol=2e-2, rtol=2e-2)

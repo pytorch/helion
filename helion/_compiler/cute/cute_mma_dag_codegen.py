@@ -951,10 +951,12 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         (a window's rows at and past its runtime limit load as zero: the
         packets zero-fill them row by row, a box lands whole;
         ``tma_tile_source``), and ring slots at the swizzle pattern's
-        period.  Other tiles keep their packets."""
+        period.  Other tiles keep their packets, and so do those of the
+        tensors past the first ``TMA_MAX_MAPS``."""
         plan = self.plan
         if plan.compute != MMA_DAG_WARP or plan.loads != MMA_DAG_LOADS_TMA:
             return
+        from .cute_mma_dag_tcgen05 import TMA_MAX_MAPS
         from .cute_mma_dag_tcgen05 import _tma_dims
 
         shared: dict[tuple[object, ...], _TmaMap] = {}
@@ -1001,6 +1003,10 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 key = (load.fake, dims, box, swizzle)
                 tmap = shared.get(key)
                 if tmap is None:
+                    if len(self.tma_maps) >= TMA_MAX_MAPS:
+                        # The gradient of a recurrent weight sums sixteen
+                        # products x_t.T @ y_t in one loop, of 25 tensors.
+                        continue
                     tmap = shared[key] = _TmaMap(
                         len(self.tma_maps),
                         f"md_tma{len(self.tma_maps)}",

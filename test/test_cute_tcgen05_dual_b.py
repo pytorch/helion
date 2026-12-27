@@ -406,6 +406,18 @@ def test_dual_b_2cta_codegen_and_seeds(layout: str) -> None:
         assert "tcgen05_dual_t2r" in src
 
 
+def test_dual_b_n_major_default() -> None:
+    # A single CTA packs both weights into one stage. Splitting that
+    # stage inside a swizzle atom generates two scalar dot_product loops.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty(1152, 208, dtype=torch.bfloat16)
+        wg = torch.empty(208, 1472, dtype=x.dtype).T
+        bound = _glu_silu._bind_isolated((x, wg, torch.empty_like(wg)))
+        src = bound.to_triton_code(bound.config_spec.default_config())
+        assert "cute.gemm(" in src
+        assert "dot_acc" not in src
+
+
 def test_dual_b_shared_left_respects_loop_order() -> None:
     x = torch.empty(128, 512, dtype=torch.bfloat16)
     wg = torch.empty(1536, 512, dtype=x.dtype)

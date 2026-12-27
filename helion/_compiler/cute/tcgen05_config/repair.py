@@ -3743,6 +3743,10 @@ def _fix_cluster_m2_search_config(
         return
     if config.get(SWAP_AB_KEY) is True and _dense_swap_ab_m64_two_cta_admissible(state):
         return
+    if state.member_count > 1 and config.get("pid_type") != "flat":
+        # ``_normalize_member_group`` chose the pair. The families below are
+        # a single product's and would move its output edge to one CTA.
+        return
     if n_edge_cluster_schedule_config_supported(state, config):
         return
     if state.full_tile_added_pairing and _full_tile_schedule_config_supported(
@@ -9473,6 +9477,12 @@ def _fix_aux_edge_search_config(
         return
     if not (state.search_enabled and state.aux_kernel_detected):
         return
+    if state.member_count > 1:
+        # The C stages below suit one product. A pair of three products reads
+        # their biases into shared memory while K runs with
+        #     tcgen05_c_stages=2
+        # and from global memory after it, for each output, with 4.
+        return
     if not facts._has_any_matmul_fact_edge_tile(state, config):
         return
 
@@ -10929,6 +10939,13 @@ def _normalize_member_group(
                     and block_sizes[n_index] < 128 <= cap
                 ):
                     block_sizes[n_index] = 128
+        if (
+            fixes.get("tcgen05_cluster_m", config.get("tcgen05_cluster_m", 1)) == 2
+            and isinstance(block_sizes[n_index], int)
+            and block_sizes[n_index] < 16
+        ):
+            # (a pair's MMA takes 16 columns at least)
+            block_sizes[n_index] = 16
         # CuTe refuses an 8-column K-major B stage of 32-byte K rows
         # (``cute_mma``: "tcgen05 K-major B TMA with block_n=8 needs
         # block_k * itemsize >= 64"): a narrow whole-tile repair (e.g. 24
@@ -13370,6 +13387,11 @@ def _fix_search_config_body(
         config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
     _fix_grouped_worklist_search_config(state, config)
     _fix_aux_edge_search_config(state, config)
+    # A members loop moves an output edge from one CTA to the pair. Judge
+    # its AB ring on that tile: two members of 616 x 768 x 768 seed
+    #     block_sizes=[256, 32, 64], tcgen05_ab_stages=9
+    # and one CTA holds fewer stages of 256 rows.
+    _normalize_member_group(state, config, fix_invalid=True)
     _fix_cluster_m2_search_config(state, config)
     if (
         state.tile_factor is not None

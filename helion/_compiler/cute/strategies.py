@@ -334,6 +334,11 @@ _TCGEN05_SMEM_SWIZZLE_BYTE_TO_MIN_MAJOR_BYTES: dict[int, int] = {
 }
 
 
+def dual_b_smem_columns(dtype_bytes: int) -> int:
+    """Columns in one SMEM swizzle atom of an N-major B."""
+    return max(TCGEN05_LEGAL_SMEM_SWIZZLE_BYTES) // dtype_bytes
+
+
 def smem_swizzle_min_major_mode_bytes(swizzle_bytes: int) -> int:
     """Smallest legal major-mode bytes-per-row for the given swizzle.
 

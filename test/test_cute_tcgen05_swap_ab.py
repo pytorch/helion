@@ -425,9 +425,9 @@ def test_members_loop_over_few_rows_runs_swapped_member_major() -> None:
 
 def test_swapped_members_edges_and_small_k_handling() -> None:
     # 8 tokens narrow bn to 8 and keep bk >= 32 (64 B K-major B); a weight
-    # edge (N=1000) promotes the default to the CTA pair and skips the
-    # non-whole one-CTA seed; a 24-row members_t narrows bn to 8 for whole
-    # one-CTA tiles and keeps bk >= 32.
+    # edge (N=1000) moves the default and the seeds to the CTA pair, whose
+    # MMA takes 16 columns at least; a 24-row members_t narrows bn to 8 for
+    # whole one-CTA tiles and keeps bk >= 32.
     with gb300_target(), forbid_cuda_work():
         b8 = members2._bind_isolated(_m_args(8, 512, 512))
         default8 = b8.config_spec.default_config()
@@ -436,9 +436,12 @@ def test_swapped_members_edges_and_small_k_handling() -> None:
         assert "tcgen05_member_idx" in b8.to_code(default8)
 
         bedge = members2._bind_isolated(_m_args(16, 1000, 512))
-        assert bedge.config_spec.default_config().config["tcgen05_cluster_m"] == 2
-        assert not bedge.config_spec.autotune_seed_configs()
-        assert "CtaGroup.TWO" in bedge.to_code(bedge.config_spec.default_config())
+        seeds = bedge.config_spec.autotune_seed_configs()
+        assert seeds
+        for config in (bedge.config_spec.default_config(), *seeds):
+            assert config.config["tcgen05_cluster_m"] == 2
+            assert config.config["block_sizes"][0] == 16
+            assert "CtaGroup.TWO" in bedge.to_code(config)
 
         bt24 = members2_t._bind_isolated(_m_args(24, 14336, 4096))
         assert not bt24.config_spec.tcgen05.swap_ab

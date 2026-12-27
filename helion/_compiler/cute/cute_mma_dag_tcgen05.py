@@ -131,6 +131,7 @@ from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
 from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
+from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import padded_fragment_rows
 from .cute_mma_dag import staged_store_reason
@@ -506,6 +507,23 @@ def operand_k_major(operand: Operand) -> bool:
     return not operand.trans
 
 
+def operand_maps(env: CompileEnvironment, program: MmaDagProgram) -> int:
+    """The tensor maps that the operands of the dots take at least: one per
+    tensor that a bulk copy can load. The queries of a paged attention, whose
+    index map addresses a flat tensor, are none."""
+    return len(
+        {
+            (load.fake, tuple(_tma_dims(load)))
+            for dot in program.dots
+            for operand in (dot.a, dot.b)
+            if (load := operand.load) is not None
+            and load.index_map is None
+            and fits_tensor_map(load)
+            and async_tile_reason(env, load, operand.cols_pos) is None
+        }
+    )
+
+
 def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     """The tcgen05 admission facts of ``program`` (None: not admitted on this
     target or program shape)."""
@@ -517,6 +535,14 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # A folded tile's row limit that a pass would drop: the planner
         # declines every config (``plan_mma_dag``), so the mode is no
         # choice of the search, its seeds or a config that names tiles alone.
+        return None
+    if operand_maps(env, program) > TMA_MAX_MAPS:
+        # Both emitters land these operands through maps. The gradient of a
+        # recurrent weight sums x_t.T @ y_t over the steps t in one loop:
+        #     acc = torch.addmm(acc, in0[tile_y, tile_r], in1[tile_r, tile_x])
+        #     acc1 = torch.addmm(acc1, in2[tile_y, tile_r], in3[tile_r, tile_x])
+        #     ...
+        # Past the sixteenth tensor the warp mode copies packets instead.
         return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
@@ -2489,6 +2515,10 @@ def plan_tcgen05(
         )
     if column > TCGEN05_MAX_TMEM_COLS:
         raise _decline(f"{column} TMEM columns exceed {TCGEN05_MAX_TMEM_COLS}")
+    if len(tma) > TMA_MAX_MAPS:
+        # Every operand tile of the pipeline lands through a map. The warp mode
+        # copies the tiles of further tensors in packets.
+        raise _decline(f"{len(tma)} tensor maps exceed {TMA_MAX_MAPS}")
     return Tcgen05Plan(
         warps=warps,
         stages=stages,

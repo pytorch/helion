@@ -19,6 +19,8 @@ from ..fx_passes.explicit_casts import lowering_of_explicit_cast
 from ..fx_passes.explicit_casts import lowering_of_foreach_map
 from .attention_copy import CLONE
 from .attention_copy import lowering_of_attention_copy
+from .cat import CAT
+from .cat import lowering_of_cat
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
@@ -46,7 +48,7 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS, of aten.addmm and aten.baddbmm, of
+    reduction of REDUCTIONS, of aten.addmm, aten.baddbmm and aten.cat, of
     aten.constant_pad_nd, of
     prims.convert_element_type, of foreach_map, of prepare_softmax_online, of
     as_strided and as_strided_copy and of aten.div (Tensor, Tensor_mode,
@@ -59,10 +61,12 @@ def register_lowerings() -> None:
     it; a downcast that the program asks for rounds, also in the body of a
     foreach_map; a division by an online softmax's sum multiplies by its
     reciprocal. Float floor division takes out the remainder first and
-    truncating tensor division rounds the quotient before truncation. The
-    aten.clone that attention ops read in slices is stored."""
+    truncating tensor division rounds the quotient before truncation. A cat
+    with shared pointwise producers can write its slices alongside their
+    other output. The aten.clone that attention ops read in slices is stored."""
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
+        (CAT, lowering_of_cat),
         (CLONE, lowering_of_attention_copy),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
