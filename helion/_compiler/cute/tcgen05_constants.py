@@ -20,6 +20,9 @@ from typing import cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+# Warp MMA tiles that can compete with a native tile on scalar copies.
+COLLECTIVE_M_SIZES = (32, 64, 128)
+
 # Validated CtaGroup.TWO autotune/runtime envelope for the B200 CuTe path.
 # Re-verify the K-cap runtime and guard-boundary tests before raising the
 # K-tile threshold or broadening the tile shape.
@@ -1441,6 +1444,15 @@ TCGEN05_MAX_TMEM_COLS = 512
 TCGEN05_TMEM_A_TWO_CTA_ACC_COLS = 64
 # Upper M bound for bind-time swap-AB on decode operand prologues (1 <= M <= 32).
 TCGEN05_PROLOGUE_SWAP_AB_MAX_M = 32
+# The rows of A a plain GEMM runs swapped on (``tcgen05_swap_ab_preferred``):
+# at most 48, under the 64 rows of the plain orientation's narrowest MMA
+# tile, which more rows fill: the best searched config of each orientation
+# (GB300, bf16, cold) ran 1.26-1.27x faster swapped at 48 x 1024 x 1024 and
+# 48 x 14336 x 4096, and 1-9% slower at 64 rows. At least the 8 columns the
+# MMA's narrowest N tile holds: fewer would pad the tokens' tile past their
+# extent, which the swapped view's N does not do (one row keeps the plain
+# orientation's zero-filled 64-row tile, ``BlockSizeSpec.pads_unit_extent``).
+TCGEN05_SWAP_AB_MAX_M = 48
 # The splits a one-CTA K-split cluster takes: power-of-two cluster sizes up to
 # SM100's 16-CTA cluster (non-portable above 8, enabled by the CuTe launcher).
 TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES: tuple[int, ...] = (2, 4, 8, 16)
@@ -2364,6 +2376,31 @@ TCGEN05_LARGE_BN_PROOF_STAGE_CONFIGS = (
 # after projecting onto the CtaGroup.TWO path.
 TCGEN05_ONE_CTA_MIN_BLOCK_M = 64
 TCGEN05_ONE_CTA_MAX_BLOCK_M = 128
+
+# A stacked members MMA concatenates whole epilogue subtiles.
+TCGEN05_MEMBER_STACK_MIN_N = 32
+# A member with N-contiguous weights contributes a full swizzle atom.
+TCGEN05_MEMBER_SWIZZLE_N = 64
+
+
+def member_major_required(count: int, *, shared_rhs: bool, k_major: bool) -> bool:
+    # A0 @ B, A1 @ B cannot stack their M axes into a single MMA.
+    width = TCGEN05_MEMBER_STACK_MIN_N if k_major else TCGEN05_MEMBER_SWIZZLE_N
+    return shared_rhs or count * width > TCGEN05_TWO_CTA_BLOCK_N
+
+
+def member_stack_has_tile(count: int, m: object, n: object, *, k_major: bool) -> bool:
+    # When a CTA pair cannot fit the N-major members' swizzle atoms,
+    # a single persistent CTA needs whole tiles in both dimensions.
+    return (
+        k_major
+        or count * 2 * TCGEN05_MEMBER_SWIZZLE_N <= TCGEN05_TWO_CTA_BLOCK_N
+        or (
+            isinstance(m, int)
+            and isinstance(n, int)
+            and m % TCGEN05_ONE_CTA_MAX_BLOCK_M == n % TCGEN05_MEMBER_SWIZZLE_N == 0
+        )
+    )
 
 
 def tcgen05_grouped_worklist_block_sizes(

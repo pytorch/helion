@@ -167,6 +167,7 @@ from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_thread_owned
 from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
+from ..tcgen05_constants import tcgen05_two_cta_max_k_tiles
 from ..tcgen05_schedule_facts import n_edge_cluster_schedule_defaults
 from . import facts
 from . import repair
@@ -5790,16 +5791,15 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     ]
     if not tiles and isinstance(m_extent, int):
         tiles = [(64, 1)] if m_extent % 64 == 0 else [(256, 2)]
-    bk = seed_block_k(state, 64)
+    # (a K below 64 streams its search's widest tiles: 32 and 16 for K = 48)
+    bk = min(seed_block_k(state, 64), bounds[2][1])
 
     def narrowed(bm: int, cluster_m: int, member_major: bool) -> tuple[int, bool]:
         """The member tile N narrowed while the launch's tiles (member-major
         tiles one member's each) are fewer than its CTA slots, down to the
-        search's N floor (64 columns on the pair, whose paired pipeline
-        takes nothing narrower, ``_paired_pipeline_parameters``; 128 on the
-        pair for N-major members that may stack, whose shares the repair
-        keeps whole 64-column atoms), and whether its tiles then fill the
-        slots."""
+        search's N floor (32 columns on the pair, whose CTAs run 16 each;
+        128 for N-major members that may stack, whose shares the repair keeps
+        whole 64-column atoms), and whether its tiles then fill the slots."""
         bn = widest
         if not (
             isinstance(m_extent, int)
@@ -5814,7 +5814,7 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             if cluster_m == 1
             else 128
             if not state.member_major and not state.member_b_k_major
-            else max(n_low, 64)
+            else max(n_low, 32)
         )
         while bn // 2 >= floor and row_tiles * -(-n_extent // bn) < slots:
             bn //= 2
@@ -5837,7 +5837,26 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     isinstance(extent, int) and extent % block != 0
                     for extent, block in ((m_extent, bm), (n_extent, bn))
                 ):
+                    if (256, 2) in tiles:
+                        continue
+                    # The search bounds a grid ragged in M and N at 128 rows.
+                    bm, cluster_m = 256, 2
+                    bn = narrowed(bm, cluster_m, member_major)[0]
+            if (
+                cluster_m == 2
+                and isinstance(k_extent, int)
+                and isinstance(state.matmul_input_dtype, torch.dtype)
+                and -(-k_extent // bk)
+                > tcgen05_two_cta_max_k_tiles(state.matmul_input_dtype.itemsize)
+            ):
+                # (the launch guards a pair past its validated K tiles)
+                continue
+            if cluster_m == 2 and not member_major and not state.member_b_k_major:
+                # An N-major member's share of the pair is whole 64-column
+                # atoms per CTA, also for N = 64 (``repair``).
+                if 128 * members > 256:
                     continue
+                bn = 128
             if (
                 member_major
                 and state.member_major_offered
@@ -5884,9 +5903,13 @@ def _member_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             }
             if state.member_major_offered:
                 config[TCGEN05_MEMBER_MAJOR_CONFIG_KEY] = member_major
+            if cluster_m == 2 and bn < 64:
+                # (the paired pipeline takes nothing narrower than 64 columns,
+                # ``_paired_pipeline_parameters``)
+                config[TCGEN05_CTA_GROUP_CONFIG_KEY] = "auto"
             # the pair prices its C ring beside the AB ring
             # (``_validate_direct_entry_ab_stage_envelope``)
-            if cluster_m == 2:
+            elif cluster_m == 2:
                 limit = smem._paired_pipeline_stage_limit(state, config)
                 if limit is None or limit < 2:
                     continue

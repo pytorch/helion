@@ -117,6 +117,7 @@ def inductor_names_z0() -> bool:
 def fake_cuda() -> Iterator[None]:
     """A CUDA device (GB300) for Inductor's compile, on the CPU."""
     require_cuda_build()
+    import torch._dynamo.device_interface as device_interface
     import torch._dynamo.utils as dynamo_utils
     import torch._functorch.aot_autograd as aot_autograd
     import torch._inductor.compile_fx as compile_fx
@@ -138,6 +139,8 @@ def fake_cuda() -> Iterator[None]:
         ),
         mock.patch.object(compile_fx, "_check_triton_bf16_support", lambda g: None),
         mock.patch("torch.cuda.get_device_properties", lambda *a, **k: _PROPERTIES),
+        # Inductor keeps the properties of the devices for the whole process.
+        mock.patch.dict(device_interface.caching_worker_device_properties, clear=True),
         mock.patch("torch.cuda.get_device_capability", lambda *a, **k: (10, 3)),
         mock.patch("torch.cuda.is_available", lambda: True),
         mock.patch("torch.cuda.device_count", lambda: 1),

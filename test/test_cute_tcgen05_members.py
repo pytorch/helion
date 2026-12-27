@@ -325,14 +325,14 @@ def test_small_launches_seed_narrow_member_tiles() -> None:
     # A decode-sized M (the search's M bound is 64 rows) seeds a whole
     # 64-row one-CTA tile, or the pair where M is not a multiple of 64; a
     # launch whose widest tiles leave SMs idle seeds narrower member tiles,
-    # the pair's at 64 columns or more, and member-major tiles too where
+    # down to 32 columns, and member-major tiles too where
     # the stacked tiles still leave SMs idle (counting a member-major
     # seed's tiles one member's each). Every seed renders its form.
     with gb300_target(), forbid_cuda_work():
         for (m, n), expected, member_major_too in (
             ((64, 1024), [([64, 32, 64], 1)], True),
             ((56, 14336), [([256, 128, 64], 2)], False),
-            ((256, 1024), [([256, 64, 64], 2), ([128, 32, 64], 1)], True),
+            ((256, 1024), [([256, 32, 64], 2), ([128, 32, 64], 1)], True),
         ):
             bound = members2._bind_isolated(_args(2, m=m, n=n, k=1024))
             seeds = bound.config_spec.autotune_seed_configs()
@@ -381,7 +381,7 @@ def test_register_stores_fit_each_members_share() -> None:
     # subtile of 32 columns would read two products in one store.
     with gb300_target(), forbid_cuda_work():
         for kernel, count in ((members2, 2), (members3, 3)):
-            bound = kernel._bind_isolated(_args(count, m=2048, n=197, k=64))
+            bound = kernel._bind_isolated(_args(count, m=2048, n=197, k=256))
             spec = bound.config_spec
             bound.to_code(spec.default_config())
             for seed in spec.autotune_seed_configs():
@@ -1348,6 +1348,26 @@ def test_member_aux_uses_the_storage_guard_on_each_call() -> None:
         assert "tma_atom_b_m1" not in multi.to_code(multi.config_spec.default_config())
 
 
+def test_the_default_of_a_members_loop_is_a_seed() -> None:
+    # The base default streams K in blocks of 16 through a ring of two:
+    # block_sizes=[64, 32, 16], tcgen05_ab_stages=2.
+    with gb300_target(), forbid_cuda_work():
+        for m, n, k in ((256, 256, 256), (512, 512, 512), (128, 64, 1008)):
+            x = torch.empty((m, k), dtype=torch.bfloat16)
+            w = torch.empty((n, k), dtype=torch.bfloat16)
+            spec = (bound := members2._bind_isolated((x, w, w.clone()))).config_spec
+            default = spec.default_config()
+            seed = spec.compiler_seed_configs[0]
+            assert default.config["block_sizes"] == seed.config["block_sizes"]
+            assert default.config["block_sizes"][2] == 64
+            assert default.config["pid_type"] == "persistent_interleaved"
+            assert "tma_atom_b_m1" in bound.to_code(default)
+        # A persistent grid runs no 64-deep tile over a K of 48.
+        x = torch.empty((64, 48), dtype=torch.bfloat16)
+        spec = members2._bind_isolated((x, x.clone(), x.clone())).config_spec
+        assert spec.default_config().config["block_sizes"] == [64, 32, 32]
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def biased_heads(
     x: torch.Tensor,
@@ -1457,3 +1477,87 @@ def test_products_of_one_short_operand_use_register_mma(dtype: torch.dtype) -> N
                     assert code.count("_helion_mma_dag.mma_") >= 2
                     assert "cute.gemm(" not in code
             assert len(spec.cute_mma_dag_facts.dots) == 2
+
+
+@pytest.mark.parametrize(
+    "m,n,k,bias,on_tcgen05",
+    (
+        # Whole one-CTA tiles, on any grid.
+        (256, 256, 256, True, True),
+        (64, 64, 48, False, True),
+        # CTA pairs clip the edges of M, N and K.
+        (616, 768, 768, False, True),
+        (616, 768, 768, True, True),
+        (1000, 1024, 1024, True, True),
+        (300, 1000, 1000, True, True),
+        # Register MMA is faster on few outputs.
+        (300, 256, 256, False, False),
+        (300, 256, 256, True, False),
+        (100, 256, 1008, False, False),
+        # On more of them only until K outgrows the later start of a pair.
+        (127, 1024, 256, True, False),
+        (127, 1024, 1024, False, True),
+        (127, 1024, 1024, True, True),
+        # K = 48 gives the pair no whole K tile.
+        (1000, 1024, 48, True, False),
+    ),
+)
+def test_products_run_on_pairs_or_on_register_mma(
+    m: int, n: int, k: int, bias: bool, on_tcgen05: bool
+) -> None:
+    # The search kept too few CTA pairs off the persistent grid, and a K tail
+    # off any partial output tile. tcgen05 then had one flat candidate, whose
+    # threads ran acc0 = acc0 + a * b for every output.
+    x = torch.empty((m, k), dtype=torch.bfloat16)
+    w = torch.empty((n, k), dtype=x.dtype)
+    b = torch.empty((n,), dtype=x.dtype)
+    y = torch.empty((m, n), dtype=x.dtype)
+    with gb300_target(), forbid_cuda_work():
+        if bias:
+            bound = biased_heads.bind(
+                (x, w, w.clone(), b, b.clone(), y, torch.empty_like(y))
+            )
+        else:
+            bound = members2.bind((x, w, w.clone()))
+        spec = bound.config_spec
+        assert spec.tcgen05.search_enabled == on_tcgen05
+        searched = [c for _, c in ConfigGeneration(spec).seed_flat_config_pairs()]
+        for config in (spec.default_config(), *searched[:3]):
+            code = bound.to_code(config)
+            if on_tcgen05:
+                assert "tma_atom_b_m1" in code
+            else:
+                assert "_helion_mma_dag" in code
+        if on_tcgen05:
+            # The search moved a pair to one CTA and back, and cut its ring
+            # to the stages one CTA holds for 256 rows.
+            seed = spec.compiler_seed_configs[0].config
+            trips = -(-k // seed["block_sizes"][2])
+            assert searched[0].config["tcgen05_ab_stages"] == min(
+                seed["tcgen05_ab_stages"], trips
+            )
+
+
+def test_a_pair_loads_the_biases_of_members_while_k_runs() -> None:
+    # The search applied a rule for the output edges of a single product to
+    # the pair of a members loop. Its four C stages took the stores off TMA,
+    # and each thread then loaded the bias of each output once K was done.
+    x = torch.empty((616, 768), dtype=torch.bfloat16)
+    w = torch.empty((768, 768), dtype=torch.bfloat16)
+    b = torch.empty((768,), dtype=torch.bfloat16)
+    y = torch.empty_like(x)
+    with gb300_target(), forbid_cuda_work():
+        bound = biased_heads.bind(
+            (x, w, w.clone(), b, b.clone(), y, torch.empty_like(y))
+        )
+        spec = bound.config_spec
+        searched = [c for _, c in ConfigGeneration(spec).seed_flat_config_pairs()]
+        for config in (spec.default_config(), *searched):
+            assert config.config["tcgen05_c_stages"] == 2
+            code = bound.to_code(config)
+            assert "tcgen05_tma_store_atom" in code
+            # Both biases of a tile are on their way before the wait for K.
+            copies = [f"cute.copy(tcgen05_aux_rowvec_smem_{i}_pf" for i in range(2)]
+            assert max(map(code.index, copies)) < code.index(
+                "tcgen05_acc_pipeline.consumer_wait("
+            )

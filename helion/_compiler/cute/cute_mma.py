@@ -197,6 +197,7 @@ from .strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from .strategies import TCGEN05_LEGAL_SMEM_SWIZZLE_BYTES
 from .strategies import Tcgen05LayoutStrategy
 from .strategies import Tcgen05PersistenceModel
+from .strategies import dual_b_smem_columns
 from .strategies import l2_swizzle_size_from_config
 from .strategies import layout_overrides_from_config
 from .strategies import smem_swizzle_min_major_mode_bytes
@@ -344,6 +345,8 @@ from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PID_TYPE
 from .tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PROBLEM_SHAPE
 from .tcgen05_constants import TCGEN05_MAX_TMEM_COLS
 from .tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_MEMBER_STACK_MIN_N
+from .tcgen05_constants import TCGEN05_MEMBER_SWIZZLE_N
 from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_MIXED_MAJOR_PAIR_L2_PREFETCH_MAX_BN
 from .tcgen05_constants import TCGEN05_ODD_WIDTH_SUBTILE_N
@@ -371,11 +374,14 @@ from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
 from .tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from .tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
+from .tcgen05_constants import TCGEN05_SWAP_AB_MAX_M
 from .tcgen05_constants import TCGEN05_TMEM_A_STAGES
 from .tcgen05_constants import TCGEN05_TMEM_A_TWO_CTA_ACC_COLS
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
+from .tcgen05_constants import member_major_required
+from .tcgen05_constants import member_stack_has_tile
 from .tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 from .tcgen05_constants import tcgen05_c_smem_bytes_per_cta
@@ -10248,15 +10254,6 @@ def analyze_cute_mma_node(
     return candidate
 
 
-# The rows of A a plain GEMM runs swapped on (``tcgen05_swap_ab_preferred``):
-# at most 48, under the 64 rows of the plain orientation's narrowest MMA
-# tile, which more rows fill: the best searched config of each orientation
-# (GB300, bf16, cold) ran 1.26-1.27x faster swapped at 48 x 1024 x 1024 and
-# 48 x 14336 x 4096, and 1-9% slower at 64 rows. At least the 8 columns the
-# MMA's narrowest N tile holds: fewer would pad the tokens' tile past their
-# extent, which the swapped view's N does not do (one row keeps the plain
-# orientation's zero-filled 64-row tile, ``BlockSizeSpec.pads_unit_extent``).
-TCGEN05_SWAP_AB_MAX_M = 48
 # A swapped members loop runs member-major one-CTA whole tiles, so it only
 # swaps token counts that fit one whole MMA N tile (8, 16, or 32 rows; one
 # pass over the weights). Multi-pass or partial-token counts lose on wide
@@ -13543,7 +13540,7 @@ def _dual_b_config_supported(
         if (
             bk * dtype_bytes > max(TCGEN05_LEGAL_SMEM_SWIZZLE_BYTES)
             or layout_overrides_from_config(config).smem_swizzle_b is not None
-            or (not b_k_major and bn % 64 != 0)
+            or (not b_k_major and bn % dual_b_smem_columns(dtype_bytes) != 0)
         ):
             return False
     return True
@@ -20812,11 +20809,15 @@ def _tcgen05_member_group_refusal(
             f"a members loop stacks {count} x {bn} = {count * bn} B rows "
             f"into one MMA, past its {TCGEN05_TWO_CTA_BLOCK_N} columns"
         )
-    if not member_major and bn % 32 != 0:
+    if not member_major and bn % TCGEN05_MEMBER_STACK_MIN_N != 0:
         return Declined(f"a members loop's tile N is a multiple of 32 (got {bn})")
     two_cta = bool(fn.config.get("tcgen05_cluster_m", 1) == 2)
     share = bn // (2 if two_cta else 1)
-    if not member_major and candidate.operands.rhs.matrix_major != "col" and share % 64:
+    if (
+        not member_major
+        and candidate.operands.rhs.matrix_major != "col"
+        and share % TCGEN05_MEMBER_SWIZZLE_N
+    ):
         return Declined(
             "an N-major members loop stacks whole 64-column swizzle atoms "
             f"per CTA (tile N {bn})"
@@ -21844,22 +21845,23 @@ def _member_chains_have_a_tile(
     if _member_chains_run_member_major(chains, operands):
         # member-major tiles are plain GEMM tiles
         return True
-    count = len(chains)
-    n_major = operands.rhs.matrix_major != "col"
-    if n_major and count > 2:
-        m, n = operands.lhs.matrix_rows, operands.rhs.matrix_cols
-        return isinstance(m, int) and isinstance(n, int) and m % 128 == n % 64 == 0
-    return True
+    return member_stack_has_tile(
+        len(chains),
+        operands.lhs.matrix_rows,
+        operands.rhs.matrix_cols,
+        k_major=operands.rhs.matrix_major == "col",
+    )
 
 
 def _member_chains_run_member_major(
     chains: Sequence[Node], operands: _MmaOperandAnalysis
 ) -> bool:
     """``tcgen05_member_major`` before the candidate exists."""
-    if _member_shared_operand(chains) == 2:
-        return True
-    floor = 32 if operands.rhs.matrix_major == "col" else 64
-    return len(chains) * floor > TCGEN05_TWO_CTA_BLOCK_N
+    return member_major_required(
+        len(chains),
+        shared_rhs=_member_shared_operand(chains) == 2,
+        k_major=operands.rhs.matrix_major == "col",
+    )
 
 
 def _member_grid_walks_mn(
@@ -22085,11 +22087,11 @@ def tcgen05_member_major(candidate: _CuteMmaNode) -> bool:
     (``tcgen05_member_major_offered``, ``_tcgen05_member_major_tiles``)."""
     if not candidate.member_chains:
         return False
-    if tcgen05_member_varies_a(candidate):
-        # members over their own A operands: an MMA's M does not stack
-        return True
-    floor = 32 if candidate.operands.rhs.matrix_major == "col" else 64
-    return len(candidate.member_chains) * floor > 256
+    return member_major_required(
+        len(candidate.member_chains),
+        shared_rhs=tcgen05_member_varies_a(candidate),
+        k_major=candidate.operands.rhs.matrix_major == "col",
+    )
 
 
 def tcgen05_member_major_offered(candidate: _CuteMmaNode) -> bool:
@@ -40870,7 +40872,8 @@ def _emit_mma_pipeline(
         # be another root's, whose rows are other operands.
         tcgen05_partial_output_row_lookahead_eligible = (
             tcgen05_partial_output_tma_store
-            and plan.tcgen05_member_count <= 1
+            # (a member-major tile is one member's, the next tile another's)
+            and not plan.tcgen05_member_major
             and df.config.get(TCGEN05_MERGE_ROOTS_CONFIG_KEY) is not True
             and plan.tcgen05_use_role_local_epi
             and bool(tma_store_role_tile_counter)

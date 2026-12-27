@@ -18,12 +18,15 @@ from unittest.mock import patch
 import pytest
 import sympy
 import torch
+from torch._dynamo import device_interface
 from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
 from torch._higher_order_ops.foreach_map import foreach_map
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor import utils
+from torch._inductor.analysis.device_info import datasheet_tops
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
@@ -52,6 +55,8 @@ from helion._compiler import inductor_lowering_extra
 from helion._compiler.cute import inductor_plan
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
+from helion._compiler.inductor_matmul import MatmulRates
+from helion._compiler.inductor_matmul import matmul_rates
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
@@ -63,6 +68,7 @@ from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -76,6 +82,7 @@ if not requires_torch_version("2.16"):
 from itertools import starmap
 
 from helion.autotuner.benchmark_prelude import PreludeRefused
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor import tuner
@@ -99,6 +106,7 @@ from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
 from helion.inductor.lowering import register_lowerings
+from helion.inductor.lowering.cat import CAT
 from helion.inductor.lowering.division_modes import DIV_MODES
 from helion.inductor.lowering.division_modes import lowering_of_division_modes
 from helion.inductor.lowering.max_pool_gradient import SCATTER_ADD
@@ -119,6 +127,7 @@ from helion.inductor.lowering.transposed_pads import lowering_of_pads
 from helion.inductor.support import MIX_ORDER_FINISHES
 from helion.inductor.support import MIX_ORDER_LAYOUTS
 from helion.inductor.support import split_k_reduction
+from helion.runtime.config import Config
 from helion.runtime.cute.structural_config import select_structural_policy
 from helion.runtime.ref_mode import RefMode
 from helion.runtime.settings import Settings
@@ -585,7 +594,7 @@ class TestReductionOrder(TestCase):
         # helion.inductor._register() runs again in tests: a second wrapper
         # would apply a lowering twice, and permute a reduction's input twice,
         # which undoes a swap of two dims.
-        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV, *DIV_MODES]
+        ops = [*REDUCTIONS, SCATTER_ADD, CAT, PAD, ONLINE, DIV, *DIV_MODES]
         before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         register_lowerings()
         after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
@@ -1762,6 +1771,756 @@ class TestIndependentMatmul(TestCase):
                 (source,) = helion_sources(fn, x, w, b)
                 self.assertIn("hl.tile([154, 1536])", source)
 
+    def test_shared_scalar_load_cost(self):
+        def products(x, g, u):
+            return (x @ g).relu() * (x @ u)
+
+        def counts(m, effort="quick"):
+            x = cuda_tensor(m, 256)
+            g, u = [cuda_tensor(256, 1024) for _ in range(2)]
+            sources = helion_sources(
+                products, x, g, u, autotune_effort=effort, shape_padding=False
+            )
+            return [s.count("torch.addmm(") for s in sources]
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7e12, mma=40e12)
+        with (
+            patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            patch.object(torch.backends.cuda, "matmul", fp32_precision="ieee"),
+        ):
+            # Each K step reads x, g and u. At 32 rows even all three
+            # loads cost less than a launch. At 64 ignoring the shared
+            # input would still leave both dots in one loop.
+            self.assertEqual(counts(32), [2])
+            self.assertEqual(counts(64), [1, 1])
+            self.assertEqual(counts(128), [1, 1])
+            # Without a search, a lone product also updates scalars.
+            self.assertEqual(counts(128, "none"), [2])
+        with patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"):
+            self.assertEqual(counts(32), [1, 1])
+
+    def test_shared_tf32_loop_cost(self):
+        def triple(x, a, b, c):
+            return x @ a.T, x @ b.T, x @ c.T
+
+        def gate(x, a, b):
+            return torch.nn.functional.silu(x @ a.T) * (x @ b.T)
+
+        def counts(fn, m, n, k, num):
+            args = [cuda_tensor(m, k)] + [cuda_tensor(n, k) for _ in range(num)]
+            sources = helion_sources(fn, *args, shape_padding=False)
+            # Identical calls to a single-product kernel can reuse its source.
+            return max(s.count("torch.addmm(") for s in sources)
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=625e12)
+        with (
+            patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"),
+        ):
+            # Three arrays can share a warp loop while a standalone
+            # tcgen05 grid has less than a wave. More K work admits
+            # wider split-K seeds, amortizing separate launches.
+            self.assertEqual(counts(triple, 32, 256, 256, 3), 3)
+            self.assertEqual(counts(triple, 512, 1024, 256, 3), 3)
+            self.assertEqual(counts(triple, 512, 1024, 1024, 3), 1)
+            # A longer K can spread a short output grid across SMs.
+            self.assertEqual(counts(triple, 256, 256, 4096, 3), 1)
+            # A combined pointwise store can take the region emitter.
+            self.assertEqual(counts(gate, 512, 1024, 1024, 2), 2)
+
+    def test_tf32_region_tile(self):
+        def plan(m, n, k):
+            return inductor_plan.matmul_plan(
+                MatmulFacts(
+                    torch.float32,
+                    torch.float32,
+                    True,
+                    10,
+                    152,
+                    m=m,
+                    n=n,
+                    k=k,
+                    a_strides=(k, 1),
+                    b_strides=(1, k),
+                    member_strides=((1, k), (1, k)),
+                    shared_rhs=False,
+                    combined_rows=(n * 4,),
+                    products_per_loop=(2,),
+                )
+            )
+
+        # The standalone dot can zero-fill a tile. A region cannot.
+        self.assertEqual(plan(192, 96, 1024).tile.loop_tile, (64, 32))
+
+        def mixed(x, a, b, c):
+            return torch.nn.functional.silu(x @ a.T) * (x @ b.T), x @ c.T
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=625e12)
+        with (
+            patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"),
+        ):
+            args = [cuda_tensor(1024, 448) for _ in range(4)]
+            sources = helion_sources(mixed, *args, shape_padding=False)
+            # The derived output still selects a region when a
+            # third dot stores its result separately.
+            self.assertEqual(max(s.count("torch.addmm(") for s in sources), 3)
+
+    def test_tf32_shared_loads(self):
+        def gate(x, a, b, offset):
+            u = x[:, offset : offset + 256]
+            return (u @ a.T).relu() * (u @ b.T)
+
+        def expanded(x, a, b):
+            return x @ a.expand(1024, -1).T, x @ b.T
+
+        with patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"):
+            x = cuda_tensor(512, 260)
+            a, b = [cuda_tensor(1024, 256) for _ in range(2)]
+            for offset, expected in ((0, 2), (1, 1), (4, 2)):
+                src = helion_sources(gate, x, a, b, offset, shape_padding=False)
+                self.assertEqual(max(s.count("torch.addmm(") for s in src), expected)
+            src = helion_sources(
+                expanded,
+                cuda_tensor(512, 256),
+                cuda_tensor(1, 256),
+                b,
+                shape_padding=False,
+            )
+            self.assertEqual(max(s.count("torch.addmm(") for s in src), 1)
+
+    def test_independent_scalar_loops(self):
+        def backward(a, w, b, u, x, scale):
+            return (x + a @ w + b @ u) * scale
+
+        def counts(k, effort="quick"):
+            a, b = [cuda_tensor(128, k) for _ in range(2)]
+            w, u = [cuda_tensor(k, 256) for _ in range(2)]
+            src = helion_sources(
+                backward,
+                a,
+                w,
+                b,
+                u,
+                cuda_tensor(128, 256),
+                cuda_tensor(256),
+                autotune_effort=effort,
+                shape_padding=False,
+            )
+            return [s.count("torch.addmm(") for s in src]
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=40e12)
+        with (
+            patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            patch.object(torch.backends.cuda, "matmul", fp32_precision="ieee"),
+        ):
+            # Two serial loops have two loads and one dependent
+            # update each. For short loops keep the sum on chip.
+            self.assertEqual(counts(128), [2])
+            self.assertEqual(counts(256), [1, 1])
+            self.assertEqual(counts(256, "none"), [2])
+
+            # So do loops of one and of two products.
+            a, b = [cuda_tensor(128, 512) for _ in range(2)]
+            w, u, v = [cuda_tensor(512, 384) for _ in range(3)]
+            (code,) = helion_sources(
+                lambda a, b, w, u, v: (a @ w).relu() * (b @ u) * (b @ v), a, b, w, u, v
+            )
+            self.assertEqual(code.count("torch.addmm("), 3)
+
+    def test_shared_padded_operand_simt(self):
+        def products(x, g, u, b, c):
+            return torch.addmm(b, x, g).relu() * torch.addmm(c, x, u)
+
+        # Keep the gap between rows that an aligned allocation can leave.
+        x = aten.slice.Tensor(cuda_tensor(192, 512), 1, 0, 508)
+        g, u = [cuda_tensor(508, 256) for _ in range(2)]
+        b, c = [cuda_tensor(256) for _ in range(2)]
+        with patch.object(torch.backends.cuda, "matmul", fp32_precision="ieee"):
+            sources = helion_sources(
+                products, x, g, u, b, c, autotune_effort="quick", shape_padding=False
+            )
+            a, w, v = [cuda_tensor(32, 32) for _ in range(3)]
+            biases = [cuda_tensor(32) for _ in range(2)]
+            (whole,) = helion_sources(products, a, w, v, *biases, shape_padding=False)
+        self.assertEqual(whole.count("torch.mm("), 2)
+        self.assertEqual([s.count("torch.addmm(") for s in sources], [1, 1])
+
+    def test_batched_products_sharing_an_input(self):
+        def products(a, w, v):
+            y = torch.nn.functional.gelu(a)
+            return y @ w, y @ v
+
+        for dtype in (torch.bfloat16, torch.float32):
+            a = cuda_tensor(4, 480, 1024, dtype=dtype)
+            w, v = [cuda_tensor(4, 1024, 1024, dtype=dtype).mT for _ in range(2)]
+            with (
+                self.subTest(dtype=dtype),
+                patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"),
+            ):
+                sources = helion_sources(products, a, w, v, shape_padding=False)
+                # The two bmm calls can reuse the same kernel definition. Its
+                # loop has just one accumulator and can use a tensor-core dot.
+                self.assertTrue(any("torch.baddbmm(" in src for src in sources))
+                for src in sources:
+                    self.assertLessEqual(src.count("torch.baddbmm("), 1)
+
+    def test_disjoint_products_with_common_epilogue(self):
+        def fn(a, g, b, u):
+            return torch.nn.functional.silu(a @ g) * (b @ u)
+
+        def products(m, n, k):
+            a, b = [cuda_tensor(m, k, dtype=torch.bfloat16) for _ in range(2)]
+            g, u = [cuda_tensor(k, n, dtype=a.dtype) for _ in range(2)]
+            return helion_sources(fn, a, g, b, u, shape_padding=False)
+
+        first, second = products(256, 768, 1024)
+        for source in (first, second):
+            self.assertEqual(source.count("torch.addmm("), 1)
+        # Even the same pair stays together at a high launch cost.
+        rates = MatmulRates(scalar=40e12, bandwidth=7e12, mma=1e15, launch=1e-3)
+        with patch("helion.inductor.choices.matmul_rates", return_value=rates):
+            (joint,) = products(256, 768, 1024)
+            self.assertEqual(joint.count("torch.addmm("), 2)
+        # The extra launch alone costs more than rereading these inputs.
+        (short,) = products(128, 256, 64)
+        self.assertEqual(short.count("torch.addmm("), 2)
+        (medium,) = products(128, 256, 128)
+        self.assertEqual(medium.count("torch.addmm("), 2)
+        # Going from K=64 to K=256 quadruples the inputs per SM on
+        # this grid. Separate products can choose independent grids.
+        self.assertEqual(len(products(128, 256, 256)), 2)
+        # There is no tiled plan to preserve for a tiny product.
+        (small,) = products(32, 32, 32)
+        self.assertEqual(small.count("torch.mm("), 2)
+
+    def test_products_in_two_loops(self):
+        def fn(a, b, c, g, u, w):
+            return (a @ g).relu() * (b @ u) * (c @ w)
+
+        def products(m, n, k):
+            inputs = [cuda_tensor(m, k, dtype=torch.float16) for _ in range(3)]
+            weights = [cuda_tensor(k, n, dtype=torch.float16) for _ in range(3)]
+            return helion_sources(fn, *inputs, *weights, shape_padding=False)
+
+        # The second loop would contain both acc1 and acc2. Keep the
+        # inexpensive pair, but give each product its own K loop.
+        for shape in ((256, 512, 64), (128, 256, 64)):
+            sources = products(*shape)
+            self.assertEqual(sorted(s.count("torch.addmm(") for s in sources), [1, 2])
+            for source in sources:
+                self.assertEqual(
+                    source.count("for tile_r in"), source.count("torch.addmm(")
+                )
+
+        # A launch can still cost more than all three scalar dots.
+        (joint,) = products(128, 256, 16)
+        self.assertEqual(joint.count("torch.addmm("), 3)
+        self.assertEqual(joint.count("for tile_r in"), 2)
+
+    def test_pair_keeps_a_tensor_core_tile_apart(self):
+        """No tcgen05 pipeline takes a second K loop. One kernel for a @ w + b @ u
+        runs warp MMAs on 32 x 32 tiles, whatever the edges of the output."""
+
+        def dots(fn, *args):
+            code = helion_output_code(fn, *args, shape_padding=False)
+            sources = dict(re.findall(r'(?s)(\w+)_source = """(.*?)\n"""', code))
+            calls = re.findall(r"^ +(helion_fused_\w+)\(", code, re.MULTILINE)
+            counts = [sources[name].count("torch.addmm(") for name in calls]
+            return sorted(n for n in counts if n)
+
+        def bf16(*size):
+            return cuda_tensor(*size, dtype=torch.bfloat16)
+
+        def pair(a, w, b, u, x):
+            return a @ w + b @ u + x
+
+        def three(a, w, u, v, x):
+            return (a @ w.T) * torch.addmm(x, a, u.T) * (a @ v.T)
+
+        for (m, n, k), gap, expected in (
+            # Attention with 127 tokens: 21.1 us together, 12.3 us apart.
+            ((2048, 127, 512), 0, [1, 1]),
+            ((768, 154, 320), 0, [1, 1]),
+            ((1024, 1024, 64), 0, [1, 1]),
+            # One launch costs more than the rereads of a short K.
+            ((2048, 127, 64), 0, [2]),
+            ((512, 512, 64), 0, [2]),
+            # TMA cannot read rows of k + 3 values: 14.4 us together, 7.6 us
+            # apart, and 4.2 us against 4.6 us.
+            ((1024, 1024, 256), 3, [1, 1]),
+            ((512, 512, 64), 3, [2]),
+        ):
+            with self.subTest(shape=(m, n, k), gap=gap):
+                a, b = [bf16(m, k + gap)[:, :k] for _ in range(2)]
+                args = a, bf16(k, n), b, bf16(k, n), bf16(m, n)
+                self.assertEqual(dots(pair, *args), expected)
+        # The products read a and its aligned copy. Two updates of one loop
+        # then share no operand and accumulate scalars: 638.5 us, 42.6 us apart.
+        weights = [bf16(242, 628) for _ in range(3)]
+        args = bf16(2048, 630)[:, :628], *weights, bf16(2048, 242)
+        self.assertEqual(dots(three, *args), [1, 1, 1])
+
+        def biased(c, a, w, d, b, u):
+            return torch.addmm(c, a, w) + torch.nn.functional.linear(b, u, d)
+
+        def third(a, w, u, v):
+            return torch.tanh((a @ w.T) * (a @ v) * (a @ u.T))
+
+        # Tiles of 16 rows or columns have no warp MMA for two loops: 63.4 us
+        # together, 21.1 us apart.
+        for m, n in ((15, 5516), (5516, 15)):
+            with self.subTest(shape=(m, n)):
+                args = bf16(m, n), bf16(m, 440), bf16(440, n), bf16(n)
+                args = *args, bf16(m, 440), bf16(n, 440)
+                self.assertEqual(dots(biased, *args), [1, 1])
+        # Nor does a loop that reads every other column of v: 5552 us, and
+        # 98.8 us in three kernels.
+        weights = bf16(366, 4244), bf16(366, 4244), bf16(4244, 732)[:, ::2]
+        self.assertEqual(dots(third, bf16(3364, 4244), *weights), [1, 1, 1])
+
+    def test_products_of_few_columns(self):
+        """A tcgen05 tile of 8 columns takes 4 only through TMA, which cannot read
+        rows of w that are 8 bytes apart. A kernel per product then gains nothing."""
+
+        def dots(fn, *args):
+            sources = helion_sources(fn, *args, shape_padding=False)
+            return sorted(n for s in sources if (n := s.count("torch.addmm(")))
+
+        def bf16(*size, gap=0):
+            wide = cuda_tensor(*size[:-1], size[-1] + gap, dtype=torch.bfloat16)
+            return wide[:, : size[-1]]
+
+        def pair(a, b, w, u):
+            return a @ w + b @ u
+
+        def shared(a, b, w, u):
+            return a @ w + a @ u
+
+        for n, gap, fn, expected in (
+            # Threads read in1[tile_r, tile_x] in any kernel.
+            (4, 0, pair, [2]),
+            (4, 0, shared, [2]),
+            (3, 0, pair, [2]),
+            # TMA reads rows that are 16 bytes apart.
+            (4, 4, pair, [1, 1]),
+            # 6 columns take the tile of 8 with rows that a warp copies.
+            (6, 0, pair, [1, 1]),
+        ):
+            with self.subTest(n=n, gap=gap, fn=fn.__name__):
+                a, b = [bf16(4096, 1000) for _ in range(2)]
+                w, u = [bf16(1000, n, gap=gap) for _ in range(2)]
+                self.assertEqual(dots(fn, a, b, w, u), expected)
+
+    def test_gate_over_few_columns(self):
+        def gate(x, w, v):
+            return torch.nn.functional.silu(x @ w) * (x @ v)
+
+        def together(m, n, k, *, k_major=False):
+            shape = (n, k) if k_major else (k, n)
+            w, v = [cuda_tensor(*shape, dtype=torch.float16) for _ in range(2)]
+            if k_major:
+                w, v = w.T, v.T
+            x = cuda_tensor(m, k, dtype=w.dtype)
+            sources = helion_sources(gate, x, w, v, shape_padding=False)
+            return max(s.count("torch.addmm(") for s in sources) == 2
+
+        # Rows of w and v split the columns of a tcgen05 stage, and each half
+        # needs 64 of them. For 32 columns the pair took 147.6 us in one kernel
+        # and 7.0 us in two.
+        self.assertFalse(together(4096, 32, 1024))
+        self.assertTrue(together(4096, 64, 1024))
+        # Columns of w.T are contiguous in K, so either half can be narrower.
+        self.assertTrue(together(4096, 32, 1024, k_major=True))
+
+    def test_disjoint_products_with_side_stores(self):
+        def fn(a, w, b, u, c, v, residual, scale):
+            x, y, z = a @ w, b @ u, c @ v
+            return x, y, z, (residual + x + y + z) * scale
+
+        args = [
+            cuda_tensor(m, 256, dtype=torch.bfloat16)
+            for _ in range(3)
+            for m in (128, 256)
+        ]
+        for effort in ("none", "full"):
+            sources = helion_sources(
+                fn,
+                *args,
+                cuda_tensor(128, 256),
+                cuda_tensor(256),
+                autotune_effort=effort,
+            )
+            # Two identical calls can reuse a single kernel definition.
+            self.assertTrue(sources)
+            for source in sources:
+                self.assertEqual(source.count("torch.addmm("), 1)
+
+        # Precision emulation keeps all three BF16 rounding points,
+        # including the final product before the common FP32 addition.
+        code = helion_output_code(
+            fn,
+            *args,
+            cuda_tensor(128, 256),
+            cuda_tensor(256),
+            emulate_precision_casts=True,
+        )
+        self.assertEqual(code.count("extern_kernels.mm("), 3)
+        (epilogue,) = SOURCE_RE.findall(code)
+        self.assertEqual(epilogue.count("].to(torch.float32)"), 3)
+
+    def test_products_read_different_views(self):
+        def fn(x, g, u):
+            return (x @ g).relu() * (x.T @ u)
+
+        # The same buffer name does not imply a common tile of x. No tcgen05
+        # producer loads rows of x and of x.T in one K loop. Register MMA
+        # does, and one kernel suits a small output.
+        for n, dots in ((512, [2]), (1024, [1, 1])):
+            with self.subTest(n=n):
+                x, g, u = [cuda_tensor(n, n, dtype=torch.bfloat16) for _ in range(3)]
+                sources = helion_sources(fn, x, g, u, shape_padding=False)
+                self.assertEqual([s.count("torch.addmm(") for s in sources], dots)
+
+    def test_only_two_products_share_an_operand(self):
+        def fn(x, y, g, u, w):
+            return (x @ g).relu() * (x @ u) * (y @ w)
+
+        x, y = [cuda_tensor(256, 512, dtype=torch.bfloat16) for _ in range(2)]
+        g, u, w = [cuda_tensor(512, 256, dtype=x.dtype) for _ in range(3)]
+        sources = helion_sources(fn, x, y, g, u, w, shape_padding=False)
+        self.assertEqual(sorted(s.count("torch.addmm(") for s in sources), [1, 2])
+        self.assertTrue(all(s.count("for tile_r in") == 1 for s in sources))
+
+    def test_disjoint_simt_products(self):
+        def fn(a, b, c, g, u, w):
+            return (a @ g).relu() * (b @ u) * (c @ w)
+
+        inputs = [cuda_tensor(128, 512) for _ in range(3)]
+        weights = [cuda_tensor(512, 384) for _ in range(3)]
+        with patch.object(torch.backends.cuda, "matmul", fp32_precision="ieee"):
+            sources = helion_sources(
+                fn, *inputs, *weights, autotune_effort="quick", shape_padding=False
+            )
+        # The first two products reuse one standalone kernel. Each
+        # dot can now use register blocking, including the last one.
+        self.assertEqual([s.count("torch.addmm(") for s in sources], [1, 1])
+        for source in sources:
+            self.assertEqual(
+                source.count("for tile_r in"), source.count("torch.addmm(")
+            )
+
+    def test_joint_loop_with_common_epilogue(self):
+        def left(a, g, u):
+            return (a @ g).relu() * (a @ u)
+
+        def right(a, b, g):
+            return (a @ g).relu() * (b @ g)
+
+        a, b = [cuda_tensor(256, 1024, dtype=torch.bfloat16) for _ in range(2)]
+        g, u = [cuda_tensor(1024, 768, dtype=a.dtype) for _ in range(2)]
+        for fn, args in ((left, (a, g, u)), (right, (a, b, g))):
+            with self.subTest(fn=fn):
+                (source,) = helion_sources(fn, *args)
+                self.assertEqual(source.count("for tile_r in"), 1)
+                self.assertEqual(source.count("torch.addmm("), 2)
+
+    def test_thread_loaded_shared_products(self):
+        def products(x, *weights):
+            return tuple(x @ w for w in weights)
+
+        # The members producer needs aligned rows. A single loop with
+        # four warp MMA updates can instead read x[:, 1:] with threads.
+        # On a wider grid the weight reloads make separate dots cheaper.
+        for m, k, n, count, updates in (
+            (128, 16, 131, 4, 4),
+            (512, 64, 331, 4, 4),
+            (183, 232, 2048, 3, 1),
+        ):
+            with self.subTest(m=m, k=k, n=n):
+                x = cuda_tensor(m, k + 1, dtype=torch.float16).as_strided(
+                    (m, k), (k + 1, 1), 1
+                )
+                weights = [cuda_tensor(n, k, dtype=x.dtype).t() for _ in range(count)]
+                sources = helion_sources(products, x, *weights, shape_padding=False)
+                self.assertEqual(max(s.count("torch.addmm(") for s in sources), updates)
+
+        # The members producer has no tile of eight columns either. The
+        # warp DAG takes 1.8 us for both products, two kernels 3.7.
+        a = cuda_tensor(128, 768, dtype=torch.bfloat16)
+        w, v = [cuda_tensor(768, 8, dtype=a.dtype) for _ in range(2)]
+        (source,) = helion_sources(products, a, w, v, shape_padding=False)
+        self.assertEqual(source.count("torch.addmm("), 2)
+
+        def biased(x, w, v, b, c):
+            return F.linear(x, w.mT, b), F.linear(x, v.mT, c)
+
+        def reread(*args):
+            y, z = biased(*args)
+            return y.float().amin(-1), z.float().amin(-1), F.silu(y), F.silu(z)
+
+        # Each product may add a bias of its own, and another kernel may read
+        # both back from rows with padding. One loop takes 3.5 us for
+        # 300 x 250 outputs. Two kernels take 9.9.
+        for fn, m, n, k in ((biased, 300, 250, 256), (reread, 1000, 36, 64)):
+            with self.subTest(fn=fn.__name__):
+                x = cuda_tensor(m, k, dtype=torch.bfloat16)
+                w, v = [cuda_tensor(k, n, dtype=x.dtype) for _ in range(2)]
+                b, c = [cuda_tensor(n, dtype=x.dtype) for _ in range(2)]
+                loop, *_ = helion_sources(fn, x, w, v, b, c)
+                self.assertEqual(loop.count("torch.addmm("), 2)
+
+        def transposed(x, w, v, b, c):
+            y = x[:, :13701].mT
+            return F.linear(y, w, b), F.linear(y, v, c)
+
+        # Threads of the loop store 27 M elements by pairs, in 28.5 us. The
+        # rows of 1000 elements suit the TMA stores of two kernels, 12.6 us.
+        x = cuda_tensor(32, 13704, dtype=torch.bfloat16)
+        w, v = [cuda_tensor(1000, 32, dtype=x.dtype) for _ in range(2)]
+        b, c = [cuda_tensor(1000, dtype=x.dtype) for _ in range(2)]
+        for source in helion_sources(transposed, x, w, v, b, c):
+            self.assertEqual(source.count("torch.addmm("), 1)
+
+    def test_independent_stores_without_a_persistent_grid(self):
+        def separate(a, g, u):
+            return a @ g.t(), a @ u.t()
+
+        def together(a, g, u):
+            return (a @ g.t()).relu() * (a @ u.t())
+
+        def shared_right(a, b, g):
+            return a @ g.t(), b @ g.t()
+
+        def biased(a, g, u, b):
+            return F.linear(a, g, b), F.linear(a, u, b)
+
+        def matrix(m, k=2048):
+            return cuda_tensor(m, k, dtype=torch.float16)
+
+        # 278 x 512 outputs fit one wave of 32 x 32 tiles. One loop on
+        # register MMA then runs both products,
+        #     acc = torch.addmm(acc, tmp0, tmp1)
+        #     acc1 = torch.addmm(acc1, tmp0, tmp2)
+        # in 6.9 us instead of 12.3 (GB300). The larger grids share the
+        # loop on CTA pairs.
+        g, u = matrix(512), matrix(512)
+        a, b = matrix(278), matrix(278)
+        deep = [matrix(m, 4096) for m in (2000, 256, 256)]
+        deep.append(cuda_tensor(256, dtype=torch.float16))
+        for fn, args, dots in (
+            (separate, (a, g, u), 2),
+            (biased, deep, 2),
+            (together, (a, g, u), 2),
+            (shared_right, (a, b, g), 2),
+            (separate, (matrix(1001), g, u), 2),
+        ):
+            with self.subTest(fn=fn, m=args[0].shape[0]):
+                (source,) = helion_sources(fn, *args, shape_padding=False)
+                self.assertEqual(source.count("torch.addmm("), dots)
+
+    def test_products_that_register_mma_runs_together(self):
+        def check(fn, *shapes):
+            sources = helion_sources(fn, *starmap(cuda_tensor, shapes))
+            self.assertEqual(max(s.count("torch.addmm(") for s in sources), 2)
+
+        with patch.object(torch.backends.cuda, "matmul", fp32_precision="tf32"):
+            # tcgen05 takes no TF32 product of 8 or 16 columns. In two kernels,
+            # scalar threads ran each: 50 us for 8192 rows instead of 4.
+            check(
+                lambda x, w, v: (x @ w.T).softmax(-1) * (x @ v.T),
+                (8192, 128),
+                (16, 128),
+                (16, 128),
+            )
+            check(
+                lambda x, y, w: torch.stack([x @ w.T, y @ w.T], -1).sum(),
+                (32000, 1024),
+                (32000, 1024),
+                (8, 1024),
+            )
+
+    def test_converted_member_loads(self):
+        def f(x, a, b, c):
+            return tuple(x @ w.to(x.dtype).T for w in (a, b, c))
+
+        # tcgen05 has no persistent grid on this edge and cannot load
+        # FP32 rows. The warp MMA DAG predicates the edge and stages a
+        # cast in the K loop.
+        for dtype in (torch.bfloat16, torch.float16):
+            x = cuda_tensor(260, 256, dtype=dtype)
+            for source in (dtype, torch.float32):
+                with self.subTest(dtype=dtype, source=source):
+                    weights = [cuda_tensor(256, 256, dtype=source) for _ in range(3)]
+                    (kernel,) = helion_sources(f, x, *weights, shape_padding=False)
+                    self.assertEqual(kernel.count("torch.addmm("), 3)
+
+    def test_stacked_product_stores(self):
+        def shared_left(x, w, v):
+            return torch.stack([x @ w, x @ v], dim=-1)
+
+        def shared_right(x, y, w):
+            return torch.stack([x @ w, y @ w], dim=-1)
+
+        def matrix(m, n):
+            return cuda_tensor(m, n, dtype=torch.bfloat16)
+
+        # Each destination is a matrix even though its columns are
+        # two elements apart. Its partner owns the intervening elements.
+        for k, dots in ((256, 2), (257, 1)):
+            x, y = matrix(512, k), matrix(512, k)
+            w, v = matrix(k, 384), matrix(k, 384)
+            for fn, args in ((shared_left, (x, w, v)), (shared_right, (x, y, w))):
+                with self.subTest(k=k, fn=fn.__name__):
+                    sources = helion_sources(fn, *args, shape_padding=False)
+                    self.assertEqual(
+                        max(s.count("torch.addmm(") for s in sources), dots
+                    )
+
+    def test_shared_product_stores(self):
+        def separate(a, g, u):
+            return a @ g.t(), a @ u.t()
+
+        def several(a, g, u):
+            x, y = a @ g.t(), a @ u.t()
+            return x * y, x + y
+
+        def single(a, g, u):
+            return (a @ g.t()).relu() * (a @ u.t())
+
+        def matrix(m, n):
+            return cuda_tensor(m, n, dtype=torch.bfloat16)
+
+        # The transpose puts the common input on the right. On a
+        # partial tile the warp DAG wins by reading a once and issuing
+        # one kernel: 12.6 us against 15.7 for 8192 columns (GB300).
+        for m, n, dots in ((31, 512, 2), (31, 8192, 2), (16, 512, 2)):
+            with self.subTest(m=m, n=n):
+                sources = helion_sources(
+                    separate,
+                    matrix(m, 2048),
+                    matrix(n, 2048),
+                    matrix(n, 2048),
+                    shape_padding=False,
+                )
+                self.assertEqual(max(s.count("torch.addmm(") for s in sources), dots)
+
+        # A single aligned output is eligible for dual-B. Two combined
+        # stores or a short row leave only warp MMA on this M edge. Its
+        # one loop also spares both products a trip through memory.
+        a = matrix(278, 2048)
+        for f, n, dots in ((single, 512, 2), (single, 511, 2), (several, 512, 2)):
+            g, u = matrix(n, 2048), matrix(n, 2048)
+            for reorder in (True, False):
+                with self.subTest(f=f, n=n, reorder=reorder):
+                    sources = helion_sources(
+                        f,
+                        a,
+                        g,
+                        u,
+                        shape_padding=False,
+                        loop_ordering_after_fusion=reorder,
+                    )
+                    self.assertEqual(
+                        max(s.count("torch.addmm(") for s in sources), dots
+                    )
+
+    def test_shared_product_stores_before_a_row_reduction(self):
+        def softmax(a, g, u):
+            return (a @ g).softmax(-1) * (a @ u)
+
+        def normalize(a, g, u):
+            p = a @ g
+            return p / p.float().norm(dim=-1, keepdim=True) * (a @ u)
+
+        # The multiply waits for a sum over complete rows, so both
+        # products reach memory whether or not they share a K loop.
+        # Counting its output as one store of a combined epilogue made
+        # the pair look like two scalar accumulations.
+        a = cuda_tensor(2048, 1024, dtype=torch.bfloat16)
+        g, u = (cuda_tensor(1024, 1024, dtype=a.dtype) for _ in range(2))
+        for fn in (softmax, normalize):
+            with self.subTest(fn=fn.__name__):
+                dot, row = helion_sources(fn, a, g, u)
+                self.assertEqual(dot.count("torch.addmm("), 2)
+                self.assertRegex(dot, r"out1\[tile_y, tile_x\] = ")
+                self.assertIn("torch.sum(", row)
+
+    def test_shared_products_that_gain_no_matrix_tile_apart(self):
+        def batched(x, *weights):
+            return tuple(torch.bmm(x, w) for w in weights)
+
+        # Eight columns have whole tensor-core tiles only over aligned rows
+        # and K steps. With 7514 rows or K = 104 a separate kernel would
+        # also accumulate scalars, after loading x once more.
+        for m, k, updates in ((1024, 128, 1), (7514, 128, 3), (1024, 104, 3)):
+            with self.subTest(m=m, k=k):
+                x = cuda_tensor(8, m, k, dtype=torch.bfloat16)
+                weights = [cuda_tensor(8, k, 8, dtype=x.dtype) for _ in range(3)]
+                sources = helion_sources(batched, x, *weights)
+                self.assertEqual(
+                    max(s.count("torch.baddbmm(") for s in sources), updates
+                )
+
+        def biased(x, w, v, bias):
+            return x @ w.t(), torch.nn.functional.linear(x, v, bias)
+
+        # Any kernel loads x.T[:, 1:], and two unaligned rows of x, by
+        # threads. For two rows the matrix instructions save less than one
+        # launch.
+        w, v = (cuda_tensor(3712, 1220, dtype=torch.float16) for _ in range(2))
+        bias = cuda_tensor(3712, dtype=w.dtype)
+        for m, transposed, updates in ((2, True, 2), (2, False, 2), (64, True, 1)):
+            with self.subTest(m=m, transposed=transposed):
+                x = cuda_tensor(1300, 1300, dtype=w.dtype)
+                strides = (1, m + 13) if transposed else (1223, 1)
+                x = x.as_strided((m, 1220), strides, 1)
+                sources = helion_sources(biased, x, w, v, bias)
+                self.assertEqual(max(s.count("torch.addmm(") for s in sources), updates)
+
+    def test_dual_b_needs_direct_loads_and_a_supported_store_grid(self):
+        def f(a, g, u):
+            return (a @ g.t()).relu() * (a @ u.t())
+
+        # With a 312-byte row the two dots need separate staging.
+        # The same K in a 320-byte row still permits the joint MMA.
+        for m, k, pitch, dots in (
+            (31, 2048, 2048, 1),
+            (1024, 156, 156, 1),
+            (1024, 156, 160, 2),
+        ):
+            with self.subTest(m=m, k=k, pitch=pitch):
+                args = [
+                    cuda_tensor(rows, pitch, dtype=torch.float16).as_strided(
+                        (rows, k), (pitch, 1)
+                    )
+                    for rows in (m, 512, 512)
+                ]
+                sources = helion_sources(f, *args, shape_padding=False)
+                self.assertEqual(max(s.count("torch.addmm(") for s in sources), dots)
+
+    def test_swapped_dual_b_whole_tile_keeps_the_common_epilogue(self):
+        def f(a, g, u):
+            return torch.nn.functional.silu(a @ g.t()) * (a @ u.t())
+
+        a = cuda_tensor(16, 4096, dtype=torch.bfloat16)
+        g, u = (cuda_tensor(14336, 4096, dtype=torch.bfloat16) for _ in range(2))
+        (src,) = helion_sources(f, a, g, u, shape_padding=False)
+        self.assertIn("hl.tile([14336, 16])", src)
+        self.assertEqual(src.count("torch.addmm("), 2)
+
+    def test_shared_weight_with_constant_operand(self):
+        def pair(a, w):
+            return torch.bmm(torch.ones_like(a), w), torch.bmm(a, w)
+
+        # A unit batch leaves two 2-D dots. The first operand is an
+        # expanded constant in the loop, so only one input is loaded.
+        a = cuda_tensor(1, 512, 256, dtype=torch.bfloat16)
+        w = cuda_tensor(1, 513, 256, dtype=a.dtype)
+        sources = helion_sources(pair, a, w.transpose(1, 2), shape_padding=False)
+        self.assertEqual([s.count("torch.addmm(") for s in sources], [1, 1])
+        self.assertIn(".expand(", sources[0])
+
     def test_independent_products_share_left(self):
         def fn(a, b, c, w):
             return a @ w.t(), b @ w.t(), c @ w.t()
@@ -1785,6 +2544,65 @@ class TestIndependentMatmul(TestCase):
             x = cuda_tensor(m, 4096, dtype=torch.bfloat16)
             (source,) = helion_sources(fn, x, w, u)
             self.assertIn(f"hl.tile({grid})", source)
+
+    @skipUnlessBackends(["cute"])
+    def test_shared_loops_reach_tensor_cores(self):
+        # Products share a K loop only if tensor cores can run it. Pairs of
+        # 128 rows store acc alone, not
+        #     out0[tile_y, tile_x] = (acc + b0[tile_x]).to(torch.bfloat16)
+        # and 616 x 768 has too few pairs of 256 rows. In one loop, each
+        # output then ran scalar updates: 1115 us instead of 17.
+        def plain(x, ws, bs):
+            return [x @ w.T for w in ws]
+
+        def relu(x, ws, bs):
+            return [torch.relu(x @ w.T) for w in ws]
+
+        def biased(x, ws, bs):
+            return [F.linear(x, w, b) for w, b in zip(ws, bs, strict=True)]
+
+        def tensor_cores(source, k):
+            sizes = re.search(r"hl\.tile\(\[(\d+), (\d+)\]\)", source).groups()
+            extents = dict(
+                zip(("tile_y", "tile_x", "tile_r"), (*map(int, sizes), k), strict=True)
+            )
+            args = []
+            for name in re.findall(r"(\w+): torch\.Tensor", source):
+                index = re.search(rf"\b{name}\[(.*?)\]", source)[1].split(", ")
+                size = [extents[i] for i in index]
+                # The rows of x and of the weights hold K.
+                rows = size[::-1] if index[0] == "tile_r" else size
+                arg = torch.empty(rows, dtype=x.dtype)
+                args.append(arg.T if index[0] == "tile_r" else arg)
+            with gb300_target():
+                bound = cpu_bind(PyCodeCache.load(source).kernel, args)
+                spec = bound.config_spec
+                seeds = ConfigGeneration(spec).seed_flat_config_pairs()
+                configs = [Config(**seed.config) for _, seed in list(seeds)[:4]]
+                return any(
+                    name in bound.to_code(config)
+                    for config in (*configs, spec.default_config())
+                    for name in ("tcgen05_", "_helion_mma_dag.mma")
+                )
+
+        for fn, m, n, k, count in (
+            # 77 or 197 rows are too few for CTA pairs, and run on register MMA.
+            (plain, 77, 384, 384, 2),
+            (biased, 77, 768, 1000, 3),
+            (relu, 197, 256, 256, 2),
+            # No tile divides these rows. Pairs clip them, and a K of 1000.
+            (biased, 300, 1024, 1024, 3),
+            (biased, 616, 768, 768, 3),
+            (relu, 788, 384, 384, 2),
+            (plain, 1500, 384, 1000, 2),
+        ):
+            with self.subTest(fn=fn.__name__, m=m, n=n, k=k):
+                x = cuda_tensor(m, k, dtype=torch.bfloat16)
+                ws = [cuda_tensor(n, k, dtype=x.dtype) for _ in range(count)]
+                bs = [cuda_tensor(n, dtype=x.dtype) for _ in range(count)]
+                (source,) = helion_sources(fn, x, ws, bs)
+                self.assertEqual(source.count("torch.addmm("), count)
+                self.assertTrue(tensor_cores(source, k))
 
     def test_distinct_weight_views(self):
         def fn(x, w):
@@ -2955,6 +3773,106 @@ class TestMatmulReduction(TestCase):
 
 @skipUnlessBackends(["cute"])
 class TestMatmulFusion(TestCase):
+    def test_concatenated_bias_with_scalar_input_copies(self):
+        def product(a, b, left, right):
+            bias = torch.cat((left, right))
+            y = torch.addmm(bias, a, b) if a.ndim == 2 else torch.baddbmm(bias, a, b)
+            return y, y.float().sum(-1)
+
+        def half(*shape):
+            return cuda_tensor(*shape, dtype=torch.float16)
+
+        # The two column loops can share a launch. The row sum still
+        # reads both parts after the dot and bias have rounded together.
+        a, b = half(67, 128), half(128, 258)[:, ::2]
+        left, right = half(65), half(64)
+        dot, row = helion_sources(product, a, b, left, right, shape_padding=False)
+        self.assertEqual(dot.count("torch.addmm("), 2)
+        self.assertNotIn("acc.to(", dot)
+        self.assertNotIn("acc1.to(", dot)
+        self.assertIn("sum(", row)
+
+        batched, row = helion_sources(
+            product,
+            half(3, 67, 128),
+            half(3, 128, 130)[:, :, 1:],
+            left,
+            right,
+            shape_padding=False,
+        )
+        self.assertIn("torch.baddbmm(", batched)
+        self.assertIn("extra_mask=", batched)
+        self.assertNotIn("acc.to(", batched)
+        self.assertIn("sum(", row)
+
+        def packed(a, b, left, right):
+            return torch.addmm(torch.cat((left, right)), a, b)
+
+        # Retain direct tile loads. Also pack when the smaller tile's
+        # extra reads cost more than the launch and bias round trip.
+        for x, w, first, second in (
+            (a, half(129, 128).mT, left, right),
+            # Reading alternate columns doubles the traffic from B.
+            (half(256, 512), half(512, 1024)[:, ::2], half(256), half(256)),
+            (half(512, 1024), half(1024, 2048)[:, ::2], half(512), half(512)),
+        ):
+            bias, native = helion_sources(
+                packed, x, w, first, second, shape_padding=False
+            )
+            self.assertNotIn("torch.addmm(", bias)
+            self.assertEqual(native.count("torch.addmm("), 1)
+
+        # Equal pieces can share block sizes across the two loops.
+        (equal,) = helion_sources(
+            packed, a, half(128, 256)[:, ::2], half(64), half(64), shape_padding=False
+        )
+        self.assertEqual(equal.count("torch.addmm("), 2)
+        self.assertIn("hl.register_block_size(", equal)
+
+        # Packing a full bias split across rows costs a round trip
+        # for every output element. Both row ranges can read it in place.
+        rows = helion_sources(
+            packed, a, b, half(33, 129), half(34, 129), shape_padding=False
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertIn("torch.addmm(", rows[0])
+
+        # A computed piece still rounds in the bias buffer.
+        def padded(a, b, p, q):
+            return torch.addmm(torch.cat((p + q, p.new_zeros(64))), a, b)
+
+        bias, native = helion_sources(padded, a, b, left, half(65), shape_padding=False)
+        self.assertNotIn("torch.addmm(", bias)
+        self.assertEqual(native.count("torch.addmm("), 1)
+
+    def test_concatenated_bias_constants(self):
+        def product(a, b, left, right, mask):
+            bias = torch.cat((left, right))
+            tail = torch.full((64,), fill, dtype=a.dtype, device=a.device)
+            if kind == "pad":
+                bias = torch.nn.functional.pad(bias, (64, 0), value=fill)
+            elif kind == "where":
+                bias = torch.where(mask, tail, bias)
+            else:
+                bias = torch.cat((bias, tail))
+            return torch.addmm(bias, a, b, beta=3)
+
+        for dtype in (torch.float16, torch.bfloat16):
+            a = cuda_tensor(67, 128, dtype=dtype)
+            left = cuda_tensor(32, dtype=dtype)
+            mask = cuda_tensor(64, dtype=torch.bool)
+            for kind in ("cat", "pad", "where"):
+                with self.subTest(dtype=dtype, kind=kind):
+                    cols = 64 if kind == "where" else 128
+                    b = cuda_tensor(128, cols * 2, dtype=dtype)[:, ::2]
+                    args = (a, b, left, cuda_tensor(32, dtype=dtype), mask)
+                    # Pack the bias to round the fill before multiplying.
+                    fill = 1.0004
+                    bias, dot = helion_sources(product, *args, shape_padding=False)
+                    self.assertNotIn("torch.addmm(", bias)
+                    self.assertEqual(dot.count("torch.addmm("), 1)
+                    self.assertNotIn("1.0004", dot)
+
     def test_returned_row_reduction_input(self):
         # Put h = a @ b + r beside the statistics when a full-matrix r
         # would constrain the dot's tile. A broadcast vector stays cheap.
@@ -3085,6 +4003,53 @@ class TestMatmulFusion(TestCase):
         # Eager rounds this product before the add.
         (source,) = helion_sources(lambda b, x, w: torch.bmm(x, w) + b + 0, *args)
         self.assertIn("torch.bmm(", source)
+
+    def test_cat_of_shared_addmm_readers(self):
+        def fn(x, w, b, side):
+            p, q = torch.addmm(b, x, w).chunk(2, 1)
+            h, t = p.sigmoid(), q.tanh()
+            y = torch.cat((h * t, h + t), 1)
+            return (h - t, y, y.sum(0)) if side else (y, y.sum(0))
+
+        args = [
+            cuda_tensor(*shape, dtype=torch.bfloat16)
+            for shape in ((32, 128), (128, 128), (128,))
+        ]
+        dot, parts, total = helion_sources(lambda x, w, b: fn(x, w, b, True), *args)
+        self.assertIn(" + acc", dot)
+        self.assertEqual(parts.count("torch.sigmoid("), 1)
+        self.assertEqual(parts.count("torch.tanh("), 1)
+        self.assertNotIn("torch.sigmoid(", total)
+        self.assertEqual(total.count("torch.sum("), 1)
+
+        # With no side output the sum still writes y in the same kernel.
+        _, fused = helion_sources(lambda x, w, b: fn(x, w, b, False), *args)
+        self.assertIn("torch.sigmoid(", fused)
+        self.assertIn("torch.sum(", fused)
+
+        # The add is inlined into a broadcast. It has the right shape
+        # but no loop of its own in which to write the slices.
+        def broadcast(x, w, b, z):
+            p, q = torch.addmm(b, x, w).chunk(2, 1)
+            h, t = p.sigmoid(), q.tanh()
+            y = torch.cat((h * t, h + t), 1)
+            return (h + 1) * z, y, y.sum(0)
+
+        z = cuda_tensor(4, 32, 64, dtype=torch.bfloat16)
+        _, side, fused = helion_sources(broadcast, *args, z)
+        self.assertIn("torch.sigmoid(", side)
+        self.assertIn("torch.sigmoid(", fused)
+        self.assertIn("torch.sum(", fused)
+
+        # With a sole reader the reduction can avoid storing the cat.
+        def one_reader(x, w, b):
+            p, q = torch.addmm(b, x, w).chunk(2, 1)
+            h, t = p.sigmoid(), q.tanh()
+            return h - t, torch.cat((h * t, h + t), 1).sum(0)
+
+        _, side, reduction = helion_sources(one_reader, *args)
+        self.assertNotIn("out1[", side)
+        self.assertIn("torch.sum(", reduction)
 
     def test_addmm_keeps_its_bias(self):
         # addmm(bias, a, b) is rounded once, after the bias. The kernel that
@@ -3588,6 +4553,150 @@ class TestMatmulFusion(TestCase):
 
 class TestMatmulPlan(TestCase):
     @skipUnlessBackends(["cute"])
+    def test_shared_loop_tile(self):
+        def plan(
+            m,
+            n,
+            k,
+            *destinations,
+            rhs=False,
+            combined=(),
+            layouts=(),
+            pad=0,
+            plain=True,
+        ):
+            rows, cols = (m + pad, k + pad) if rhs else (k + pad, n + pad)
+            return inductor_plan.matmul_plan(
+                MatmulFacts(
+                    torch.bfloat16,
+                    torch.bfloat16,
+                    False,
+                    10,
+                    148,
+                    m=m,
+                    n=n,
+                    k=k,
+                    products_per_loop=(len(destinations),),
+                    shared_rhs=rhs,
+                    combined_rows=combined,
+                    output_strides=destinations,
+                    plain_products=plain,
+                    member_strides=tuple(
+                        (1, rows) if col else (cols, 1) for col in layouts
+                    ),
+                )
+            )
+
+        def dense(p):
+            self.assertEqual(p.tile.loop_tile, (p.tile.bm, p.tile.bn))
+
+        row = ((512, 1, 2),)
+        # x.T @ a, x.T @ b read rows of M and N even on a short K tail.
+        dense(plan(2048, 512, 43, row, row, layouts=(False, False)))
+        # The tile narrows to a short extent, so 64 rows or 64 columns are
+        # whole tiles as well. CTA pairs clip 616 rows, if K fills a tile.
+        for m, n, k in ((64, 64, 48), (64, 512, 48), (2048, 64, 48), (616, 768, 768)):
+            dense(plan(m, n, k, row, row, layouts=(True, True)))
+        # Register MMA runs a partial tile of a short K, and a small grid.
+        for m, n, k in ((192, 64, 48), (64, 96, 48), (300, 256, 256)):
+            p = plan(m, n, k, row, row, layouts=(True, True))
+            self.assertNotEqual(p.tile.loop_tile, (p.tile.bm, p.tile.bn))
+        # A permutation writes a non-matrix index. A duplicate destination
+        # instead leaves the warp DAG on an edge, and the tensor-memory DAG
+        # on whole tiles.
+        self.assertIsNone(plan(127, 512, 256, row, ((0, 0, 2),)).tile.loop_tile)
+        duplicate = row * 2
+        edge = plan(127, 512, 256, row, duplicate)
+        self.assertEqual(edge.tile.loop_tile, (16, 8))
+        self.assertEqual(plan(128, 512, 256, row, duplicate).tile.loop_tile, (128, 128))
+        self.assertEqual(plan(192, 96, 1024, row, duplicate).tile.loop_tile, (64, 32))
+        # The stacked members pipeline cannot mix A @ B with A @ C.T,
+        # and a third N-major weight needs whole single-CTA tiles.
+        for layouts in ((True, False), (False, False, False)):
+            p = plan(127, 512, 256, *(row,) * len(layouts), layouts=layouts)
+            self.assertEqual(p.tile.loop_tile, edge.tile.loop_tile)
+        dense(plan(1151, 512, 256, row, row, row, layouts=(True,) * 3))
+        # Only the pair can use dual-B. Its one combined store must have
+        # aligned rows even when the shared input is on the right.
+        dense(plan(512, 127, 256, (), (), rhs=True, combined=(1024,)))
+        for pitches in ((1026,), (1024, 1024)):
+            p = plan(512, 127, 256, (), (), rhs=True, combined=pitches)
+            self.assertEqual(p.tile.loop_tile, edge.tile.loop_tile)
+        p = plan(127, 512, 256, (), (), (), combined=(1024,))
+        self.assertEqual(p.tile.loop_tile, edge.tile.loop_tile)
+
+        self.assertIsNone(plan(128, 512, 256, (), (), combined=(0,)).tile.loop_tile)
+        # A pointwise store keeps the original grid. The tensor-memory
+        # DAG can tile 128 rows by 80 columns, but not the transpose.
+        self.assertEqual(
+            plan(128, 80, 256, (), (), rhs=True, combined=(256, 256)).tile.loop_tile,
+            (128, 16),
+        )
+        p = plan(96, 512, 256, (), (), rhs=True, combined=(192, 192))
+        self.assertEqual(p.tile.loop_tile, edge.tile.loop_tile)
+        self.assertEqual(
+            plan(96, 512, 256, row, row, rhs=True, plain=False).tile.loop_tile,
+            edge.tile.loop_tile,
+        )
+
+        # The swapped fragment has its rows on the original N axis.
+        column = ((1, 512, 2),)
+        p = plan(512, 127, 256, column, column, rhs=True, layouts=(False, True))
+        self.assertEqual(p.tile.loop_tile, (8, 16))
+
+        # The warp DAG masks pairs or single elements of a partial tile, so an
+        # output fits whatever its pitch is. Packets of 16 bytes stage the
+        # inputs. They may cross the end of a row or column, but not of K.
+        for pitch in (4, 8):
+            out = ((1, pitch, 2),)
+            p = plan(4, 512, 1024, out, out, rhs=True)
+            self.assertEqual(p.tile.loop_tile, (16, 8))
+        padded, whole = ((40, 1, 2),), ((36, 1, 2),)
+        for layouts, expected in (((False, False), (16, 8)), ((True, True), None)):
+            p = plan(300, 36, 36, padded, whole, layouts=layouts, pad=4)
+            self.assertEqual(p.tile.loop_tile, expected)
+
+    @skipUnlessBackends(["cute"])
+    def test_shared_loop_layouts(self):
+        def permuted(x, a, b):
+            y = (x @ a).view(x.size(0), -1, 32)
+            return y.transpose(0, 1).contiguous(), x @ b
+
+        def duplicated(x, a, b):
+            y, z = x @ a, x @ b
+            return y, z, z.relu()
+
+        def mixed(x, a, b):
+            return x @ a, x @ b.T
+
+        # A product keeps its own kernel if its tile can store the
+        # permutation. For 127 rows none can, and a copy follows the pair.
+        # A duplicate store permits warp MMA. Wider projections favor
+        # separate dense products.
+        for fn, m, k, count in (
+            (permuted, 128, 256, 1),
+            (permuted, 127, 256, 2),
+            (duplicated, 127, 256, 2),
+            (duplicated, 1025, 2048, 1),
+            (mixed, 2049, 8192, 1),
+        ):
+            with self.subTest(fn=fn, m=m, k=k):
+                x = cuda_tensor(m, k, dtype=torch.bfloat16)
+                a, b = (cuda_tensor(k, k, dtype=torch.bfloat16) for _ in range(2))
+                sources = helion_sources(fn, x, a, b, shape_padding=False)
+                self.assertEqual(max(s.count("torch.addmm(") for s in sources), count)
+
+        def transposed(x, g, u):
+            return x.T @ g.T, x.T @ u.T
+
+        x = cuda_tensor(43, 2048, dtype=torch.bfloat16)
+        g, u = (cuda_tensor(512, 43, dtype=torch.bfloat16) for _ in range(2))
+        sources = helion_sources(
+            transposed, x, g, u, shape_padding=False, loop_ordering_after_fusion=False
+        )
+        self.assertEqual(max(s.count("torch.addmm(") for s in sources), 1)
+
+    @skipUnlessBackends(["cute"])
     def test_merged_matmul_axes(self):
         def check(fn, *batch):
             a = cuda_tensor(*batch, 128, 256, dtype=torch.bfloat16)
@@ -3624,6 +4733,82 @@ class TestMatmulPlan(TestCase):
             (source,) = helion_sources(torch.bmm, a, w.mT.expand(64, 64, 1000))
         self.assertIn("hl.tile([1000, 16384])", source)
         self.assertIn("torch.addmm(", source)
+
+    def test_matmul_rates_separate_tf32(self):
+        # Even when a float32 dot uses TF32 tensor cores, add and tanh
+        # in its epilogue still issue on the scalar pipelines.
+        name = "NVIDIA GB300"
+        simd = datasheet_tops(torch.float32, is_tf32=False, device_name=name)
+        tf32 = datasheet_tops(torch.float32, is_tf32=True, device_name=name)
+        assert simd and tf32 and simd < tf32
+        dot = {"ieee": simd, "tf32": tf32}
+        # The first setting that a process compiles with must not
+        # leave its dot rate to the programs of the other one.
+        for order in (("ieee", "tf32"), ("tf32", "ieee")):
+            fresh = functools.cache(utils._get_device_tflops.__wrapped__)
+            with (
+                patch.object(utils, "_get_device_info_key", return_value=name),
+                patch.object(utils, "get_device_dram_gbps", return_value=8000),
+                patch.object(utils, "_get_device_tflops", fresh),
+                patch.object(torch.cuda, "is_available", return_value=True),
+            ):
+                for precision in order:
+                    with (
+                        self.subTest(order=order, precision=precision),
+                        patch.object(
+                            torch.backends.cuda, "matmul", fp32_precision=precision
+                        ),
+                    ):
+                        rates = matmul_rates(torch.float32, torch.device("cuda:0"))
+                        assert rates is not None
+                        self.assertEqual(rates.scalar, simd * 1e12 / 2)
+                        self.assertEqual(rates.mma, dot[precision] * 1e12 / 2)
+
+    def test_matmul_rates_without_datasheet(self):
+        pytest.importorskip("triton")
+        # Triton prices a GPU that PyTorch's table lacks, such as GB200.
+        # The scalar work after a BF16 dot must not take the TF32 rate.
+        device = torch.device("cuda:0")
+        props = SimpleNamespace(clock_rate=1_500_000)
+        for order in (("ieee", "tf32"), ("tf32", "ieee")):
+            fresh = functools.cache(utils._get_device_tflops.__wrapped__)
+            with (
+                patch.object(utils, "_get_device_info_key", return_value="Unlisted"),
+                patch.object(utils, "get_device_dram_gbps", return_value=8000),
+                patch.object(utils, "_get_device_tflops", fresh),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "device") as select,
+                patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)),
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
+                patch("triton.testing.get_max_simd_tflops", return_value=80) as simd,
+                patch("triton.testing.get_max_tensorcore_tflops", return_value=640),
+            ):
+                for precision in order:
+                    for dtype in (torch.float32, torch.bfloat16):
+                        scalar_dot = dtype == torch.float32 and precision == "ieee"
+                        with (
+                            self.subTest(order=order, precision=precision, dtype=dtype),
+                            patch.object(
+                                torch.backends.cuda, "matmul", fp32_precision=precision
+                            ),
+                        ):
+                            rates = matmul_rates(dtype, device)
+                            assert rates is not None
+                            self.assertEqual(rates.scalar, 40e12)
+                            self.assertEqual(rates.mma, 40e12 if scalar_dot else 320e12)
+                select.assert_called_with(device)
+                simd.assert_called_with(torch.float32, props.clock_rate)
+
+    def test_rates_leave_no_device_list_behind(self):
+        # A kernel bound without a GPU asks for them as well. An empty list
+        # would stay for the next torch.compile of a fake cuda:0 tensor.
+        cached = device_interface.caching_worker_device_properties
+        with (
+            patch.dict(cached, clear=True),
+            patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            self.assertIsNone(matmul_rates(torch.bfloat16, torch.device("cuda:0")))
+            self.assertEqual(cached, {})
 
     def test_broadcast_operand_is_not_staged(self):
         # A K-major operand expanded along N (a 0 stride) is read as it is, as

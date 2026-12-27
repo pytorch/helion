@@ -58,6 +58,7 @@ from ..cute_epilogue import Tcgen05UnaryEpilogueChain
 from ..cute_epilogue import analyze_tcgen05_dual_acc_epilogue_chain
 from ..cute_fx_walk import walk_carrier_to_tcgen05_matmul
 from ..register_loads import host_load_is_readonly
+from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -293,6 +294,10 @@ def _is_chunk_pair_store(
     return tensor, slot
 
 
+def dual_b_row_aligned(row_bytes: int) -> bool:
+    return row_bytes > 0 and row_bytes % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+
+
 def _is_plain_2d_store(
     store_node: torch.fx.Node,
     *,
@@ -317,9 +322,8 @@ def _is_plain_2d_store(
     if base is None:
         return None
     tensor, _subscript = base
-    if (
-        tensor.stride(n_dim) != 1
-        or (tensor.stride(m_dim) * tensor.element_size()) % 16 != 0
+    if tensor.stride(n_dim) != 1 or not dual_b_row_aligned(
+        tensor.stride(m_dim) * tensor.element_size()
     ):
         return None
     if shared_rhs and tensor.stride(m_dim) < expected_mn[1]:

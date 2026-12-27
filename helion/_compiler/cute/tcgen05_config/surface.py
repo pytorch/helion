@@ -1877,6 +1877,8 @@ def optional_fragments(
     )
     if (
         paired_search
+        # (the pair is the only tile a members loop runs on an output edge)
+        or state.member_count > 1
         or state.full_tile_added_pairing
         or state.n_edge_cluster_schedule_facts is not None
         or dense_swap_ab_two_cta

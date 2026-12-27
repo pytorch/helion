@@ -19,6 +19,7 @@ from typing import cast
 import torch
 from torch._dynamo.source import TensorPropertySource
 
+from ...._utils import next_power_of_2
 from ....language.matmul_ops import _dot_dimensions
 from ....language.matmul_ops import _problem_extent
 from ....language.matmul_ops import _static_dim_value
@@ -39,6 +40,7 @@ from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import n_major_b_one_wave_pair128_gain
 from ..dense_aligned_n import transposed_double_edge_without_pairs
+from ..strategies import dual_b_smem_columns
 from ..tcgen05_config import facts
 from ..tcgen05_config import surface
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
@@ -47,6 +49,7 @@ from ..tcgen05_constants import TCGEN05_EPILOGUE_BOUND_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_FIXED_N_TWO_CTA_TILES
 from ..tcgen05_constants import TCGEN05_K_TAIL_PERSISTENT_MIN_N
 from ..tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
+from ..tcgen05_constants import TCGEN05_MEMBER_STACK_MIN_N
 from ..tcgen05_constants import TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
@@ -117,6 +120,11 @@ def tcgen05_min_n(dtype: torch.dtype, *, tf32: bool = False) -> int:
     """The narrowest tcgen05 N tile for ``dtype`` operands (tf32's bn >= 32
     floor mirrors ``_mma_impl_matches_problem_shape``)."""
     return 16 if dtype == torch.float8_e4m3fn else (32 if tf32 else 8)
+
+
+def tcgen05_n_cover(n: int, dtype: torch.dtype) -> int:
+    """Width of one power-of-two N tile covering a narrow operand."""
+    return max(tcgen05_min_n(dtype), 1 << (n - 1).bit_length())
 
 
 def tcgen05_small_n_zero_fills(m: int, n: int, k: int, dtype: torch.dtype) -> bool:
@@ -293,6 +301,20 @@ def tcgen05_shape_rejected(
         or (n < 1 if static_n else n < min_n)
         or (static_n and n < min_n and not small_n_supported)
         or k < tcgen05_mma_k(dtype, tf32=tf32)
+    )
+
+
+def batched_narrow_n_rejected(m: int, n: int, k: int, dtype: torch.dtype) -> bool:
+    """Whether a batched 16-bit GEMM of at most 16 columns has no tcgen05 tile.
+
+    The pipeline over ragged matrices needs ``RAGGED_BATCHED_MIN_BLOCK_N``
+    columns. Below, the search keeps the power-of-two divisors of the extents:
+    bf16 8x1024x8x128 has whole tiles of 128x8x64, and 8x7514x8x104 none.
+    """
+    return next_power_of_2(n) < RAGGED_BATCHED_MIN_BLOCK_N and (
+        m & -m < TCGEN05_ONE_CTA_MIN_BLOCK_M
+        or n & -n < tcgen05_min_n(dtype)
+        or k & -k < tcgen05_mma_k(dtype)
     )
 
 
@@ -1635,6 +1657,87 @@ def _one_cta_heights_miss_m(static_m: int) -> bool:
     return static_m % (TCGEN05_ONE_CTA_MAX_BLOCK_M // 2) != 0
 
 
+def _one_wave_pairs(m: int, n: int, *, plain_16bit: bool) -> int:
+    pairs = -(-m // TCGEN05_TWO_CTA_BLOCK_M) * -(
+        -n // min(TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS)
+    )
+    pair128_n = min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS)
+    if plain_16bit and m % (TCGEN05_TWO_CTA_BLOCK_M // 2) != 0 and n % pair128_n == 0:
+        # The 16-bit family also runs 128-row CTA pairs, each
+        # CTA 64 rows (``tcgen05_config.repair.plain_pair128_widths``),
+        # so its work is counted in its narrowest pair tile too:
+        # bf16 1500x384x384 has 36 tiles of 256x64, under a
+        # quarter of GB300's 152 SMs, but 72 pairs of 128x64
+        # (cuBLAS's tile), which ran 2.69 us against the flat
+        # one-CTA winner's 3.12 (cuBLAS 2.55). Only where the
+        # family takes those pairs: a plain epilogue (an
+        # auxiliary operand keeps its 256-row tiles) over an M
+        # whole 128-row tiles do not cover (over whole tiles
+        # the paired-pipeline search runs the 128-row pairs
+        # without this family).
+        pairs = max(pairs, -(-m // (TCGEN05_TWO_CTA_BLOCK_M // 2)) * (n // pair128_n))
+    return pairs
+
+
+def _pairs_fill_quarter_wave(pairs: int, num_sms: int) -> bool:
+    return pairs >= num_sms // 4
+
+
+def member_grid_supported(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    products: int,
+    shared_rhs: bool,
+    num_sms: int,
+) -> bool:
+    """Whether a K loop of several products of one operand takes tcgen05.
+
+    Its persistent members producer is the only tcgen05 form of such a loop:
+    flat tiles would sum every product in scalar threads. It runs whole
+    one-CTA tiles, e.g. x @ a.T and x @ b.T for x[64, 48] and two 64-row
+    weights as one tile of 64 rows and 2 x 64 columns. At an edge of M, N or
+    K it runs a CTA pair, whose TMA boxes clip the tile, if K fills one
+    64-deep tile.
+
+    The 256 rows of a pair leave most SMs idle on a small grid, and a pair
+    starts later. The MMA DAG spreads small tiles over the SMs, but its
+    register MMA runs the products one after the other: a column of K takes
+    longer the more outputs an SM has. BF16 products, the outputs of all of
+    them per SM, and their time on register MMA and on pairs (GB300, quick
+    search, us):
+
+        2 x  77 x  320 x  768     324     2.78    3.69
+        3 x 300 x  256 x 1024    1516     4.31    4.49
+        3 x 129 x  768 x  256    1955     3.28    3.26
+        3 x 129 x  768 x 3072    1955    12.41    9.38
+        3 x 154 x  768 x  768    2334     4.83    4.47   with biases
+
+    The two constants pick the faster path of 35 such loops within 4%.
+    """
+    # HelionKernel.transpose_dot_tiles writes b.T @ a.T, b.T @ c.T
+    # for a common right operand, except on the skinny orientation.
+    if shared_rhs:
+        m, n = n, m
+    if n < TCGEN05_MEMBER_STACK_MIN_N:
+        return False
+    # split_products.direct_inputs checks alignment on the actual reads.
+    # For x.T @ a and x.T @ b with x[K, M], a[K, N], b[K, N], the pitches
+    # are M and N.
+    rows = min(next_power_of_2(m), TCGEN05_ONE_CTA_MAX_BLOCK_M)
+    # (allow_k_tail_persistent_pid_types: a K tail keeps wide N tiles)
+    columns = (
+        min(next_power_of_2(n), TCGEN05_K_TAIL_PERSISTENT_MIN_N)
+        if k % TCGEN05_WHOLE_K_TILE_MIN
+        else TCGEN05_MEMBER_STACK_MIN_N
+    )
+    if rows >= TCGEN05_ONE_CTA_MIN_BLOCK_M and m % rows == 0 and n % columns == 0:
+        return True
+    outputs = products * m * n - 1250 * num_sms
+    return k >= TCGEN05_WHOLE_K_TILE_MIN and outputs * k > 275_000 * num_sms
+
+
 def _double_edge_pair_shape(
     *,
     itemsize: int,
@@ -2934,6 +3037,8 @@ def enable_cute_tcgen05_search(
                 )
             )
         )
+        # (a members loop's pair stacks its members on every such edge, below)
+        edge_k_tail_shape = edge_k_tail_shape and member_count == 1
         m_edge = static_m % max_search_m != 0
         n_edge = static_n % max_search_n != 0
         # An unbatched plain 16-bit GEMM whose N = 64 holds max_tcgen05_m at
@@ -3096,8 +3201,15 @@ def enable_cute_tcgen05_search(
         )
         allow_k_tail_persistent_pid_types = (
             static_k % max_search_k != 0
-            and static_m % min(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M) == 0
-            and (static_n % max_search_n == 0 or narrow_whole_n)
+            and (
+                (
+                    static_m % min(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M) == 0
+                    and (static_n % max_search_n == 0 or narrow_whole_n)
+                )
+                # A members loop runs its output edges on the pair, whose
+                # TMA boxes clip M, N and the last K tile alike.
+                or (member_count > 1 and static_k > TCGEN05_WHOLE_K_TILE_MIN)
+            )
             and lhs.dtype in (torch.bfloat16, torch.float16)
             and not has_leading_passthrough
         )
@@ -3286,36 +3398,11 @@ def enable_cute_tcgen05_search(
                 * -(-static_n // cluster_n)
             )
             if allow_one_wave_cluster_m2_search:
-                one_wave_work_clusters = (
-                    plan.leading_work_multiplier
-                    * -(-static_m // TCGEN05_TWO_CTA_BLOCK_M)
-                    * -(-static_n // min(TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS))
+                one_wave_work_clusters = plan.leading_work_multiplier * _one_wave_pairs(
+                    static_m,
+                    static_n,
+                    plain_16bit=input_dtype.itemsize == 2 and plain_epilogue,
                 )
-                pair128_n = min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS)
-                if (
-                    input_dtype.itemsize == 2
-                    and plain_epilogue
-                    and static_m % (TCGEN05_TWO_CTA_BLOCK_M // 2) != 0
-                    and static_n % pair128_n == 0
-                ):
-                    # The 16-bit family also runs 128-row CTA pairs, each
-                    # CTA 64 rows (``tcgen05_config.repair.plain_pair128_widths``),
-                    # so its work is counted in its narrowest pair tile too:
-                    # bf16 1500x384x384 has 36 tiles of 256x64, under a
-                    # quarter of GB300's 152 SMs, but 72 pairs of 128x64
-                    # (cuBLAS's tile), which ran 2.69 us against the flat
-                    # one-CTA winner's 3.12 (cuBLAS 2.55). Only where the
-                    # family takes those pairs: a plain epilogue (an
-                    # auxiliary operand keeps its 256-row tiles) over an M
-                    # whole 128-row tiles do not cover (over whole tiles
-                    # the paired-pipeline search runs the 128-row pairs
-                    # without this family).
-                    one_wave_work_clusters = max(
-                        one_wave_work_clusters,
-                        plan.leading_work_multiplier
-                        * -(-static_m // (TCGEN05_TWO_CTA_BLOCK_M // 2))
-                        * (static_n // pair128_n),
-                    )
                 one_wave_only_cluster_m2_search = (
                     work_clusters < num_sms // 4 <= one_wave_work_clusters
                 )
@@ -3366,7 +3453,10 @@ def enable_cute_tcgen05_search(
                     * -(-static_m // TCGEN05_TWO_CTA_BLOCK_M)
                     * -(-static_n // 64),
                 )
-            if work_clusters < num_sms // 4 and not edge_pair128_only:
+            if (
+                not _pairs_fill_quarter_wave(work_clusters, num_sms)
+                and not edge_pair128_only
+            ):
                 allow_cluster_m2_search = False
                 allow_edge_cluster_m2_search = False
                 allow_fp8_small_grid_cluster_m2_search = False
@@ -3378,6 +3468,12 @@ def enable_cute_tcgen05_search(
         and static_m is not None
         and _one_cta_heights_miss_m(static_m)
         and not allow_cluster_m2_search
+        # A members loop has no flat tcgen05 form: on flat tiles
+        #     acc = torch.addmm(acc, tmp0, tmp1)
+        #     acc1 = torch.addmm(acc1, tmp0, tmp2)
+        # sum in scalar threads. Its pair clips the edge on any grid
+        # (``_normalize_member_group``).
+        and member_count == 1
         # (the 128-row pairs reach a ragged M through the paired pipeline:
         # ``batched_pair128_matrix``, ``unbatched_pair128_m_edge``)
         and not batched_pair128
@@ -3514,6 +3610,14 @@ def enable_cute_tcgen05_search(
         else:
             floor = plan.min_search_n
             min_size = min(WARP_MMA_MIN_BN, floor) if warp_mma_admitted else floor
+            # A single CTA puts B1 after B0 in the same shared stage.
+            # On an N-major B each half must end at a swizzle boundary.
+            # Apply this to the default only. A CTA pair can load one
+            # weight per CTA and use a narrower tile.
+            if dual_b_count > 1 and not member_b_k_major:
+                columns = dual_b_smem_columns(input_dtype.itemsize)
+                if columns <= max_size:
+                    floor = max(floor, columns)
         env.block_sizes[block_idx].update_min_block(min_size, allow_flattened=True)
         if plan.fragment_tile_min is not None and axis_name in ("m", "n"):
             # Raising min_size would also resize an explicit [16, 16, 16]

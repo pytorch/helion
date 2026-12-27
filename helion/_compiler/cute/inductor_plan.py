@@ -1,8 +1,9 @@
 """CuteBackend's plan for the matmuls helion.inductor lowers
 (``Backend.inductor_matmul_plan``): the tcgen05 rules of
 ``tcgen05/search_plan.py`` and the CTA-pair tile model of
-``dense_aligned_n.py``, for 16-bit products (and TF32 transposes) on
-SM100-family GPUs."""
+``dense_aligned_n.py``, for 16-bit and TF32 products on
+SM100-family GPUs, and the scalar work of exact FP32 products
+that share a loop."""
 
 from __future__ import annotations
 
@@ -13,11 +14,17 @@ import sys
 from typing import TYPE_CHECKING
 from typing import Any
 
+import torch
 from torch._inductor.runtime.hints import DeviceProperties
 
+from ..._utils import next_power_of_2
+from ...runtime.cute import arg_signature
+from .. import inductor_matmul
 from ..inductor_matmul import MatmulPlan
+from ..inductor_matmul import MatmulTile
 from . import cp_async_operand
 from . import cute_mma_dag
+from . import cute_mma_dag_tcgen05
 from . import cute_warp_mma_gemm
 from . import dense_aligned_n
 from . import radix_store
@@ -29,7 +36,9 @@ from .dense_aligned_n import dense_aligned_n_sixteen_bit
 from .dense_aligned_n import transposed_pair_tile_orientation
 from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
 from .stage_aligned_operands import STAGING_MIN_ELEMENTS
+from .tcgen05 import dual_b
 from .tcgen05 import search_plan
+from .tcgen05.search_plan import batched_narrow_n_rejected
 from .tcgen05.search_plan import tcgen05_copies_n_major_b
 from .tcgen05.search_plan import tcgen05_min_n
 from .tcgen05.search_plan import tcgen05_shape_rejected
@@ -47,8 +56,6 @@ from .tcgen05.search_plan import tcgen05_transposes_wide_tf32_product
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import torch
-
     from ..inductor_matmul import MatmulFacts
 
 # The longest K a batch of small matrices reads whole (MatmulPlan.whole_k).
@@ -58,12 +65,16 @@ SMALL_MATRIX_WHOLE_K_MAX = 128
 RULE_MODULES = (
     cp_async_operand,
     cute_mma_dag,
+    cute_mma_dag_tcgen05,
     cute_warp_mma_gemm,
     dense_aligned_n,
+    dual_b,
     radix_store,
     stage_aligned_operands,
     strategies,
     search_plan,
+    arg_signature,
+    inductor_matmul,
     tcgen05_constants,
     sys.modules[__name__],
 )
@@ -153,6 +164,254 @@ def _pair_transposes(
     )
 
 
+def _matrix_stores(facts: MatmulFacts) -> bool:
+    # Neither member stores nor the MMA DAG can scatter a fragment
+    # into out[m * d + n % d + (n // d) * stride].
+    return 0 not in facts.combined_rows and all(
+        a > 0 and b > 0 for dest in facts.output_strides for a, b, _ in dest
+    )
+
+
+def _dag_tile(m: int, n: int, k: int) -> tuple[int, int] | None:
+    """The region emitter needs whole output and reduction tiles."""
+    dag = cute_mma_dag_tcgen05
+    bm = max((t for t in dag.TCGEN05_TILE_LADDER if m % t == 0), default=0)
+    bn = max((t for t in dag.TCGEN05_N_LADDER if n % t == 0), default=0)
+    if bm and bn and any(k % t == 0 for t in dag.TCGEN05_N_LADDER):
+        return bm, bn
+    return None
+
+
+def _register_tiles(products: int, *, swap: bool) -> tuple[tuple[int, int], ...]:
+    """The tiles of the warp MMA DAG that keep the sums of all products in
+    registers, with the 16 rows of its smallest one on N if ``swap``."""
+    dag = cute_mma_dag
+    warps = max(dag.MMA_DAG_WARP_CHOICES)
+    return tuple(
+        (columns, rows) if swap else (rows, columns)
+        for rows in dag.MMA_DAG_TILE_LADDER
+        for columns in (dag.MMA_DAG_MIN_BN, *dag.MMA_DAG_TILE_LADDER)
+        if products * dag.mma_dag_frag_regs(rows, columns, warps)
+        <= dag.MMA_DAG_MAX_FRAG_REGS
+    )
+
+
+def _shared_loop_tile(
+    facts: MatmulFacts, m: int, n: int, k: int, dense: tuple[int, int]
+) -> tuple[int, int] | None:
+    """Output sharing per product for a single loop over a common input."""
+    if facts.rank != 2 or facts.shared_rhs is None or len(facts.products_per_loop) != 1:
+        return None
+    if facts.indexed_operand or (0, 0) in facts.member_strides:
+        return None
+    outputs = facts.output_strides
+    if not _matrix_stores(facts):
+        return None
+    (count,) = facts.products_per_loop
+    c = tcgen05_constants
+    # transpose_dot_tiles moves a common B to the left, except when
+    # one extent is below the MMA row floor or the schedule includes
+    # pointwise nodes, e.g. out0 = acc * acc1, out1 = acc + acc1.
+    swap = (
+        facts.shared_rhs
+        and facts.plain_products
+        and not facts.combined_rows
+        and min(m, n) >= c.TCGEN05_ONE_CTA_MIN_BLOCK_M
+    )
+    height, width = (n, m) if swap else (m, n)
+    shared = facts.b_strides if facts.shared_rhs else facts.a_strides
+    own = facts.a_strides if facts.shared_rhs else facts.b_strides
+    members = facts.member_strides or ((own,) if own else ())
+    # The K axis of the members, x[m, k] if they share w[k, n].
+    k_axis = int(facts.shared_rhs)
+    size = facts.dtype.itemsize
+    if facts.combined_rows:
+        # match_dual_b_pair needs matching weights and just one shared
+        # matrix store. The swapped variant needs a persistent PID.
+        if (
+            count == 2
+            and not any(outputs)
+            and len(set(facts.member_strides)) <= 1
+            and len(facts.combined_rows) == 1
+            and dual_b.dual_b_row_aligned(facts.combined_rows[0])
+        ):
+            if (
+                facts.shared_rhs
+                and n <= c.TCGEN05_SWAP_AB_MAX_M
+                and n not in c.TCGEN05_SWAP_AB_BLOCK_MS
+            ):
+                # A partial swapped tile is repaired to flat, leaving
+                # scalar dot_acc updates.
+                return None
+            if (
+                not facts.shared_rhs
+                and n < strategies.dual_b_smem_columns(size)
+                and any(s[0] != 1 for s in facts.member_strides)
+            ):
+                # An N-major w and u share a stage of 2 * bn columns. Each
+                # half has to start a swizzle atom of 64 BF16 columns, and the
+                # tile of a narrower output cannot (_dual_b_config_supported).
+                return None
+            return dense
+    else:
+        # _member_chains_have_tensor_maps requires one layout across
+        # members. Inductor passes its destinations as arguments. Only
+        # stacked members qualify since member-major needs fresh outputs.
+        majors = {s[k_axis] == 1 for s in facts.member_strides}
+        k_major = all(majors)
+        if (
+            # Narrowing an FP32 load prevents the members producer
+            # from fetching the operands through 16-bit TensorMaps.
+            # The warp DAG can stage the conversions on a flat grid.
+            torch.float32 not in facts.member_dtypes
+            and len(majors) <= 1
+            # For x[:, 1:] @ w, x[:, 1:] @ v the common pitch or
+            # either weight pitch can exclude the members producer.
+            # Then its persistent grid is irrelevant: the MMA DAG can
+            # load both fragments with threads instead of TensorMaps.
+            and all(
+                len(s) == 2 and search_plan._tma_strides_aligned(s, size)
+                for s in (shared, *members)
+                if s is not None
+            )
+            and all(len(dest) == 1 for dest in outputs)
+            and not c.member_major_required(
+                count, shared_rhs=facts.shared_rhs and not swap, k_major=k_major
+            )
+            and c.member_stack_has_tile(count, height, width, k_major=k_major)
+        ):
+            if search_plan.member_grid_supported(
+                m,
+                n,
+                k,
+                products=count,
+                shared_rhs=facts.shared_rhs,
+                num_sms=facts.sm_count,
+            ):
+                return dense
+            # tcgen05 leaves the loop to the MMA DAG (_members_have_tile).
+    # e.g. out0 = acc, out1 = acc1, out2 = acc1. The tensor-memory
+    # DAG can still emit all stores with whole tiles. On an edge the
+    # warp DAG predicates the loads and stores of its MMA fragments.
+    region = _dag_tile(height, width, k)
+    if region is not None:
+        return (region[1], region[0]) if swap else region
+    # The warp DAG loads x[m, 40] in packets of 16 bytes if its rows are a
+    # multiple of that apart. For k = 36 the last packet would add
+    #     x[y, 36:40] * w[36:40, col]
+    # to the sums. Past row m or column n it only fills sums that no store
+    # writes.
+    for strides, axis in ((shared, 1 - k_axis), *((s, k_axis) for s in members)):
+        if (
+            strides
+            and strides[axis] == 1
+            and k * size % cute_mma_dag.move_granule_bytes(strides, size)
+        ):
+            return None
+    fragment = cute_mma_dag.MMA_DAG_MIN_BM, cute_mma_dag.MMA_DAG_MIN_BN
+    return (fragment[1], fragment[0]) if swap else fragment
+
+
+def _tf32_products(facts: MatmulFacts, m: int, n: int, k: int) -> MatmulPlan | None:
+    """Compare standalone tcgen05 with the MMA DAG over the same loads."""
+    warp = cute_mma_dag
+    # Require K-major reads on both sides and whole warp fragments.
+    # A transposed activation or indirect row may lose the MMA DAG.
+    if (
+        facts.major != 10
+        or len(facts.products_per_loop) != 1
+        or facts.indexed_operand
+        or facts.shared_rhs is None
+        or len(facts.member_strides) != facts.products_per_loop[0]
+        or tcgen05_shape_rejected(m, n, k, facts.dtype, tf32=True)
+        or m % warp.MMA_DAG_MIN_BM
+        or n % warp.MMA_DAG_MIN_BN
+        or k % warp.MMA_DAG_K_STEP
+        or not _matrix_stores(facts)
+    ):
+        return None
+    common = facts.b_strides if facts.shared_rhs else facts.a_strides
+    member_k = int(facts.shared_rhs)
+    if (
+        common is None
+        or common[1 - member_k] != 1
+        or common[member_k] < k
+        or any(
+            own[member_k] != 1 or own[1 - member_k] < k for own in facts.member_strides
+        )
+    ):
+        return None
+    size = facts.dtype.itemsize
+
+    # The 16-bit estimate can use CTA pairs. Here we model one-CTA
+    # TF32 seeds and their workspace exchange on a short grid.
+    # The flat split-K seeds include a square tile even on a short grid
+    # if each slice has enough K steps. Otherwise price a narrower N to
+    # spread the independent dots over more SMs.
+    c = tcgen05_constants
+    dag = cute_mma_dag_tcgen05
+    bm = max(
+        (t for t in dag.TCGEN05_TILE_LADDER if t <= m),
+        default=c.TCGEN05_ONE_CTA_MIN_BLOCK_M,
+    )
+    min_n = tcgen05_min_n(facts.dtype, tf32=True)
+    widths = [t for t in dag.TCGEN05_N_LADDER if min_n <= t <= n]
+    bn = max(widths, default=min_n)
+    bk = min(dense_aligned_n.ONE_CTA_ALIGNED_N_BLOCK_KS)
+    tiles = -(-m // bm) * -(-n // bn)
+    splits: tuple[int, ...] = ()
+    if tiles < facts.sm_count:
+        # As in _split_k_seed_configs, the exchange needs a power of
+        # two and each CTA must keep enough steps of the K loop.
+        splits = tuple(
+            split
+            for split in c.TCGEN05_SPLIT_K_SEARCH_CHOICES
+            if split > 1
+            and split & (split - 1) == 0
+            and -(-k // bk) // split >= c.TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
+        )
+        if not splits:
+            bn = max((t for t in widths if t < bn), default=bn)
+
+    # In a single loop, independent stores use warp mma_tf32. A
+    # derived value such as silu(acc) * acc1 can use the tcgen05
+    # region emitter on whole tiles. Price the largest square warp
+    # seed whose accumulators fit in the default fragment budget.
+    count = facts.products_per_loop[0]
+    region = _dag_tile(m, n, k) if facts.combined_rows else None
+    side = max(
+        (
+            t
+            for t in warp.MMA_DAG_TILE_LADDER
+            if count * warp.mma_dag_frag_regs(t, t, warp.MMA_DAG_DEFAULT_WARPS)
+            <= warp.MMA_DAG_MAX_FRAG_REGS
+        ),
+        default=None,
+    )
+    if side is None:
+        return None
+    shared = region or (min(m, side), min(n, side))
+    return MatmulPlan(
+        may_transpose=True,
+        shared_k_loop=region == (bm, bn) and not splits,
+        row_alignment=c.TCGEN05_TMA_ROW_ALIGN_BYTES // size,
+        tile=MatmulTile(
+            m,
+            n,
+            k,
+            1,
+            facts.sm_count,
+            bm,
+            bn,
+            itemsize=size,
+            ctas=1,
+            k_splits=splits,
+            loop_tile=shared,
+            warp_side=side,
+        ),
+    )
+
+
 def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     sixteen_bit = dense_aligned_n_sixteen_bit(facts.dtype)
     native = sixteen_bit and facts.major == 10
@@ -167,6 +426,53 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     m, n, k = facts.m, facts.n, facts.k
     if m is None or n is None or k is None:
         return MatmulPlan(**plan)
+    a, b = facts.a_strides, facts.b_strides
+    if (
+        facts.rank == 2
+        and facts.dtype == torch.float32
+        and (not facts.tf32 or facts.shared_rhs is not None)
+    ):
+        if facts.tf32:
+            shared_tf32 = _tf32_products(facts, m, n, k)
+            if shared_tf32 is not None:
+                return shared_tf32
+        # Each IEEE dot alone can use the register-blocked SIMT GEMM.
+        # With both updates in one loop
+        #     acc = torch.addmm(acc, x, g)
+        #     acc1 = torch.addmm(acc1, x, u)
+        # analyze_cute_mma_node requires a dual-B or members match.
+        # Neither accepts IEEE operands, leaving scalar reductions.
+        if (
+            not facts.tf32
+            and facts.shared_rhs is not None
+            and len(facts.member_strides) == sum(facts.products_per_loop)
+        ):
+            # In acc += x * g and acc1 += x * u, each output thread
+            # loads x once and g and u separately.
+            plan["scalar_issues"] = 1 + len(facts.member_strides)
+        elif (
+            not facts.tf32
+            and len(facts.products_per_loop) > 1
+            and all(q == 1 for q in facts.products_per_loop)
+        ):
+            # In two serial loops, each thread runs
+            #     acc += a[y, r] * w[r, x]
+            # before starting the second product. No other accumulator
+            # can overlap these two loads and their dependent FMA.
+            plan["scalar_issues"] = (2 + 1) * len(facts.products_per_loop)
+        # tcgen05 takes no TF32 product of 16 columns. Alone, it runs on scalar
+        # threads, where two of them can share a loop on register MMA.
+        plan["shared_k_loop"] = (
+            facts.tf32
+            and len(facts.products_per_loop) == 1
+            and tcgen05_shape_rejected(m, n, k, facts.dtype, tf32=True)
+        )
+    elif facts.tf32 and facts.rank == 3:
+        # Alone, a batched product runs its K loop on tcgen05. No tensor core
+        # lowering takes two of them in one loop:
+        #     acc = torch.baddbmm(acc, x, w)
+        #     acc1 = torch.baddbmm(acc1, x, v)
+        plan["shared_k_loop"] = False
     if native:
         small_n = facts.rank == 2 and tcgen05_small_n_zero_fills(m, n, k, facts.dtype)
         # The tcgen05 pipeline streams K in tiles. A product too small for it
@@ -175,9 +481,97 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         #     tmp2 = hl.dot(in0[tile_y, :], in1[:, tile_x], out_dtype=torch.float32)
         # In a loop over tile_r of a K shorter than one MMA it would lose
         # that DAG and accumulate in the threads.
-        plan["keep_k_loop"] = not tcgen05_shape_rejected(
+        single_tcgen05 = not tcgen05_shape_rejected(
             m, n, k, facts.dtype, small_n_supported=small_n
         )
+        plan["keep_k_loop"] = single_tcgen05
+        # A shifted TMA load is itself a prologue. The matcher can use
+        # it for a plain dot but cannot combine it with a transform.
+        # Use the same TensorMap test as the device matcher, including
+        # the stride between matrices in a batch.
+        itemsize = facts.dtype.itemsize
+        direct = all(
+            arg_signature.tensor_map_describes(
+                (offset or 0) * itemsize,
+                ((s == 1, s * itemsize) for s in strides),
+            )
+            for strides, offset in ((a, facts.a_offset), (b, facts.b_offset))
+            if strides is not None
+        )
+        # A small dot can use aligned rows without a tcgen05 K loop.
+        # It can then pad its output instead of copying either input.
+        if a is not None or b is not None:
+            plan["direct_loads"] = direct
+        # A product of [8, 7514, 104] and [8, 104, 8] accumulates scalars
+        # even in a kernel of its own.
+        narrow = facts.rank == 3 and batched_narrow_n_rejected(m, n, k, facts.dtype)
+        if plan["keep_k_loop"] and not narrow and facts.sm_count > 0:
+            # Price a dense pair or one CTA for a narrow product. Use the
+            # same widths and edge padding as the orientation search.
+            c = tcgen05_constants
+            widths = c.TCGEN05_TWO_CTA_PAIR_BLOCK_NS
+            paired = m >= c.TCGEN05_TWO_CTA_BLOCK_M and n >= min(widths)
+            bm = c.TCGEN05_TWO_CTA_BLOCK_M if paired else c.TCGEN05_ONE_CTA_MAX_BLOCK_M
+            if n >= min(widths):
+                _, bn = search_plan._pair_tile_columns(n, widths)
+            else:
+                bn = search_plan.tcgen05_n_cover(n, facts.dtype)
+            min_side = min(tcgen05_constants.COLLECTIVE_M_SIZES)
+            spans = (1, 1)
+            if not direct:
+                # For b = buf[:, ::2], fetch every other word of B per
+                # 32 rows of A, bounding gaps by a sector per element.
+                sector = search_plan.TCGEN05_L2_SECTOR_BYTES // itemsize
+
+                def span(strides: tuple[int, ...] | None) -> int:
+                    return max(1, min(sector, *strides[-2:])) if strides else 1
+
+                spans = (span(a), span(b))
+            loop_tile = None
+            register_tiles: tuple[tuple[int, int], ...] = ()
+            if (
+                all(count == 1 for count in facts.products_per_loop)
+                and next_power_of_2(min(m, n)) >= min_side
+            ):
+                # No tcgen05 pipeline takes a second K loop. For a @ w + b @ u
+                # a warp stages both inputs of each product and runs
+                #     cute.gemm(collective_mma, acc, a_smem, b_smem, acc)
+                # over 32 columns: wider tiles lost all of 40 searches.
+                # A loop with multiple unrelated updates falls back to scalar.
+                # So does an output of 15 rows, whose tiles have at most 16.
+                loop_tile = (min_side, min_side)
+            if facts.rank != 2:
+                plan["shared_k_loop"] = False
+            elif facts.shared_rhs is not None:
+                loop_tile = _shared_loop_tile(facts, m, n, k, (bm, bn))
+                plan["shared_k_loop"] = not single_tcgen05 or loop_tile == (bm, bn)
+            if facts.rank == 2 and len(facts.products_per_loop) == 1:
+                fragment = cute_mma_dag.MMA_DAG_MIN_BM, cute_mma_dag.MMA_DAG_MIN_BN
+                register_tiles = _register_tiles(
+                    facts.products_per_loop[0], swap=loop_tile == fragment[::-1]
+                )
+            plan["tile"] = MatmulTile(
+                m,
+                n,
+                k,
+                facts.batch or 1,
+                facts.sm_count,
+                bm,
+                bn,
+                facts.dtype.itemsize,
+                ctas=2 if paired else 1,
+                loop_tile=loop_tile,
+                register_tiles=register_tiles,
+                # 5 to 7 columns round up to that tile in any case.
+                tma_columns=small_n and n <= 4,
+                threads_store=any(
+                    max(row, column) * size % c.TCGEN05_TMA_ROW_ALIGN_BYTES
+                    for dest in facts.output_strides
+                    for row, column, size in dest
+                ),
+                warp_side=min_side,
+                input_spans=spans,
+            )
         # Asked without the batch: however many small matrices a batch holds,
         # the stored product runs them.
         plan["whole_k"] = (
@@ -187,7 +581,6 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             and k <= SMALL_MATRIX_WHOLE_K_MAX
             and mma_dag_takes_row(k)
         )
-    a, b = facts.a_strides, facts.b_strides
     if facts.rank == 3:
         if native and a is not None and b is not None and facts.batch is not None:
             a0, a1, a2 = a
@@ -243,11 +636,35 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         _staged_row_stride(facts, k, 0, m * k, a, facts.a_offset),
         _staged_row_stride(facts, k, 1, k * n, b, facts.b_offset),
     )
+    if (
+        facts.rank == 2
+        and plan.get("direct_loads") is False
+        and plan["stage"] == (None, None)
+    ):
+        plan["scalar_peer"] = _scalar_peer(facts, m, n, k)
     plan["pad_output"] = (
         _loads_k_major_rows(facts, 0, a, facts.a_offset),
         _loads_k_major_rows(facts, 1, b, facts.b_offset),
     )
     return MatmulPlan(**plan)
+
+
+def _scalar_peer(facts: MatmulFacts, m: int, n: int, k: int) -> bool:
+    """Would a plain dot still need thread loads for the known peer?"""
+    a, b = facts.a_strides, facts.b_strides
+    if a is not None and b is None:
+        sizes, strides = (m, k), a
+    elif b is not None and a is None:
+        sizes, strides = (k, n), b
+    else:
+        return False
+    # A plain dot can use shifted TMA on aligned rows, e.g.
+    # in0[tile_y, tile_r] starting one element into the allocation.
+    if len(strides) != 2 or search_plan._tma_strides_aligned(
+        (strides[0], strides[1]), facts.dtype.itemsize
+    ):
+        return False
+    return 0 in strides or sizes[0] * sizes[1] < STAGING_MIN_ELEMENTS
 
 
 def _transposes(

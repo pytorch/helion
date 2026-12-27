@@ -38,6 +38,7 @@ from ..compile_environment import FixedBlockSizeSource
 from ..fx_side_effects import is_impure_node
 from ..inductor_lowering import ReductionLowering
 from . import target_facts
+from . import tcgen05_constants
 from .analysis.elementwise_kernel import computes_each_element
 from .analysis.elementwise_kernel import slices_in_packets
 from .autotune.flash_surface import enable_cute_flash_gated_search
@@ -48,7 +49,9 @@ from .state import CuteSearchFacts
 from .state import cute_env_state
 from .tcgen05.row_reduction import sink_uses_col_exchange
 from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+from .tcgen05.search_plan import _cuda_num_sms_or_zero
 from .tcgen05.search_plan import _tensor_tma_aligned
+from .tcgen05.search_plan import member_grid_supported
 from .tcgen05.tile_factor import analyze_tcgen05_tile_factor
 from .tcgen05.tile_factor import bind_tile_factor_to_block_source
 from .tcgen05.tmem_a_xform import tmem_a_kvec_tma_eligible_count
@@ -386,6 +389,43 @@ def _cute_tcgen05_radix_store(
             tensor = cast("torch.fx.Node", store.args[0]).meta["val"]
             return layout, tensor.element_size()
     return None
+
+
+def _members_have_tile(candidate: _CuteMmaNode) -> bool:
+    """Whether tcgen05 takes a K loop of several products of one A.
+
+    Its persistent members producer is the only tcgen05 lowering of such a
+    loop. No CTA height divides 300 rows, and CTA pairs would leave most SMs
+    idle on 300 x 256 outputs::
+
+        for tile_y, tile_x in hl.tile([300, 256]):
+            for tile_r in hl.tile(256):
+                acc = torch.addmm(acc, tmp0, tmp1)
+                acc1 = torch.addmm(acc1, tmp0, tmp2)
+
+    The MMA DAG gives way to a registered tcgen05 search. Without one it
+    takes this loop and runs it on register MMA. helion.inductor asks the
+    same ``member_grid_supported`` before it shares a loop.
+    """
+    from .cute_mma import _member_shared_operand
+
+    if (
+        _member_shared_operand(candidate.member_chains) != 1
+        or candidate.operands.swapped
+    ):
+        return True
+    lhs, rhs = candidate.operands.lhs, candidate.operands.rhs
+    m, n, k = lhs.matrix_rows, rhs.matrix_cols, lhs.matrix_cols
+    if type(m) is not int or type(n) is not int or type(k) is not int:
+        return True
+    return member_grid_supported(
+        m,
+        n,
+        k,
+        products=len(candidate.member_chains),
+        shared_rhs=False,
+        num_sms=_cuda_num_sms_or_zero(CompileEnvironment.current().device),
+    )
 
 
 def _finalize_cute_tcgen05_search_planning(
@@ -1354,10 +1394,15 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # at most one MMA's 256 columns. (Member-major tiles are one
                 # member's: a plain GEMM's N range.)
                 members = len(candidate.member_chains)
-                member_cap = 1 << ((256 // members).bit_length() - 1)
+                member_cap = 1 << (
+                    (tcgen05_constants.TCGEN05_TWO_CTA_BLOCK_N // members).bit_length()
+                    - 1
+                )
                 # an N-major member share is whole 64-column swizzle atoms
                 member_floor = (
-                    32 if candidate.operands.rhs.matrix_major == "col" else 64
+                    tcgen05_constants.TCGEN05_MEMBER_STACK_MIN_N
+                    if candidate.operands.rhs.matrix_major == "col"
+                    else tcgen05_constants.TCGEN05_MEMBER_SWIZZLE_N
                 )
                 member_max_n = min(search_plan.max_search_n, member_cap)
                 member_min_n = max(search_plan.min_search_n, member_floor)
@@ -1368,6 +1413,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     max_search_n=member_max_n,
                     min_search_n=member_min_n,
                 )
+            if not _members_have_tile(candidate):
+                continue
             search_candidates.append((candidate, lhs, search_plan))
         analysis_keys = {
             (
