@@ -915,9 +915,11 @@ def test_static_export_accumulates_selected_configs_and_own_constants(
         torch.empty((first[0].shape[0] * 2, *first[0].shape[1:]), dtype=first[0].dtype),
         *first[1:],
     )
-    config = kernel._bind_isolated(first).config_spec.default_config()
-    configs = [config, copy.deepcopy(config)]
-    configs[1].block_sizes[0] *= 2
+    # (32 rows of the matmul run on register MMA, 64 do not have its knobs)
+    configs = [
+        kernel._bind_isolated(args).config_spec.default_config()
+        for args in (first, second)
+    ]
     model = tmp_path / "model.py"
     model.write_text(_model(kernel.name, configs, policy, first[0].shape[0]))
     generated = []

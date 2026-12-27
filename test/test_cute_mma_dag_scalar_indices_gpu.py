@@ -17,6 +17,7 @@ from helion._testing.cute_mma_dag_scalar_entries import grid_entry
 from helion._testing.cute_mma_dag_scalar_entries import host_entry
 from helion._testing.cute_mma_dag_scalar_entries import int_entry
 from helion._testing.cute_mma_dag_scalar_entries import literal_entry
+from helion._testing.cute_mma_dag_scalar_entries import mirrored_batch
 from helion._testing.cute_mma_dag_scalar_entries import operands
 from helion._testing.cute_mma_dag_scalar_entries import stored_entry
 from helion._testing.cute_mma_dag_scalar_entries import table_entry
@@ -151,6 +152,33 @@ def _between_sentinel_planes(planes: torch.Tensor) -> tuple[torch.Tensor, torch.
     buffer = planes.new_full((planes.size(0) + 2, *planes.shape[1:]), -7)
     buffer[1:-1] = planes
     return buffer, buffer[1:-1]
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((10, 0))
+def test_a_store_at_the_mirrored_batch_reads_its_product_twice():
+    """sin(v) + cos(v) of an FP64 product, by the default (an MMA dataflow
+    program) and by a generic tile. The buffer around the output stays."""
+    torch.manual_seed(0)
+
+    def draw(*shape: int) -> torch.Tensor:
+        return torch.randint(-2, 3, shape, device=DEVICE).to(torch.bfloat16)
+
+    a, w = draw(4, 128, 256), draw(4, 256, 512)
+    product = torch.bmm(a.double(), w.double())
+    expected = (torch.sin(product) + torch.cos(product)).to(torch.bfloat16).flip(0)
+    buffer, out = _between_sentinel_planes(torch.empty_like(expected))
+    kernel = helion.kernel(
+        mirrored_batch, backend="cute", static_shapes=True, fast_math=False
+    )
+    bound = kernel.bind((a, w, out))
+    default = bound.config_spec.default_config()
+    for config in (default, helion.Config(block_sizes=[16, 16, 16])):
+        assert ("tcgen05" in bound.to_code(config)) == (config is default)
+        buffer.fill_(-7)
+        bound.compile_config(config)(a, w, out)
+        assert torch.equal(out, expected)
+        assert (buffer[0] == -7).all() and (buffer[-1] == -7).all()
 
 
 @skipIfNotCUDA()

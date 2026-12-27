@@ -57,6 +57,8 @@ class MatmulPlan:
     stage: tuple[int | None, int | None] = (None, None)
     # Whether pad_mm's zero pad of a's M (b's N) may move to the output.
     pad_output: tuple[bool, bool] = (False, False)
+    # Alignment in elements of an intermediate row that a dot can read directly.
+    row_alignment: int = 1
     # A kernel's dot keeps its K loop however short K is, or reads K whole.
     keep_k_loop: bool = False
     whole_k: bool = False

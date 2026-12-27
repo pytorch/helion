@@ -119,6 +119,20 @@ def _short_k_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    cute_full_slice_matmul_tiling=True,
+)
+def _short_k_biased_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([a.size(0), b.size(1)], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([a.size(0), b.size(1)]):
+        tmp0 = hl.dot(a[tile_m, :], b[:, tile_n], out_dtype=torch.float32)
+        out[tile_m, tile_n] = (tmp0 - 256).to(out.dtype)
+    return out
+
+
 @onlyBackends(["cute"])
 class TestCuteFullSliceRank1Updates(TestCase):
     """A 16-bit full slice of K at most 8 runs as unrolled rank-1 updates
@@ -145,6 +159,14 @@ class TestCuteFullSliceRank1Updates(TestCase):
                     torch.testing.assert_close(
                         out, (a.float() @ b.float()).to(dtype), atol=0, rtol=0
                     )
+
+    def test_fp32_result_is_rounded_after_the_bias(self) -> None:
+        a = torch.zeros((200, 8), dtype=torch.bfloat16, device=DEVICE)
+        a[:, 0], a[:, 7] = 256, 0.5
+        b = torch.ones((8, 384), dtype=a.dtype, device=DEVICE)
+        code, out = code_and_output(_short_k_biased_dot, (a, b))
+        self.assertIn("cute.math.fma(", code)
+        torch.testing.assert_close(out, torch.full_like(out, 0.5), atol=0, rtol=0)
 
     def test_rank1_updates_store_vectors_along_n(self) -> None:
         a, b = self._operands(2, torch.bfloat16, b_k_major=False)

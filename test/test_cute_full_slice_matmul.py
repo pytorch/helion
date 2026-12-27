@@ -723,9 +723,58 @@ def test_short_contraction_is_unrolled_rank1_updates(
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("k", [9, 16])
-def test_longer_contraction_keeps_its_k_loop(k: int) -> None:
-    bound = _bind(_stored, _inputs((24, 40, k)))
+def _biased_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # helion.inductor's form of that dot under a bias, which reads it in fp32
+    out = torch.empty([a.size(0), b.size(1)], dtype=a.dtype, device=a.device)
+    for row, column in hl.tile([a.size(0), b.size(1)]):
+        tmp0 = a[row, :]
+        tmp1 = b[:, column]
+        tmp2 = hl.dot(tmp0, tmp1, out_dtype=torch.float32)
+        tmp3 = tmp2 - 256
+        out[row, column] = tmp3.to(a.dtype)
+    return out
+
+
+def _dot_beside_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([a.size(0), b.size(1)], dtype=a.dtype, device=a.device)
+    for row, column in hl.tile([a.size(0), b.size(1)]):
+        tmp0 = hl.dot(a[row, :], b[:, column])
+        tmp1 = torch.mm(a[row, :], b[:, column])
+        out[row, column] = (tmp0 + tmp1.float()).to(a.dtype)
+    return out
+
+
+def test_short_fp32_dot_is_unrolled_without_rounding() -> None:
+    # 256.5 - 256 is 0.5. Rounded to bf16 before the bias, 256.5 is 256.
+    a = torch.zeros((24, 8), dtype=torch.bfloat16)
+    a[:, 0], a[:, 7] = 256, 0.5
+    args = (a, torch.ones((8, 40), dtype=a.dtype))
+    bound = _bind(_biased_dot, args)
+    text = _source(bound)
+    assert "for _helion_fullslice_k in hl.static_range(8):" in text
+    assert "tmp2 = _helion_fullslice_acc\n" in text
+    actual = _run_transformed_reference(bound, args)
+    torch.testing.assert_close(actual, torch.full_like(actual, 0.5), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kernel", [_stored, _biased_dot, _dot_beside_mm])
+def test_contraction_below_one_mma_step_stays_whole(
+    kernel: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> None:
+    # The MMA DAG pads K to 16 in one step. A loop over nine elements has no
+    # MMA, and beside it neither has the other product.
+    args = _inputs((24, 40, 9))
+    before = _bind(kernel, args, enabled=False)
+    after = _bind(kernel, args)
+    assert ast.dump(ast.Module(_host(before).body, [])) == ast.dump(
+        ast.Module(_host(after).body, [])
+    )
+    with _cpu_target():
+        assert "mma_f16(" in after.to_code(after.config_spec.default_config())
+
+
+def test_longer_contraction_keeps_its_k_loop() -> None:
+    bound = _bind(_stored, _inputs((24, 40, 16)))
     assert bound.config_spec.matmul_facts[0].k_block_id == 2
     text = _source(bound)
     assert "hl.static_range" not in text

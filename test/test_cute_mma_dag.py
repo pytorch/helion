@@ -1372,8 +1372,11 @@ def test_gated_fwd_o_rescales_the_finished_accumulator_and_masks_with_exp2() -> 
     loop = _loop_and_after(body)
     assert "exp2" in loop
     # gc is read at the fragment's rows (o_cross rescale, 2 per atom row) and
-    # at both rows and columns for the [C, C] outer difference.
-    assert loop.count(f"{RT}.ldg_f32(") == 12
+    # at both rows and columns for the [C, C] outer difference. Only the steps
+    # behind the loop use it, so it arrives while the loop runs.
+    ahead = body[: body.index(loop)]
+    assert ahead.count(f"{RT}.ldg_f32(") == 12
+    assert f"{RT}.ldg_f32(" not in loop
     assert loop.count("cute.arch.cp_async_wait_group(2)") == 1
     # o_cross * exp2(gc)[:, :, None] lands in the slot the epilogue dot
     # accumulates into.
@@ -7155,13 +7158,121 @@ def test_a_ragged_contiguous_n_drops_its_packets_past_the_extent() -> None:
         "a whole move along this contiguous dim"
     )
     assert dag.mma_dag_config_reason(facts, {0: 1, 1: 64, 2: 8}, 1, 1) is None
-    # A contiguous extent that splits a packet does not run ragged: N = 52
-    # of rows 56 elements apart tiles by divisors of 52.
+    # N = 52 of rows 56 elements apart splits a packet. The last one of a row
+    # of B loads the eight bytes inside: after the last row, the others are
+    # past the end of the tensor. The output's pairs
+    # end at column 52, and at 51 its last element goes out alone, so that
+    # neither writes the padding of rows 56 elements apart.
     a = torch.empty((8, 56, 32), dtype=torch.bfloat16, device=CPU_DEVICE)
-    b = torch.empty((8, 32, 56), dtype=torch.bfloat16, device=CPU_DEVICE)[..., :52]
-    out = torch.empty((8, 56, 52), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((8, 32, 56), dtype=torch.bfloat16, device=CPU_DEVICE)
+    for n in (52, 51):
+        out = torch.empty((8, 56, 56), dtype=torch.bfloat16, device=CPU_DEVICE)
+        bound = _bind_fn(bmm_stored, (a, b[..., :n], out[..., :n]))
+        facts = bound.config_spec.cute_mma_dag_facts
+        assert [axis.ragged for axis in facts.axes] == [False, True, True, False]
+        for store, pairs, elements in (("direct", 64, 128), ("staged", 64, 0)):
+            config = _config(1, 64, 64, warps=1, stages=1, cute_mma_dag_store=store)
+            body = _kernel_body(_source(bound, config))
+            assert body.count(f"{RT}.stg_b32(") == (pairs if n == 52 else 0)
+            assert body.count(f"{RT}.stg_bf16(") == (0 if n == 52 else elements)
+            assert (f"{RT}.copy_s2g_b16(" in body) == (n == 51 and store == "staged")
+            assert f"< {n}" in body
+            tail = f"(md_pc8 * 8 + 7) < {n} else cutlass.Int32({2 * (n - 48)})"
+            guard = f"md_a2 + md_pc8 * 8 < {n} else cutlass.Int32(0)"
+            assert body.count(tail) == body.count(guard) == 8
+    # A block that covers a narrow axis starts at its first packet: N = 4 of
+    # rows eight elements apart takes a block of four, computed at eight.
+    a, b = a[:, :, :16], torch.empty((8, 16, 8), dtype=torch.bfloat16)[..., :4]
+    out = torch.empty((8, 56, 4), dtype=torch.bfloat16, device=CPU_DEVICE)
     facts = _bind_fn(bmm_stored, (a, b, out)).config_spec.cute_mma_dag_facts
-    assert [axis.ragged for axis in facts.axes] == [False, True, False, False]
+    assert [axis.min_block for axis in facts.axes] == [1, 1, 4, 1]
+
+
+def _bmm_slices(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(1)):
+        for i in range(x.size(0)):
+            p = hl.dot(x[i, tile_m, :], w[i], out_dtype=torch.float32)
+            out[i, tile_m, :] = p.to(out.dtype)
+    return out
+
+
+def _bmm_slices_transposed(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_m in hl.tile(x.size(1)):
+        for i in range(x.size(0)):
+            p = hl.dot(x[i, tile_m, :], w[i], out_dtype=torch.float32)
+            out[i, :, tile_m] = p.T.to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
+def test_a_transposed_store_in_a_loop_writes_elements(dtype: torch.dtype) -> None:
+    # The two columns of a fragment's pair are two rows of out.
+    bf16 = functools.partial(torch.empty, dtype=torch.bfloat16, device=CPU_DEVICE)
+    out = functools.partial(torch.empty, dtype=dtype, device=CPU_DEVICE)
+    pair = "stg_v2_f32" if dtype == torch.float32 else "stg_b32"
+    element = {torch.float32: "stg_f32", torch.float16: "stg_f16"}.get(
+        dtype, "stg_bf16"
+    )
+    for fn, shape, pairs, elements in (
+        (_bmm_slices, (4, 64, 32), 8, 0),
+        (_bmm_slices_transposed, (4, 32, 64), 0, 16),
+    ):
+        bound = _bind_fn(fn, (bf16((4, 64, 32)), bf16((4, 32, 32)), out(shape)))
+        body = _kernel_body(_source(bound, _config(64, warps=4, stages=1)))
+        assert body.count(f"{RT}.{pair}(") == pairs
+        assert body.count(f"{RT}.{element}(") == elements
+
+
+def _bmm_column(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    # The view helion.inductor broadcasts a column with.
+    for tile_z, tile_y, tile_x in hl.tile([a.size(0), a.size(1), b.size(2)]):
+        column = bias[tile_y].to(torch.float32).reshape([tile_y, 1])
+        p = hl.dot(a[tile_z, tile_y, :], b[tile_z, :, tile_x], out_dtype=torch.float32)
+        out[tile_z, tile_y, tile_x] = (column + p).to(out.dtype)
+
+
+def _bmm_column_index(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_z, tile_y, tile_x in hl.tile([a.size(0), a.size(1), b.size(2)]):
+        column = bias[tile_y].to(torch.float32)[:, None]
+        p = hl.dot(a[tile_z, tile_y, :], b[tile_z, :, tile_x], out_dtype=torch.float32)
+        out[tile_z, tile_y, tile_x] = (column + p).to(out.dtype)
+
+
+def test_a_reshaped_column_broadcasts_like_an_indexed_one() -> None:
+    # v.reshape([tile_y, 1]) reads one element per row, as v[:, None] does.
+    empty = functools.partial(torch.empty, dtype=torch.bfloat16, device=CPU_DEVICE)
+    args = empty((4, 56, 9)), empty((4, 9, 48)), empty((56,)), empty((4, 56, 48))
+    config = _config(1, 64, 64, warps=4, stages=1)
+    reshaped, indexed = (
+        re.sub(r"#.*|_bmm_column\w*", "", _source(_bind_fn(fn, args), config))
+        for fn in (_bmm_column, _bmm_column_index)
+    )
+    assert _kernel_body(reshaped) == _kernel_body(indexed)
+    assert "mma_bf16(" in reshaped
+
+
+def _bmm_and_silu(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, act: torch.Tensor
+) -> None:
+    for tile_z, tile_y, tile_x in hl.tile([a.size(0), a.size(1), b.size(2)]):
+        p = hl.dot(a[tile_z, tile_y, :], b[tile_z, :, tile_x], out_dtype=torch.float32)
+        out[tile_z, tile_y, tile_x] = p.to(out.dtype)
+        act[tile_z, tile_y, tile_x] = (p / (1 + torch.exp(-p))).to(act.dtype)
+
+
+def test_an_epilogue_may_read_its_fragment_twice() -> None:
+    # silu(p) = p / (1 + exp(-p)): both branches read the product's registers.
+    empty = functools.partial(torch.empty, dtype=torch.bfloat16, device=CPU_DEVICE)
+    args = empty((4, 64, 9)), empty((4, 9, 48)), empty((4, 64, 48)), empty((4, 64, 48))
+    config = _config(1, 64, 16, warps=1, stages=1)
+    body = _kernel_body(_source(_bind_fn(_bmm_and_silu, args), config))
+    assert "mma_bf16(" in body and "exp" in body
 
 
 def _gated_value_state(
@@ -7361,6 +7472,106 @@ def _bmm_batched_exp_views(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) 
         aa = torch.exp(a[tile_y, :]).unsqueeze(0).expand([tile_z, -1, -1])
         bb = torch.exp(b[:, tile_x]).unsqueeze(0).expand([tile_z, -1, -1])
         out[tile_z, tile_y, tile_x] = torch.bmm(aa, bb)
+
+
+def _centered_product(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``(x - u[:, None]) @ (w - v)``, the differences rounded to 16 bits."""
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        a = x[tile_m, :].to(torch.float32) - u[tile_m].reshape([tile_m, 1])
+        b = w[:, tile_n].to(torch.float32) - v[tile_n]
+        out[tile_m, tile_n] = hl.dot(
+            a.to(x.dtype), b.to(x.dtype), out_dtype=torch.float32
+        )
+    return out
+
+
+def _centered_tf32_product(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """The product of the same differences in TF32."""
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        a = x[tile_m, :].to(torch.float32) - u[tile_m].reshape([tile_m, 1])
+        b = w[:, tile_n].to(torch.float32) - v[tile_n]
+        out[tile_m, tile_n] = hl.dot(a, b, out_dtype=torch.float32)
+    return out
+
+
+def _centered_products_of_shared_tiles(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``a @ w + x @ b + a @ b`` of the same differences a and b."""
+    for tile_m, tile_n in hl.tile([x.size(0), w.size(1)]):
+        xa, wa = x[tile_m, :], w[:, tile_n]
+        a = (xa.to(torch.float32) - u[tile_m].reshape([tile_m, 1])).to(x.dtype)
+        b = (wa.to(torch.float32) - v[tile_n]).to(x.dtype)
+        p = hl.dot(a, wa, out_dtype=torch.float32)
+        q = hl.dot(xa, b, out_dtype=torch.float32)
+        out[tile_m, tile_n] = p + q + hl.dot(a, b, out_dtype=torch.float32)
+    return out
+
+
+_CENTERED = (
+    _centered_product,
+    _centered_tf32_product,
+    _centered_products_of_shared_tiles,
+)
+
+
+@pytest.mark.parametrize("fn", _CENTERED)
+def test_a_computed_operand_is_zero_past_a_padded_k(fn: object) -> None:
+    # An MMA takes 16 columns of K = 8. The other eight are loaded as zeros,
+    # which the subtractions turn into -u and -v: each output would be off by
+    # 8 * u * v.
+    def fills(k: int) -> int:
+        x = torch.empty((64, k), dtype=torch.bfloat16, device=CPU_DEVICE)
+        u = torch.empty((64,), device=CPU_DEVICE)
+        out = torch.empty((64, 64), device=CPU_DEVICE)
+        bound = _bind_fn(fn, (x, u, x.clone().T, u.clone(), out))
+        body = _kernel_body(_source(bound, _config(64, 64, warps=4, stages=1)))
+        return len(re.findall(rf"< {k}\)* else cutlass\.Float32\(0\.0\)", body))
+
+    # Both operands, two elements at a time at least.
+    assert min(fills(8), fills(12), fills(49)) >= 4
+    assert fills(16) == 0
+
+
+def _transposed_products(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``exp(x).T @ exp(w).T``, both rounded to 16 bits below the transpose."""
+    for tile_m, tile_n in hl.tile([x.size(1), w.size(0)]):
+        a = torch.exp(x[:, tile_m].to(torch.float32)).to(x.dtype).T
+        b = torch.exp(w[tile_n, :].to(torch.float32)).to(w.dtype).T
+        out[tile_m, tile_n] = hl.dot(a, b, out_dtype=torch.float32)
+    return out
+
+
+def test_a_transposed_operand_is_filled_in_the_type_of_its_value() -> None:
+    # The MMA takes tiles of 32 rows of a matrix of 40. The rows behind it are
+    # filled with zeros before the pack rounds the FP32 values:
+    #     md_v_9 = md_v_8 if md_a1 + ... < 40 else cutlass.Float32(0.0)
+    # CuTe refuses cutlass.BFloat16(...) in the other branch.
+    x = torch.empty((64, 40), dtype=torch.bfloat16, device=CPU_DEVICE)
+    out = torch.empty((40, 40), device=CPU_DEVICE)
+    bound = _bind_fn(_transposed_products, (x, x.T, out))
+    body = _kernel_body(_source(bound, _config(32, 32, warps=4, stages=1)))
+    fills = re.findall(r"< 40\)* else cutlass\.(\w+)\(", body)
+    assert fills.count("Float32") >= 4
+    assert set(fills) <= {"Float32", "Int32"}
 
 
 def test_a_padded_k_row_keeps_to_tiles_loaded_from_memory() -> None:
@@ -8884,6 +9095,27 @@ def test_fp32_matmuls_are_tf32_dots_under_the_default_precision() -> None:
     assert re.search(rf"= cutlass\.Float16\(md_c{slot}_\d+_\d+_\d\)", body)
 
 
+@pytest.mark.parametrize("k", [9, 64])
+def test_a_batched_fp32_matmul_is_a_tf32_dot(k: int) -> None:
+    # The batch of a short K that helion.inductor writes as one torch.bmm. No
+    # other owner takes it, and each thread would sum K for its one output:
+    #     for lane_3 in range(64):
+    #         dot_acc = dot_acc + cutlass.Float32(load) * cutlass.Float32(load_1)
+    empty = functools.partial(torch.empty, dtype=torch.float32, device=CPU_DEVICE)
+    args = empty((16, 256, k)), empty((16, k, 256)), empty((16, 256, 256))
+    bound = _bind_fn(bmm_stored, args)
+    (dot,) = _program(bound).dots
+    assert dot.node.target is torch.ops.aten.bmm.default
+    with bound.env:
+        assert dag.mm_dot_dtype(dot.node) is torch.float32
+        assert dag.rounded_dot_dtype(dot.node) is None
+    body = _kernel_body(_source(bound, _config(1, 64, 64, warps=4, stages=1)))
+    assert SIMT_FALLBACK not in body
+    assert f"{RT}.mma_tf32(" in body
+    exact = _bind_fn(bmm_stored, args, dot_precision="ieee")
+    assert exact.config_spec.cute_mma_dag is None
+
+
 # --------------------------------------------------------------------------
 # Non-finite constants beside a fragment
 # --------------------------------------------------------------------------
@@ -9086,6 +9318,34 @@ def test_a_one_row_tile_is_computed_at_the_mma_atom() -> None:
     assert "md_a0 + md_L0_rowl" not in body
 
 
+def _scores(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for rows, column in hl.tile([a.size(0), b.size(1)]):
+        out[rows, column] = torch.mm(a[rows, :], b[:, column])
+
+
+@pytest.mark.parametrize("m", (16, 64, 100))
+def test_the_seeds_of_one_column_run_its_atoms(m: int) -> None:
+    # N = 1: the tile resolves to one column, computed at the 8-column atom.
+    # Its 64 rows are four 16x8 atoms. Seeds of a 16-column tile asked for
+    # the eight warps of its eight atoms, and no config rendered.
+    a = torch.empty((m, 128), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind_fn(
+        _scores,
+        (a, a.new_empty(1, 128).t(), a.new_empty(1, m).t()),
+        autotune_effort="none",
+    )
+    spec = bound.config_spec
+    facts = spec.cute_mma_dag_facts
+    assert facts is not None and facts.axes[1].ragged
+    seeds = [
+        c for c in spec.compiler_seed_configs if c.config.get("cute_mma_dag") == "warp"
+    ]
+    assert seeds
+    for config in (*seeds, spec.default_config()):
+        body = _kernel_body(_source(bound, config))
+        assert SIMT_FALLBACK not in body and f"{RT}.mma_bf16(" in body
+
+
 def _single_axis_keepdim(a: torch.Tensor, b: torch.Tensor, dim: int) -> torch.Tensor:
     dim = hl.specialize(dim)
     out = torch.empty_strided(
@@ -9252,11 +9512,287 @@ def test_a_vector_along_ragged_rows_is_stored_under_the_row_guard() -> None:
         assert stores.count(f"{RT}.stg_f32(") == 2 * (bm // wm // 16)
 
 
-def test_a_ragged_axis_on_a_contiguous_dim_keeps_whole_tiles() -> None:
+def _linear(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(0)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_n, tile_k].T)
+        y[tile_m, tile_n] = (acc + b[tile_n]).to(x.dtype)
+    return y
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_a_product_too_small_for_tcgen05_uses_register_mma(dtype: torch.dtype) -> None:
+    # tcgen05 left these products off its search, but its analyzer took the
+    # dot, so this owner declined them too. Scalar threads then read x and w
+    # once per output: 40 x 64 x 1008 took 53 us on a GB300, 2.7 on the MMA.
+    for m, n, k in ((2, 64, 1008), (16, 64, 1008), (40, 64, 1008), (60, 100, 300)):
+        x = torch.empty((m, k), dtype=dtype, device=CPU_DEVICE)
+        w = torch.empty((n, k), dtype=dtype, device=CPU_DEVICE)
+        b = torch.empty((n,), dtype=dtype, device=CPU_DEVICE)
+        spec = (bound := _bind_fn(_linear, (x, w, b))).config_spec
+        assert not spec.tcgen05.search_enabled
+        seed = spec.compiler_seed_configs[0]
+        assert seed.config["cute_mma_dag"] == "warp"
+        assert f"{RT}.mma_" in _kernel_body(_source(bound, seed))
+    # A product with a tcgen05 tile stays there.
+    for m, n in ((16, 128), (64, 64)):
+        x = torch.empty((m, 1024), dtype=dtype, device=CPU_DEVICE)
+        w = torch.empty((n, 1024), dtype=dtype, device=CPU_DEVICE)
+        b = torch.empty((n,), dtype=dtype, device=CPU_DEVICE)
+        spec = _bind_fn(_linear, (x, w, b)).config_spec
+        assert spec.tcgen05.search_enabled and spec.cute_mma_dag_facts is None
+
+
+def _two_products(
+    x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x @ w.T`` and ``x @ v.T`` in one loop."""
+    m, k = x.size()
+    n = w.size(0)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    z = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = x[tile_m, tile_k]
+            acc = torch.addmm(acc, a, w[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, a, v[tile_n, tile_k].T)
+        y[tile_m, tile_n] = acc.to(x.dtype)
+        z[tile_m, tile_n] = acc1.to(x.dtype)
+    return y, z
+
+
+def test_a_plain_k_loop_may_end_in_a_partial_trip() -> None:
+    # K = 1008 = 63 * 16. Only 16 divides it, so the loop ran 63 trips;
+    # K = 1000 had no tile at all and fell back to scalar threads.
+    def bind(k: int) -> BoundKernel:
+        x = torch.empty((16, k), dtype=torch.bfloat16, device=CPU_DEVICE)
+        w = torch.empty((64, k), dtype=torch.bfloat16, device=CPU_DEVICE)
+        return _bind_fn(_two_products, (x, w, w.clone()))
+
+    for k in (1000, 1008):
+        seed = (bound := bind(k)).config_spec.compiler_seed_configs[0]
+        assert seed.config["cute_mma_dag"] == "warp"
+        assert seed.config["block_sizes"] == [16, 16, 128]
+        body = _kernel_body(_source(bound, seed))
+        # Seven whole trips would drop the last columns.
+        assert "for md_i in cutlass.range(0, 8):" in body
+        # Each packet of the last trip past column k is zero-filled.
+        assert body.count(f"{RT}.cp_async_16_zfill(") > 0
+        assert f"{RT}.cp_async_16(" not in body
+        assert body.count(f" * 8 < {k} else cutlass.Int32(0)") == body.count(
+            f"{RT}.cp_async_16_zfill("
+        )
+
+    # 64 divides K = 192: whole trips.
+    seed = bind(192).config_spec.compiler_seed_configs[0]
+    assert seed.config["block_sizes"] == [16, 16, 64]
+
+
+def _product_beside_exp(
+    x: torch.Tensor, w: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> None:
+    """``x @ w.T`` and ``exp(x) @ exp(w).T`` in one loop, for each batch."""
+    b, m, n = y.size()
+    for tile_b, tile_m, tile_n in hl.tile([b, m, n]):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            xa, wa = x[tile_m, tile_k], w[tile_n, tile_k].T
+            size = [tile_b, -1, -1]
+            acc = hl.dot(
+                xa.unsqueeze(0).expand(size), wa.unsqueeze(0).expand(size), acc=acc
+            )
+            acc1 = hl.dot(
+                torch.exp(xa).unsqueeze(0).expand(size),
+                torch.exp(wa).unsqueeze(0).expand(size),
+                acc=acc1,
+            )
+        y[tile_b, tile_m, tile_n] = acc
+        z[tile_b, tile_m, tile_n] = acc1
+
+
+def test_a_loop_with_a_computed_operand_takes_no_partial_trip() -> None:
+    # The first product reads x and w as loaded. The second computes exp from
+    # the same tiles, 1 where they are zero-filled, so 16 columns past
+    # K = 1008 would add 16 to each of its outputs.
+    x = torch.empty((16, 1008), dtype=torch.bfloat16, device=CPU_DEVICE)
+    y = torch.empty((4, 16, 16), device=CPU_DEVICE)
+    bound = _bind_fn(_product_beside_exp, (x, x.clone(), y, y.clone()))
+    assert bound.config_spec.cute_mma_dag_facts.zero_filled_loop_axes == frozenset()
+    seed = bound.config_spec.compiler_seed_configs[0].config
+    assert (seed["cute_mma_dag"], seed["block_sizes"]) == ("warp", [1, 16, 16, 16])
+    with pytest.raises(helion.exc.InvalidConfig, match="must divide the extent 1008"):
+        _source(bound, _config(1, 16, 16, 128, warps=1, stages=1))
+
+
+def test_a_k_loop_over_one_element_takes_no_partial_trip() -> None:
+    # The default ran the outer product of 7 and 64 elements on MMAs with a K
+    # tile of 16. A loop over one element has a tile of one, so it was refused:
+    #     cute_mma_dag: the dot K extent 1 must be a multiple of 16
+    def outer(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for tile_m in hl.tile(x.size(0)):
+            acc = hl.zeros([tile_m, w.size(1)], dtype=torch.float32)
+            for tile_k in hl.tile(x.size(1)):
+                acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, :])
+            out[tile_m, :] = acc
+        return out
+
+    x = torch.empty((1, 7), dtype=torch.bfloat16, device=CPU_DEVICE).mT
+    w = torch.empty((1, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind_fn(outer, (x, w, torch.empty((7, 64), device=CPU_DEVICE)))
+    default = bound.config_spec.default_config()
+    assert default.config["cute_mma_dag"] == "off"
+    assert "cute.gemm(" not in _source(bound, default)
+
+
+def _products_of_a_sum(
+    x: torch.Tensor,
+    pos: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The q, k and v of a DETR layer: ``y @ q.T``, ``y @ k.T`` and ``x @ v.T``
+    for ``y = x + pos``."""
+    m, depth = x.size()
+    n = q.size(0)
+    out_q = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_k = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    out_v = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc_q = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc_k = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc_v = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(depth):
+            a = x[tile_m, tile_k]
+            y = (a + pos[tile_m, tile_k]).to(x.dtype)
+            acc_q = torch.addmm(acc_q, y, q[tile_n, tile_k].T)
+            acc_k = torch.addmm(acc_k, y, k[tile_n, tile_k].T)
+            acc_v = torch.addmm(acc_v, a, v[tile_n, tile_k].T)
+        out_q[tile_m, tile_n] = acc_q.to(x.dtype)
+        out_k[tile_m, tile_n] = acc_k.to(x.dtype)
+        out_v[tile_m, tile_n] = acc_v.to(x.dtype)
+    return out_q, out_k, out_v
+
+
+def test_an_operand_computed_in_the_k_loop_keeps_the_grid_spread() -> None:
+    # The tile of x + pos is a tile over K, not an output. Counted as one, it
+    # left 100 x 256 outputs on four CTAs of [128, 64, 128]. Tiles of 16 x 16
+    # make 112.
+    x = torch.empty((100, 256), dtype=torch.bfloat16, device=CPU_DEVICE)
+    w = torch.empty((256, 256), dtype=torch.bfloat16, device=CPU_DEVICE)
+    args = (x, x.clone(), w, w.clone(), w.clone())
+    default = _bind_fn(_products_of_a_sum, args).config_spec.default_config()
+    assert default.config["cute_mma_dag"] == "warp"
+    assert default.config["block_sizes"][:2] == [16, 16]
+
+
+def _gated_products(
+    x: torch.Tensor, w: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+) -> None:
+    """``relu(x @ w.T) * (x @ v.T)`` over weights cast to the dtype of x."""
+    for tile_m, tile_n in hl.tile(out.size()):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            a = x[tile_m, tile_k]
+            acc = torch.addmm(acc, a, w[tile_n, tile_k].T.to(x.dtype))
+            acc1 = torch.addmm(acc1, a, v[tile_n, tile_k].T.to(x.dtype))
+        out[tile_m, tile_n] = (torch.relu(acc) * acc1).to(x.dtype)
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "second"),
+    [
+        # Four warps share the conversion of eight columns of FP32 weights. A search
+        # from [16, 16, 128] ended at 6.6 us on GB300, and one from here at 5.3.
+        (41, 96, ((64, 8, 128), 4)),
+        (128, 64, ((64, 8, 128), 4)),
+        # 64 rows would be 40 of zeros.
+        (24, 200, ((32, 8, 128), 2)),
+    ],
+)
+def test_the_second_seed_of_a_product_loop_converts_the_least_in_a_warp(
+    m: int, n: int, second: tuple[tuple[int, int, int], int]
+) -> None:
+    # The first eight seeds were all variants of [16, 16, 128] on two warps. No
+    # single change of the columns or of the warps leads from there to 8 columns.
+    x = torch.empty((m, 1408), dtype=torch.bfloat16, device=CPU_DEVICE)
+    w = torch.empty((n, 1408), dtype=torch.float32, device=CPU_DEVICE)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=CPU_DEVICE)
+    spec = _bind_fn(_gated_products, (x, w, w.clone(), out)).config_spec
+    seeds = [seed.config for seed in spec.compiler_seed_configs]
+    tiles = [(tuple(s["block_sizes"]), s["cute_mma_dag_warps"]) for s in seeds]
+    assert tiles[0] == ((16, 16, 128), 2)
+    assert next(tile for tile in tiles if tile != tiles[0]) == second
+    assert tiles.index(second) < 8
+
+
+def _biased_products(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+) -> None:
+    """``x @ w.T + b`` and ``u @ v.T + b`` in one loop."""
+    for tile_m, tile_n in hl.tile(y.size()):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_n, tile_k].T)
+            acc1 = torch.addmm(acc1, u[tile_m, tile_k], v[tile_n, tile_k].T)
+        bias = b[tile_n].to(torch.float32)
+        y[tile_m, tile_n] = (acc + bias).to(x.dtype)
+        z[tile_m, tile_n] = (acc1 + bias).to(x.dtype)
+
+
+def test_an_epilogue_reads_its_bias_ahead_of_the_loop() -> None:
+    def tensor(*size: int) -> torch.Tensor:
+        return torch.empty(size, dtype=torch.bfloat16, device=CPU_DEVICE)
+
+    def split(*config: int, pitch: int = 256, **extra: object) -> tuple[str, str]:
+        w, v = tensor(250, pitch)[:, :256], tensor(250, pitch)[:, :256]
+        y, z = tensor(300, 250), tensor(300, 250)
+        args = (tensor(300, 256), tensor(300, 256), w, v, tensor(250), y, z)
+        bound = _bind_fn(_biased_products, args)
+        body = _kernel_body(_source(bound, _config(*config, warps=8, **extra)))
+        loop = _loop_and_after(body)
+        return body[: body.index(loop)], loop
+
+    load = f"{RT}.ldg_bf16_as_f32_pred("
+    # The two columns of a lane, for both products. Behind the loop these loads
+    # would add their latency to the kernel.
+    ahead, loop = split(32, 32, 64, stages=2)
+    assert (ahead.count(load), loop.count(load)) == (2, 0)
+    # The bias can be the output of the kernel before this one.
+    ahead, loop = split(32, 32, 64, stages=2, cute_pdl=True)
+    assert 0 < ahead.index("griddepcontrol_wait()") < ahead.index(load)
+    # The sums of 128 x 128 tiles take all registers that fragments may use.
+    ahead, loop = split(128, 128, 64, stages=2)
+    assert load not in ahead
+    assert load in loop
+    # Rows of 516 bytes: threads load the weights in the loop. One trip holds
+    # the bias, four trips do not.
+    ahead, _ = split(32, 32, 256, stages=2, pitch=258)
+    assert ahead.count(load) == 2
+    ahead, _ = split(32, 32, 64, stages=2, pitch=258)
+    assert load not in ahead
+
+
+def test_a_ragged_axis_on_the_contiguous_dim_of_a_transposed_output() -> None:
     # The output transposed: ``tile_m`` is its contiguous dim. M = 6 rows
     # 8 elements apart (fp32: 32-byte strides, so packets may move) splits a
-    # 16-byte packet at the extent -- the axis may not run ragged, so a
-    # 16-row tile over M = 6 is refused as before.
+    # 16-byte packet at the extent. The transposed stores are per element, so
+    # a 16-row tile over M = 6 drops the elements past it.
     a, b = _ragged_inputs(m=6)
     out = torch.empty((256, 8), dtype=torch.float32, device=CPU_DEVICE).t()[:6]
     bound = _bind_fn(_ragged_dot_stored, (a, b, out))
@@ -9265,18 +9801,15 @@ def test_a_ragged_axis_on_a_contiguous_dim_keeps_whole_tiles() -> None:
     assert facts is not None
     assert sorted((a.kind, a.extent, a.ragged) for a in facts.axes) == [
         ("rdim", 64, False),
-        ("root", 6, False),
+        ("root", 6, True),
         ("root", 256, False),
     ]
-    assert dag.mma_dag_seed_ladder(facts.axes[0]) == []
-    assert dag.mma_dag_config_reason(facts, {0: 16, 2: 128}, 4, 2) == (
-        "block size 16 must divide the extent 6 of tile axis 0"
-    )
-    with bound.env, pytest.raises(InvalidConfig, match="must divide the extent 6"):
-        spec.normalized_config(_config(16, 128, warps=4, stages=2))
-    # M = 8 of a dense transposed output fills two whole packets: no packet
-    # straddles the extent, and the transposed stores are per element, so
-    # the axis runs ragged under the 16-row atom.
+    body = _kernel_body(_source(bound, _config(16, 128, warps=4, stages=2)))
+    assert f"{RT}.stg_v2_f32(" not in body
+    stores = re.findall(rf"\n( *)if (.*):\n +{RT}\.stg_f32\(", body)
+    assert stores and all(re.search(r"md_a\d+ \+ .* < 6", g) for _, g in stores)
+    assert len(stores) == body.count(f"{RT}.stg_f32(")
+    # M = 8 of a dense transposed output fills two whole packets.
     a, b = _ragged_inputs(m=8)
     out = torch.empty((256, 8), dtype=torch.float32, device=CPU_DEVICE).t()
     facts = _bind_fn(_ragged_dot_stored, (a, b, out)).config_spec.cute_mma_dag_facts
@@ -9285,6 +9818,13 @@ def test_a_ragged_axis_on_a_contiguous_dim_keeps_whole_tiles() -> None:
     out = torch.empty((8, 256), dtype=torch.float32, device=CPU_DEVICE)
     facts = _bind_fn(_ragged_dot_stored, (a, b, out)).config_spec.cute_mma_dag_facts
     assert facts is not None and facts.axes[0].ragged
+
+
+def _shifted_rows_dot_stored(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> None:
+    for tile_m, tile_n in hl.tile(out.shape):
+        out[tile_m, tile_n] = hl.dot(a[tile_m.index + 2, :], b[:, tile_n])
 
 
 def test_the_matmul_block_size_overshoot_is_a_backend_capability() -> None:
@@ -9319,12 +9859,11 @@ def test_the_matmul_block_size_overshoot_is_a_backend_capability() -> None:
     with patch.object(CuteMmaDagHeuristic, "_facts", return_value=None):
         plain = _bind_fn(_head_sum_logits, _head_sum_inputs(m=8)).config_spec
     assert [b.max_size for b in plain.block_sizes] == [8, 512]
-    # A root axis the ragged rules refuse (the contiguous dim of the
-    # transposed output, splitting a packet at its extent) keeps the
+    # A root axis the ragged rules refuse (rows read at an offset) keeps the
     # extent's ceiling under the dag owner.
-    a, b = _ragged_inputs(m=6)
-    out = torch.empty((256, 8), dtype=torch.float32, device=CPU_DEVICE).t()[:6]
-    spec = _bind_fn(_ragged_dot_stored, (a, b, out)).config_spec
+    a, b = _ragged_inputs(m=8)
+    out = torch.empty((6, 256), dtype=torch.float32, device=CPU_DEVICE)
+    spec = _bind_fn(_shifted_rows_dot_stored, (a, b, out)).config_spec
     assert spec.cute_mma_dag_facts is not None
     # (the power of two over the extent, not the 16-row atom)
     assert spec.block_sizes[0].max_size == 8
@@ -12998,6 +13537,103 @@ def test_varying_bound_loops_mask_the_partial_trip(
     if block_m < 64:
         unmasked = _causal_scaled_reference(a, s, b, 64)
         assert not torch.allclose(unmasked.float(), expected.float(), atol=1.0)
+
+
+@_COMPILED_PATH
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    ("block_k", "loads"), [(128, "lane"), (64, "tma")], ids=["packets", "tma"]
+)
+def test_a_partial_k_trip_reads_zeros_past_the_extent(block_k: int, loads: str) -> None:
+    # The rows are 1024 elements apart, with NaN in the last 16. One read of
+    # them, by a packet or by a TMA box, makes every output NaN.
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    x, w, v = (_randn(g, rows, 1024, dtype=torch.bfloat16) for rows in (24, 64, 64))
+    for tensor in (x, w, v):
+        tensor[:, 1008:] = float("nan")
+    x, w, v = (tensor[:, :1008] for tensor in (x, w, v))
+    source, outs = _run_cute(
+        _two_products,
+        (x, w, v),
+        _device_config([32, 32, block_k], 4, 2, cute_mma_dag_loads=loads),
+    )
+    assert ("helion_mma_dag_tma" in source) == (loads == "tma")
+    expected = tuple((x.float() @ b.float().T).to(x.dtype) for b in (w, v))
+    assert_close(outs, expected, scaled=True)
+
+
+@_COMPILED_PATH
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
+@pytest.mark.parametrize("transposed", (False, True))
+def test_a_store_in_a_loop_puts_each_value_in_its_place(
+    transposed: bool, dtype: torch.dtype
+) -> None:
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    x = _randn(g, 3, 32, 48, dtype=torch.bfloat16)
+    w = _randn(g, 3, 48, 64, dtype=torch.bfloat16)
+    shape = (3, 64, 32) if transposed else (3, 32, 64)
+    out = torch.zeros(shape, dtype=dtype, device=DEVICE)
+    fn = _bmm_slices_transposed if transposed else _bmm_slices
+    _run_cute(fn, (x, w, out), _device_config([32], 4, 1))
+    expected = torch.bmm(x.float(), w.float())
+    expected = (expected.mT if transposed else expected).to(dtype)
+    assert_close((out,), (expected,), scaled=True)
+
+
+# K = 3, 8 and 12 end inside the first MMA of 16 columns, K = 49 inside the
+# last of a row of 64. The padding of 16-bit values, of TF32 values and of a
+# tile that two products read is zeroed in different places. Test all pairs.
+@_COMPILED_PATH
+@pytest.mark.cuda
+@pytest.mark.parametrize("k,fn", pairwise(k=(3, 8, 12, 49), fn=_CENTERED))
+def test_computed_operands_add_nothing_past_a_padded_k(
+    fn: Callable[..., object], k: int
+) -> None:
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    draw = functools.partial(torch.randint, 1, 5, generator=g, device=DEVICE)
+    x, w = (draw((64, k)).to(torch.bfloat16) for _ in range(2))
+    u, v = (draw((64,)).float() for _ in range(2))
+    out = torch.zeros((64, 64), device=DEVICE)
+    _run_cute(fn, (x, u, w.T, v, out), _device_config([64, 64], 4, 1))
+    x, w = x.float(), w.float().T
+    a, b = x - u[:, None], w - v
+    shared = fn is _centered_products_of_shared_tiles
+    assert torch.equal(out, a @ w + x @ b + a @ b if shared else a @ b)
+
+
+@_COMPILED_PATH
+@pytest.mark.cuda
+def test_transposed_computed_operands_of_partial_tiles() -> None:
+    x, w = (torch.randn((64, 40), device=DEVICE).to(torch.bfloat16) for _ in range(2))
+    out = torch.zeros((40, 40), device=DEVICE)
+    _run_cute(_transposed_products, (x, w.T, out), _device_config([32, 32], 4, 1))
+    a, b = (torch.exp(t.float()).to(t.dtype).float() for t in (x, w))
+    assert_close((out,), (a.T @ b,))
+
+
+@_COMPILED_PATH
+@pytest.mark.cuda
+def test_the_last_row_of_an_operand_ends_with_the_tensor() -> None:
+    # 13 columns in rows 16 elements apart. NaN follows the last one.
+    def product(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for tile_z, tile_y, tile_x in hl.tile([a.size(0), a.size(1), b.size(2)]):
+            out[tile_z, tile_y, tile_x] = torch.bmm(
+                a[tile_z, tile_y, :], b[tile_z, :, tile_x]
+            )
+        return out
+
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    a = _randn(g, 4, 32, 16, dtype=torch.bfloat16)
+    end = 4 * 16 * 16 - 3
+    buffer = _randn(g, end + 64, dtype=torch.bfloat16)
+    buffer[end:] = float("nan")
+    b = buffer.as_strided((4, 16, 13), (256, 16, 1))
+    out = torch.zeros((4, 32, 13), dtype=torch.bfloat16, device=DEVICE)
+    source, _ = _run_cute(product, (a, b, out), _device_config([1, 32, 16], 2, 1))
+    assert "13 else cutlass.Int32(10)" in source
+    expected = torch.bmm(a.float(), b.float()).to(out.dtype)
+    assert_close((out,), (expected,), scaled=True)
 
 
 @_COMPILED_PATH

@@ -7,6 +7,7 @@ writes.
 
 from __future__ import annotations
 
+import functools
 from typing import Callable
 
 import pytest
@@ -86,6 +87,22 @@ def test_a_stored_16_bit_matmul_is_the_rounded_product(batched: bool) -> None:
         expected.float(), torch.matmul(a.float(), b.float()), atol=0.15, rtol=0.02
     )
     assert torch.equal(_run(stored, a, b, out_shape, config), expected)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((8, 0))
+@pytest.mark.parametrize("k", [9, 33, 64])
+def test_a_batched_fp32_matmul_runs_as_tf32(k: int) -> None:
+    # Small integers and their sums are exact in tf32.
+    torch.manual_seed(0)
+    draw = functools.partial(torch.randint, -8, 9, device=DEVICE, dtype=torch.float32)
+    a, b = draw((16, 100, k)), draw((16, k, 75))
+    out = torch.full((16, 100, 75), float("nan"), device=DEVICE)
+    bound = _kernel(bmm_stored).bind((a, b, out))
+    assert bound.config_spec.cute_mma_dag is not None
+    assert "mma_tf32(" in bound.to_code()
+    bound(a, b, out)
+    assert torch.equal(out, torch.bmm(a, b))
 
 
 @skipIfNotCUDA()

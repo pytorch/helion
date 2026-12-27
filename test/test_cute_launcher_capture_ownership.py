@@ -402,6 +402,14 @@ def zero_fill_candidate(
     )
     fn(x)
     torch.cuda.synchronize()
+    # A test before this one in the same process may have compiled the same
+    # source, e.g. test_cute_zero_fill_launch.py. Its launchers are in memory
+    # then, and fn(x) wrote nothing to the cache of this module.
+    for name, kernel in fn.__globals__.items():
+        if name.startswith("_helion_"):
+            launchers = getattr(kernel, "_helion_cute_compiled_launchers", {})
+            for launcher in launchers.values():
+                launcher.persist_compiled()
     return _serialize_compiled_fn(fn), x
 
 

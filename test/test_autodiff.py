@@ -960,8 +960,10 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
     def test_unchanged_scan_carry_is_not_written_back(self):
         # The scan-hop backward of a multi-tile-loop matmul carries grad_out
         # unchanged (the combine_fn returns a clone of it); the generated
-        # kernel loads the carry each step but must not store it back.
-        @helion.kernel(autotune_effort="none")
+        # kernel loads the carry each step but must not store it back. Four trips
+        # of 16 over K: the CuTe default reads K = 64 as one block and has no
+        # carry. test_matmul_multi_tile_loops checks the default config.
+        @helion.kernel(config=helion.Config(block_sizes=[16, 16, 16]))
         def kernel(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             m, k = a.shape
             _, n = b.shape

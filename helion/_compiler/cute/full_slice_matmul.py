@@ -2,9 +2,12 @@
 
 The envelope accepts two-dimensional half/BF16 input tensors whose contraction
 is a full slice. A private FP32 accumulator spans the entire contraction; the
-original result dtype is restored once, before any following epilogue. A
+original result dtype is restored once, before any following epilogue; an
+``hl.dot`` returns the accumulator itself. A
 static contraction of at most ``RANK1_MAX_K`` elements updates it with K
 unrolled rank-1 products (``_Rewriter.rank1_updates``) instead of a K loop.
+A longer one keeps its source where the loop would have no MMA step
+(``_Rewriter.stays_whole``): the MMA DAG takes it as it is.
 The contraction extents must already be provably equal; sample values cannot
 establish equality for distinct dynamic shape symbols.
 
@@ -40,6 +43,7 @@ import ast
 import dataclasses
 import types
 from typing import TYPE_CHECKING
+from typing import TypeGuard
 from typing import cast
 
 import torch
@@ -55,6 +59,8 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from .cute_mma_dag import MMA_DAG_K_STEP
+from .cute_mma_dag import mma_dag_loads_whole_k
 
 if TYPE_CHECKING:
     from ..host_function import HostFunction
@@ -818,7 +824,43 @@ class _Rewriter:
             and any(self.global_value(node.func) is function for function in _MATMULS)
         ):
             return node.args[0], node.args[1]
+        if self.returns_fp32(node):
+            return node.args[0], node.args[1]
         return None
+
+    def returns_fp32(self, node: ast.AST) -> TypeGuard[ast.Call]:
+        """``hl.dot(lhs, rhs)`` of 16-bit operands is the fp32 sum itself,
+        which ``torch.mm(lhs, rhs)`` rounds to their dtype."""
+        return (
+            isinstance(node, ast.Call)
+            and self.global_value(node.func) is hl.dot
+            and len(node.args) == 2
+            and all(
+                keyword.arg == "out_dtype"
+                and self.global_value(keyword.value) is torch.float32
+                for keyword in node.keywords
+            )
+        )
+
+    def stays_whole(self, node: ast.expr, lhs_name: str, rhs_name: str) -> bool:
+        """A product longer than its rank-1 form that a K loop would take off
+        the tensor cores. The MMA DAG runs
+            tmp2 = torch.mm(in0[tile_y, :], in1[:, tile_x])
+        over a K of 9 padded to one MMA step of 16. The loop
+            for _helion_fullslice_k in hl.tile(in0.size(1)):
+                _helion_fullslice_acc = torch.addmm(_helion_fullslice_acc, ...)
+        has no step to run there, and a thread computes each output on its
+        own. An ``hl.dot`` stays whole at any K: it is written for the DAG."""
+        lhs, rhs = self.input_tensors[lhs_name], self.input_tensors[rhs_name]
+        k_extent = lhs.size(1)
+        strides = lhs.stride(), rhs.stride()
+        return (
+            isinstance(k_extent, int)
+            and not self.rank1_extent(lhs_name)
+            and (self.returns_fp32(node) or 0 < k_extent < MMA_DAG_K_STEP)
+            and all(isinstance(step, int) for steps in strides for step in steps)
+            and mma_dag_loads_whole_k(k_extent, *strides, lhs.dtype.itemsize)
+        )
 
     def find_matmuls(self, node: ast.AST) -> list[ast.expr]:
         return [
@@ -997,8 +1039,11 @@ class _Rewriter:
         m_name: str,
         n_name: str,
         target: ast.expr,
+        *,
+        fp32: bool,
     ) -> list[ast.stmt] | None:
-        """``[accumulator init, K loop, target = accumulator.to(dtype)]``."""
+        """``[accumulator init, K loop, target = accumulator.to(dtype)]``, or
+        ``target = accumulator`` for an ``fp32`` result."""
         assert isinstance(statement, ExtendedAST)
         with statement:
             zeros = _global_reference(hl.zeros, self.host, self.local_names)
@@ -1024,11 +1069,15 @@ class _Rewriter:
                     tile=cast("ast.Call", root.iter).func,
                     addmm=addmm,
                 )
-            finish = statement_from_string(
-                f"{{target}} = {accumulator}.to({lhs_name}.dtype)",
-                target=target,
-            )
+            result = accumulator if fp32 else f"{accumulator}.to({lhs_name}.dtype)"
+            finish = statement_from_string(f"{{target}} = {result}", target=target)
             return [initial, loop, finish]
+
+    def rank1_extent(self, lhs_name: str) -> bool:
+        """Whether the static K is written as rank-1 updates."""
+        k_extent = self.input_tensors[lhs_name].size(1)
+        # (an empty contraction keeps its K loop, which takes no step)
+        return isinstance(k_extent, int) and 0 < k_extent <= RANK1_MAX_K
 
     def rank1_updates(
         self,
@@ -1073,12 +1122,7 @@ class _Rewriter:
         dtype once."""
         k_extent = self.input_tensors[lhs_name].size(1)
         static_range = _global_reference(hl.static_range, self.host, self.local_names)
-        if not (
-            isinstance(k_extent, int)
-            # (an empty contraction keeps its K loop, which takes no step)
-            and 0 < k_extent <= RANK1_MAX_K
-            and static_range is not None
-        ):
+        if not self.rank1_extent(lhs_name) or static_range is None:
             return None
         return statement_from_string(
             f"for {contraction} in {{static_range}}({k_extent}):\n"
@@ -1114,6 +1158,7 @@ class _Rewriter:
                 m_name,
                 n_name,
                 statement.targets[0],
+                fp32=self.returns_fp32(node),
             )
             return (emitted, True) if emitted is not None else None
         assert isinstance(statement, ExtendedAST)
@@ -1127,6 +1172,7 @@ class _Rewriter:
                 m_name,
                 n_name,
                 create(ast.Name, id=result, ctx=ast.Store()),
+                fp32=self.returns_fp32(node),
             )
             if emitted is None:
                 return None
@@ -1168,6 +1214,10 @@ class _Rewriter:
                 if resolved is None:
                     continue
                 lhs_name, rhs_name, lhs_alias, rhs_alias = resolved
+                if self.stays_whole(node, lhs_name, rhs_name):
+                    # A K loop or rank-1 updates of another product beside it
+                    # would take the whole root off the DAG.
+                    return 0
                 used = [alias for alias in (lhs_alias, rhs_alias) if alias is not None]
                 if any(
                     alias is not None and not _only_read_in(root.body, name)
@@ -1263,6 +1313,8 @@ class _Rewriter:
         if resolved is None:
             return 0
         lhs_name, rhs_name, lhs_alias, rhs_alias = resolved
+        if self.stays_whole(node, lhs_name, rhs_name):
+            return 0
         if not (_only_read_in(body, lhs_name) and _only_read_in(body, rhs_name)):
             return 0
         operand_aliases = [
