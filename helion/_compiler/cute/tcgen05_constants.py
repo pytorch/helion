@@ -719,6 +719,11 @@ TCGEN05_L2_LINE_BYTES = 128
 TCGEN05_TMA_ROW_ALIGN_BYTES = 16
 
 
+def tcgen05_tma_store_extent(extent: int, itemsize: int) -> int:
+    """Elements in whole packets along the contiguous mode of a TMA store."""
+    return extent - extent % (TCGEN05_TMA_ROW_ALIGN_BYTES // itemsize)
+
+
 def tcgen05_rows_straddle_l2_lines(row_bytes: int) -> bool:
     """Whether output rows of ``row_bytes`` bytes are rows the TMA store
     addresses (a ``TCGEN05_TMA_ROW_ALIGN_BYTES`` multiple) that are not a

@@ -47,6 +47,7 @@ kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -67,6 +68,7 @@ from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
 
 from . import config
+from .choices import FuseMatmulReductions
 from .choices import HelionChoices
 from .codegen.kernel import HelionKernel
 from .codegen.overrides import HelionOverrides
@@ -112,13 +114,21 @@ def _register() -> None:
     lowerings of helion.inductor.lowering (both inert outside the compiles
     helion.inductor serves; see there). Under
     cuda_backend "helion", MPS kernels are Helion's too where helion.backend
-    is "metal" (_register_mps())."""
+    is "metal" (_register_mps()). Install the post-fusion matmul pass
+    only if the application has left that slot free."""
     register_inductor_choices("helion", HelionChoices)
     register_mm()
     register_bmm()
     register_lowerings()
     register_pre_pass()
     register_explicit_casts()
+    if inductor_config._post_fusion_custom_pass is None:
+        inductor_config._post_fusion_custom_pass = FuseMatmulReductions()
+    elif not isinstance(inductor_config._post_fusion_custom_pass, FuseMatmulReductions):
+        logging.getLogger(__name__).debug(
+            "Keeping the installed post-fusion pass. Helion will skip "
+            "post-fusion matmul reductions."
+        )
     common.custom_backend_codegen_configs["helion"] = cast("ConfigModule", config)
     common.init_backend_registration()
     default = common.device_codegens["cuda"]

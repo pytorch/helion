@@ -117,6 +117,11 @@ def tcgen05_min_n(dtype: torch.dtype, *, tf32: bool = False) -> int:
     return 16 if dtype == torch.float8_e4m3fn else (32 if tf32 else 8)
 
 
+def tcgen05_n_cover(n: int, dtype: torch.dtype) -> int:
+    """Width of one power-of-two N tile covering a narrow operand."""
+    return max(tcgen05_min_n(dtype), 1 << (n - 1).bit_length())
+
+
 def tcgen05_small_n_zero_fills(m: int, n: int, k: int, dtype: torch.dtype) -> bool:
     """Whether an ``m x n x k`` GEMM whose static ``n`` is below the
     narrowest tcgen05 N tile runs one zero-filled tile of that width
@@ -1909,9 +1914,7 @@ def _plan_cute_tcgen05_search_candidate(
         and static_n is not None
         and 0 < static_n < TCGEN05_PROLOGUE_SWAP_AB_MAX_M
         and lhs.dtype in (torch.float16, torch.bfloat16)
-        and _n_block_admits(
-            env, n, max(min_tcgen05_n, 1 << (static_n - 1).bit_length())
-        )
+        and _n_block_admits(env, n, tcgen05_n_cover(static_n, lhs.dtype))
     )
     is_small_n = (
         static_n is not None

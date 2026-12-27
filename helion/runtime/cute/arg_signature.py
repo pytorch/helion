@@ -184,9 +184,16 @@ def tensor_layout(
     return arg.ndim, sizes, strides
 
 
+MAX_POINTER_ALIGNMENT = 16
+
+
 def pointer_alignment(data_ptr: int) -> int:
     """Prove at most 16-byte alignment from the actual argument pointer."""
-    return min(16, data_ptr & -data_ptr) if data_ptr else 16
+    return (
+        min(MAX_POINTER_ALIGNMENT, data_ptr & -data_ptr)
+        if data_ptr
+        else MAX_POINTER_ALIGNMENT
+    )
 
 
 def schema_with_pointer_alignment(
@@ -194,13 +201,13 @@ def schema_with_pointer_alignment(
 ) -> tuple[object, ...]:
     # Keep aligned schemas/cache keys unchanged. Lower-alignment pointer types
     # require distinct compiled wrappers, including in the on-disk cache.
-    return entry if alignment == 16 else (*entry, alignment)
+    return entry if alignment == MAX_POINTER_ALIGNMENT else (*entry, alignment)
 
 
 def schema_pointer_alignment(entry: tuple[object, ...]) -> int:
     """Read a tensor/wrapper tensor entry's optional alignment specialization."""
     has_alignment = len(entry) in (4, 6) if entry[0] == "tensor" else len(entry) == 7
-    return cast("int", entry[-1]) if has_alignment else 16
+    return cast("int", entry[-1]) if has_alignment else MAX_POINTER_ALIGNMENT
 
 
 def schema_bakes_layout(entry: tuple[object, ...]) -> bool:

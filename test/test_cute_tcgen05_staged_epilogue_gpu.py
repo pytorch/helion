@@ -5,19 +5,188 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import helion
 from helion._compiler.cute.tcgen05_config import repair
 from helion._testing import DEVICE
+from helion._testing.cute_row_reduction import full_width_stats
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import full_width_variance
+from helion._testing.cute_row_reduction import grouped_config
+from helion._testing.cute_row_reduction import grouped_layer_norm
+from helion._testing.cute_row_reduction import grouped_rotary
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
+from helion._testing.cute_row_reduction import weighted_variance
 import helion.language as hl
 
 
 def _requires_sm100() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("requires Blackwell (SM100+) GPU")
+
+
+@pytest.mark.parametrize("pitch", [63, 64, None])
+def test_full_width_stats_store_view(pitch: int | None) -> None:
+    _requires_sm100()
+    m, k, n = 4096, 32, 63
+    x = torch.randint(-2, 3, (m, k), device=DEVICE).bfloat16()
+    w = torch.randint(-2, 3, (n, k), device=DEVICE).bfloat16().T
+    shape = (m + 1, pitch) if pitch is not None else (n, m + 8)
+    buf = torch.full(shape, torch.inf, dtype=x.dtype, device=DEVICE)
+    out = buf[:m, :n] if pitch is not None else buf[:, :m].T
+    sums = torch.empty((m,), dtype=torch.float32, device=DEVICE)
+    full_width_stats(x, w, out, sums)
+    y = x @ w
+    torch.testing.assert_close(out, y, atol=0, rtol=0)
+    torch.testing.assert_close(sums, y.float().sum(1), atol=0, rtol=0)
+    if pitch is not None:
+        assert (buf[:, n:] == torch.inf).all()
+        assert (buf[m:] == torch.inf).all()
+    else:
+        assert (buf[:, m:] == torch.inf).all()
+
+
+def test_full_width_dependent_variance_paired_ctas() -> None:
+    _requires_sm100()
+    # Two small integer terms per dot keep the centered squares and their
+    # sums exact in FP32, even when the warps combine their halves last.
+    x = torch.zeros((4096, 256), device=DEVICE, dtype=torch.bfloat16)
+    x[:, :2] = torch.randint(-1, 2, (4096, 2), device=DEVICE)
+    wt = torch.randint(-1, 2, (128, 256), device=DEVICE).bfloat16().T
+    fn = full_width_variance.bind((x, wt)).compile_config(staged_pair_config())
+    out, variance = fn(x, wt)
+    y = x.float() @ wt.float()
+    centered = y - y.mean(1, keepdim=True)
+    var = centered.square().mean(1)
+    torch.testing.assert_close(variance, var, atol=0, rtol=0)
+    expected = centered * torch.rsqrt(var[:, None] + 1e-6)
+    torch.testing.assert_close(out, expected.bfloat16())
+
+
+def test_dependent_scan_reads_weighted_rows() -> None:
+    _requires_sm100()
+    # Halves of different weights: a scan that read a subtile of the other
+    # half would sum the wrong ones. Small integers keep every sum exact.
+    x = torch.zeros((4096, 512), device=DEVICE, dtype=torch.bfloat16)
+    x[:, :2] = torch.randint(-1, 2, (4096, 2), device=DEVICE)
+    wt = torch.randint(-1, 2, (256, 512), device=DEVICE).bfloat16().T
+    weights = torch.ones((4096, 256), device=DEVICE)
+    weights[:, 128:] = 4
+    args = x, wt, weights
+    config = grouped_config(256, 1, ab_stages=3)
+    _, variance = weighted_variance.bind(args).compile_config(config)(*args)
+    y = x.float() @ wt.float()
+    centered = y - y.mean(1, keepdim=True)
+    expected = (centered.square() * weights).mean(1)
+    torch.testing.assert_close(variance, expected, atol=0, rtol=0)
+
+
+# Rows: 1152 end with half a tile of 256, 1100 inside the rows of one CTA,
+# which only a pair of CTAs takes. Tiles: one CTA of 128 rows or a pair of 256.
+# Factor: one group of columns per tile or two side by side.
+@pytest.mark.parametrize(
+    "m, block_m, factor",
+    [
+        (1024, 128, 1),
+        (1152, 128, 2),
+        (1024, 256, 2),
+        (1152, 256, 1),
+        (1100, 256, 1),
+        (1100, 256, 2),
+    ],
+)
+def test_grouped_layer_norm(m: int, block_m: int, factor: int) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (m, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-3, 4, (4, 128, 256), device=DEVICE).bfloat16()
+    buf = torch.full((m + 8, 4, 128), torch.inf, dtype=x.dtype, device=DEVICE)
+    args = x, w, buf[:m]
+    grouped_layer_norm.bind(args).compile_config(grouped_config(block_m, factor))(*args)
+    y = (x.float() @ w.flatten(0, 1).float().T).view(m, 4, 128)
+    expected = F.layer_norm(y, (128,), eps=1e-5).bfloat16()
+    torch.testing.assert_close(buf[:m], expected)
+    assert (buf[m:] == torch.inf).all()
+
+
+def _row_operand(values: torch.Tensor, form: str) -> torch.Tensor:
+    """``values`` behind another pitch, stride or base address."""
+    m, n = values.shape
+    if form == "pitch":
+        out = torch.empty((m, n + 16), dtype=values.dtype, device=DEVICE)[:, :n]
+    elif form == "stride":
+        out = torch.empty((m, 2 * n), dtype=values.dtype, device=DEVICE)[:, ::2]
+    elif form == "unaligned":
+        out = torch.empty(m * n + 1, dtype=values.dtype, device=DEVICE)[1:].view(m, n)
+    else:
+        return values
+    return out.copy_(values)
+
+
+# Each tile holds both matrices of its rows in another way: the A/B ring leaves
+# room for a whole group, for a ring of two subtiles or for neither. 1152 rows
+# end with half a pair and 1100 inside a CTA, whose copies must stop there. A
+# row of BF16 has half the packets of FP32.
+@pytest.mark.parametrize(
+    "pairs, block_m, factor, ab_stages, m, dtype",
+    [
+        # whole groups
+        (64, 256, 2, 4, 1100, torch.float32),
+        (64, 256, 2, 4, 1152, torch.bfloat16),
+        (64, 256, 1, 6, 1100, torch.float32),
+        (64, 256, 1, 7, 1152, torch.bfloat16),
+        (64, 128, 1, 4, 1152, torch.float32),
+        (64, 128, 1, 4, 1024, torch.bfloat16),
+        (128, 256, 1, 4, 1100, torch.bfloat16),
+        (128, 128, 1, 2, 1024, torch.bfloat16),
+        # rings
+        (64, 256, 1, 7, 1100, torch.float32),
+        (128, 256, 1, 4, 1100, torch.float32),
+        (128, 256, 1, 4, 1024, torch.float32),
+        (128, 128, 1, 2, 1152, torch.float32),
+        # direct loads
+        (64, 256, 2, 6, 1100, torch.float32),
+    ],
+)
+def test_grouped_rotary(
+    pairs: int, block_m: int, factor: int, ab_stages: int, m: int, dtype: torch.dtype
+) -> None:
+    _check_grouped_rotary(m, pairs, block_m, factor, ab_stages, dtype, "dense")
+
+
+@pytest.mark.parametrize("form", ["pitch", "stride", "unaligned"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_grouped_rotary_views(form: str, dtype: torch.dtype) -> None:
+    _check_grouped_rotary(1152, 64, 256, 2, 4, dtype, form)
+
+
+def _check_grouped_rotary(
+    m: int,
+    pairs: int,
+    block_m: int,
+    factor: int,
+    ab_stages: int,
+    dtype: torch.dtype,
+    form: str,
+) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (m, 320), device=DEVICE).bfloat16()
+    w = torch.randint(-3, 4, (4, pairs, 2, 320), device=DEVICE).bfloat16()
+    angle = torch.arange(m * pairs, device=DEVICE).view(m, pairs) * 0.37
+    cos = _row_operand(angle.cos().to(dtype), form)
+    sin = _row_operand(angle.sin().to(dtype), form)
+    buf = torch.full((m + 8, 4, pairs, 2), torch.inf, dtype=x.dtype, device=DEVICE)
+    args = x, w, cos, sin, buf[:m]
+    config = grouped_config(block_m, factor, ab_stages=ab_stages)
+    grouped_rotary.bind(args).compile_config(config)(*args)
+    y = (x.float() @ w.flatten(0, 2).float().T).view(m, 4, 2 * pairs)
+    y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-5)
+    a, b = y.view(m, 4, pairs, 2).unbind(-1)
+    c, s = cos[:, None].float(), sin[:, None].float()
+    expected = torch.stack((c * a - s * b, s * a + c * b), dim=-1)
+    torch.testing.assert_close(buf[:m], expected.bfloat16(), atol=2e-2, rtol=2e-2)
+    assert (buf[m:] == torch.inf).all()
 
 
 def test_staged_paired_ctas_preserve_rounded_sum() -> None:
@@ -51,6 +220,37 @@ def test_full_width_sum_paired_ctas(side: bool, n_major: bool) -> None:
         out, got = got
         torch.testing.assert_close(out, torch.relu(y), atol=0, rtol=0)
     torch.testing.assert_close(got, y.sum(1), atol=0, rtol=0)
+
+
+# Cross both layouts with both store modes. Cover a padded width,
+# a non-power-of-two multiple of 32 and two odd multiples of 16.
+@pytest.mark.parametrize(
+    "n, columns, side",
+    [(40, True, False), (96, False, True), (112, True, True), (176, False, False)],
+)
+def test_full_width_sum_subtiles(n: int, columns: bool, side: bool) -> None:
+    _requires_sm100()
+    # Integer inputs keep the product and the FP32 sum exact.
+    m, k = 1024, 256
+    a = torch.zeros((m, k), device=DEVICE, dtype=torch.bfloat16)
+    b = torch.zeros((n, k), device=DEVICE, dtype=torch.bfloat16)
+    a[:, 0] = torch.arange(m, device=DEVICE) // 128 + 1
+    b[:, 0] = torch.arange(n, device=DEVICE) // 16 + 1
+    # A column sum over b @ a.T reads b.T as the right operand.
+    # Exercise the other contiguous axis for the row sum.
+    if columns:
+        y = b @ a.T
+        args = (a, b.T, side)
+    else:
+        bt = b.T.contiguous()
+        y = a @ bt
+        args = (a, bt, side)
+    got = full_width_store(*args)
+    if side:
+        out, got = got
+        torch.testing.assert_close(out.T if columns else out, y, atol=0, rtol=0)
+    expected = y.float().sum(0 if columns else 1).bfloat16()
+    torch.testing.assert_close(got, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("pid_type", ["flat", "persistent_interleaved"])

@@ -71,6 +71,7 @@ from torch.utils._pytree import tree_map_only
 from ... import exc
 from ..config import Config
 from ._c_runtime_forwards import CUDA_RUNTIME_FORWARDS
+from .arg_signature import MAX_POINTER_ALIGNMENT
 from .arg_signature import TensorArgFact
 from .arg_signature import pointer_alignment
 from .arg_signature import scalar_cache_value
@@ -100,9 +101,6 @@ LAUNCHER_PARAMETER = "_launcher"
 
 # The launcher's block when a launch names none (``default_cute_launcher``).
 _DEFAULT_BLOCK = (256, 1, 1)
-# The most pointer alignment, in bytes, a launch compiles for
-# (``arg_signature.pointer_alignment``).
-_MAX_ALIGNMENT = 16
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # The launcher's own entries of a launch schema; a plan's entries
 # (``wrapper_tensor``, ``wrapper_host_scalar``, ...) carry what the launcher
@@ -967,7 +965,7 @@ def _strided_example(
     # The caching allocator aligns every block to more than 16 bytes, so an
     # offset of ``alignment`` bytes leaves the pointer aligned to exactly
     # that much (to 16 bytes and more for 16).
-    offset = (alignment % _MAX_ALIGNMENT) // dtype.itemsize
+    offset = (alignment % MAX_POINTER_ALIGNMENT) // dtype.itemsize
     base = torch.zeros(offset + extent, dtype=dtype, device=device)
     return base.as_strided(shape, stride, offset)
 
@@ -994,7 +992,7 @@ def _leaf_alignment(tensor: torch.Tensor, alignment: int | None) -> int:
             f"input_alignment {alignment} of a {tensor.dtype} tensor is not a "
             "power of two multiple of its element size"
         )
-    return min(alignment, _MAX_ALIGNMENT)
+    return min(alignment, MAX_POINTER_ALIGNMENT)
 
 
 def _input_alignments(
@@ -1281,7 +1279,8 @@ def _capture(
             bound.env.backend.name, "export_cute_kernel_to_c takes a CuTe kernel"
         )
     limit = min(
-        (pointer_alignment(t.data_ptr()) for t in tensors), default=_MAX_ALIGNMENT
+        (pointer_alignment(t.data_ptr()) for t in tensors),
+        default=MAX_POINTER_ALIGNMENT,
     )
     with bound.env.limit_input_alignment(limit):
         source = bound.to_code(config)

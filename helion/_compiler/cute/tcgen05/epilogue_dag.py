@@ -15,10 +15,11 @@ Supported regimes through this single IR:
 - **Sub-group epilogues** (``scope="subgroup"``, ``group_width in {16, 32, 64}``):
   MXFP8 / NVFP4 block quantization, group RMSNorm/LayerNorm — executes in a
   single TMEM pass per subtile (all elements of each group stay in registers).
-- **Two-pass row epilogues** (``scope="row"``):
+- **Row epilogues** (``scope="row"``):
   QK-Norm (+ RoPE), online LSE / cross-entropy (fused to one TMEM pass via the
   generic ``detect_online_lse_pairs`` algebraic rewrite), router softmax+top-k
   (``op="topk"``, ``k <= 8``), and general row-norm / softmax epilogues.
+  A fixed row can be reread for a reduction that consumes an earlier result.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
 from .fixed_n import analyze_fixed_n_rhs
 from .fixed_n import find_interleaved_partner_root_output
+from .fixed_n import full_row_width
 from .fixed_n import is_zero_init_full
 from .pointwise_epilogue import LoweredFxDag
 from .pointwise_epilogue import PointwiseInputSpec
@@ -188,6 +190,8 @@ class EpilogueReduction:
     softmax_lse_pair_index: int | None = None
     # True for synthetic amax/sum nodes added to compute ``aten._softmax`` online.
     synthetic: bool = False
+    # Input of a fold that must see an earlier completed row reduction.
+    input_dag: LoweredFxDag | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -299,6 +303,9 @@ class Tcgen05StagedEpilogue:
         total = (
             self.stage1_dag.transcendental_count if self.stage1_dag is not None else 0
         )
+        for r in self.reductions:
+            if r.input_dag is not None:
+                total += r.input_dag.transcendental_count
         if self.stage1b_dag is not None:
             total += self.stage1b_dag.transcendental_count
         if self.stage2_dag is not None:
@@ -1548,7 +1555,11 @@ def analyze_tcgen05_staged_epilogue(
         return None
     subgroup_width = next(iter(subgroup_widths_seen)) if subgroup_widths_seen else None
 
-    online_lse_pairs = detect_online_lse_pairs(reductions)
+    online_lse_pairs = tuple(
+        p
+        for p in detect_online_lse_pairs(reductions)
+        if not _node_uses_any(p.input_node, reduction_nodes)
+    )
     fused_sum_idxs = {p.sum_reduction_index for p in online_lse_pairs}
     # Bind each softmax-fused top-k reduction to its exact online-LSE pair (or
     # decline if a decomposed softmax's reductions did not match online-LSE).
@@ -1608,15 +1619,21 @@ def analyze_tcgen05_staged_epilogue(
     if extra_reds:
         reductions.extend(extra_reds)
 
-    # Refuse reductions depending on earlier reductions unless fused into
-    # single-pass online-LSE or verified fused-softmax top-k (no Pass-2
-    # reduction loop is emitted).
+    # A second scan can evaluate (x - mean[:, None]).square() only
+    # after mean is complete. Require a full, unmasked row per scan.
+    # A tiled mean needs the active column count on the last tile.
+    dependent: list[int] = []
     for i, r in enumerate(reductions):
-        if r.op == "topk":
-            if not r.softmax_fused and _node_uses_any(r.input_node, reduction_nodes):
-                return None
+        if i in fused_sum_idxs or not _node_uses_any(r.input_node, reduction_nodes):
             continue
-        if i not in fused_sum_idxs and _node_uses_any(r.input_node, reduction_nodes):
+        if r.op == "topk":
+            if not r.softmax_fused:
+                return None
+        elif (
+            r.scope == "row" and n_block_id is None and full_row_width(n_size) == n_size
+        ):
+            dependent.append(i)
+        else:
             return None
 
     # 3. Partition stores & reductions cleanly into:
@@ -1878,7 +1895,12 @@ def analyze_tcgen05_staged_epilogue(
                 uses_red
                 and fn_res is not None
                 and n_size >= 16
-                and n_block_id is None
+                # The symbolic extent of b[t, :] can name a reduction
+                # dimension (e.g. 96 columns), not a second writer.
+                and (
+                    n_block_id is None
+                    or CompileEnvironment.current().block_sizes[n_block_id].reduction
+                )
                 and head_block_id is None
                 and subgroup_width is None
                 and not paired_even_odd
@@ -1999,9 +2021,13 @@ def analyze_tcgen05_staged_epilogue(
             stage2_roots = [n for n in stage2_roots if n is not old_val]
             stage2_roots.extend(e2m1_pair_inputs)
 
+    # Keep TMEM live until the final pass stores the normalized matrix.
+    if dependent and not any(s.stage_index == 2 for s in stores):
+        return None
+
     # Add fused online-LSE Pass-2 reduction inputs (``sum(exp(x - mx))``) to stage2_roots.
-    for r in reductions:
-        if r.op != "topk" and _node_uses_any(r.input_node, reduction_nodes):
+    for i, r in enumerate(reductions):
+        if i in fused_sum_idxs and _node_uses_any(r.input_node, reduction_nodes):
             stage2_roots.append(r.input_node)
 
     # 4. Discover all auxiliary / scalar leaf inputs BEFORE Stage-1b boundary
@@ -2049,7 +2075,10 @@ def analyze_tcgen05_staged_epilogue(
                 if isinstance(v, Node):
                     work.append(v)
 
-    _discover_leaves([*stage1_roots, *stage1b_roots, *stage2_roots], reduction_nodes)
+    fold_roots = [reductions[i].input_node for i in dependent]
+    _discover_leaves(
+        [*stage1_roots, *fold_roots, *stage1b_roots, *stage2_roots], reduction_nodes
+    )
     col_dependent_leaves = {
         n
         for n, aux in aux_by_node.items()
@@ -2183,6 +2212,13 @@ def analyze_tcgen05_staged_epilogue(
             is_tensor=False,
             operand_index=0,
         )
+
+    for i in dependent:
+        inp = reductions[i].input_node
+        dag = lower_fx_dag_to_tensorssa([inp], red_leaves)
+        if dag is None or not dag.output_specs[inp].is_tensor:
+            return None
+        reductions[i] = dataclasses.replace(reductions[i], input_dag=dag)
 
     stage1b_dag = (
         lower_fx_dag_to_tensorssa(stage1b_roots, red_leaves) if stage1b_roots else None

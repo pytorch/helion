@@ -72,6 +72,11 @@ class Tcgen05TileFactor:
     secondary_logical_size: int = 0
 
 
+def head_pair_factors(width: int, heads: int) -> tuple[int, ...]:
+    """The groups of ``width`` columns that one tile can hold."""
+    return (1, 2) if width == 128 and heads >= 2 and heads % 2 == 0 else (1,)
+
+
 def _fixed_int_block_size(env: CompileEnvironment, block_id: int) -> int | None:
     src = env.block_sizes[block_id].block_size_source
     if (
@@ -302,9 +307,13 @@ def analyze_tcgen05_tile_factor(
             plan is not None
             and plan.head_block_id == n_block_id
             and plan.head_dim_in_output == 1
-            and plan.head_count >= 2
-            and plan.head_count % 2 == 0
-            and (plan.n_size * 2 if plan.paired_even_odd else plan.n_size) == 128
+            and len(
+                factors := head_pair_factors(
+                    plan.n_size * 2 if plan.paired_even_odd else plan.n_size,
+                    plan.head_count,
+                )
+            )
+            > 1
             and not plan.is_subgroup_only
             and plan.stores
             and all(s.kind in ("tile_tma", "paired_tile_tma") for s in plan.stores)
@@ -348,7 +357,7 @@ def analyze_tcgen05_tile_factor(
                     block_id=n_block_id,
                     logical_size=1,
                     extent=plan.head_count,
-                    allowed_factors=(1, 2),
+                    allowed_factors=factors,
                     mode="head_pair",
                     paired_scale=128,
                 )

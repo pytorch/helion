@@ -25,9 +25,14 @@ from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_row_reduction import full_width_stats
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import full_width_variance
+from helion._testing.cute_row_reduction import grouped_config
+from helion._testing.cute_row_reduction import grouped_rotary
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
+from helion._testing.cute_row_reduction import weighted_variance
 from helion.autotuner.config_spec import L2GroupingSpec
 import helion.language as hl
 
@@ -103,10 +108,11 @@ def _nvfp4_wide_kernel(
         y = acc.to(torch.bfloat16).to(torch.float32)
         nb = tile_n.block_size // 16
         yb = y.reshape(tile_m, nb, 16)
-        s = torch.clamp(torch.amax(torch.abs(yb), -1) / (6.0 * norm[0]), max=448.0).to(
+        factor = norm[(0,) * norm.ndim]
+        s = torch.clamp(torch.amax(torch.abs(yb), -1) / (6.0 * factor), max=448.0).to(
             torch.float8_e4m3fn
         )
-        sfd = s.to(torch.float32) * norm[0]
+        sfd = s.to(torch.float32) * factor
         r = torch.where(sfd > 0.0, 1.0 / sfd, 0.0)
         z = yb * r[:, :, None]
         az = torch.abs(z)
@@ -243,6 +249,81 @@ def test_staged_scalar_store_dtype(n: int, dtype: torch.dtype, cast: str) -> Non
         assert f"] = cutlass.{cast}(tcgen05_st_s1b)" in code
 
 
+def test_dependent_scan_reads_rows_without_a_ring() -> None:
+    # The variance reads weights[i, :] in a scan between the two passes. A
+    # ring of two subtiles is filled and waited for only in the second, so
+    # the scan would read slots before their copies, and for the third
+    # subtile those of the first. Three A/B stages leave room only for a
+    # ring; the scan loads the rows itself instead.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((4096, 512), dtype=torch.bfloat16)
+        wt = torch.empty((256, 512), dtype=torch.bfloat16).T
+        weights = torch.empty((4096, 256), dtype=torch.float32)
+        bk = weighted_variance._bind_isolated((x, wt, weights))
+        code = bk.to_code(grouped_config(256, 1, ab_stages=3))
+        assert "tcgen05_st_x" not in code
+        scan = code.split("tcgen05_st_fold = ")[0].rsplit("for _st_s1 in", 1)[1]
+        assert "cute.autovec_copy(cute.local_tile(weights, (1, 64)" in scan
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_full_width_dependent_variance(paired: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((4096, 256), dtype=torch.bfloat16)
+        wt = torch.empty((128, 256), dtype=x.dtype).T
+        bk = full_width_variance._bind_isolated((x, wt))
+        assert _staged_plan(bk) is not None
+        config = (
+            staged_pair_config()
+            if paired
+            else helion.Config(block_sizes=[128, 64], pid_type="flat")
+        )
+        code = bk.to_code(config)
+        # Read the row for the mean, the centered variance and the output.
+        assert code.count("cute.copy(tcgen05_st_t2r,") == 3
+        before, after = code.split("tcgen05_st_fold = ")
+        for phase in (before, after):
+            assert phase.count("tcgen05_st_wp_bar.arrive_and_wait()") == (
+                4 if paired else 0
+            )
+
+
+@pytest.mark.parametrize(
+    "pairs, block_m, factor, ab_stages, pending",
+    [
+        # cos and sin of a group need 64 KB in FP32. Six stages of 32 KB and
+        # the output ring leave 2.
+        (64, 256, 2, 6, None),
+        (64, 256, 2, 4, 0),
+        (64, 256, 1, 6, 0),
+        # A ring of two subtiles still loads the second one.
+        (64, 256, 1, 7, 1),
+        (128, 256, 1, 4, 1),
+        # A ring would load the first group again for the second.
+        (64, 256, 2, 5, None),
+    ],
+)
+def test_row_operands_use_the_room_beside_the_rings(
+    pairs: int, block_m: int, factor: int, ab_stages: int, pending: int | None
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty([1024, 256], dtype=torch.bfloat16)
+        w = torch.empty([4, pairs, 2, 256], dtype=torch.bfloat16)
+        cos, sin = torch.empty([1024, pairs]), torch.empty([1024, pairs])
+        out = torch.empty([1024, 4, pairs, 2], dtype=torch.bfloat16)
+        code = grouped_rotary._bind_isolated((x, w, cos, sin, out)).to_code(
+            grouped_config(block_m, factor, ab_stages=ab_stages)
+        )
+    if pending is None:
+        assert "cp_async" not in code
+        return
+    start, rest = code.split("cute.arch.cp_async_commit_group()", 1)
+    # The copies start before the accumulator is ready.
+    assert "tcgen05_acc_pipeline.consumer_wait(" not in start
+    waits = [line.strip() for line in rest.splitlines() if "wait_group(" in line]
+    assert waits == [f"cute.arch.cp_async_wait_group({pending})"]
+
+
 def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((16384, 512), dtype=torch.bfloat16)
@@ -258,7 +339,16 @@ def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:
 
 @pytest.mark.parametrize(
     "n, side",
-    [(16, False), (32, True), (64, False), (128, True), (256, False), (256, True)],
+    # Keep the boundary cases and one symbolic full slice with a matrix store.
+    [
+        (16, False),
+        (32, True),
+        (64, False),
+        (112, True),
+        (128, True),
+        (256, False),
+        (256, True),
+    ],
 )
 def test_full_width_store_default(n: int, side: bool) -> None:
     with gb300_target(), forbid_cuda_work():
@@ -270,6 +360,8 @@ def test_full_width_store_default(n: int, side: bool) -> None:
         assert "_cute_bf16_roundtrip_f32x2(tcgen05_st_" in code
         assert "'stride_dims': [1, 0]" in code
         assert ("'kind': 'tcgen05_d_tma'" in code) is side
+        if n == 112:
+            assert "cute.flat_divide(tcgen05_st_tAcc, (128, 16))" in code
 
 
 @pytest.mark.parametrize("side", [False, True])
@@ -294,19 +386,27 @@ def test_full_width_store_requires_tma_rhs(strides: tuple[int, int]) -> None:
         assert _staged_plan(bk) is None
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _full_width_stats(
-    a: torch.Tensor, b: torch.Tensor, y: torch.Tensor, sums: torch.Tensor
-) -> None:
-    m, k = a.size()
-    n = b.size(1)
-    for i in hl.tile(m):
-        acc = hl.zeros([i, n], dtype=torch.float32)
-        for t in hl.tile(k):
-            acc = torch.addmm(acc, a[i, t], b[t, :])
-        v = acc.to(a.dtype)
-        y[i, :] = v
-        sums[i] = torch.sum(v.float(), -1)
+@pytest.mark.parametrize(
+    "n,strides",
+    # A short pitch, a partial last vector with aligned pitch, and a
+    # column-major view with no unit-stride axis along the row.
+    [(17, (17, 1)), (17, (24, 1)), (63, (63, 1)), (112, (1, 1024))],
+)
+def test_full_width_store_layout(n: int, strides: tuple[int, int]) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((n, 256), dtype=x.dtype)
+        out = torch.empty_strided((1024, n), strides, dtype=x.dtype)
+        sums = torch.empty((1024,), dtype=torch.float32)
+        bk = full_width_stats._bind_isolated((x, w.T, out, sums))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "cute.gemm(" in code
+        assert "sums[tcgen05_st_row]" in code
+        assert "y[tcgen05_st_sub_c[" in code
+        if strides == (24, 1):
+            assert "'d_tma_extents': [1024, 16]" in code
+        else:
+            assert "'kind': 'tcgen05_d_tma'" not in code
 
 
 def test_full_width_stats_has_no_grouping() -> None:
@@ -315,7 +415,7 @@ def test_full_width_stats_has_no_grouping() -> None:
         wt = torch.empty((256, 1024), dtype=torch.bfloat16).T
         out = torch.empty((16384, 256), dtype=x.dtype)
         sums = torch.empty((16384,), dtype=torch.float32)
-        bk = _full_width_stats._bind_isolated((x, wt, out, sums))
+        bk = full_width_stats._bind_isolated((x, wt, out, sums))
         spec = bk.config_spec
         assert not spec.l2_groupings
         assert not seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05)
@@ -555,11 +655,12 @@ def test_mxfp8_subgroup_1cta_and_2cta_codegen() -> None:
         assert "cutlass.Int32(15)" in code_tail
 
 
-def test_nvfp4_subgroup_nibble_pack_codegen() -> None:
+@pytest.mark.parametrize("scalar", [True, False])
+def test_nvfp4_subgroup_nibble_pack_codegen(scalar: bool) -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((512, 256), dtype=torch.bfloat16)
         wt = torch.empty((256, 512), dtype=torch.bfloat16)
-        norm = torch.empty((1,), dtype=torch.float32)
+        norm = torch.empty(() if scalar else (1,), dtype=torch.float32)
         bk = _nvfp4_wide_kernel._bind_isolated((x, wt, norm))
         plan = _staged_plan(bk)
         assert plan is not None
@@ -576,6 +677,10 @@ def test_nvfp4_subgroup_nibble_pack_codegen() -> None:
         code = bk.to_code(cfg)
         assert "_np_lo + _np_hi" in code
         assert "tcgen05_st_s0" in code
+        if scalar:
+            assert "cutlass.Float32(norm.iterator.load())" in code
+        else:
+            assert "cutlass.Float32(norm[0])" in code
 
 
 def test_rmsnorm_qknorm_2pass_and_lanes_refusal_codegen() -> None:
@@ -967,7 +1072,7 @@ def test_staged_epilogue_guards_amin_mean_int64_target_and_ewg_refusal() -> None
         assert "cutlass.Int64(" in code_ce
         assert "tcgen05_st_lse_msub" in code_ce
 
-        # Negative admission guards: multi tile store, non-LSE dependent reduction,
+        # Negative admission guards: multi tile store, tiled dependent reduction,
         # topk(largest=False), and tile_m.index must all be declined.
         assert (
             _staged_plan(_bad_multi_tile_store_kernel._bind_isolated((x, wt))) is None
