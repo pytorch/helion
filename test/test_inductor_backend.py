@@ -2677,7 +2677,11 @@ class TestInductorCute(InductorBackendTestCase):
             reduction_loops=[None],
         )
         PyCodeCache.load(fold).kernel.bind(args).compile_config(cfg)(*args)
-        self.assertEqual(out, torch.full_like(out, 25.6), atol=0, rtol=0)
+        # torch.sum(tmp0, -1) adds eight FP32 partials per thread.
+        # At 25.6 that order can round one ULP above the exact fold.
+        self.assertEqual(
+            out, torch.full_like(out, 25.6), atol=0, rtol=torch.finfo(out.dtype).eps
+        )
 
     @needs_native_matmul
     @skipIfRefEager("ref mode does not trace Helion template kernels")
@@ -4454,6 +4458,51 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             backend="cute",
         )
         self.assertNotIn("for tile_r", parts + fold)
+
+    @needs_native_matmul
+    def test_matmul_welford_nonfinite_columns(self):
+        def columns(a, b):
+            y = a @ b
+            return y, *torch.var_mean(y.float(), dim=0, correction=0)
+
+        def sums(a, b):
+            y = (a @ b).float()
+            return y.sum(0), y.amax(0)
+
+        # y = a @ b is 1 except one value in each of the first 20 columns:
+        # (+-2**127) * 2**127 overflows to an infinity in that row only. The
+        # rows are the first and last, and either side of the edges of
+        # groups of 128 and 256 rows.
+        rows = (0, 1, 127, 128, 255, 256, 2047, 2048, 4094, 4095)
+        a = torch.zeros(4096, 32, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.zeros(32, 192, device=DEVICE, dtype=torch.bfloat16)
+        a[:, 0] = 1
+        b[0, :] = 1
+        cases = [(sign, row) for sign in (1, -1) for row in rows]
+        for col, (sign, row) in enumerate(cases, start=1):
+            a[row, col] = sign * 2.0**127
+            b[col, col] = 2.0**127
+        y, var, mean = columns(a, b)
+        # Eager's Welford gives a mean of NaN once a finite value follows an
+        # infinity, and keeps an infinity in the last row. The fold sees only
+        # the statistics of groups of rows. Like stock Inductor's split, it
+        # gives NaN for the last row too.
+        mean[1 : len(cases) + 1] = torch.nan
+        self.enterContext(split_as_on_gb300())
+        _, parts, fold = self.compile(
+            columns, a, b, expected=(y, var, mean), backend="cute"
+        )
+        self.assertNotIn("for tile_r", parts + fold)
+        self.compile(sums, a, b, expected=sums(a, b), backend="cute")
+        # A NaN in a row makes that row NaN in every column.
+        with helion_config.patch(backend="cute"):
+            compiled = self.torch_compile(columns, fullgraph=True)
+            for row in (0, 128, 2047, 4095):
+                with self.subTest(nan_row=row):
+                    a = torch.ones(4096, 32, device=DEVICE, dtype=torch.bfloat16)
+                    a[row, 0] = torch.nan
+                    b = torch.ones(32, 192, device=DEVICE, dtype=torch.bfloat16)
+                    self.assertEqual(compiled(a, b), columns(a, b))
 
     def test_wide_or_unnormalized_var_mean_takes_the_split(self):
         # Over 2048 channels (4.2M values), past WHOLE_BATCH_NORM_OUTPUTS, a
