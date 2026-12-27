@@ -1099,17 +1099,24 @@ class ConfigGeneration:
         if n <= 0:
             # (a population of no size is the default alone)
             return result
-        for flat, _config in self.user_seed_flat_config_pairs(
+        # By config, not by row. The default's row holds no overrides, so a
+        # seed that decodes to the same config can have another row. And a
+        # row with 0 for a Boolean tunable equals one with False, which can
+        # give other code.
+        taken = ConfigSet() if default is None else ConfigSet([default[1]])
+        for flat, config in self.user_seed_flat_config_pairs(
             user_seed_configs, log_func
         ):
-            if any(flat == existing for existing in result):
+            if config in taken:
                 continue
+            taken.add(config)
             result.append(flat)
             if len(result) >= n:
                 return result[:n]
-        for flat, _config in self.seed_flat_config_pairs(log_func):
-            if any(flat == existing for existing in result):
+        for flat, config in self.seed_flat_config_pairs(log_func):
+            if config in taken:
                 continue
+            taken.add(config)
             result.append(flat)
             if len(result) >= n:
                 return result[:n]

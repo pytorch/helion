@@ -185,6 +185,10 @@ class PermutationFragment(ConfigSpecFragment):
 
 @dataclasses.dataclass
 class BaseIntegerFragment(ConfigSpecFragment):
+    """Integers. A tunable can hold another number than its fragment draws, a
+    fraction or a bool too: the user gives it in a seed or an override, and
+    ``normalize`` does not compare the two. A search goes on from there."""
+
     low: int  # minimum value (inclusive)
     high: int  # maximum value (inclusive)
     default_val: int
@@ -209,16 +213,16 @@ class BaseIntegerFragment(ConfigSpecFragment):
         return 1
 
     def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
-        if type(current) is not int:  # bool is not allowed
-            raise TypeError(f"Expected int, got {type(current).__name__}")
+        if not isinstance(current, (int, float)):
+            raise TypeError(f"Expected a number, got {current!r}")
         if type(radius) is not int or radius < 1:
             raise ValueError(f"Expected positive int radius, got {radius!r}")
-        lower = max(self.low, current - radius)
-        upper = min(self.high, current + radius)
+        lower = max(self.low, math.ceil(current) - radius)
+        upper = min(self.high, math.floor(current) + radius)
         return [v for v in range(lower, upper + 1) if v != current]
 
     def encode(self, value: object) -> list[float]:
-        assert isinstance(value, int)
+        assert isinstance(value, (int, float))
         return [float(value)]
 
     def cardinality(self) -> int | None:
@@ -246,66 +250,41 @@ class PowerOfTwoFragment(BaseIntegerFragment):
         return 2 ** random.randrange(self.low.bit_length() - 1, self.high.bit_length())
 
     def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
-        if type(current) is not int or current <= 0:
-            raise TypeError(f"Expected positive power-of-two int, got {current!r}")
+        if not isinstance(current, (int, float)):
+            raise TypeError(f"Expected a number, got {current!r}")
         if type(radius) is not int or radius < 1:
             raise ValueError(f"Expected positive int radius, got {radius!r}")
-
-        assert_integer_power_of_two(self.high)
-        assert_integer_power_of_two(self.low)
         choices = self._power_values()
-        if current not in choices:
-            insertion = bisect_left(choices, current)
-            return cast(
-                "list[object]",
-                choices[
-                    max(0, insertion - radius) : min(len(choices), insertion + radius)
-                ],
-            )
-
-        cur_exp = current.bit_length() - 1
-        low_exp = self.low.bit_length() - 1
-        high_exp = self.high.bit_length() - 1
-        lower = max(low_exp, cur_exp - radius)
-        upper = min(high_exp, cur_exp + radius)
-        return [2**e for e in range(lower, upper + 1) if e != cur_exp]
+        at = bisect_left(choices, current)
+        after = at + (choices[at : at + 1] == [current])
+        return [*choices[max(0, at - radius) : at], *choices[after : after + radius]]
 
     def differential_mutation(self, a: object, b: object, c: object) -> int:
-        assert isinstance(b, int)
-        assert isinstance(c, int)
-        if type(a) is not int or a <= 0:
-            raise TypeError(f"Expected positive int, got {a!r}")
+        assert isinstance(b, (int, float))
+        assert isinstance(c, (int, float))
+        if not isinstance(a, (int, float)):
+            raise TypeError(f"Expected a number, got {a!r}")
         choices = self._power_values()
-        if a not in choices:
-            insertion = bisect_left(choices, a)
-            lower = choices[max(0, insertion - 1)]
-            upper = choices[min(len(choices) - 1, insertion)]
-            if b < c:
-                return lower
-            if b > c:
-                return upper
-            return min((lower, upper), key=lambda value: (abs(value - a), value))
-
-        ai = assert_integer_power_of_two(a)
+        at = bisect_left(choices, a)
         # TODO(jansel): should we take more than one step at a time?
-        # the logic of *2 or //2 is we are dealing with rather small ranges and overflows are likely
-        if b < c:
-            return self.clamp(ai // 2)
-        if b > c:
-            return self.clamp(ai * 2)
-        return ai
+        # the logic of one step is we are dealing with rather small ranges and overflows are likely
+        lower = choices[max(0, at - 1)]
+        if choices[at : at + 1] == [a]:
+            upper = choices[min(len(choices) - 1, at + 1)]
+            level = choices[at]
+        else:
+            upper = choices[min(len(choices) - 1, at)]
+            level = min((lower, upper), key=lambda value: (abs(value - a), value))
+        return lower if b < c else upper if b > c else level
 
     def encode(self, value: object) -> list[float]:
-        """Encode power-of-2 values using log2 transformation."""
+        """Encode power-of-2 values using log2 transformation, and 0 and
+        below, which have none, as one step below 1."""
         if not isinstance(value, (int, float)):
             raise TypeError(
                 f"Expected int/float for PowerOfTwoFragment, got {type(value).__name__}: {value!r}"
             )
-        if value <= 0:
-            raise ValueError(
-                f"Expected positive value for PowerOfTwoFragment, got {value}"
-            )
-        return [math.log2(float(value))]
+        return [-1.0 if value <= 0 else math.log2(value)]
 
     def cardinality(self) -> int | None:
         return self.high.bit_length() - self.low.bit_length() + 1
@@ -321,16 +300,16 @@ class IntegerFragment(BaseIntegerFragment):
     def random(self) -> int:
         return random.randint(self.low, self.high)
 
-    def differential_mutation(self, a: object, b: object, c: object) -> int:
-        assert isinstance(a, int)
-        assert isinstance(b, int)
-        assert isinstance(c, int)
+    def differential_mutation(self, a: object, b: object, c: object) -> object:
+        assert isinstance(a, (int, float))
+        assert isinstance(b, (int, float))
+        assert isinstance(c, (int, float))
         # TODO(jansel): should we take more than one step at a time?
         # the logic of +/- 1 is we are dealing with rather small ranges and overflows are likely
         if b < c:
-            return self.clamp(a - 1)
+            return self.clamp(math.ceil(a) - 1)
         if b > c:
-            return self.clamp(a + 1)
+            return self.clamp(math.floor(a) + 1)
         return a
 
 
@@ -446,6 +425,9 @@ class EnumFragment(ConfigSpecFragment):
 
 
 class BooleanFragment(ConfigSpecFragment):
+    """``False`` or ``True``. A seed or an override can spell them 0 and 1, or
+    hold another number, and a search goes on from it as an ``if`` reads it."""
+
     def default(self) -> bool:
         return False
 
@@ -453,15 +435,10 @@ class BooleanFragment(ConfigSpecFragment):
         return random.choice((False, True))
 
     def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
-        if type(current) is not bool:
-            raise TypeError(f"Expected bool, got {type(current).__name__}")
         return [not current]
 
-    def differential_mutation(self, a: object, b: object, c: object) -> bool:
-        assert isinstance(a, bool)
-        if b is c:
-            return a
-        return not a
+    def differential_mutation(self, a: object, b: object, c: object) -> object:
+        return a if _same_search_value(b, c) else not a
 
     def dim(self) -> int:
         return 1
@@ -474,7 +451,6 @@ class BooleanFragment(ConfigSpecFragment):
 
     def encode(self, value: object) -> list[float]:
         """Encode enum values as their index."""
-        assert isinstance(value, bool)
         return [1.0] if value else [0.0]
 
 
@@ -532,16 +508,14 @@ class NumThreadsFragment(ConfigSpecFragment):
     def pattern_neighbors(self, current: object, radius: int = 1) -> list[object]:
         if current == 0:
             return [1] if self.high == 1 else [1, self.high]
-        if type(current) is not int or current < 1:
-            raise TypeError(f"Expected positive int, got {current!r}")
         neighbors = PowerOfTwoFragment(1, self.high, self.high).pattern_neighbors(
             current, radius
         )
         return [0, *neighbors]
 
-    def differential_mutation(self, a: object, b: object, c: object) -> int:
+    def differential_mutation(self, a: object, b: object, c: object) -> object:
         if b == c:
-            return cast("int", a)
+            return a
         if a == 0 or b == 0 or c == 0:
             return self.random()
         return PowerOfTwoFragment(1, self.high, self.high).differential_mutation(
@@ -562,13 +536,9 @@ class NumThreadsFragment(ConfigSpecFragment):
         return values
 
     def encode(self, value: object) -> list[float]:
-        if value == 0:
-            return [0.0]
-        if not isinstance(value, int):
-            raise TypeError(
-                f"Expected int for NumThreadsFragment, got {type(value).__name__}: {value!r}"
-            )
-        return [math.log2(float(value)) + 1.0]
+        # (0 is one step below 1 for both)
+        (code,) = PowerOfTwoFragment(1, self.high, self.high).encode(value)
+        return [code + 1.0]
 
     def get_minimum(self) -> int:
         return 0
