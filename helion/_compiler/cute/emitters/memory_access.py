@@ -1676,16 +1676,24 @@ def _cute_combined_mask(
             )
             if arange_bound is not None and arange_bound not in terms:
                 terms.append(arange_bound)
-            # A reduction/grid dim mapped onto a thread axis can be *widened*
-            # beyond its own extent by a mutually-exclusive sibling branch that
-            # reuses the same axis (the launch block is sized to the widest
-            # user). When this access addresses such a dim per-lane, bound the
-            # lane to its own dim size so the surplus lanes a wider sibling adds
-            # do not load/store out of bounds. ``active_local_coord`` is the
-            # per-lane in-axis coordinate; ``< dim_size`` is a no-op when the
-            # axis already matches this dim.
+            # A 32-wide index in a sibling's 64-thread launch still needs
+            # `thread_idx()[0] < 32`. Only bound lanes of the index itself:
+            # beside x[:] of length 128, x[r - 128] for r in 128..255 needs
+            # `r - 128 < 128`, but `thread_idx()[0] < 128` from x[:] would
+            # zero every load. An index with a dim of the accessed extent keeps
+            # every block of that extent as a candidate, in the usual order:
+            # with a 128-wide tile and a 128-wide reduction, choosing only the
+            # reduction bounds its threads in place of the tile's elements and
+            # breaks the direct affine replay.
             if tensor is not None and tensor_dim < tensor.ndim:
-                for bid in _matching_block_ids(env, tensor.shape[tensor_dim]):
+                extent = tensor.shape[tensor_dim]
+                candidates = _matching_block_ids(env, extent)
+                own_blocks = {env.get_block_id(dim) for dim in idx.shape}
+                if not own_blocks.issuperset(candidates) and not any(
+                    env.known_equal(dim, extent) for dim in idx.shape
+                ):
+                    candidates = [bid for bid in candidates if bid in own_blocks]
+                for bid in candidates:
                     local_coord = active_local_coord(bid)
                     if local_coord is not None:
                         lane_bound = (

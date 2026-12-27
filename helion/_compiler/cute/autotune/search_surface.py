@@ -6884,6 +6884,39 @@ def normalize_reduction_threads(
                 )
                 available = max(1, budget // other_threads)
             nt_list = cast("list[int]", config.get("num_threads", []) or [])
+            # Only on render_rolled_fallback's retry, when the single row
+            # would otherwise stay persistent. A fixed tile has no block_sizes
+            # entry: beside hl.tile(m, block_size=4), a 384-wide sum and a
+            # 128-wide slice can give `for lane_sum: for lane_slice: reduce()`.
+            # The inner lane is not the sum's owner. Counting the four rows
+            # gives `for roffset in range(0, 384, 256)` as for a tuned tile.
+            # An explicit thread count already replaced the tile size above.
+            if (
+                not wide_persistent_rows
+                and len(reduction_loops) == 1
+                and persistent
+                and persistent[0] <= available
+            ):
+                # Count only roots running this reduction, not a sibling
+                # grid's tile or an inner hl.grid step. A scalar root's
+                # recorded width is one regardless of its step.
+                row = config_spec.reduction_loops[0].block_id
+                fixed = config_spec.cute_tile_fixed_block_sizes
+                fixed_threads = 1
+                for path, rows in config_spec.cute_tile_loop_path_reductions.items():
+                    if row not in rows:
+                        continue
+                    threads = math.prod(
+                        fixed[bid]
+                        for bid in path[0]
+                        if fixed.get(bid, 1) > 1
+                        and bid not in excluded_block_ids
+                        and bid not in config_spec.cute_inactive_tile_block_ids
+                        and not config_spec.num_threads.config_get(nt_list, bid, 0)
+                    )
+                    fixed_threads = max(fixed_threads, threads)
+                if available // fixed_threads >= 2:
+                    available //= fixed_threads
             new_loops = list(reduction_loops)
             changed = False
             for i, spec in enumerate(config_spec.reduction_loops):

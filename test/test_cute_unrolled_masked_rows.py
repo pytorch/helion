@@ -639,6 +639,59 @@ def test_a_refused_unrolled_row_renders_rolled(
     assert ("autotune_config_overrides" in warning) is override
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_beside_a_slice(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    sums = torch.empty(x.size(0), device=x.device, dtype=torch.float32)
+    doubled = torch.empty_like(y)
+    for t in hl.tile(x.size(0), block_size=4):
+        sums[t] = x[t, :].float().sum(-1)
+        doubled[t, :] = y[t, :] * 2
+    return sums, doubled
+
+
+def test_refused_row_counts_the_fixed_tile_on_retry() -> None:
+    x = torch.empty(3, 384)
+    bound = cpu_bind(_sum_beside_a_slice, (x, torch.empty(3, 128)))
+    config = bound.config_spec.default_config()
+    assert config.reduction_loops == [None]
+    code = bound.to_code(config)
+    assert "for roffset_" in code
+    assert bound._normalized_config_copy(config).reduction_loops == [256]
+    # On a slice that fits the row's warp the persistent layout works.
+    narrow = cpu_bind(_sum_beside_a_slice, (x, torch.empty(3, 32)))
+    assert "for roffset_" not in narrow.to_code()
+
+
+def test_retry_ignores_a_fixed_tile_on_another_root() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def separate(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sums = torch.empty(x.size(0), device=x.device, dtype=x.dtype)
+        extra = torch.empty_like(y)
+        for t in hl.tile(x.size(0), block_size=1):
+            sums[t] = x[t, :].sum(-1)
+        for s in hl.tile(y.size(0), block_size=8):
+            extra[s] = y[s] + 1
+        return sums, extra
+
+    spec = cpu_bind(separate, (torch.empty(3, 384), torch.empty(8))).config_spec
+    retry = spec.normalized_config(
+        spec.default_config(), _override_persistence=False, _wide_persistent_rows=False
+    )
+    assert retry.reduction_loops == [None]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_refused_row_and_sibling_slice_on_a_fixed_tile() -> None:
+    x = torch.randint(-5, 6, (3, 384), device=DEVICE).float()
+    y = torch.arange(3 * 128, device=DEVICE, dtype=torch.float32).view(3, 128)
+    sums, doubled = _sum_beside_a_slice(x, y)
+    torch.testing.assert_close(sums, x.sum(-1), rtol=0, atol=0)
+    torch.testing.assert_close(doubled, y * 2, rtol=0, atol=0)
+
+
 @helion.kernel(backend="cute", static_shapes=True)
 def _reread_then_overwrite(
     x: torch.Tensor, tmp: torch.Tensor, out: torch.Tensor

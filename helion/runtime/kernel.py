@@ -6490,10 +6490,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # a backend whose renders register specializations: those are
         # missing on this kernel until the parent renders the config itself.
         self._render_only_configs: ConfigCache[None] = ConfigCache()
-        # Normalized configs whose persistent reductions (an override's None,
-        # a row the backend holds wide in registers) the backend refused to
-        # render, mapped to the configs that roll them as without that
-        # persistence, which render instead (``render_rolled_fallback``).
+        # Map a refused persistent config to its successful rolled retry
+        # (``render_rolled_fallback``), including a row whose thread budget
+        # shrinks when the retry counts the fixed tile beside it.
         self._rolled_fallbacks: ConfigCache[Config] = ConfigCache()
         # Shape guards recorded past this index come from code generation.
         self._bind_guard_count = 0
@@ -6900,25 +6899,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def render_rolled_fallback(
         self, config: Config, render: Callable[[Config], ast.Module]
     ) -> tuple[Config, ast.Module]:
-        """``config`` and ``render(config)``, or, where the backend refuses
-        that render (BackendUnsupported, InvalidConfig) and the normalized
-        ``config`` keeps a reduction persistent that rolls into chunks
-        without what keeps it so, the rolled config and its render, with a
-        warning.  Two things keep a reduction persistent past the threads
-        that would roll it: an ``autotune_config_overrides`` entry of None
-        (``ReductionLoopSpec.override_persistent``; warned of by
-        ``ConfigSpec.warn_override_persistence_refused``) and a layout the
-        backend holds in registers on fewer threads than the row's elements
-        (``BackendSearchSurface.keeps_wide_persistent_reduction``: CuTe's
-        unrolled masked row and wide vector row;
-        ``ConfigSpec.warn_wide_persistent_rows_refused``).
-        The rolled config normalizes without either
-        (``_override_persistence`` and ``_wide_persistent_rows`` False), as
-        the config normalized before them, so a config that rendered rolled
-        then renders so still.  A rolled config that does not render raises
-        its own error, the one the kernel raised without them; the refusal
-        of a config that rolls nothing, and any other error of the render,
-        propagates."""
+        """Return the config and its render, retrying a refused persistent
+        reduction in chunks when the backend can roll it.
+
+        On BackendUnsupported or InvalidConfig, normalize again without an
+        override's request for persistence (``_override_persistence``) or
+        a layout that holds a wide row in registers (``_wide_persistent_rows``).
+        With the latter flag off, CuTe can also count fixed tile threads
+        that leave too few threads for a single otherwise persistent row.
+        Retry only if a persistent slot becomes a chunk. Cache a successful
+        retry and warn; otherwise propagate the original refusal if nothing
+        rolled, or the retry's own error if it failed.
+        """
         config = self._rolled_fallbacks.get(config, config)
         try:
             return config, render(config)

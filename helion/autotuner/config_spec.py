@@ -3260,8 +3260,10 @@ class ConfigSpec:
                 (``BackendSearchSurface.keeps_wide_persistent_reduction``:
                 CuTe's unrolled masked row and wide vector row) normalizes as
                 without that layout: the thread budget rolls its None into
-                chunks.  ``BoundKernel.render_rolled_fallback`` renders a
-                config so when the backend refuses its persistent form.
+                chunks. On this retry CuTe also counts fixed tile threads
+                for a single rollable row that would otherwise stay
+                persistent. ``BoundKernel.render_rolled_fallback`` requests
+                this normalization after the backend refuses a render.
         """
         if isinstance(config, helion.Config):
             self.normalize(
@@ -4704,12 +4706,10 @@ class ConfigSpec:
     def warn_wide_persistent_rows_refused(
         self, refusal: Exception, slots: Sequence[int]
     ) -> None:
-        """Warn, once for this binding, that the backend refused a config
-        that keeps the reductions of ``slots`` persistent on fewer threads
-        than their elements, in the layout it holds in registers
-        (``BackendSearchSurface.keeps_wide_persistent_reduction``;
-        ``refusal``), and that such a config rolls them into chunks, as
-        normalization rolled them before that layout."""
+        """Warn once per binding that the refused persistent rows in ``slots``
+        rendered in chunks instead. The retry may have dropped a wide
+        register layout or counted fixed tile threads beside the row.
+        """
         if self._wide_row_refusal_warned:
             return
         self._wide_row_refusal_warned = True

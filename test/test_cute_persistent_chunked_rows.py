@@ -104,6 +104,12 @@ def _rows_div(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, index_dtype=torch.int64)
+def _wide_index_sum(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row in hl.tile(x.size(0)):
+        out[row] = x[row, :].float().sum(-1)
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _row_cumsum(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -416,6 +422,27 @@ def test_a_row_past_the_chunk_lane_cap_keeps_cyclic_lanes(
     assert "_lane_unroll_loads_" in code, code
 
 
+@pytest.mark.parametrize(
+    ("dtype", "index_type"),
+    [(torch.int64, "Int64"), (torch.uint32, "Uint32"), (torch.uint64, "Uint64")],
+)
+def test_partial_row_packet_uses_the_offset_type(
+    dtype: torch.dtype, index_type: str
+) -> None:
+    # Explicit int64 exercises the width a tensor of 2**31 elements would
+    # select. Even at 32 bits the signedness of the two arms must match.
+    kernel = helion.kernel(
+        _wide_index_sum.fn, backend="cute", static_shapes=True, index_dtype=dtype
+    )
+    rows = torch.empty((5, 128), dtype=torch.bfloat16)
+    code = _code(kernel, (rows, torch.empty(5)), 4, row_block=4)
+    (packet,) = (
+        line for line in code.splitlines() if "cute.arch.load(x.iterator" in line
+    )
+    assert f"cutlass.{index_type}(x.layout.stride[0])" in packet
+    assert f"if mask_0 else cutlass.{index_type}(0)" in packet
+
+
 def test_a_partial_row_tile_guards_each_chunk() -> None:
     # 37 rows in tiles of two: the last tile's second row is masked, as a
     # whole, for every chunk of its packets and flushes.
@@ -604,6 +631,18 @@ def test_cuda_chunked_rows_keep_order_independent_bits() -> None:
         out, finite = bound.compile_config(config)(*args)
         assert torch.equal(out.view(torch.int16), reference[0].view(torch.int16))
         assert torch.equal(finite, reference[1])
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_partial_row_packet_with_64_bit_offsets() -> None:
+    rows = torch.randint(-8, 9, (5, 128), device=DEVICE, dtype=torch.bfloat16)
+    storage = torch.full((8,), float("nan"), device=DEVICE)
+    args = (rows, storage[:5])
+    bound = _wide_index_sum._bind_isolated(args)
+    bound.compile_config(_config(bound, 4, row_block=4))(*args)
+    torch.testing.assert_close(storage[:5], rows.float().sum(-1), rtol=0, atol=0)
+    assert storage[5:].isnan().all()
 
 
 @pytest.mark.cuda
