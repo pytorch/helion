@@ -397,8 +397,8 @@ def _thread_barrier_context(
     enclosing device loops, their per-thread loops and the enclosing loops'
     lane loops (a lane nest is materialized after its body, so a loop
     nested in the body sees the lane variables as names), whose variables
-    are one value each throughout the body, nonnegative and below their
-    bounds (``AddressMaps`` models the loops around a body).
+    are one value each throughout the body, within the bounds of their
+    headers (``AddressMaps`` models the loops around a body).
     """
     axis_sizes = dict(state.thread_axis_sizes)
     own, masks = state.lane_index_definitions()
