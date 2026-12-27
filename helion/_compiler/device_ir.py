@@ -1124,6 +1124,26 @@ def control_flow_parent_ids(graphs: Sequence[GraphInfo]) -> dict[int, int]:
     return result
 
 
+def reachable_graphs(graphs: Sequence[GraphInfo]) -> list[GraphInfo]:
+    """The graphs of ``graphs`` that a root runs.  Rolling leaves others behind:
+    the loops that the reduction analysis tried."""
+    by_id = {info.graph_id: info for info in graphs}
+    pending: list[GraphInfo] = [
+        info for info in graphs if isinstance(info, RootGraphInfo)
+    ]
+    result: dict[int, GraphInfo] = {}
+    while pending:
+        info = pending.pop()
+        if info.graph_id in result:
+            continue
+        result[info.graph_id] = info
+        for node in control_flow_calls(info.graph):
+            pending.extend(
+                by_id[graph_id] for graph_id in control_flow_child_graph_ids(node)
+            )
+    return list(result.values())
+
+
 def device_loop_bounds(
     info: GraphInfo,
     parents: Mapping[int, torch.fx.Node],

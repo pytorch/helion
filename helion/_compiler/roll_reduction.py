@@ -639,8 +639,23 @@ class ReductionRoller:
             return new_node
         # need to create a new placeholder arg in the inner graph
         outer_node = self.outer_nodes[node]
-        if outer_node.target in _duplicate_ops:
-            # These fake nodes can be duplicated
+        if (
+            outer_node.target in _duplicate_ops
+            or outer_node.target is _tracing_ops._mask_to
+        ):
+            # These fake nodes can be duplicated.  So can a reduction's mask.  A
+            # value that is the same along the dim, ``x[i, 0][None].expand(7)``,
+            # is computed ahead of the loop, and its mask with it, where no
+            # thread has a position in the dim.  Here the mask has one::
+            #
+            #     for roffset_1 in range(0, 7, 4):
+            #         mask_1 = roffset_1 + thread < 7
+            #         acc = acc + (expand if mask_1 else 0)
+            #
+            # Without it the last chunk adds 4 elements, not 3.  A dim that its
+            # chunks fill has no ``mask_1``.  The masks of the value's other
+            # dims, such as the rows of a partial tile, move into the loop too,
+            # as they stand there for a value that the loop computes.
             self.inner_nodes[node] = new_node = self.inner_graph.create_node(
                 node.op,
                 node.target,

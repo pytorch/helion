@@ -21,6 +21,7 @@ from ...runtime.config import Config
 from ..ast_extension import clone_ast
 from ..compile_environment import CompileEnvironment
 from ..device_function import TensorArg
+from ..device_ir import reachable_graphs
 from ..fx_side_effects import is_impure_node
 from ..program_id import NUM_SM_VAR
 from ._ast_pass_utils import assigned_name
@@ -38,7 +39,6 @@ from .autotune.config_keys import REUSE_INDEXED_INPUT_KEY
 from .autotune.config_keys import STAGED_GRID_KEY
 from .cooperative_row_normalization import _dispatch
 from .cooperative_row_normalization import private_scratch
-from .local_atomic import _reachable_graphs
 from .register_loads import host_load_is_readonly
 from .thread_block_projection import literal_launch_block
 
@@ -112,7 +112,7 @@ def immutable_input(
         or ir.root_ids[0] == site.root
     ):
         return False
-    graphs = _reachable_graphs(ir.graphs)
+    graphs = reachable_graphs(ir.graphs)
     names = {site.vector, site.input_scale}
     found = set()
     for graph in graphs:
