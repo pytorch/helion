@@ -105,6 +105,7 @@ from .state import new_codegen_state
 from .state import new_device_state
 from .state import new_env_state
 from .target_facts import validate_grid_yz
+from .tcgen05.knobs import CLUSTER_M_KEY
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
@@ -2103,7 +2104,7 @@ class CuteBackend(Backend):
 
     def unpin_reference_tiles(
         self, spec: ConfigSpec, reference: Config
-    ) -> Config | None:
+    ) -> list[Config]:
         from .tcgen05_config.knobs import CUTE_TCGEN05_OPTION_KEYS
 
         # Repair can turn block_n=64 back into block_n=256. Then
@@ -2112,14 +2113,17 @@ class CuteBackend(Backend):
         # schedule for the resized blocks, keeping the reference's other
         # settings, including user tunables.
         if not spec.tcgen05.search_enabled:
-            return None
-        return type(reference).from_dict(
-            {
-                k: v
-                for k, v in reference.config.items()
-                if k not in CUTE_TCGEN05_OPTION_KEYS
-            }
-        )
+            return []
+        values = {
+            k: v
+            for k, v in reference.config.items()
+            if k not in CUTE_TCGEN05_OPTION_KEYS
+        }
+        # A tile of 256 rows takes two CTAs. For the column sums of x @ w,
+        #     part = torch.empty([cdiv(7864, block_m), n])
+        # one CTA goes back to 128 rows a tile and returns 62 rows, not 31.
+        pair = values | {CLUSTER_M_KEY: 2}
+        return [type(reference).from_dict(t) for t in (values, pair)]
 
     # Bump when config_value_priors() changes its candidate distribution.
     config_value_priors_version = 4

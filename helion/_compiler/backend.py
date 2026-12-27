@@ -1136,9 +1136,9 @@ class Backend(abc.ABC):
 
     def unpin_reference_tiles(
         self, spec: ConfigSpec, reference: Config
-    ) -> Config | None:
-        """An alternative reference template if a schedule pins the output tile."""
-        return None
+    ) -> list[Config]:
+        """Other reference templates, if a schedule pins the output tile."""
+        return []
 
     def config_value_priors(self, config_spec: ConfigSpec) -> dict[str, ValuePrior]:
         """Per-config-key priors that bias the autotuner's random exploration.
