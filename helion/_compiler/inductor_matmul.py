@@ -102,6 +102,34 @@ class MatmulFacts:
 
 
 @dataclasses.dataclass(frozen=True)
+class EpilogueShares:
+    """Parts of the nominal rates in a kernel that stores several results."""
+
+    # Multiply-adds on the representative tile, on tiles small enough to fill
+    # the GPU, and on clipped tiles whose epilogue also reads a matrix.
+    paired: float
+    small: float
+    clipped: float
+    # Instructions of the epilogue, and the same between loads of a matrix.
+    compute: float
+    loaded: float
+
+
+@dataclasses.dataclass(frozen=True)
+class IdleLoop:
+    """The part of the output that one SM computes, as rows and columns, for a
+    dot whose tiles leave SMs idle."""
+
+    # With several results, one CTA per tile runs the whole K loop.
+    several: tuple[int, int]
+    # Alone, two CTAs can halve the rows of a tile. Each copies half of its
+    # columns of B.
+    pair: tuple[int, int] | None = None
+    # Alone, so many CTAs can each run a slice of K for the same tile.
+    slices: int = 1
+
+
+@dataclasses.dataclass(frozen=True)
 class MatmulTile:
     """Representative geometry for costing a dot. Does not constrain tuning."""
 
@@ -148,6 +176,8 @@ class MatmulTile:
     # Candidate flat split-K counts for a standalone product whose
     # unsplit grid leaves idle SMs. Each uses an FP32 workspace.
     k_splits: tuple[int, ...] = ()
+    idle_loop: IdleLoop | None = None
+    epilogue_shares: EpilogueShares | None = None
 
     # May a transform stay inline, including on the ordinary lowering path?
     operand_prologue: bool = True
@@ -193,6 +223,70 @@ class MatmulTile:
     @property
     def waves(self) -> int:
         return -(-self.programs * self.ctas // self.sm_count)
+
+    def epilogue_seconds(
+        self, rates: MatmulRates, *, transfer: float, work: float, matrix: bool
+    ) -> float:
+        """Time that storing several results adds to the dot.
+
+        ``transfer`` and ``work`` are the seconds each output element takes to
+        move and to compute on the whole GPU. SMs without a tile of the dot
+        cannot help. Over several waves of tiles the instructions overlap the
+        multiply-adds of the next tile, while loads and stores compete with
+        its operands. The search can also fill the GPU with smaller tiles.
+        Clipped tiles lose both choices when the epilogue reads a ``matrix``.
+        """
+        shares = self.epilogue_shares
+        assert shares is not None
+        outputs = self.batch * self.m * self.n
+        tile = self.bm * self.bn * self.sm_count / self.ctas
+        waves = max(1.0, self.programs * self.ctas / self.sm_count)
+        dot = tile * self.k / (shares.paired * rates.mma)
+        small = outputs * self.k / (shares.small * rates.mma)
+        alone = min(waves * dot, small)
+        work /= shares.loaded if matrix else shares.compute
+        spread = outputs * (transfer + work)
+        # The shares were fitted to outputs of many tiles. Few tiles leave SMs
+        # idle, which only the dot with one result can use.
+        idle = spread + self.idle_loop_seconds(rates)
+        if matrix and not self.aux_epilogue:
+            clipped = outputs * self.k / (shares.clipped * rates.mma)
+            return max(clipped + spread - alone, idle)
+        paired = waves * (max(dot, tile * work) + tile * transfer) + min(
+            dot, tile * work
+        )
+        added = min(paired, small + spread) - alone
+        return added if self.idle_loop is None else max(added, idle)
+
+    def idle_loop_seconds(self, rates: MatmulRates) -> float:
+        """Time that the K loop of a dot saves on idle SMs, with one result.
+
+        For h = addmm(b, x, w) with 128 x 128 outputs and K = 4096, storing h
+        and silu(h) takes 6.3 us in one kernel. Alone, h splits K over 64 SMs.
+        With a second kernel for silu(h) that takes 4.1 us. For 640 x 640
+        outputs and K = 16384, two CTAs share each tile of h, and the two
+        kernels take 19.5 us instead of 25.4.
+        """
+        idle = self.idle_loop
+        if idle is None:
+            return 0.0
+        # The GPU reads both operands once.
+        reads = self.k * (self.m + self.n) * self.itemsize / rates.bandwidth
+
+        def seconds(
+            rows: int, columns: int, *, ctas: int = 1, slices: int = 1
+        ) -> float:
+            copies = (rows + columns / ctas) * self.itemsize / rates.sm_copies
+            macs = rows * columns * self.sm_count / rates.mma
+            return max(self.k * max(copies, macs) / slices, reads)
+
+        several = alone = seconds(*idle.several)
+        if idle.pair is not None:
+            alone = min(alone, seconds(*idle.pair, ctas=2))
+        if idle.slices > 1:
+            split = seconds(*idle.several, slices=idle.slices) + rates.exchange
+            alone = min(alone, split)
+        return several - alone
 
 
 @dataclasses.dataclass(frozen=True)
@@ -253,6 +347,8 @@ class MatmulPlan:
     # Equivalent multiply-adds saved by moving the residual out of the
     # dot. None outside the pair model, including backend-specific swaps.
     plain_store_macs: float | None = None
+    # The part of it that a better grid for the plain dot saves.
+    plain_grid_macs: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -263,6 +359,11 @@ class MatmulRates:
     launch: float = 1.05e-6  # seconds per launch, measured with one-warp kernels
     # The longer start of a tcgen05 kernel than of a warp MMA, in seconds.
     pipeline: float = 1.4e-6
+    # Bytes/s that one SM copies into shared memory in a tcgen05 K loop, on one
+    # CTA and on a pair (82 to 85 bytes per cycle in four loops on GB300).
+    sm_copies: float = 171e9
+    # Adding up the partial products of a split K loop, with their workspace.
+    exchange: float = 1.6e-6
     # A transform in the K loop of a tcgen05 dot that reads more than it writes,
     # e.g. an fp32 x in x.bfloat16() @ w.T, fitted on GB300 to 75 products of
     # 16 to 65536 rows: a later start, the share of the bandwidth that one SM can

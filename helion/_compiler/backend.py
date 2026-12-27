@@ -2657,6 +2657,13 @@ class Backend(abc.ABC):
         """
         return True
 
+    def supports_batched_vectors(self, result: torch.dtype) -> bool:
+        """Can a batch of products keep the tile of the plain dot when its
+        epilogue reads a vector per row or per product, as in
+        acc / total[tile_z, tile_y], and stores this dtype?
+        """
+        return True
+
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         """How helion.inductor lowers the matmul ``facts`` describes in kernels
         of this backend; the default plan lowers it as written."""
