@@ -814,11 +814,9 @@ def test_a_search_samples_a_deeper_ring_with_one_unit_per_cta_alone():
             # Nor under a fixed range skew other than zero, which moves
             # every paired row onto the balanced partition whatever its
             # slot names: the row that names one unit per CTA as well.
-            # (The partition's own overrides alone do this. A seed that a
-            # fixed range-ahead distance or a fixed look of the spare warp
-            # moves onto the balanced partition keeps a depth that
-            # partition holds, which
-            # test_cute_paged_attention_range_ahead.py pins.)
+            # (Nor does a seed that a fixed range-ahead distance
+            # (test_cute_paged_attention_range_ahead.py) or a fixed look of
+            # the spare warp moves onto the balanced partition.)
             skewed = spec.create_config_generation(overrides={SKEW: 1})
             layout = skewed._key_to_flat_indices
             start = skewed.canonicalize_flat(skewed.flatten(stream_config(rows)))[0]
