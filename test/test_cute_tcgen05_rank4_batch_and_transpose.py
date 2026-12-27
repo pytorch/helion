@@ -428,6 +428,10 @@ def test_terminal_transpose_store_codegen_and_guards() -> None:
             "cutlass.select_(cutlass.Int32(out_size_0) < cutlass.Int32(300), "
             "cutlass.Int32(out_size_0), cutlass.Int32(300))"
         ) in c_sym_pad
+        # Only the bounds are clamped. The coordinates run over the 512 x 300
+        # product: with CuTe DSL 4.9.0, tiles past the end of a select_ of two
+        # known extents get the coordinates of tile 0.
+        assert "cute.make_identity_tensor((512, 300))" in c_sym_pad
 
         # Non-transposed symbolically padded output also declines D TMA and
         # clamps SIMT bounds to ``min(runtime_dim, loop_extent)``.
@@ -441,6 +445,7 @@ def test_terminal_transpose_store_codegen_and_guards() -> None:
             "cutlass.select_(cutlass.Int32(out_size_0) < cutlass.Int32(512), "
             "cutlass.Int32(out_size_0), cutlass.Int32(512))"
         ) in c_nt_pad
+        assert "cute.make_identity_tensor((512, 300))" in c_nt_pad
 
         # Exact row-major cast-only and unary-epilogue transposed stores
         # (non-square M=256 != N=384) take the transposed D TMA store.

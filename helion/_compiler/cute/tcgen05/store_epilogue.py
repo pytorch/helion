@@ -579,6 +579,28 @@ def _cute_leading_passthrough_view_2d(
     )
 
 
+def _tile_coordinates(
+    grid: tuple[str, str], tile: tuple[int | str, int | str], index: tuple[str, str]
+) -> str:
+    """The coordinates in an output of the elements of one tile.
+
+    ``grid`` spans every tile of the loops, also those past the end of the
+    output. A product of 512 columns stored into 253 has a tile 1::
+
+        cC = cute.local_tile(cute.make_identity_tensor((4096, 253)), (128, 256), (0, 1))
+
+    253 static columns divide into one tile of 256 with stride zero. Tile 1
+    would get the columns of tile 0, pass ``cC[0, 0][1] < 253`` and store over
+    them. With 512 columns it starts at 256 and stores nothing. CuTe DSL 4.9.0
+    treats ``cutlass.Int32(253)``, and a ``cutlass.select_`` of constants, the
+    same way unless the number of the tile is a Python integer.
+    """
+    return (
+        f"cute.local_tile(cute.make_identity_tensor(({grid[0]}, {grid[1]})), "
+        f"({tile[0]}, {tile[1]}), ({index[0]}, {index[1]}))"
+    )
+
+
 def _destination_gemm_extents(
     env: CompileEnvironment,
     tensor: torch.Tensor,
@@ -1584,7 +1606,10 @@ def _codegen_cute_store_tcgen05_tile(
     )
     if gemm_extents is not None:
         m_size, n_size = (str(extent) for extent in gemm_extents)
-    elif (
+    # The extents that the coordinates of the output's tiles run over. The
+    # bounds that the coordinates are compared with can be shorter.
+    grid_m_size, grid_n_size = m_size, n_size
+    if gemm_extents is None and (
         radix_layout is None
         and row_union is None
         and not segment_store
@@ -1596,7 +1621,8 @@ def _codegen_cute_store_tcgen05_tile(
         # For a store with symbolic destination dims, clamp each SIMT bound to
         # ``min(runtime_dim, loop_extent)`` so neither a larger padded
         # destination nor a smaller sliced destination writes outside the
-        # valid overlap.
+        # valid overlap. The coordinates keep the loops' extents
+        # (``_tile_coordinates``).
         if d_singleton_dims is not None:
             dest_dim0, dest_dim1 = d_singleton_dims
             loop_bid0, loop_bid1 = expected_block_ids[-2], expected_block_ids[-1]
@@ -1621,6 +1647,7 @@ def _codegen_cute_store_tcgen05_tile(
                 f"cutlass.select_(cutlass.Int32({m_size}) < cutlass.Int32({loop_rows_expr}), "
                 f"cutlass.Int32({m_size}), cutlass.Int32({loop_rows_expr}))"
             )
+            grid_m_size = loop_rows_expr
         if isinstance(loop_cols, (int, torch.SymInt)) and not env.known_equal(
             dest_cols, loop_cols
         ):
@@ -1633,10 +1660,12 @@ def _codegen_cute_store_tcgen05_tile(
                 f"cutlass.select_(cutlass.Int32({n_size}) < cutlass.Int32({loop_cols_expr}), "
                 f"cutlass.Int32({n_size}), cutlass.Int32({loop_cols_expr}))"
             )
+            grid_n_size = loop_cols_expr
     if tcgen05_value.transposed_output:
         # the MMA frame's (M, N) is the destination's (N, M)
         m_index, n_index = n_index, m_index
         m_size, n_size = n_size, m_size
+        grid_m_size, grid_n_size = grid_n_size, grid_m_size
     segment_store_local_m = tcgen05_value.segment_store_m_offset
     segment_store_base_m = (
         f"cutlass.Int32({tcgen05_value.segment_store_start}) + {segment_store_local_m}"
@@ -3644,10 +3673,11 @@ def _codegen_cute_store_tcgen05_tile(
     def _simt_edge_coord_subtile_source(
         indent: str, *, subtile_var: str = "_tcgen05_subtile"
     ) -> str:
-        coord_m_size, coord_n_size = m_size, n_size
+        coord_grid = grid_m_size, grid_n_size
+        coord_box = tcgen05_aux_bm, tcgen05_aux_bn
         coord_m, coord_n = tile_coord_m, tile_coord_n
         if row_union is not None and row_union.schedule is not None:
-            coord_m_size, coord_n_size = n_size, m_size
+            coord_grid = grid_n_size, grid_m_size
             coord_m, coord_n = tile_coord_n, tile_coord_m
         if segment_store:
             return (
@@ -3666,10 +3696,8 @@ def _codegen_cute_store_tcgen05_tile(
                 f"(None, None, None, cutlass.Int32({subtile_var}))]\n"
             )
         return (
-            f"{indent}{coord_tile} = cute.local_tile("
-            f"cute.make_identity_tensor(({coord_m_size}, {coord_n_size})), "
-            f"({tcgen05_aux_bm}, {tcgen05_aux_bn}), "
-            f"({coord_m}, {coord_n}))\n"
+            f"{indent}{coord_tile} = "
+            f"{_tile_coordinates(coord_grid, coord_box, (coord_m, coord_n))}\n"
             f"{indent}{tccc_base} = {tcgen05_aux_thr_mma}.partition_C("
             f"{coord_tile})\n"
             f"{indent}{tccc} = "
@@ -3684,10 +3712,11 @@ def _codegen_cute_store_tcgen05_tile(
         )
 
     def _tma_r2s_coord_subtile_source(indent: str) -> str:
-        coord_m_size, coord_n_size = m_size, n_size
+        coord_grid = grid_m_size, grid_n_size
+        coord_box = tcgen05_aux_bm, tcgen05_aux_bn
         coord_m, coord_n = tile_coord_m, tile_coord_n
         if row_union is not None and row_union.schedule is not None:
-            coord_m_size, coord_n_size = n_size, m_size
+            coord_grid = grid_n_size, grid_m_size
             coord_m, coord_n = tile_coord_n, tile_coord_m
         if segment_store:
             return (
@@ -3707,10 +3736,8 @@ def _codegen_cute_store_tcgen05_tile(
                 f"(None, None, None, cutlass.Int32(_tcgen05_subtile))]\n"
             )
         return (
-            f"{indent}{coord_tile} = cute.local_tile("
-            f"cute.make_identity_tensor(({coord_m_size}, {coord_n_size})), "
-            f"({tcgen05_aux_bm}, {tcgen05_aux_bn}), "
-            f"({coord_m}, {coord_n}))\n"
+            f"{indent}{coord_tile} = "
+            f"{_tile_coordinates(coord_grid, coord_box, (coord_m, coord_n))}\n"
             f"{indent}{tccc_base} = {tcgen05_aux_thr_mma}.partition_C("
             f"{coord_tile})\n"
             f"{indent}{tccc} = "
@@ -7032,11 +7059,11 @@ def _codegen_cute_store_tcgen05_tile(
                     f"{compact_ttr_gd_grouped} = cute.group_modes("
                     f"{compact_ttr_gd}, 3, cute.rank({compact_ttr_gd}))"
                 ),
-                (
-                    f"{coord_tile} = cute.local_tile("
-                    f"cute.make_identity_tensor(({m_size}, {n_size})), "
-                    f"({destination_bm}, {destination_bn}), "
-                    f"({tile_coord_m}, {tile_coord_n}))"
+                f"{coord_tile} = "
+                + _tile_coordinates(
+                    (grid_m_size, grid_n_size),
+                    (destination_bm, destination_bn),
+                    (tile_coord_m, tile_coord_n),
                 ),
                 f"{compact_coord_epi} = cute.flat_divide({coord_tile}, {epi_tile})",
                 f"{compact_ttr_coord} = {thr_copy_t2r}.partition_D({compact_coord_epi})",
