@@ -43,13 +43,35 @@ import helion
 from helion import exc
 from helion._compiler import tile_strategy
 from helion._compiler.cute.autotune import search_surface
+from helion._compiler.cute.autotune.heuristics import cute as cute_seeds
 from helion._compiler.cute.autotune.heuristics import cute_lane_carry_rows
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteDelinearizedRowReductionHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import CuteResidentMultiRowHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteResidentRowHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteResidentRowWideClusterHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import CuteTileVecHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteTileVecWarpPerRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteTileVecWarpReduceHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute import _row_lanes_hold_tile
+from helion._compiler.cute.autotune.heuristics.cute_bounded_loop_cache import (
+    CuteBoundedLoopCacheHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
     CuteLaneCarryOneWaveHeuristic,
 )
 from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
     CuteLaneCarryRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_resident_sequence import (
+    CuteResidentSequenceHeuristic,
 )
 from helion._compiler.cute.interchanged_store_dce import _reordered_instances_never_meet
 from helion._compiler.cute.interchanged_store_dce import _serial_mixed_radix_never_meets
@@ -76,6 +98,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
 
+    from helion._compiler.autotuner_heuristics.registry import AutotunerHeuristic
     from helion._testing.cute_lane_programs import Buffer
     from helion._testing.cute_lane_programs import Pointer
     from helion.autotuner.block_id_sequence import BlockIdSequence
@@ -1419,6 +1442,150 @@ def _odd_streams(
     return row_sum, partial
 
 
+def _stored_row_sums(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """A device loop that only stores the sum of each row."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        for tile_r in hl.tile(rows):
+            row_sum = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            out[tile_s, tile_r] = row_sum * scale[tile_s, tile_r]
+    return out
+
+
+def _summed_rows(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_stored_row_sums`` that sums the rows of a split as well."""
+    splits, rows, hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            out[tile_s, tile_r] = torch.sum(row, dim=-1) * scale[tile_s, tile_r]
+            acc = acc + torch.sum(row, dim=1)
+        partial[tile_s, :] = acc
+    return out, partial
+
+
+def _branched_sums(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``_stored_row_sums`` that sums a row on both sides of a branch, and the
+    rows of a tile on the side for tiles of one row."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            if tile_r.block_size > 1:
+                out[tile_s, tile_r] = torch.sum(row, dim=-1) * scale[tile_s, tile_r]
+            else:
+                both = torch.sum(torch.sum(row, dim=-1), dim=1)
+                out[tile_s, tile_r] = both[:, None] * scale[tile_s, tile_r]
+    return out
+
+
+def _lone_rows_summed(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """The sum of each row where a tile holds one, and ``scale`` elsewhere."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        for tile_r in hl.tile(rows):
+            if tile_r.block_size == 1:
+                out[tile_s, tile_r] = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            else:
+                out[tile_s, tile_r] = scale[tile_s, tile_r]
+    return out
+
+
+def _wide_rows_summed(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_stored_row_sums`` that adds up the rows as well if they are wide."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    total = torch.empty([splits], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, :]
+            row_sum = torch.sum(row, dim=-1) * scale[tile_s, tile_r]
+            out[tile_s, tile_r] = row_sum
+            if row.size(-1) > 32:
+                acc = acc + torch.sum(row_sum, dim=1)
+        total[tile_s] = acc
+    return out, total
+
+
+def _large_grid_tiles(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``_stored_row_sums`` with eight splits or more in a tile of the grid."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits, block_size=hl.register_block_size(8, 16)):
+        for tile_r in hl.tile(rows):
+            row_sum = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            out[tile_s, tile_r] = row_sum * scale[tile_s, tile_r]
+    return out
+
+
+def _large_tiles_summed(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_stored_row_sums`` that sums the rows of a tile of 256 as well, the
+    fewest that a tile holds here."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    total = torch.empty([splits], dtype=torch.float32, device=x.device)
+    size = hl.register_block_size(256, 512)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s], dtype=torch.float32)
+        for tile_r in hl.tile(rows, block_size=size):
+            row = torch.sum(x[tile_s, tile_r, :], dim=-1) * scale[tile_s, tile_r]
+            out[tile_s, tile_r] = row
+            if tile_r.block_size >= 256:
+                acc = acc + torch.sum(row, dim=1)
+        total[tile_s] = acc
+    return out, total
+
+
+def _first_row_summed(
+    x: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``_stored_row_sums`` that also adds the first row, if it is alone."""
+    splits, rows, _hidden = x.shape
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    total = torch.empty([splits], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = torch.sum(x[tile_s, tile_r, :], dim=-1) * scale[tile_s, tile_r]
+            out[tile_s, tile_r] = row
+            if tile_r.block_size == 1 and tile_r.begin == 0:
+                acc = acc + torch.sum(row, dim=1)
+        total[tile_s] = acc
+    return out, total
+
+
+def _periodic_rows(
+    x: torch.Tensor, weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The sums of rows weighted in a cycle, each stored and all added up."""
+    splits, rows, _hidden = x.shape
+    period = weight.size(0)
+    out = torch.empty([splits, rows], dtype=torch.float32, device=x.device)
+    total = torch.empty([splits], dtype=torch.float32, device=x.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row_sum = torch.sum(x[tile_s, tile_r, :], dim=-1)
+            weighted = row_sum * weight[tile_r.index % period]
+            out[tile_s, tile_r] = weighted
+            acc = acc + torch.sum(weighted, dim=1)
+        total[tile_s] = acc
+    return out, total
+
+
 def _kernel(fn: Callable[..., Any]) -> Any:
     return helion.kernel(fn, backend="cute", static_shapes=True, autotune_effort="none")
 
@@ -1440,6 +1607,15 @@ _KERNELS = {
         _decaying_partials,
         _reduced_behind,
         _odd_streams,
+        _stored_row_sums,
+        _summed_rows,
+        _branched_sums,
+        _lone_rows_summed,
+        _wide_rows_summed,
+        _large_grid_tiles,
+        _large_tiles_summed,
+        _first_row_summed,
+        _periodic_rows,
     )
 }
 _SPLITS, _SERIAL_ROWS = 5, 3
@@ -1484,6 +1660,16 @@ def _args(
         return rand(*shape), torch.empty(shape, device=device)
     if name == "_scaled_rows":
         return rand(*shape), rand(*shape), rand(_SPLITS, rows)
+    if name in (
+        "_stored_row_sums",
+        "_summed_rows",
+        "_branched_sums",
+        "_lone_rows_summed",
+        "_wide_rows_summed",
+        "_large_tiles_summed",
+        "_first_row_summed",
+    ):
+        return rand(*shape), rand(_SPLITS, rows)
     if name == "_odd_streams":
         return (
             rand(2, *shape),
@@ -2467,6 +2653,136 @@ def test_seeds_that_never_compile_on_the_nest_are_not_planted() -> None:
     wide = _bind("_mix_order", 768, _TILED_ROWS).config_spec
     assert _row_lanes_hold_tile(wide, 2) and not _row_lanes_hold_tile(wide, 1)
     assert not _row_lanes_hold_tile(_bind("_mix_order", 256, 2).config_spec, 4)
+
+
+def _family_seeds(
+    bound: BoundKernel, family: type[AutotunerHeuristic]
+) -> list[helion.Config]:
+    """The seeds that ``family`` has for the kernel."""
+    assert bound.host_function is not None
+    with bound.env:
+        device_ir = bound.host_function.device_ir
+        assert family.is_eligible(bound.env, device_ir)
+        seeds = family.get_seed_configs(bound.env, device_ir)
+        if seeds is None:
+            seeds = [family.get_seed_config(bound.env, device_ir)]
+    return [seed for seed in seeds if seed is not None]
+
+
+def _assert_renders(bound: BoundKernel, seed: helion.Config) -> None:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound.to_code(bound.config_spec.normalized_config(seed))
+
+
+@pytest.mark.parametrize(
+    ("rows", "families"),
+    [
+        (
+            128,
+            (
+                CuteTileVecHeuristic,
+                CuteTileVecWarpReduceHeuristic,
+                CuteTileVecWarpPerRowHeuristic,
+                CuteResidentMultiRowHeuristic,
+                CuteResidentSequenceHeuristic,
+                CuteBoundedLoopCacheHeuristic,
+            ),
+        ),
+        (1024, (CuteResidentRowHeuristic, CuteResidentRowWideClusterHeuristic)),
+    ],
+)
+def test_no_family_spreads_the_rows_that_their_loop_sums(
+    rows: int, families: tuple[type[AutotunerHeuristic], ...]
+) -> None:
+    """These families give each of several threads several rows of a device
+    loop's tile. The backend refuses that where the loop reduces its tile
+    beside each row, however short the row. Where it only stores the sums of
+    the rows, the threads of a row have to fit beside them."""
+    stored = _bind("_stored_row_sums", 4, rows)
+    wide = _bind("_stored_row_sums", 64, rows)
+    summed = _bind("_summed_rows", 4, rows)
+    seeds = []
+    for family in families:
+        assert not _family_seeds(wide, family), family.name
+        assert not _family_seeds(summed, family), family.name
+        seed = _family_seeds(stored, family)[0]
+        # Two families may seed one config.
+        if seed not in seeds:
+            seeds.append(seed)
+    for seed in seeds:
+        _assert_renders(stored, seed)
+
+
+_TILE_SUM_REFUSED = "vector lane loop's own block left in the loop"
+_ROW_SUM_REFUSED = "nested in a different lane owner"
+
+
+@pytest.mark.parametrize(
+    ("name", "hidden", "family", "refusal"),
+    [
+        # The tile is summed on the side for tiles of one row.
+        ("_branched_sums", 4, CuteTileVecHeuristic, None),
+        # Each row is summed on both sides, and its threads do not fit.
+        ("_branched_sums", 64, CuteTileVecHeuristic, _ROW_SUM_REFUSED),
+        # As before, but no row is summed on the side of the seed.
+        ("_lone_rows_summed", 64, CuteTileVecHeuristic, None),
+        # The rows are summed if they have more than 32 values.
+        ("_wide_rows_summed", 4, CuteTileVecHeuristic, None),
+        # The program makes this test, so CuTe emits the sum.
+        ("_first_row_summed", 4, CuteTileVecHeuristic, _TILE_SUM_REFUSED),
+        # The seed asks for 128 rows, and the tile holds 256 or more.
+        (
+            "_large_tiles_summed",
+            4,
+            CuteTileVecWarpReduceHeuristic,
+            _TILE_SUM_REFUSED,
+        ),
+    ],
+)
+def test_the_sums_that_a_seed_runs_decide(
+    name: str,
+    hidden: int,
+    family: type[AutotunerHeuristic],
+    refusal: str | None,
+) -> None:
+    """A config runs one side of a branch on a tile's or a row's size, and CuTe
+    emits no other."""
+    bound = _bind(name, hidden, 512)
+    with patch.object(cute_seeds, "_row_refuses_tile_threads", return_value=False):
+        seeds = _family_seeds(bound, family)
+    if refusal is None:
+        assert _family_seeds(bound, family) == seeds
+        _assert_renders(bound, seeds[0])
+    else:
+        assert not _family_seeds(bound, family)
+        with pytest.raises(exc.BackendUnsupported, match=refusal):
+            _assert_renders(bound, seeds[0])
+
+
+def test_the_threads_that_a_seed_asks_for_count() -> None:
+    """A tile of the grid has eight splits here. Four threads take them two by
+    two, and a row of eight values still gets eight threads beside them and
+    the 32 of the loop: 4 * 32 * 8 = 1024. A thread per split leaves four."""
+    args = torch.empty(16, 128, 8), torch.empty(16, 128)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _KERNELS["_large_grid_tiles"].bind(args)
+    (seed,) = _family_seeds(bound, CuteResidentMultiRowHeuristic)
+    _assert_renders(bound, seed)
+    assert not _family_seeds(bound, CuteTileVecHeuristic)
+
+
+@pytest.mark.parametrize("period", [3, 4])
+def test_rows_behind_a_remainder_index_are_spread_one_by_one(period: int) -> None:
+    """``weight[r % 4]`` would load packets of four rows, which a loop that
+    sums them does not take. ``weight[r % 3]`` has no packet: the threads
+    take two rows each, one at a time, and that compiles."""
+    args = torch.empty(_SPLITS, 128, 4), torch.empty(period)
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _KERNELS["_periodic_rows"].bind(args)
+    seeds = _family_seeds(bound, CuteDelinearizedRowReductionHeuristic)
+    assert len(seeds) == (period == 3)
+    for seed in seeds:
+        _assert_renders(bound, seed)
 
 
 # What ``resident_reductions._plan`` needs of the kernel whatever the config,

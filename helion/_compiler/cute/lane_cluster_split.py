@@ -140,7 +140,7 @@ def _rereads_stored_tile(strategy: TileStrategy, block_id: int) -> bool:
     env = CompileEnvironment.current()
     host = HostFunction.current()
     graphs = strategy.fn.codegen.codegen_graphs
-    live = constexpr_live_graph_ids(host.device_ir, graphs, strategy.fn)
+    live = constexpr_live_graph_ids(host.device_ir, graphs, strategy.fn.config)
     reread: list[torch.Tensor] = []
     stored: list[torch.Tensor] = []
     pending = [*host.device_ir.root_ids]
@@ -470,7 +470,7 @@ def cluster_split_races(strategy: TileStrategy, block_id: int) -> bool:
     strategies = fn.tile_strategy.block_id_to_strategy
     return _split_races(
         graphs,
-        constexpr_live_graph_ids(HostFunction.current().device_ir, graphs, fn),
+        constexpr_live_graph_ids(HostFunction.current().device_ir, graphs, fn.config),
         lambda info: strategies.get(tuple(info.block_ids)) is strategy,
         block_id,
     )
