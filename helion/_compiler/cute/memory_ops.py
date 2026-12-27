@@ -53,6 +53,7 @@ from ...runtime.cute.arg_signature import tensor_map_describes
 from ..ast_extension import expr_from_string
 from ..ast_extension import iter_statements
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from ..ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import binding_names
@@ -204,6 +205,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import PerThreadNDTileStrategy
     from .cute_epilogue import Tcgen05UnaryEpilogueChain
     from .device_state import CuteVloopWrapperFact
+    from .emitters.memory_access import _CuteAccessRegions
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
 
     CuteLaneTileStrategy = PerThreadNDTileStrategy | PerThreadFlattenedTileStrategy
@@ -1296,24 +1298,26 @@ def _persistent_branch_vec_load_marker(
     eviction_suffix: str,
     pointer: str,
     scalar_value: ast.expr,
+    regions: _CuteAccessRegions | None,
 ) -> ast.expr:
     """Preserve a proven vec candidate until its branch-local loop exists."""
     pointer_expr = expr_from_string(pointer)
     assert isinstance(pointer_expr, ast.expr)
-    return ast.fix_missing_locations(
-        ast.Call(
-            func=ast.Name(id=_PERSISTENT_BRANCH_VEC_LOAD, ctx=ast.Load()),
-            args=[
-                ast.Constant(value=block_id),
-                ast.Constant(value=vec_width),
-                ast.Constant(value=_cute_scalar_storage_dtype(dtype)),
-                ast.Constant(value=eviction_suffix),
-                pointer_expr,
-                scalar_value,
-            ],
-            keywords=[],
-        )
+    marker = ast.Call(
+        func=ast.Name(id=_PERSISTENT_BRANCH_VEC_LOAD, ctx=ast.Load()),
+        args=[
+            ast.Constant(value=block_id),
+            ast.Constant(value=vec_width),
+            ast.Constant(value=_cute_scalar_storage_dtype(dtype)),
+            ast.Constant(value=eviction_suffix),
+            pointer_expr,
+            scalar_value,
+        ],
+        keywords=[],
     )
+    if regions is not None:
+        setattr(marker, HELION_ACCESS_REGIONS_ATTR, regions)
+    return ast.fix_missing_locations(marker)
 
 
 def _persistent_branch_vec_store_marker(
@@ -1323,30 +1327,29 @@ def _persistent_branch_vec_store_marker(
     pointer: str,
     value: ast.expr,
     mask_expr: str | None,
+    regions: _CuteAccessRegions | None,
 ) -> ast.stmt:
-    """Emit a removable marker for a branch-local exact-fragment store."""
+    """Emit a removable marker for a branch-local exact-fragment store, which hands
+    the access regions of the store to its packets."""
     pointer_expr = expr_from_string(pointer)
     assert isinstance(pointer_expr, ast.expr)
     mask = expr_from_string(mask_expr) if mask_expr is not None else ast.Constant(None)
     assert isinstance(mask, ast.expr)
-    return ast.fix_missing_locations(
-        ast.Expr(
-            value=ast.Call(
-                func=ast.Name(id=_PERSISTENT_BRANCH_VEC_STORE, ctx=ast.Load()),
-                args=[
-                    ast.Constant(value=block_id),
-                    ast.Constant(value=vec_width),
-                    ast.Constant(
-                        value=CompileEnvironment.current().backend.dtype_str(dtype)
-                    ),
-                    pointer_expr,
-                    value,
-                    mask,
-                ],
-                keywords=[],
-            )
-        )
+    marker = ast.Call(
+        func=ast.Name(id=_PERSISTENT_BRANCH_VEC_STORE, ctx=ast.Load()),
+        args=[
+            ast.Constant(value=block_id),
+            ast.Constant(value=vec_width),
+            ast.Constant(value=CompileEnvironment.current().backend.dtype_str(dtype)),
+            pointer_expr,
+            value,
+            mask,
+        ],
+        keywords=[],
     )
+    if regions is not None:
+        setattr(marker, HELION_ACCESS_REGIONS_ATTR, regions)
+    return ast.fix_missing_locations(ast.Expr(value=marker))
 
 
 def _cute_scalar_store_expr(
@@ -6283,6 +6286,7 @@ def _(state: CodegenState) -> ast.AST:
                 _cute_scalar_pointer_expr(site.tensor_name, site.index_exprs),
                 value,
                 site.mask_expr,
+                site.regions,
             )
         )
         return ast.Constant(value=None)
@@ -11668,6 +11672,7 @@ def _(state: CodegenState) -> object:
             eviction_suffix,
             _cute_scalar_pointer_expr(site.tensor_name, site.index_exprs),
             value,
+            None,
         )
     if state.fx_node is not None and _cute_load_feeds_sort_or_scan(state.fx_node):
         from .indexing import CuteSortableLoad
@@ -11706,5 +11711,6 @@ def _(state: CodegenState) -> object:
             eviction_suffix,
             _cute_scalar_pointer_expr(site.tensor_name, site.index_exprs),
             result,
+            site.regions,
         )
     return result

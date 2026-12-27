@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
 
+    from ...autotuner.config_spec import ConfigSpec
+
 # Threads of one warp: argmin/argmax reduce within one
 # (``CutePersistentReductionEmitter.plan_max_threads``), a persistent row with
 # synthetic lanes runs on one unless one vector per thread covers it
@@ -147,6 +149,42 @@ def whole_vector_lanes(lanes: int | None, vector_width: int) -> bool:
         and vector_width > 1
         and lanes % vector_width == 0
         and lanes <= MAX_VECTOR_ROW_LANES
+    )
+
+
+def slice_packet_rounds(
+    extent: int,
+    threads: int,
+    vector_width: int,
+    row_itemsize: int | None,
+    capability: tuple[int, int] | None,
+) -> int | None:
+    """The packets of ``vector_width`` elements that each of ``threads`` threads takes
+    of a full slice of ``extent`` elements in a pointwise kernel, in rounds of one
+    packet per thread; None where the slice is no whole number of packets, a packet is
+    too wide (``fits_row_packets``), or a thread would unroll more than
+    ``MAX_VECTOR_ROW_LANES`` elements.  The last round may leave threads without a
+    packet: no reduction combines the lanes of such a slice."""
+    if (
+        threads <= 0
+        or vector_width <= 1
+        or extent <= 0
+        or extent % vector_width
+        or not fits_row_packets(row_itemsize, vector_width, capability)
+    ):
+        return None
+    rounds = -(-extent // (threads * vector_width))
+    return rounds if rounds * vector_width <= MAX_VECTOR_ROW_LANES else None
+
+
+def takes_slice_packets(config_spec: ConfigSpec, block_id: int) -> bool:
+    """Whether threads can move the full slice over ``block_id`` in packets
+    (``ConfigSpec.cute_packed_slices``), and share the thread axis of another such slice
+    at any count.  Not in the code of an unversioned AOT bundle, which launches at any
+    address."""
+    return (
+        block_id in config_spec.cute_packed_slices
+        and not config_spec.unversioned_aot_code
     )
 
 

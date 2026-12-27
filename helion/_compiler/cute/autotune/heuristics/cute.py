@@ -121,8 +121,11 @@ from ...pdl_release import CUTE_PDL_SPREAD_KEY
 from ...pdl_release import resident_ctas_per_sm
 from ...ragged_k_gemm_config import ragged_k_facts_of
 from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
+from ...reduction_lanes import MAX_VECTOR_ROW_LANES
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fit_reduction_threads
+from ...reduction_lanes import slice_packet_rounds
+from ...reduction_lanes import takes_slice_packets
 from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
 from ...staged_stores import INDEX_LIMIT
@@ -2296,15 +2299,14 @@ def _cute_tile_vector_axis(
 
 def _memory_accesses(
     device_ir: DeviceIR,
+    targets: tuple[object, ...] = (language_load, language_store),
 ) -> Iterator[tuple[torch.Tensor, list[object]] | None]:
-    """Each load and store of ``device_ir`` as ``(tensor, the subscripts of
-    its dims)``, ``None`` for one whose tensor or indices are not plain."""
+    """Each load and store of ``device_ir`` (of ``targets``) as ``(tensor, the
+    subscripts of its dims)``, ``None`` for one whose tensor or indices are not
+    plain."""
     for graph_info in device_ir.graphs:
         for node in graph_info.graph.nodes:
-            if node.op != "call_function" or node.target not in (
-                language_load,
-                language_store,
-            ):
+            if node.op != "call_function" or node.target not in targets:
                 continue
             tensor_node = node.args[0] if node.args else None
             fake = (
@@ -2411,6 +2413,18 @@ def _cute_persistent_contiguous_block(
     return block_id, dtype, int(numel)
 
 
+class RowSlice(NamedTuple):
+    """A slice of a row that a kernel moves (``_row_slices``)."""
+
+    # Its static extent, and the itemsize of its widest access.
+    size: int
+    itemsize: int
+    # What the first element of every row's slice is a multiple of, counted in elements
+    # from the start of its tensor, in every load and in every store (0: of any number).
+    loads: int = 0
+    stores: int = 0
+
+
 def _reads_a_slice(node: Node) -> bool:
     """Whether ``node`` is computed from a load of a slice."""
     pending, seen = [node], {node}
@@ -2427,19 +2441,24 @@ def _reads_a_slice(node: Node) -> bool:
 
 def _row_slices(
     env: CompileEnvironment, device_ir: DeviceIR
-) -> dict[int, tuple[int, int]] | None:
-    """The slices of a row that a kernel moves along the stride-1 dims of its tensors,
-    where they are several blocks: the parts that a concatenation joins or a split
-    gives.  Of each block the static extent and the itemsize of its widest access.
+) -> dict[int, RowSlice] | None:
+    """The slices of a row that a kernel moves along the stride-1 dims of its tensors, by
+    block, where they are several blocks: the parts that a concatenation joins or a
+    split gives.
 
     Beside them a row may read single elements (the slot it is written to), if those
     are few bytes.  None for any other kernel: one that takes a second slice of a
     tensor needs threads for it too, and so does one whose indices span a slice."""
     if not computes_each_element(device_ir):
         return None
-    slices: dict[int, tuple[int, int]] = {}
+    slices: dict[int, RowSlice] = {}
     single = moved = 0
-    for access in _memory_accesses(device_ir):
+    accesses = (
+        (target is language_store, access)
+        for target in (language_load, language_store)
+        for access in _memory_accesses(device_ir, (target,))
+    )
+    for stored, access in accesses:
         if access is None:
             return None
         fake, subscripts = access
@@ -2466,8 +2485,16 @@ def _row_slices(
         numel = env.block_sizes[block_id].numel
         if not isinstance(numel, (int, sympy.Integer)):
             return None
-        widest = max(itemsize, slices.get(block_id, (0, 0))[1])
-        slices[block_id] = int(numel), widest
+        starts = [cast("slice", subscripts[dim]).start or 0]
+        starts += [fake.stride(other) for other in range(fake.ndim) if other != dim]
+        aligned = math.gcd(*(at if isinstance(at, int) else 1 for at in starts))
+        known = slices.get(block_id, RowSlice(int(numel), 0))
+        slices[block_id] = RowSlice(
+            int(numel),
+            max(itemsize, known.itemsize),
+            known.loads if stored else math.gcd(known.loads, aligned),
+            math.gcd(known.stores, aligned) if stored else known.stores,
+        )
         moved += int(numel) * itemsize
     return slices if len(slices) > 1 and single * 16 <= moved else None
 
@@ -17824,19 +17851,22 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     # seeded (``_row_slice_seed_configs``).
     ROW_SLICE_THREADS = (32, 16, 64, 8, 4)
     ROW_SLICE_SEEDS = 3
+    # The threads of a CTA that moves them in packets (``_row_slice_packet_seeds``).
+    ROW_SLICE_CTA_THREADS = 64
 
     @classmethod
     def _row_slice_seed_configs(
-        cls, env: CompileEnvironment, slices: Mapping[int, tuple[int, int]]
+        cls, env: CompileEnvironment, slices: Mapping[int, RowSlice]
     ) -> list[Config]:
         """Rows whose slices (``_row_slices``) share the threads of the row.
 
         Slices that spell one thread count walk their lanes on one thread axis
         (``plan_axis_partner``).  With an axis each, every thread of one repeats the
-        loads and stores of the others.  Each seed asks for packets as wide as a
-        thread's share of a slice allows (a slice that the threads walk whole on
-        another's axis is loaded in packets only where one packet is the share), and
-        for the rows that fill the CTA."""
+        loads and stores of the others.  A kernel that takes them in packets of any
+        round has the seeds of ``_row_slice_packet_seeds``.  Else each seed asks for
+        packets as wide as a thread's share of a slice allows (a slice that the threads
+        walk whole on another's axis is loaded in packets only where one packet is the
+        share), and for the rows that fill the CTA."""
         spec = env.config_spec
         widths = spec.cute_vector_widths
         if not set(slices) <= {*spec.num_threads.valid_block_ids()} & {
@@ -17850,34 +17880,116 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             )
             for block_id in slices
         }
-        row = spec.block_sizes[-1].block_id
+        blocks = map(env.canonical_block_id, slices)
+        if all(takes_slice_packets(spec, block_id) for block_id in blocks):
+            return cls._row_slice_packet_seeds(spec, slices, choices)
         seeds: list[Config] = []
         for threads in cls.ROW_SLICE_THREADS:
             rows = cls._rows_per_cta(spec, threads, cls.NT)
-            if rows is None or any(size % threads for size, _ in slices.values()):
+            if rows is None or any(part.size % threads for part in slices.values()):
                 continue
             packets = {
                 block_id: max(
                     width
                     for width in choices[block_id]
-                    if width * itemsize <= PACKET_BYTES and size // threads % width == 0
+                    if width * part.itemsize <= PACKET_BYTES
+                    and part.size // threads % width == 0
                 )
-                for block_id, (size, itemsize) in slices.items()
+                for block_id, part in slices.items()
             }
-            seed: dict[str, Any] = {
-                "block_sizes": _seq_config_list(
-                    spec.block_sizes,
-                    {**{item.block_id: 1 for item in spec.block_sizes}, row: rows},
-                ),
-                "num_threads": _seq_config_list(
-                    spec.num_threads, {row: rows, **dict.fromkeys(slices, threads)}
-                ),
-                "cute_vector_widths": _seq_config_list(widths, packets),
-            }
+            seed = cls._row_slice_layout(spec, rows, threads, packets)
             if spec.supports_config_key("cute_lane_unroll"):
                 seed["cute_lane_unroll"] = 4
             seeds.append(Config(**seed))
         return seeds[: cls.ROW_SLICE_SEEDS]
+
+    @staticmethod
+    def _row_slice_layout(
+        spec: ConfigSpec, rows: int, threads: int, packets: Mapping[int, int]
+    ) -> dict[str, Any]:
+        """``rows`` rows to a CTA, with ``threads`` threads for the slices of each and
+        the packet width of each slice."""
+        row = spec.block_sizes[-1].block_id
+        return {
+            "block_sizes": _seq_config_list(
+                spec.block_sizes,
+                {**{item.block_id: 1 for item in spec.block_sizes}, row: rows},
+            ),
+            "num_threads": _seq_config_list(
+                spec.num_threads, {row: rows, **dict.fromkeys(packets, threads)}
+            ),
+            "cute_vector_widths": _seq_config_list(spec.cute_vector_widths, packets),
+        }
+
+    @classmethod
+    def _row_slice_packet_seeds(
+        cls,
+        spec: ConfigSpec,
+        slices: Mapping[int, RowSlice],
+        choices: Mapping[int, tuple[int, ...]],
+    ) -> list[Config]:
+        """Rows whose slices share threads that each move up to
+        ``MAX_VECTOR_ROW_LANES`` elements of a slice, in packets as wide as its accesses
+        are aligned to (``slice_packet_rounds``).
+
+        The threads are the smallest power of two that holds the widest slice so, or
+        twice that, once with the default stores and once with stores that stay in the
+        L2 cache.  A slice too wide for the threads of a CTA is rolled, with as many
+        elements to a thread in each chunk."""
+        widest = max(part.size for part in slices.values())
+        fewest = min(next_power_of_2(-(-widest // MAX_VECTOR_ROW_LANES)), cls.NT)
+        # The elements that the threads hold at once, of the slices with more.
+        chunk = fewest * MAX_VECTOR_ROW_LANES
+        loops = [
+            chunk
+            if item.block_id in slices and slices[item.block_id].size > chunk
+            else None
+            for item in spec.reduction_loops
+        ]
+
+        def packet(part: RowSlice, threads: int, width: int) -> bool:
+            """Whether ``threads`` threads take ``part`` in packets of ``width``."""
+            if width == 1:
+                return True
+            loads, stores = part.loads % width == 0, part.stores % width == 0
+            whole = part.size <= threads * MAX_VECTOR_ROW_LANES
+            size = width * part.itemsize
+            if not stores:
+                # They go out an element at a time.  A warp's elements stay close
+                # together where a thread has few in a row.
+                fits = loads and size <= PACKET_BYTES // 2
+            else:
+                fits = size <= PACKET_BYTES or (loads and whole)
+            if not whole:
+                return fits and part.size % (threads * width) == 0
+            capability = spec.target_device_capability
+            rounds = slice_packet_rounds(
+                part.size, threads, width, part.itemsize, capability
+            )
+            return fits and rounds is not None
+
+        seeds: list[Config] = []
+        for threads in (fewest, 2 * fewest):
+            budget = max(cls.ROW_SLICE_CTA_THREADS, threads)
+            rows = (
+                cls._rows_per_cta(spec, threads, budget) if budget <= cls.NT else None
+            )
+            if rows is None:
+                continue
+            packets = {
+                block_id: max(
+                    width for width in choices[block_id] if packet(part, threads, width)
+                )
+                for block_id, part in slices.items()
+            }
+            seed = cls._row_slice_layout(spec, rows, threads, packets)
+            seed["reduction_loops"] = list(loops)
+            if any(loops) and spec.supports_config_key("cute_lane_unroll"):
+                seed["cute_lane_unroll"] = 4
+            seeds.append(Config(**seed))
+            if spec.supports_config_key("cute_store_policy"):
+                seeds.append(Config(**seed, cute_store_policy="l2_evict_last"))
+        return [deepcopy(config) for config in seeds]
 
     @classmethod
     def _rows_per_cta(cls, spec: ConfigSpec, threads: int, budget: int) -> int | None:

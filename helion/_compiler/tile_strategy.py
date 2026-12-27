@@ -2557,8 +2557,9 @@ class BlockSizeTileStrategy(TileStrategy):
                 ),
                 int,
             )
-            # If our block size is larger than the parent, then their will be gaps in the iteration space
-            and block_size <= parent_block_size
+            # If our block size is larger than the parent, then their will be gaps in the iteration space.
+            # A grid that steps down (a negative size) ends below the parent's end.
+            and 0 < block_size <= parent_block_size
         ):
             # Replace our end bound (a SymInt) will the parent loop's end bound
             return loop_info.end_expr
