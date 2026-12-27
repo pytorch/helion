@@ -44,6 +44,7 @@ from helion._testing import _has_cute_dsl
 from helion._testing import code_and_output
 from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
+from helion._testing import pairwise
 from helion._testing import skipIfFbTriton
 from helion._testing import skipIfFn
 from helion._testing import skipIfLowVRAM
@@ -2452,6 +2453,106 @@ class TestInductorCute(InductorBackendTestCase):
         args = (a, w, x, b)
         self.compile(fn, *args, backend="cute", expected=fn(*args), tol=0)
 
+    def check_vector_products(self, *programs):
+        # NaNs surround every operand, so that a load past its end shows. The
+        # rows of the first size start at odd elements, those of the second on
+        # 16 bytes.
+        def padded(*shape, dtype):
+            full = torch.full([d + 16 for d in shape], torch.nan, device=DEVICE)
+            view = full.to(dtype)[tuple(slice(8, 8 + d) for d in shape)]
+            return view.copy_(torch.randn(shape, device=DEVICE))
+
+        # Each dtype has its own loads and rounding, each size its own packets,
+        # and each program another kernel. Test all pairs of them.
+        cases = pairwise(
+            dtype=(torch.float16, torch.bfloat16, torch.float32),
+            size=((67, 263), (96, 1040)),
+            fn=programs,
+        )
+        for dtype, (n, k), fn in cases:
+            x, w, v = [padded(*z, dtype=dtype) for z in ((1, k), (n, k), (k, n))]
+            args = x, w, v, padded(n, dtype=dtype), padded(n, dtype=dtype)
+            with self.subTest(dtype=dtype, n=n, fn=fn.__name__):
+                (source,) = self.compile(
+                    fn,
+                    *args,
+                    expected=fn(*args),
+                    tol=1e-4 if dtype == torch.float32 else 2e-2,
+                    backend="cute",
+                )
+                self.assertNotRegex(source, DOT_RE)
+
+    @needs_native_matmul
+    def test_vector_products(self):
+        def second_input(x, w, v, b, s):
+            return torch.tanh(x @ v) * s
+
+        def transform(x, w, v, b, s):
+            return x @ (v * s)
+
+        def column(x, w, v, b, s):
+            return w.relu() @ x.T
+
+        self.check_vector_products(second_input, transform, column)
+
+    @needs_native_matmul
+    def test_vector_products_with_bias(self):
+        def bias(x, w, v, b, s):
+            return torch.addmm(b, x, w.T)
+
+        def transform(x, w, v, b, s):
+            return x @ (v * s) + b
+
+        self.check_vector_products(bias, transform)
+
+    @needs_native_matmul
+    def test_vector_products_round_operands(self):
+        # 1.00390625 is 1 in bf16, and 1.0078125 squared is 1.015625. Each output
+        # is then a sum of zeros.
+        x = torch.tensor([1.00390625, 1.0], device=DEVICE).repeat(1, 32)
+        w = torch.tensor([1.0, -1.0], device=DEVICE).repeat(16, 32)
+
+        def explicit(x, w):
+            return torch.mm(x.bfloat16(), w.T.bfloat16(), out_dtype=torch.float32)
+
+        def autocast(x, w):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return F.linear(x, w)
+
+        def computed(x, w):
+            return (x * x) @ w.T
+
+        def returned(x, w):
+            # The kernel that stores y also sums over it.
+            y = w * w
+            return x @ y.T, y
+
+        y = torch.tensor([1.0078125, 1.0], device=DEVICE).repeat(1, 32).bfloat16()
+        v = torch.tensor([1.0, -1.015625], device=DEVICE).repeat(1, 32).bfloat16()
+        for fn, args in (
+            (explicit, (x, w)),
+            (autocast, (x, w)),
+            (computed, (y, v.repeat(16, 1))),
+            (returned, (v, y.repeat(16, 1))),
+        ):
+            with self.subTest(fn=fn.__name__):
+                expected = fn(*args)
+                product = expected[0] if fn is returned else expected
+                self.assertFalse(product.any())
+                (source,) = self.compile(
+                    fn, *args, backend="cute", expected=expected, tol=0
+                )
+                self.assertIn("torch.sum(", source)
+
+        # 0.25 * (400 * 400) fits fp16, and 400 * 400 does not.
+        def scaled(x, w):
+            return torch.addmm(x[:, :1], x, w.T, beta=0, alpha=0.25)
+
+        x, w = [torch.zeros(m, 64, device=DEVICE).half() for m in (1, 16)]
+        x[0, 0], w[:, 0] = 400, 400
+        expected = torch.full((1, 16), 40000.0, device=DEVICE).half()
+        self.compile(scaled, x, w, backend="cute", expected=expected, tol=0)
+
     @needs_native_matmul
     def test_matmul_terminal_cast(self):
         # Each product is exact in BF16, so rounding it there or keeping
@@ -2843,7 +2944,30 @@ class TestInductorCute(InductorBackendTestCase):
         check(torch.baddbmm, bias, *batch, expected=ones3)
         check(pair, bias, *batch, expected=258 * ones3)
 
+        # tcgen05 has no tile for 103 x 3 outputs. The dot writes the 104 x 8 of
+        # the padded copies, and the bias joins their first rows and columns.
+        def narrow(bias, x, s, w):
+            return torch.addmm(bias, x * s, w)
+
+        x, w = a.new_zeros(103, 1021), b.new_zeros(1021, 3)
+        x[:, 0], x[:, 1] = 256, 1
+        w[:2] = 1
+        with config.patch(shape_padding=True, force_shape_pad=True):
+            for low in (bias[:3], bias[:3].expand(103, 3).contiguous()):
+                s, ones3x = torch.ones_like(x), ones[:103, :3]
+                check(narrow, low, x, s, w, expected=ones3x)
+            # Here only the columns have padding. The rows are a view.
+            x2, w2 = a.new_zeros(200, 1024), b.new_zeros(1024, 3)
+            x2[:, 0], x2[:, 1], w2[:2] = 256, 1, 1
+
+            def first_rows(bias, x, w):
+                return torch.addmm(bias, x[:104], w)
+
+            check(first_rows, bias[:3], x2, w2, expected=ones[:104, :3])
+
         # Inductor removes the + 0 and names the addmm after the add.
+        x, w = a[:, :9], b[:9]
+
         def shifted(bias, x, w):
             return torch.addmm(bias, x, w) + 0
 

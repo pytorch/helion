@@ -60,6 +60,7 @@ from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SWAP_AB_BLOCK_NKS
 from ..tcgen05_constants import TCGEN05_SWAP_AB_M64_MIN_N
+from ..tcgen05_constants import TCGEN05_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_BATCH_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
@@ -368,9 +369,20 @@ def tcgen05_transposes_skinny_product(
     to fill it): 128x768x768 0.947 -> 0.987, 256x512x512 0.973 -> 0.995,
     64x4096x4096 (64 tiles) 0.976 -> 0.992, but 128x4096x4096 (128 tiles)
     0.991 -> 0.983 stays. A K-major b loads its slabs in 128-byte rows either
-    way, so only an M below the one-CTA tile's 64 rows, which the as-written
-    tile zero-fills, transposes: 32x1280x960 0.829 -> 0.925, while
-    128x768x768 (1.003 -> 0.982) and 64x4096x4096 (1.004 -> 1.006) stay.
+    way. Beyond the plain GEMM's swap range, keep the early transpose
+    only for underfilled grids with sector-aligned weight rows. For bf16
+    [49, 4096] @ [2048, 4096].T, the transpose can run a persistent
+    [64, 16, 128] on 128 CTAs (GB300: 7.11 to 6.58 us). With the weight
+    rows 4104 elements apart the same transpose costs 7.65 to 8.26 us.
+    At K=4088, with a and b row pitches (4096, 4088), keeping the
+    native order wins 1.09x. With (4088, 4096) transposing wins 1.10x.
+    At N=4800 and both pitches 4088 this rule misses a transpose win:
+    the native order takes 13.10 us in burst versus 12.48 us transposed.
+    On [49, 14648] @ [6528, 14648].T, two 32-column tiles read each
+    weight row twice. Keeping one row tile over [49, 6528] reads each
+    weight row once (residual and row statistics: 46.14 to 40.57 us).
+    The pair cost model can still transpose independently.
+
     Over whole 64-element K tiles, an N-major b of an M of one 128-row pair
     row also transposes where the transposed product runs a one-wave grid of
     128x64 CTA pairs whose operand footprint their L2 prefetch takes
@@ -463,14 +475,25 @@ def tcgen05_transposes_skinny_product(
         # product's N: its zero-filled N tile, or no tcgen05 tile)
         return False
     slabs = TCGEN05_ONE_CTA_MIN_BLOCK_M
-    if not (
+    underfilled = -(-m // slabs) * -(-n // slabs) < num_sms // 2
+    if b_k_major:
+        # Above the swap range a short M takes two 32-column tiles
+        # transposed. Compare the grid at this width, leaving narrower
+        # tiles to the tuner. Avoid a second load of straddling rows.
+        if m > TCGEN05_SWAP_AB_MAX_M and not (
+            m < slabs
+            and underfilled
+            and b_offset * dtype.itemsize % TCGEN05_L2_SECTOR_BYTES == 0
+            and b_strides[1] * dtype.itemsize % TCGEN05_L2_SECTOR_BYTES == 0
+        ):
+            return False
+    elif not (
         m < slabs
-        or (not b_k_major and -(-m // slabs) * -(-n // slabs) < num_sms // 2)
+        or underfilled
         or (
-            not b_k_major
             # (one 128-row pair row as written, whose 64-wide pairs read half
             # lines of b: the shapes measured)
-            and m <= TCGEN05_TWO_CTA_BLOCK_M // 2
+            m <= TCGEN05_TWO_CTA_BLOCK_M // 2
             and k % TCGEN05_WHOLE_K_TILE_MIN == 0
             and tcgen05_transposed_pair_prefetch_fits(
                 m,
@@ -1706,7 +1729,10 @@ def prologue_covers(
     inputs: tuple[torch.dtype, ...],
     residual: bool,
     num_sms: int,
+    both: bool = False,
     b_by_n: bool = True,
+    epilogue: bool = False,
+    by_k: bool = True,
 ) -> bool:
     """Whether the first candidates of a 16-bit dot with a transform in the loads
     of one operand, e.g. ``torch.relu(in0[tile_y, tile_r])``, reach an MMA.
@@ -1715,10 +1741,11 @@ def prologue_covers(
     transform fills whole K tiles, and tiles of 64 rows and 64 columns. A partial
     tile at the end of M or N needs one of these:
 
-    - The operand's own TMA box, for one input of the dot's dtype. A batch, or a
-      ``residual`` that the epilogue loads, rules it out. No candidate has this
-      tile yet where 64 does not divide M. The answer keeps such a transform in
-      the loop, as in ``relu(x) @ w.T, abs(x) @ v.T``, which register MMA runs.
+    - The operand's own TMA box, for one input of the dot's dtype. A batch, a
+      ``residual`` that the epilogue loads, or a transform of ``both`` operands
+      rules it out. No candidate has this tile yet where 64 does not divide M. The
+      answer keeps such a transform in the loop, as in ``relu(x) @ w.T, abs(x) @
+      v.T``, which register MMA runs.
     - Pairs of CTAs. ``x + y`` and ``x.bfloat16()`` of an fp32 x need them. The
       search mostly tries 256-row pairs where they fill a quarter of the
       device. A batch also starts from 128-row pairs (``batched_pair128_matrix``).
@@ -1726,21 +1753,27 @@ def prologue_covers(
       the transform.
 
     A dot of at most 32 rows runs transposed, over whole 64-column tiles. For
-    ``(x + y) @ w`` that needs w stored as [N, K] (``b_by_n``). ``relu(x) @ w``
-    can use the TMA box of x instead. What is left needs a narrower tile
+    ``(x + y) @ w`` that needs w stored as [N, K] (``b_by_n``), and a product
+    that is stored as it is: no ``relu(acc)`` (``epilogue``). ``relu(x) @ w``
+    can use the TMA box of x instead, and so can ``x @ (w * 0.5)`` for a w of
+    [N, K] (``by_k``). What is left needs a narrower tile
     (``narrow_prologue_tile``), or it leaves ``dot_acc = dot_acc + dot_product``
     in each thread.
     """
     size = TCGEN05_ONE_CTA_MIN_BLOCK_M
     if not supports_unfixed_prologue_k(k):
         return False
+    residual = residual or both
     converts = any(source != dtype for source in inputs)
     if m <= TCGEN05_PROLOGUE_SWAP_AB_MAX_M:
-        if left and not b_by_n and inputs not in ((), (dtype,)):
+        own_box = by_k and inputs in ((), (dtype,))
+        if epilogue and (batch is not None or not own_box):
+            return False
+        if left and not own_box and not b_by_n:
             return False
         return n % size == 0 and not residual and (batch is None or not converts)
-    # Without a residual, a tile can be as narrow as N, e.g. 32 columns.
-    columns = size if residual else min(size, next_power_of_2(n))
+    # Without a residual, a tile can be as narrow as N, from 8 columns.
+    columns = size if residual else min(size, max(8, next_power_of_2(n)))
     if m % size == 0 and n % columns == 0:
         return True
     if batch is None:

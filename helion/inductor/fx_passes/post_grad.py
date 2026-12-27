@@ -25,7 +25,10 @@ from torch._inductor.virtualized import V
 from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from ..._compiler.inductor_matmul import matmul_rates
+from ..._utils import next_power_of_2
 from .. import config
+from ..choices import PADDED_PRODUCT
+from ..choices import UNPADDED
 from ..choices import HelionChoices
 from ..choices import matmul_tile
 from ..lowering.softmax_division import ieee_division
@@ -361,6 +364,51 @@ def _keep_k_padding(
     return left, right
 
 
+def _crop_padding(
+    product: torch.fx.Node,
+    a: torch.fx.Node,
+    b: torch.fx.Node,
+    shape: tuple[int, ...],
+    inserted: list[torch.fx.Node],
+) -> tuple[torch.fx.Node, torch.fx.Node]:
+    """Read the padded copies through views of the original rows and columns."""
+    graph = product.graph
+    views = []
+    with graph.inserting_before(product):
+        for operand, dim, size in ((a, -2, shape[-2]), (b, -1, shape[-1])):
+            if operand.meta["val"].size(dim) != size:
+                # The copy of x.T would otherwise follow the strides of x:
+                #     buf0 = empty_strided_cuda((760, 232), (1, 760), ...)
+                # tcgen05 needs the contiguous rows that a product gives
+                # a pad it reads directly, (232, 1).
+                operand.meta["inductor_realize_to_strides"] = True
+                operand = graph.call_function(
+                    torch.ops.aten.slice.Tensor, (operand, dim, 0, size)
+                )
+                operand.meta[PADDED_PRODUCT] = True
+                inserted.append(operand)
+            views.append(operand)
+    return views[0], views[1]
+
+
+def _crop_keeps_k_loop(
+    a: torch.fx.Node, b: torch.fx.Node, shape: tuple[int, ...]
+) -> bool:
+    """Can the backend tile K in the cropped product, if it can in the padded one?
+
+    A dot of [104, 8] and K = 5272 runs in tiles of 64 x 8 x 64 on tcgen05.
+    One of [103, 3] would load and add one element at a time.
+    """
+    x, y = a.meta["val"], b.meta["val"]
+    # A tile is as wide as the next power of two, so 5 columns take 8.
+    columns = min(y.size(-1), next_power_of_2(shape[-1]))
+    cropped = x.narrow(-2, 0, shape[-2]), y.narrow(-1, 0, columns)
+    return (
+        HelionChoices.matmul_load_plan(*cropped).keep_k_loop
+        or not HelionChoices.matmul_load_plan(x, y).keep_k_loop
+    )
+
+
 def _prefer_output_padding(
     product: torch.fx.Node,
     left: torch.fx.Node,
@@ -399,6 +447,81 @@ def _prefer_output_padding(
     return 0 < fringe < copied
 
 
+def _drop_padded_rows(
+    product: torch.fx.Node,
+    left: torch.fx.Node,
+    right: torch.fx.Node,
+    a: torch.fx.Node,
+    b: torch.fx.Node,
+    exits: list[torch.fx.Node],
+) -> bool:
+    """Keep only the copy of w in pad(x) @ pad(w) if the rows of x can load.
+
+    For x[4, 40] @ w[40, 809], pad_mm copies both operands:
+
+        (pad(x, [0, 0, 0, 4]) @ pad(w, [0, 7]))[:-4][:, :-7]
+
+    Only the rows of w need another pitch. This product has half the rows and
+    one kernel less:
+
+        (x @ pad(w, [0, 7]))[:, :-7]
+
+    Keep the padded rows if another kernel would lose by it. Two products that
+    read pad(x) or pad(w) share its copy. Two of the same padded size can share
+    a loop, as in x @ w + y @ u. And in pad(tanh(x @ w)) @ u the first product
+    writes the padded rows that the second reads.
+    """
+    x, u, v = left.meta["val"], a.meta["val"], b.meta["val"]
+    if (
+        a is left
+        or b is right
+        or x.shape[-1] != u.shape[-1]
+        or len(a.users) != 1
+        or len(b.users) != 1
+        or any(user is not a and user.target is a.target for user in left.users)
+        or any(
+            node is not product
+            and node.target in _MATMUL_ARITY
+            and node.meta["val"].shape == product.meta["val"].shape
+            for node in product.graph.nodes
+        )
+        or not HelionChoices.direct_matmul_loads(x, v, require_k_loop=False)
+        or (
+            HelionChoices.matmul_load_plan(u, v).keep_k_loop
+            and not HelionChoices.matmul_load_plan(x, v).keep_k_loop
+        )
+        or _prefer_whole_tiles(a, b, left, b, [])
+    ):
+        return False
+    readers, seen = [*exits], {*exits}
+    while readers:
+        for user in readers.pop().users:
+            if user.target is a.target:
+                return False
+            through = pointwise(user) or _get_view_base(user) is not user
+            if through and user not in seen:
+                seen.add(user)
+                readers.append(user)
+    rows = x.shape[-2]
+    pending, crops = [product], []
+    while pending:
+        node = pending.pop()
+        if node.meta["val"].shape[-2] == rows:
+            # The slice of the rows, or one of the columns after it.
+            crops.append(node)
+            continue
+        pending.extend(node.users)
+    # pad_mm slices the rows first, and marks the slice of the columns as its
+    # result. Leave other orders alone.
+    if any(node.args[0] is not product for node in crops):
+        return False
+    product.replace_input_with(a, left)
+    for node in crops:
+        node.replace_all_uses_with(product)
+        product.graph.erase_node(node)
+    return True
+
+
 def _computed_k_tail(
     a: torch.fx.Node, left: torch.fx.Node, right: torch.fx.Node
 ) -> bool:
@@ -415,18 +538,29 @@ _MATMUL_ARITY = {
 }
 
 
+def _pad_readers(pad: torch.fx.Node) -> list[torch.fx.Node]:
+    """What reads `pad`, directly or through the rows or columns that
+    _crop_padding() keeps, as in addmm(r, pad(x)[:M], pad(w)[:, :N])."""
+    return [
+        reader
+        for user in pad.users
+        for reader in (
+            user.users if user.target is torch.ops.aten.slice.Tensor else (user,)
+        )
+    ]
+
+
 def _private_pad_layout(node: torch.fx.Node) -> tuple[object, ...] | None:
     # A returned pad, a view of it or a write through it can observe
     # separate storage. Only the functional products read these copies.
-    if not all(user.target in _MATMUL_ARITY for user in node.users):
+    if not all(user.target in _MATMUL_ARITY for user in _pad_readers(node)):
         return None
     value = node.meta["val"]
     if value.device.type != "cuda" or not all(
         isinstance(d, int) for d in (*value.shape, *value.stride())
     ):
         return None
-    layout = node.meta.get("inductor_realize_to_strides")
-    return value.dtype, value.shape, value.stride(), layout
+    return value.dtype, value.shape, value.stride()
 
 
 def _required_on_k(pad: torch.fx.Node, other: torch.fx.Node) -> bool:
@@ -444,7 +578,13 @@ def _required_on_k(pad: torch.fx.Node, other: torch.fx.Node) -> bool:
     for peer in other.users:
         if len(peer.args) < 2:
             continue
-        a, b = peer.args[-2:]
+        # _crop_padding() gives the peer views like pad(x.sin())[:M].
+        a, b = (
+            t.args[0]
+            if isinstance(t, torch.fx.Node) and t.target is torch.ops.aten.slice.Tensor
+            else t
+            for t in peer.args[-2:]
+        )
         if (
             isinstance(a, torch.fx.Node)
             and isinstance(b, torch.fx.Node)
@@ -604,22 +744,32 @@ def remove_matmul_padding(graph: torch.fx.Graph) -> bool:
             for d in (*t.shape, *t.stride())
         ):
             continue
-        # For ragged K we need actual masked loads. A computed operand
-        # can fuse into the dot instead. Its FX strides cannot prove that
-        # the producer masks the result: (s - x) * 2 may overflow even
-        # if the load of x returned zero, and inf * 0 would give NaN.
-        if _computed_k_tail(a, left, right):
-            continue
         shape = (*x.shape[:-1], y.shape[-1])
         exits = _trimmed_users(product, shape)
         if not exits:
             continue
+        crop = False
+        if bias:
+            if not isinstance(bias[0], torch.fx.Node):
+                continue
+            original = _trim_bias(bias[0], product, shape)
+            if original is None:
+                continue
+            crop = original is not bias[0]
+            bias = [original]
+        changed = [product]
+        # For ragged K we need actual masked loads. A computed operand
+        # can fuse into the dot instead. Its FX strides cannot prove that
+        # the producer masks the result: (s - x) * 2 may overflow even
+        # if the load of x returned zero, and inf * 0 would give NaN.
+        keep = _computed_k_tail(a, left, right)
         # An M-only pad of x.transpose(0, 1) can let Inductor fold
         # short batches sharing one weight into a single addmm over
         # [batch * padded_rows, n]. A returned slice would expose
         # the padded batch stride, so keep only private copies.
         if (
-            direct
+            not keep
+            and direct
             and x.ndim == 3
             and b is right
             and y.stride(0) == 0
@@ -635,36 +785,44 @@ def remove_matmul_padding(graph: torch.fx.Graph) -> bool:
                 and not any(needs_cat_storage(node) for node in exits)
             ):
                 continue
-        if bias:
-            if not isinstance(bias[0], torch.fx.Node):
-                continue
-            original = _trim_bias(bias[0], product, shape)
-            if original is None:
-                continue
-            bias = [original]
         if (
-            direct
+            not keep
+            and direct
             and (not bias or bias[0] is product.args[0])
             and _prefer_whole_tiles(a, b, left, right, exits)
         ):
             continue
-        changed = [product]
-        move_pad = not direct and x.size(-1) == a.meta["val"].size(-1)
+        move_pad = not keep and not direct and x.size(-1) == a.meta["val"].size(-1)
         if move_pad:
             if bias or not _prefer_output_padding(product, left, right, a, b, exits):
-                continue
-        elif not direct:
-            if a is left or b is right:
-                continue
-            pair = _keep_k_padding(product, left, right, a, b, changed)
+                keep, move_pad = True, False
+        elif not keep and not direct:
+            pair = None
+            if a is not left and b is not right:
+                pair = _keep_k_padding(product, left, right, a, b, changed)
             if pair is None:
-                continue
-            left, right = pair
+                keep = True
+            else:
+                left, right = pair
+        if keep and not crop:
+            if not bias and _drop_padded_rows(product, left, right, a, b, exits):
+                if updater is None:
+                    assert isinstance(graph.owning_module, torch.fx.GraphModule)
+                    updater = FakeTensorUpdater(graph.owning_module)
+                updater.incremental_update_from_nodes([product, *product.users])
+            continue
+        if keep:
+            if not _crop_keeps_k_loop(a, b, shape):
+                if product.meta.get("original_aten") is not product.target:
+                    continue
+                product.meta[PADDED_PRODUCT] = True
+            left, right = _crop_padding(product, a, b, shape, changed)
         if updater is None:
             assert isinstance(graph.owning_module, torch.fx.GraphModule)
             updater = FakeTensorUpdater(graph.owning_module)
         padded = product.meta["val"]
         product.args = (*bias, left, right)
+        product.meta[UNPADDED] = direct and not keep
         if move_pad:
             # Keep the slices and the materialization boundary between
             # the small dot and the computation on its cropped result.

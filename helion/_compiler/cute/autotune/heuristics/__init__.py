@@ -272,6 +272,7 @@ from .cute_transposed_slab_reduction import CuteTransposedSlabReductionHeuristic
 from .cute_transposed_store_seeds import CuteTransposedStoreSeedsHeuristic
 from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
 from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
+from .cute_vector_product import CuteVectorProductHeuristic
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
 
 if TYPE_CHECKING:
@@ -407,6 +408,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRaggedKGemmHeuristic,
     CuteCompanionPipelineHeuristic,
     CuteCoalescedTransposeCopyHeuristic,
+    CuteVectorProductHeuristic,
 )
 
 

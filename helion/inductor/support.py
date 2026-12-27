@@ -59,6 +59,18 @@ def python_wrapper() -> bool:
     return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
 
 
+# The products that become a sum over K for one row or column
+# (HelionChoices.sums_matmul()).
+SUMMED_MATMULS = (
+    torch.ops.aten.mm.default,
+    torch.ops.aten.mm.dtype,
+    torch.ops.aten.bmm.default,
+    torch.ops.aten.bmm.dtype,
+    torch.ops.aten.addmm.default,
+    torch.ops.aten.baddbmm.default,
+)
+
+
 def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
     """Whether `node` is one native matmul. A group can also start with a
     template: in add_kernel(x, y).relu(), where the program calls a

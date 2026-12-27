@@ -58,6 +58,7 @@ from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import HALF_DTYPES
 from ..support import MIX_ORDER_LAYOUTS
+from ..support import SUMMED_MATMULS
 from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
@@ -513,6 +514,22 @@ class HelionCSEProxy(CSEProxy):
             # the same: bf16 and fp16 values are exact in fp32 and tf32, and the
             # dot accumulates in fp32 either way.
             return kernel.as_tensor(x)
+        if (
+            kernel.upcast_loads.get(x.name) == dtype
+            and node is not None
+            and all(
+                user.target == "to_dtype"
+                and not any(reader.target == "dot" for reader in user.users)
+                for user in node.users
+            )
+        ):
+            # A value just loaded in dtype needs no rounding. A sum over K rounds
+            # both of its operands (lowering/mm.py). For an input in bf16,
+            #     tmp0 = in0[:].to(torch.float32)
+            #     tmp1 = tmp0.to(torch.bfloat16)
+            #     tmp2 = tmp1.to(torch.float32)
+            # would convert each element three times.
+            return x
         # A compute cast to bf16 must keep tmp1.to(torch.float32) for
         # arithmetic. Only a request for the narrow dtype can use tmp1.
         source = kernel.cast_sources.get(x.name)
@@ -657,6 +674,17 @@ def matmul_welford_stage(op: ComputedBuffer, features: SIMDKernelFeatures) -> bo
         MATMUL_WELFORD in origin.meta
         and shape in (origin.meta.get(SPLIT_LAYOUT), origin.meta[MATMUL_WELFORD])
         for origin in first_origins(op.get_origins())
+    )
+
+
+def sums_vector_product(features: SIMDKernelFeatures) -> bool:
+    """Whether this kernel reduces a matmul of one row or column over K
+    (HelionChoices.sums_matmul()), and not as a dot."""
+    return any(
+        origin.target in SUMMED_MATMULS
+        for node in features.scheduler_nodes()
+        if node.is_reduction() and node.node is not None and not node.is_native_matmul()
+        for origin in first_origins(node.node.get_origins())
     )
 
 
@@ -1198,7 +1226,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.swap_dot_inputs = (
                 row == self.epilogue.axis
                 if self.epilogue is not None
-                else self.transpose_shared_rhs(col)
+                else self.transpose_dot_tiles(col)
             )
             if self.swap_dot_inputs:
                 row, col = col, row
@@ -1346,8 +1374,28 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         assert len(rows_on_x) <= 1, "a kernel's dots run their rows on one axis"
         return ("x", "y") if True in rows_on_x else ("y", "x")
 
-    def transpose_shared_rhs(self, col_axis: str) -> bool:
-        """Put a common operand on the left of independent CuTe matmuls.
+    def transpose_dot_tiles(self, col_axis: str) -> bool:
+        """Choose the orientation of a CuTe matmul after fusion.
+
+        Lowering may transpose a plain a @ b for better tile coverage.
+        Multiple extra inputs can lose the TMA load of a matrix c in
+        the transposed epilogue. Keep its contiguous axis last if the
+        epilogue can stage the load for less than one transfer of c.
+        For a @ b + bias + c this emits
+
+            tmp2 = in2[tile_x].to(torch.float32)
+            tmp4 = in3[tile_y, tile_x].to(torch.float32)
+
+        With layer norm on GB300 the whole program for bf16
+        [8192, 1024] @ [1024, 1024] took 24.91 us reading c.T and
+        20.81 us reading c in burst. A single residual add can use TMA
+        in either orientation. A broadcast alone reads less than one value
+        per output. A partial row tile prevents staging c in the epilogue.
+        At 6272 rows the producer can still load c, but undoing the
+        transpose took 16.98 us vs 14.44 us with the transposed product.
+        At [16384, 1024] with K=4096, the extra grid work costs
+        more than the exposed load. Reading c.T took 91.77 us vs
+        95.39 us after restoring the original layout.
 
         For (a @ b, c @ b) this emits b.T @ a.T and b.T @ c.T, writing
         the transposed tiles into the original outputs. This also undoes
@@ -1363,10 +1411,51 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             or min(self.numels["x"], self.numels["y"]) < 64
         ):
             return False
+        if col_axis == "y":
+            nodes = self.features.scheduler_nodes()
+            dot, *epilogues = nodes
+            if (
+                is_native_matmul(dot)
+                and epilogues
+                and all(not sn.is_reduction() for sn in epilogues)
+                and isinstance(dot.node, ComputedBuffer)
+                and isinstance(dot.node.data, Reduction)
+            ):
+                inputs = OrderedSet(
+                    dep
+                    for sn in epilogues
+                    for dep in sn.read_writes.reads
+                    if isinstance(dep, MemoryDep)
+                    and all(dep.name not in node.get_buffer_names() for node in nodes)
+                )
+                if len(inputs) < 2:
+                    return False
+                from ..choices import residual_plan
+                from ..choices import staged_residual_wins
+
+                for dep in inputs:
+                    if dep.get_numel() == self.features.numel:
+                        plan = residual_plan(
+                            dot, int(self.numels["y"]), int(self.numels["x"]), dep
+                        )
+                        # Do not reverse a backend swap outside the pair
+                        # model, e.g. one chosen for skinny operands.
+                        if (
+                            plan is not None
+                            and plan.tile is not None
+                            and plan.tile.aux_epilogue
+                            and staged_residual_wins(
+                                plan,
+                                dot.node.data.src_dtype,
+                                dot.node.get_device_or_error(),
+                            )
+                        ):
+                            return True
+                return False
         plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
         shared = None
         for node in schedule:
-            if not is_native_matmul(node):
+            if not isinstance(node, SchedulerNode) or not node.is_native_matmul():
                 return False
             body = node._body
             loads = body.memory_usage[MemoryUsageType.LOAD]
@@ -3125,12 +3214,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         size is used; else the dim of a factory beside `tile`, hl.zeros([tile_x,
         300]).size(1), which the rdim shares but Helion cannot roll. A mix-order
         kernel defines rdim outside its loop over tile_x, where an rdim of an
-        operand has no tile_x to read it at."""
+        operand has no tile_x to read it at.
+
+        The sum of a vector product over the rows of w[K, N] rolls at any K:
+            rdim = in0[:].size(0)
+            tmp1 = in1[:, tile_x].to(torch.float32)
+        Only in a loop over K does CuTe load tile_x in packets. Without one, 32
+        products of [1, 1024] and [1024, 1024] take 45.6 us on GB300."""
         if not self.uses_rdim:
             return
         # One run in a kernel whose runs are a tile (rdim_runs()).
         extent = self.extents["r0_"]
-        rolled = extent > UNROLLED_RDIM_MAX
+        rolled = extent > UNROLLED_RDIM_MAX or sums_vector_product(self.features)
         # An rdim of under 16 that is no power of two has no factory dim
         # (factory_names_rdim()): only an input's full rdim names it.
         short = not factory_names_rdim(int(extent))
