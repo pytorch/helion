@@ -48,10 +48,14 @@ tile's padding; the quantity is one of the argument's terms when both
 accesses run under the bound (``pair_ranges``), its value's parts
 otherwise, and two quantities forced equal force their values' parts
 equal in turn.  An index in which only the variable of a loop or a
-remainder may be negative stays one quantity as well, but has no range.  A
-conjunct bounding the index by a uniform value instead (the end a kernel
-argument: a dynamic shape's size, a segment's end every thread loads
-alike) makes that value a radix of the argument: the terms
+remainder may be negative stays one quantity as well, but has no range.
+Beside another term a bound tells little (``base + lane`` of a vector whose
+first element alone is under the mask is one value for two bases), while
+the radices of the parts may tell the threads apart, so terms that are plain
+sums are compared as such too (``_plain_sum``).  A conjunct bounding the
+index by a uniform value instead (the end a kernel argument: a dynamic
+shape's size, a segment's end every thread loads alike) makes that value a
+radix of the argument: the terms
 it multiplies and the bounded index's difference between the two
 accesses are zero separately (``K * row + column`` with ``column < K``
 equal on both sides forces the rows equal and the columns equal, whatever
@@ -119,7 +123,7 @@ _Equation = tuple[sympy.Expr, sympy.Expr, int]
 # ``math.inf`` for a quantity that may be negative, of which it tells nothing.
 Bound = int | float | sympy.Symbol
 _UNIFORM_PREFIX = "_helion_uniform_"
-_INTEGER_CAST = re.compile(r"^(cutlass\.)?(Int|Uint)(8|16|32|64)$")
+_INTEGER_CAST = re.compile(r"^(?:cutlass\.)?(?:Int|Uint)(8|16|32|64)$")
 _THREAD_INDEX = "cute.arch.thread_idx"
 # Calls whose value is the same on every thread of the CTA and in every
 # iteration: a shape query of a tensor, the CTA's own coordinates.
@@ -310,6 +314,14 @@ def _tighter(first: Bound, second: Bound) -> Bound:
     return first if isinstance(second, sympy.Symbol) else min(first, second)
 
 
+def _sum_of_parts(term: sympy.Expr) -> sympy.Expr:
+    """``term`` with every bounded index in it as the sum of its parts."""
+    return cast(
+        "sympy.Expr",
+        term.replace(lambda node: node.func is _BOUNDED, lambda node: node.args[0]),
+    )
+
+
 def whole_quantities(bounds: Mapping[sympy.Expr, Bound]) -> frozenset[sympy.Expr]:
     """The quantities among ``bounds`` a term keeps whole (``AddressMaps.translate``).
 
@@ -428,14 +440,16 @@ class _Variable:
 
     ``value`` is ``start + step * iteration``, or the symbol of the iteration alone for
     a variable that is an unknown itself.  ``count`` is the number of iterations, None
-    where it is unknown.  ``signed`` tells whether the variable may be negative, and
-    ``grows`` whether it is larger in each iteration than in the one before.
+    where it is unknown.  ``signed`` tells whether the variable may be negative,
+    ``grows`` whether it is larger in each iteration than in the one before, and
+    ``plain`` whether the loop's header has literals alone (``_is_literal``).
     """
 
     value: sympy.Expr
     count: int | None
     signed: bool
     grows: bool = True
+    plain: bool = True
 
     def either(self, other: _Variable, symbol: sympy.Symbol) -> _Variable:
         """What holds for both variables, ``symbol`` being their iteration."""
@@ -445,7 +459,11 @@ class _Variable:
             if self.count is not None and other.count is not None:
                 count = max(self.count, other.count)
         return _Variable(
-            value, count, self.signed or other.signed, self.grows and other.grows
+            value,
+            count,
+            self.signed or other.signed,
+            self.grows and other.grows,
+            self.plain and other.plain,
         )
 
 
@@ -510,6 +528,10 @@ class AddressMaps:
         # (``_unknown``), by the node standing for them.
         self.unknowns: set[sympy.Symbol] = set()
         self._unknowns_by_node: dict[int, sympy.Symbol] = {}
+        # The terms with a part that the model may take for another value than it
+        # has (``_plain_sum``), and whether the translation at hand has met one.
+        self._approximate: set[sympy.Expr] = set()
+        self._approximates = False
         self.locals: dict[int, _Local] = {}
         # A statement's surroundings: no definitions of its own, every name
         # as the definitions reaching the body left it (``nest``); the
@@ -720,7 +742,28 @@ class AddressMaps:
         if stop is not None and stop.is_Integer:
             count = max(-((int(start) - int(stop)) // int(step)), 0)
         value = sympy.Add(start, sympy.Mul(step, symbol))
-        return _Variable(value, count, int(start) < 0)
+        plain = isinstance(loop.iter, ast.Call) and all(
+            map(self._is_literal, loop.iter.args)
+        )
+        return _Variable(value, count, int(start) < 0, plain=plain)
+
+    def _is_literal(self, node: ast.expr) -> bool:
+        """Whether ``node`` is a number in [0, 2**31) as it stands: a literal or a
+        block-size constant, in casts to 32 or 64 bits or not.  What arithmetic makes
+        of such numbers may have wrapped."""
+        while (
+            isinstance(node, ast.Call)
+            and len(node.args) == 1
+            and (cast_to := _INTEGER_CAST.match(ast.unparse(node.func)))
+            and int(cast_to[1]) >= 32
+        ):
+            (node,) = node.args
+        number: object = None
+        if isinstance(node, ast.Name):
+            number = self.constants.get(self.renames.get(node.id, node.id))
+        elif isinstance(node, ast.Constant):
+            number = node.value
+        return isinstance(number, (int, sympy.Integer)) and 0 <= int(number) < 2**31
 
     def _loop_arguments(
         self, loop: ast.For, local: _Local
@@ -781,7 +824,11 @@ class AddressMaps:
         )
         key = (id(local), id(node), bounded)
         if key not in self._translations:
-            self._translations[key] = self._translate(node, local, frozenset(), bounded)
+            self._approximates = False
+            value = self._translate(node, local, frozenset(), bounded)
+            if self._approximates and value is not None:
+                self._approximate.add(value)
+            self._translations[key] = value
         return self._translations[key]
 
     def _translate(
@@ -901,6 +948,9 @@ class AddressMaps:
             return sympy.Add(left, sympy.Mul(-1, right))
         if isinstance(op, ast.Mult):
             return sympy.Mul(left, right)
+        # Of a number that wrapped, a quotient or a remainder is another one, also where
+        # the model has a plain sum for it.
+        self._approximates = True
         if isinstance(op, ast.FloorDiv):
             return _divided(ast.FloorDiv, left, right)
         if isinstance(op, ast.Mod):
@@ -925,7 +975,10 @@ class AddressMaps:
         function = ast.unparse(node.func)
         if node.keywords:
             return None
-        if (_INTEGER_CAST.match(function) or function == "int") and len(node.args) == 1:
+        cast_to = _INTEGER_CAST.match(function)
+        if (cast_to or function == "int") and len(node.args) == 1:
+            if cast_to and int(cast_to[1]) < 32:
+                self._approximates = True
             return self._translate(node.args[0], local, active, bounded)
         if function in _OPERATORS:
             op = _OPERATORS[function]()
@@ -943,6 +996,7 @@ class AddressMaps:
                 left, right = operands
                 assert left is not None and right is not None
                 if function == "_cute_python_mod":
+                    self._approximates = True
                     return _divided(ast.Mod, left, right)
                 return self._arithmetic(op, left, right)
             return None
@@ -963,7 +1017,9 @@ class AddressMaps:
         # An address has a loop's variable as the loop leaves it, whatever other
         # statement assigns it (none does in a kernel).  As any number it could lose a
         # barrier to the approximations of the proof (KNOWN_GAPS.md,
-        # cute-barrier-proof-takes-operations-approximately).
+        # cute-barrier-proof-takes-operations-approximately), of which this is one.
+        if name in self._reassigned:
+            self._approximates = True
         variable = self._variables.get(loop_symbol(name))
         if variable is not None:
             return variable.value
@@ -975,7 +1031,7 @@ class AddressMaps:
         if name in self.loaded:
             # A loaded value: an unknown, unless every thread and lane loads
             # the same element before the body runs.
-            return uniform_symbol(name) if self.uniform_load(name) else None
+            return self._argument(name) if self.uniform_load(name) else None
         if name in local.definitions:
             definition, scope = local.definitions[name], local
         elif name in self.nest:
@@ -986,10 +1042,16 @@ class AddressMaps:
         elif name in self.constants:
             return self.constants[name]
         else:
-            return uniform_symbol(name)
+            return self._argument(name)
         if definition is None:
             return None
         return self._translate(definition, scope, active | {name}, bounded)
+
+    def _argument(self, name: str) -> sympy.Symbol:
+        """The uniform value of ``name``.  No name carries a type here: it may be a
+        float, of which a cast truncates a sum once and not each term."""
+        self._approximates = True
+        return uniform_symbol(name)
 
     def uniform_load(self, name: str) -> bool:
         """Whether ``name`` is defined around the body by a load every thread and lane reads alike.
@@ -1062,12 +1124,18 @@ class AddressMaps:
         if term is None:
             return None
         symbol = loop_symbol(variable)
-        if symbol in self.ranges:
-            return sympy.Add(term, symbol)
-        name = self.renames.get(variable, variable)
-        if uniform_symbol(name) in self.iteration_values:
-            return sympy.Add(term, uniform_symbol(name))
-        return None
+        if symbol not in self.ranges:
+            symbol = uniform_symbol(self.renames.get(variable, variable))
+            if symbol not in self.iteration_values:
+                return None
+        return self.moved(term, symbol)
+
+    def moved(self, term: sympy.Expr, by: sympy.Symbol) -> sympy.Expr:
+        """``term + by``, as approximate as ``term`` (``_plain_sum``)."""
+        result = sympy.Add(term, by)
+        if term in self._approximate:
+            self._approximate.add(result)
+        return result
 
     # -- bounds ----------------------------------------------------------------
 
@@ -1229,9 +1297,9 @@ class AddressMaps:
         if bound < 1:
             return {}
         if signed:
-            # Not left to the parts either: the model takes some of them for what they
-            # are on most addresses only (KNOWN_GAPS.md,
-            # cute-barrier-proof-takes-operations-approximately).
+            # Its parts count where they are a plain sum alone (``_plain_sum``): the
+            # model takes others for what they are on most addresses only
+            # (KNOWN_GAPS.md, cute-barrier-proof-takes-operations-approximately).
             return {_bounded(modulo): math.inf}
         out: dict[sympy.Expr, Bound] = {_bounded(left): bound}
         # Only tighten individual thread bounds when EVERY expanded term is
@@ -1316,6 +1384,8 @@ class AddressMaps:
             tuple(sorted(ranges.items(), key=str)),
             differing,
             exact,
+            # The translation of another access may find the same term approximate.
+            frozenset(self._approximate.intersection((*first, *second))),
         )
         if key not in self._proofs:
             self._proofs[key] = self._prove(first, second, ranges, differing, exact)
@@ -1382,17 +1452,9 @@ class AddressMaps:
             }
         )
 
-        def whole(term: sympy.Expr) -> sympy.Expr:
-            return cast(
-                "sympy.Expr",
-                term.replace(
-                    lambda node: node.func is _BOUNDED, lambda node: node.args[0]
-                ),
-            )
-
         def apart(a: sympy.Expr, b: sympy.Expr) -> bool:
-            mine = whole(a).xreplace(self.iteration_values)
-            theirs = whole(b).xreplace(values).xreplace(substitution)
+            mine = _sum_of_parts(a).xreplace(self.iteration_values)
+            theirs = _sum_of_parts(b).xreplace(values).xreplace(substitution)
             difference = sympy.expand(sympy.Add(theirs, sympy.Mul(-1, mine)))
             terms = difference.as_coefficients_dict()
             if not all(
@@ -1418,6 +1480,45 @@ class AddressMaps:
             a is not None and b is not None and apart(a, b)
             for a, b in zip(first, second, strict=True)
         )
+
+    def _plain_sum(
+        self,
+        term: sympy.Expr,
+        modelled: Mapping[sympy.Symbol, sympy.Expr],
+        differing: frozenset[sympy.Symbol],
+    ) -> sympy.Expr | None:
+        """``term`` as a sum of thread coordinates and iterations of known ranges, of
+        uniform values that both accesses share and of a constant, with every bounded
+        index as the sum of its parts.
+
+        None for any other term.  The model takes some parts for what they are on most
+        addresses only (``_approximate``): a cast to 8 or 16 bits, a quotient, a
+        remainder, a sum with a name that may be a float (KNOWN_GAPS.md,
+        cute-barrier-proof-takes-operations-approximately).  Where a bound holds an
+        index that has little effect, but the parts have no bound.  A cast of an integer
+        to 32 or 64 bits moves it by multiples of 2**32.  So it does not matter to two
+        sums whose parts, without the uniform values, stay in 32 bits."""
+        if term in self._approximate:
+            return None
+        parts = sympy.expand(_sum_of_parts(term).xreplace(modelled))
+        low = high = 0
+        for part, coefficient in parts.as_coefficients_dict().items():
+            if not coefficient.is_Integer:
+                return None
+            if part == 1:
+                low, high = low + int(coefficient), high + int(coefficient)
+                continue
+            extent, loop = self.ranges.get(part), self._variables.get(part)
+            if extent is not None and (loop is None or loop.plain):
+                reach = int(coefficient) * (extent - 1)
+                low, high = low + min(reach, 0), high + max(reach, 0)
+            elif not (
+                isinstance(part, sympy.Symbol)
+                and part.name.startswith(_UNIFORM_PREFIX)
+                and part not in differing
+            ):
+                return None
+        return parts if low >= -(2**31) and high < 2**31 else None
 
     def _prove(
         self,
@@ -1490,6 +1591,23 @@ class AddressMaps:
         ]
         known = set(equations)
         proven: set[sympy.Symbol] = set()
+        # The same equations with each bounded index as its parts, in which their
+        # radices (a vector's lane, the threads, the lanes, the chunk) count.
+        unbounded = self.pair_ranges({}, {})
+        for a, b in zip(first, second, strict=True):
+            if a is None or b is None or not (a.has(_BOUNDED) or b.has(_BOUNDED)):
+                continue
+            mine = self._plain_sum(a, modelled, differing)
+            theirs = self._plain_sum(b, modelled, differing)
+            if mine is None or theirs is None:
+                continue
+            outcome = self._forced_equal(
+                mine, theirs, substitution, unbounded, variables, 0
+            )
+            if outcome is not None:
+                proven |= outcome[0]
+            elif exact:
+                return frozenset(variables)
         while equations:
             a, b, modulus = equations.pop()
             derived: list[_Equation] = []

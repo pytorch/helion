@@ -175,8 +175,6 @@ import operator
 from typing import TYPE_CHECKING
 from typing import cast
 
-import sympy
-
 from .... import exc
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
@@ -225,6 +223,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
+
+    import sympy
 
     from ..address_maps import Bound
 
@@ -1185,7 +1185,7 @@ def add_thread_barriers(
                 term = access[position] if position < len(access) else None
                 if term is None:
                     return False
-                access[position] = sympy.Add(term, symbol)
+                access[position] = maps.moved(term, symbol)
         equal = forced_equal(
             mine,
             theirs,
