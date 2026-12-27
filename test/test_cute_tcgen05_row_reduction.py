@@ -127,14 +127,14 @@ def test_row_statistics_are_three_sinks() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _column_mins(x: torch.Tensor, w: torch.Tensor, part: torch.Tensor) -> None:
+def _column_products(x: torch.Tensor, w: torch.Tensor, part: torch.Tensor) -> None:
     m, k = x.size()
     _, n = w.size()
     for tile_m, tile_n in hl.tile([m, n]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
-        part[tile_m.id, tile_n] = torch.amin(acc, 0)
+        part[tile_m.id, tile_n] = torch.prod(acc, 0)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -222,8 +222,8 @@ def _not_sink_cases() -> dict[str, tuple[object, tuple[torch.Tensor, ...]]]:
             _sum_beside_residual,
             (x, w, res, res[:, :8]),
         ),
-        # ``amin`` is not among the lowered reduction ops.
-        "column_mins": (_column_mins, (x, w, torch.empty(16, 512))),
+        # ``prod`` is not among the lowered reduction ops.
+        "column_products": (_column_products, (x, w, torch.empty(16, 512))),
         # The sum has a second user besides its store.
         "stored_twice": (_sum_stored_twice, (x, w, parts, torch.empty_like(parts))),
         # The store's column is not the N tile's index.
@@ -307,6 +307,66 @@ def test_sinks_alone_store_no_tile(size: int) -> None:
     assert "tcgen05_tma_store_atom" not in code
     assert "consumer_wait" in walk and "consumer_release" in walk
     assert f"({size} + _BLOCK_SIZE_0 - 1) // _BLOCK_SIZE_0" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_minima(
+    x: torch.Tensor, w: torch.Tensor, rounded: torch.Tensor, walked: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        v = acc.to(x.dtype)
+        out[tile_m, tile_n] = v
+        rounded[tile_m, tile_n.id] = torch.amin(v.to(torch.float32), 1)
+        walked[tile_m, tile_n.id] = torch.amin(acc, 1)
+    return out
+
+
+@pytest.mark.parametrize("ownership", sorted(_OWNERSHIP))
+def test_minima_mirror_maxima(ownership: str) -> None:
+    """The minima of the rounded and of the unrounded rows are sinks. Columns
+    past N read inf, and a NaN wins every combine."""
+    (m, _n, k), block_n, overrides = _OWNERSHIP[ownership]
+    x, w = matmul_args(m, 1000, k, device=CPU_DEVICE)
+    parts = [torch.empty(m, -(-1000 // block_n)) for _ in range(2)]
+    bound = _row_minima._bind_isolated((x, w, *parts))
+    with bound.env, bound.host_function:
+        sinks = tcgen05_row_reduction_sinks(
+            bound.host_function.device_ir.graphs, _matmul(bound)
+        )
+    assert [(s.reduction_type, s.identity) for s in sinks] == [("min", math.inf)] * 2
+    code = _code(bound, **overrides)
+    assert "cute.ReductionOp.MIN, float('inf')" in code
+    assert "float('-inf')" not in code
+    assert "fmax" not in code
+    combines = re.findall(r"cute\.where\((\w+) != \1, \1, cute\.where\(\1 < ", code)
+    assert combines or "cute.arch.fmin(" in code
+    assert code.count("cute.arch.fmin(") == code.count(", nan=True)")
+
+
+@pytest.mark.parametrize("block,stages", ((128, 14), (256, 7)))
+def test_sinks_alone_leave_the_output_ring_to_the_operands(
+    block: int, stages: int
+) -> None:
+    """Row sums alone keep no output tile in shared memory. The A and B
+    stages can fill what a stored tile's ring would take: a pair that also
+    stores bf16 tiles of 128x128 holds 13 of them, and 6 for 256x256."""
+    bound = mm_rowsum._bind_isolated(matmul_args(1024, 1024, 512, device=CPU_DEVICE))
+    config: dict[str, object] = {
+        "block_sizes": [block, block, 64],
+        "pid_type": "persistent_blocked",
+        "tcgen05_cta_group": "two",
+        "tcgen05_cluster_m": 2,
+    }
+    code = _code(bound, **config, tcgen05_ab_stages=stages)
+    assert f"({block}, {block}, 64), cutlass.BFloat16, {stages})" in code
+    with pytest.raises(exc.InvalidConfig, match=f"maximum AB stages: {stages}"):
+        _code(bound, **config, tcgen05_ab_stages=stages + 1)
 
 
 @pytest.mark.parametrize("n", (1024, 1000), ids=("whole_n", "n_edge"))
@@ -1380,7 +1440,7 @@ def test_row_reduction_aux_rider_repairs_direct_store_mode() -> None:
     assert "tcgen05_red_" in code
 
 
-@pytest.mark.parametrize("kind", ("sum", "max", "relu"))
+@pytest.mark.parametrize("kind", ("sum", "max", "min", "relu"))
 def test_xy_partials_share_mask_only_when_both_stores_lower(kind: str) -> None:
     args = (
         torch.empty((3, 144, 80), dtype=torch.bfloat16),

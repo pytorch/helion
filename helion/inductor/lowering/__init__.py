@@ -17,6 +17,8 @@ from torch._inductor import lowering as inductor_lowering
 from ..fx_passes.explicit_casts import FOREACH_MAP
 from ..fx_passes.explicit_casts import lowering_of_explicit_cast
 from ..fx_passes.explicit_casts import lowering_of_foreach_map
+from ..fx_passes.row_gather import CLONE
+from ..fx_passes.row_gather import lowering_of_stored_index
 from .complex_outputs import CONVERT
 from .complex_outputs import lowering_of_complex_conversion
 from .division_modes import DIV_MODES
@@ -34,6 +36,8 @@ from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
 from .strided_inputs import AS_STRIDED
 from .strided_inputs import lowering_of_as_strided
+from .topk import TOPK
+from .topk import lower_topk
 from .transposed_pads import PAD
 from .transposed_pads import lowering_of_pads
 
@@ -42,7 +46,8 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS, of aten.constant_pad_nd, of
+    reduction of REDUCTIONS, of aten.topk (including its decomposition),
+    of aten.constant_pad_nd, of
     prims.convert_element_type, of foreach_map, of prepare_softmax_online, of
     as_strided and as_strided_copy and of aten.div (Tensor, Tensor_mode,
     Scalar_mode) once. Registering again
@@ -54,9 +59,12 @@ def register_lowerings() -> None:
     it; a downcast that the program asks for rounds, also in the body of a
     foreach_map; a division by an online softmax's sum multiplies by its
     reciprocal. Float floor division takes out the remainder first and
-    truncating tensor division rounds the quotient before truncation."""
+    truncating tensor division rounds the quotient before truncation. The
+    aten.clone of a computed row index is stored."""
     for op, wrap in [
         (SCATTER_ADD, lowering_of_max_pool_gradient),
+        (CLONE, lowering_of_stored_index),
+        (TOPK, lower_topk),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lambda replaced: lowering_of_padded_softmax(lowering_of_pads(replaced))),
         (

@@ -117,6 +117,30 @@ def tcgen05_min_n(dtype: torch.dtype, *, tf32: bool = False) -> int:
     return 16 if dtype == torch.float8_e4m3fn else (32 if tf32 else 8)
 
 
+def _pow2_floor_at_least(value: int, minimum: int) -> int:
+    return 1 << (max(minimum, value).bit_length() - 1)
+
+
+def _tall_rows(m: int, num_sms: int) -> bool:
+    return -(-m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK) >= num_sms > 0
+
+
+def _odd_bulk_rows(n: int, dtype: torch.dtype) -> bool:
+    return (
+        min(TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS) // 2
+        < n
+        < max(TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS)
+        and n * dtype.itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES != 0
+    )
+
+
+def tcgen05_partial_columns(m: int, n: int, dtype: torch.dtype, num_sms: int) -> int:
+    """Widest one-CTA tile searched below the smallest pair width."""
+    if _tall_rows(m, num_sms) and _odd_bulk_rows(n, dtype):
+        return carrier_n(n)
+    return _pow2_floor_at_least(n, tcgen05_min_n(dtype))
+
+
 def tcgen05_n_cover(n: int, dtype: torch.dtype) -> int:
     """Width of one power-of-two N tile covering a narrow operand."""
     return max(tcgen05_min_n(dtype), 1 << (n - 1).bit_length())
@@ -1993,13 +2017,10 @@ def _plan_cute_tcgen05_search_candidate(
     if not tcgen05_supports_input_dtype(support, lhs.dtype):
         return reject()
 
-    def pow2_floor_at_least(value: int, minimum: int) -> int:
-        return 1 << (max(minimum, value).bit_length() - 1)
-
     max_tcgen05_n = (
         256
         if static_n is None
-        else min(256, pow2_floor_at_least(static_n, min_tcgen05_n))
+        else min(256, _pow2_floor_at_least(static_n, min_tcgen05_n))
     )
     if batched_unit_n:
         assert batched_unit_n_bn is not None
@@ -2027,9 +2048,7 @@ def _plan_cute_tcgen05_search_candidate(
         and lhs.dtype in (torch.bfloat16, torch.float16)
         and not has_leading_passthrough
         and not contraction_under_device_if
-        and -(-static_m // TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK)
-        >= _cuda_num_sms_or_zero(lhs.device)
-        > 0
+        and _tall_rows(static_m, _cuda_num_sms_or_zero(lhs.device))
     )
     narrow_n = cast("int", static_n) if tall_narrow_base else 0
     narrow_tma_aligned = (
@@ -2055,13 +2074,7 @@ def _plan_cute_tcgen05_search_candidate(
     # runs 8.19 us vs cuBLAS 37.2; on bf16 44800x36x2304, one 64-wide N tile
     # avoids re-reading A twice and cuts the kernel from 53.8 us to 34.2 us
     # on GB300).
-    tall_narrow_odd_rows = (
-        tall_narrow_base
-        and min(TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS) // 2
-        < narrow_n
-        < max(TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS)
-        and not narrow_tma_aligned
-    )
+    tall_narrow_odd_rows = tall_narrow_base and _odd_bulk_rows(narrow_n, lhs.dtype)
     if tall_narrow_odd_rows:
         max_tcgen05_n = carrier_n(narrow_n)
     if tall_narrow_tma_rows:
@@ -2087,7 +2100,7 @@ def _plan_cute_tcgen05_search_candidate(
     max_search_m = (
         max_tcgen05_m
         if static_m is None
-        else min(max_tcgen05_m, pow2_floor_at_least(static_m, 64))
+        else min(max_tcgen05_m, _pow2_floor_at_least(static_m, 64))
     )
     # block_m=512 (tcgen05 M-paired tiles): two 256-row CtaGroup.TWO UMMA
     # subtiles share each K stage's B buffer, halving B's SMEM/L2/DRAM
@@ -2178,7 +2191,7 @@ def _plan_cute_tcgen05_search_candidate(
         )
     )
     max_search_k = (
-        128 if static_k is None else min(128, pow2_floor_at_least(static_k, mma_k))
+        128 if static_k is None else min(128, _pow2_floor_at_least(static_k, mma_k))
     )
     min_search_m = 128 if max_tcgen05_m >= 256 else 64
     if (
@@ -2632,6 +2645,7 @@ def enable_cute_tcgen05_search(
     dual_b_interleaved_only: bool = False,
     has_col_reduction_sink: bool = False,
     fixed_n_width: int | None = None,
+    staged_lane_selection: bool = False,
     prologue_side: str | None = None,
     prologue_fixed_k: bool = False,
     prologue_fixed_bk: int = 64,
@@ -2814,20 +2828,27 @@ def enable_cute_tcgen05_search(
             max_search_k = min(max_search_k, 128)
     if dual_b_count > 1:
         max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
-        if (
-            static_m is not None
-            and static_m < 128
-            and static_k is not None
-            and static_k >= 128
-            and _n_block_admits(env, lhs.shape[-2], 128)
-        ):
-            # Dual-B decode/small-M kernels (M < 128) run bm=128 CtaGroup.TWO
-            # (64 rows per CTA, 1 B TMA per CTA), matching QuACK/qk 128x{64,128}c2x1.
-            max_search_m = max(max_search_m, 128)
-            with contextlib.suppress(KeyError):
-                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
-                m_block_spec.allow_overshoot(128)
-                m_block_spec.pads_unit_extent = True
+    if (
+        static_m is not None
+        and static_m < TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and (
+            (
+                spec.tcgen05.staged_epilogue
+                and not staged_lane_selection
+                and fixed_n_width is None
+            )
+            or spec.tcgen05.staged_thread_rows
+            or (dual_b_count > 1 and static_k is not None and static_k >= 128)
+        )
+        and _n_block_admits(env, lhs.shape[-2], TCGEN05_ONE_CTA_MAX_BLOCK_M)
+    ):
+        # Dual-B decode uses 128 rows across a CTA pair. Subgroups and
+        # staged tile stores still need a whole row in each thread.
+        max_search_m = max(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        with contextlib.suppress(KeyError):
+            m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+            m_block_spec.allow_overshoot(TCGEN05_ONE_CTA_MAX_BLOCK_M)
+            m_block_spec.pads_unit_extent = True
     if static_m is not None and static_m < plan.min_search_m:
         # The frontend left the M search ceiling at the extent; the tcgen05
         # tile needs ``min_search_m`` rows (TMA zero-fills the rows past M
@@ -3509,10 +3530,12 @@ def enable_cute_tcgen05_search(
             surface.cap_m_search(
                 spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size
             )
-            # Staged epilogues cannot fold a single CTA's 64-row tile: its
-            # lanes hold two rows each. Keep it out of defaults and search
-            # without silently resizing an explicit block_sizes=[64, ...].
-            if spec.tcgen05.staged_epilogue and max_size >= TCGEN05_ONE_CTA_MAX_BLOCK_M:
+            # Only selection stores can merge two half rows here.
+            if (
+                spec.tcgen05.staged_epilogue
+                and not staged_lane_selection
+                and max_size >= TCGEN05_ONE_CTA_MAX_BLOCK_M
+            ):
                 with contextlib.suppress(KeyError):
                     block_spec = spec.block_sizes.block_id_lookup(block_idx)
                     block_spec.autotuner_min = max(

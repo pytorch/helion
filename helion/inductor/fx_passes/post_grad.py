@@ -12,19 +12,22 @@ from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.fx_passes.reinplace import _get_view_base
 from torch._inductor.pattern_matcher import compute_mutation_region_ids
+from torch._inductor.pattern_matcher import get_mutation_region_id
 from torch._inductor.pattern_matcher import same_mutation_regions
+from torch._inductor.pattern_matcher import stable_topological_sort
 from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from .. import config
 from ..lowering.softmax_division import ieee_division
-from ..support import ONLINE_SOFTMAX
 from ..support import emulate_half_erf
 from ..support import native_matmul_enabled
 from ..support import reduced_precision_reductions
 from .cat_reductions import pointwise
 from .cat_reductions import split_cat_reductions
 from .explicit_casts import restore_conversions
+from .online_softmax import normalize_online_inputs
 from .online_softmax import online_softmax_patterns
+from .row_gather import reduce_row_gather
 
 
 class HelionPostGradPrePass(CustomGraphPass):
@@ -174,69 +177,98 @@ def reuse_extrema(graph: torch.fx.Graph) -> bool:
             else None
         )
 
-    seen = {}
-    changed = False
-    for n in list(graph.nodes):
+    maxima = {}
+    for n in graph.find_nodes(op="call_function", target=aten.amax.default):
         if n.kwargs or len(n.args) not in (2, 3):
             continue
-        t, axes = n.args[:2]
+        x = source(n.args[0], n)
+        axes = n.args[1]
+        if (
+            x is None
+            or not x.meta["val"].ndim
+            or not isinstance(axes, (tuple, list))
+            or len(axes) != 1
+            or not isinstance(axes[0], int)
+        ):
+            continue
+        dim = axes[0] % x.meta["val"].ndim
         keep = len(n.args) == 3 and n.args[2]
-        if n.target == aten.amax.default:
-            x = source(t, n)
-            if (
-                x is None
-                or not x.meta["val"].ndim
-                or not isinstance(axes, (tuple, list))
-                or len(axes) != 1
-                or not isinstance(axes[0], int)
-            ):
+        maxima[x, dim, keep, get_mutation_region_id(graph, n)] = n
+
+    changed = False
+    for n in graph.find_nodes(op="call_function", target=aten.any.dim):
+        if n.kwargs or len(n.args) not in (2, 3):
+            continue
+        t, axis = n.args[:2]
+        if not isinstance(t, node) or not isinstance(axis, int):
+            continue
+        compare = t
+        if t.target in (aten.logical_not.default, aten.bitwise_not.default):
+            compare = t.args[0]
+            if not isinstance(compare, node) or compare.target != aten.eq.Scalar:
                 continue
-            dim = axes[0] % x.meta["val"].ndim
-            seen[x, dim, keep] = n
-        elif n.target == aten.any.dim and isinstance(t, node):
-            compare = t
-            if t.target == aten.logical_not.default:
-                compare = t.args[0]
-                if not isinstance(compare, node) or compare.target != aten.eq.Scalar:
-                    continue
-            elif t.target != aten.ne.Scalar:
-                continue
-            if (
-                len(compare.args) != 2
-                or compare.args[1] != -torch.inf
-                or not isinstance(axes, int)
-                or not same_mutation_regions(compare, n)
-            ):
-                continue
-            x = source(compare.args[0], n)
-            if x is None or not x.meta["val"].ndim:
-                continue
-            prev = seen.get((x, axes % x.meta["val"].ndim, keep))
-            if prev is None or not same_mutation_regions(prev, n):
-                continue
-            # A finite FP32 maximum such as -(2**128 - 2**119) can store
-            # as BF16 -inf. For y.float().amax(1) and y.ne(-inf).any(1),
-            # emit peak.to(torch.bfloat16).to(torch.float32) != -inf.
-            # Rounding is monotone, so one cast per row suffices. A test
-            # of y.float() itself still compares the FP32 value.
-            if (
-                prev.meta["val"].dtype == torch.float32
-                and compare.all_input_nodes[0].meta["val"].dtype == torch.bfloat16
-            ):
-                with graph.inserting_before(n):
-                    rounded = graph.call_function(
-                        aten._to_copy.default, (prev,), {"dtype": torch.bfloat16}
-                    )
-                rounded.meta["val"] = prev.meta["val"].to(torch.bfloat16)
-                prev = rounded
-            n.target = aten.ne.Scalar
-            n.args = (prev, -torch.inf)
-            changed = True
-            if not t.users:
-                graph.erase_node(t)
-                if compare is not t and not compare.users:
-                    graph.erase_node(compare)
+        elif t.target != aten.ne.Scalar:
+            continue
+        if (
+            len(compare.args) != 2
+            or compare.args[1] != -torch.inf
+            or not same_mutation_regions(compare, n)
+        ):
+            continue
+        x = source(compare.args[0], n)
+        if x is None or not x.meta["val"].ndim:
+            continue
+        keep = len(n.args) == 3 and n.args[2]
+        dim = axis % x.meta["val"].ndim
+        maximum = maxima.get((x, dim, keep, get_mutation_region_id(graph, n)))
+        if maximum is None:
+            continue
+        # A finite FP32 maximum such as -(2**128 - 2**119) can store
+        # as BF16 -inf. For y.float().amax(1) and y.ne(-inf).any(1),
+        # emit peak.to(torch.bfloat16).to(torch.float32) != -inf.
+        # Rounding is monotone, so one cast per row suffices. A test
+        # of y.float() itself still compares the FP32 value.
+        if (
+            maximum.meta["val"].dtype == torch.float32
+            and compare.all_input_nodes[0].meta["val"].dtype == torch.bfloat16
+        ):
+            with graph.inserting_before(n):
+                rounded = graph.call_function(
+                    aten._to_copy.default, (maximum,), {"dtype": torch.bfloat16}
+                )
+            rounded.meta["val"] = maximum.meta["val"].to(torch.bfloat16)
+            maximum = rounded
+        n.target = aten.ne.Scalar
+        n.args = (maximum, -torch.inf)
+        changed = True
+        if not t.users:
+            graph.erase_node(t)
+            if compare is not t and not compare.users:
+                graph.erase_node(compare)
+    if changed:
+        # The predicate and its users can precede the maximum in FX order.
+        stable_topological_sort(graph)
     return changed
+
+
+def run_asserts_eagerly(graph: torch.fx.Graph) -> None:
+    """Leave torch._assert_async() to the eager op.
+
+    Decompositions check their inputs with it. binary_cross_entropy(p, y)
+    checks that both are between 0 and 1, and one_hot() checks both bounds
+    of the class index. Inductor would lower each check to a kernel with
+    device_assert_async, which Helion does not emit, so the compile fails
+    with "Unsupported: device_assert_async". Here a Helion kernel computes
+    the conditions along with the loss, and the wrapper checks them:
+
+        helion_fused_binary_cross_entropy_0(..., buf7, buf1, buf4)
+        torch.ops.aten._assert_async.msg(buf1, 'all elements of input ...')
+        torch.ops.aten._assert_async.msg(buf4, 'all elements of target ...')
+    """
+    for check in graph.find_nodes(
+        op="call_function", target=torch.ops.aten._assert_async.msg
+    ):
+        check.meta["should_fallback"] = True
 
 
 class HelionPostGradPass(CustomGraphModulePass):
@@ -250,7 +282,10 @@ class HelionPostGradPass(CustomGraphModulePass):
     the sum of exps (online_softmax_reduce), and one that writes
     exp(x - max) / sum, rather than three. From 2.17 on, Inductor's own
     pattern pass rewrites it, for HelionScheduling's feature ONLINE_SOFTMAX.
-    A softmax over a cat is its parts' by then (HelionPostGradPrePass)."""
+    A softmax over a cat is its parts' by then (HelionPostGradPrePass).
+    On both versions, rewrite a guarded exponential sum after the ordinary
+    softmax pass. A private dot can select one entry per row with a maximum
+    alongside these statistics."""
 
     def __init__(self, inner: CustomGraphModulePass | None) -> None:
         self.inner = inner
@@ -274,14 +309,24 @@ class HelionPostGradPass(CustomGraphModulePass):
                 gm.recompile()
         # As Inductor applies its replacements, under pattern_matcher.
         if (
-            ONLINE_SOFTMAX is None
-            and inductor_config.cuda_backend == "helion"
+            inductor_config.cuda_backend == "helion"
             and inductor_config.pattern_matcher
             and inductor_config.online_softmax
-            and online_softmax_patterns().apply(gm.graph)
         ):
-            gm.graph.lint()
-            gm.recompile()
+            changed = normalize_online_inputs(gm.graph)
+            changed = bool(online_softmax_patterns().apply(gm.graph)) or changed
+            if (
+                config.backend == "cute"
+                and native_matmul_enabled()
+                and reduce_row_gather(gm.graph)
+            ):
+                changed = True
+            if changed:
+                gm.graph.lint()
+                gm.recompile()
+        # Last, since reduce_row_gather() adds an assert too.
+        if inductor_config.cuda_backend == "helion":
+            run_asserts_eagerly(gm.graph)
 
     def uuid(self) -> object:
         # Inductor's FX graph cache key includes both Inductor's and

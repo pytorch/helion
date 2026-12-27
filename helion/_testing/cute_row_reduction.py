@@ -401,6 +401,9 @@ def bmm_xy_partials(
         if post == "max":
             x[z.begin, i, j.id] = v.amax(1)
             y[z.begin, i.id, j] = v.amax(0)
+        elif post == "min":
+            x[z.begin, i, j.id] = v.amin(1)
+            y[z.begin, i.id, j] = v.amin(0)
         else:
             x[z.begin, i, j.id] = v.sum(1)
             s = v.sum(0)

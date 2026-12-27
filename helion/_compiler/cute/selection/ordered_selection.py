@@ -23,6 +23,45 @@ import operator
 import torch
 from torch.fx import Node
 
+from ...._utils import cdiv
+from ...._utils import next_power_of_2
+
+
+def supports_row_topk(dtype: torch.dtype, n: int, k: int) -> bool:
+    """Both directions return ordered results, also valid for sorted=False."""
+    return (
+        dtype in (torch.float16, torch.bfloat16, torch.float32) and 0 < k <= n <= 32768
+    )
+
+
+def topk_keys_may_fit(n: int, lanes: int) -> bool:
+    """Lower bound on key pressure for a row divided among these lanes."""
+    # At least one register per real key, even with a compact encoding.
+    # Padding a 200-element fragment to 256 adds constant sentinels, not
+    # 56 more inputs. Counting every slot would reject this schedule even
+    # though ptxas can keep the selection in 246 registers.
+    registers_per_thread = 255
+    return n <= lanes * registers_per_thread
+
+
+def topk_comparison_words(dtype: torch.dtype, n: int, k: int, lanes: int) -> int:
+    """Estimate the unrolled comparisons per thread in the default network.
+
+    topk_codegen rounds the replicated prefix and the input fragment up
+    to powers of two. selection_network._local_selection sorts each chunk
+    of that prefix width in 1 + ... + depth layers. Each local or cross-lane
+    merge takes one max and depth bitonic layers. Count one comparison per
+    position per layer (min and max use the same operands), in 32-bit words.
+    The FP32 keys pack the column alongside the value in an Int64.
+    """
+    width = next_power_of_2(k)
+    depth = width.bit_length() - 1
+    chunks = next_power_of_2(cdiv(n, lanes * width))
+    sort_layers = chunks * depth * (depth + 1) // 2
+    merges = chunks - 1 + (lanes.bit_length() - 1)
+    words = 2 if dtype == torch.float32 else 1
+    return words * width * (sort_layers + merges * (depth + 1))
+
 
 def is_ordered_selection(node: Node) -> bool:
     return node.target in (

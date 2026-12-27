@@ -1612,6 +1612,8 @@ _LAYOUT_READS = frozenset({"stride", "is_contiguous"})
 _RETIRED_LOOP_REASON = "no loop over this reduction computes it correctly"
 # Why a dim whose reductions read a range it pads keeps its slot unrolled.
 _PADDED_RANGE_REASON = "its reductions read a range padded past its extent"
+# Why a dim that holds the results of a top-k keeps its slot unrolled.
+_SELECTED_RANKS_REASON = "a top-k computes all of its ranks at once"
 
 
 def _rolled_reduction_info(
@@ -2013,12 +2015,15 @@ class DeviceIR:
                     retired[rdim.block_id] = graphs
                 continue
 
-            # A dim whose reductions read a range it pads stays persistent;
-            # its slot stays, pinned, for the configs older versions saved.
-            pinned = any(
-                roller.reads_padded_range(graph_info.graph)
-                for graph_info in self.graphs[:num_original_graphs]
-            )
+            # A dim whose reductions read a range it pads, or the ranks of a
+            # top-k, stays persistent; its slot stays, pinned, for the configs
+            # older versions saved.
+            pinned = None
+            for graph_info in self.graphs[:num_original_graphs]:
+                if roller.reads_padded_range(graph_info.graph):
+                    pinned = _PADDED_RANGE_REASON
+                elif roller.reads_selected_ranks(graph_info.graph):
+                    pinned = _SELECTED_RANKS_REASON
 
             used_graphs: set[int] = set()
             all_graphs_processed = True
@@ -2086,8 +2091,8 @@ class DeviceIR:
                     # its analysis graphs, and with them its slots.)
                     del self.graphs[num_graphs:]
                     del self.rolled_reductions[num_rolled:]
-            elif pinned and allow_loop:
-                persistent_reason = _PADDED_RANGE_REASON
+            elif allow_loop:
+                persistent_reason = pinned
             rdim_results.append(
                 _RdimRollAnalysis(
                     rdim, allow_loop, used_graphs, fusible, persistent_reason

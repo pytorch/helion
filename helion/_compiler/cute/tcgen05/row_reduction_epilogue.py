@@ -175,7 +175,7 @@ def _scalar_partial(
 ) -> bool:
     """Whether a rider folds the sink into one scalar, where each thread
     holds one row: a pairwise tree reduces each subtile's values in a
-    transient fragment (a maximum of a widened 16-bit value reduces the
+    transient fragment (an extremum of a widened 16-bit value reduces the
     stored values instead). A fragment-wide partial would stay live in registers
     through the store's whole loop: bf16 16384x768x3072 with LayerNorm
     statistics on the 256x256 CTA pair (GB300) ran 73.9 us with fragments,
@@ -185,24 +185,28 @@ def _scalar_partial(
 
 def _combine(reduction_type: str, partial: str, value: str) -> str:
     """Elementwise combine of two register fragments (``TensorSSA``);
-    ``value`` must be a name, which the ``max`` form reads four times."""
+    ``value`` must be a name, which the extrema read four times."""
     if reduction_type == "sum":
         return f"{partial} + {value}"
     # NaN propagates as in torch.amax: a NaN value wins, and a NaN partial
-    # stays (``value > NaN`` is false).
-    return f"cute.where({value} != {value}, {value}, cute.where({value} > {partial}, {value}, {partial}))"
+    # stays (``value > NaN`` and ``value < NaN`` are false).
+    wins = f"{value} {'>' if reduction_type == 'max' else '<'} {partial}"
+    return f"cute.where({value} != {value}, {value}, cute.where({wins}, {value}, {partial}))"
 
 
 def _combine_scalar(reduction_type: str, partial: str, value: str) -> str:
     if reduction_type == "sum":
         return f"{partial} + {value}"
-    if reduction_type == "amin":
-        return f"cute.arch.fmin({partial}, {value}, nan=True)"
-    return f"cute.arch.fmax({partial}, {value}, nan=True)"
+    fn = "fmin" if reduction_type in ("min", "amin") else "fmax"
+    return f"cute.arch.{fn}({partial}, {value}, nan=True)"
+
+
+# The ``cute.ReductionOp`` of each reduction; MAX and MIN propagate NaN.
+_REDUCTION_OPS = {"sum": "ADD", "max": "MAX", "min": "MIN"}
 
 
 def _reduce(reduction_type: str, fragment: str, identity: float) -> str:
-    op = "ADD" if reduction_type == "sum" else "MAX"
+    op = _REDUCTION_OPS[reduction_type]
     return f"{fragment}.reduce(cute.ReductionOp.{op}, {float_literal(identity)}, 0)"
 
 
@@ -928,7 +932,7 @@ class Tcgen05RowReductionRiders:
                 ride.from_stored
                 and is_scalar
                 and ride.post_store_dag is None
-                and sink.reduction_type == "max"
+                and sink.reduction_type != "sum"
                 and ride.suffix == (torch.float32,)
                 and ride.stored_dtype in (torch.bfloat16, torch.float16)
             ):
@@ -947,20 +951,21 @@ class Tcgen05RowReductionRiders:
                     fold.append(
                         f"{narrow} = cute.where({col_ok}.load(), {stored}, {identity})"
                     )
-                subtile_max = df.new_var("tcgen05_red_max")
+                kind = sink.reduction_type
+                extremum = df.new_var(f"tcgen05_red_{kind}")
                 fold.append(
-                    f"{subtile_max} = cutlass.Float32({narrow}.reduce(cute.ReductionOp.MAX, {float_literal(sink.identity)}, 0))"
+                    f"{extremum} = cutlass.Float32({_reduce(kind, narrow, sink.identity)})"
                 )
                 if hi_partial is not None:
                     fold.append(
                         f"if _tcgen05_subtile < cutlass.const_expr(cute.size({coords}.shape, mode=[3]) // 2):\n"
-                        f"    {partial} = {_combine_scalar('max', partial, subtile_max)}\n"
+                        f"    {partial} = {_combine_scalar(kind, partial, extremum)}\n"
                         f"else:\n"
-                        f"    {hi_partial} = {_combine_scalar('max', hi_partial, subtile_max)}"
+                        f"    {hi_partial} = {_combine_scalar(kind, hi_partial, extremum)}"
                     )
                 else:
                     fold.append(
-                        f"{partial} = {_combine_scalar('max', partial, subtile_max)}"
+                        f"{partial} = {_combine_scalar(kind, partial, extremum)}"
                     )
                 continue
             values = _eval_rider_value(sink, ride)

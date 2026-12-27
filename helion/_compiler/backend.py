@@ -2633,6 +2633,12 @@ class Backend(abc.ABC):
         """The Inductor ``OpsHandler`` the pointwise lowering prints elementwise ops through."""
         raise exc.BackendUnsupported(self.name, "Inductor OpOverrides")
 
+    def supports_row_topk(
+        self, dtype: torch.dtype, n: int, k: int, *, largest: bool, matmul: bool
+    ) -> bool:
+        """Whether a complete row of this type admits topk in a Helion kernel."""
+        return False
+
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         """How helion.inductor lowers the matmul ``facts`` describes in kernels
         of this backend; the default plan lowers it as written."""

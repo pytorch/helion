@@ -34,9 +34,14 @@ from typing import Any
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import ReinterpretView
+from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
+
+from ..support import TOPK_REDUCTIONS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -135,6 +140,25 @@ def reduce_in_memory_order(
     or of the input as it is (the replaced entry's, else None)."""
 
     def lowering(x: object, *args: object, **kwargs: object) -> object:
+        # The view restoring batch dims still reads the same topk. Unrolling
+        # its sum into k strided loads would hide the row reduction from fusion.
+        storage = x.data if isinstance(x, TensorBox) else None
+        if isinstance(storage, ReinterpretView) and (
+            storage.layout.is_contiguous() or storage.layout.is_transposed()
+        ):
+            storage = storage.data
+        if (
+            inductor_config.cuda_backend == "helion"
+            and isinstance(storage, StorageBox)
+            and isinstance(storage.data, ComputedBuffer)
+            and storage.data.get_reduction_type() in TOPK_REDUCTIONS
+        ):
+            with inductor_config.patch(unroll_reductions_threshold=1):
+                if replaced is not None:
+                    out = replaced(x, *args, **kwargs)
+                    if out is not None:
+                        return out
+                return inductor_lowering.lowerings[op](x, *args, **kwargs)
         permutation = reduced_input_permutation(op, x)
         if permutation is not None:
             x = inductor_lowering.permute(x, permutation)

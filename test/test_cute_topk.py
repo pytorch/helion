@@ -4022,7 +4022,8 @@ def test_topk_seeds_follow_fragment_geometry(
     spec = bound.config_spec
     assert "cute_topk" in spec.autotuner_heuristics
     assert spec.compiler_default_config is None
-    assert spec.default_config()["cute_topk_lanes_per_row"] == 16
+    expected_lanes = 16 if cols <= 16 * 255 else 32
+    assert spec.default_config()["cute_topk_lanes_per_row"] == expected_lanes
     assert spec.default_config()["cute_topk_value_mode"] == "gather"
     assert spec.default_config()["cute_topk_sort_network"] == "batcher"
     seeds = [
@@ -4332,8 +4333,9 @@ def test_topk_large_fragment_integer_seed_scope(
     assert len(family) <= 1
     assert len(set(spec.compiler_seed_configs)) == len(spec.compiler_seed_configs)
     assert spec.compiler_default_config is None
+    expected_lanes = 16 if cols <= 16 * 255 else 32
     assert spec.default_config().get("cute_topk_lanes_per_row") == (
-        16 if spec.cute_topk_search_enabled else None
+        expected_lanes if spec.cute_topk_search_enabled else None
     )
     generation = ConfigGeneration(spec)
     for seed in family:
@@ -5475,6 +5477,35 @@ def _pointwise_row_topk(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _constant_row_topk(x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    k = hl.specialize(k)
+    values = torch.empty((x.size(0), k), dtype=torch.float32, device=x.device)
+    indices = torch.empty((x.size(0), k), dtype=torch.int64, device=x.device)
+    for row in hl.tile(x.size(0)):
+        vals, idx = torch.topk(x[row, :], k, dim=-1)
+        floor = hl.full([], 0.25, dtype=torch.float32)
+        values[row, :] = torch.maximum(vals.to(torch.float32), floor)
+        indices[row, :] = idx + hl.full([], 1, dtype=torch.int64)
+    return values, indices
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _masked_row_topk(
+    x: torch.Tensor, mask: torch.Tensor, keep: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    k = hl.specialize(k)
+    values = torch.empty((x.size(0), k), dtype=torch.float32, device=x.device)
+    indices = torch.empty((x.size(0), k), dtype=torch.int64, device=x.device)
+    for row in hl.tile(x.size(0)):
+        source = x[row, :].to(torch.float32)
+        source = torch.where(mask[row, :], float("-inf"), source)
+        vals, idx = torch.topk(source, k, dim=-1)
+        values[row, :] = torch.where(keep[row].reshape([row, 1]), vals, 0.0)
+        indices[row, :] = idx
+    return values, indices
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _temperature_row_topk(
     x: torch.Tensor, k: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -5559,6 +5590,7 @@ def _assert_composed_register_selection(code: str, layout: str) -> None:
     assert code.count("@cute.kernel") == 1
 
 
+@pytest.mark.cpu_only
 @skipUnlessCuteAvailable("requires CuTe DSL")
 @pytest.mark.usefixtures("cpu_codegen")
 @pytest.mark.parametrize("layout", ["replicated", "distributed"])
@@ -5566,7 +5598,15 @@ def _assert_composed_register_selection(code: str, layout: str) -> None:
     # Each composition kind is its own matcher path and both layouts render
     # it differently (cheap CPU codegen).
     "kind",
-    ["pointwise", "temperature", "preprocess", "broadcast", "broadcast_store"],
+    [
+        "pointwise",
+        "constant",
+        "masked",
+        "temperature",
+        "preprocess",
+        "broadcast",
+        "broadcast_store",
+    ],
 )
 def test_topk_composition_codegen(kind: str, layout: str) -> None:
     x = torch.empty((5, 65), dtype=torch.bfloat16)
@@ -5574,6 +5614,11 @@ def test_topk_composition_codegen(kind: str, layout: str) -> None:
     args: tuple[object, ...]
     if kind == "pointwise":
         kernel, args = _pointwise_row_topk, (x, 3)
+    elif kind == "constant":
+        kernel, args = _constant_row_topk, (x, 3)
+    elif kind == "masked":
+        mask = torch.empty((5, 65), dtype=torch.bool)
+        kernel, args = _masked_row_topk, (x, mask, mask[:, 0].contiguous(), 3)
     elif kind == "temperature":
         kernel, args = _temperature_row_topk, (x, 3)
     elif kind == "preprocess":
@@ -5662,6 +5707,25 @@ def test_topk_composition_pointwise_outputs(
         atol=1e-7,
         equal_nan=True,
     )
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("value_mode", ["decode", "gather"])
+@pytest.mark.parametrize("layout", ["replicated", "distributed"])
+def test_topk_composition_masked_input(layout: str, value_mode: str) -> None:
+    x = torch.randn((9, 65), dtype=torch.bfloat16, device=DEVICE)
+    mask = torch.rand((9, 65), device=DEVICE) < 0.5
+    keep = torch.arange(9, device=DEVICE) % 2 == 0
+    config = {**_composition_config(8, layout), "cute_topk_value_mode": value_mode}
+    code, (values, indices) = code_and_output(
+        _masked_row_topk, (x, mask, keep, 3), **config
+    )
+    _assert_composed_register_selection(code, layout)
+    source = x.float().masked_fill(mask, float("-inf"))
+    expected = source.topk(3).values
+    assert torch.equal(source.gather(1, indices), expected)
+    assert torch.equal(values, torch.where(keep[:, None], expected, 0.0))
 
 
 @skipUnlessCuteAvailable("requires CuTe DSL")
@@ -6569,6 +6633,54 @@ def test_fp32_ordered_selection_runtime_lengths(next_n: int) -> None:
             rtol=0,
             atol=0,
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "n,expected",
+    [
+        (255, (16, 1, 2, 4, 8, 32)),
+        (256, (16, 2, 4, 8, 32)),
+        (16 * 255, (16, 32)),
+        (16 * 255 + 1, (32,)),
+        (32 * 255 + 1, (32,)),
+    ],
+)
+def test_topk_search_budgets_real_keys(
+    topk_spec: ConfigSpec, n: int, expected: tuple[int, ...]
+) -> None:
+    enable_cute_topk_search(topk_spec, torch.float32, n=n)
+    key = "cute_topk_lanes_per_row"
+    generation = ConfigGeneration(topk_spec)
+    default = generation.unflatten(generation.default_flat())
+    assert default[key] == topk_spec.default_config()[key] == expected[0]
+    field = topk_spec._flat_fields()[key]
+    assert field.pattern_neighbors(expected[0]) == list(expected[1:])
+    for lanes in (1, 2, 4, 8, 16, 32):
+        config = helion.Config(cute_topk_lanes_per_row=lanes)
+        topk_spec.normalize(config)
+        assert generation.unflatten(generation.flatten(config))[key] == lanes
+        assert topk_spec.backend.autotune_config_is_viable(topk_spec, config) == (
+            lanes in expected
+        )
+
+
+@pytest.mark.cpu_only
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.usefixtures("_cpu_compile_environment")
+def test_topk_fixed_launch_can_use_a_narrower_group() -> None:
+    kernel = helion.kernel(
+        backend="cute",
+        static_shapes=True,
+        autotune_config_overrides={"cute_topk_rows_per_block": 64},
+    )(_allocating_topk.fn)
+    with FakeTensorMode():
+        x = torch.empty((128, 4097), dtype=torch.float32)
+    spec = kernel._bind_isolated((x, 8, True)).config_spec
+    config = helion.Config(block_sizes=[32], cute_topk_rows_per_block=64)
+    spec.normalize(config)
+    assert config["cute_topk_lanes_per_row"] == 16
+    assert spec.backend.autotune_config_is_viable(spec, config)
 
 
 def test_fp32_ordered_selection_config_legality(topk_spec: ConfigSpec) -> None:

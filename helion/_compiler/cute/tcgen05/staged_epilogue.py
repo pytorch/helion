@@ -62,6 +62,7 @@ from .row_reduction_epilogue import _ownership as epilogue_ownership
 
 if TYPE_CHECKING:
     import ast
+    from collections.abc import Callable
 
     import sympy
 
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
     from ..device_state import CuteTcgen05StoreValue
     from .epilogue_dag import EpilogueReduction
     from .epilogue_dag import EpilogueStore
+    from .epilogue_dag import OnlineLsePair
     from .epilogue_dag import Tcgen05StagedEpilogue
 
 _ROW_MAJOR = "cutlass.utils.layout.LayoutEnum.ROW_MAJOR"
@@ -174,9 +176,14 @@ def _emit_aux_leaf_loads(
     epi_tile_n: int = 0,
     is_thread_owned: bool = False,
     row_stage: RowOperandStage | None = None,
-) -> tuple[dict[torch.fx.Node, str], dict[torch.fx.Node, list[str]]]:
+) -> tuple[
+    dict[torch.fx.Node, str],
+    dict[torch.fx.Node, list[str]],
+    dict[torch.fx.Node, list[str]],
+]:
     """Emit prologue / per-row loads for scalar/row aux leaves and prepare
-    per-node subtile load snippets for column / 2-D aux leaves.
+    per-node subtile load snippets for column / 2-D aux leaves. With column
+    guards, the last result has the snippets that complete tiles take instead.
 
     Uses ``sub_coords_var[_st_ci]`` (from ``tTR_cC``) so column and row
     coordinates are exact across 1-CTA, 2-CTA, ``thread``, ``warp_pair``,
@@ -203,6 +210,10 @@ def _emit_aux_leaf_loads(
         col_tile_idx = ""
     leaf_vars: dict[torch.fx.Node, str] = {}
     subtile_lines_by_node: dict[torch.fx.Node, list[str]] = {}
+    # A bias of 3001 columns has a partial tile, where a thread loads its
+    # 32 values one by one, as bias[select_(col < 3001, col, 0)]. On the
+    # complete tiles it loads them with four ld.global.v4.b32.
+    complete_lines_by_node: dict[torch.fx.Node, list[str]] = {}
     # A thread can own a (32, 1, 1, 1) fragment. flatten keeps
     # those four modes, so autovec_copy(row, flatten(fragment))
     # fails verification against a rank-one row. Coalesce the
@@ -272,26 +283,32 @@ def _emit_aux_leaf_loads(
             dt_s = _cutlass_dtype(aux.dtype)
             rmem = df.new_var("tcgen05_st_caux_r")
             v = df.new_var("tcgen05_st_caux")
-            if (
+            contiguous = (
                 is_thread_owned
-                and not col_guard_needed
                 and c_tile > 0
                 and aux.slice_index is None
                 and aux.tensor.ndim == 1
                 and isinstance(aux.tensor.shape[0], int)
                 and isinstance(aux.tensor.stride(0), int)
                 and int(aux.tensor.stride(0)) == 1
+            )
+            tile_lines = [
+                f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
+                f"cute.autovec_copy(cute.local_tile({tname}, ({c_tile},), ({col_tile_idx},)), cute.coalesce({rmem}))",
+                (
+                    f"{v} = {rmem}.load().to(cutlass.Float32)"
+                    if aux.dtype in (torch.bfloat16, torch.float16)
+                    else f"{v} = {rmem}.load()"
+                ),
+            ]
+            if contiguous and col_guard_needed:
+                complete_lines_by_node[aux.node] = tile_lines
+            if (
+                contiguous
+                and not col_guard_needed
                 and int(aux.tensor.shape[0]) % c_tile == 0
             ):
-                subtile_lines_by_node[aux.node] = [
-                    f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
-                    f"cute.autovec_copy(cute.local_tile({tname}, ({c_tile},), ({col_tile_idx},)), cute.coalesce({rmem}))",
-                    (
-                        f"{v} = {rmem}.load().to(cutlass.Float32)"
-                        if aux.dtype in (torch.bfloat16, torch.float16)
-                        else f"{v} = {rmem}.load()"
-                    ),
-                ]
+                subtile_lines_by_node[aux.node] = tile_lines
             elif (
                 is_thread_owned
                 and not col_guard_needed
@@ -374,30 +391,37 @@ def _emit_aux_leaf_loads(
                 if aux.dtype in (torch.bfloat16, torch.float16)
                 else f"{v} = {rmem}.load()"
             )
-            if (
+            contiguous = (
                 is_thread_owned
-                and not col_guard_needed
                 and c_tile > 0
                 and aux.tensor.ndim == 2
                 and isinstance(aux.tensor.shape[1], int)
                 and isinstance(aux.tensor.stride(1), int)
                 and int(aux.tensor.stride(1)) == 1
+            )
+            safe_row_s = (
+                f"cutlass.select_({row_expr} < cutlass.Int32({m_size}), {row_expr}, cutlass.Int32(0))"
+                if row_guard_needed
+                else row_expr
+            )
+            tile_lines = [
+                f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
+                f"cute.autovec_copy(cute.local_tile({tname}, (1, {c_tile}), ({safe_row_s}, {col_tile_idx}))[(0, None)], cute.coalesce({rmem}))",
+                load_v,
+            ]
+            if contiguous and col_guard_needed:
+                complete_lines_by_node[aux.node] = tile_lines
+            if (
+                contiguous
+                and not col_guard_needed
                 and int(aux.tensor.shape[1]) % c_tile == 0
             ):
-                safe_row_s = (
-                    f"cutlass.select_({row_expr} < cutlass.Int32({m_size}), {row_expr}, cutlass.Int32(0))"
-                    if row_guard_needed
-                    else row_expr
-                )
                 staged = (
                     row_stage.read(tname, col_tile_idx, rmem) if row_stage else None
                 )
-                subtile_lines_by_node[aux.node] = [
-                    f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
-                    staged
-                    or f"cute.autovec_copy(cute.local_tile({tname}, (1, {c_tile}), ({safe_row_s}, {col_tile_idx}))[(0, None)], cute.coalesce({rmem}))",
-                    load_v,
-                ]
+                if staged:
+                    tile_lines[1] = staged
+                subtile_lines_by_node[aux.node] = tile_lines
             else:
                 r_expr = (
                     f"{sub_coords_var}[2 * _st_ci][0]"
@@ -452,7 +476,7 @@ def _emit_aux_leaf_loads(
                 f"{v} = {rmem}.load()",
             ]
             leaf_vars[aux.node] = v
-    return leaf_vars, subtile_lines_by_node
+    return leaf_vars, subtile_lines_by_node, complete_lines_by_node
 
 
 def _emit_scalar_tree_fold(
@@ -482,28 +506,31 @@ def _emit_scalar_tree_fold(
         )
 
 
-def _emit_topk_insert(
-    lines: list[str],
-    *,
-    val_rmem: str,
-    k_top: int,
+def _topk_insert(
     tk_vals: list[str],
     tk_idxs: list[str],
-    sub_coords_var: str,
+    *,
+    softmax_fused: bool,
     n_size: int,
-    indent: str = "",
-) -> None:
-    """Emit register insertion sort for ``k_top <= 8`` per-row top-k."""
-    inner: list[str] = [
-        f"_tk_col = cutlass.Int32({sub_coords_var}[_st_ti][1])",
-        f"_tk_v = {val_rmem}[_st_ti] if _tk_col < cutlass.Int32({n_size}) else cutlass.Float32(-float('inf'))",
-        "_tk_i = _tk_col",
-    ]
-    for slot in range(k_top):
-        v_s, i_s = tk_vals[slot], tk_idxs[slot]
+    value: str,
+    column: str,
+) -> str:
+    """Insert one (value, column) pair into the row's sorted registers."""
+    inner = [f"_tk_v = {value}", f"_tk_i = {column}"]
+    # A plain topk ranks NaNs above +inf. For topk(softmax(x)), one
+    # NaN in x makes every probability NaN, so all columns tie. We can
+    # omit the per-slot NaN test while still filling k distinct slots.
+    nan_term = "" if softmax_fused else " | (_tk_v != _tk_v)"
+    for v_s, i_s in zip(tk_vals, tk_idxs, strict=True):
+        # Empty slots and padding are (-inf, i >= n). Both yield to a
+        # real -inf, and neither can displace it. Test the slot index
+        # alone to avoid tie-breaking every equal pair of real values.
         inner.extend(
             [
-                f"_tk_gt = _tk_v > {v_s}",
+                (
+                    f"_tk_gt = (_tk_v > {v_s}){nan_term} | "
+                    f"({i_s} >= cutlass.Int32({n_size}))"
+                ),
                 f"_tk_nv = cutlass.select_(_tk_gt, {v_s}, _tk_v)",
                 f"_tk_ni = cutlass.select_(_tk_gt, {i_s}, _tk_i)",
                 f"{v_s} = cutlass.select_(_tk_gt, _tk_v, {v_s})",
@@ -512,10 +539,7 @@ def _emit_topk_insert(
                 "_tk_i = _tk_ni",
             ]
         )
-    lines.append(
-        f"{indent}for _st_ti in cutlass.range_constexpr(cute.size({val_rmem})):\n"
-        + textwrap.indent("\n".join(inner), f"{indent}    ")
-    )
+    return "\n".join(inner)
 
 
 def _reads_by_row_in_first_pass(plan: Tcgen05StagedEpilogue) -> bool:
@@ -676,22 +700,28 @@ def codegen_tcgen05_staged_epilogue(
     df = state.device_function
     env = CompileEnvironment.current()
     ownership = epilogue_ownership(value)
+    # This walk waits on and releases exactly one accumulator. A paired
+    # tile commits two and would stall at the next producer_acquire().
+    mma = df.cute_state.tcgen05.matmul_plan
+    if mma is not None and (mma.m_subtile_count > 1 or mma.n_subtile_count > 1):
+        raise exc.BackendUnsupported(
+            "cute", "staged epilogue requires one accumulator per work tile"
+        )
     if value.epi_warp_groups != 1:
         raise exc.BackendUnsupported(
             "cute", "staged epilogue requires tcgen05_epi_warp_groups=1"
         )
-    if ownership not in ("thread", "warp_pair"):
+    if ownership is None:
         raise exc.BackendUnsupported(
-            "cute", "staged epilogue requires thread or warp_pair ownership (bm>=128)"
+            "cute", "staged epilogue requires 64 or 128 rows per CTA"
         )
-    if plan.is_subgroup_only and ownership != "thread":
+    if ownership == "lanes" and not plan.lane_selection:
         raise exc.BackendUnsupported(
-            "cute", "sub-group epilogue requires 128-row-per-CTA thread ownership"
+            "cute", "64-row single-CTA staged epilogues require selection stores"
         )
-    if ownership == "warp_pair" and any(r.op == "topk" for r in plan.reductions):
+    if ownership != "thread" and plan.requires_thread_ownership:
         raise exc.BackendUnsupported(
-            "cute",
-            "staged epilogue top-k requires thread ownership (bm>=128 1-CTA or bm=256 2-CTA)",
+            "cute", "subgroups and mixed top-k stores need one thread per row"
         )
 
     lifecycle = value.lifecycle_context
@@ -799,7 +829,7 @@ def codegen_tcgen05_staged_epilogue(
     # flat_divide(tAcc, (128, 32)) over 80 columns gives three subtiles.
     # The last one has 16 columns past the accumulator, which a sum of the
     # row would add. Subtiles of 16 columns end with it.
-    if ownership == "thread":
+    if ownership != "warp_pair":
         epi_tile_n = math.gcd(epi_tile_n, bn)
     epi_tile_expr = f"({epi_tile_m}, {epi_tile_n})"
     store_bn = bn // 2 if is_half_width_store else bn
@@ -997,7 +1027,9 @@ def codegen_tcgen05_staged_epilogue(
         )
     if ownership == "warp_pair" and not plan.is_subgroup_only:
         exchange = df.new_var("tcgen05_st_exch")
-        n_slots = max(1, len(plan.reductions)) * 64
+        # Reuse the scalar reduction scratch after its last read. A pair
+        # of warps hands off k (value, column) pairs for each of 64 rows.
+        n_slots = plan.exchange_slots_per_row * 64
         prefix_lines.append(
             f"{exchange} = cute.arch.alloc_smem(cutlass.Float32, "
             f"cutlass.Int32({max(n_slots, TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES // 4)}))"
@@ -1022,13 +1054,24 @@ def codegen_tcgen05_staged_epilogue(
     half_n_var = df.new_var("tcgen05_st_half_n")
     bq_y = df.new_var("tcgen05_st_bq_y") if is_fp4_e2m1 else ""
     sub_n_var = df.new_var("tcgen05_st_sub_n")
-    prelude_lines: list[str] = [
-        f"{tacc_xform} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({value.epi_acc_frag_base})",
-        (
-            f"{t2r_atom} = cutlass.utils.blackwell_helpers.get_tmem_load_op("
+    if ownership == "lanes":
+        # A 16x256b load interleaves two rows in each thread. With 16x64b
+        # the fragment holds one row's even or odd columns, so the same
+        # per-row DAG applies and a single shuffle joins both halves.
+        reps = math.gcd(epi_tile_n // 2, 128)
+        load_op = (
+            "cute.make_copy_atom(cute.nvgpu.tcgen05.Ld16x64bOp("
+            f"cute.nvgpu.tcgen05.Repetition({reps})), cutlass.Float32)"
+        )
+    else:
+        load_op = (
+            "cutlass.utils.blackwell_helpers.get_tmem_load_op("
             f"({cta_m}, {bn}, {value.bk}), {_ROW_MAJOR}, {t2r_c_dtype}, "
             f"cutlass.Float32, {epi_tile_expr}, {lifecycle.is_two_cta!s})"
-        ),
+        )
+    prelude_lines: list[str] = [
+        f"{tacc_xform} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({value.epi_acc_frag_base})",
+        f"{t2r_atom} = {load_op}",
         f"{tacc_epi} = cute.flat_divide({tacc_xform}, {epi_tile_expr})",
         f"{t2r} = cute.nvgpu.tcgen05.make_tmem_copy({t2r_atom}, {tacc_epi}[(None, None, 0, 0, 0)])",
         f"{thr_t2r} = {t2r}.get_slice({value.epi_tidx})",
@@ -1194,7 +1237,7 @@ def codegen_tcgen05_staged_epilogue(
         )
     if row_stage is not None:
         prefix_lines.extend(row_stage.allocations())
-    leaf_vars, subtile_lines_by_node = _emit_aux_leaf_loads(
+    leaf_vars, subtile_lines_by_node, complete_lines_by_node = _emit_aux_leaf_loads(
         state,
         plan,
         row_expr=row_var,
@@ -1219,14 +1262,14 @@ def codegen_tcgen05_staged_epilogue(
     s1_aux_nodes = _dag_used_leaves(plan.stage1_dag, subtile_aux_keys)
     s2_aux_nodes = _dag_used_leaves(plan.stage2_dag, subtile_aux_keys)
 
-    def _subtile_aux_lines(nodes: set[torch.fx.Node]) -> list[str]:
+    def _subtile_aux_lines(
+        nodes: set[torch.fx.Node], *, masked: bool = True
+    ) -> list[str]:
+        loads = subtile_lines_by_node
+        if not masked:
+            loads = {**loads, **complete_lines_by_node}
         return list(
-            dict.fromkeys(
-                line
-                for n in subtile_lines_by_node
-                if n in nodes
-                for line in subtile_lines_by_node[n]
-            )
+            dict.fromkeys(line for n in loads if n in nodes for line in loads[n])
         )
 
     body_lines.extend(per_row_aux_lines)
@@ -1810,7 +1853,7 @@ def codegen_tcgen05_staged_epilogue(
                     pathb_lines.extend(
                         [
                             f"{v_s} = cutlass.Float32(-float('inf'))",
-                            f"{i_s} = cutlass.Int32(0)",
+                            f"{i_s} = cutlass.Int32({plan.n_size})",
                         ]
                     )
                 tk_vals_by_red[i] = tk_vs
@@ -1841,16 +1884,37 @@ def codegen_tcgen05_staged_epilogue(
             )
             return lines
 
-        def _scan(lines: list[str]) -> None:
+        def _scan(body: Callable[[bool], list[str]]) -> None:
             loop = (
                 f"for _st_ls in cutlass.range(cutlass.const_expr({subtile_count_var} // {strip_count}){unroll}):\n"
                 if strip_count > 1
                 else f"for _st_s1 in cutlass.range({subtile_count_var}{unroll}):\n"
             )
-            pathb_lines.append(loop + textwrap.indent("\n".join(lines), "    "))
 
-        def _fold(lines: list[str], red: EpilogueReduction, x: str, rv: str) -> None:
-            if not col_guard_needed and red.op in _RED_OP_MAP:
+            def scan(masked: bool) -> str:
+                return loop + textwrap.indent("\n".join(body(masked)), "    ")
+
+            if col_guard_needed and plan.n_size > bn and not plan.paired_even_odd:
+                # 50257 columns fill 196 tiles of 256 and 81 columns of one
+                # more. Compare the columns with 50257 there, not in all tiles:
+                #     if offset + 256 <= 50257:
+                #         for s in cutlass.range(subtiles): ...
+                #     else:
+                #         for s in cutlass.range(subtiles):
+                #             valid[i] = columns[i][1] < 50257
+                pathb_lines.append(
+                    f"if {n_off} + cutlass.Int32({bn}) <= cutlass.Int32({plan.n_size}):\n"
+                    + textwrap.indent(scan(False), "    ")
+                    + "\nelse:\n"
+                    + textwrap.indent(scan(True), "    ")
+                )
+            else:
+                pathb_lines.append(scan(col_guard_needed))
+
+        def _fold(
+            lines: list[str], red: EpilogueReduction, x: str, rv: str, masked: bool
+        ) -> None:
+            if not masked and red.op in _RED_OP_MAP:
                 part = f"{x}.reduce({_RED_OP_MAP[red.op]}, {float_literal(red.identity)}, 0)"
                 lines.append(f"{rv} = {_combine_scalar(red.op, rv, part)}")
             else:
@@ -1861,124 +1925,141 @@ def codegen_tcgen05_staged_epilogue(
                     partial_var=rv,
                     tmp_rmem=tmp_rmem,
                     col_mask_expr=(sub_coords_var, plan.n_size, red.identity)
-                    if col_guard_needed
+                    if masked
                     else None,
                 )
 
-        p1_lines = _scan_start(stores=p1_store is not None)
-        if not plan.needs_second_tmem_pass:
-            p1_lines.append(
-                f"if _st_s1 == {subtile_count_var} - 1:\n"
-                "    cute.arch.fence_view_async_tmem_load()\n"
-                "    with cute.arch.elect_one():\n"
-                f"        {acc_pipeline}.consumer_release({acc_state})"
-            )
-        p1_lines.extend(_subtile_aux_lines(s1_aux_nodes))
-        acc_leaves1 = _emit_load_acc_leaves(p1_lines, "1")
-        acc_ssa1 = acc_leaves1[acc_root]
-        p1_bypass_src, p1_sole_user = _terminal_float_cast_bypass(p1_store)
-        p1_skip_cast = (
-            frozenset({p1_store.value_node})
-            if (p1_store is not None and p1_bypass_src is not None and p1_sole_user)
-            else frozenset()
-        )
-        s1_bound = emit_fx_dag(
-            plan.stage1_dag,
-            {**leaf_vars, **acc_leaves1},
-            df.new_var,
-            p1_lines,
-            prefix="tcgen05_st_p1",
-            skip_nodes=p1_skip_cast,
-        )
-        if p1_store is not None:
-            p1_spec = plan.stage1_dag.output_specs[p1_store.value_node]
-            if p1_bypass_src is not None and p1_bypass_src in s1_bound:
-                p1_val_ssa = s1_bound[p1_bypass_src]
-                p1_needs_cast = True
-            else:
-                p1_val_ssa = s1_bound[p1_store.value_node]
-                p1_needs_cast = p1_spec.actual_dtype != p1_store.tensor.dtype
-            p1_out = (
-                f"({p1_val_ssa}).to({tile_dtype_str})" if p1_needs_cast else p1_val_ssa
-            )
-            p1_lines.append(f"{ttr_rout}.store({p1_out})")
-            _store_subtile(p1_lines, "_st_s1")
-        # Fold Stage-1 reductions + single-pass online LSE + register top-k.
         fast_math_flag = "True" if env.settings.fast_math else "False"
-        lse_max_handled: set[int] = set()
-        for pair in plan.online_lse_pairs:
-            m_var = red_vars[pair.max_reduction_index]
-            l_var = red_vars[pair.sum_reduction_index]
-            x_var = s1_bound.get(pair.input_node, acc_ssa1)
-            sub_m = df.new_var("tcgen05_st_lse_sm")
-            new_m = df.new_var("tcgen05_st_lse_nm")
-            msub_v = df.new_var("tcgen05_st_lse_msub")
-            scale_m = df.new_var("tcgen05_st_lse_sc")
-            exp_op = "cute.math.exp2" if pair.uses_exp2 else "cute.math.exp"
-            if col_guard_needed:
-                p1_lines.append(f"{sub_m} = cutlass.Float32(-float('inf'))")
-                _emit_scalar_tree_fold(
-                    p1_lines,
-                    op="amax",
-                    frag_var=x_var,
-                    partial_var=sub_m,
-                    tmp_rmem=tmp_rmem,
-                    col_mask_expr=(sub_coords_var, plan.n_size, float("-inf")),
-                )
-            else:
+
+        def _first_pass(masked: bool) -> list[str]:
+            p1_lines = _scan_start(stores=p1_store is not None)
+            if not plan.needs_second_tmem_pass:
                 p1_lines.append(
-                    f"{sub_m} = {x_var}.reduce(cute.ReductionOp.MAX, -float('inf'), 0)"
+                    f"if _st_s1 == {subtile_count_var} - 1:\n"
+                    "    cute.arch.fence_view_async_tmem_load()\n"
+                    "    with cute.arch.elect_one():\n"
+                    f"        {acc_pipeline}.consumer_release({acc_state})"
                 )
-            p1_lines.extend(
-                [
-                    f"{new_m} = cute.arch.fmax({m_var}, {sub_m}, nan=True)",
-                    f"{msub_v} = cutlass.select_({new_m} == cutlass.Float32(-float('inf')), cutlass.Float32(0.0), {new_m})",
-                    f"{scale_m} = {exp_op}({m_var} - {msub_v}, fastmath={fast_math_flag})",
-                    f"{m_var} = {new_m}",
-                ]
+            p1_lines.extend(_subtile_aux_lines(s1_aux_nodes, masked=masked))
+            acc_leaves1 = _emit_load_acc_leaves(p1_lines, "1")
+            acc_ssa1 = acc_leaves1[acc_root]
+            p1_bypass_src, p1_sole_user = _terminal_float_cast_bypass(p1_store)
+            p1_skip_cast = (
+                frozenset({p1_store.value_node})
+                if (p1_store is not None and p1_bypass_src is not None and p1_sole_user)
+                else frozenset()
             )
-            exp_frag = df.new_var("tcgen05_st_lse_e")
-            p1_lines.append(
-                f"{exp_frag} = {exp_op}({x_var} - {msub_v}, fastmath={fast_math_flag})"
+            s1_bound = emit_fx_dag(
+                plan.stage1_dag,
+                {**leaf_vars, **acc_leaves1},
+                df.new_var,
+                p1_lines,
+                prefix="tcgen05_st_p1",
+                skip_nodes=p1_skip_cast,
             )
-            if col_guard_needed:
-                p1_lines.append(f"{l_var} = {l_var} * {scale_m}")
-                _emit_scalar_tree_fold(
-                    p1_lines,
-                    op="sum",
-                    frag_var=exp_frag,
-                    partial_var=l_var,
-                    tmp_rmem=tmp_rmem,
-                    col_mask_expr=(sub_coords_var, plan.n_size, 0.0),
+            if p1_store is not None:
+                p1_spec = plan.stage1_dag.output_specs[p1_store.value_node]
+                if p1_bypass_src is not None and p1_bypass_src in s1_bound:
+                    p1_val_ssa = s1_bound[p1_bypass_src]
+                    p1_needs_cast = True
+                else:
+                    p1_val_ssa = s1_bound[p1_store.value_node]
+                    p1_needs_cast = p1_spec.actual_dtype != p1_store.tensor.dtype
+                p1_out = (
+                    f"({p1_val_ssa}).to({tile_dtype_str})"
+                    if p1_needs_cast
+                    else p1_val_ssa
                 )
-            else:
+                p1_lines.append(f"{ttr_rout}.store({p1_out})")
+                _store_subtile(p1_lines, "_st_s1")
+            # Fold Stage-1 reductions + single-pass online LSE + register top-k.
+            lse_max_handled: set[int] = set()
+            for pair in plan.online_lse_pairs:
+                m_var = red_vars[pair.max_reduction_index]
+                l_var = red_vars[pair.sum_reduction_index]
+                x_var = s1_bound.get(pair.input_node, acc_ssa1)
+                sub_m = df.new_var("tcgen05_st_lse_sm")
+                new_m = df.new_var("tcgen05_st_lse_nm")
+                msub_v = df.new_var("tcgen05_st_lse_msub")
+                scale_m = df.new_var("tcgen05_st_lse_sc")
+                exp_op = "cute.math.exp2" if pair.uses_exp2 else "cute.math.exp"
+                if masked:
+                    # Mask before both reductions. exp(-inf - m) contributes
+                    # zero, including when the whole subtile is -inf and the
+                    # subtraction below uses zero for m.
+                    valid = df.new_var("tcgen05_st_lse_valid")
+                    masked_x = df.new_var("tcgen05_st_lse_input")
+                    p1_lines.extend(
+                        [
+                            f"{valid} = cute.make_rmem_tensor({tmp_rmem}.shape, cutlass.Boolean)",
+                            (
+                                f"for _st_ri in cutlass.range_constexpr(cute.size({valid})):\n"
+                                f"    {valid}[_st_ri] = {sub_coords_var}[_st_ri][1] < cutlass.Int32({plan.n_size})"
+                            ),
+                            f"{masked_x} = cute.where({valid}.load(), {x_var}, -float('inf'))",
+                        ]
+                    )
+                    x_var = masked_x
+                p1_lines.extend(
+                    [
+                        f"{sub_m} = {x_var}.reduce(cute.ReductionOp.MAX, -float('inf'), 0)",
+                        f"{new_m} = cute.arch.fmax({m_var}, {sub_m}, nan=True)",
+                        f"{msub_v} = cutlass.select_({new_m} == cutlass.Float32(-float('inf')), cutlass.Float32(0.0), {new_m})",
+                        f"{scale_m} = {exp_op}({m_var} - {msub_v}, fastmath={fast_math_flag})",
+                        f"{m_var} = {new_m}",
+                    ]
+                )
+                exp_frag = df.new_var("tcgen05_st_lse_e")
                 p1_lines.append(
-                    f"{l_var} = {l_var} * {scale_m} + {exp_frag}.reduce(cute.ReductionOp.ADD, 0.0, 0)"
+                    f"{exp_frag} = {exp_op}({x_var} - {msub_v}, fastmath={fast_math_flag})"
                 )
-            lse_max_handled.add(pair.max_reduction_index)
-
-        for i, r in enumerate(plan.reductions):
-            if i in lse_max_handled or i in lse_by_sum:
-                continue
-            if r.op == "topk":
-                assert r.k_top is not None
-                x_var = s1_bound.get(r.input_node, acc_ssa1)
-                p1_lines.append(f"{tmp_rmem}.store({x_var})")
-                _emit_topk_insert(
-                    p1_lines,
-                    val_rmem=tmp_rmem,
-                    k_top=r.k_top,
-                    tk_vals=tk_vals_by_red[i],
-                    tk_idxs=tk_idxs_by_red[i],
-                    sub_coords_var=sub_coords_var,
-                    n_size=plan.n_size,
+                # Sum each fragment before adding it to the running total.
+                # A serial FP32 sum of [1, exp(-17), ...] loses every tail term.
+                p1_lines.extend(
+                    [
+                        f"{tmp_rmem}.store({exp_frag})",
+                        f"_st_terms = cute.size({tmp_rmem})",
+                        (
+                            "for _st_level in cutlass.range_constexpr((_st_terms - 1).bit_length()):\n"
+                            "    _st_step = 1 << _st_level\n"
+                            "    for _st_ri in cutlass.range_constexpr(0, _st_terms - _st_step, 2 * _st_step):\n"
+                            f"        {tmp_rmem}[_st_ri] = {tmp_rmem}[_st_ri] + {tmp_rmem}[_st_ri + _st_step]"
+                        ),
+                        f"{l_var} = {l_var} * {scale_m} + {tmp_rmem}[0]",
+                    ]
                 )
-            elif r.input_dag is None:
-                _fold(p1_lines, r, s1_bound[r.input_node], red_vars[i])
+                lse_max_handled.add(pair.max_reduction_index)
 
-        _scan(p1_lines)
+            for i, r in enumerate(plan.reductions):
+                if i in lse_max_handled or i in lse_by_sum:
+                    continue
+                if r.op == "topk":
+                    assert r.k_top is not None
+                    x_var = s1_bound.get(r.input_node, acc_ssa1)
+                    p1_lines.append(f"{tmp_rmem}.store({x_var})")
+                    insert = _topk_insert(
+                        tk_vals_by_red[i],
+                        tk_idxs_by_red[i],
+                        softmax_fused=r.softmax_fused,
+                        n_size=plan.n_size,
+                        value=(
+                            f"{tmp_rmem}[_st_ti] if _tk_col < cutlass.Int32({plan.n_size}) "
+                            "else cutlass.Float32(-float('inf'))"
+                        ),
+                        column="_tk_col",
+                    )
+                    p1_lines.append(
+                        f"for _st_ti in cutlass.range_constexpr(cute.size({tmp_rmem})):\n"
+                        f"    _tk_col = cutlass.Int32({sub_coords_var}[_st_ti][1])\n"
+                        + textwrap.indent(insert, "    ")
+                    )
+                elif r.input_dag is None:
+                    _fold(p1_lines, r, s1_bound[r.input_node], red_vars[i], masked)
+            return p1_lines
 
-        # Warp-pair SMEM exchange (bm=64 1-CTA or bm=128 2-CTA): warp w+2
+        _scan(_first_pass)
+
+        # Warp-pair SMEM exchange (bm=128 2-CTA): warp w+2
         # hands its half-row partials to warp w, which combines them (including
         # rescaled online-LSE) and broadcasts back when Stage 2 re-reads TMEM.
         store_row_guard = f"{row_var} < cutlass.Int32({plan.m_size})"
@@ -1994,50 +2075,85 @@ def codegen_tcgen05_staged_epilogue(
                 ]
             )
             store_row_guard = f"{warp} < cutlass.Int32(2) and {store_row_guard}"
+        elif ownership == "lanes":
+            # With ld.16x64b the column parity is lane bit 1. Both lanes
+            # need the result in pass 2, but only one writes the row.
+            store_row_guard = f"(cute.arch.lane_idx() & cutlass.Int32(2)) == cutlass.Int32(0) and {store_row_guard}"
+
+        def _read_peer_values(local: list[str]) -> list[str]:
+            # The other half of a row belongs to lane ^ 2 or warp w+2.
+            # Take all the inputs before combining into any local register.
+            if ownership == "lanes":
+                peers = [df.new_var("tcgen05_st_peer") for _ in local]
+                for peer, v in zip(peers, local, strict=True):
+                    pathb_lines.append(
+                        f"{peer} = cute.arch.shuffle_sync_bfly({v}, offset=2)"
+                    )
+                return peers
+            slots = [
+                f"{exchange}[{wp_slot} + cutlass.Int32({64 * slot})]"
+                for slot in range(len(local))
+            ]
+            pathb_lines.extend(
+                [
+                    f"if {warp} >= cutlass.Int32(2):\n"
+                    + "\n".join(
+                        f"    {slot} = {v}"
+                        for slot, v in zip(slots, local, strict=True)
+                    ),
+                    f"{wp_bar}.arrive_and_wait()",
+                ]
+            )
+            return slots
 
         def _exchange(scalar_red_indices: list[int]) -> None:
-            if ownership == "warp_pair" and scalar_red_indices:
+            if not scalar_red_indices or ownership == "thread":
+                return
+            lse_pairs_by_max: dict[int, list[OnlineLsePair]] = {}
+            for pair in plan.online_lse_pairs:
+                lse_pairs_by_max.setdefault(pair.max_reduction_index, []).append(pair)
+            other_half = _read_peer_values([red_vars[i] for i in scalar_red_indices])
+            peers = dict(zip(scalar_red_indices, other_half, strict=True))
+            lse_done: set[int] = set()
+            for m_i, pairs in lse_pairs_by_max.items():
+                if m_i not in peers:
+                    continue
+                m_v = red_vars[m_i]
+                om = peers[m_i]
+                nm = df.new_var("tcgen05_st_wp_nm")
+                msub = df.new_var("tcgen05_st_wp_msub")
                 pathb_lines.extend(
                     [
-                        f"if {warp} >= cutlass.Int32(2):\n"
-                        + "\n".join(
-                            f"    {exchange}[{wp_slot} + cutlass.Int32({64 * slot_i})] = {red_vars[r_i]}"
-                            for slot_i, r_i in enumerate(scalar_red_indices)
-                        ),
-                        f"{wp_bar}.arrive_and_wait()",
+                        f"{nm} = cute.arch.fmax({m_v}, {om}, nan=True)",
+                        f"{msub} = cutlass.select_({nm} == cutlass.Float32(-float('inf')), cutlass.Float32(0.0), {nm})",
                     ]
                 )
-                slot_of_red = {r_i: s_i for s_i, r_i in enumerate(scalar_red_indices)}
-                wp_lse_done: set[int] = set()
-                for pair in plan.online_lse_pairs:
-                    m_i, l_i = pair.max_reduction_index, pair.sum_reduction_index
-                    if m_i not in slot_of_red:
-                        continue
-                    m_v, l_v = red_vars[m_i], red_vars[l_i]
-                    om = f"{exchange}[{wp_slot} + cutlass.Int32({64 * slot_of_red[m_i]})]"
-                    ol = f"{exchange}[{wp_slot} + cutlass.Int32({64 * slot_of_red[l_i]})]"
-                    nm = df.new_var("tcgen05_st_wp_nm")
-                    msub = df.new_var("tcgen05_st_wp_msub")
+                for pair in pairs:
+                    l_i = pair.sum_reduction_index
+                    l_v = red_vars[l_i]
+                    ol = peers[l_i]
                     exp_op = "cute.math.exp2" if pair.uses_exp2 else "cute.math.exp"
-                    pathb_lines.extend(
-                        [
-                            f"{nm} = cute.arch.fmax({m_v}, {om}, nan=True)",
-                            f"{msub} = cutlass.select_({nm} == cutlass.Float32(-float('inf')), cutlass.Float32(0.0), {nm})",
-                            (
-                                f"{l_v} = {l_v} * {exp_op}({m_v} - {msub}, fastmath={fast_math_flag}) "
-                                f"+ {ol} * {exp_op}({om} - {msub}, fastmath={fast_math_flag})"
-                            ),
-                            f"{m_v} = {nm}",
-                        ]
-                    )
-                    wp_lse_done.update((m_i, l_i))
-                for r_i in scalar_red_indices:
-                    if r_i in wp_lse_done:
-                        continue
-                    other = f"{exchange}[{wp_slot} + cutlass.Int32({64 * slot_of_red[r_i]})]"
                     pathb_lines.append(
-                        f"{red_vars[r_i]} = {_combine_scalar(plan.reductions[r_i].op, red_vars[r_i], other)}"
+                        f"{l_v} = {l_v} * {exp_op}({m_v} - {msub}, fastmath={fast_math_flag}) "
+                        f"+ {ol} * {exp_op}({om} - {msub}, fastmath={fast_math_flag})"
                     )
+                    if ownership == "lanes" and plan.needs_second_tmem_pass:
+                        # The two FMA orders may round differently. Read the
+                        # same sum for the odd and even columns in pass 2.
+                        pathb_lines.append(
+                            f"{l_v} = cute.arch.shuffle_sync({l_v}, cute.arch.lane_idx() & cutlass.Int32(29))"
+                        )
+                    lse_done.add(l_i)
+                pathb_lines.append(f"{m_v} = {nm}")
+                lse_done.add(m_i)
+            for r_i in scalar_red_indices:
+                if r_i in lse_done:
+                    continue
+                other = peers[r_i]
+                pathb_lines.append(
+                    f"{red_vars[r_i]} = {_combine_scalar(plan.reductions[r_i].op, red_vars[r_i], other)}"
+                )
+            if ownership == "warp_pair":
                 if plan.needs_second_tmem_pass:
                     # Broadcast combined reductions back from warp w to warp w+2
                     # so all 4 warps hold identical Stage-1b values during Pass 2.
@@ -2068,6 +2184,33 @@ def codegen_tcgen05_staged_epilogue(
             ]
         )
 
+        def _merge_topk(i: int, vals: list[str]) -> None:
+            # Each winner of the full row must win in its half. Reuse the
+            # scalar exchange for k (value, column) pairs. Only the row
+            # owner stores the merged registers.
+            idxs = tk_idxs_by_red[i]
+            local = []
+            for v, col in zip(vals, idxs, strict=True):
+                local.extend((v, f"{col}.bitcast(cutlass.Float32)"))
+            peers = _read_peer_values(local)
+            for v, col in zip(peers[::2], peers[1::2], strict=True):
+                pathb_lines.append(
+                    _topk_insert(
+                        vals,
+                        idxs,
+                        softmax_fused=plan.reductions[i].softmax_fused,
+                        n_size=plan.n_size,
+                        value=v,
+                        column=f"{col}.bitcast(cutlass.Int32)",
+                    )
+                )
+            if ownership == "warp_pair":
+                pathb_lines.append(f"{wp_bar}.arrive_and_wait()")
+
+        if ownership != "thread":
+            for i, vals in tk_vals_by_red.items():
+                _merge_topk(i, vals)
+
         # Finalize online-LSE sum for rows where every element was -inf:
         # eager ``sum(exp(-inf - (-inf)))`` yields NaN, while mixed -inf +
         # finite rows stay finite from the guarded subtile update above.
@@ -2092,20 +2235,25 @@ def codegen_tcgen05_staged_epilogue(
             if r.input_dag is not None:
                 # Each fold sees the completed (and rounded) values of
                 # earlier reductions in FX order, including an earlier mean.
-                lines = _scan_start(stores=False)
-                lines.extend(
-                    _subtile_aux_lines(_dag_used_leaves(r.input_dag, subtile_aux_keys))
-                )
-                leaves = _emit_load_acc_leaves(lines, "reduction")
-                values = emit_fx_dag(
-                    r.input_dag,
-                    {**row_red_bound, **leaves},
-                    df.new_var,
-                    lines,
-                    prefix="tcgen05_st_fold",
-                )
-                _fold(lines, r, values[r.input_node], red_vars[i])
-                _scan(lines)
+
+                def _later_pass(
+                    masked: bool, r: EpilogueReduction = r, rv: str = red_vars[i]
+                ) -> list[str]:
+                    assert r.input_dag is not None
+                    lines = _scan_start(stores=False)
+                    leaves = _dag_used_leaves(r.input_dag, subtile_aux_keys)
+                    lines.extend(_subtile_aux_lines(leaves, masked=masked))
+                    values = emit_fx_dag(
+                        r.input_dag,
+                        {**row_red_bound, **_emit_load_acc_leaves(lines, "reduction")},
+                        df.new_var,
+                        lines,
+                        prefix="tcgen05_st_fold",
+                    )
+                    _fold(lines, r, values[r.input_node], rv, masked)
+                    return lines
+
+                _scan(_later_pass)
                 _exchange([i])
             if r.is_mean:
                 mean_w = (
@@ -2177,16 +2325,17 @@ def codegen_tcgen05_staged_epilogue(
                 tk_is = tk_idxs_by_red[r_idx]
                 if st.kind == "topk_values":
                     out_vs = list(tk_vs)
-                    if (
-                        r_tk.softmax_fused
-                        and r_tk.softmax_lse_pair_index is not None
-                        and r_tk.softmax_lse_pair_index < len(plan.online_lse_pairs)
-                    ):
+                    if r_tk.softmax_lse_pair_index is not None:
                         pair = plan.online_lse_pairs[r_tk.softmax_lse_pair_index]
                         m_v = red_vars[pair.max_reduction_index]
                         l_v = red_vars[pair.sum_reduction_index]
+                        scale = (
+                            f"* (cutlass.Float32(1.0) / {l_v})"
+                            if r_tk.softmax_reciprocal
+                            else f"/ {l_v}"
+                        )
                         out_vs = [
-                            f"(cute.math.exp({v} - {m_v}, fastmath={fast_math_flag}) / {l_v})"
+                            f"(cute.math.exp({v} - {m_v}, fastmath={fast_math_flag}) {scale})"
                             for v in out_vs
                         ]
                     if st.topk_renormalize:

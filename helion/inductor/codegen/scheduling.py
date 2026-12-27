@@ -15,9 +15,11 @@ from torch._inductor.codegen.common import WorkspaceZeroMode
 from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import EnableReduction
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import MultiOutputReduction
 from torch._inductor.ir import Reduction
 from torch._inductor.ops_handler import OpsHandler
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -51,6 +53,8 @@ from ..support import is_native_matmul
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
+from ..support import rank_node
+from ..support import split_readers
 from .columns import ColumnValues
 from .kernel import ARG_REDUCTIONS
 from .kernel import REDUCTIONS
@@ -70,12 +74,12 @@ from .tiling import natural_tiling
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     import torch
     from torch._inductor.codegen.multi_kernel import MultiKernel
     from torch._inductor.codegen.simd import SIMDKernel
-    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
     from torch._inductor.scheduler import FusedSchedulerNode
     from torch._inductor.scheduler import Scheduler
     from torch._inductor.tiling_utils import CoalesceVarAnalysis
@@ -141,14 +145,23 @@ def backend_ops(backend: str) -> OrderedSet[str]:
     index_expr, value_expr and masked are HelionKernel code (hl.load, tile
     indices) rather than torch calls, rand is hl.rand(...), which CuTe
     compiles though its op overrides have no rand, and randn and randint64
-    call helpers in rng.py."""
+    call helpers in rng.py. to_dtype_bitcast emits e.g. x.view(torch.int32),
+    which CuTe lowers directly through view_dtype_lowering."""
     cls = type(get_backend(backend).inductor_op_overrides())
     torch_calls = OrderedSet(
         name
         for name in vars(HelionOverrides)
         if name in vars(OpsHandler)
         and name
-        not in ("index_expr", "value_expr", "masked", "rand", "randn", "randint64")
+        not in (
+            "index_expr",
+            "value_expr",
+            "masked",
+            "rand",
+            "randn",
+            "randint64",
+            "to_dtype_bitcast",
+        )
     )
     missing = OrderedSet(
         name for name in torch_calls if getattr(cls, name) is getattr(OpsHandler, name)
@@ -336,6 +349,9 @@ class HelionScheduling(SIMDScheduling):
         so its loads do not vectorize. A schedule with a matmul keeps
         Inductor's tiling unless it dropped a unit axis (dot_layouts()) or
         loop merging flattened the matrix axes."""
+        if t := rank_node(EnableReduction.filter(node_schedule)):
+            anchor = node_schedule[0] if is_native_matmul(node_schedule[0]) else t
+            return cls.create_tiling(anchor.get_ranges()[0], [reduction_numel]), None
         inductor_tiling, scores = super().get_tiling_and_scores(
             node_schedule, numel, reduction_numel, coalesce_analysis
         )
@@ -454,6 +470,18 @@ class HelionScheduling(SIMDScheduling):
         CuTe requires separate inputs and outputs for this side store.
         A residual added to acc can still reuse its input.
         """
+        nodes = tuple(nodes)
+        if rank_node(nodes):
+            # Returning p and p.topk(k) must not write p back over its
+            # input. CuTe replays the loads to recover the selected values.
+            # Keep internal temporaries available for reuse.
+            outputs = {name for n in nodes for name in n.get_buffer_names()}
+            return OrderedSet(
+                dep.name
+                for node in nodes
+                for dep in node.read_writes.reads
+                if dep.name not in outputs and node.can_inplace(dep)
+            )
         products: OrderedSet[str] = OrderedSet()
         protected: OrderedSet[str] = OrderedSet()
         for node in nodes:
@@ -548,6 +576,8 @@ class HelionScheduling(SIMDScheduling):
         different unit axes (dot_layouts())."""
         if not self._fits_fusion_resources(node1, node2):
             return False
+        if rank_node([*node1.get_nodes(), *node2.get_nodes()]):
+            return True
         layouts = dot_layouts(node2)
         if len(dot_layouts(node1) | layouts) > 1:
             return False
@@ -576,21 +606,28 @@ class HelionScheduling(SIMDScheduling):
     def _native_matmul_row_split(
         nodes: Sequence[BaseSchedulerNode],
     ) -> tuple[sympy.Expr, int, int] | None:
+        # A router over eight experts can keep all of them. v.sum(-1) of
+        # v, i = p.topk(8) then has the shape of a sum over the product's
+        # row, but both belong to the one kernel that ranks the row:
+        #     tmp10, tmp11 = torch.topk(tmp9, 8, -1, largest=True)
+        #     tmp12 = torch.sum(tmp10, -1)
+        if rank_node(nodes):
+            return None
         # Use Inductor's row-epilogue dispatch and producer schedule.
         # BMM has a third iteration axis which stays in both folds.
         if nodes and is_native_matmul(dot := nodes[0]):
             sizes, _ = dot.get_ranges()
+            if HelionChoices.matmul_row_pair(nodes):
+                return sizes[0], int(sizes[1]), 1
             if (width := group_width(nodes)) is not None:
                 return sympy.Integer(int(sympy_product(sizes)) // width), width, 1
             if len(sizes) == 3 and isinstance(sizes[-1], sympy.Integer):
-                first = 2 if len(nodes) > 1 and not nodes[1].is_reduction() else 1
-                source = nodes[first - 1]
-                rows = nodes[first:]
-                if len(rows) == 2 and not rows[1].is_reduction():
-                    rows = rows[:1]
+                body, _ = split_readers(nodes)
+                first = 2 if len(body) > 1 and not body[1].is_reduction() else 1
+                source = body[first - 1]
                 if isinstance(source, SchedulerNode) and all(
                     HelionChoices.batched_reduction_axis(dot, node, source)
-                    for node in rows
+                    for node in body[first:]
                 ):
                     return sympy_product(sizes[:2]), int(sizes[2]), first
         return SIMDScheduling._native_matmul_row_split(nodes)
@@ -598,12 +635,16 @@ class HelionScheduling(SIMDScheduling):
     def _native_matmul_row_epilogue_can_fuse(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        nodes = node1.get_nodes()
-        if not isinstance(node2, SchedulerNode) and not (
-            is_native_matmul(nodes[0]) and len(nodes[0].get_ranges()[0]) == 3
+        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+        if (
+            HelionChoices.leading_reduction(node2) is node2
+            and node2.is_reduction()
+            and not isinstance(node2, SchedulerNode)
+            and not (is_native_matmul(nodes[0]) and len(nodes[0].get_ranges()[0]) == 3)
         ):
-            return False
-        return HelionChoices.matmul_reduction([*nodes, *node2.get_nodes()])
+            # Inductor schedules both slots of an online reduction together.
+            return HelionChoices.matmul_row_pair(nodes)
+        return HelionChoices.matmul_reduction(nodes)
 
     @staticmethod
     def matmul_reductions(
@@ -614,31 +655,57 @@ class HelionScheduling(SIMDScheduling):
             # The reduction and all its users live in the same tile.
             # It does not need a workspace or an extra kernel.
             return ()
-        if len(dot.get_ranges()[0]) == 3:
+        batched = len(dot.get_ranges()[0]) == 3
+        body = cast("list[SchedulerNode]", split_readers(nodes)[0])
+        if batched or HelionChoices.matmul_row_pair(nodes):
             partials = []
-            source = dot if nodes[1].is_reduction() else nodes[1]
-            for row in nodes[1:]:
+            source = dot if body[1].is_reduction() else body[1]
+            for row in body[1:]:
                 if not row.is_reduction():
                     continue
-                axis = HelionChoices.batched_reduction_axis(dot, row, source)
+                axis = (
+                    HelionChoices.batched_reduction_axis(dot, row, source)
+                    if batched
+                    else "x"
+                )
                 assert axis and isinstance(row.node, ComputedBuffer)
+                if not batched and not isinstance(row.node.data, MultiOutputReduction):
+                    partials.append(
+                        MatmulReduction(
+                            row.node.get_name(), row.node, "x", persistent=False
+                        )
+                    )
+                    continue
                 (product,) = row.read_writes.reads
                 partials.append(
                     MatmulReduction(
-                        product.name, row.node, axis, persistent=False, batched=True
+                        product.name, row.node, axis, persistent=False, batched=batched
                     )
                 )
             return tuple(partials)
-        row = nodes[-1]
+        row = body[-1]
         (product,) = row.read_writes.reads
         assert isinstance(row.node, ComputedBuffer)
-        persistent = HelionChoices.matrix_sum_plan(dot, len(nodes) > 2) == "row"
+        persistent = HelionChoices.matrix_sum_plan(dot, row, len(body) > 2) == "row"
         # For a short axis, transpose the product if needed to turn that
         # axis into a full row. Partial tiles keep the output orientation.
         outer = not persistent and HelionChoices.reduces_matrix_rows(dot)
         return (
             MatmulReduction(product.name, row.node, "y" if outer else "x", persistent),
         )
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _keep_inputs(nodes: Iterable[SchedulerNode]) -> Iterator[None]:
+        """Store no output in a buffer that nodes read."""
+        protected = V.graph.never_reuse_but_free_buffers
+        added = OrderedSet(dep.name for sn in nodes for dep in sn.read_writes.reads)
+        added -= protected
+        protected.update(added)
+        try:
+            yield
+        finally:
+            protected.difference_update(added)
 
     def _codegen_native_matmul_row_epilogue(self, nodes: list[SchedulerNode]) -> Any:  # noqa: ANN401
         # Inductor dispatches both full rows and partial tiles here.
@@ -647,21 +714,45 @@ class HelionScheduling(SIMDScheduling):
             return super()._codegen_native_matmul_row_epilogue(nodes)
         # Build the folds before finalizing the dot, which can remove
         # their inputs from the scheduler's live buffers.
-        trailing = [] if nodes[-1].is_reduction() else nodes[-1:]
-        rows = nodes[: len(nodes) - len(trailing)][-len(epilogues) :]
-        folds = self.partial_folds(rows, epilogues, trailing)
+        body, trailing = cast(
+            "tuple[list[SchedulerNode], list[SchedulerNode]]", split_readers(nodes)
+        )
+        # The wrapper allocates every output of the group before the dot.
+        # Reusing an input of the fold for its output needs an assignment
+        # there. Without one the fold reads the new buffer as that input:
+        #     buf0 = torch.ops.aten.cumsum.default(arg2_1, dim=0, dtype=None)
+        #     buf4 = empty_strided_cuda((8192, ), (1, ), torch.float32)
+        #     buf1_partials_0, buf1_partials_1 = dot(arg1_1, arg0_1, buf1)
+        #     fold(buf1_partials_0, buf1_partials_1, buf4)  # in_out0 = buf4
+        # Pass buf0 and buf4 instead.
+        with self._keep_inputs(trailing):
+            folds = self.partial_folds(body[-len(epilogues) :], epilogues, trailing)
+        for fold, _, _ in folds:
+            # A sum that only the fold's own nodes read needs no buffer.
+            V.graph.removed_buffers.update(fold.removed_buffers)
         # The scheduler's last use spans both launches. A pointwise
-        # consumer of the statistics runs in the fold:
-        #     high = dot(a, b)
-        #     fold(high, scaled)
-        # Keep what it reads alive until that last call.
+        # consumer of the statistics can also read a separate input:
+        #     high, total = dot(a, b, logits)
+        #     del target
+        #     fold(high, total, target, logits, loss)
+        # Keep its inputs alive until that last call.
         assert self.scheduler is not None
         pending = self.scheduler.buffer_names_to_free
         delayed = pending & OrderedSet(
             dep.name for sn in trailing for dep in sn.read_writes.reads
         )
         pending.difference_update(delayed)
-        kernel = super()._codegen_native_matmul_row_epilogue(nodes)
+        # Nothing reads h after the gradient of F.relu(h) ** 2, so Inductor
+        # would store the gradient there:
+        #     tmp2 = in_out0[tile_y, tile_x].to(torch.float32)
+        #     ...
+        #     in_out0[tile_y, tile_x] = tmp10
+        #     ws[...] = torch.sum(tmp11.view(parts, 128, tile_x), 1)
+        # CuTe computes partials on tcgen05 only beside a separate output. The
+        # other paths have no default tile for the 128 rows of each partial:
+        #     reduction axis 0 has no thread budget left
+        with self._keep_inputs(body if helion_config.backend == "cute" else ()):
+            kernel = super()._codegen_native_matmul_row_epilogue(nodes)
         self.launch_partial_folds(folds)
         if delayed:
             pending.update(delayed)
@@ -681,7 +772,15 @@ class HelionScheduling(SIMDScheduling):
             ]
             selected = [e for _, e in inputs]
             epilogue = selected[0]
-            schedule = [r for r, _ in inputs] + list(trailing)
+            # y.sum(1) * 2 and y.sum(2) * 2 of a batched product read
+            # the sums of two different folds.
+            names = OrderedSet(r.get_name() for r, _ in inputs)
+            readers = [
+                sn
+                for sn in trailing
+                if len(inputs) == len(rows) or names & sn.ancestors
+            ]
+            schedule = [r for r, _ in inputs] + readers
             features = self._kernel_features_from_nodes(schedule)
             free_dims = [features.numel]
             if epilogue.batched and axis == "y":
@@ -694,12 +793,35 @@ class HelionScheduling(SIMDScheduling):
                 override_persistent_reduction=True,
                 override_cooperative_reduction=False,
                 no_runs=True,
-                fold=epilogue,
+                folds=selected,
             )
-            if not epilogue.batched and not trailing:
+            if (
+                not epilogue.batched
+                and not readers
+                and not isinstance(epilogue.output.data, MultiOutputReduction)
+            ):
                 with fold:
                     for e in selected:
                         fold.fold_partial(e)
+                    fold.codegen_body()
+            elif len(selected) > 2:
+                with fold:
+                    for e in selected[2:]:
+                        value = fold.partial_input(e)
+                        total = fold.reduce_block_value(
+                            e.function, value, e.output.get_dtype()
+                        )
+                        V.ops.store_reduction(
+                            e.output.get_name(), fold.symbols["x"], total
+                        )
+                    self._codegen_node_schedule_body(
+                        [
+                            node
+                            for node in features.node_schedule
+                            if node not in schedule[2 : len(selected)]
+                        ],
+                        fold,
+                    )
                     fold.codegen_body()
             else:
                 self.codegen_node_schedule_with_kernel(features.node_schedule, fold)
@@ -735,11 +857,19 @@ class HelionScheduling(SIMDScheduling):
                     cols.run(nodes)
             return
         assert kernel.epilogues
+        readers = split_readers(nodes)[1] if kernel.full_row else []
         with kernel:
             for epilogue in kernel.epilogues:
                 kernel.store_buffer_names.add(epilogue.output.get_name())
-            self._codegen_node_schedule_body(kernel.features.node_schedule, kernel)
-            kernel.codegen_body()
+            with kernel.reads_full_row(readers):
+                self._codegen_node_schedule_body(kernel.features.node_schedule, kernel)
+                kernel.codegen_body()
+                if readers:
+                    with kernel.rows_only():
+                        self._codegen_node_schedule_body(
+                            [DisableReduction, *readers, EnableReduction], kernel
+                        )
+                        kernel.codegen_body()
 
     def can_fuse_mix_order(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -784,6 +914,18 @@ class HelionScheduling(SIMDScheduling):
         # A failed fusion must not leave an expanded loop on its producer.
         restore_unfused_reindex(node)
         group = node.get_nodes()
+        if selection := rank_node(group):
+            # Coalescing assumes a common pointwise count. Here each
+            # row stays local while its length changes from n to k.
+            schedule: list[Any] = list(group)
+            anchor = selection
+            if is_native_matmul(group[0]):
+                anchor = group[0]
+                schedule = [anchor, DisableReduction, *group[1:], EnableReduction]
+            numel, rnumel = map(sympy.prod, anchor.get_ranges())
+            return self.codegen_node_schedule(
+                SIMDKernelFeatures(schedule, numel, rnumel)
+            )
         if (
             len(group) >= 3
             and is_native_matmul(dot := group[0])
@@ -798,7 +940,12 @@ class HelionScheduling(SIMDScheduling):
                 and sn.is_reduction()
                 and dot.get_buffer_names() & sn.read_writes.buffer_names()
             ]
-            if len(rows) > 1 and group_width(group) is None:
+            # An online reduction has two slots but just one reader.
+            if (
+                len(rows) > 1
+                and not HelionChoices.matmul_row_pair(group)
+                and group_width(group) is None
+            ):
                 return self.codegen_product_reductions(node, dot, rows)
         return super().codegen_node(node)
 
@@ -1046,6 +1193,16 @@ class HelionScheduling(SIMDScheduling):
                 epilogues = self.matmul_reductions(nodes)
                 if epilogues:
                     kernel_kwargs = {**kernel_kwargs, "matmul_reductions": epilogues}
+        if rank_node(kernel_features.scheduler_nodes()):
+            return [
+                HelionKernel(
+                    *kernel_args,
+                    **kernel_kwargs,
+                    override_persistent_reduction=not any(
+                        map(has_dot, kernel_features.scheduler_nodes())
+                    ),
+                )
+            ]
         kernel = HelionKernel(*kernel_args, **kernel_kwargs)
         if kernel.unrolls_runs and kernel.persistent_reduction:
             # A Welford's runs that unroll_runs() declines would stay a tile of

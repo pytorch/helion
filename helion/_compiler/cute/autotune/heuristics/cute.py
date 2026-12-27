@@ -14973,7 +14973,18 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 # registration pass may not have installed its alias facts.
                 register_tensor_alias_specializations(env)
                 if topk_tensors_are_proven_disjoint(plan, env, allow_unbound=True):
-                    enable_cute_topk_search(env.config_spec, plan.selection_dtype)
+                    # A fixed launch can need narrower groups. For example,
+                    # 64 rows x 16 lanes is legal but 64 x 32 is not.
+                    overrides = env.settings.autotune_config_overrides
+                    fixed = (
+                        "cute_topk_lanes_per_row" in overrides
+                        or "cute_topk_rows_per_block" in overrides
+                    )
+                    enable_cute_topk_search(
+                        env.config_spec,
+                        plan.selection_dtype,
+                        n=None if fixed else plan.n,
+                    )
                     env.config_spec.cute_topk_coarse_keys_available = (
                         plan.selection_dtype == torch.float32
                         and 1 < plan.n <= (1 << 23)

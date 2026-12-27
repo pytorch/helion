@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import math
 import operator
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import InputBuffer
+from torch._inductor.ir import MultiOutputReduction
 from torch._inductor.ir import MutableBox
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
@@ -83,13 +85,16 @@ from .column_groups import private_buffers
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
+from .support import TOPK_REDUCTIONS
 from .support import dot_layouts
 from .support import factory_names_rdim
 from .support import is_native_matmul
 from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
+from .support import rank_node
 from .support import rounded_dot
+from .support import split_readers
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -117,14 +122,53 @@ LOOPED_REDUCTIONS = OrderedSet(
     ]
 )
 
+# The reductions of a matrix product whose tiles write partial results that a
+# second kernel folds (HelionChoices.matmul_reduction()), and the ATen
+# operators that lower to one of them.
+MATRIX_FOLDS = ("sum", "max", "min")
+MATMULS = OrderedSet(
+    [
+        torch.ops.aten.mm.default,
+        torch.ops.aten.bmm.default,
+        torch.ops.aten.addmm.default,
+        torch.ops.aten.baddbmm.default,
+    ]
+)
+MATRIX_REDUCTIONS = OrderedSet(
+    [
+        torch.ops.aten.sum.dim_IntList,
+        torch.ops.aten.mean.dim,
+        torch.ops.aten.amax.default,
+        torch.ops.aten.amin.default,
+        torch.ops.aten.max.dim,
+        torch.ops.aten.min.dim,
+    ]
+)
+
 # The longest rdim of an online-softmax reduction that the CuTe backend reads as
-# one block all the same, in a kernel that reads each rdim again after it
-# (rereads_rdim()): its max, its sum of exps and the rest each pass over an rdim
-# the autotuner can keep in registers (cute_reduction_reloads), or in a
-# cluster's, where the loop reads it twice. Rdims of 262144 (a softmax over
-# [8192, 262144] bf16) are the longest measured faster so.
+# one block all the same: its max and its sum of exps each pass over an rdim the
+# autotuner can keep in registers (cute_reduction_reloads), or in a cluster's.
+# The loop reads the rdim again for softmax(x, -1). For logsumexp(x, -1) it reads
+# it once, but merges the max and the sum of every chunk: 19.7 us over [1024,
+# 32768] bf16 on GB300, and 14.5 as one block. Rdims of 262144 are the longest
+# measured faster so.
 PERSISTENT_SOFTMAX_RDIM = 2**18
-# The same for a Welford reduction, as a LayerNorm's var_mean before the pass
+# The same for an rdim of an odd number of elements (holds_softmax_row()).
+UNPACKED_SOFTMAX_RDIM = 2**14
+# Instructions per element of the online softmax of a row and the maximum
+# that selects a target (max, subtract, exp, sum, compare, select, max): in a
+# kernel of their own, and in the epilogue of the matmul that computes the
+# row (HelionChoices.softmax_epilogue_pays()). Fitted on GB300 to 26 products
+# of 2 to 34 million elements with K from 160 to 2048.
+SOFTMAX_ROW_OPS = 12
+SOFTMAX_EPILOGUE_OPS = 14
+# The epilogue of a kernel that stores several results runs at this part of the
+# rate of a kernel that only reads the product.
+SOFTMAX_EPILOGUE_SHARE = 0.5
+# The threads of a CTA, which one block of a softmax row spreads over.
+CTA_THREADS = 1024
+# The same for a Welford reduction in a kernel that reads each rdim again after
+# it (rereads_rdim()), as a LayerNorm's var_mean before the pass
 # that normalizes each element: one block computes the mean, then the sum of
 # squared deviations from it and the normalized values, each over an rdim the
 # autotuner can keep in registers, where the loop reads the rdim twice (its
@@ -143,17 +187,15 @@ STOCK_PERSISTENT_RDIM = {"inner": 1024 * 16, "other": 64 * 16}
 
 
 def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
-    """Whether a kernel with a reduction of ``reduction_type`` (an online
-    softmax or a Welford reduction) reads each rdim again after it: another
-    reduction over the rdim or a value of each element of it that depends on
-    the reduction's results, as the output of softmax(x, -1) or the sum of it,
-    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
-    where one block reads it once; a kernel that only reduces the rdim, as
-    cross-entropy's max and log-sum-exp, reads it once either way, and one
-    block of 262144 lanes is slower than the loop for them. So does one that
-    also writes a value of each element the reduction's results do not reach,
-    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
-    the loop writes it in the pass that reduces the rdim."""
+    """Whether a kernel with a reduction of ``reduction_type`` (a Welford
+    reduction, say) reads each rdim again after it: another reduction over the
+    rdim or a value of each element of it that depends on the reduction's
+    results, as a LayerNorm's normalized values. Its loop then reads the rdim
+    twice, where one block reads it once. A kernel that only reduces the rdim,
+    as var_mean(x, -1), reads it once either way. So does one that also writes
+    a value of each element the reduction's results do not reach, as y = x * 2
+    beside the variance of y: the loop writes it in the pass that reduces the
+    rdim."""
     total = sympy.Mul(features.numel, features.reduction_numel)
     nodes = features.scheduler_nodes()
     # The buffers the reduction's results reach, in kernel order: its own, then
@@ -175,6 +217,60 @@ def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
         ):
             return True
         reached.update(node.get_buffer_names())
+    return False
+
+
+def holds_softmax_row(rdim: sympy.Expr) -> bool:
+    """Whether one block should compute the max of a row and its sum of exps.
+
+    The second pass needs the row again, and 1024 threads can hold it. Rows of
+    50257 logits start at odd addresses, where no packet loads two of them:
+
+        load = in0[row, col].load() if col < 50257 else 0
+        cache[i] = load
+
+    Each value takes a register of its own then, 50 a thread, and a second CTA
+    does not fit on the SM. A loop with a few threads per row holds nothing.
+    """
+    sizevars = V.graph.sizevars
+    return sizevars.statically_known_multiple_of(
+        rdim, 2
+    ) or sizevars.statically_known_leq(rdim, UNPACKED_SOFTMAX_RDIM)
+
+
+def combines_softmax_chunks(features: SIMDKernelFeatures) -> bool:
+    """Whether the kernel computes the statistics of chunks of rows, which a
+    second online softmax combines. Inductor splits a few long rows:
+
+        for tile_y, tile_x in hl.tile([501, 257]):
+            for tile_r in hl.tile(256):
+                tmp0 = in0[tile_y, tile_r, tile_x]
+
+    holds_softmax_row() spreads one row over the threads of a CTA. A chunk of
+    at most CTA_THREADS elements leaves them to the 128757 chunks instead, and
+    each thread of the block holds its whole chunk of 256: 41.7 instead of
+    32.1 us for the cross entropy of [257, 128256] FP32 logits in columns on a
+    GB300, and 26.3 instead of 21.4 for 393 chunks of 128 of 512 rows of 50257
+    in BF16. Chunks of 65536 of 256 rows of 131072 stay one block (17.3 us, a
+    loop 25.3). The first kernel of every other split reduction loops (its
+    _split_size). OnlineSoftmaxReduction.create_multilayer() sets none, so ask
+    its readers.
+    """
+    for node in features.scheduler_nodes():
+        if not (
+            isinstance(node.node, ComputedBuffer)
+            and node.node.get_reduction_type() == "online_softmax_reduce"
+        ):
+            continue
+        for output in node.get_outputs():
+            for user in output.users:
+                reader = user.node
+                if (
+                    isinstance(reader, SchedulerNode)
+                    and isinstance(reader.node, ComputedBuffer)
+                    and reader.node.get_reduction_type() == "online_softmax_reduce"
+                ):
+                    return True
     return False
 
 
@@ -441,13 +537,20 @@ def _facts(
 
 
 def matmul_tile(
-    m: int, n: int, k: int, dtype: torch.dtype, device: torch.device, *, batch: int = 1
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    batch: int = 1,
+    **layout: Any,  # noqa: ANN401
 ) -> MatmulTile | None:
     backend = _backend()
     if backend is None or device.type != "cuda":
         return None
     facts = _facts(
-        dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k
+        dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k, **layout
     )
     tile = backend.inductor_matmul_plan(facts).tile
     if tile is None:
@@ -461,24 +564,76 @@ def reduction_fusion_pays(
     ops: int = 1,
     reads: int = 1,
     launches: int = 0,
+    added_ops: int = 0,
+    bytes_per_tile_row: int = 0,
+    whole_row: bool = False,
+    stored: bool = False,
 ) -> bool:
     """Charge only work additional to a separate reduction, in seconds."""
     if tile is None or not tile.partials or tile.rates is None:
         return False
     rates = tile.rates
     elements = tile.batch * tile.m * tile.n
-    per_cta = tile.bm * tile.bn // tile.ctas
+    grid = tile.full_width_grid if whole_row else tile.partials_grid
     # Both paths reduce the live matrix once. A tiled reduction spends
     # scalar instructions on padded slots and the last wave's idle SMs.
-    extra = (tile.waves * tile.sm_count * per_cta - elements) * ops / rates.scalar
-    # An independent GEMM could split K across idle SMs. Only charge
-    # this when the whole grid fits in less than one wave.
-    idle = max(0, tile.sm_count - tile.programs * tile.ctas)
-    extra += idle * per_cta * tile.k / rates.mma
+    slots = (
+        grid.elements
+        if grid is not None
+        else tile.waves * tile.sm_count * tile.bm * tile.bn // tile.ctas
+    )
+    extra = (slots - elements) * ops / rates.scalar
+    # New operations also run on live lanes. Count the traffic for each
+    # row in each column tile, including the partials read by the fold.
+    extra += slots * added_ops / rates.scalar
+    tile_rows = tile.batch * tile.m * -(-tile.n // tile.bn)
+    extra += tile_rows * bytes_per_tile_row / rates.bandwidth
+    # The dot alone could use other tile widths, or split K across SMs
+    # that its grid leaves idle.
+    if grid is not None:
+        extra += grid.lost_macs / rates.mma
+    if whole_row and stored and tile.full_width_strips:
+        # y, y.sum(1) of 200 columns stores y in thirteen strips of one tile:
+        #     out0[tile_x, :] = acc.to(torch.bfloat16)
+        #     out1[tile_x] = torch.sum(acc.to(torch.bfloat16).float(), -1)
+        # The dot alone spreads the columns over CTAs that run side by side.
+        # Each of them still stores at least 64 columns in two strips.
+        extra += max(
+            0.0,
+            (tile.full_width_strips - 2) * rates.strip
+            + (tile.full_width - 64) * rates.strip_column,
+        )
     # A partials fold replaces the old reduction launch. A full row
     # removes it (1.05 us per launch measured with one-warp GPU kernels).
     saved = elements * tile.itemsize * reads / rates.bandwidth
     return extra <= saved + launches * rates.launch
+
+
+def operand_layouts(body: LoopBody, dtype: torch.dtype) -> dict[str, Any]:
+    """The strides and offsets at which a 2-D dot reads its dense operands,
+    a[y, r] and b[r, x], each in either order."""
+    # Prove the operand pitches in the loop body. A normalized
+    # dependency can collapse b[x, r] to b[flat_index] after fusion.
+    # A graph input may also have a nonzero storage offset.
+    if len(body.iter_vars) != 2 or len(body.reduce_vars) != 1:
+        return {}
+    y, x = body.iter_vars
+    (r,) = body.reduce_vars
+    layouts: dict[str, Any] = {}
+    for load in body.memory_usage[MemoryUsageType.LOAD]:
+        assert load.buffer_name is not None
+        index = body.indexing_exprs[load.index_name]
+        index = sympy.expand(index.replace(Identity, lambda arg: arg))
+        axes = [v for v in (y, r, x) if index.has(v)]
+        order = memory_order(
+            index, axes, body.var_ranges, row_alignment=16 // dtype.itemsize
+        )
+        if order is None or axes not in ([y, r], [r, x]):
+            continue
+        name = "a" if axes == [y, r] else "b"
+        layouts[f"{name}_strides"] = tuple(int(index.coeff(v)) for v in axes)
+        layouts[f"{name}_offset"] = storage_offset(V.graph.get_buffer(load.buffer_name))
+    return layouts
 
 
 def matmul_sum_plan(
@@ -489,24 +644,50 @@ def matmul_sum_plan(
     *,
     batch: int = 1,
     columns: bool = False,
-    keep_layout: bool = False,
+    stored: bool = False,
+    launches: int = 0,
 ) -> Literal["row", "partials"] | None:
     # addmm can keep its product in FP32 until the bias is added.
     # The matrix instruction still consumes the operand dtype.
     assert isinstance(product.data, Reduction)
-    dtype = product.data.src_dtype
-    tile = matmul_tile(m, n, k, dtype, product.get_device_or_error(), batch=batch)
-    if tile is not None and tile.full_width and not keep_layout:
+    dtype, device = product.data.src_dtype, product.get_device_or_error()
+    # On its own, a sum over the rows of a [1536, 2048] product also
+    # stores partial sums, [2048, 12] of them, for a second kernel.
+    launches += int(
+        InductorChoices.reduction_split_factor(
+            HelionChoices(), device, n, batch * m, inner_reduction=not columns
+        )
+        > 1
+    )
+    # The dot alone stores the product, and the sum then reads it.
+    pays = functools.partial(reduction_fusion_pays, reads=2)
+    tile = matmul_tile(m, n, k, dtype, device, batch=batch)
+    # A full-column sum transposes the product. If another user needs its
+    # layout, keep the product and write column partials.
+    if tile is not None and tile.full_width and not (columns and stored):
         # A single accumulator per row gives up the N dimension of
         # the grid. Compare that loss with the eliminated fold.
         row = dataclasses.replace(tile, bn=tile.full_width)
-        if reduction_fusion_pays(row, launches=1):
+        # TMA must also be able to read every row of in1[tile_r, :].
+        layouts = operand_layouts(tentative_loop_body(product), dtype)
+        if (
+            pays(row, launches=launches + 1, whole_row=True, stored=stored)
+            and (whole := matmul_tile(m, n, k, dtype, device, **layouts)) is not None
+            and whole.full_width
+        ):
             return "row"
     if columns:
         # Partial sums keep the original orientation, even when lowering
         # reordered the loops to put the reduction on the inner axis.
-        tile = matmul_tile(n, m, k, dtype, product.get_device_or_error(), batch=batch)
-    if reduction_fusion_pays(tile):
+        tile = matmul_tile(n, m, k, dtype, device, batch=batch)
+        # The kernel sums groups of 128 rows. After a single group, the
+        # second kernel copies ws[0], which takes as long as summing the
+        # 128 rows there. CuTe also refuses the store of that group:
+        #     ws[tile_y.begin // 128 + hl.arange(0, parts), tile_x] = ...
+        #     cannot infer unique ownership for a thread-varying store
+        if tile is not None and tile.m == tile.partial_rows:
+            return None
+    if pays(tile, launches=launches):
         return "partials"
     return None
 
@@ -1851,16 +2032,24 @@ def reduces_matrix_axis(
         return False
     expected = sorted(pair for pair in axes if pair[0] != 1)
     layout = list(zip(value.shape, value.stride(), strict=True))
+    kept = []
+    batch: list[int] = []
     if batched:
-        if 0 in dims or layout[0] != axes[0]:
+        # [2, 8, M, N] holds the 16 matrices of a product over [16, M, N].
+        numel, step = axes[0]
+        batch = [i for i, (size, stride) in enumerate(layout) if stride >= step]
+        if (
+            dims.intersection(batch)
+            or contiguous_run(value, batch, stride=step) != numel * step
+        ):
             return False
+        kept.append(axes[0])
     elif sorted(pair for pair in layout if pair[0] != 1) == expected:
         return True
-    kept = []
     step = 0
     extent = 1
     for i, (size, stride) in enumerate(layout):
-        if size == 1:
+        if size == 1 or i in batch:
             continue
         if i in dims:
             extent *= size
@@ -2607,10 +2796,11 @@ class HelionChoices(InductorChoices):
         test_split_reduction_loops); a chunk past UNROLLED_RDIM_MAX that no
         input's full rdim names loops anyway
         (HelionScheduling.create_kernel_choices()). With the CuTe backend, an
-        online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM, and a Welford rdim
-        of up to PERSISTENT_WELFORD_RDIM, is one block all the same in a kernel
-        that reads each rdim again after it (rereads_rdim()), which the
-        autotuner can keep in registers across those passes. Both kernels of
+        online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM is one block all the
+        same, unless it is odd, longer than UNPACKED_SOFTMAX_RDIM and only
+        reduced. So is a Welford rdim of up to PERSISTENT_WELFORD_RDIM in a
+        kernel that reads each rdim again after it (rereads_rdim()). The
+        autotuner can keep it in registers across those passes. Both kernels of
         a matmul's column Welford split (matmul_welford_stage()) also use
         one block. Otherwise a kernel that only reduces the rdim keeps the
         loop, which reads it once. With the Metal backend, a kernel of sums,
@@ -2647,7 +2837,19 @@ class HelionChoices(InductorChoices):
                 ):
                     if V.graph.sizevars.statically_known_leq(
                         features.reduction_numel, longest
-                    ) and rereads_rdim(features, reduction_type):
+                    ) and (
+                        rereads_rdim(features, reduction_type)
+                        or (
+                            reduction_type == "online_softmax_reduce"
+                            and holds_softmax_row(features.reduction_numel)
+                            and not (
+                                V.graph.sizevars.statically_known_leq(
+                                    features.reduction_numel, CTA_THREADS
+                                )
+                                and combines_softmax_chunks(features)
+                            )
+                        )
+                    ):
                         looped = looped - OrderedSet([reduction_type])
             if not any(
                 isinstance(node.node, ComputedBuffer)
@@ -2688,6 +2890,7 @@ class HelionChoices(InductorChoices):
         shared bytes. Still check a split pointwise view in the dot's
         coordinates before using that score.
         """
+        group, reader = reader, HelionChoices.leading_reduction(reader)
         if (
             inductor_config.cuda_backend != "helion"
             or config.backend != "cute"
@@ -2697,6 +2900,12 @@ class HelionChoices(InductorChoices):
             or reader.has_aliasing_or_mutation()
         ):
             return shared
+        if isinstance(group, FusedSchedulerNode):
+            # Align the reduction of [sum, div]. Its readers of one value
+            # per row keep their loops in the fold.
+            score = HelionChoices.align_dot_reader(producer, reader, shared)
+            refresh_group_node_dependencies(group)
+            return score
         dot = producer.get_nodes()[0]
         if (
             not is_native_matmul(dot)
@@ -2772,13 +2981,20 @@ class HelionChoices(InductorChoices):
                     )
                     return score
         elif (
-            reader.node.get_reduction_type() in ("sum", "max")
-            and len(reductions) > 1
+            reader.node.get_reduction_type() in MATRIX_FOLDS
+            and (len(iters) > 1 or len(reductions) > 1)
             and (
-                (len(sizes) == 2 and len(iters) == 1 and iters[0] in sizes)
+                (len(sizes) == 2 and sympy_product(iters) in sizes)
                 or (
                     len(sizes) == 3
-                    and HelionChoices.matmul_reduction([*producer.get_nodes(), reader])
+                    and sympy_product(iters)
+                    in (sympy_product(sizes[:2]), sympy_product(sizes[::2]))
+                    and (
+                        len(iters) > 2
+                        or HelionChoices.matmul_reduction(
+                            [*producer.get_nodes(), reader]
+                        )
+                    )
                 )
             )
         ):
@@ -2790,8 +3006,12 @@ class HelionChoices(InductorChoices):
             reader.merge_loops()
             # An unflatten followed by a two-axis sum can also collapse
             # the two free dimensions. Re-expose B and M for y[b,m,r].
-            if len(sizes) == 3 and tuple(reader.get_ranges()[0]) != tuple(iters):
-                reader.apply_loop_reindexing(iters)
+            # A product of [2, 8, M, K] and [2, 8, K, N] has B = 16.
+            kept = sizes[:2]
+            if sympy_product(iters) != sympy_product(kept):
+                kept = sizes[::2]
+            if len(sizes) == 3 and tuple(reader.get_ranges()[0]) != tuple(kept):
+                reader.apply_loop_reindexing(kept)
             else:
                 reader.refresh_dependencies(
                     normalize=False, need_clear_tiling_cache=True
@@ -2810,6 +3030,18 @@ class HelionChoices(InductorChoices):
         return 0
 
     @staticmethod
+    def leading_reduction(node: BaseSchedulerNode) -> BaseSchedulerNode:
+        """The sum of a group [sum, div] that also reads its result, or `node`."""
+        row, *readers = node.get_nodes()
+        if (
+            type(node) is FusedSchedulerNode
+            and row.is_reduction()
+            and all(HelionChoices.takes_reader(row, sn) for sn in readers)
+        ):
+            return row
+        return node
+
+    @staticmethod
     def align_matmul_reduction(
         producer: BaseSchedulerNode, reader: BaseSchedulerNode
     ) -> int:
@@ -2819,15 +3051,17 @@ class HelionChoices(InductorChoices):
         epilogue. Inductor normally skips two reductions here, but the dot
         reduces K, independent of both M and N.
         """
+        row = HelionChoices.leading_reduction(reader)
         if (
             inductor_config.cuda_backend != "helion"
             or config.backend != "cute"
-            or not isinstance(reader, SchedulerNode)
-            or not isinstance(reader.node, ComputedBuffer)
-            or reader.node.get_reduction_type() not in ("sum", "max")
-            or len(reader.read_writes.reads) != 1
+            or not isinstance(row, SchedulerNode)
+            or not isinstance(row.node, ComputedBuffer)
+            or row.node.get_reduction_type() not in MATRIX_FOLDS
+            or len(row.read_writes.reads) != 1
         ):
             return 0
+        rows = reader.get_nodes()
         parts = producer.get_nodes()
         if (
             not isinstance(producer, (SchedulerNode, FusedSchedulerNode))
@@ -2843,7 +3077,7 @@ class HelionChoices(InductorChoices):
             return 0
         dot = parts[0]
         if len(dot.get_ranges()[0]) == 3:
-            if not HelionChoices.matmul_reduction([*parts, reader]):
+            if not HelionChoices.matmul_reduction([*parts, *rows]):
                 return 0
             # Keep the dot and a returned pointwise tile in the same
             # order. Existing sums use a different iteration rank.
@@ -2857,7 +3091,7 @@ class HelionChoices(InductorChoices):
             return 0
         else:
             targets = [producer]
-        (read,) = reader.read_writes.reads
+        (read,) = row.read_writes.reads
         if not isinstance(read, MemoryDep):
             return 0
         for write in producer.read_writes.writes:
@@ -2873,9 +3107,47 @@ class HelionChoices(InductorChoices):
                     producer, FusedSchedulerNode
                 ):
                     refresh_group_node_dependencies(producer)
-                if HelionChoices.matmul_reduction([*parts, reader]):
+                if HelionChoices.matmul_reduction([*parts, *rows]):
                     return producer.scheduler.score_fusion_memory(producer, reader)
                 break
+        return 0
+
+    @staticmethod
+    def align_row_statistics(
+        producer: BaseSchedulerNode, reader: BaseSchedulerNode
+    ) -> int:
+        """Merge the loops of a softmax over the rows of a [B, S, N] view.
+
+        A linear layer over [B, S, K] writes the B*S rows buf0[N*d0 + d1].
+        Its online statistics read buf0[S*N*d0 + N*d1 + d2]. Without merging
+        the first two loops they seem to share no data with the dot.
+        """
+        nodes = cast("Sequence[SchedulerNode]", reader.get_nodes())
+        dot = producer.get_nodes()[0]
+        if (
+            inductor_config.cuda_backend != "helion"
+            or config.backend != "cute"
+            or not is_native_matmul(dot)
+            or not isinstance(reader, FusedSchedulerNode)
+            or not all(isinstance(sn, SchedulerNode) for sn in nodes)
+            or not isinstance(nodes[0].node, ComputedBuffer)
+            or nodes[0].node.get_reduction_type() != "online_softmax_reduce"
+            or len(nodes[0].get_ranges()[0]) < 2
+        ):
+            return 0
+        states = [sn.snapshot_loop_state() for sn in nodes]
+        for sn in nodes:
+            sn._before_loop_state_mutation()
+            sn.merge_loops()
+            sn.refresh_dependencies(normalize=False, need_clear_tiling_cache=True)
+        refresh_group_node_dependencies(reader)
+        if HelionChoices.matmul_row_pair([*producer.get_nodes(), *nodes]) and (
+            score := dot.scheduler.score_fusion_memory(producer, reader)
+        ):
+            return score
+        for sn, state in zip(nodes, states, strict=True):
+            sn.restore_loop_state(state)
+        refresh_group_node_dependencies(reader)
         return 0
 
     @staticmethod
@@ -2885,22 +3157,94 @@ class HelionChoices(InductorChoices):
         return rows_on_x != dot.node.get_layout().is_transposed()
 
     @staticmethod
+    def takes_reader(row: BaseSchedulerNode, reader: BaseSchedulerNode) -> bool:
+        """Can the loop that finishes a reduction also compute `reader`?
+        For (a @ b).mean(0) the last kernel holds one sum per column:
+
+            for tile_x in hl.tile(2048):
+                tmp0 = in0[:, tile_x]
+                tmp1 = torch.sum(tmp0, -2)
+                tmp2 = 8192.0
+                tmp3 = tmp1 / tmp2
+                out0[tile_x] = tmp3.to(torch.bfloat16)
+
+        Every pointwise node with one value per sum fits there, however it
+        computes that value. y / y.sum(0) needs a second pass over y.
+        """
+        return (
+            isinstance(reader, SchedulerNode)
+            and isinstance(reader.node, ComputedBuffer)
+            and isinstance(reader.node.data, Pointwise)
+            and reader.group[1] == (row.group[1][0], 1)
+        )
+
+    @staticmethod
+    def rereads_matrix(
+        row: BaseSchedulerNode, tile: Sequence[BaseSchedulerNode]
+    ) -> bool:
+        """Does a later node need both the reduced values and the matrix?
+        One loop over the rows of y can compute y / y.sum(-1, keepdim=True).
+        Reducing y inside the dot would leave the division on its own."""
+        return any(
+            # A weak use only orders a later write to one of the operands.
+            not user.is_weak
+            and isinstance(user.node, BaseSchedulerNode)
+            and row.get_name() in user.node.ancestors
+            for sn in tile
+            for output in sn.get_outputs()
+            for user in output.users
+        )
+
+    @staticmethod
+    def separated_readers(row: BaseSchedulerNode) -> int:
+        """The kernels that a reduction inside the dot adds. z - y.mean(-1,
+        keepdim=True) can run in the loop of a separate mean over y. Without
+        that loop it has a launch of its own. The partials' fold replaces
+        the last stage of a split reduction, which has no such readers."""
+        numel, rnumel = cast("tuple[sympy.Expr, sympy.Expr]", row.group[1])
+        device = row.get_device()
+        assert device is not None
+        inner = MixOrderReduction.is_contiguous_node(row)
+        if (
+            InductorChoices().reduction_split_factor(
+                device, int(rnumel), int(numel), inner
+            )
+            > 1
+        ):
+            return 0
+        seen: OrderedSet[BaseSchedulerNode] = OrderedSet()
+        pending: list[BaseSchedulerNode] = [row]
+        while pending:
+            for output in pending.pop().get_outputs():
+                for user in output.users:
+                    sn = user.node
+                    if user.is_weak or not isinstance(sn, SchedulerNode) or sn in seen:
+                        continue
+                    seen.add(sn)
+                    if HelionChoices.takes_reader(row, sn):
+                        pending.append(sn)
+                    elif sn.group[1] in (
+                        (numel, sympy.S.One),
+                        (numel, rnumel),
+                        (sympy_product((numel, rnumel)), sympy.S.One),
+                    ):
+                        return 1
+        return 0
+
+    @staticmethod
     def matrix_sum_plan(
-        dot: SchedulerNode, has_epilogue: bool
+        dot: SchedulerNode, row: SchedulerNode, has_epilogue: bool
     ) -> Literal["row", "partials"] | None:
         assert isinstance(dot.node, ComputedBuffer)
         (m, n), (k,) = dot.get_ranges()
-        columns = HelionChoices.reduces_matrix_rows(dot)
-        # A full-column sum transposes the product. If another user
-        # needs its layout, keep the product and write column partials.
         return matmul_sum_plan(
             dot.node,
             int(m),
             int(n),
             int(k),
-            columns=columns,
-            keep_layout=columns
-            and (has_epilogue or dot.node.get_name() in V.graph.get_output_names()),
+            columns=HelionChoices.reduces_matrix_rows(dot),
+            stored=has_epilogue or dot.node.get_name() in V.graph.get_output_names(),
+            launches=-HelionChoices.separated_readers(row),
         )
 
     @staticmethod
@@ -2932,17 +3276,116 @@ class HelionChoices(InductorChoices):
         return True
 
     @staticmethod
+    def defer_online_softmax_split(n: int, m: int) -> bool:
+        """Leave the online softmax of a few long rows to their matmul.
+
+        Inductor splits a reduction with fewer than two results per SM. For
+        the logsumexp of a [256, 128256] product it stores all scores,
+        reduces [256, 3, 42752] chunks of them and folds the results:
+
+            for tile_x in hl.tile(768):
+                tmp0 = in0[tile_x, :].to(torch.float32)
+
+        The tiles of the dot are chunks, too. Once the reduction is in one
+        piece, matmul_row_pair() can let the dot write their statistics:
+
+            ws0[tile_y, tile_x.id] = tmp4
+            ws1[tile_y, tile_x.id] = tmp8
+
+        The maximum that selects the score of a target needs the same answer.
+        """
+        aten, prims = torch.ops.aten, torch.ops.prims
+        node = V.graph.current_node
+        if node is None:
+            return False
+        scores = node.args[0]
+        if node.target == aten.amax.default:
+            assert isinstance(scores, torch.fx.Node)
+            if scores.target != aten.where.self:
+                return False
+            scores = scores.args[1]
+        elif node.target != prims.prepare_softmax_online.default:
+            return False
+
+        def in_place(node: torch.fx.Node) -> bool:
+            return node.target == prims.convert_element_type.default or (
+                isinstance(node.target, torch._ops.OpOverload) and is_view(node.target)
+            )
+
+        while isinstance(scores, torch.fx.Node) and in_place(scores):
+            scores = scores.args[0]
+        if (
+            not isinstance(scores, torch.fx.Node)
+            or scores.target != aten.mm.default
+            or scores.meta["val"].shape != (m, n)
+        ):
+            return False
+        # The scheduler accepts one more maximum over the row, and readers
+        # of one score per row if the product is returned.
+        returned = gathered = False
+        statistics = selections = 0
+        pending = list(scores.users)
+        while pending:
+            user = pending.pop()
+            value = user.meta.get("val")
+            if user.op == "output":
+                returned = True
+            elif user.target == prims.prepare_softmax_online.default:
+                statistics += 1
+            elif in_place(user):
+                pending.extend(user.users)
+            elif isinstance(value, torch.Tensor) and value.numel() < m * n:
+                if user.target == aten.amax.default:
+                    selections += 1
+                elif user.target in (aten.gather.default, aten.index.Tensor):
+                    gathered = True
+                else:
+                    return False
+            elif (
+                isinstance(user.target, torch._ops.OpOverload)
+                and torch.Tag.pointwise in user.target.tags
+                and len(user.users) == 1
+                and next(iter(user.users)).op != "output"
+            ):
+                pending.extend(user.users)
+            else:
+                return False
+        if statistics != 1 or selections > 1 or (gathered and not returned):
+            return False
+        value = V.graph.env.get(cast("torch.fx.Node", node.args[0]))
+        while isinstance(value, (MutableBox, BaseView)):
+            value = value.data
+        if isinstance(value, Pointwise):
+            dots = [
+                buffer
+                for name in value.get_read_names()
+                if isinstance(buffer := V.graph.try_get_buffer(name), ComputedBuffer)
+                and scores in buffer.get_origins()
+            ]
+            value = dots[0] if len(dots) == 1 else None
+        if (
+            not isinstance(value, ComputedBuffer)
+            or not isinstance(value.data, Reduction)
+            or value.data.reduction_type != "dot"
+            or value.get_dtype() not in (torch.float16, torch.bfloat16)
+        ):
+            return False
+        (k,) = value.data.reduction_ranges
+        return (
+            isinstance(k, sympy.Integer)
+            and HelionChoices.row_statistics_pay(
+                value, m, n, int(k), pitch=n if returned else 0, selects=selections == 1
+            )
+            and HelionChoices.matrix_operands(value, tentative_loop_body(value))
+        )
+
+    @staticmethod
     def defer_matmul_reduction_split(r: int, free: int, device: torch.device) -> bool:
         # Splitting (a @ b).sum(0) at lowering can give the scheduler
         # a [2, N] sum over 128 rows followed by a second sum. Keep the
         # reduction visible if the dot can produce the partials itself.
         node = V.graph.current_node
-        if (
-            node is None
-            or node.target
-            not in (torch.ops.aten.sum.dim_IntList, torch.ops.aten.amax.default)
-            or any(user.op != "output" for user in node.users)
-        ):
+        if node is None or node.target not in MATRIX_REDUCTIONS:
             return False
         source = node.args[0]
         if not isinstance(source, torch.fx.Node):
@@ -3028,12 +3471,19 @@ class HelionChoices(InductorChoices):
             return False
         (k,) = product.data.reduction_ranges
         result = node.meta.get("val")
+        if isinstance(result, tuple):
+            # The indices of torch.max(y, 0) need another pass over y.
+            if any(user.args[1] != 0 for user in node.users if user.op != "output"):
+                return False
+            result = result[0]
         if (
             not isinstance(k, sympy.Integer)
             or not isinstance(result, torch.Tensor)
             or result.dtype not in (product.get_dtype(), torch.float32)
             or not all(isinstance(size, int) for size in result.shape)
         ):
+            return False
+        if HelionChoices.shares_larger_operand(product):
             return False
         sizes = product.get_size()
         if len(sizes) == 3 and all(isinstance(d, sympy.Integer) for d in sizes):
@@ -3057,8 +3507,7 @@ class HelionChoices(InductorChoices):
                 )
             )
         if (
-            node.target != torch.ops.aten.sum.dim_IntList
-            or tuple(result.shape) not in ((free,), (free, 1), (1, free))
+            math.prod(result.shape) != free
             or (promotion is not None and len(promotion.users) != 1)
             or not HelionChoices.only_matmul_sum(node, source, promotion)
         ):
@@ -3078,12 +3527,9 @@ class HelionChoices(InductorChoices):
                 r,
                 int(k),
                 columns=columns,
-                keep_layout=columns
-                and (
-                    isinstance(source_buffer, ComputedBuffer)
-                    and source_buffer is not product
-                    or any(user.op == "output" for user in source.users)
-                ),
+                stored=isinstance(source_buffer, ComputedBuffer)
+                and source_buffer is not product
+                or any(user.op == "output" for user in source.users),
             )
             is None
         ):
@@ -3094,6 +3540,29 @@ class HelionChoices(InductorChoices):
         # layout selection. The final store may be transposed.
         body = tentative_loop_body(product)
         return HelionChoices.matrix_operands(product, body)
+
+    @staticmethod
+    def shares_larger_operand(product: ComputedBuffer) -> bool:
+        """Will the scheduler rather join this product with x @ b than with
+        its own sum? One K loop for x @ a and x @ b saves a read of x. The
+        sums then read both products back and need their usual split."""
+        size = int(sympy_product(product.get_size()))
+        for node in product.get_origins():
+            if node.target not in MATMULS:
+                continue
+            for operand in node.all_input_nodes[-2:]:
+                value = operand.meta.get("val")
+                if (
+                    isinstance(value, torch.Tensor)
+                    and isinstance(numel := value.numel(), int)
+                    and numel >= size
+                    and any(
+                        user is not node and user.target in MATMULS
+                        for user in operand.users
+                    )
+                ):
+                    return True
+        return False
 
     @staticmethod
     def only_matmul_sum(
@@ -3149,10 +3618,7 @@ class HelionChoices(InductorChoices):
                 # Batched products can supply several independent sums.
                 # A competing epilogue such as y.relu() can instead take
                 # the dot, leaving y.sum(2) to run on its own.
-                if user.target in (
-                    torch.ops.aten.sum.dim_IntList,
-                    torch.ops.aten.amax.default,
-                ):
+                if user.target in MATRIX_REDUCTIONS:
                     # Two consumers of the same axis cannot both
                     # own the partial buffer. Compare strides through
                     # views: y.sum(2) competes with y.mT.amax(1).
@@ -3283,7 +3749,7 @@ class HelionChoices(InductorChoices):
             or not isinstance(row, SchedulerNode)
             or not isinstance(row.node, ComputedBuffer)
             or not isinstance(row.node.data, Reduction)
-            or row.node.data.reduction_type not in ("sum", "max")
+            or row.node.data.reduction_type not in MATRIX_FOLDS
             or row.node.get_dtype() not in (dot.node.get_dtype(), torch.float32)
             or row.has_aliasing_or_mutation()
             or not row.node.get_layout().is_contiguous()
@@ -3333,7 +3799,9 @@ class HelionChoices(InductorChoices):
 
     @staticmethod
     def batched_matmul_reduction(
-        dot: SchedulerNode, rows: Sequence[BaseSchedulerNode]
+        dot: SchedulerNode,
+        rows: Sequence[BaseSchedulerNode],
+        readers: Sequence[BaseSchedulerNode] = (),
     ) -> bool:
         assert isinstance(dot.node, ComputedBuffer)
         sizes = dot.node.get_size()
@@ -3346,7 +3814,16 @@ class HelionChoices(InductorChoices):
             or not matrix_rows(dot.node)
             or int(sizes[0]) <= 1
             or matmul_sum_plan(
-                dot.node, int(sizes[1]), int(sizes[2]), int(k[0]), batch=int(sizes[0])
+                dot.node,
+                int(sizes[1]),
+                int(sizes[2]),
+                int(k[0]),
+                batch=int(sizes[0]),
+                launches=-max(
+                    HelionChoices.separated_readers(row)
+                    for row in rows
+                    if row.is_reduction()
+                ),
             )
             is None
             or not HelionChoices.matrix_operands(dot.node, dot._body)
@@ -3373,44 +3850,262 @@ class HelionChoices(InductorChoices):
                 return False
             source, rows = point, suffix
         axes = [HelionChoices.batched_reduction_axis(dot, row, source) for row in rows]
-        return None not in axes and len(set(axes)) == len(axes)
+        return (
+            None not in axes
+            and len(set(axes)) == len(axes)
+            and not any(
+                HelionChoices.rereads_matrix(row, list(OrderedSet([dot, source])))
+                for row in rows
+            )
+            # The sums over M and over N finish in two kernels.
+            and all(
+                [
+                    HelionChoices.takes_reader(row, reader)
+                    for row in rows
+                    if row.get_name() in reader.ancestors
+                ]
+                == [True]
+                for reader in readers
+            )
+        )
+
+    @staticmethod
+    def matmul_row_pair(nodes: Sequence[BaseSchedulerNode]) -> bool:
+        """Tile-local online statistics and an optional row maximum.
+        Any logsumexp guards stay on the combined statistics in the fold.
+        """
+        if (
+            inductor_config.cuda_backend != "helion"
+            or config.backend != "cute"
+            or len(nodes) < 3
+            or not is_native_matmul(dot := nodes[0])
+        ):
+            return False
+        nodes, readers = split_readers(nodes)
+        if len(nodes) not in (3, 4):
+            return False
+        product = dot.node
+        assert isinstance(product, ComputedBuffer)
+        sizes, reduction = dot.get_ranges()
+        outside = [
+            user.node
+            for output in dot.get_outputs()
+            for user in output.users
+            if not isinstance(user.node, OutputNode)
+            and user.node not in nodes
+            and user.node not in readers
+        ]
+        if (
+            len(sizes) != 2
+            or len(reduction) != 1
+            or not all(isinstance(d, sympy.Integer) for d in (*sizes, *reduction))
+            or product.get_dtype() not in (torch.float16, torch.bfloat16)
+            or any(sn.has_aliasing_or_mutation() for sn in nodes)
+            # An outside reader such as softmax normalization would
+            # still need a full pass over the stored logits. The mean of
+            # a cross entropy reads one logit per row.
+            or not all(
+                isinstance(sn, SchedulerNode)
+                and all(isinstance(d, sympy.Integer) for d in sn.group[1])
+                # pyrefly: ignore [bad-argument-type, unsupported-operation]
+                and sympy_product(sn.group[1]) < sympy_product(sizes)
+                for sn in outside
+            )
+            # A private 1031-column product keeps rows of 1032 elements.
+            # The statistics read its tile, never the padding.
+            or not (product.get_layout().is_transposed() or matrix_rows(product))
+        ):
+            return False
+        m, n = sizes
+        high, total = nodes[1:3]
+        for i, sn in enumerate((high, total)):
+            if not (
+                isinstance(sn, SchedulerNode)
+                and isinstance(sn.node, ComputedBuffer)
+                and isinstance(sn.node.data, MultiOutputReduction)
+                and sn.node.data.output_index == i
+                and sn.node.get_reduction_type() == "online_softmax_reduce"
+                and sn.node.get_dtype() == torch.float32
+                and tuple(map(tuple, sn.get_ranges())) == ((m,), (n,))
+                and sn.read_writes.reads == dot.read_writes.writes
+                and HelionChoices.direct_matmul_reduction(sn)
+            ):
+                return False
+        outputs = high.read_writes.writes | total.read_writes.writes
+        extra_max = len(nodes) == 4
+        if extra_max:
+            extra = nodes[3]
+            if not (
+                isinstance(extra, SchedulerNode)
+                and isinstance(extra.node, ComputedBuffer)
+                and extra.node.get_reduction_type() == "max"
+                and extra.node.get_dtype() == torch.float32
+                and tuple(map(tuple, extra.get_ranges())) == ((m,), (n,))
+                and dot.read_writes.writes <= extra.read_writes.reads
+                and isinstance(extra.node.data, Reduction)
+                and sympy_product(cast("Sequence[sympy.Expr]", extra.node.data.ranges))
+                == m
+                and tuple(extra.node.data.reduction_ranges) == (n,)
+                and body_indices(extra, product.get_name(), stores=False)
+                == body_indices(
+                    cast("SchedulerNode", high), product.get_name(), stores=False
+                )
+                and all(
+                    dep.name == product.get_name()
+                    or (
+                        isinstance(dep, MemoryDep)
+                        and tuple(dep.size) == (m,)
+                        and dep.index == dep.var_names[0]
+                        and dep.name
+                        not in high.get_buffer_names() | total.get_buffer_names()
+                    )
+                    for dep in extra.read_writes.reads
+                )
+            ):
+                return False
+            outputs = outputs | extra.read_writes.writes
+        statistics = {out.name for out in outputs}
+        if not all(
+            HelionChoices.takes_reader(high, reader)
+            and all(
+                dep in outputs or dep.name not in statistics
+                for dep in reader.read_writes.reads
+            )
+            # Only a returned product is in memory when the fold runs.
+            and (
+                product.get_name() in V.graph.get_output_names()
+                or product.get_name() not in reader.read_writes.buffer_names()
+            )
+            for reader in readers
+        ):
+            return False
+        if not HelionChoices.matrix_operands(product, dot._body):
+            return False
+        stored = outside or product.get_name() in V.graph.get_output_names()
+        return HelionChoices.row_statistics_pay(
+            product,
+            int(m),
+            int(n),
+            int(reduction[0]),
+            pitch=max(map(int, product.get_stride())) if stored else 0,
+            selects=extra_max,
+        )
+
+    @staticmethod
+    def softmax_epilogue_pays(
+        m: int,
+        n: int,
+        k: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        kernels: int,
+        saved_launches: int = 1,
+    ) -> bool:
+        """Should the epilogue of a matmul compute the online softmax
+        statistics of its rows, and the maximum that selects a target, for
+        `kernels` small kernels to fold, instead of a kernel that reads them?
+
+        Both compute the same terms. A kernel of their own does so while it
+        loads the rows: SOFTMAX_ROW_OPS per element, or the time to read them
+        if that is longer. The epilogue runs SOFTMAX_EPILOGUE_OPS per element
+        at its share of the rate after each tile's K loop. The next tile's K
+        loop hides that work where it is longer, except after the last wave.
+        GB300, BF16, quick search, kernel us:
+
+            M x N x K           product   fused    softmax   fold, mark
+            3072 x 4352 x 320     10.0     16.1      6.0       2.1
+            8192 x 4096 x 768     29.0     35.0     12.6       2.3
+            2048 x 8192 x 2048    39.2     39.5      8.1       2.8
+
+        The first loses 3.4 us whole, the other two win 0.9 and 1.8.
+        """
+        tile = matmul_tile(m, n, k, dtype, device)
+        if tile is None or tile.rates is None:
+            return False
+        rates = tile.rates
+        elements = tile.batch * m * n
+        product = elements * k / rates.mma
+        epilogue = (
+            SOFTMAX_EPILOGUE_OPS * elements / (rates.scalar * SOFTMAX_EPILOGUE_SHARE)
+        )
+        exposed = max(epilogue - product, 0.0) + epilogue / max(tile.waves, 1.0)
+        separate = max(
+            elements * tile.itemsize / rates.bandwidth,
+            SOFTMAX_ROW_OPS * elements / rates.scalar,
+        )
+        return separate + saved_launches * rates.launch > (
+            exposed + kernels * rates.launch
+        )
+
+    @staticmethod
+    def row_statistics_pay(
+        product: ComputedBuffer, m: int, n: int, k: int, *, pitch: int, selects: bool
+    ) -> bool:
+        """Should each tile of a dot write its online statistics, and the
+        maximum of one more expression if `selects`, for a fold to combine?
+        The dot also stores the scores, with rows `pitch` apart, unless it is 0.
+        """
+        dtype, device = product.get_dtype(), product.get_device_or_error()
+        if pitch % (16 // dtype.itemsize):
+            # A tile of returned rows of 50257 logits leaves through shared
+            # memory, if the kernel writes nothing else. Beside ws0 and ws1
+            # every thread stores single logits: 860 instead of 196 us.
+            return False
+        # Stored scores keep the matrix store in both plans.
+        # Compare the saved reread with writing and folding ws0 and ws1
+        # (and ws2 for a third maximum). Private scores can also save
+        # the matrix store and retain their existing fusion estimate.
+        tile = matmul_tile(
+            m,
+            n,
+            k,
+            dtype,
+            device,
+            reduction_dtypes=(torch.float32,) * (2 + int(selects)) if pitch else (),
+        )
+        if tile is None:
+            return False
+        split = InductorChoices.reduction_split_factor(
+            HelionChoices(), device, n, m, inner_reduction=True
+        )
+        return reduction_fusion_pays(
+            tile,
+            bytes_per_tile_row=tile.partial_bytes,
+            ops=7 if selects else 4,  # compare, select and reduce an extra value
+            launches=int(split > 1),
+        )
 
     @staticmethod
     def matmul_reduction(nodes: Sequence[BaseSchedulerNode]) -> bool:
-        """A terminal reduction over a 2-D product or its pointwise epilogue.
+        """A reduction over a 2-D product or its pointwise epilogue, including
+        both outputs of an existing online softmax reduction, and the readers
+        of the reduced values (takes_reader()).
         A batched product can instead feed two matrix sums. In that case
         another consumer, such as a batch sum, can keep the product live.
         """
-        if (
-            len(nodes) in (3, 4)
-            and isinstance(point := nodes[-1], SchedulerNode)
-            and isinstance(point.node, ComputedBuffer)
-            and isinstance(point.node.data, Pointwise)
-            and isinstance(row := nodes[-2], SchedulerNode)
-            and isinstance(row.node, ComputedBuffer)
-            and row.node.get_reduction_type() in ("sum", "max")
-            and is_native_matmul(dot := nodes[0])
-            and len(dot.get_ranges()[0]) == 3
-            and sum(sn.is_reduction() for sn in nodes) == 2
-        ):
-            # The fold has each completed statistic. Let Inductor emit
-            # consumers that read it once per row in the same schedule.
-            return (
-                not point.has_aliasing_or_mutation()
-                and point.node.get_numel() == row.node.get_numel()
-                and point.node.get_layout().is_contiguous()
-                and row.node.get_name() in V.graph.get_output_names()
-                and point.read_writes.reads == row.read_writes.writes
-                and HelionChoices.matmul_reduction(nodes[:-1])
-            )
         if (
             inductor_config.cuda_backend != "helion"
             or config.backend != "cute"
             or len(nodes) < 2
         ):
             return False
-        dot, *epilogues, row = nodes
+        if HelionChoices.matmul_row_pair(nodes):
+            return True
+        (dot, *epilogues, row), readers = split_readers(nodes)
         if not is_native_matmul(dot):
+            return False
+        matrices = OrderedSet(
+            name
+            for sn in (dot, *(sn for sn in epilogues if not sn.is_reduction()))
+            for name in sn.get_buffer_names()
+        )
+        rows = [sn for sn in (*epilogues, row) if sn.is_reduction()]
+        if not all(
+            any(HelionChoices.takes_reader(sn, reader) for sn in rows)
+            and not matrices & reader.read_writes.buffer_names()
+            for reader in readers
+        ):
             return False
         # The readers of h = addmm(bias, a, b) take h as the product.
         source, siblings = dot, epilogues
@@ -3425,14 +4120,16 @@ class HelionChoices(InductorChoices):
             not isinstance(row, SchedulerNode)
             or not isinstance(row.node, ComputedBuffer)
             or not isinstance(row.node.data, Reduction)
-            or row.node.data.reduction_type not in ("sum", "max")
+            or row.node.data.reduction_type not in MATRIX_FOLDS
             or dtype not in (torch.bfloat16, torch.float16)
             or row.node.get_dtype() not in (dtype, torch.float32)
-            or any(sn.has_aliasing_or_mutation() for sn in nodes)
+            or any(sn.has_aliasing_or_mutation() for sn in (dot, *epilogues, row))
         ):
             return False
         if len(dot.get_ranges()[0]) == 3:
-            return HelionChoices.batched_matmul_reduction(dot, nodes[1:])
+            return HelionChoices.batched_matmul_reduction(
+                dot, [*epilogues, row], readers
+            )
         if len(siblings) > 1:
             return False
         rows_on_x = any(rows for rows, _ in dot_layouts(dot))
@@ -3445,16 +4142,14 @@ class HelionChoices(InductorChoices):
         ):
             return False
         m, n = sizes
-        plan = HelionChoices.matrix_sum_plan(dot, bool(epilogues))
+        plan = HelionChoices.matrix_sum_plan(dot, row, bool(epilogues))
         if plan is None:
             return False
         persistent = plan == "row"
-        names = OrderedSet(sn.get_name() for sn in nodes)
+        names = OrderedSet(sn.get_name() for sn in (dot, *epilogues, row))
         stored = [
             name
-            for sn in nodes
-            if not sn.is_reduction() or sn is dot
-            for name in sn.get_buffer_names()
+            for name in matrices
             if not dot.scheduler.can_buffer_be_removed_through_fusion(name, names)
         ]
         # Beside the reduction of a whole row, CuTe stores one matrix from
@@ -3483,13 +4178,13 @@ class HelionChoices(InductorChoices):
             return False
         if (
             tuple(map(tuple, row.get_ranges())) != ((m,), (n,))
-            or row.node.get_size() not in ([m], [m, 1], [1, m])
+            or row.node.get_numel() != m
             or not row.node.get_layout().is_contiguous()
             or (not chained and row.read_writes.reads != source.read_writes.writes)
             or (
                 value not in V.graph.get_output_names()
                 and not dot.scheduler.can_buffer_be_removed_through_fusion(
-                    value, OrderedSet(sn.get_name() for sn in nodes)
+                    value, OrderedSet(sn.get_name() for sn in (dot, *epilogues, row))
                 )
             )
         ):
@@ -3520,11 +4215,7 @@ class HelionChoices(InductorChoices):
                 )
             )
             for sn in epilogues
-        ) and all(
-            not isinstance(user.node, BaseSchedulerNode)
-            for output in row.get_outputs()
-            for user in output.users
-        )
+        ) and not HelionChoices.rereads_matrix(row, [dot, *epilogues])
 
     @staticmethod
     def column_readers(
@@ -3870,6 +4561,149 @@ class HelionChoices(InductorChoices):
         )
 
     @staticmethod
+    def whole_rows(
+        nodes: Sequence[BaseSchedulerNode], selection: SchedulerNode
+    ) -> bool:
+        # Each consumer must see exactly the location in the row that its
+        # producer wrote. The same tile_x can cover a whole row before and
+        # after topk even though the two colons have different extents.
+        assert isinstance(selection.node, ComputedBuffer)
+        *batch, ranks = selection.node.get_size()
+        rows = sympy_product(batch)
+        (width,) = selection.get_ranges()[1]
+        descending = selection.node.get_reduction_type() in TOPK_REDUCTIONS[:2]
+        y, x = sympy.symbols("row col", integer=True, nonnegative=True)
+        staged = is_native_matmul(nodes[0])
+        selected = set()
+        sums = set()
+        for sn in nodes:
+            if (
+                not isinstance(sn, SchedulerNode)
+                or not isinstance(sn.node, ComputedBuffer)
+                or sn.has_aliasing_or_mutation()
+            ):
+                return False
+            sizes, reduction = sn.get_ranges()
+            kind = sn.node.get_reduction_type()
+            if is_native_matmul(sn):
+                backend = _backend()
+                if (
+                    sn is not nodes[0]
+                    or list(sizes) != [rows, width]
+                    or not HelionChoices.matrix_operands(sn.node, sn._body)
+                    or HelionChoices.reduces_matrix_rows(sn)
+                    or not factory_names_rdim(int(width))
+                    or not backend
+                    or not backend.supports_row_topk(
+                        sn.node.get_dtype(),
+                        int(width),
+                        int(ranks),
+                        largest=descending,
+                        matmul=True,
+                    )
+                ):
+                    return False
+                assert isinstance(sn.node.data, Reduction)
+                tile = matmul_tile(
+                    int(rows),
+                    int(width),
+                    int(reduction[0]),
+                    sn.node.data.src_dtype,
+                    sn.node.get_device_or_error(),
+                )
+                if not tile or not tile.partial_rows:
+                    return False
+                # The staged insertion compares and swaps a value and its
+                # index for each rank. Charge two predicates and four
+                # selects per slot across the full wave. A separate
+                # selection reads back the FP32 product and adds a launch.
+                row = dataclasses.replace(
+                    tile, bm=tile.partial_rows, ctas=1, bn=int(width)
+                )
+                rates = row.rates
+                if (
+                    rates is None
+                    or row.waves
+                    * row.sm_count
+                    * row.bm
+                    * row.bn
+                    * 6
+                    * int(ranks)
+                    / rates.scalar
+                    > rates.launch
+                    + 2 * row.m * row.n * sn.node.get_dtype().itemsize / rates.bandwidth
+                ):
+                    return False
+                continue
+            if kind in TOPK_REDUCTIONS:
+                selected.update(sn.get_buffer_names())
+                if (
+                    sn.get_ranges() != selection.get_ranges()
+                    or (kind in TOPK_REDUCTIONS[:2]) != descending
+                    or sn._body.indexing_exprs != selection._body.indexing_exprs
+                    or sn._body.memory_usage[MemoryUsageType.LOAD]
+                    != selection._body.memory_usage[MemoryUsageType.LOAD]
+                ):
+                    return False
+                continue
+            if (
+                kind not in (None, "online_softmax_reduce", "sum", "max", "min")
+                or sn._body.subblocks
+                or sn._body.memory_usage[MemoryUsageType.INDEX_EXPR]
+            ):
+                return False
+            if staged:
+                # The staged store can convert indices and normalize
+                # selected values. Other consumers need a row kernel.
+                inputs = [
+                    load.buffer_name
+                    for load in sn._body.memory_usage[MemoryUsageType.LOAD]
+                ]
+                if selected.intersection(inputs):
+                    if kind == "sum":
+                        if not all(
+                            sn.scheduler.can_buffer_be_removed_through_fusion(
+                                name, OrderedSet(n.get_name() for n in nodes)
+                            )
+                            for name in sn.get_buffer_names()
+                        ):
+                            return False
+                        sums.update(sn.get_buffer_names())
+                    elif not (
+                        sn.node.get_dtype() in (torch.int32, torch.int64)
+                        and not sn._body.op_counts.keys()
+                        - {"load", "output", "store", "to_dtype"}
+                    ) and not (
+                        len(inputs) == 2
+                        and inputs[0] in selected
+                        and inputs[1] in sums
+                        and sn._body.op_counts["truediv"] == 1
+                        and not sn._body.op_counts.keys()
+                        - {"load", "output", "store", "truediv"}
+                    ):
+                        return False
+            w = int(sympy_product(sizes)) // int(rows)
+            if (
+                w not in (1, ranks, width)
+                or tuple(sizes) not in ((int(rows) * w,), (rows, w))
+                or (
+                    reduction
+                    and (w != 1 or tuple(reduction) not in ((width,), (ranks,)))
+                )
+            ):
+                return False
+            axes = [y] if w == 1 else [y, x] if len(sizes) == 2 else [w * y + x]
+            cols = reduction[0] if reduction else w
+            idx = sn._body.indexing_from_args([axes, [x] if reduction else []])
+            # s[:, None].expand_as(x).sum(-1) needs an explicit broadcast.
+            # Reducing s directly would have no tile_x to reduce.
+            if reduction and y * cols + x not in idx.values():
+                return False
+            if any(a not in (y, y * cols + x) for a in idx.values()):
+                return False
+        return True
+
+    @staticmethod
     def can_fuse(
         scheduler: Scheduler,
         node1: BaseSchedulerNode,
@@ -3893,17 +4727,51 @@ class HelionChoices(InductorChoices):
         may take a private operand broadcast over one output axis
         (project_dot_prologue).
         A projected producer may only fuse into its consumer. A batched
-        reduction can take a second axis or a pointwise consumer in
-        its fold. A full row writes its result directly. A matrix product
+        reduction can take a second axis. The kernel that finishes a
+        reduction, a fold or the dot over full rows, also computes what
+        reads the result (takes_reader()). A matrix product
         accepts a direct int64 row atomic. Other indirect stores stay
         outside its group."""
+        if selection := rank_node(nodes := [*node1.get_nodes(), *node2.get_nodes()]):
+            if not HelionChoices.whole_rows(nodes, selection):
+                return False
+            # topk reads N*row+column for every output rank. Collapse
+            # that broadcast before comparing with the contiguous writer.
+            for sn in node2.get_nodes():
+                if rank_node([sn]) and len(sn.read_writes.reads) == 1:
+                    (read,) = sn.read_writes.reads
+                    for write in node1.read_writes.writes:
+                        if (
+                            isinstance(read, MemoryDep)
+                            and isinstance(write, MemoryDep)
+                            and read.name == write.name
+                            and read != write
+                            # Drop only the unused rank. Sorting axes by
+                            # stride would turn topk((x+1).T) into topk(x+1).
+                            and len(read.var_names) == 3
+                            and not read.index.has(read.var_names[1])
+                            and dataclasses.replace(
+                                read, var_names=read.var_names[::2], size=read.size[::2]
+                            ).normalize()
+                            == write.normalize()
+                        ):
+                            sn.set_read_writes(
+                                dataclasses.replace(
+                                    sn.read_writes, reads=OrderedSet([write])
+                                )
+                            )
+                            if isinstance(node2, FusedSchedulerNode):
+                                refresh_group_node_dependencies(node2)
+            return InductorChoices.can_fuse(
+                scheduler,
+                node1,
+                node2,
+                shared_data_score or scheduler.score_fusion_memory(node1, node2),
+            )
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
             and HelionChoices.matmul_reduction(group.get_nodes())
-            and (
-                group is node2
-                or not HelionChoices.matmul_reduction([*group.get_nodes(), node2])
-            )
+            and (group is node2 or not HelionChoices.matmul_reduction(nodes))
             for group in (node1, node2)
         ):
             return False
@@ -3964,10 +4832,14 @@ class HelionChoices(InductorChoices):
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
             )
         else:
+            shared_data_score = HelionChoices.align_dot_reader(
+                node1, node2, shared_data_score
+            ) or reindex_onto_reduction(scheduler, node1, node2)
+            # y.sum(1) * g and y.sum(2) * g already share g.
             shared_data_score = (
-                HelionChoices.align_dot_reader(node1, node2, shared_data_score)
-                or reindex_onto_reduction(scheduler, node1, node2)
-                or HelionChoices.align_matmul_reduction(node1, node2)
+                HelionChoices.align_matmul_reduction(node1, node2)
+                or HelionChoices.align_row_statistics(node1, node2)
+                or shared_data_score
             )
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
@@ -4003,7 +4875,8 @@ class HelionChoices(InductorChoices):
         terminal sum or maximum, prefer the dot and pointwise pair on a
         tie so both readers can use the dot tile. For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
-        score only (reduce_matmul_side_output())."""
+        score only (reduce_matmul_side_output()). Two products that share an
+        operand come after a larger product's own reduction."""
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)
@@ -4049,6 +4922,26 @@ class HelionChoices(InductorChoices):
                 )
             ):
                 return dataclasses.replace(score, proximity_score=0)
+        if is_native_matmul(node1.get_nodes()[0]) and is_native_matmul(
+            node2.get_nodes()[0]
+        ):
+            # x @ a and x @ b can share a read of x. Reducing each product
+            # in its own tiles saves a write and a read of the product.
+            # Inductor ranks the pair of a dot and its reduction last,
+            # since they reduce different axes. Compare the sizes instead.
+            for group in (node1, node2):
+                for output in group.get_outputs():
+                    for user in output.users:
+                        if (
+                            isinstance(row := user.node, SchedulerNode)
+                            and row.is_reduction()
+                            and HelionChoices.matmul_reduction(
+                                [*group.get_nodes(), row]
+                            )
+                            and scheduler.score_fusion_memory(group, row)
+                            > score.memory_score
+                        ):
+                            return dataclasses.replace(score, node_type_score=-2)
         if HelionChoices.mix_order_reductions(node1, node2):
             return dataclasses.replace(
                 score,
@@ -4095,8 +4988,13 @@ class HelionChoices(InductorChoices):
         if (
             split > 1
             and config.backend == "cute"
-            and HelionChoices.defer_matmul_reduction_split(
-                reduction_numel_hint, numel_hint, device
+            and (
+                HelionChoices.defer_matmul_reduction_split(
+                    reduction_numel_hint, numel_hint, device
+                )
+                or HelionChoices.defer_online_softmax_split(
+                    reduction_numel_hint, numel_hint
+                )
             )
         ):
             return 1
@@ -4467,7 +5365,13 @@ class FuseMatmulReductions(CustomSchedulerPass):
             ends = HelionChoices.matmul_mixed_sums(producer, reader)
             if ends is None:
                 return None
-        elif HelionChoices.column_readers(producer, reader):
+        # A final pointwise read such as y.gather(1, idx) prevents
+        # ordinary vertical fusion with y. Once y is an output, the
+        # fold can read it after the dot kernel has finished writing it.
+        elif HelionChoices.column_readers(producer, reader) or (
+            is_native_matmul(producer)
+            and HelionChoices.matmul_row_pair([producer, *reader.get_nodes()])
+        ):
             ends = []
         else:
             return None

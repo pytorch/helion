@@ -8,8 +8,8 @@ of the accumulator tile, written once per tile::
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
-        part[tile_m, tile_n.id] = torch.sum(chain(acc), -1)  # axis=1 (or amax)
-        c1[tile_m.id, tile_n] = torch.sum(chain(acc), 0)  # axis=0 (or amax)
+        part[tile_m, tile_n.id] = torch.sum(chain(acc), -1)  # axis=1 (or amax, amin)
+        c1[tile_m.id, tile_n] = torch.sum(chain(acc), 0)  # axis=0 (or amax, amin)
         p2[tile_m.id, tile_n.id] = torch.amax(chain(acc), [0, 1])  # axis=2
 
 is a *sink* of the tcgen05 epilogue: the epilogue warps reduce the tile along
@@ -29,8 +29,8 @@ and the store-chain analysis leave it out.
 The FX form of a sink, which the store lowering then owns whole
 (``owned``: the masked input and the reduction lower nowhere else)::
 
-    _mask_to = _mask_to(chain_value, 0)  # -inf for amax
-    sum_1 = aten.sum.dim_IntList(_mask_to, [1])  # or aten.amax.default
+    _mask_to = _mask_to(chain_value, 0)  # -inf for amax, inf for amin
+    sum_1 = aten.sum.dim_IntList(_mask_to, [1])  # or aten.amax, aten.amin
     tile_id = tile_id(block_size_1)
     store(part, [block_size_0, tile_id], sum_1, None)
 
@@ -85,6 +85,7 @@ if TYPE_CHECKING:
 _ROW_REDUCTIONS: dict[object, tuple[str, float]] = {
     torch.ops.aten.sum.dim_IntList: ("sum", 0.0),
     torch.ops.aten.amax.default: ("max", -math.inf),
+    torch.ops.aten.amin.default: ("min", math.inf),
 }
 _SINK_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 TCGEN05_2D_SINK_OWNER_KEY = "helion_cute_tcgen05_2d_sink_owner"
@@ -415,7 +416,7 @@ def _valid_leading_index(lead: object) -> bool:
 def defer_2d_tile_reduction_sink(
     result: Node, source: Node, dims: tuple[int, ...]
 ) -> bool:
-    """Whether ``merge_reduction_dims`` should keep a 2-D ``sum``/``amax``
+    """Whether ``merge_reduction_dims`` should keep a 2-D ``sum``/``amax``/``amin``
     over ``(0, 1)`` decomposed for a proved tcgen05 matmul epilogue sink.
 
     Enforces the ``Backend.defer_unmerged_reduction_chain`` contract: only

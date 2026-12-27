@@ -351,6 +351,7 @@ class CuteTcgen05Config:
         self.has_col_reduction_sink: bool = False
         self.row_reduction_aux_rides_required: bool = False
         self.staged_epilogue: bool = False
+        self.staged_thread_rows: bool = False
         # Matrices a staged epilogue reads by row (``tcgen05.row_operand_stage``).
         self.row_operands: RowOperandFacts | None = None
         self.col_reduction_sink_count: int = 0

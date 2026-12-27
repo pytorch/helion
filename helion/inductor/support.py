@@ -58,6 +58,9 @@ def python_wrapper() -> bool:
     return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
 
 
+TOPK_REDUCTIONS = ("topk", "topk_index", "bottomk", "bottomk_index")
+
+
 def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
     """Whether `node` is one native matmul. A group can also start with a
     template: in add_kernel(x, y).relu(), where the program calls a
@@ -68,6 +71,23 @@ def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
         isinstance(node, SchedulerNode)
         and isinstance(node.node, ComputedBuffer)
         and node.is_native_matmul()
+    )
+
+
+def split_readers(
+    nodes: Iterable[BaseSchedulerNode],
+) -> tuple[list[BaseSchedulerNode], list[BaseSchedulerNode]]:
+    """A matmul's tile and reductions, then the readers of the reduced values.
+
+    For y = a @ b, returning y.relu(), y.sum(0) / 8 and y.sum(1) * 2 gives
+        [dot, relu, sum, sum], [div, mul]
+    whatever the order in which the scheduler added them to the group."""
+    dot, *rest = nodes
+    first = next((i for i, sn in enumerate(rest) if sn.is_reduction()), len(rest))
+    late = rest[first:]
+    return (
+        [dot, *rest[:first], *(sn for sn in late if sn.is_reduction())],
+        [sn for sn in late if not sn.is_reduction()],
     )
 
 
@@ -99,6 +119,19 @@ def rounded_dot(node: object) -> SchedulerNode | None:
         return None
     dot = node.scheduler.name_to_buf[product.get_name()].defining_op
     return dot if is_native_matmul(dot) else None
+
+
+def rank_node(nodes: Iterable[BaseSchedulerNode]) -> SchedulerNode | None:
+    return next(
+        (
+            sn
+            for sn in nodes
+            if isinstance(sn, SchedulerNode)
+            and isinstance(sn.node, ComputedBuffer)
+            and sn.node.get_reduction_type() in TOPK_REDUCTIONS
+        ),
+        None,
+    )
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.

@@ -2107,6 +2107,7 @@ class ConfigSpec:
         # Enabled only when the whole root is a supported top-k load/store
         # dataflow. Its emitter owns the row geometry and vector layout.
         self.cute_topk_search_enabled = False
+        self.cute_topk_search_lanes: tuple[int, ...] | None = None
         self.cute_topk_coarse_keys_available = False
         self.cute_topk_coarse_keys_search_enabled = False
         self.cute_topk_key_recovery_search_enabled = False

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch.fx import Node
 
+from ...language.memory_ops import load
 from ..compile_environment import CompileEnvironment
 from .row_fragment import RowFragment
 
@@ -71,7 +72,11 @@ class RowFragmentIO:
             else:
                 assert isinstance(index, int)
                 indices.append(str(index))
-        return f"{name}[{', '.join(indices)}]"
+        element = f"{name}[{', '.join(indices)}]"
+        if tensor.dtype is torch.bool and node.target is load:
+            # A byte in memory, one bit in a register.
+            return f"({element} != cutlass.Uint8(0))"
+        return element
 
     def _vector_offset(self, node: Node, vector: int, column: str) -> str | None:
         tensor, _name, subscript = self._tensor(node)

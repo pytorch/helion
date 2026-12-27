@@ -136,12 +136,13 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``);
     ``epilogue_erf`` records an error function of the carrier among them
     (``Tcgen05UnaryEpilogueChain.applies_erf``), for the chain of a stored
-    tile: facts without an output ring (``no_output_ring``, the row-scatter
-    sinks, whose chains' ops the count sums) record none.
+    tile: facts without an output ring (``no_output_ring``, row reductions
+    or row-scatter sinks alone, the latter's chains' ops summed) record none.
     ``exchange_bytes`` are the row-reduction sinks' hand-off between the
     warps that share a row (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per
-    sink), which only the bm=128 CTA pair allocates (``"warp_pair"``
-    ownership in ``tcgen05.row_reduction_epilogue``).
+    sink). A staged epilogue shares the scratch between scalar reductions
+    and the 2*k slots for top-k pairs. Only a bm=128 CTA pair allocates
+    this buffer (``"warp_pair"`` ownership).
     """
 
     input_dtype_bytes: int
@@ -223,7 +224,7 @@ def row_reduction_exchange_bytes(
     if (staged := analyze_tcgen05_staged_epilogue(graphs, matmul)) is not None:
         if staged.is_subgroup_only:
             return 0
-        return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * max(1, len(staged.reductions))
+        return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * staged.exchange_slots_per_row
     return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * sum(
         1 for sink in tcgen05_row_reduction_sinks(graphs, matmul) if sink.axis == 1
     )
@@ -388,8 +389,9 @@ def analyze_pipeline_smem_facts(
                 epilogue_transcendental_ops=staged.transcendental_count,
                 no_output_ring=not staged.has_tile_store,
             )
-        # Row-reduction sinks alone store no tile; price the FP32 store ring
-        # of one anyway (``tcgen05.row_reduction``).
+        # Row-reduction sinks alone keep no output tile in shared memory:
+        #     part[tile_m, tile_n.id] = torch.sum(acc, -1)
+        # An output ring would cost two of 14 AB stages of 128x128x64.
         sinks = tcgen05_row_reduction_sinks(graphs, node)
         if (
             sinks
@@ -403,6 +405,7 @@ def analyze_pipeline_smem_facts(
                 4,
                 capacity_bytes,
                 exchange_bytes=row_reduction_exchange_bytes(graphs, node),
+                no_output_ring=True,
                 has_col_exchange=any(sink_uses_col_exchange(s) for s in sinks),
                 col_reduction_sink_count=sum(1 for s in sinks if s.axis == 0),
             )

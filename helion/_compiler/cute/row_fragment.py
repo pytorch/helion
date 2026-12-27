@@ -24,6 +24,7 @@ from torch._inductor.virtualized import V
 from ... import exc
 from ...language._tracing_ops import _mask_to
 from ...language._tracing_ops import _new_var
+from ...language.creation_ops import full
 from ...language.memory_ops import load
 from ...language.tile_ops import tile_index
 from ...language.view_ops import subscript
@@ -314,6 +315,17 @@ def row_fragment_arange(node: Node) -> tuple[int, int, int] | None:
     return start, step, output.size(0)
 
 
+def _constant(node: Node) -> bool | float | None:
+    """The value of a scalar tensor or of ``hl.full([], 1e-9, dtype=...)``."""
+    if node.target is torch.ops.aten.scalar_tensor.default:
+        value = node.args[0]
+    elif node.target is full and node.args[0] == []:
+        value = node.args[1]
+    else:
+        return None
+    return value if isinstance(value, (bool, int, float)) else None
+
+
 def supports_row_fragment_node(node: Node) -> bool:
     """Whether this node has a producer-independent fragment implementation.
 
@@ -330,10 +342,7 @@ def supports_row_fragment_node(node: Node) -> bool:
         return _preserves_row_columns(node)
     if node.target in _REDUCTION_TARGETS:
         return _row_reduction(node) is not None
-    if node.target in (
-        torch.ops.aten.where.self,
-        torch.ops.aten.scalar_tensor.default,
-    ):
+    if node.target is torch.ops.aten.where.self or _constant(node) is not None:
         return True
     if isinstance(node.meta.get("lowering"), PointwiseLowering):
         return True
@@ -444,10 +453,7 @@ class RowFragmentEmitter:
                     expr_from_string(constant_repr(other)), output.dtype
                 ),
             )
-        elif node.target is torch.ops.aten.scalar_tensor.default:
-            scalar = node.args[0]
-            if not isinstance(scalar, (bool, int, float)):
-                raise self._unsupported(node, "nonliteral scalar")
+        elif (scalar := _constant(node)) is not None:
             result = expr_from_string(constant_repr(scalar))
         else:
             inputs = row_fragment_tensor_inputs(node)

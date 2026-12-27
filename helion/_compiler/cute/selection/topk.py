@@ -24,6 +24,7 @@ from ...host_function import HostFunction
 from ...runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from .ordered_selection import is_ordered_selection
 from .ordered_selection import selection_args
+from .ordered_selection import supports_row_topk
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -166,7 +167,6 @@ def _match_direct_topk_root(
     if (
         x is None
         or x.ndim != 2
-        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or not isinstance(subscript, (list, tuple))
         or len(subscript) != 2
         or subscript[1] != slice(None)
@@ -185,7 +185,7 @@ def _match_direct_topk_root(
         or m <= 0
         or not isinstance(n, int)
         or not isinstance(k, int)
-        or not 0 < k <= n <= 32768
+        or not supports_row_topk(x.dtype, n, k)
     ):
         return None
     row_size = env.block_sizes[row_block_id].size

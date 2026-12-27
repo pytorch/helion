@@ -10,6 +10,7 @@ from typing import cast
 
 import torch
 
+from ..inductor_matmul import ReducedGrid
 from .epilogue_fanout import FANOUT_CONFIG_KEY
 from .one_cta_pipeline import one_cta_pipeline_defaults
 from .pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
@@ -47,6 +48,8 @@ from .tcgen05_constants import TCGEN05_PAIR_TILE_STREAM_RATIO
 from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_BLOCK_NS
 from .tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from .tcgen05_constants import TCGEN05_ROW_LOOKAHEAD_SLOTS
+from .tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
+from .tcgen05_constants import TCGEN05_SPLIT_K_SEARCH_CHOICES
 from .tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from .tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -220,6 +223,21 @@ def dense_aligned_n_mn_b_width(width: int, itemsize: int) -> bool:
 # The 16-bit pair's short-K families run the deep 64-wide ring.
 DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K = 64
 
+# The partials' bytes per unit of ``pair_tile_wave_cost``, whose unit is one
+# output column of a 256-row CTA pair over a 64-deep K block (2 x 256 x 64
+# FLOP at a pair's ~30 TFLOP/s, ~1.1 ns on GB300; a 256x256 tile's K block
+# costs 256): the epilogues of a split K store the partials after the last
+# wave's K loop and the reducer reads them back, at about the HBM rate (~8
+# TB/s, ~8.7 KB per 1.1 ns). Measured on GB300: bf16 2304 x 768 x 25344 on
+# 256x192 tiles in four partitions (two waves of 99 K blocks) against two
+# (one wave of 198), 28 MB more fp32 partials, 59.78 against 55.54 us.
+PARTIAL_BYTES_PER_UNIT = 8700
+
+# The stream of an N-major B slab on 32-byte swizzle atoms, relative to one on
+# larger atoms. Row sums of bf16 16384 x N x 2048 on single CTAs took 1.8 ns per
+# column and K block with N = 80, 144 and 208 and 0.8 ns with 96 and 160 (GB300).
+MN_B_32B_ATOM_STREAM_COST = 2.4
+
 
 def dense_aligned_n_defaults(
     *, acc_stages: int = 2, store_mode: str = "normal", batched: bool = False
@@ -301,6 +319,105 @@ def pair_tile_wave_cost(
     tiles = -(-m // block_m) * -(-n // width)
     return -(-tiles // sm_pairs) * _pair_tile_pipeline(
         k, width=width, block_m=block_m, stream_cost=stream_cost
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def reduced_grid(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    widths: tuple[int, ...],
+    sm_pairs: int,
+    batch: int = 1,
+    b_k_major: bool = False,
+) -> ReducedGrid:
+    """The pair tiles of a 16-bit GEMM whose epilogue reduces every tile to
+    one value per row or column, and what it gives up for that.
+
+    Such a kernel tiles N by the powers of two in ``widths`` and does not
+    split K. A plain product can also run
+
+    - aligned widths that fill the wave. For bf16 1280x2048x2048 with b
+      stored [K, N], 5 x 11 pairs of 256x192 take one wave as 40 of 256x256
+      do, with shorter tiles. On GB300 a sum over the rows took 11.6 us
+      after such a product and 12.8 us with partial sums of 256 columns;
+    - slices of K on the SMs that a small grid leaves idle, for the traffic
+      of one fp32 matrix per slice. bf16 512x1024x4096 took 7.1 us with two
+      slices of 32 pairs and 8.1 us with partial sums.
+
+    With neither, e.g. on 64 pairs of 128x128 over 2048x1024x2048, both
+    kernels run the same grid, and nothing is lost.
+
+    An accumulator that holds whole rows of another width, e.g. 192, runs on
+    single CTAs. Each streams its whole B slab, which a pair would share:
+    8.8 us for a row sum of bf16 4096x192x2048, against 7.1 us apart. A slab
+    of 208 columns with b stored [K, N] has rows of 416 bytes, on 32-byte
+    swizzle atoms, and a plain product avoids those
+    (``dense_aligned_n_mn_b_width``): 24.0 us for 16384x208x2048 against
+    17.0 us apart, but 14.8 against 15.7 us with the 64-byte atoms of 160.
+    """
+    pairs = (64, 128, TCGEN05_TWO_CTA_BLOCK_N)
+
+    def best(
+        widths: Sequence[int], splits: Sequence[int], *, paired: bool = True
+    ) -> tuple[float, int, int, int]:
+        def cost(block_m: int, width: int, split: int) -> tuple[float, int]:
+            tiles = batch * split * -(-m // block_m) * -(-n // width)
+            waves = -(-tiles // sm_pairs)
+            stream_cost = 1.0
+            if not paired and width not in pairs:
+                # The one CTA stages the full rows of B that a pair would halve.
+                slab = 2.0 * width
+                if not b_k_major and not dense_aligned_n_mn_b_width(2 * width, 2):
+                    slab *= MN_B_32B_ATOM_STREAM_COST
+                stream_cost = (block_m + slab) / (block_m + width)
+            time = waves * _pair_tile_pipeline(
+                -(-k // split),
+                width=width,
+                block_m=block_m,
+                stream_cost=stream_cost,
+            )
+            if split > 1:
+                time += 2 * split * m * n * 4 / PARTIAL_BYTES_PER_UNIT
+            return time, waves
+
+        return min(
+            (*cost(block_m, width, split), block_m, width)
+            for block_m in (TCGEN05_TWO_CTA_BLOCK_M // 2, TCGEN05_TWO_CTA_BLOCK_M)
+            for width in widths
+            for split in splits
+        )
+
+    k_tiles = -(-k // DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K)
+    plain, *_ = best(
+        [
+            width
+            for width in (*pairs, *ALIGNED_N_CHOICES)
+            if width <= max(n, 64)
+            and (batch == 1 or n % width == 0 or width in pairs)
+            and (b_k_major or width == 64 or dense_aligned_n_mn_b_width(width, 2))
+        ],
+        [
+            split
+            for split in TCGEN05_SPLIT_K_SEARCH_CHOICES
+            if split == 1
+            or (
+                batch == 1
+                and split & (split - 1) == 0
+                and k_tiles // split >= TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
+            )
+        ],
+    )
+    time, waves, block_m, width = best(widths, (1,), paired=False)
+    # The dot alone cannot outrun its reads either: 16384 rows of a take 10 us
+    # to arrive for K = 2048, however few columns it has.
+    reads = TCGEN05_PAIR_TILE_HBM_RATIO * k_tiles * batch * (m + n) / sm_pairs
+    column = TCGEN05_TWO_CTA_BLOCK_M * DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K * sm_pairs
+    return ReducedGrid(
+        elements=waves * sm_pairs * block_m * width,
+        lost_macs=max(0.0, time - max(plain, reads)) * column,
     )
 
 

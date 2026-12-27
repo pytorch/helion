@@ -8,26 +8,32 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import math
 import pathlib
 import sys
 from typing import TYPE_CHECKING
 from typing import Any
 
+import torch
 from torch._inductor.runtime.hints import DeviceProperties
 
 from ...runtime.cute import arg_signature
 from .. import inductor_matmul
 from ..inductor_matmul import MatmulPlan
 from ..inductor_matmul import MatmulTile
+from ..inductor_matmul import ReducedGrid
 from . import cp_async_operand
 from . import cute_mma_dag
 from . import cute_warp_mma_gemm
 from . import dense_aligned_n
 from . import stage_aligned_operands
 from . import tcgen05_constants
+from . import unroll_lane_loads
+from .autotune import config_keys
 from .cute_mma_dag import mma_dag_takes_row
 from .dense_aligned_n import dense_aligned_n_sixteen_bit
 from .dense_aligned_n import transposed_pair_tile_orientation
+from .selection import ordered_selection
 from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
 from .stage_aligned_operands import STAGING_MIN_ELEMENTS
 from .tcgen05 import epilogue_dag
@@ -51,8 +57,6 @@ from .tcgen05.search_plan import tcgen05_transposes_wave_quantized_batched_produ
 from .tcgen05.search_plan import tcgen05_transposes_wide_tf32_product
 
 if TYPE_CHECKING:
-    import torch
-
     from ..inductor_matmul import MatmulFacts
 
 # The longest K a batch of small matrices reads whole (MatmulPlan.whole_k).
@@ -61,6 +65,7 @@ SMALL_MATRIX_WHOLE_K_MAX = 128
 # The modules whose code decides the plan, which rules_key() hashes.
 RULE_MODULES = (
     arg_signature,
+    config_keys,
     cp_async_operand,
     cute_mma_dag,
     cute_warp_mma_gemm,
@@ -68,12 +73,14 @@ RULE_MODULES = (
     epilogue_dag,
     fixed_n,
     inductor_matmul,
+    ordered_selection,
     pointwise_epilogue,
     row_operand_stage,
     stage_aligned_operands,
     search_plan,
     tile_factor,
     tcgen05_constants,
+    unroll_lane_loads,
     sys.modules[__name__],
 )
 
@@ -85,6 +92,28 @@ def rules_key() -> str:
         pathlib.Path(str(module.__file__)).read_bytes() for module in RULE_MODULES
     )
     return hashlib.sha256(b"".join(sources)).hexdigest()
+
+
+def supports_row_topk(
+    dtype: torch.dtype, n: int, k: int, *, largest: bool, matmul: bool
+) -> bool:
+    if matmul:
+        return (
+            dtype == torch.float32
+            and fixed_n.full_row_width(n) != 0
+            and k <= n
+            and epilogue_dag.supports_staged_topk(k, largest=largest)
+        )
+    if not ordered_selection.supports_row_topk(dtype, n, k):
+        return False
+    # The default is the first lane group that can hold the row, as in
+    # enable_cute_topk_search. Bound its work before replacing aten.topk.
+    for width in config_keys.CUTE_TOPK_CHOICES["cute_topk_lanes_per_row"]:
+        lanes = int(width)
+        if ordered_selection.topk_keys_may_fit(n, lanes):
+            work = ordered_selection.topk_comparison_words(dtype, n, k, lanes)
+            return work <= unroll_lane_loads._MAX_UNROLLED_STATEMENTS
+    return False
 
 
 def transposed_product_wins(
@@ -141,6 +170,7 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     m, n, k = facts.m, facts.n, facts.k
     if m is None or n is None or k is None:
         return MatmulPlan(**plan)
+    a, b = facts.a_strides, facts.b_strides
     if native:
         small_n = facts.rank == 2 and tcgen05_small_n_zero_fills(m, n, k, facts.dtype)
         plan["keep_k_loop"] = not tcgen05_shape_rejected(
@@ -172,7 +202,52 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 _, bn = search_plan._pair_tile_columns(n, widths)
             else:
                 bn = search_plan.tcgen05_n_cover(n, facts.dtype)
-            full = facts.rank == 2 and _aligned(facts, k, facts.a_offset)
+            partial_bytes = 0
+            if facts.group_width is None and facts.reduction_dtypes:
+                # A narrow product searches powers of two up to N, except
+                # when a tall matrix can store whole rows in one bulk copy.
+                if n < min(widths):
+                    bn = search_plan.tcgen05_partial_columns(
+                        m, n, facts.dtype, facts.sm_count
+                    )
+                # ws[row, tile_x.id] strides by the number of column tiles.
+                # Its stores touch sectors across rows. The fold reads
+                # contiguous partials along the column axis.
+                parts = -(-n // bn)
+                partial_bytes = sum(
+                    min(search_plan.TCGEN05_L2_SECTOR_BYTES, parts * dt.itemsize)
+                    + dt.itemsize
+                    for dt in facts.reduction_dtypes
+                )
+            # A tile of whole rows reads both operands through TMA. The 200
+            # bytes of a BF16 row b[tile_r, :] with N = 100 leave the next
+            # row unaligned. Without strides, assume rows of K.
+            full = facts.rank == 2 and all(
+                _aligned(facts, max(strides) if strides else k, offset)
+                for strides, offset in ((a, facts.a_offset), (b, facts.b_offset))
+            )
+            full_width = (
+                fixed_n.full_row_width(n) if full and n >= fixed_n.MIN_ROW_SUM else 0
+            )
+
+            full_width_strips = 0
+            if full_width and not fixed_n.supports_group_width(full_width):
+                strip = row_operand_stage.subtile_columns(
+                    facts.dtype.itemsize, full_width
+                )
+                full_width_strips = full_width // math.gcd(strip, full_width)
+
+            def reduced_grid(*widths: int) -> ReducedGrid:
+                return dense_aligned_n.reduced_grid(
+                    m,
+                    n,
+                    k,
+                    widths=widths,
+                    sm_pairs=max(1, facts.sm_count // 2),
+                    batch=facts.batch or 1,
+                    b_k_major=b is not None and b[-2] == 1,
+                )
+
             plan["tile"] = MatmulTile(
                 m,
                 n,
@@ -196,10 +271,12 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                     or n >= c.RAGGED_BATCHED_MIN_BLOCK_N
                     or (m % c.TCGEN05_ONE_CTA_MIN_BLOCK_M == 0 and n % 8 == 0)
                 ),
-                full_width=fixed_n.full_row_width(n)
-                if full and n >= fixed_n.MIN_ROW_SUM
-                else 0,
+                full_width=full_width,
                 partial_rows=c.TCGEN05_ONE_CTA_MAX_BLOCK_M,
+                partials_grid=reduced_grid(64, 128, 256),
+                full_width_grid=reduced_grid(full_width) if full_width else None,
+                full_width_strips=full_width_strips,
+                partial_bytes=partial_bytes,
             )
         # Asked without the batch: however many small matrices a batch holds,
         # the stored product runs them.
@@ -211,7 +288,6 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             and k <= SMALL_MATRIX_WHOLE_K_MAX
             and mma_dag_takes_row(k)
         )
-    a, b = facts.a_strides, facts.b_strides
     if facts.rank == 3:
         if native and a is not None and b is not None and facts.batch is not None:
             a0, a1, a2 = a
