@@ -10,9 +10,11 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import inspect
+import itertools
 import json
 import math
 import os
+import random
 import runpy
 import subprocess
 import sys
@@ -439,7 +441,9 @@ def test_shared_expert_gate_table() -> None:
     entry = _import_pretuned_kernel_module(name)
     runner = _import_pretuned_runner()
     assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
-    select = _import_pretuned_heuristic(name, "sm103").autotune_shared_expert_gate_cute
+    table = _import_pretuned_heuristic(name, "sm103")
+    select = table.autotune_shared_expert_gate_cute
+    select_grad = table.autotune_shared_expert_gate_grad_cute
 
     def tensor(width: int) -> SimpleNamespace:
         shape = (entry.TOKENS, width)
@@ -458,6 +462,12 @@ def test_shared_expert_gate_table() -> None:
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
         for width in entry.WIDTHS:
             assert select(gate, tensor(width))
+            lanes = entry.lanes(width)
+            assert select_grad(gate, tensor(width), tensor(width), lanes)
+            assert select_grad(gate, tensor(width), tensor(width), 2 * lanes) is None
+            assert select_grad(gate, tensor(width), tensor(513), lanes) is None
+            another = 2560 if width == 2048 else 2048
+            assert select_grad(gate, tensor(width), tensor(another), lanes) is None
         assert select(gate, tensor(513)) is None
         assert select(tensor(2), tensor(2048)) is None
         for change in (
@@ -468,8 +478,11 @@ def test_shared_expert_gate_table() -> None:
         ):
             other = SimpleNamespace(**(vars(tensor(2048)) | change))
             assert select(gate, other) is None
+            assert select_grad(gate, other, tensor(2048), 32) is None
+            assert select_grad(gate, tensor(2048), other, 32) is None
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
         assert select(gate, tensor(2048)) is None
+        assert select_grad(gate, tensor(2048), tensor(2048), 32) is None
 
 
 @pytest.mark.cpu_only
@@ -3842,6 +3855,71 @@ class TestPretunedCuteCodegen(TestCase):
                     bound._config,
                     bound.config_spec.normalized_config(helion.Config.from_dict(saved)),
                 )
+
+    def _check_shared_expert_gate_grad(self, *, remaining: bool) -> None:
+        """The bits of autograd, also where the order of a row's additions decides."""
+        _require_table_gpu(self, "sm103")
+        name = "shared_expert_gate_cute"
+        entry = _import_pretuned_kernel_module(name)
+        table = _import_pretuned_heuristic(name, "sm103")
+        kernel = entry.shared_expert_gate_grad_cute
+        for width in entry.WIDTHS:
+            if (width != 8192) != remaining:
+                continue
+            with self.subTest(width=width):
+                lanes = entry.lanes(width)
+                gate, outputs = entry.inputs(width)
+                grad = torch.randn_like(outputs)
+                # Rows of 1, 2**28 and -2**28 whose sum is 1 or 0 by the order: in three
+                # of a lane's eight sums, three lanes, three steps or three warps.
+                columns = [
+                    [places[(turn + i) % 3] * stride for i in range(3)]
+                    for count, stride in (
+                        (8, 1),
+                        (32, 8),
+                        (width // (8 * lanes), 8 * lanes),
+                        (lanes // 32, 256),
+                    )
+                    for places in itertools.combinations(range(count), 3)
+                    for turn in range(3)
+                ]
+                columns = random.Random(0).sample(columns, min(len(columns), 12288))
+                # And across two of them, so that which is added first decides.
+                columns += [[1, 0, 8], [1, 0, 8 * lanes], [8, 0, 256]]
+                rows = len(columns)
+                gate[:rows], outputs[:rows], grad[:rows] = 0, 0, 1
+                outputs[:rows].scatter_(
+                    1,
+                    torch.tensor(columns, device=DEVICE),
+                    torch.tensor([1.0, 2.0**28, -(2.0**28)], device=DEVICE)
+                    .to(outputs.dtype)
+                    .expand(rows, -1),
+                )
+                leaves = [x.clone().requires_grad_() for x in (gate, outputs)]
+                expected = torch.autograd.grad(entry.reference(*leaves), leaves, grad)
+                self.assertGreater(torch.unique(expected[0][:rows]).numel(), 1)
+                args = (gate, outputs, grad, lanes)
+                for result in (kernel(*args), entry.reference_grad(*args[:3])):
+                    for x, y in zip(result, expected, strict=True):
+                        self.assertTrue(
+                            torch.equal(x.view(torch.int16), y.view(torch.int16))
+                        )
+                saved = table.autotune_shared_expert_gate_grad_cute(*args)
+                self.assertIsNotNone(saved)
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(helion.Config.from_dict(saved)),
+                )
+
+    @onlyBackends(["cute"])
+    def test_shared_expert_gate_grad_presets(self) -> None:
+        self._check_shared_expert_gate_grad(remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_remaining_shared_expert_gate_grad_presets(self) -> None:
+        self._check_shared_expert_gate_grad(remaining=True)
 
     @onlyBackends(["cute"])
     def test_pointwise_presets(self) -> None:
