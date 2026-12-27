@@ -77,7 +77,8 @@ PERSISTENT_BRANCH_VEC_LOAD = "_helion_persistent_branch_vec_load"
 PERSISTENT_BRANCH_VEC_STORE = "_helion_persistent_branch_vec_store"
 # Calls that write no tensor besides those the relocation proofs accept:
 # the loops' iterators, a thread's fresh register tensor, the vectorizer's
-# load marker, the register conversions of packed bf16 and fp4, warp
+# load marker, the register conversions of packed bf16 and fp4, the test of
+# whether packets fit the tensors of a launch, warp
 # shuffles and the pure selects and extrema of ``cutlass``, and the
 # calls that touch only shared memory or barrier state, which no tensor a
 # load reads aliases: shared-memory allocation and tensor views, the CTA,
@@ -90,6 +91,7 @@ _NO_MEMORY_WRITE = frozenset(
         *GROUPED_REDUCE_HELPERS,
         "_cute_bfloat16_x16_to_float16",
         "_cute_float4_e2m1fn_x16_to_float16",
+        "_cute_packets_fit",
         "cute.arch.alloc_smem",
         "cute.arch.cluster_arrive",
         "cute.arch.cluster_arrive_relaxed",

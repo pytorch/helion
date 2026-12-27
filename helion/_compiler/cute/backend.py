@@ -4670,6 +4670,7 @@ class CuteBackend(Backend):
             "_cute_signed_bitfield_to_bf16_packed": "from helion._compiler.cute.vec_utils import signed_bitfield_to_bf16_packed as _cute_signed_bitfield_to_bf16_packed",
             "_cute_signed_bytes_to_bf16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_bf16_words as _cute_signed_bytes_to_bf16_words",
             "_cute_signed_bytes_to_f16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_f16_words as _cute_signed_bytes_to_f16_words",
+            "_cute_packets_fit": "from helion._compiler.cute.vec_utils import packets_fit as _cute_packets_fit",
             "_cute_store_u16_vec": "from helion._compiler.cute.vec_utils import store_u16_vec as _cute_store_u16_vec",
             "_cute_store_u8_vec": "from helion._compiler.cute.vec_utils import store_u8_vec as _cute_store_u8_vec",
             "_cute_store_u8_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_u8_vec_l2_evict_last as _cute_store_u8_vec_l2_evict_last",

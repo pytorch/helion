@@ -3543,6 +3543,29 @@ def _renders_staged(bound: BoundKernel, seed: dict[str, object]) -> bool:
     )
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _from_flat_channels_last(flat: torch.Tensor) -> torch.Tensor:
+    """``_from_channels_last`` of a view that the host code makes."""
+    x = flat.view(4, 48, 96)
+    out = torch.empty([4, 96, 48], dtype=x.dtype, device=x.device)
+    for tile_n, tile_s, tile_c in hl.tile([4, 48, 96]):
+        out[tile_n, tile_c, tile_s] = x[tile_n, tile_s, tile_c].permute(0, 2, 1)
+    return out
+
+
+def test_a_view_of_the_host_code_is_staged_as_an_argument_is() -> None:
+    """The staging pass does not look into two forms of a loop."""
+    x = torch.empty(4, 48, 96)
+    for kernel, value in (
+        (_from_channels_last, x),
+        (_from_flat_channels_last, x.view(-1)),
+    ):
+        with cpu_render_target(reduction_smem_budget_bytes=232448):
+            bound = cpu_bind(kernel, (value,))
+            seed, *_ = _staged_seeds(bound)
+            assert _renders_staged(bound, seed)
+
+
 def test_the_staged_seed_opens_no_knob() -> None:
     """The shapes of ``test_a_batched_layout_change_offers_the_staged_store_
     at_every_shape``: the seed is planted at the first and declined at the

@@ -6330,7 +6330,8 @@ def _(state: CodegenState) -> ast.AST:
             wrapper.vec_lane_var
         )
         store_expr = f"({pointer}).store({{value}})"
-        state.device_function.cute_state.lanes.vloop_sink_stores[pointer] = (
+        key = (wrapper.vec_lane_var, pointer)
+        state.device_function.cute_state.lanes.vloop_sink_stores[key] = (
             CuteVloopStoreFact(
                 vec_lane_var=wrapper.vec_lane_var,
                 tensor_name=site.tensor_name,
@@ -9960,6 +9961,48 @@ def _cute_vector_load_ctx(
     return None
 
 
+def _cute_active_vloop(
+    state: CodegenState, block_id: int, tensor: torch.Tensor
+) -> CuteVloopWrapperFact | None:
+    """The vector loop over ``block_id`` that a tile access of ``tensor`` goes into.
+
+    Two sums of one kernel share the blocks of their tiles, and each has a loop of
+    its own::
+
+        for vec_lane_0 in cutlass.range_constexpr(4):  # out[tile_x] = sum of x
+            indices_1 = lane_base_0 + cutlass.Int32(vec_lane_0)
+        for vec_lane_1 in cutlass.range_constexpr(4):  # other[tile_x] = sum of y
+            indices_1 = lane_base_1 + cutlass.Int32(vec_lane_1)
+
+    A load of y that is recorded for ``vec_lane_0`` stays a load of one element.
+
+    A call can have a tensor elsewhere than the trace.  So a later loop keeps its loop
+    over elements beside the one with packets, and each launch takes the one that fits
+    (``sink_grid_vector_loops``).  A launch tells the alignment of an address up to 16
+    bytes, so there are no wider packets; an AOT bundle runs one code for inputs at any
+    address; and ``staged_stores`` does not look into two branches."""
+    from ..tile_strategy import DeviceGridState
+    from ..tile_strategy import DeviceLoopState
+
+    loops = state.codegen.active_device_loops.get(block_id)
+    owner = loops[-1] if loops else state.codegen.current_grid_state
+    if not isinstance(owner, (DeviceGridState, DeviceLoopState)):
+        return None
+    wrappers = state.device_function.cute_state.lanes.vloop_sink_wrappers
+    of_block = [fact for fact in wrappers.values() if fact.block_id == block_id]
+    lanes = {wrapper.vec_lane_var for wrapper in owner.vec_lane_wrappers.values()}
+    fact = next((fact for fact in of_block if fact.vec_lane_var in lanes), None)
+    if fact is None or fact is of_block[0]:
+        return fact
+    if (
+        CompileEnvironment.current().config_spec.unversioned_aot_code
+        or fact.vec_width * tensor.dtype.itemsize > 16
+        or state.device_function.config.config.get("cute_staged_store") is True
+    ):
+        return None
+    return fact
+
+
 def _cute_flat_gather_sink_pointer(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -10167,9 +10210,7 @@ def _cute_sinkable_tile_wrapper(
         tensor_dim += 1
     if block_id is None or lane_axis_pos is None:
         return None
-    wrapper = next(
-        (fact for fact in wrappers.values() if fact.block_id == block_id), None
-    )
+    wrapper = _cute_active_vloop(state, block_id, tensor)
     if (
         wrapper is None
         or not wrapper.uniform_vector_mask
@@ -10218,12 +10259,13 @@ def _cute_record_sinkable_scalar_store(
     from .device_state import CuteVloopStoreFact
 
     state.device_function.cute_state.lanes.vloop_sink_stores[
-        _cute_sink_pointer_key(tensor_name, index_exprs)
+        wrapper.vec_lane_var, _cute_sink_pointer_key(tensor_name, index_exprs)
     ] = CuteVloopStoreFact(
         vec_lane_var=wrapper.vec_lane_var,
         tensor_name=tensor_name,
         vec_width=wrapper.vec_width,
         dtype=tensor.dtype,
+        lane_dim=cute_first_unit_stride_dim(tensor),
     )
 
 
@@ -10243,7 +10285,8 @@ def _cute_record_sinkable_scalar_load(
     addresses the vectorized grid axis as ``_cute_sinkable_tile_wrapper``
     requires, ``cute/sink_vector_loops.py`` can load the whole chunk once per
     row after interchanging the V-loop into those loops.  The fact is keyed
-    by the scalar pointer expression the pass will find in the AST.
+    by that V-loop and the scalar pointer expression the pass will find in
+    the AST.
     """
     wrapper = _cute_sinkable_tile_wrapper(
         state, tensor, subscript, index_exprs, bool_bytes=True
@@ -10253,13 +10296,14 @@ def _cute_record_sinkable_scalar_load(
     from .device_state import CuteVloopLoadFact
 
     state.device_function.cute_state.lanes.vloop_sink_loads[
-        _cute_sink_pointer_key(tensor_name, index_exprs)
+        wrapper.vec_lane_var, _cute_sink_pointer_key(tensor_name, index_exprs)
     ] = CuteVloopLoadFact(
         vec_lane_var=wrapper.vec_lane_var,
         tensor_name=tensor_name,
         vec_width=wrapper.vec_width,
         dtype=tensor.dtype,
         eviction_suffix=eviction_suffix,
+        lane_dim=cute_first_unit_stride_dim(tensor),
     )
 
 
@@ -11641,7 +11685,8 @@ def _(state: CodegenState) -> object:
             load_expr = _cute_scalar_load_through_pointer(
                 pointer, tensor.dtype, eviction_suffix
             )
-            state.device_function.cute_state.lanes.vloop_sink_loads[pointer] = (
+            key = (wrapper.vec_lane_var, pointer)
+            state.device_function.cute_state.lanes.vloop_sink_loads[key] = (
                 CuteVloopLoadFact(
                     vec_lane_var=wrapper.vec_lane_var,
                     tensor_name=site.tensor_name,

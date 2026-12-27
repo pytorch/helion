@@ -1583,6 +1583,46 @@ def test_a_gather_respelled_for_the_sink_keeps_its_slot_tile() -> None:
     assert _stores(sunk) == (0, 2)
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _sliding_windows_twice(x: torch.Tensor, window: int, pad: int):
+    """``sliding_windows``, in two grids over the same registered blocks."""
+    window, pad = hl.specialize(window), hl.specialize(pad)
+    _, seq, channels = x.shape
+    flat = x.view(-1)
+    n = flat.size(0)
+    out = torch.empty([n, window], dtype=x.dtype, device=x.device)
+    other = torch.empty([n, window], dtype=x.dtype, device=x.device)
+    blocks = [hl.register_block_size(n), hl.register_block_size(window)]
+    for tile_n, tile_k in hl.tile([n, window], block_size=blocks):
+        i, k = tile_n.index, tile_k.index
+        src = ((i // channels) % seq)[:, None] + k[None, :] - pad
+        offset = i[:, None] + channels * (k[None, :] - pad)
+        out[tile_n, tile_k] = hl.load(
+            flat, [offset], extra_mask=(src >= 0) & (src < seq)
+        )
+    for tile_n, tile_k in hl.tile([n, window], block_size=blocks):
+        i, k = tile_n.index, tile_k.index
+        src = ((i // channels) % seq)[:, None] + k[None, :] - pad
+        offset = i[:, None] + channels * (k[None, :] - pad)
+        other[tile_n, tile_k] = hl.load(
+            flat, [offset], extra_mask=(src >= 0) & (src < seq)
+        )
+    return out, other
+
+
+def test_a_second_window_grid_keeps_its_component_store() -> None:
+    # The second vector loop stores its rows, and the sink leaves such a loop alone.
+    code = _code(
+        _sliding_windows_twice,
+        (torch.empty(2, 32, 16), 2, 1),
+        _lane_config(cute_vloop_sink=True, cute_lane_unroll=16),
+    )
+    assert len(_component_loops(code)) == 1
+    # Two rows of ``out`` by element, and ``other`` in one packet.
+    assert _stores(code) == (1, 2)
+    assert re.search(r"_cute_store_\w+\(other\.iterator", code)
+
+
 def test_a_gather_the_sink_cannot_widen_joins_the_component_packet() -> None:
     # The gathered view starts one element into its storage, so no packet
     # follows it: the knob respells nothing, and the slots join the

@@ -284,8 +284,10 @@ def sink_root_vector_loops(codegen: GenerateAST) -> None:
     it wraps (``cute_vloop_sink``); raises ``VloopSinkNotApplied`` when the knob
     shaped the code (``vloop_sink_shaped_code``) but nothing was sunk."""
     from ...device_function import TensorArg
+    from ..promote_output_axis import traced_base_test
     from ..sink_vector_loops import VloopSinkNotApplied
 
+    as_traced = traced_base_test(CompileEnvironment.current())
     cute_state = codegen.device_function.cute_state
     fired = False
     unrolled = False
@@ -314,6 +316,14 @@ def sink_root_vector_loops(codegen: GenerateAST) -> None:
                 codegen.device_function.proven_disjoint_tensor_pairs()
             ),
             stores=cute_state.lanes.vloop_sink_stores,
+            as_traced={
+                arg.name
+                for arg in codegen.device_function.arguments
+                if isinstance(arg, TensorArg) and as_traced(arg.fake_value)
+            },
+            stages_stores=(
+                codegen.device_function.config.config.get("cute_staged_store") is True
+            ),
             wide_packet_hints=codegen.device_function.config.cute_wide_packet_hints,
             # The static block sizes: the chunk-base proofs read their
             # factors.

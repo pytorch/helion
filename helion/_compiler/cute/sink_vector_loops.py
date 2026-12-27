@@ -105,6 +105,7 @@ from ._ast_pass_utils import replace_call
 from ._ast_pass_utils import replace_node
 from ._ast_pass_utils import statement_lists
 from .cache_policy_loads import hint_wide_packets
+from .dtypes import CUTLASS_POINTER_DTYPE_NAME
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .emitters.lane_packets import _cute_is_byte_packed
@@ -112,6 +113,7 @@ from .emitters.lane_packets import _cute_unroll_vec_extract
 from .emitters.lane_packets import _cute_unroll_vec_load_expr
 from .emitters.lane_packets import masked_packet_load_expr
 from .lane_invariant_division import uniform_load_predicates
+from .packet_access import call_write_roots
 from .packet_access import match_packet_access
 from .persistent_branch_vec import _LOAD_MARKER
 from .persistent_branch_vec import _STORE_MARKER
@@ -130,7 +132,8 @@ if TYPE_CHECKING:
     from .device_state import CuteVloopStoreFact
     from .device_state import CuteVloopWrapperFact
 
-# Marks vector-load statements this pass emitted (an attribute on the node).
+# Marks vector-load statements this pass emitted (an attribute on the node, the name of
+# the loaded tensor).
 _VSINK_VECTOR_LOAD_ATTR = "_helion_vsink_vector_load"
 # A select whose lane-invariant conjunct was moved onto the fold it feeds
 # (``_hoist_fold_masks``): the widened load drops it.
@@ -293,6 +296,9 @@ class _Sinker:
         # updated inside the V-loop of the segment holding the update.
         self.fold_names: set[str] = set()
         self.vector_loads_emitted = 0
+        # The tensors that this pass reads or writes in packets, each with the dim that
+        # the lanes run along, and their dtypes.
+        self.packets: dict[tuple[str, int | None], torch.dtype] = {}
         # Persistent-reduction vector markers of this wrapper's block nested
         # in the loops the V-loop encloses (``cute/persistent_branch_vec.py``
         # widens them once each sunk V-loop holds them directly).
@@ -1466,6 +1472,7 @@ class _Sinker:
             f"{list_var}.append(({{value}}).bitcast({carrier}))", value=value
         )
         self.vector_loads_emitted += 1
+        self.packets[fact.tensor_name, fact.lane_dim] = fact.dtype
         return append
 
     def _has_memory_effect(self, stmt: ast.stmt) -> bool:
@@ -1821,10 +1828,11 @@ class _Sinker:
                     wide_packets=self.wide_packets,
                 )
             load_stmt = statement_from_string(f"{vector_var} = {load_expr}")
-            setattr(load_stmt, _VSINK_VECTOR_LOAD_ATTR, True)
+            setattr(load_stmt, _VSINK_VECTOR_LOAD_ATTR, load_fact.tensor_name)
             pre.append(load_stmt)
             vector_cache[key] = vector_var
             self.vector_loads_emitted += 1
+            self.packets[load_fact.tensor_name, load_fact.lane_dim] = load_fact.dtype
         if byte_packet:
             # A bool lane: its byte of the packed integer (of the 32-bit word
             # of a 16-byte packet, cute_is_byte_word_packet), which the scalar
@@ -1966,6 +1974,29 @@ class _Sinker:
             # A scalar carried across lane iterations cannot be renamed per
             # copy; keep the rolled loop.
             return loop
+        head_indices = {
+            index
+            for index, stmt in enumerate(body)
+            if getattr(stmt, _VSINK_VECTOR_LOAD_ATTR, None) is not None
+        }
+        needed: set[str] = set()
+        for index in head_indices:
+            needed |= _names_read(body[index])
+        for index in range(len(body) - 1, -1, -1):
+            if index in head_indices:
+                continue
+            stmt_writes = _names_written(body[index])
+            if not stmt_writes & needed:
+                continue
+            if stmt_writes & self.fragment_names:
+                # ``row = rows[tile_m]`` in the V-loop that sets ``acc_frag`` as well:
+                # it stays behind the packets, and one of them reads ``row``.
+                return loop
+            head_indices.add(index)
+            # (not ``indices_1`` of a V-loop, which each of them sets for itself)
+            needed |= self._exposed_reads([body[index]], set())
+        if self._changes_what_memory_holds(body, head_indices):
+            return loop
         self.lane_loops_unrolled += 1
         renamable = sorted(writes - self.fragment_names)
         heads: list[list[ast.stmt]] = []
@@ -1981,21 +2012,6 @@ class _Sinker:
                 ast_rename(cloned, renames)
                 expand_lane(cloned, lane_var, unroll, copy_index)
                 copy.append(cloned)
-            head_indices = {
-                index
-                for index, stmt in enumerate(copy)
-                if getattr(stmt, _VSINK_VECTOR_LOAD_ATTR, False)
-            }
-            needed: set[str] = set()
-            for index in head_indices:
-                needed |= _names_read(copy[index])
-            for index in range(len(copy) - 1, -1, -1):
-                if index in head_indices:
-                    continue
-                stmt_writes = _names_written(copy[index])
-                if stmt_writes & needed and not stmt_writes & self.fragment_names:
-                    head_indices.add(index)
-                    needed |= _names_read(copy[index])
             heads.append([copy[i] for i in range(len(copy)) if i in head_indices])
             tails.append([copy[i] for i in range(len(copy)) if i not in head_indices])
         new_body: list[ast.stmt] = []
@@ -2017,6 +2033,44 @@ class _Sinker:
             getattr(loop, HELION_LANE_LOOP_VAR_ATTR),
         )
         return new_loop
+
+    def _changes_what_memory_holds(
+        self, body: Sequence[ast.stmt], issued_first: Collection[int]
+    ) -> bool:
+        """Whether a load could read another value once the statements ``issued_first``
+        stand ahead of the others: one of them loads a tensor that a store before it may
+        write, or stores itself.
+
+        Issued first, the packet would hold ``y`` as it was before the store::
+
+            for lane in range(8):
+                y.store(...)  # y[tile_m, tile_n] = x[tile_m, tile_n] + 1.0
+                for tile_offset in range(0, 4): ...
+                vec = cute.arch.load(y...)  # v = y[tile_m, tile_n]
+
+        Such a loop stays rolled here.  ``unroll_lane_loads`` may unroll it, which moves no
+        load that stands behind a store."""
+        from .fuse_two_pass_loads import _store_tensor_roots
+
+        tensors = set(self.tensor_dtypes)
+        stored: set[str] = set()
+        for index, stmt in enumerate(body):
+            written: set[str] = set()
+            for call in ast.walk(stmt):
+                if isinstance(call, ast.Call):
+                    roots = _store_tensor_roots(call, tensors)
+                    written |= tensors if roots is None else roots
+            if index in issued_first:
+                packet = getattr(stmt, _VSINK_VECTOR_LOAD_ATTR, None)
+                loaded = _names_read(stmt) & tensors if packet is None else {packet}
+                if written or any(
+                    frozenset((load, store)) not in self.proven_disjoint_tensor_pairs
+                    for load in loaded
+                    for store in stored
+                ):
+                    return True
+            stored |= written
+        return False
 
 
 _ZERO_LITERAL = re.compile(r"^(cutlass\.\w+\()?(0|0\.0)\)?$")
@@ -2495,22 +2549,67 @@ class _ExpandNames(ast.NodeTransformer):
         )
 
 
+def _writes_memory(vloop: ast.For) -> bool:
+    """Whether ``vloop`` stores to a tensor, or may."""
+    return any(
+        call_write_roots(call, lambda _pointer: None) is None
+        for call in ast.walk(vloop)
+        if isinstance(call, ast.Call)
+    )
+
+
 def sink_grid_vector_loops(
     body: list[ast.AST],
     *,
     wrappers: Mapping[str, CuteVloopWrapperFact],
-    loads: Mapping[str, CuteVloopLoadFact],
+    loads: Mapping[tuple[str, str], CuteVloopLoadFact],
     rename_groups: dict[str, str],
     lane_unroll: int,
     new_var: Callable[..., str],
     tensor_dtypes: Mapping[str, torch.dtype],
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
-    stores: Mapping[str, CuteVloopStoreFact] | None = None,
+    stores: Mapping[tuple[str, str], CuteVloopStoreFact] | None = None,
+    as_traced: Collection[str] = (),
+    stages_stores: bool = False,
     wide_packet_hints: bool = False,
     constexpr_values: Mapping[str, int] | None = None,
 ) -> tuple[list[ast.AST], bool, bool]:
     """Sink every recorded grid V-loop that encloses a vectorizable serial
     reduction nest; bodies outside the proven forms are left untouched.
+
+    ``loads`` and ``stores`` are the recorded accesses, by the lane variable of
+    their V-loop and their pointer.
+
+    The packets are proven aligned for the trace, and a call can have a tensor elsewhere:
+    a view or an allocation of the host code, ``y = b.as_strided((1024, 512), (512, 1),
+    5)`` where ``b`` is itself a slice.  So a V-loop keeps its element form beside them::
+
+        if cutlass.const_expr(_cute_packets_fit((y, cutlass.Float32, 1), width=4, ...)):
+            ...  # sunk, with packets of 4
+        else:
+            for vec_lane in cutlass.range_constexpr(4): ...  # as it was
+
+    The CuTe DSL compiles one of the two for each launch, by the address, element type
+    and strides of that launch's tensors.  Which tensors are tested:
+
+    - In the first V-loop over a block, those that are not ``as_traced``: an argument, or
+      an allocation of a host code that only reads tensors, is taken for where the trace
+      has it, as in every other packet (``traced_base_test``).  And none in a kernel that
+      gathers from a flat tensor there, ``x.view(-1)[row * n + lane]``, or that
+      ``stages_stores``: a later pass (``staged_stores``) does not look into two branches.
+    - In a later V-loop, all of them.
+
+    A V-loop as it was runs lane by lane, with the barrier of a reduction in each lane, and
+    a sunk one runs its first statements for all lanes before the first barrier.  A copy
+    ``dst[tile_n] = src[tile_n]`` there, between views that overlap, can then load what
+    another thread has just stored.  So a later V-loop gets packets only if
+
+    - it writes no memory (``out[tile_n] = acc`` is a packet behind it), and reads only
+      tensors that the trace proves apart from all that the kernel writes (``cacheable``):
+      no order can matter;
+    - one before it was sunk, and ``unroll_lane_loads`` leaves the kernel alone, as this
+      pass has unrolled a loop or ``lane_unroll`` is 1.  That pass orders the loads and
+      stores of every loop, and does not look into the choice.
 
     A V-loop the pass declines is tried once more on its copy from
     ``uniform_load_predicates`` (over ``constexpr_values``, the static values
@@ -2568,6 +2667,35 @@ def sink_grid_vector_loops(
     # The V-loops (by ``id``) the first walk declined.  They stay in the body
     # as they were, so the second walk finds them by identity.
     declined: set[int] = set()
+    # The first V-loop over each block.  It has its packets also where a launch does not
+    # bake the strides of its tensors.
+    first: dict[int, str] = {}
+    for lane, fact in wrappers.items():
+        first.setdefault(fact.block_id, lane)
+
+    def with_elements(
+        loop: ast.For, sinker: _Sinker, sunk: list[ast.stmt], is_first: bool
+    ) -> list[ast.stmt]:
+        """``sunk``, beside ``loop`` as it was where its packets may not fit a launch."""
+        flat = any(lane_dim is None for _name, lane_dim in sinker.packets)
+        if is_first and (flat or stages_stores):
+            return sunk
+        placed = [
+            f"({name}, {CUTLASS_POINTER_DTYPE_NAME[dtype]}, {lane_dim})"
+            for (name, lane_dim), dtype in sinker.packets.items()
+            if not (is_first and name in as_traced)
+        ]
+        if not placed:
+            return sunk
+        test = (
+            f"cutlass.const_expr(_cute_packets_fit({', '.join(placed)}, "
+            f"width={sinker.vec_width}, runtime_strides={is_first}))"
+        )
+        choice = statement_from_string(f"if {test}:\n    pass\nelse:\n    pass")
+        assert isinstance(choice, ast.If)
+        choice.body = sunk
+        choice.orelse = [loop]
+        return [choice]
 
     def visit(
         stmts: list[ast.AST], uniform: Mapping[int, ast.For] | None
@@ -2587,16 +2715,31 @@ def sink_grid_vector_loops(
                 # the copies the lane-invariance proof rewrote.
                 vloop = stmt if uniform is None else uniform.get(id(stmt))
                 if vloop is not None:
+                    is_first = first[fact.block_id] == fact.vec_lane_var
+                    widens = is_first or (
+                        fired
+                        and (unrolled or lane_unroll <= 1)
+                        and not _writes_memory(vloop)
+                        and _names_read(vloop) & {*tensor_dtypes} <= cacheable
+                    )
                     sinker = _Sinker(
                         vloop,
                         fact,
-                        loads,
+                        {
+                            pointer: load
+                            for (lane, pointer), load in loads.items()
+                            if widens and lane == fact.vec_lane_var
+                        },
                         rename_groups,
                         new_var,
                         lane_unroll,
                         tensor_dtypes,
                         proven_disjoint_tensor_pairs,
-                        stores,
+                        {
+                            pointer: store
+                            for (lane, pointer), store in (stores or {}).items()
+                            if widens and lane == fact.vec_lane_var
+                        },
                         wide_packets,
                         trace_lists,
                     )
@@ -2605,8 +2748,11 @@ def sink_grid_vector_loops(
                     except _Unsupported:
                         replacement = None
                     if replacement is not None:
-                        _reuse_sibling_packets(replacement, cacheable, new_var)
-                        result.extend(replacement)
+                        if is_first:
+                            _reuse_sibling_packets(replacement, cacheable, new_var)
+                        result.extend(
+                            with_elements(stmt, sinker, replacement, is_first)
+                        )
                         fired = True
                         unrolled = unrolled or sinker.lane_loops_unrolled > 0
                         continue
@@ -2629,7 +2775,9 @@ def sink_grid_vector_loops(
                 constexpr_values=constexpr_values or {},
                 rename_groups=rename_groups,
                 load_predicate=partial(
-                    _guards_recorded_load, loads=loads, rename_groups=rename_groups
+                    _guards_recorded_load,
+                    loads={pointer: load for (_, pointer), load in loads.items()},
+                    rename_groups=rename_groups,
                 ),
             ).items()
             if loop in declined

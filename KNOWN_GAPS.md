@@ -13418,8 +13418,16 @@ these labelled lines.
   renders the same eight loads there. With `b` the whole tensor the kernel
   returns the sums.
 
-  The other readers of the proof place such a view the same way; this
-  packet is the one that was measured.
+  This program is right now. A sunk vector loop (`cute_vloop_sink`) with
+  packets of such a view keeps its loop over elements beside them, and a
+  launch runs the one that fits its tensors
+  (`sink_vector_loops.sink_grid_vector_loops`, `vec_utils.packets_fit`).
+  Not the first such loop over a block where it gathers from a flat tensor
+  (`v.view(-1)[row * n + lane]`) or the config has `cute_staged_store`, and
+  a packet of 32 bytes is tested up to 16. The other readers of the proof
+  place such a view the same way, and nothing tests their launches: with
+  `v[0, tile_c] = 0.0` in the loop the call stops as before, at the packets
+  of that store.
 - Since: on `main` when the entry was added.
 - Why deferred: the trace cannot tell the two kinds of view apart. With
   the stand-in at offset 0 a slice of the input and an absolute view have
@@ -13484,10 +13492,10 @@ these labelled lines.
   into the clone. Bound on the CPU at origin/main `c6ac8d2f4`, the config
   `block_sizes=[64], num_threads=[16, 8], cute_vector_widths=[1, 4],
   reduction_loops=[128], cute_vloop_sink=True` renders one
-  `_cute_load_v16b_if` load of `v` in the reduction loop, with no test of
-  the launched pointer. Not run on a GPU. The same 16-byte load at a
-  4-byte residue stops with `CUDA error: misaligned address` in
-  `cute-packet-base-proof-places-views-on-the-stand-in`.
+  `_cute_load_v16b_if` load of `v` in the reduction loop. On a B200 the call
+  stopped with `CUDA error: misaligned address`. It is right now, as the
+  program of `cute-packet-base-proof-places-views-on-the-stand-in` is, and
+  that entry has what is left.
 
   For an input the proofs read the binding's residue of the caller's
   tensor, so a wrapper that moves the input in place first
@@ -16320,7 +16328,9 @@ these labelled lines.
 - Area: the CuTe launcher, for a launch through the host function of a
   bind (what `BoundKernel.compile_config` returns) on a tensor of another
   element type than the bind's. A call of the kernel binds the other type
-  anew and does not reach it. A masked 256-row offset pair opened by a
+  anew and does not reach it, but for a tensor that the wrapper allocates
+  (`a-wrapper-allocation-takes-the-default-dtype-of-the-trace`). A masked
+  256-row offset pair opened by a
   separately keyed plain integer checks every tensor argument at entry to
   the raw compiled host function when its config carries
   `tcgen05_grouped_specialized_int=True`. Explicit unmarked configs keep
@@ -17739,6 +17749,119 @@ these labelled lines.
   shifted like the second kernel's (a load of `x` per element ahead of the
   store of `dst`) is in
   `test/test_cute_dynamic_vector_reduction.py::test_a_roll_restores_no_store_it_accesses_ahead_at_another_address`.
+
+## cute-packets-take-an-allocation-where-the-trace-has-it
+
+- Area: the packets of the CuTe backend that are proven for the tensors of
+  the trace (`promote_output_axis.traced_base_test`,
+  `memory_ops.cute_tensor_base_is_aligned`,
+  `DeviceFunction.proven_disjoint_tensor_pairs`), in a call that brings
+  Python into the torch calls of the wrapper: one under a torch function
+  mode, or one with an argument of a tensor subclass.
+- What is wrong: the key of a binding holds neither the torch modes of a
+  call nor the class of a tensor argument, and either can answer an
+  allocation with a tensor that lies elsewhere. Only the loads of a later
+  sunk loop are tested (last paragraph):
+
+  ```python
+  def column_sum(x):  # x: [1024, 512], fp32
+      out = torch.empty([512], device=x.device)
+      block_m, block_n = hl.register_block_size(1024), hl.register_block_size(512)
+      for tile_n in hl.tile(512, block_size=block_n):
+          acc = hl.zeros([tile_n], dtype=torch.float32)
+          for tile_m in hl.tile(1024, block_size=block_m):
+              acc = acc + x[tile_m, tile_n].sum(0)
+          out[tile_n] = acc
+      return out
+
+  class OneElementLater(TorchFunctionMode):
+      def __torch_function__(self, func, types, args=(), kwargs=None):
+          if func is torch.empty:
+              return torch.empty([args[0][0] + 1], **(kwargs or {}))[1:]
+          return func(*args, **(kwargs or {}))
+  ```
+
+  With `block_sizes=[1024, 16], num_threads=[128, 4],
+  cute_vector_widths=[1, 4], cute_vloop_sink=True, cute_lane_unroll=8` the
+  kernel stores `out` in packets of 16 bytes. A call without a mode is
+  right. A second call `with OneElementLater():` has the binding of the
+  first and stops with `CUDA error: misaligned address`. So does a call of
+  the kernel with `out = x.new_empty([512])` and an `x` of a subclass whose
+  `__torch_function__` answers `new_empty` in this way, and one under a mode
+  that moves an argument in place while it answers another call
+  (`torch.ones_like(b)`, with `b.as_strided_(b.shape, b.stride(), 1)`) and
+  whose packets read that argument.
+
+  A tensor with other strides gives wrong values. Let the kernel store to an
+  argument `o` of 512 elements that the wrapper binds again,
+  `o = torch.flatten(o)`, which is `o` itself in the trace. Under a mode that
+  answers `torch.flatten` with `torch.zeros(1024, device=o.device)[::2]` its
+  packets store to neighbors, and 382 of the 512 sums were wrong.
+
+  So does a tensor that overlaps another one. Let the loop over `tile_m`
+  hold `y[tile_m, tile_n] = hl.full([tile_m, tile_n], 2.0, dtype=torch.float32)`
+  and then `copy[tile_m, tile_n] = b[tile_m, tile_n] + 1.0`, with
+  `y = torch.ones_like(b)`. The packets of `b` go ahead of the stores to `y`,
+  and under a mode that answers `torch.ones_like(b)` with `b` itself 449,205
+  of the 524,288 elements of `copy` were wrong: `b` was loaded before the store.
+
+  All of this was measured on `main` at `4b5428199` on a B200 with PyTorch
+  2.17.0.dev20261201.
+
+  The loads of a vector loop that is sunk behind another one over the same
+  block are tested at each launch, and such a loop has no packets where it
+  stores, or loads a tensor that the trace does not prove apart from what the
+  kernel stores (`sink_vector_loops.sink_grid_vector_loops`). A launch does
+  not test whether tensors overlap. The store behind the loop,
+  `out[tile_n] = acc`, is a packet of the grid's own and is not tested: a
+  mode that moves only that allocation stops the kernel.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find). The fix either keys every binding that has such a packet by the
+  torch modes and the argument classes of a call, which changes the keys and
+  the time of a call of ordinary kernels, or tests the launched tensors at
+  each packet, which gives every kernel that allocates its output a second
+  form of its loops.
+- Pinned by: none.
+
+## a-wrapper-allocation-takes-the-default-dtype-of-the-trace
+
+- Area: the key of a binding (`helion/runtime/kernel.py`), for a wrapper
+  that allocates a tensor whose element type is the default of the process:
+  `torch.empty`, `torch.zeros`, `torch.ones` or a `torch.full` of a Python
+  float, without `dtype=`. Not `torch.ones_like(x)` or `x.new_empty(...)`,
+  which take the type of `x`. Seen with the CuTe backend; the other backends
+  were not tried.
+- What is wrong: the key does not hold that default. A call under another one
+  gets the binding of the first and reads the elements as the first call's
+  type:
+
+  ```python
+  def sum_with_a_constant(x):  # x: [1024, 512], fp32
+      y = torch.full((1024, 512), 1.0001, device=x.device)
+      out = torch.empty([512], dtype=torch.float32, device=x.device)
+      block_m, block_n = hl.register_block_size(1024), hl.register_block_size(512)
+      for tile_n in hl.tile(512, block_size=block_n):
+          acc = hl.zeros([tile_n], dtype=torch.float32)
+          for tile_m in hl.tile(1024, block_size=block_m):
+              acc = acc + (x[tile_m, tile_n] + y[tile_m, tile_n].float()).sum(0)
+          out[tile_n] = acc
+      return out
+  ```
+
+  The config is the one of
+  `cute-packets-take-an-allocation-where-the-trace-has-it`. The first call
+  runs under `torch.set_default_dtype(torch.float16)` and the second under
+  `torch.float32`. The second one's sums of `y` came out as 0.05 instead of
+  1024.10. In other tiles the second call stops in the CuTe compiler
+  (`TYPE_CONDITIONAL_BRANCH_MISMATCH`). Measured on `main` at `4b5428199` on
+  a B200 with PyTorch 2.17.0.dev20261201.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find). The fix puts the default element type into the key of every
+  kernel whose wrapper reads it, on every backend, which changes the
+  bindings and the keys of tuned configs of programs that work today.
+- Pinned by: none.
 
 ## cute-packet-store-flushes-behind-a-later-access
 

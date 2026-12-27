@@ -20,6 +20,31 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
+def packets_fit(*tensors: tuple, width: int, runtime_strides: bool) -> bool:
+    """Whether packets of ``width`` elements fit the tensors of the launch that is being
+    compiled: each ``(tensor, element type, lane dim)`` is at a multiple of the packet (of
+    16 bytes at most, which is what a launch tells), of the element type that the code was
+    generated for, and its rows start at multiples of a packet.
+
+    ``runtime_strides`` is the answer for a tensor whose strides the launch does not bake
+    into the code (a kernel with a matmul)."""
+    for tensor, element_type, lane_dim in tensors:
+        pointer = tensor.iterator
+        # (the DSL shows a pointer to Uint8, which a bool tensor has, as one to Int8)
+        if pointer.dtype.mlir_type != element_type.mlir_type:
+            return False
+        if pointer.alignment < min(16, width * element_type.width // 8):
+            return False
+        layout = zip(tensor.layout.shape, tensor.layout.stride, strict=True)
+        for dim, (size, stride) in enumerate(layout):
+            if not (isinstance(size, int) and isinstance(stride, int)):
+                if not runtime_strides:
+                    return False
+            elif size > 1 and (stride != 1 if dim == lane_dim else stride % width):
+                return False
+    return True
+
+
 def store_u8_vec(
     ptr: object,
     vals: list,

@@ -1018,10 +1018,10 @@ class CuteVloopWrapperFact:
 class CuteVloopLoadFact:
     """A scalar tile load that a sunk V-loop may turn into one vector load.
 
-    Recorded by the load lowering (keyed by the scalar pointer expression)
-    when the site addresses the vectorized grid axis at its stride-1 dim with
-    the plain per-element index but sits inside loops nested in the V-loop,
-    where the ordinary hoist above the V-loop cannot reach it.
+    Recorded by the load lowering (keyed by the lane variable of that V-loop and the
+    scalar pointer expression) when the site addresses the vectorized grid axis at
+    its stride-1 dim with the plain per-element index but sits inside loops nested
+    in the V-loop, where the ordinary hoist above the V-loop cannot reach it.
     """
 
     vec_lane_var: str
@@ -1035,6 +1035,9 @@ class CuteVloopLoadFact:
     # and the chunk bases are V-aligned), so a chunk straddling a dynamic
     # tile extent may be loaded whenever its first lane is in bounds.
     whole_chunks_in_tensor: bool = False
+    # The dim of the tensor that the lanes run along, None for the row of a flat tensor,
+    # ``flat[row * n + lane]``.
+    lane_dim: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1042,7 +1045,7 @@ class CuteVloopStoreFact:
     """A scalar tile store that a sunk V-loop may turn into one vector store.
 
     The store-side twin of ``CuteVloopLoadFact``: recorded by the store
-    lowering (keyed by the scalar pointer expression) when the site
+    lowering (keyed like the loads) when the site
     addresses the vectorized axis at its stride-1 dim with the plain
     per-element index inside loops nested in the V-loop.  The sink pass
     collects the V per-lane values and flushes them after the V-loop with
@@ -1053,6 +1056,7 @@ class CuteVloopStoreFact:
     tensor_name: str
     vec_width: int
     dtype: torch.dtype
+    lane_dim: int | None = None
 
 
 # Stand-in codegen result for a node the tcgen05 fragment epilogue emits later

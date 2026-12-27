@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
 from contextlib import ExitStack
 from contextlib import contextmanager
 import functools
 import json
 import re
+import types
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -30,6 +32,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
 import helion
 from helion._compiler.ast_read_writes import ReadWrites
@@ -97,6 +100,7 @@ softmax = import_example("softmax").softmax
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from helion._compiler.generate_ast import GenerateAST
     from helion.autotuner.config_spec import ConfigSpec
@@ -118,6 +122,11 @@ def _cpu_code(
     return bound.to_code(
         bound.config_spec.normalized_config(helion.Config.from_dict(dict(config)))
     )
+
+
+def _packets(code: str) -> int:
+    """How many packets the loops over the rows load."""
+    return len(re.findall(r"^ *_vsink_vec\w* = ", code, re.MULTILINE))
 
 
 def _loop(code: str, target: str) -> ast.For:
@@ -821,6 +830,733 @@ def test_sibling_row_loops_sink_independently(cpu_only: None) -> None:
         assert statements.index(row_mask) < statements.index(load)
     assert code.count(FRAGMENT_REDUCE) == 2
     assert ".load()" not in code
+
+
+def _sum_x_y_and_the_squares_of_x(x: torch.Tensor, y: torch.Tensor):
+    m, n = x.size()
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    sums, others, squares = x.new_empty([n]), x.new_empty([n]), x.new_empty([n])
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            row = x[tile_m, tile_n].float()
+            acc = acc + (row * row).sum(0)
+        squares[tile_n] = acc.to(x.dtype)
+    return sums, others, squares
+
+
+def _sum_two_widths(x: torch.Tensor, y: torch.Tensor):
+    m, n = x.size()
+    k = y.size(1)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    sums, others = x.new_empty([n]), y.new_empty([k])
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_k in hl.tile(k, block_size=block_k):
+        acc = hl.zeros([tile_k], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + y[tile_m, tile_k].float().sum(0)
+        others[tile_k] = acc.to(y.dtype)
+    return sums, others
+
+
+def _sum_splits_and_y(x: torch.Tensor, y: torch.Tensor):
+    m, n = y.size()
+    splits = x.size(0)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_s = hl.register_block_size(splits)
+    sums, others = x.new_empty([splits, n]), y.new_empty([n])
+    for tile_s, tile_n in hl.tile([splits, n], block_size=[block_s, block_n]):
+        acc = hl.zeros([tile_s, tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + x[tile_s, tile_m, tile_n].float().sum(1)
+        sums[tile_s, tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(y.dtype)
+    return sums, others
+
+
+def _sum_rows_between_two_sums(x: torch.Tensor, y: torch.Tensor):
+    m, n = x.size()
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    sums, rows, others = x.new_empty([n]), x.new_empty([m]), x.new_empty([n])
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for i in hl.grid(m):
+        rows[i] = x[i, :].float().sum(-1).to(x.dtype)
+    for tile_n in hl.tile(n, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, rows, others
+
+
+# Kernels with several column sums, each in a grid of its own: the shapes of x and y,
+# the number of those sums, the config, and what they return.
+_SUMS_IN_SEVERAL_GRIDS = [
+    pytest.param(
+        _sum_x_y_and_the_squares_of_x,
+        ((1024, 512), (1024, 512)),
+        3,
+        _sink_config(
+            block_sizes=[1024, 16], num_threads=[128, 4], vec=[1, 4], unroll=8
+        ),
+        lambda x, y: (x.sum(0), y.sum(0), (x * x).sum(0)),
+        id="one tensor twice",
+    ),
+    pytest.param(
+        _sum_two_widths,
+        ((1024, 512), (1024, 256)),
+        2,
+        _sink_config(
+            block_sizes=[1024, 16, 8],
+            num_threads=[128, 4, 4],
+            vec=[1, 4, 2],
+            layouts=["strided", "blocked", "blocked"],
+            unroll=8,
+        ),
+        lambda x, y: (x.sum(0), y.sum(0)),
+        id="two widths",
+    ),
+    pytest.param(
+        _sum_splits_and_y,
+        ((6, 1024, 512), (1024, 512)),
+        2,
+        _sink_config(
+            block_sizes=[1024, 16, 1],
+            num_threads=[128, 4, 1],
+            vec=[1, 4, 1],
+            layouts=["strided", "blocked", "blocked"],
+            unroll=8,
+        ),
+        lambda x, y: (x.sum(1), y.sum(0)),
+        id="a grid of two axes",
+    ),
+    pytest.param(
+        _sum_rows_between_two_sums,
+        ((1024, 512), (1024, 512)),
+        2,
+        # The row that is summed has the first width and layout.
+        _sink_config(
+            block_sizes=[1024, 16],
+            num_threads=[128, 4, 1],
+            vec=[1, 1, 4, 1],
+            layouts=["blocked", "strided", "blocked", "blocked"],
+            unroll=8,
+        ),
+        lambda x, y: (x.sum(0), x.sum(1), y.sum(0)),
+        id="another grid between",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("function", "shapes", "sums", "config", "eager"), _SUMS_IN_SEVERAL_GRIDS
+)
+def test_each_of_several_sums_reads_packets(
+    cpu_only: None, function, shapes, sums, config, eager
+) -> None:
+    """The grids share the blocks of their tiles and the names of their indices, two
+    sums of one tensor even the text of its address, and each grid has a vector loop of
+    its own. Eight packets a sum: a thread's 8 rows, unrolled."""
+    kernel = helion.kernel(function, backend="cute", static_shapes=True)
+    code = _cpu_code(kernel, tuple(map(torch.empty, shapes)), **config)
+    assert _packets(code) == 8 * sums
+    # A lane of a sum that is left as it was walks the rows, element by element.
+    assert "_BLOCK_SIZE_0" in code
+    tree = ast.parse(code)
+    for choice in ast.walk(tree):
+        if isinstance(choice, ast.If) and "_cute_packets_fit" in ast.unparse(
+            choice.test
+        ):
+            choice.orelse = []
+    for loop in ast.walk(tree):
+        if isinstance(loop, ast.For) and "range_constexpr" in ast.unparse(loop.iter):
+            assert not any("_BLOCK_SIZE_0" in ast.unparse(node) for node in loop.body)
+
+
+def _sum_x_and_a_slice(x: torch.Tensor, b: torch.Tensor):
+    y = b[4 : 4 + 1024 * 512].view(1024, 512)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_a_placed_view(x: torch.Tensor, b: torch.Tensor):
+    # 5 elements into the storage of b, wherever b starts in it.
+    y = b.as_strided((1024, 512), (512, 1), 5)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_a_moved_input(x: torch.Tensor, b: torch.Tensor):
+    b.as_strided_(b.shape, b.stride(), b.storage_offset() // 4)
+    y = b[: 1024 * 512].view(1024, 512)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_a_slice_of_the_call(x: torch.Tensor, b: torch.Tensor, start: int):
+    y = b[min(start, 8) :][: 1024 * 512].view(1024, 512)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_a_longer_slice(x: torch.Tensor, b: torch.Tensor, start: int):
+    more = min(start, 8)
+    y = b[more : more + (1024 + more) * 512].view(1024 + more, 512)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+_LIMITS = types.ModuleType("limits")
+_LIMITS.start = 8
+
+
+def _sum_x_and_a_slice_of_a_module(x: torch.Tensor, b: torch.Tensor):
+    y = b[_LIMITS.start :][: 1024 * 512].view(1024, 512)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_ones(x: torch.Tensor, b: torch.Tensor):
+    y = torch.ones_like(x)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_a_stored_view(x: torch.Tensor, b: torch.Tensor):
+    y = b.as_strided((1024, 512), (512, 1), 5)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+        y[0, tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _sum_x_and_a_slice_beside_a_store(x: torch.Tensor, b: torch.Tensor):
+    y = b[4 : 4 + 1024 * 512].view(1024, 512)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+        b[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+def _later_sum_kernel(function) -> helion.Kernel:
+    return helion.kernel(
+        function,
+        backend="cute",
+        static_shapes=True,
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+
+
+_LATER_SUM_CONFIG = _sink_config(
+    block_sizes=[1024, 16], num_threads=[128, 4], vec=[1, 4], unroll=8
+)
+
+
+@pytest.mark.parametrize(
+    ("function", "start", "extra", "packets"),
+    [
+        (_sum_x_and_a_slice, 0, (), 16),
+        # At byte 20 of the storage, and at byte 32 in the trace.
+        (_sum_x_and_a_placed_view, 3, (), 16),
+        (_sum_x_and_a_slice_of_the_call, 0, (100,), 16),
+        (_sum_x_and_ones, 0, (), 16),
+    ],
+)
+def test_a_later_sum_reads_packets_of_any_tensor(
+    cpu_only: None, function, start: int, extra: tuple[int, ...], packets: int
+) -> None:
+    """Beside its loop over elements, for a launch that the packets do not fit::
+
+    if cutlass.const_expr(_cute_packets_fit((y, cutlass.Float32, 1), width=4, ...)):
+        ...  # eight packets of y
+    else:
+        for vec_lane_2 in cutlass.range_constexpr(4):
+            ...  # load_1 = (y.iterator + ...).load()
+    """
+    args = (torch.empty(1024, 512), torch.empty(2 * 1024 * 512)[start:], *extra)
+    bound = cpu_bind(_later_sum_kernel(function), args)
+    config = bound.config_spec.normalized_config(
+        helion.Config.from_dict(_LATER_SUM_CONFIG)
+    )
+    code = bound.to_code(config)
+    assert _packets(code) == packets
+    # x is an argument that the first loop reads.
+    assert code.count("(_cute_packets_fit((y, cutlass.Float32, 1), ") == 1
+    assert code.count("_cute_packets_fit(") == 1
+    # One code for inputs at any address.
+    bound.config_spec.unversioned_aot_owner = True
+    assert _packets(bound.to_code(config)) == 8
+
+
+def test_a_later_sum_reads_no_wide_packets(cpu_only: None) -> None:
+    """A launch tells the alignment of an address up to 16 bytes."""
+    function, shapes, *_ = _SUMS_IN_SEVERAL_GRIDS[0].values
+    kernel = helion.kernel(function, backend="cute", static_shapes=True)
+    config = _sink_config(
+        block_sizes=[1024, 16], num_threads=[128, 2], vec=[1, 8], unroll=8
+    )
+    for dtype, packets in ((torch.float32, 8), (torch.bfloat16, 24)):
+        args = tuple(torch.empty(shape, dtype=dtype) for shape in shapes)
+        assert _packets(_cpu_code(kernel, args, **config)) == packets
+
+
+def _sum_x_twice_and_copy_b(x: torch.Tensor, b: torch.Tensor):
+    y, copy = torch.ones_like(b), torch.empty_like(b)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            y[tile_m, tile_n] = hl.full([tile_m, tile_n], 2.0, dtype=torch.float32)
+            copy[tile_m, tile_n] = b[tile_m, tile_n] + 1.0
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others, copy
+
+
+def _sum_x_twice_and_copy_two_columns(
+    x: torch.Tensor, source: torch.Tensor, target: torch.Tensor
+):
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        keep = (tile_n.index == 3) | (tile_n.index == 4)
+        hl.store(target, [tile_n], source[tile_n], extra_mask=keep)
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(x.dtype)
+    return sums, others
+
+
+_FLAT = torch.empty(2 * 1024 * 512)
+
+
+@pytest.mark.parametrize(
+    ("function", "others"),
+    [
+        # It stores in its loop over the rows.
+        (_sum_x_twice_and_copy_b, (torch.empty(1024, 512),)),
+        # A thread stores column 3 in its fourth lane, after the reductions of three
+        # others.  The next thread loads that element as its column 4, in its first lane.
+        (_sum_x_twice_and_copy_two_columns, (_FLAT[:1024:2], _FLAT[2:1026:2])),
+        # It loads what the kernel stores, and a view of it.
+        (_sum_x_and_a_stored_view, (_FLAT[3:],)),
+        (_sum_x_and_a_slice_beside_a_store, (_FLAT,)),
+    ],
+)
+def test_a_later_loop_beside_a_store_stays_as_it_is(
+    cpu_only: None, function, others
+) -> None:
+    bound = cpu_bind(_later_sum_kernel(function), (torch.empty(1024, 512), *others))
+    config = helion.Config.from_dict(_LATER_SUM_CONFIG)
+    code = bound.to_code(bound.config_spec.normalized_config(config))
+    # The packets of the first sum.
+    assert _packets(code) == 8
+    assert "_cute_packets_fit(" not in code
+
+
+def _store_and_read_again(
+    x: torch.Tensor, u: torch.Tensor, y: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    for tile_m, tile_n in hl.tile([256, 64]):
+        y[tile_m, tile_n] = x[tile_m, tile_n] + 1.0
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        first = y[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + first * u[tile_k, tile_n]
+        again = y[tile_m, tile_n]
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + again * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc
+    return out
+
+
+# Eight rows for each thread, which the pass would unroll.
+_READ_AGAIN_CONFIG = {
+    "block_sizes": [256, 16],
+    "num_threads": [32, 4],
+    "loop_orders": [[1, 0]],
+    "cute_vector_widths": [1, 4, 1, 1, 1],
+    "cute_vloop_sink": True,
+    "cute_lane_unroll": 8,
+}
+
+
+def test_no_packet_is_issued_ahead_of_the_store_that_it_reads(cpu_only: None) -> None:
+    code = _cpu_code(
+        helion.kernel(_store_and_read_again, backend="cute", static_shapes=True),
+        [torch.empty(shape) for shape in ((256, 64), (4, 64), (256, 64), (256, 64))],
+        **_READ_AGAIN_CONFIG,
+    )
+    tensor_of = dict(re.findall(r"(_vsink_ptr\w*) = (\w+)\.iterator", code))
+    loads = [
+        load.start()
+        for load in re.finditer(r"_vsink_vec\w* = cute\.arch\.load\((\w+)", code)
+        if tensor_of.get(load[1], load[1]) == "y"
+    ]
+    store = re.search(r"\(y\.iterator .*\.store\(|_store_u32_vec\(y\.", code)
+    assert loads and store is not None
+    assert store.start() < min(loads)
+
+
+def _store_beside_the_row_of_a_packet(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    rows: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    for tile_m, tile_n in hl.tile([256, 64]):
+        # (fp64, which no packet loads)
+        before = y[tile_m, tile_n].float()
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + before * u[tile_k, tile_n]
+        row = rows[tile_m]
+        y[tile_m, tile_n] = (x[tile_m, tile_n] + 1.0).double()
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+    return out
+
+
+def _keep_a_value_beside_the_row_of_a_packet(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    rows: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    for tile_m, tile_n in hl.tile([256, 64]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        value = x[tile_m, tile_n] * 2.0
+        y[tile_m, tile_n] = (value + acc).double()
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + value * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+    return out
+
+
+def _number_the_columns_beside_the_row_of_a_packet(
+    x: torch.Tensor,
+    u: torch.Tensor,
+    y: torch.Tensor,
+    z: torch.Tensor,
+    rows: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    for tile_m, tile_n in hl.tile([256, 64]):
+        value = x[tile_m, tile_n]
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + value * u[tile_k, tile_n]
+        row = rows[tile_m]
+        out[tile_m, tile_n] = z[tile_m, tile_n] + tile_n.index
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + value * u[tile_k, tile_n]
+        y[tile_m, tile_n] = (acc + z[row, tile_n]).double()
+    return out
+
+
+def _row_of_a_packet_args(device: str) -> list[torch.Tensor]:
+    fp64 = {"dtype": torch.float64, "device": device}
+    x, u, z = (torch.empty(n, 64, device=device) for n in (256, 4, 256))
+    rows = torch.arange(255, -1, -1, device=device)
+    return [x, u, torch.zeros(256, 64, **fp64), z, rows, torch.empty_like(x)]
+
+
+@pytest.mark.parametrize(
+    "function",
+    [_store_beside_the_row_of_a_packet, _keep_a_value_beside_the_row_of_a_packet],
+)
+def test_a_packet_waits_for_its_row(cpu_only: None, function) -> None:
+    """``row`` stands in one vector loop with a store, and with a value of each column that
+    the last loop reads."""
+    code = _cpu_code(
+        helion.kernel(function, backend="cute", static_shapes=True),
+        tuple(_row_of_a_packet_args("cpu")),
+        **_READ_AGAIN_CONFIG | {"cute_vector_widths": [1, 4, 1]},
+    )
+    assert _packets(code)
+    _assert_defined_before_use(code)
+    if function is _store_beside_the_row_of_a_packet:
+        load, store = (
+            re.search(rf"\(y\.iterator .*\){access}", code)
+            for access in (r"\.load\(\)", r"\.store\(")
+        )
+        assert load is not None and store is not None
+        assert load.start() < store.start()
+
+
+def test_a_row_ahead_of_its_packet_is_unrolled(cpu_only: None) -> None:
+    """The vector loop that loads ``row`` numbers its columns itself, as every other one
+    does, and reads nothing that an earlier one leaves."""
+    code = _cpu_code(
+        helion.kernel(
+            _number_the_columns_beside_the_row_of_a_packet,
+            backend="cute",
+            static_shapes=True,
+        ),
+        tuple(_row_of_a_packet_args("cpu")),
+        **_READ_AGAIN_CONFIG | {"cute_vector_widths": [1, 4, 1]},
+    )
+    _assert_defined_before_use(code)
+    assert re.search(r"_vsink_vec\w*_u7 = .*\brow_u7\b", code)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_row_is_stored_behind_its_load() -> None:
+    kernel = helion.kernel(
+        _store_beside_the_row_of_a_packet, backend="cute", static_shapes=True
+    )
+    kernel.configs = [
+        helion.Config.from_dict(_READ_AGAIN_CONFIG | {"cute_vector_widths": [1, 4, 1]})
+    ]
+    args = _row_of_a_packet_args(DEVICE)
+    x, u, y, z, rows, _ = args
+    for value in (x, u, y, z):
+        value.copy_(torch.randint(-3, 4, value.shape))
+    total = u.sum(0)
+    want = y.float() * total + total + z[rows]
+    torch.testing.assert_close(kernel(*args), want, atol=0, rtol=0)
+    torch.testing.assert_close(y, (x + 1).double(), atol=0, rtol=0)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_row_reads_what_it_has_stored() -> None:
+    kernel = helion.kernel(_store_and_read_again, backend="cute", static_shapes=True)
+    kernel.configs = [helion.Config.from_dict(_READ_AGAIN_CONFIG)]
+    x = torch.randint(-3, 4, (256, 64), device=DEVICE).float()
+    u = torch.randint(-3, 4, (4, 64), device=DEVICE).float()
+    out = kernel(x, u, torch.full_like(x, 100.0), torch.empty_like(x))
+    total = u.sum(0)
+    want = total + 2 * (x + 1) * total
+    torch.testing.assert_close(out, want, atol=0, rtol=0)
+
+
+def _copy_and_sum(src: torch.Tensor, dst: torch.Tensor, x: torch.Tensor):
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums = x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        hl.store(dst, [tile_n], src[tile_n], extra_mask=tile_n.index < 2)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(x.dtype)
+    return sums
+
+
+def test_a_later_sum_changes_no_other_loop(cpu_only: None) -> None:
+    """``unroll_lane_loads`` issues the four loads of the copy ahead of its stores.  It
+    leaves a kernel alone in which this pass has unrolled a loop."""
+    kernel = helion.kernel(_copy_and_sum, backend="cute", static_shapes=True)
+    buffer = torch.empty(1026)
+    args = (buffer[:-2:2], buffer[2::2], torch.empty(1024, 512))
+    code = _cpu_code(kernel, args, **_LATER_SUM_CONFIG)
+    assert "_lane_unroll_loads" in code
+    assert not _packets(code)
+
+
+def _sum_and_copy_in_the_next_loop(
+    x: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    block_m = hl.register_block_size(4)
+    block_n = hl.register_block_size(512)
+    sums, others = x.new_empty([512]), x.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        # One row after another: this loop is sunk, and has no lane loop to unroll.
+        for tile_m in hl.tile(4, block_size=1):
+            acc = acc + x[tile_m, tile_n].sum(0)
+        sums[tile_n] = acc
+    for tile_n in hl.tile(512, block_size=block_n):
+        hl.store(dst, [tile_n], src[tile_n], extra_mask=tile_n.index < 2)
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(4, block_size=block_m):
+            acc = acc + x[tile_m, tile_n].sum(0)
+        others[tile_n] = acc
+    return sums, others
+
+
+_NEXT_LOOP_CONFIG = {
+    "block_sizes": [4, 256],
+    "num_threads": [1, 32],
+    "cute_vector_widths": [1, 4, 1],
+    "cute_vloop_sink": True,
+    "cute_lane_unroll": 8,
+}
+
+
+def test_a_copy_in_a_later_loop_is_loaded_first(cpu_only: None) -> None:
+    """``unroll_lane_loads`` orders this kernel, and does not look into two forms."""
+    buffer = torch.empty(1026)
+    code = _cpu_code(
+        helion.kernel(
+            _sum_and_copy_in_the_next_loop, backend="cute", static_shapes=True
+        ),
+        (torch.empty(4, 512), buffer[:-2:2], buffer[2::2]),
+        **_NEXT_LOOP_CONFIG,
+    )
+    assert _packets(code)
+    assert "_lane_unroll_loads" in code
+    assert "_cute_packets_fit(" not in code
 
 
 @pytest.mark.parametrize(
@@ -1819,7 +2555,7 @@ def _packs_the_store(segment: list[str], *, disjoint: bool = True) -> bool:
         proven_disjoint_tensor_pairs=[frozenset(("out", "x"))] if disjoint else [],
         stores={
             _OUT_POINTER: device_state.CuteVloopStoreFact(
-                "vec_lane_1", "out", 4, torch.float32
+                "vec_lane_1", "out", 4, torch.float32, lane_dim=0
             )
         },
     )
@@ -5123,6 +5859,273 @@ def _col_sum(t: torch.Tensor) -> torch.Tensor:
 
 def _col_max(t: torch.Tensor) -> torch.Tensor:
     return t.float().amax(0).to(t.dtype)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("function", "shapes", "sums", "config", "eager"), _SUMS_IN_SEVERAL_GRIDS
+)
+def test_each_of_several_sums_is_right(function, shapes, sums, config, eager) -> None:
+    kernel = helion.kernel(function, backend="cute", static_shapes=True)
+    x, y = (
+        torch.randint(-3, 4, shape, device=DEVICE, dtype=torch.float32)
+        for shape in shapes
+    )
+    code, out = code_and_output(kernel, (x, y), **config)
+    assert _packets(code) == 8 * sums
+    torch.testing.assert_close(out, eager(x, y), atol=0, rtol=0)
+
+
+class _Answers(TorchFunctionMode):
+    """A caller's own answer to each call of one function of torch."""
+
+    def __init__(self, function, answer) -> None:
+        super().__init__()
+        self.function, self.answer = function, answer
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is self.function:
+            return self.answer(*args, **(kwargs or {}))
+        return func(*args, **(kwargs or {}))
+
+
+def _one_element_later(x: torch.Tensor) -> torch.Tensor:
+    return torch.ones(x.numel() + 1, device=x.device)[1:].view(x.shape)
+
+
+def _one_element_longer_rows(x: torch.Tensor) -> torch.Tensor:
+    return torch.ones(x.size(0), x.size(1) + 1, device=x.device)[:, :-1]
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("function", "calls"),
+    [
+        # y starts 20 bytes into the storage: no packet of 16 bytes fits.
+        (_sum_x_and_a_placed_view, [((), 3, 5)]),
+        # b starts at bytes 16 and 64 of the storage, and y at bytes 4 and 16.
+        (_sum_x_and_a_moved_input, [((), 4, 1), ((), 16, 4)]),
+        # The second call has the binding of the first, and y at byte 12.
+        (_sum_x_and_a_slice_of_the_call, [((100,), 0, 8), ((3,), 0, 3)]),
+        (_sum_x_and_a_slice_of_a_module, [((), 0, 8), ((), 0, 3)]),
+        # 1032 rows in the first call and 1027 in the second.  The loops take 1024.
+        (_sum_x_and_a_longer_slice, [((100,), 0, 8), ((3,), 0, 3)]),
+    ],
+)
+def test_a_later_sum_of_a_tensor_that_starts_elsewhere_is_right(
+    function, calls
+) -> None:
+    kernel = _later_sum_kernel(function)
+    kernel.configs = [helion.Config.from_dict(_LATER_SUM_CONFIG)]
+    x, storage = (
+        torch.randint(-3, 4, (n,), device=DEVICE, dtype=torch.float32)
+        for n in (1024 * 512, 1040 * 512)
+    )
+    x = x.view(1024, 512)
+    for extra, start, at in calls:
+        y = storage[at : at + 1024 * 512].view(1024, 512)
+        with patch.object(_LIMITS, "start", at):
+            out = kernel(x, storage[start:], *extra)
+        torch.testing.assert_close(out, (x.sum(0), y.sum(0)), atol=0, rtol=0)
+
+
+def _sum_ones_and_b(b: torch.Tensor):
+    y = torch.ones_like(b)
+    block_m = hl.register_block_size(1024)
+    block_n = hl.register_block_size(512)
+    sums, others = b.new_empty([512]), b.new_empty([512])
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + y[tile_m, tile_n].float().sum(0)
+        sums[tile_n] = acc.to(b.dtype)
+    for tile_n in hl.tile(512, block_size=block_n):
+        acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(1024, block_size=block_m):
+            acc = acc + b[tile_m, tile_n].float().sum(0)
+        others[tile_n] = acc.to(b.dtype)
+    return sums, others
+
+
+def _move_and_answer(b: torch.Tensor) -> torch.Tensor:
+    b.as_strided_(b.shape, b.stride(), b.storage_offset() + 1)
+    return torch.ones(b.shape, device=b.device)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("beside", [True, False])
+def test_a_copy_beside_a_later_sum_reads_what_was_there(beside: bool) -> None:
+    """One thread copies elements 0 and 2 of a buffer to 2 and 4, and loads both first."""
+    function = _copy_and_sum if beside else _sum_and_copy_in_the_next_loop
+    kernel = helion.kernel(function, backend="cute", static_shapes=True)
+    config = _NEXT_LOOP_CONFIG
+    if beside:
+        config = _sink_config(
+            block_sizes=[8, 16], num_threads=[1, 4], vec=[1, 4], unroll=8
+        )
+    kernel.configs = [helion.Config.from_dict(config)]
+    x = torch.randint(-3, 4, (1024 if beside else 4, 512), device=DEVICE).float()
+    buffer = torch.arange(1026, device=DEVICE, dtype=torch.float32)
+    views = buffer[:-2:2], buffer[2::2]
+    out = kernel(*views, x) if beside else kernel(x, *views)[1]
+    torch.testing.assert_close(out, x.sum(0), atol=0, rtol=0)
+    assert buffer[:6].tolist() == [0, 1, 0, 3, 2, 5]
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_a_later_sum_of_an_argument_that_a_mode_moves_is_right() -> None:
+    kernel = _later_sum_kernel(_sum_ones_and_b)
+    kernel.configs = [helion.Config.from_dict(_LATER_SUM_CONFIG)]
+    storage = torch.randint(-3, 4, (1025 * 512,), device=DEVICE).float()
+    ones = torch.full((512,), 1024.0, device=DEVICE)
+    for start, mode in (
+        (0, contextlib.nullcontext()),
+        (1, _Answers(torch.ones_like, _move_and_answer)),
+    ):
+        want = storage[start:][: 1024 * 512].view(1024, 512).sum(0)
+        with mode:
+            out = kernel(storage[: 1024 * 512].view(1024, 512))
+        torch.testing.assert_close(out, (ones, want), atol=0, rtol=0)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("ones", [_one_element_later, _one_element_longer_rows])
+def test_a_later_sum_of_what_a_mode_answers_is_right(ones) -> None:
+    kernel = _later_sum_kernel(_sum_x_and_ones)
+    kernel.configs = [helion.Config.from_dict(_LATER_SUM_CONFIG)]
+    x = torch.randint(-3, 4, (1024, 512), device=DEVICE, dtype=torch.float32)
+    want = (x.sum(0), torch.full((512,), 1024.0, device=DEVICE))
+    torch.testing.assert_close(kernel(x, x), want, atol=0, rtol=0)
+    # The call has the binding of the first.
+    with _Answers(torch.ones_like, ones):
+        sums, others = kernel(x, x)
+    torch.testing.assert_close(sums, want[0], atol=0, rtol=0)
+    torch.testing.assert_close(others, want[1], atol=0, rtol=0)
+    torch.testing.assert_close(kernel(x, x), want, atol=0, rtol=0)
+
+
+def _sum_where_a_slice_is_set(m: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    keep = m[1:]
+    splits, rows, columns = x.size()
+    out = torch.empty([splits, columns], dtype=torch.float32, device=x.device)
+    for tile_s, tile_c in hl.tile([splits, columns]):
+        acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            row = x[tile_s, tile_r, tile_c].float()
+            acc = acc + (row * (keep[tile_s, tile_r, tile_c] != 0)).sum(1)
+        out[tile_s, tile_c] = acc
+    return out
+
+
+@pytest.fixture
+def answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """What the launches of a test say of their packets."""
+    from helion._compiler.cute import vec_utils
+
+    # (a kernel that the cache on the disk has is not compiled)
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
+    said: list[bool] = []
+    fit = vec_utils.packets_fit
+
+    def answer(*tensors, **facts) -> bool:
+        said.append(fit(*tensors, **facts))
+        return said[-1]
+
+    monkeypatch.setattr(vec_utils, "packets_fit", answer)
+    return said
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "dtype", [torch.bool, torch.bfloat16, torch.int16, torch.float32, torch.int32]
+)
+def test_a_first_sum_takes_the_packets_that_fit(
+    dtype: torch.dtype, answers: list[bool]
+) -> None:
+    """The slice is an argument of the launch, whose pointer the CuTe DSL names by its
+    own types: one to the bytes of a bool tensor is one to Int8."""
+    kernel = _later_sum_kernel(_sum_where_a_slice_is_set)
+    kernel.configs = [helion.Config.from_dict(_masked_sum_seed(4))]
+    keep = torch.randint(0, 2, (9, 128, 512), device=DEVICE).to(dtype)
+    x = torch.randint(-3, 4, (8, 128, 512), device=DEVICE).float()
+    out = kernel(keep, x)
+    assert answers and all(answers)
+    torch.testing.assert_close(out, (x * (keep[1:] != 0)).sum(1), atol=0, rtol=0)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_a_later_sum_takes_the_packets_that_fit(
+    dtype: torch.dtype, answers: list[bool]
+) -> None:
+    """Of a slice at a multiple of 16 bytes, and not of one 1 element later."""
+    kernel = _later_sum_kernel(_sum_x_and_a_slice)
+    kernel.configs = [helion.Config.from_dict(_LATER_SUM_CONFIG)]
+    x = torch.randint(-1, 2, (1024, 512), device=DEVICE).to(dtype)
+    storage = torch.randint(-1, 2, (1032 * 512,), device=DEVICE).to(dtype)
+    for start in (0, 1):
+        y = storage[start + 4 :][: 1024 * 512].view(1024, 512)
+        out = kernel(x, storage[start:])
+        want = (x.float().sum(0).to(dtype), y.float().sum(0).to(dtype))
+        torch.testing.assert_close(out, want, atol=0, rtol=0)
+    # The binding of the second call proves no packet of y.
+    assert answers == [True]
+
+
+def _sum_a_placed_view(b: torch.Tensor) -> torch.Tensor:
+    v = b.as_strided((2048, 764), (768, 1), 5)
+    out = torch.empty([764], dtype=torch.float32, device=b.device)
+    for tile_c in hl.tile(764):
+        out[tile_c] = torch.sum(v[:, tile_c], 0)
+    return out
+
+
+def _sum_a_clone_from_the_offset_of_b(b: torch.Tensor) -> torch.Tensor:
+    v = b.clone().as_strided((2048, 764), (768, 1), b.storage_offset())
+    out = torch.empty([764], dtype=torch.float32, device=b.device)
+    for tile_c in hl.tile(764):
+        out[tile_c] = torch.sum(v[:, tile_c], 0)
+    return out
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    "function",
+    [
+        _sum_a_placed_view,
+        _sum_a_clone_from_the_offset_of_b,
+    ],
+)
+def test_a_first_sum_of_a_placed_view_is_right(function) -> None:
+    """KNOWN_GAPS.md, cute-packet-base-proof-places-views-on-the-stand-in and
+    cute-packet-base-proof-reads-a-wrapper-offset-at-the-trace: programs that stopped
+    with a misaligned address."""
+    kernel = _later_sum_kernel(function)
+    kernel.configs = [
+        helion.Config.from_dict(
+            {
+                "block_sizes": [64],
+                "num_threads": [16, 8],
+                "cute_vector_widths": [1, 4],
+                "reduction_loops": [128],
+                "cute_vloop_sink": True,
+            }
+        )
+    ]
+    # The view is 5 elements into the storage, or 3 into the clone of what starts at 3.
+    storage = torch.randint(-3, 4, (2048 * 768 + 16,), device=DEVICE).float()
+    start = 6 if function is _sum_a_clone_from_the_offset_of_b else 5
+    rows = storage.as_strided((2048, 764), (768, 1), start)
+    want = rows.sum(0)
+    torch.testing.assert_close(kernel(storage[3:]), want, atol=0, rtol=0)
 
 
 @pytest.mark.cuda

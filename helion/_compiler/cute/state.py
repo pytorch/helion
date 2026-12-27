@@ -825,14 +825,15 @@ class CuteLaneState:
     # Persistent grid CTA count for vertical GEMM chains (``cute_mma_dag_tcgen05_vertical``).
     vertical_chain_grid_ctas: int | None = None
     # Grid V-loop wrappers (by constexpr lane variable) and sinkable scalar
-    # loads (by pointer expression) for ``cute/sink_vector_loops.py``.
+    # loads and stores (by that variable and the pointer expression, which two
+    # sums of one tensor share) for ``cute/sink_vector_loops.py``.
     vloop_sink_wrappers: dict[str, CuteVloopWrapperFact] = dataclasses.field(
         default_factory=dict
     )
-    vloop_sink_loads: dict[str, CuteVloopLoadFact] = dataclasses.field(
+    vloop_sink_loads: dict[tuple[str, str], CuteVloopLoadFact] = dataclasses.field(
         default_factory=dict
     )
-    vloop_sink_stores: dict[str, CuteVloopStoreFact] = dataclasses.field(
+    vloop_sink_stores: dict[tuple[str, str], CuteVloopStoreFact] = dataclasses.field(
         default_factory=dict
     )
     # The hoisted tile packets loaded by a predicated load, which leaves
