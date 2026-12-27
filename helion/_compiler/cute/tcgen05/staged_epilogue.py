@@ -31,6 +31,7 @@ from typing import cast
 import torch
 
 from .... import exc
+from ...._utils import next_power_of_2
 from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
 from .. import target_facts
@@ -63,6 +64,7 @@ from .row_reduction_epilogue import _ownership as epilogue_ownership
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     import sympy
 
@@ -97,6 +99,24 @@ def _reduction_result(node: torch.fx.Node, value: str) -> str:
     if dtype == torch.float32:
         return value
     return f"cutlass.Float32({_cutlass_dtype(dtype)}({value}))"
+
+
+def _fold_integers(total: str, op: str, values: list[str], dtype: str) -> list[str]:
+    """Fold integers in their own type:
+
+    total = cutlass.Int32(v0)
+    total = cutlass.Int32(total + v1)
+
+    FP32 rounds 16777216 + 1 to 16777216, and fmax takes no integers."""
+    lines = [f"{total} = {dtype}({values[0]})"]
+    for value in values[1:]:
+        if op == "sum":
+            expr = f"{total} + {value}"
+        else:
+            sign = ">" if op == "amax" else "<"
+            expr = f"cutlass.select_({total} {sign} {value}, {total}, {value})"
+        lines.append(f"{total} = {dtype}({expr})")
+    return lines
 
 
 def _stage1b_dtype(plan: Tcgen05StagedEpilogue, node: torch.fx.Node) -> torch.dtype:
@@ -155,6 +175,16 @@ def _dag_used_leaves(
         if root in leaf_nodes:
             used.add(root)
     return used
+
+
+def _names(values: Sequence[str]) -> str:
+    """The items of a tuple, "a, b, " for a and b."""
+    return "".join(f"{value}, " for value in values)
+
+
+def _aux_element(element: str, dtype: torch.dtype) -> str:
+    """A load of one element. A bool is a byte in memory, a bit in a register."""
+    return f"({element} != cutlass.Uint8(0))" if dtype == torch.bool else element
 
 
 def _emit_aux_leaf_loads(
@@ -244,6 +274,7 @@ def _emit_aux_leaf_loads(
                 if aux.zero_dim_index is not None
                 else f"{tname}.iterator.load()"
             )
+            raw = _aux_element(raw, aux.dtype)
             if aux.dtype in (torch.bfloat16, torch.float16):
                 prelude_lines.append(f"{v} = cutlass.Float32({dt_s}({raw}))")
             else:
@@ -259,7 +290,7 @@ def _emit_aux_leaf_loads(
                 if row_guard_needed
                 else row_expr
             )
-            raw_v = f"{tname}[{safe_row}]"
+            raw_v = _aux_element(f"{tname}[{safe_row}]", aux.dtype)
             if aux.int64_col_target:
                 raw_i64 = df.new_var("tcgen05_st_raux64")
                 per_row_lines.extend(
@@ -287,6 +318,7 @@ def _emit_aux_leaf_loads(
                 is_thread_owned
                 and c_tile > 0
                 and aux.slice_index is None
+                and aux.dtype != torch.bool
                 and aux.tensor.ndim == 1
                 and isinstance(aux.tensor.shape[0], int)
                 and isinstance(aux.tensor.stride(0), int)
@@ -362,10 +394,11 @@ def _emit_aux_leaf_loads(
                     if col_guard_needed
                     else idx_expr
                 )
-                load_rhs = (
+                load_rhs = _aux_element(
                     f"{tname}[{safe_idx}, cutlass.Int32({aux.slice_index})]"
                     if aux.slice_index is not None
-                    else f"{tname}[{safe_idx}]"
+                    else f"{tname}[{safe_idx}]",
+                    aux.dtype,
                 )
                 subtile_lines_by_node[aux.node] = [
                     f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
@@ -394,6 +427,7 @@ def _emit_aux_leaf_loads(
             contiguous = (
                 is_thread_owned
                 and c_tile > 0
+                and aux.dtype != torch.bool
                 and aux.tensor.ndim == 2
                 and isinstance(aux.tensor.shape[1], int)
                 and isinstance(aux.tensor.stride(1), int)
@@ -450,11 +484,12 @@ def _emit_aux_leaf_loads(
                     if col_guard_needed
                     else c_expr
                 )
+                load_rhs = _aux_element(f"{tname}[{safe_row}, {safe_idx}]", aux.dtype)
                 subtile_lines_by_node[aux.node] = [
                     f"{rmem} = cute.make_rmem_tensor({subtile_shape_var}, {dt_s})",
                     (
                         f"for _st_ci in cutlass.range_constexpr(cute.size({rmem})):\n"
-                        f"    {rmem}[_st_ci] = {tname}[{safe_row}, {safe_idx}]"
+                        f"    {rmem}[_st_ci] = {load_rhs}"
                     ),
                     load_v,
                 ]
@@ -504,42 +539,6 @@ def _emit_scalar_tree_fold(
             f"{indent}for _st_ri in cutlass.range_constexpr(cute.size({tmp_rmem})):\n"
             f"{indent}    {partial_var} = {_combine_scalar(op, partial_var, f'{tmp_rmem}[_st_ri]')}"
         )
-
-
-def _topk_insert(
-    tk_vals: list[str],
-    tk_idxs: list[str],
-    *,
-    softmax_fused: bool,
-    n_size: int,
-    value: str,
-    column: str,
-) -> str:
-    """Insert one (value, column) pair into the row's sorted registers."""
-    inner = [f"_tk_v = {value}", f"_tk_i = {column}"]
-    # A plain topk ranks NaNs above +inf. For topk(softmax(x)), one
-    # NaN in x makes every probability NaN, so all columns tie. We can
-    # omit the per-slot NaN test while still filling k distinct slots.
-    nan_term = "" if softmax_fused else " | (_tk_v != _tk_v)"
-    for v_s, i_s in zip(tk_vals, tk_idxs, strict=True):
-        # Empty slots and padding are (-inf, i >= n). Both yield to a
-        # real -inf, and neither can displace it. Test the slot index
-        # alone to avoid tie-breaking every equal pair of real values.
-        inner.extend(
-            [
-                (
-                    f"_tk_gt = (_tk_v > {v_s}){nan_term} | "
-                    f"({i_s} >= cutlass.Int32({n_size}))"
-                ),
-                f"_tk_nv = cutlass.select_(_tk_gt, {v_s}, _tk_v)",
-                f"_tk_ni = cutlass.select_(_tk_gt, {i_s}, _tk_i)",
-                f"{v_s} = cutlass.select_(_tk_gt, _tk_v, {v_s})",
-                f"{i_s} = cutlass.select_(_tk_gt, _tk_i, {i_s})",
-                "_tk_v = _tk_nv",
-                "_tk_i = _tk_ni",
-            ]
-        )
-    return "\n".join(inner)
 
 
 def _reads_by_row_in_first_pass(plan: Tcgen05StagedEpilogue) -> bool:
@@ -1847,17 +1846,19 @@ def codegen_tcgen05_staged_epilogue(
             red_vars.append(rv)
             if r.op == "topk":
                 assert r.k_top is not None
-                tk_vs = [df.new_var(f"tcgen05_st_tkv_{i}_{j}") for j in range(r.k_top)]
-                tk_is = [df.new_var(f"tcgen05_st_tki_{i}_{j}") for j in range(r.k_top)]
-                for v_s, i_s in zip(tk_vs, tk_is, strict=True):
-                    pathb_lines.extend(
-                        [
-                            f"{v_s} = cutlass.Float32(-float('inf'))",
-                            f"{i_s} = cutlass.Int32({plan.n_size})",
-                        ]
-                    )
+                # The sorting networks work on 2, 4 or 8 entries.
+                slots = range(next_power_of_2(r.k_top))
+                tk_vs = [df.new_var(f"tcgen05_st_tkv_{i}_{j}") for j in slots]
+                pathb_lines.extend(
+                    f"{v_s} = cutlass.Int32(-2147483648)" for v_s in tk_vs
+                )
                 tk_vals_by_red[i] = tk_vs
-                tk_idxs_by_red[i] = tk_is
+                if not r.packed_key:
+                    tk_is = [df.new_var(f"tcgen05_st_tki_{i}_{j}") for j in slots]
+                    pathb_lines.extend(
+                        f"{i_s} = cutlass.Int32({plan.n_size})" for i_s in tk_is
+                    )
+                    tk_idxs_by_red[i] = tk_is
             else:
                 pathb_lines.append(
                     f"{rv} = cutlass.Float32({float_literal(r.identity)})"
@@ -2036,22 +2037,20 @@ def codegen_tcgen05_staged_epilogue(
                 if r.op == "topk":
                     assert r.k_top is not None
                     x_var = s1_bound.get(r.input_node, acc_ssa1)
-                    p1_lines.append(f"{tmp_rmem}.store({x_var})")
-                    insert = _topk_insert(
-                        tk_vals_by_red[i],
-                        tk_idxs_by_red[i],
-                        softmax_fused=r.softmax_fused,
-                        n_size=plan.n_size,
-                        value=(
-                            f"{tmp_rmem}[_st_ti] if _tk_col < cutlass.Int32({plan.n_size}) "
-                            "else cutlass.Float32(-float('inf'))"
-                        ),
-                        column="_tk_col",
-                    )
-                    p1_lines.append(
-                        f"for _st_ti in cutlass.range_constexpr(cute.size({tmp_rmem})):\n"
-                        f"    _tk_col = cutlass.Int32({sub_coords_var}[_st_ti][1])\n"
-                        + textwrap.indent(insert, "    ")
+                    x_spec = plan.stage1_dag.output_specs.get(r.input_node)
+                    if x_spec is not None and x_spec.actual_dtype != torch.float32:
+                        x_var = f"({x_var}).to(cutlass.Float32)"
+                    keys, columns = tk_vals_by_red[i], tk_idxs_by_red.get(i, [])
+                    p1_lines.extend(
+                        [
+                            f"{tmp_rmem}.store({x_var})",
+                            (
+                                f"{_names([*keys, *columns])} = _cute_topk_insert("
+                                f"({_names(keys)}), ({_names(columns)}), {tmp_rmem}, "
+                                f"{sub_coords_var}, {plan.n_size}, "
+                                f"padded={masked}, nans={not r.softmax_fused})"
+                            ),
+                        ]
                     )
                 elif r.input_dag is None:
                     _fold(p1_lines, r, s1_bound[r.input_node], red_vars[i], masked)
@@ -2186,24 +2185,22 @@ def codegen_tcgen05_staged_epilogue(
 
         def _merge_topk(i: int, vals: list[str]) -> None:
             # Each winner of the full row must win in its half. Reuse the
-            # scalar exchange for k (value, column) pairs. Only the row
-            # owner stores the merged registers.
-            idxs = tk_idxs_by_red[i]
-            local = []
-            for v, col in zip(vals, idxs, strict=True):
-                local.extend((v, f"{col}.bitcast(cutlass.Float32)"))
+            # scalar exchange for the k keys and their columns, if apart.
+            # Only the row owner stores the merged registers.
+            k_top = plan.reductions[i].k_top
+            columns = tk_idxs_by_red.get(i, [])
+            local = [*vals[:k_top], *columns[:k_top]]
+            if ownership == "warp_pair":
+                # The shared-memory slots are Float32.
+                local = [f"cutlass.Int32({v}).bitcast(cutlass.Float32)" for v in local]
             peers = _read_peer_values(local)
-            for v, col in zip(peers[::2], peers[1::2], strict=True):
-                pathb_lines.append(
-                    _topk_insert(
-                        vals,
-                        idxs,
-                        softmax_fused=plan.reductions[i].softmax_fused,
-                        n_size=plan.n_size,
-                        value=v,
-                        column=f"{col}.bitcast(cutlass.Int32)",
-                    )
-                )
+            if ownership == "warp_pair":
+                peers = [f"{v}.bitcast(cutlass.Int32)" for v in peers]
+            pathb_lines.append(
+                f"{_names([*vals, *columns])} = _cute_topk_merge("
+                f"({_names(vals)}), ({_names(columns)}), "
+                f"({_names(peers[:k_top])}), ({_names(peers[k_top:])}))"
+            )
             if ownership == "warp_pair":
                 pathb_lines.append(f"{wp_bar}.arrive_and_wait()")
 
@@ -2285,6 +2282,88 @@ def codegen_tcgen05_staged_epilogue(
         else:
             s1b_bound = row_red_bound
 
+        # One environment per rank: v / (v.sum(-1, keepdim=True) + eps)
+        # folds k registers once and divides k times.
+        selected: dict[int, tuple[list[dict[torch.fx.Node, str]], list[str]]] = {}
+        for i, vals in tk_vals_by_red.items():
+            r = plan.reductions[i]
+            assert r.value_dag is not None and r.k_top is not None
+            columns = tk_idxs_by_red.get(i, [])[: r.k_top]
+            ranks = []
+            for key in vals[: r.k_top]:
+                v_s = df.new_var(f"tcgen05_st_tkv_{i}")
+                pathb_lines.append(
+                    f"{v_s} = _cute_topk_value({key}, packed={r.packed_key})"
+                )
+                if r.packed_key:
+                    i_s = df.new_var(f"tcgen05_st_tki_{i}")
+                    pathb_lines.append(
+                        f"{i_s} = cutlass.Int32(255) - ({key} & cutlass.Int32(255))"
+                    )
+                    columns.append(i_s)
+                if r.probability is not None:
+                    # topk(torch.softmax(acc, -1)) has no pointwise softmax.
+                    assert r.softmax_lse_pair_index is not None
+                    pair = plan.online_lse_pairs[r.softmax_lse_pair_index]
+                    m_v = red_vars[pair.max_reduction_index]
+                    l_v = red_vars[pair.sum_reduction_index]
+                    x_s, v_s = v_s, df.new_var("tcgen05_st_tk_p")
+                    pathb_lines.append(
+                        f"{v_s} = cute.math.exp({x_s} - {m_v}, fastmath={fast_math_flag}) / {l_v}"
+                    )
+                picked = emit_fx_dag(
+                    r.value_dag,
+                    {**row_red_bound, r.probability or r.input_node: v_s},
+                    df.new_var,
+                    pathb_lines,
+                    prefix="tcgen05_st_tk_p",
+                )[cast("torch.fx.Node", r.node.args[0])]
+                ranks.append(
+                    {
+                        **row_red_bound,
+                        **{u: picked for u in r.node.users if u.args[1] == 0},
+                    }
+                )
+            for fold in r.folds:
+                ranks = [
+                    emit_fx_dag(
+                        fold.dag, rank, df.new_var, pathb_lines, prefix="tcgen05_st_tk"
+                    )
+                    for rank in ranks
+                ]
+                total = df.new_var(f"tcgen05_st_tk_r{fold.op}")
+                parts = [rank[fold.input_node] for rank in ranks]
+                fold_dtype = fold.node.meta["val"].dtype
+                if fold_dtype.is_floating_point:
+                    if not fold.input_node.meta["val"].dtype.is_floating_point:
+                        # v.sum(-1, dtype=torch.float32) widens an INT32 v first.
+                        parts = [f"cutlass.Float32({part})" for part in parts]
+                    expr = parts[0]
+                    for part in parts[1:]:
+                        expr = _combine_scalar(fold.op, expr, part)
+                    pathb_lines.append(f"{total} = {expr}")
+                    total = _reduction_result(fold.node, total)
+                else:
+                    pathb_lines.extend(
+                        _fold_integers(
+                            total, fold.op, parts, _cutlass_dtype(fold_dtype)
+                        )
+                    )
+                for rank in ranks:
+                    rank[fold.node] = total
+            if r.selection_dag is not None:
+                ranks = [
+                    emit_fx_dag(
+                        r.selection_dag,
+                        rank,
+                        df.new_var,
+                        pathb_lines,
+                        prefix="tcgen05_st_tk",
+                    )
+                    for rank in ranks
+                ]
+            selected[i] = ranks, columns
+
         # Emit full-row, partial-row and top-k stores.
         for st in plan.stores:
             if st.kind in ("row", "partial_row"):
@@ -2317,39 +2396,23 @@ def codegen_tcgen05_staged_epilogue(
                 )
             elif st.kind in ("topk_values", "topk_indices"):
                 assert st.topk_reduction_index is not None
-                r_idx = st.topk_reduction_index
-                r_tk = plan.reductions[r_idx]
-                assert r_tk.k_top is not None
+                bound, columns = selected[st.topk_reduction_index]
                 tname = df.tensor_arg(st.tensor).name
-                tk_vs = tk_vals_by_red[r_idx]
-                tk_is = tk_idxs_by_red[r_idx]
+                out_vs = columns
                 if st.kind == "topk_values":
-                    out_vs = list(tk_vs)
-                    if r_tk.softmax_lse_pair_index is not None:
-                        pair = plan.online_lse_pairs[r_tk.softmax_lse_pair_index]
-                        m_v = red_vars[pair.max_reduction_index]
-                        l_v = red_vars[pair.sum_reduction_index]
-                        scale = (
-                            f"* (cutlass.Float32(1.0) / {l_v})"
-                            if r_tk.softmax_reciprocal
-                            else f"/ {l_v}"
-                        )
-                        out_vs = [
-                            f"(cute.math.exp({v} - {m_v}, fastmath={fast_math_flag}) {scale})"
-                            for v in out_vs
-                        ]
-                    if st.topk_renormalize:
-                        rsum = df.new_var("tcgen05_st_tk_rsum")
-                        pathb_lines.append(f"{rsum} = {' + '.join(out_vs)}")
-                        out_vs = [f"({v} / {rsum})" for v in out_vs]
-                    st_lines = [
-                        f"    {tname}[{row_var}, cutlass.Int32({k_i})] = {v_expr}"
-                        for k_i, v_expr in enumerate(out_vs)
-                    ]
+                    dag = plan.reductions[st.topk_reduction_index].selection_dag
+                    assert dag is not None
+                    spec = dag.output_specs[st.value_node]
+                    out_vs = [rank[st.value_node] for rank in bound]
+                    if spec.actual_dtype != st.tensor.dtype:
+                        dt_s = _cutlass_dtype(st.tensor.dtype)
+                        out_vs = [f"{dt_s}({v})" for v in out_vs]
+                if st.topk_columns == 0:
+                    st_lines = [f"    {tname}[{row_var}] = {out_vs[0]}"]
                 else:
                     st_lines = [
-                        f"    {tname}[{row_var}, cutlass.Int32({k_i})] = {i_expr}"
-                        for k_i, i_expr in enumerate(tk_is)
+                        f"    {tname}[{row_var}, cutlass.Int32({k_i})] = {v_expr}"
+                        for k_i, v_expr in enumerate(out_vs[: st.topk_columns])
                     ]
                 pathb_lines.append(f"if {store_row_guard}:\n" + "\n".join(st_lines))
 

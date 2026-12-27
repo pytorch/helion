@@ -1229,6 +1229,142 @@ class TestTopK(TestCase):
         self.assertIn(", 8, -1, largest=True)", source)
         self.assertEqual(source.count("torch.sum("), 2)
 
+    def test_topk_rounded_logits(self):
+        # Models write the router with a BF16 layer. Its softmax ranks the
+        # rounded logits, which the auxiliary loss also reads.
+        def mixtral(x, w):
+            y = F.linear(x, w)
+            v, i = F.softmax(y, dim=-1, dtype=torch.float32).topk(2)
+            return y, (v / v.sum(-1, True)).to(y.dtype), i
+
+        def megatron(x, w):
+            p = F.softmax(F.linear(x, w), dim=-1, dtype=torch.float32)
+            v, i = p.type_as(x).topk(2)
+            return v, i
+
+        def granite(x, w):
+            v, i = F.linear(x, w).float().topk(2)
+            return v.softmax(-1).type_as(x), i
+
+        def minimax(x, w):
+            p = F.linear(x, w).float().sigmoid()
+            v, i = p.topk(2, sorted=False)
+            return v / (v.sum(-1, True) + 1e-9) * 2.5, i
+
+        for dtype in (torch.bfloat16, torch.float16):
+            x = cuda_tensor(4096, 1024, dtype=dtype)
+            w = cuda_tensor(8, 1024, dtype=dtype)
+            for router in (mixtral, megatron, granite, minimax):
+                with self.subTest(router=router.__name__, dtype=dtype):
+                    (source,) = helion_sources(router, x, w)
+                    self.assertIn(f"tmp2 = acc.to({dtype})", source)
+                    self.assertIn("tmp3 = tmp2.to(torch.float32)", source)
+                    self.assertNotIn("acc -", source)
+                    self.assertEqual(source.count("torch.topk("), 1)
+
+    def test_topk_rounds_before_ranking(self):
+        # The user rounds the FP32 product after the K loop.
+        def select(x, w):
+            return torch.mm(x, w, out_dtype=torch.float32).half().topk(4)
+
+        (source,) = helion_sources(
+            select, *TestMatmulReduction.aligned_matrices(512, 64, 256)
+        )
+        self.assertLess(
+            source.index("acc.to(torch.float16)"), source.index("torch.topk(")
+        )
+
+    def test_topk_beside_row_statistics(self):
+        def select(statistic, x, w):
+            y = torch.mm(x, w, out_dtype=torch.float32)
+            return *y.topk(4), statistic(y)
+
+        def shifted(x, w):
+            y = torch.mm(x, w, out_dtype=torch.float32)
+            return (y - y.mean(-1, True)).topk(4)
+
+        def entropy(x, w):
+            p = torch.mm(x, w, out_dtype=torch.float32).softmax(-1)
+            return *p.topk(4), -(p * p.log()).sum(-1)
+
+        x, w = TestMatmulReduction.aligned_matrices(512, 64, 256)
+        for statistic in (
+            lambda y: y.amax(-1),
+            lambda y: y.sum(-1, True) * 2,
+            lambda y: y.logsumexp(-1),
+        ):
+            (source,) = helion_sources(functools.partial(select, statistic), x, w)
+            self.assertIn("torch.topk(", source)
+        # The selection cannot wait for a statistic of the row, nor can the
+        # tile hold the softmax for a second scan.
+        for router in (shifted, entropy):
+            dot, selection = helion_sources(router, x, w)
+            self.assertNotIn("torch.topk(", dot)
+            self.assertIn("torch.topk(", selection)
+
+    def test_topk_separate_kernels(self):
+        # Each needs a second matrix store, a fragment operation on one
+        # value or a matrix column for a rank.
+        def softmax(x, w):
+            y = F.linear(x, w)
+            return y, F.softmax(y, dim=-1, dtype=torch.float32)
+
+        def two_matrices(x, w):
+            y, p = softmax(x, w)
+            return y, p, p.topk(8).values
+
+        def powers(x, w):
+            v, i = softmax(x, w)[1].topk(8)
+            return v**1.5, i
+
+        def leading_columns(x, w):
+            y, p = softmax(x, w)
+            v, i = p.topk(8)
+            return v * y, i
+
+        x = cuda_tensor(4096, 2048, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 2048, dtype=torch.bfloat16)
+        for select in (two_matrices, powers, leading_columns):
+            with self.subTest(select=select.__name__):
+                dot, selection = helion_sources(select, x, w)
+                self.assertNotIn("torch.topk(", dot)
+                self.assertIn("torch.topk(", selection)
+
+    def test_topk_kernel_cost(self):
+        # Ranking inside the product keeps all columns of a row on one SM.
+        def router(k, x, w):
+            p = F.softmax(F.linear(x, w), dim=-1, dtype=torch.float32)
+            v, i = p.topk(k)
+            return v / v.sum(-1, True), i
+
+        for rows, columns, inner, k, kernels in (
+            (64, 8, 1024, 2, 1),
+            (512, 128, 1024, 8, 1),
+            (4096, 256, 2048, 8, 1),
+            (16384, 256, 2048, 8, 1),
+            # Few SMs compute wide rows and long dot products.
+            (64, 128, 1024, 8, 2),
+            (1024, 256, 4096, 2, 2),
+        ):
+            with self.subTest(rows=rows, columns=columns, inner=inner):
+                x = cuda_tensor(rows, inner, dtype=torch.bfloat16)
+                w = cuda_tensor(columns, inner, dtype=torch.bfloat16)
+                sources = helion_sources(functools.partial(router, k), x, w)
+                self.assertEqual(len(sources), kernels)
+
+    def test_topk_of_batched_rows(self):
+        # The renormalization loops over [B, T, k] until the rows merge.
+        def router(x, w):
+            p = F.softmax(F.linear(x, w), dim=-1, dtype=torch.float32)
+            v, i = p.topk(2)
+            return v / v.sum(-1, True), i
+
+        x = cuda_tensor(8, 512, 1024, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 1024, dtype=torch.bfloat16)
+        sources = helion_sources(router, x, w)
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(sources[-1].count("torch.sum("), 2)
+
     def test_topk_equivalent_views(self):
         def router(x, w, reduce):
             p = torch.mm(x, w, out_dtype=torch.float32).softmax(-1)
@@ -1270,6 +1406,127 @@ class TestTopK(TestCase):
             self.assertIn("torch.addmm(", dot)
             self.assertIn("torch.topk(", selection)
 
+    def test_row_sum_beside_an_operand_that_cp_async_loads(self):
+        # TMA cannot load rows of 2056 bytes. cp.async loads in0[tile_r,
+        # tile_x], so the dot holds whole rows and sums them.
+        def columns(x, w):
+            return (x.mT @ w).float().sum(-1)
+
+        # The epilogue reads x, which the host then does not copy.
+        def reread(x, w):
+            return (F.linear(x, w) + x).float().sum(-1)
+
+        x = cuda_tensor(512, 1028, dtype=torch.bfloat16)
+        w = cuda_tensor(512, 64, dtype=torch.bfloat16)
+        narrow = cuda_tensor(8192, 60, dtype=torch.bfloat16)
+        square = cuda_tensor(60, 64, dtype=torch.bfloat16)[:, :60]
+        for fn, a, b, whole in ((columns, x, w, True), (reread, narrow, square, False)):
+            with self.subTest(fn.__name__):
+                dot, *others = helion_sources(fn, a, b)
+                self.assertEqual("[tile_r, :]" in dot, whole)
+                self.assertEqual("torch.sum(" in dot, whole)
+                self.assertEqual(not others, whole)
+
+    def test_topk_needs_rows_that_tma_can_read(self):
+        # torch.topk(acc, 4, -1) has no plan on scalar accumulators, so the
+        # dot may hold whole rows only when TMA reads both operands. A BF16
+        # row in1[tile_r, :] of 60 values has 120 bytes. A row of K = 500
+        # has 1000.
+        def linear(x, w):
+            return F.linear(x, w).topk(4)
+
+        def product(x, w):
+            return (x @ w).topk(4)
+
+        def columns(x, w):
+            return (x.mT @ w).topk(4)
+
+        def reread(x, w):
+            return (F.linear(x, w) + x).topk(4)
+
+        bf16 = torch.bfloat16
+        for router, m, n, k, joint in (
+            (linear, 2048, 60, 512, True),
+            (product, 2048, 60, 512, False),
+            (linear, 2048, 64, 500, False),
+            (product, 256, 64, 500, False),
+            # Large operands stored along K are first copied into aligned rows.
+            (product, 2048, 64, 500, True),
+            (linear, 8192, 256, 1500, True),
+            # cp.async reads in0[tile_r, tile_x] of an even pitch.
+            (columns, 260, 64, 512, True),
+            (columns, 257, 64, 512, False),
+            # The host does not copy x if the epilogue reads in0[tile_x, :] too.
+            (reread, 8192, 64, 64, True),
+            (reread, 8192, 60, 60, False),
+        ):
+            with self.subTest(router=router.__name__, m=m, n=n, k=k):
+                x = cuda_tensor(*((k, m) if router is columns else (m, k)), dtype=bf16)
+                rows_of_k = router in (linear, reread)
+                w = cuda_tensor(*((n, k) if rows_of_k else (k, n)), dtype=bf16)
+                if router is reread:
+                    # TMA reads the rows of w, 128 bytes apart.
+                    w = cuda_tensor(n, 64, dtype=bf16)[:, :k]
+                (dot,) = (
+                    source
+                    for source in helion_sources(router, x, w)
+                    if "torch.addmm(" in source
+                )
+                self.assertEqual("torch.topk(" in dot, joint)
+                if not joint:
+                    continue
+                left = torch.empty(m, -(-k // 8) * 8, dtype=bf16)[:, :k]
+                if router is columns:
+                    left = torch.empty(k, m, dtype=bf16).mT
+                right = torch.empty(k, n, dtype=bf16)
+                if rows_of_k:
+                    right = torch.empty(n, -(-k // 8) * 8, dtype=bf16)[:, :k].mT
+                operands = (left, right)
+                if "in0[tile_x, tile_r]" not in dot:
+                    operands = (right, left)
+                outputs = torch.empty(m, 4, dtype=bf16), torch.empty(m, 4).long()
+                with gb300_target():
+                    kernel = PyCodeCache.load(dot).kernel
+                    bound = cpu_bind(kernel, (*operands, *outputs))
+                    code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn("tcgen05_acc_pipeline", code)
+
+    def test_topk_beside_a_matrix_of_ranks(self):
+        # torch.topk(tmp0, 6, -1) has six columns. Helion traces the colon of
+        # in1[tile_x, :] as eight, the next power of two:
+        #     RuntimeError: The size of tensor a (6) must match the size of
+        #     tensor b (u2) at non-singleton dimension 1
+        def scale(x, m):
+            v, i = x.topk(m.shape[1])
+            return v * m, i
+
+        def total(x, m):
+            v, i = x.topk(m.shape[1])
+            return (v * m).sum(-1), i
+
+        def renormalize(x, m):
+            v, i = x.topk(m.shape[1])
+            return v / v.sum(-1, True), i
+
+        x = cuda_tensor(4096, 64)
+        for select in (scale, total, renormalize):
+            for k in (4, 6, 8):
+                with self.subTest(select=select.__name__, k=k):
+                    (ranks, *rest) = helion_sources(select, x, cuda_tensor(4096, k))
+                    self.assertIn("torch.topk(", ranks)
+                    joint = k != 6 or select is renormalize
+                    self.assertEqual(len(rest), not joint)
+                    dims = [(4096, 64), (4096, k)] if "in1" in ranks else [(4096, 64)]
+                    values = (4096,) if joint and select is total else (4096, k)
+                    kernel = PyCodeCache.load(ranks).kernel
+                    outputs = torch.empty(4096, k).long(), torch.empty(values)
+                    cpu_bind(kernel, (*map(torch.empty, dims), *outputs))
+        # Before the top-k every colon is symbolic, also where k covers the row.
+        (source,) = helion_sources(
+            lambda x: x.softmax(-1).topk(x.shape[1]), cuda_tensor(4096, 60)
+        )
+        self.assertIn("torch.topk(", source)
+
     def test_topk_after_rounding(self):
         def select(x):
             return *x.topk(3), *x.bfloat16().float().topk(3)
@@ -1292,9 +1549,9 @@ class TestTopK(TestCase):
             return v.sum(-1, True) / v, i
 
         x, w = TestMatmulReduction.aligned_matrices(512, 64, 256)
-        dot, row = helion_sources(select, x, w)
-        self.assertIn("torch.addmm(", dot)
-        self.assertIn(" / ", row)
+        (source,) = helion_sources(select, x, w)
+        self.assertIn("torch.addmm(", source)
+        self.assertIn(" / ", source)
 
     def test_topk_load_precision(self):
         x = cuda_tensor(64, 32, dtype=torch.float16)

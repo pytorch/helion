@@ -28,11 +28,14 @@ only the reduced dims trade places, and no kept dim moves."""
 
 from __future__ import annotations
 
+import operator
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import cast
 
 import torch
 from torch._inductor import config as inductor_config
+from torch._inductor import inductor_prims
 from torch._inductor import lowering as inductor_lowering
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import ReinterpretView
@@ -48,6 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 aten = torch.ops.aten
+ONLINE = inductor_prims.prepare_softmax_online
 
 # The reductions whose results the order of the reduced dims does not change
 # (but for the order of the adds of a sum, a mean or a variance). Not argmax
@@ -132,6 +136,68 @@ def reduced_input_permutation(op: torch._ops.OpOverload, x: object) -> list[int]
     )
 
 
+def reduces_ranks(node: torch.fx.Node | None) -> bool:
+    """Whether `node` reduces the values of a topk, as v.softmax(-1) does.
+
+    Inductor unrolls a reduction of fewer than eight elements. A kernel
+    that keeps the two values of v, i = x.topk(2) in registers has no
+    columns to load, so the softmax would need a kernel of its own:
+
+        tmp0 = in0[tile_y, tile_x]
+        tmp1 = in1[tile_y]  # v[:, 0]
+        tmp2 = in2[tile_y]  # v[:, 1]
+        tmp3 = torch.maximum(tmp1, tmp2)
+    """
+    if inductor_config.cuda_backend != "helion" or node is None or len(node.args) < 2:
+        return False
+    source, dims = node.args[:2]
+    dims = [dims] if isinstance(dims, int) else dims
+    if (
+        not isinstance(source, torch.fx.Node)
+        or not isinstance(value := source.meta.get("val"), torch.Tensor)
+        or not isinstance(dims, (list, tuple))
+        or len(dims) != 1
+        or not value.ndim
+        or not isinstance(k := value.shape[cast("int", dims[0])], int)
+        or k >= inductor_config.unroll_reductions_threshold
+    ):
+        return False
+    # Pointwise work keeps the shape: (v.float() / t).softmax(-1).
+    pending, seen = [source], set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if node.target is operator.getitem:
+            selection = cast("torch.fx.Node", node.args[0])
+            if selection.target is aten.topk.default:
+                dim = selection.args[2] if len(selection.args) > 2 else -1
+                first = cast("int", dims[0])
+                return cast("int", dim) % value.ndim == first % value.ndim
+        shape = getattr(node.meta.get("val"), "shape", None)
+        if node.op == "call_function" and shape == value.shape:
+            pending.extend(node.all_input_nodes)
+    return False
+
+
+def lowering_of_softmax_statistics(
+    replaced: Callable[..., Any] | None,
+) -> Callable[..., Any]:
+    """prepare_softmax_online() over the ranks of a topk as a reduction."""
+
+    def lowering(x: object, *args: object, **kwargs: object) -> object:
+        if not reduces_ranks(V.graph.current_node):
+            return replaced(x, *args, **kwargs) if replaced is not None else None
+        with inductor_config.patch(unroll_reductions_threshold=1):
+            out = replaced(x, *args, **kwargs) if replaced is not None else None
+            if out is None:
+                out = inductor_lowering.lowerings[ONLINE](x, *args, **kwargs)
+            return out
+
+    return lowering
+
+
 def reduce_in_memory_order(
     op: torch._ops.OpOverload, replaced: Callable[..., Any] | None
 ) -> Callable[..., Any]:
@@ -152,7 +218,7 @@ def reduce_in_memory_order(
             and isinstance(storage, StorageBox)
             and isinstance(storage.data, ComputedBuffer)
             and storage.data.get_reduction_type() in TOPK_REDUCTIONS
-        ):
+        ) or reduces_ranks(V.graph.current_node):
             with inductor_config.patch(unroll_reductions_threshold=1):
                 if replaced is not None:
                     out = replaced(x, *args, **kwargs)

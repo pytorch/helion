@@ -99,7 +99,7 @@ def supports_row_topk(
 ) -> bool:
     if matmul:
         return (
-            dtype == torch.float32
+            dtype in epilogue_dag._FLOAT_AUX_DTYPES
             and fixed_n.full_row_width(n) != 0
             and k <= n
             and epilogue_dag.supports_staged_topk(k, largest=largest)
@@ -114,6 +114,43 @@ def supports_row_topk(
             work = ordered_selection.topk_comparison_words(dtype, n, k, lanes)
             return work <= unroll_lane_loads._MAX_UNROLLED_STATEMENTS
     return False
+
+
+def row_topk_ops(dtype: torch.dtype, rows: int, n: int, k: int, threads: int) -> int:
+    if not threads:
+        return rows * ordered_selection.register_topk_ops(dtype, n, k)
+    # Every lane of a row keeps k values. More lanes per row take more
+    # comparisons in all but fewer each, and few rows leave threads idle. The
+    # maximum of two Int64 keys takes two compares and two selects.
+    words = 2 if dtype == torch.float32 else 1
+    return min(
+        max(rows * lanes, threads)
+        * words
+        * ordered_selection.topk_comparison_words(dtype, n, k, lanes)
+        for lanes in map(int, config_keys.CUTE_TOPK_CHOICES["cute_topk_lanes_per_row"])
+        if ordered_selection.topk_keys_may_fit(n, lanes)
+    )
+
+
+def supports_matmul_side_output(
+    products: int,
+    full_tiles: bool,
+    scalars: frozenset[torch.dtype],
+    ops: frozenset[str],
+    dtypes: frozenset[torch.dtype],
+    per_row: bool,
+) -> bool:
+    # tcgen05_aux_only_epilogue_stores needs one accumulator. Its
+    # auxiliary tensors are full tiles or floating-point scalars.
+    return (
+        products == 1
+        and full_tiles
+        and scalars <= epilogue_dag._FLOAT_AUX_DTYPES
+        and all(
+            pointwise_epilogue.supports_tensorssa_op(op, scalar=per_row) for op in ops
+        )
+        and all(pointwise_epilogue.is_tensorssa_dtype(dt) for dt in dtypes)
+    )
 
 
 def transposed_product_wins(
@@ -219,13 +256,7 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                     + dt.itemsize
                     for dt in facts.reduction_dtypes
                 )
-            # A tile of whole rows reads both operands through TMA. The 200
-            # bytes of a BF16 row b[tile_r, :] with N = 100 leave the next
-            # row unaligned. Without strides, assume rows of K.
-            full = facts.rank == 2 and all(
-                _aligned(facts, max(strides) if strides else k, offset)
-                for strides, offset in ((a, facts.a_offset), (b, facts.b_offset))
-            )
+            full = facts.rank == 2 and _tma_loads_rows(facts, m, k)
             full_width = (
                 fixed_n.full_row_width(n) if full and n >= fixed_n.MIN_ROW_SUM else 0
             )
@@ -272,6 +303,7 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                     or (m % c.TCGEN05_ONE_CTA_MIN_BLOCK_M == 0 and n % 8 == 0)
                 ),
                 full_width=full_width,
+                ranks_rows=full or (facts.rank == 2 and _cp_async_loads_a(facts, m, k)),
                 partial_rows=c.TCGEN05_ONE_CTA_MAX_BLOCK_M,
                 partials_grid=reduced_grid(64, 128, 256),
                 full_width_grid=reduced_grid(full_width) if full_width else None,
@@ -287,6 +319,16 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             and n >= tcgen05_min_n(facts.dtype)
             and k <= SMALL_MATRIX_WHOLE_K_MAX
             and mma_dag_takes_row(k)
+        )
+    if native and plan["keep_k_loop"] and (a is not None or b is not None):
+        # A batch's next matrix must also start on a TMA boundary.
+        plan["direct_loads"] = all(
+            search_plan._tma_strides_aligned(
+                (strides[-2], strides[-1]), facts.dtype.itemsize
+            )
+            and _aligned(facts, strides[0] if facts.rank == 3 else 0, offset)
+            for strides, offset in ((a, facts.a_offset), (b, facts.b_offset))
+            if strides is not None
         )
     if facts.rank == 3:
         if native and a is not None and b is not None and facts.batch is not None:
@@ -451,6 +493,44 @@ def _aligned(facts: MatmulFacts, row_stride: int, offset: int | None) -> bool:
     return (
         search_plan._tma_strides_aligned((row_stride, 1), itemsize)
         and ((offset or 0) * itemsize) % align == 0
+    )
+
+
+def _tma_loads_rows(facts: MatmulFacts, m: int, k: int) -> bool:
+    """Can TMA load both operands of a tile that holds whole rows?
+
+        for tile_r in hl.tile(1024):
+            tmp0 = in0[tile_y, tile_r]
+            tmp1 = in1[tile_r, :]
+            acc = torch.addmm(acc, tmp0, tmp1)
+
+    Their pitch has to be a multiple of 16 bytes. The 200 bytes of a BF16
+    row in1[tile_r, :] with N = 100 are not. The host copies a large in0
+    into aligned rows first. It does not where the epilogue reads in0, too:
+    selects_in_matmul() asks MatmulPlan.direct_loads there, and
+    _cp_async_loads_a() finds the in0 that needs no copy. Without strides,
+    assume rows of K."""
+    a, b = facts.a_strides, facts.b_strides
+    return _aligned(facts, max(b) if b else k, facts.b_offset) and (
+        _aligned(facts, max(a) if a else k, facts.a_offset)
+        or m * k >= stage_aligned_operands.STAGING_MIN_ELEMENTS
+    )
+
+
+def _cp_async_loads_a(facts: MatmulFacts, m: int, k: int) -> bool:
+    """Can the epilogue warps load in0[tile_r, tile_y] of any even pitch with
+    cp.async, beside a B that TMA loads? Such a kernel can rank its rows,
+    torch.topk(acc, 2, -1), but has no plan for torch.sum(acc, -1)."""
+    a, b = facts.a_strides, facts.b_strides
+    return (
+        a is not None
+        and b is not None
+        and _aligned(facts, max(b), facts.b_offset)
+        and _aligned(facts, 0, facts.a_offset)
+        and cp_async_operand.tcgen05_cp_async_a_strided_layout(
+            torch.empty_strided((m, k), a, dtype=facts.dtype, device="meta")
+        )
+        is not None
     )
 
 

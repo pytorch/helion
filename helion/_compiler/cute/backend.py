@@ -4587,6 +4587,13 @@ class CuteBackend(Backend):
                 "from helion._compiler.cute.epilogue_helpers import "
                 "bf16_roundtrip_f32x2 as _cute_bf16_roundtrip_f32x2"
             ),
+            **{
+                f"_cute_topk_{name}": (
+                    "from helion._compiler.cute.register_topk import "
+                    f"topk_{name} as _cute_topk_{name}"
+                )
+                for name in ("insert", "merge", "value")
+            },
             "_cute_silu_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
                 "silu_exact_f32x2 as _cute_silu_exact_f32x2"
@@ -4770,12 +4777,35 @@ class CuteBackend(Backend):
                 return f"{index_dtype}(cute.arch.block_idx()[0] // {divisor})"
         return f"{index_dtype}(cute.arch.block_idx()[{dim}])"
 
+    def supports_matmul_side_output(
+        self,
+        *,
+        products: int,
+        full_tiles: bool,
+        scalars: frozenset[torch.dtype],
+        ops: frozenset[str],
+        dtypes: frozenset[torch.dtype],
+        per_row: bool = False,
+    ) -> bool:
+        from .inductor_plan import supports_matmul_side_output
+
+        return supports_matmul_side_output(
+            products, full_tiles, scalars, ops, dtypes, per_row
+        )
+
     def supports_row_topk(
         self, dtype: torch.dtype, n: int, k: int, *, largest: bool, matmul: bool
     ) -> bool:
         from .inductor_plan import supports_row_topk
 
         return supports_row_topk(dtype, n, k, largest=largest, matmul=matmul)
+
+    def row_topk_ops(
+        self, dtype: torch.dtype, rows: int, n: int, k: int, *, threads: int = 0
+    ) -> int:
+        from .inductor_plan import row_topk_ops
+
+        return row_topk_ops(dtype, rows, n, k, threads)
 
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         from .inductor_plan import matmul_plan

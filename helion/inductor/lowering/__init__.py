@@ -31,6 +31,7 @@ from .padded_softmax import ONLINE
 from .padded_softmax import lowering_of_padded_softmax
 from .padded_softmax import record_softmax_scores
 from .reduction_order import REDUCTIONS
+from .reduction_order import lowering_of_softmax_statistics
 from .reduction_order import reduce_in_memory_order
 from .softmax_division import DIV
 from .softmax_division import lowering_of_softmax_division
@@ -74,7 +75,12 @@ def register_lowerings() -> None:
             ),
         ),
         (FOREACH_MAP, lowering_of_foreach_map),
-        (ONLINE, record_softmax_scores),
+        (
+            ONLINE,
+            lambda replaced: lowering_of_softmax_statistics(
+                record_softmax_scores(replaced)
+            ),
+        ),
         (DIV, lowering_of_softmax_division),
         *((op, lowering_of_division_modes) for op in DIV_MODES),
         *((op, lowering_of_as_strided) for op in AS_STRIDED),

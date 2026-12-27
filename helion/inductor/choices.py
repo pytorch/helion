@@ -82,6 +82,7 @@ from .column_groups import contiguous_product
 from .column_groups import group_width
 from .column_groups import local_column_reads
 from .column_groups import private_buffers
+from .support import HALF_DTYPES
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_FINISHES
 from .support import MIX_ORDER_REDUCTION
@@ -98,6 +99,7 @@ from .support import split_readers
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from torch._inductor.codegen.simd import SIMDScheduling
@@ -535,6 +537,25 @@ def _facts(
     )
 
 
+def _matmul_plan(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    batch: int = 1,
+    **layout: Any,  # noqa: ANN401
+) -> MatmulPlan:
+    backend = _backend()
+    if backend is None or device.type != "cuda":
+        return MatmulPlan()
+    facts = _facts(
+        dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k, **layout
+    )
+    return backend.inductor_matmul_plan(facts)
+
+
 def matmul_tile(
     m: int,
     n: int,
@@ -545,16 +566,31 @@ def matmul_tile(
     batch: int = 1,
     **layout: Any,  # noqa: ANN401
 ) -> MatmulTile | None:
-    backend = _backend()
-    if backend is None or device.type != "cuda":
-        return None
-    facts = _facts(
-        dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k, **layout
-    )
-    tile = backend.inductor_matmul_plan(facts).tile
+    tile = _matmul_plan(m, n, k, dtype, device, batch=batch, **layout).tile
     if tile is None:
         return None
     return dataclasses.replace(tile, rates=matmul_rates(dtype, device))
+
+
+def epilogue_dtypes(nodes: Sequence[SchedulerNode]) -> frozenset[torch.dtype]:
+    dtypes = {cast("ComputedBuffer", sn.node).get_dtype() for sn in nodes}
+    for sn in nodes:
+        body = sn._body
+        for block in (body.root_block, *body.subblocks.values()):
+            for op in block.graph.nodes:
+                # local_column_reads proves index_expr is a literal in
+                # each lane. Its comparisons use Python integers,
+                # e.g. 0 < 1, with no int64 register fragment.
+                if op.target not in ("index_expr", "constant"):
+                    dtypes.update(
+                        arg for arg in op.args if isinstance(arg, torch.dtype)
+                    )
+        dtypes.update(
+            V.graph.get_dtype(read.buffer_name)
+            for read in body.memory_usage[MemoryUsageType.LOAD]
+            if read.buffer_name is not None
+        )
+    return frozenset(dtypes)
 
 
 def reduction_fusion_pays(
@@ -633,6 +669,40 @@ def operand_layouts(body: LoopBody, dtype: torch.dtype) -> dict[str, Any]:
         layouts[f"{name}_strides"] = tuple(int(index.coeff(v)) for v in axes)
         layouts[f"{name}_offset"] = storage_offset(V.graph.get_buffer(load.buffer_name))
     return layouts
+
+
+def selection_fusion_pays(
+    tile: MatmulTile, *, ops: int, ops_apart: int, bytes_apart: int
+) -> bool:
+    """Compare ranking the rows of a product in its kernel and in a second one.
+
+    `ops` integer instructions rank a row in the first and `ops_apart` the
+    whole matrix in the second, which also moves `bytes_apart`.
+    """
+    rates = tile.rates
+    if rates is None or not tile.partial_rows:
+        return False
+    sms = tile.sm_count
+    # An SM compares integers at half the rate of FP32 multiply-adds.
+    integers = rates.scalar / 2
+
+    def seconds(rows: int) -> float:
+        # One SM computes all columns of its rows. While it ranks them, the
+        # next rows can use the matrix unit.
+        waves = -(-tile.m // (rows * sms))
+        product = rows * sms * tile.n * tile.k / rates.mma
+        ranking = rows * sms * ops / integers
+        return product + ranking + (waves - 1) * max(product, ranking)
+
+    together = seconds(tile.partial_rows)
+    if tile.m > tile.partial_rows // 2:
+        # Two CTAs can share a tile of as many rows.
+        together = min(together, seconds(tile.partial_rows // 2))
+    # A product of its own can also spread its columns over the SMs.
+    product = tile.m * tile.n * tile.k / rates.mma
+    return together <= (
+        product + rates.reader + bytes_apart / rates.bandwidth + ops_apart / integers
+    )
 
 
 def matmul_sum_plan(
@@ -4560,6 +4630,223 @@ class HelionChoices(InductorChoices):
         )
 
     @staticmethod
+    def selects_in_matmul(
+        nodes: Sequence[BaseSchedulerNode],
+        selection: SchedulerNode,
+        reads: Mapping[BaseSchedulerNode, Sequence[tuple[str, bool]]],
+    ) -> bool:
+        """Whether the product's kernel can rank its rows for all of `nodes`.
+
+        For v, i = softmax((x @ w.T).float(), -1).topk(2) the kernel never
+        stores the product. It computes on the winners in registers:
+
+            tmp2 = acc.to(torch.bfloat16)
+            tmp3 = tmp2.to(torch.float32)
+            ...  # softmax of tmp3
+            tmp10, tmp11 = torch.topk(tmp9, 2, -1, largest=True)
+            out0[tile_x, :] = tmp10 / torch.sum(tmp10, -1)[:, None]
+
+        Its epilogue has one register tile per row, so a second matrix
+        store or a column statistic needs a kernel of its own. `reads`
+        gives the buffers of each node and whether it loads whole rows.
+        """
+        dot = nodes[0]
+        backend = _backend()
+        assert is_native_matmul(dot) and isinstance(dot.node, ComputedBuffer)
+        assert isinstance(selection.node, ComputedBuffer)
+        *batch, ranks = map(int, selection.node.get_size())
+        rows = math.prod(batch)
+        sizes, reduction = dot.get_ranges()
+        width = int(selection.get_ranges()[1][0])
+        dtype = dot.node.get_dtype()
+        if (
+            backend is None
+            or list(sizes) != [rows, width]
+            or not HelionChoices.matrix_operands(dot.node, dot._body)
+            or HelionChoices.reduces_matrix_rows(dot)
+            or not factory_names_rdim(width)
+            or not backend.supports_row_topk(
+                dtype,
+                width,
+                ranks,
+                largest=selection.node.get_reduction_type() in TOPK_REDUCTIONS[:2],
+                matmul=True,
+            )
+        ):
+            return False
+        assert isinstance(dot.node.data, Reduction)
+        # torch.topk(acc, 4, -1) has no scalar fallback, so ask how the
+        # kernel would read in0 and in1.
+        product = (
+            rows,
+            width,
+            int(reduction[0]),
+            dot.node.data.src_dtype,
+            dot.node.get_device_or_error(),
+        )
+        layouts = operand_layouts(dot._body, dot.node.data.src_dtype)
+        tile = matmul_tile(*product, **layouts)
+        if not tile or not tile.partial_rows or not tile.ranks_rows:
+            return False
+        # The host copies a large in0 with 60 values per row into aligned
+        # rows, but not if the epilogue reads it as well:
+        #     tmp3 = in0[tile_x, :].to(torch.float32)
+        # Without the copy this kernel does not compile.
+        operands = {dep.name for dep in dot.read_writes.reads}
+        if (
+            any(
+                whole and name in operands
+                for loads in reads.values()
+                for name, whole in loads
+            )
+            and not _matmul_plan(*product, **layouts).direct_loads
+        ):
+            return False
+        names = OrderedSet(n.get_name() for n in nodes)
+        writers = {
+            name: cast("SchedulerNode", n)
+            for n in nodes
+            for name in n.get_buffer_names()
+        }
+
+        def stored(sn: SchedulerNode) -> bool:
+            return not all(
+                sn.scheduler.can_buffer_be_removed_through_fusion(name, names)
+                for name in sn.get_buffer_names()
+            )
+
+        # Buffers that hold one value per rank or per row, and matrices
+        # that read a finished row statistic such as the softmax.
+        ranked: set[str] = set()
+        statistics: set[str] = set()
+        normalized: set[str] = set()
+        matrices = int(stored(dot))
+        for sn in map(writers.__getitem__, writers):
+            assert isinstance(sn.node, ComputedBuffer)
+            kind = sn.node.get_reduction_type()
+            if sn is dot or kind in TOPK_REDUCTIONS:
+                if sn is not dot:
+                    ranked.update(sn.get_buffer_names())
+                continue
+            ops = frozenset(sn._body.op_counts) - {
+                "load",
+                "store",
+                "output",
+                "reduction",
+                "store_reduction",
+            }
+            inputs = {name for name, _ in reads[sn]}
+            per_row = (
+                not sn.is_reduction() and sympy_product(sn.get_ranges()[0]) == rows
+            )
+            if (
+                inputs <= ranked
+                and sn.node.get_dtype() in (torch.int32, torch.int64)
+                and ops <= {"to_dtype"}
+            ):
+                # out1[tile_x, :] = tmp11.to(torch.int32)  # the columns
+                continue
+            if not backend.supports_matmul_side_output(
+                products=1,
+                full_tiles=True,
+                scalars=frozenset(),
+                ops=ops,
+                dtypes=epilogue_dtypes([sn]),
+                per_row=per_row or bool(inputs & ranked),
+            ):
+                return False
+            if inputs & ranked:
+                # The other operands of v / s[:, None] hold one value per
+                # row. A matrix has no entry for a rank, even if k == n.
+                if any(whole and name not in ranked for name, whole in reads[sn]):
+                    return False
+                ranked.update(sn.get_buffer_names())
+            elif sn.is_reduction():
+                # (acc - mean[:, None]).square().sum(-1) needs the finished
+                # mean, which a selection has no second scan for.
+                if (statistics | normalized) & inputs or (
+                    stored(sn) and not tile.full_width
+                ):
+                    return False
+                statistics.update(sn.get_buffer_names())
+            elif per_row:
+                if not statistics & inputs or (stored(sn) and not tile.full_width):
+                    return False
+                statistics.update(sn.get_buffer_names())
+            else:
+                matrices += stored(sn)
+                if (statistics | normalized) & inputs:
+                    normalized.update(sn.get_buffer_names())
+        if matrices > 1:
+            return False
+
+        # Follow the selection to the values that rank its row. Both the
+        # softmax of a row and a widening keep the order of the product.
+        reader = selection
+        narrow = False
+        while True:
+            whole = [name for name, whole in reads[reader] if whole]
+            scores = {name for name, _ in reads[reader]} & statistics
+            counts = reader._body.op_counts
+            if scores and (
+                any(
+                    not isinstance(value := writers[name].node, ComputedBuffer)
+                    or value.get_reduction_type() != "online_softmax_reduce"
+                    for name in scores
+                )
+                or len(scores) != 2
+                or len(whole) != 1
+                or counts["sub"] != 1
+                or counts["exp"] != 1
+                or counts["mul"] + counts["truediv"] != 1
+                or counts.keys()
+                - {
+                    "load",
+                    "store",
+                    "output",
+                    "to_dtype",
+                    "sub",
+                    "exp",
+                    "reciprocal",
+                    "mul",
+                    "truediv",
+                    "reduction",
+                    "store_reduction",
+                }
+            ):
+                return False
+            if len(whole) != 1:
+                break
+            (name,) = whole
+            writer = writers.get(name, dot)
+            computed = set() if writer is dot else {name for name, _ in reads[writer]}
+            narrow = V.graph.get_dtype(name) in HALF_DTYPES
+            if writer is dot or (narrow and not computed & statistics):
+                break
+            narrow = False
+            reader = writer
+
+        # A second kernel compares the values in the dtype of the program, on
+        # four warps per SM or more. It reads the product, after a store that
+        # a returned one needs anyway.
+        sources = [name for name, whole in reads[selection] if whole]
+        short = all(V.graph.get_dtype(name) in HALF_DTYPES for name in sources)
+        return selection_fusion_pays(
+            tile,
+            ops=backend.row_topk_ops(
+                torch.bfloat16 if narrow else torch.float32, 1, width, ranks
+            ),
+            ops_apart=backend.row_topk_ops(
+                torch.bfloat16 if short else torch.float32,
+                rows,
+                width,
+                ranks,
+                threads=128 * tile.sm_count,
+            ),
+            bytes_apart=(1 + (not stored(dot))) * rows * width * dtype.itemsize,
+        )
+
+    @staticmethod
     def whole_rows(
         nodes: Sequence[BaseSchedulerNode], selection: SchedulerNode
     ) -> bool:
@@ -4573,8 +4860,8 @@ class HelionChoices(InductorChoices):
         descending = selection.node.get_reduction_type() in TOPK_REDUCTIONS[:2]
         y, x = sympy.symbols("row col", integer=True, nonnegative=True)
         staged = is_native_matmul(nodes[0])
-        selected = set()
-        sums = set()
+        reads: dict[BaseSchedulerNode, list[tuple[str, bool]]] = {}
+        ranked: set[str] = set()
         for sn in nodes:
             if (
                 not isinstance(sn, SchedulerNode)
@@ -4582,60 +4869,13 @@ class HelionChoices(InductorChoices):
                 or sn.has_aliasing_or_mutation()
             ):
                 return False
-            sizes, reduction = sn.get_ranges()
-            kind = sn.node.get_reduction_type()
             if is_native_matmul(sn):
-                backend = _backend()
-                if (
-                    sn is not nodes[0]
-                    or list(sizes) != [rows, width]
-                    or not HelionChoices.matrix_operands(sn.node, sn._body)
-                    or HelionChoices.reduces_matrix_rows(sn)
-                    or not factory_names_rdim(int(width))
-                    or not backend
-                    or not backend.supports_row_topk(
-                        sn.node.get_dtype(),
-                        int(width),
-                        int(ranks),
-                        largest=descending,
-                        matmul=True,
-                    )
-                ):
-                    return False
-                assert isinstance(sn.node.data, Reduction)
-                tile = matmul_tile(
-                    int(rows),
-                    int(width),
-                    int(reduction[0]),
-                    sn.node.data.src_dtype,
-                    sn.node.get_device_or_error(),
-                )
-                if not tile or not tile.partial_rows:
-                    return False
-                # The staged insertion compares and swaps a value and its
-                # index for each rank. Charge two predicates and four
-                # selects per slot across the full wave. A separate
-                # selection reads back the FP32 product and adds a launch.
-                row = dataclasses.replace(
-                    tile, bm=tile.partial_rows, ctas=1, bn=int(width)
-                )
-                rates = row.rates
-                if (
-                    rates is None
-                    or row.waves
-                    * row.sm_count
-                    * row.bm
-                    * row.bn
-                    * 6
-                    * int(ranks)
-                    / rates.scalar
-                    > rates.launch
-                    + 2 * row.m * row.n * sn.node.get_dtype().itemsize / rates.bandwidth
-                ):
+                if sn is not nodes[0]:
                     return False
                 continue
+            sizes, reduction = sn.get_ranges()
+            kind = sn.node.get_reduction_type()
             if kind in TOPK_REDUCTIONS:
-                selected.update(sn.get_buffer_names())
                 if (
                     sn.get_ranges() != selection.get_ranges()
                     or (kind in TOPK_REDUCTIONS[:2]) != descending
@@ -4644,6 +4884,12 @@ class HelionChoices(InductorChoices):
                     != selection._body.memory_usage[MemoryUsageType.LOAD]
                 ):
                     return False
+                z = sn._body.indexing_from_args([[y, sympy.Integer(0)], [x]])
+                reads[sn] = [
+                    (cast("str", load.buffer_name), z[load.index_name].has(x))
+                    for load in sn._body.memory_usage[MemoryUsageType.LOAD]
+                ]
+                ranked.update(sn.get_buffer_names())
                 continue
             if (
                 kind not in (None, "online_softmax_reduce", "sum", "max", "min")
@@ -4651,37 +4897,14 @@ class HelionChoices(InductorChoices):
                 or sn._body.memory_usage[MemoryUsageType.INDEX_EXPR]
             ):
                 return False
-            if staged:
-                # The staged store can convert indices and normalize
-                # selected values. Other consumers need a row kernel.
-                inputs = [
-                    load.buffer_name
-                    for load in sn._body.memory_usage[MemoryUsageType.LOAD]
-                ]
-                if selected.intersection(inputs):
-                    if kind == "sum":
-                        if not all(
-                            sn.scheduler.can_buffer_be_removed_through_fusion(
-                                name, OrderedSet(n.get_name() for n in nodes)
-                            )
-                            for name in sn.get_buffer_names()
-                        ):
-                            return False
-                        sums.update(sn.get_buffer_names())
-                    elif not (
-                        sn.node.get_dtype() in (torch.int32, torch.int64)
-                        and not sn._body.op_counts.keys()
-                        - {"load", "output", "store", "to_dtype"}
-                    ) and not (
-                        len(inputs) == 2
-                        and inputs[0] in selected
-                        and inputs[1] in sums
-                        and sn._body.op_counts["truediv"] == 1
-                        and not sn._body.op_counts.keys()
-                        - {"load", "output", "store", "truediv"}
-                    ):
-                        return False
             w = int(sympy_product(sizes)) // int(rows)
+            if len(sizes) > 1 and tuple(sizes) != (rows, w):
+                # The renormalization of a [B, T, K] input still loops over
+                # [B, T, k]. Inductor merges the rows only after fusion, and
+                # restores the loops itself if it rejects this pair.
+                sn._before_loop_state_mutation()
+                sn.merge_loops()
+                sizes, reduction = sn.get_ranges()
             if (
                 w not in (1, ranks, width)
                 or tuple(sizes) not in ((int(rows) * w,), (rows, w))
@@ -4698,9 +4921,26 @@ class HelionChoices(InductorChoices):
             # Reducing s directly would have no tile_x to reduce.
             if reduction and y * cols + x not in idx.values():
                 return False
-            if any(a not in (y, y * cols + x) for a in idx.values()):
+            # The product's epilogue also loads a bias, tmp3 = in2[:].
+            local = (y, y * cols + x, x) if staged else (y, y * cols + x)
+            if any(a not in local for a in idx.values()):
                 return False
-        return True
+            reads[sn] = [
+                (cast("str", load.buffer_name), idx[load.index_name].has(x))
+                for load in sn._body.memory_usage[MemoryUsageType.LOAD]
+            ]
+            # For v, i = x.topk(6) and v * m, where m is [M, 6], this rejects:
+            #     tmp1, tmp2 = torch.topk(tmp0, 6, -1, largest=True)
+            #     tmp4 = tmp1 * in1[tile_x, :]
+            # RuntimeError: The size of tensor a (6) must match the size of
+            # tensor b (u2) at non-singleton dimension 1. Helion traces the
+            # colon as 8 columns, the next power of two.
+            columns = {name for name, column in reads[sn] if column}
+            if columns & ranked:
+                if columns - ranked and int(ranks).bit_count() != 1:
+                    return False
+                ranked.update(sn.get_buffer_names())
+        return not staged or HelionChoices.selects_in_matmul(nodes, selection, reads)
 
     @staticmethod
     def can_fuse(

@@ -2633,11 +2633,40 @@ class Backend(abc.ABC):
         """The Inductor ``OpsHandler`` the pointwise lowering prints elementwise ops through."""
         raise exc.BackendUnsupported(self.name, "Inductor OpOverrides")
 
+    def supports_matmul_side_output(
+        self,
+        *,
+        products: int,
+        full_tiles: bool,
+        scalars: frozenset[torch.dtype],
+        ops: frozenset[str],
+        dtypes: frozenset[torch.dtype],
+        per_row: bool = False,
+    ) -> bool:
+        """Can the product's tile also write an independent pointwise result?
+
+        products counts native dots in the group. full_tiles requires a
+        non-scalar read and affine, full-size reads for all non-scalars.
+        scalars gives the device scalar dtypes in the store expression.
+        per_row asks for one value per row, such as a sum of the tile.
+        """
+        return True
+
     def supports_row_topk(
         self, dtype: torch.dtype, n: int, k: int, *, largest: bool, matmul: bool
     ) -> bool:
         """Whether a complete row of this type admits topk in a Helion kernel."""
         return False
+
+    def row_topk_ops(
+        self, dtype: torch.dtype, rows: int, n: int, k: int, *, threads: int = 0
+    ) -> int:
+        """Integer instructions of all threads that rank the rows of a matrix.
+
+        In the kernel that computes a matmul one thread owns each row. A kernel
+        that only ranks them divides the rows to occupy that many `threads`.
+        """
+        raise NotImplementedError
 
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         """How helion.inductor lowers the matmul ``facts`` describes in kernels

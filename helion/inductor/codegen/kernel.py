@@ -101,6 +101,7 @@ if TYPE_CHECKING:
 
     from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
     from torch._inductor.ops_handler import ReductionType
+    from torch._inductor.ops_handler import StoreMode
     from torch._inductor.scheduler import BaseSchedulerNode
 
 
@@ -524,6 +525,47 @@ class HelionCSEProxy(CSEProxy):
         #     tmp3 = tmp2.to(torch.float32)
         line = f"{value}.to({dtype})"
         return kernel.cse.generate(kernel.compute, line, dtype=dtype, shape=value.shape)
+
+    def store(
+        self,
+        name: str,
+        index: sympy.Expr,
+        value: CSEVariable,
+        mode: StoreMode = None,
+    ) -> None:
+        super().store(name, index, self._rounded_scores(name, value), mode)
+
+    def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
+        super().store_reduction(name, index, self._rounded_scores(name, value))
+
+    def _rounded_scores(self, name: str, value: CSEVariable) -> CSEVariable:
+        """`value` as a selection inside the matmul must see it.
+
+        (a @ b).float().softmax(-1).topk(2) ranks bf16 logits in eager, with
+        ties that the FP32 accumulator breaks. The kernel never stores them:
+            tmp2 = acc.to(torch.bfloat16)
+            tmp3 = tmp2.to(torch.float32)
+            tmp4 = torch.amax(tmp3, -1)
+        """
+        kernel = cast("HelionKernel", self.kernel)
+        dtype = V.graph.get_dtype(name)
+        if (
+            not kernel.selects_scores
+            or dtype not in (torch.bfloat16, torch.float16)
+            or value.dtype != torch.float32
+            or name not in kernel.fused_reads
+        ):
+            return value
+        # The dot stores after its K loop: round there, as to_dtype() does for
+        # a product saved for backward. Later nodes are already past the loop.
+        rolled = kernel.rolled and value in kernel.dot_results
+        after = kernel.stores if rolled else kernel.compute
+        with kernel.swap_buffers(after, after, after):
+            value = kernel.cse.generate(
+                after, f"{value}.to({dtype})", dtype=dtype, shape=value.shape
+            )
+        kernel.outer_vars.add(value)
+        return value
 
     def _copies_stored_product(self, name: str, value: CSEVariable) -> bool:
         """Is this load the z = y.float() that is stored beside y = x @ w?"""
@@ -1237,6 +1279,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             rank_node(nodes) is not None
             or bool(self.epilogues)
             and self.epilogues[0].persistent
+        )
+        # Whether the product's kernel ranks its rows with torch.topk.
+        self.selects_scores = (
+            bool(nodes) and is_native_matmul(nodes[0]) and rank_node(nodes) is not None
         )
         partials = () if self.full_row else self.epilogues
         self.workspaces = {self.workspace_name(e): e.axis for e in partials}

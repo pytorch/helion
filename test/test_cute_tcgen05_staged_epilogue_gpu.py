@@ -16,6 +16,8 @@ from helion._testing.cute_row_reduction import full_width_variance
 from helion._testing.cute_row_reduction import grouped_config
 from helion._testing.cute_row_reduction import grouped_layer_norm
 from helion._testing.cute_row_reduction import grouped_rotary
+from helion._testing.cute_row_reduction import staged_integer_topk
+from helion._testing.cute_row_reduction import staged_masked_topk
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 from helion._testing.cute_row_reduction import weighted_variance
@@ -742,3 +744,152 @@ def test_staged_topk_keeps_valid_columns(
             if renorm:
                 expected = expected / expected.sum(-1, keepdim=True)
             torch.testing.assert_close(values, expected, equal_nan=True)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _ranked_scores(
+    x: torch.Tensor, w: torch.Tensor, form: hl.constexpr, n_top: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(1)
+    vals = torch.empty((m, n_top), device=x.device, dtype=torch.float32)
+    ids = torch.empty((m, n_top), device=x.device, dtype=torch.int64)
+    scores = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], w[tk, :])
+        rounded = acc.to(x.dtype)
+        s = rounded.to(torch.float32)
+        if form == "stored":
+            scores[tm, :] = rounded
+        if form == "sigmoid":
+            v, i = torch.topk(torch.sigmoid(s), n_top, -1)
+            v = v / torch.sum(v, -1, keepdim=True).clamp(min=1e-9) * 2.0
+        elif form == "last":
+            # The softmax of the winners alone.
+            v, i = torch.topk(rounded, n_top, -1)
+            v = v.to(torch.float32)
+            v = torch.exp(v - torch.amax(v, -1)[:, None])
+            v = v / torch.sum(v, -1)[:, None]
+        elif form == "stored" or form == "raw":
+            v, i = torch.topk(rounded, n_top, -1)
+            v = v.to(torch.float32)
+        else:
+            v, i = torch.topk(torch.softmax(s, -1).to(x.dtype), n_top, -1)
+            v = v.to(torch.float32) / (torch.sum(v, -1, keepdim=True) + 1e-9)
+        vals[tm, :] = v
+        ids[tm, :] = i
+    return vals, ids, scores
+
+
+# A 16-bit score and its column share a word. Cover each owner of a row (a
+# lane, two lanes of 64 rows, two warps of a CTA pair), padded columns, both
+# 16-bit formats and as many ranks as columns. Rows scale one set of scores
+# by -1.5 to 1.75, so each product rounds.
+@pytest.mark.parametrize(
+    "form, n, n_top, rows, ctas, dtype",
+    [
+        ("raw", 64, 8, 128, 2, torch.bfloat16),
+        ("raw", 17, 2, 64, 1, torch.float16),
+        ("stored", 24, 4, 128, 1, torch.bfloat16),
+        ("softmax", 32, 4, 128, 1, torch.float16),
+        ("softmax", 8, 2, 64, 1, torch.bfloat16),
+        ("sigmoid", 64, 4, 128, 2, torch.float16),
+        ("sigmoid", 256, 1, 128, 1, torch.bfloat16),
+        ("last", 17, 4, 128, 1, torch.bfloat16),
+        ("last", 64, 2, 64, 1, torch.bfloat16),
+        ("stored", 8, 8, 128, 1, torch.float16),
+        ("raw", 8, 8, 64, 1, torch.float16),
+    ],
+)
+def test_staged_topk_ranks_rounded_scores(
+    form: str, n: int, n_top: int, rows: int, ctas: int, dtype: torch.dtype
+) -> None:
+    _requires_sm100()
+    x = torch.zeros(512, 256, device=DEVICE, dtype=dtype)
+    w = torch.zeros(n, 256, device=DEVICE, dtype=dtype)
+    x[:, 0] = (torch.arange(512, device=DEVICE) % 14 - 6) / 4
+    cfg = helion.Config(
+        block_sizes=[rows, 64],
+        tcgen05_cta_group="two" if ctas == 2 else "auto",
+        tcgen05_cluster_m=ctas,
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    args = (x, w.T, form, n_top)
+    bound = _ranked_scores.bind(args)
+    code = bound.to_code(cfg)
+    assert "cutlass.Int32(-2147483648)" in code
+    assert "tcgen05_st_tki_" in code
+    launch = bound.compile_config(cfg)
+    gen = torch.Generator(device=DEVICE).manual_seed(n)
+    spread = torch.randn(n, generator=gen, device=DEVICE, dtype=torch.float32)
+    ties = (torch.arange(n, device=DEVICE) % 3 - 1.0) / 3
+    special = spread.clone()
+    special[0], special[n // 2], special[-1] = -torch.inf, torch.inf, 0.0
+    missing = spread.clone()
+    missing[n // 3] = torch.nan
+    for logits in (spread, ties, special, missing, torch.zeros_like(spread)):
+        w[:, 0] = logits.to(dtype)
+        expected = (x[:, :1].float() * w[:, 0].float()).to(dtype)
+        scores = expected.float()
+        if form == "sigmoid":
+            scores = scores.sigmoid()
+        elif form == "softmax":
+            scores = scores.softmax(-1).to(dtype)
+        best = scores.topk(n_top).values
+        if form == "sigmoid":
+            result = best / best.sum(-1, keepdim=True).clamp(min=1e-9) * 2.0
+        elif form == "last":
+            result = best.softmax(-1)
+        elif form == "softmax":
+            result = best.float() / (best.sum(-1, keepdim=True) + 1e-9)
+        else:
+            result = best
+        values, ids, stored = launch(*args)
+        exact = {"rtol": 0, "atol": 0} if form in ("raw", "stored") else {}
+        torch.testing.assert_close(values, result, equal_nan=True, **exact)
+        assert ((ids >= 0) & (ids < n)).all()
+        assert (ids.sort(-1).values.diff(dim=-1) > 0).all()
+        # The order of equal scores is not specified, their columns are.
+        torch.testing.assert_close(
+            scores.gather(1, ids), best, equal_nan=True, rtol=0, atol=0
+        )
+        if form == "stored":
+            torch.testing.assert_close(stored, expected, equal_nan=True, rtol=0, atol=0)
+
+
+def test_staged_topk_folds_integers() -> None:
+    _requires_sm100()
+    x = torch.zeros(512, 256, device=DEVICE, dtype=torch.bfloat16)
+    w = torch.zeros(64, 256, device=DEVICE, dtype=torch.bfloat16)
+    x[:, 0] = 1
+    # The INT32 sum of the two best scores has no FP32 value.
+    w[5, 0], w[40, 0] = 1, 16777216
+    best = torch.tensor([16777216, 1], device=DEVICE, dtype=torch.int32)
+    for op, fold in (("sum", 16777217), ("amax", 16777216), ("amin", 1)):
+        out = torch.empty((512, 2), device=DEVICE, dtype=torch.int32)
+        bound = staged_integer_topk._bind_isolated((x, w.T, out, op))
+        bound.compile_config(bound.config_spec.default_config())(x, w.T, out, op)
+        assert (out == best - fold).all(), op
+
+
+def test_staged_topk_masks_scores() -> None:
+    _requires_sm100()
+    gen = torch.Generator(device=DEVICE).manual_seed(0)
+    x = torch.randint(-2, 3, (512, 256), device=DEVICE, generator=gen).bfloat16()
+    w = torch.randint(-2, 3, (64, 256), device=DEVICE, generator=gen).bfloat16()
+    mask = torch.rand((512, 64), device=DEVICE, generator=gen) < 0.3
+    mask[:, :2] = True
+    values = torch.empty((512, 2), device=DEVICE)
+    columns = torch.empty((512, 2), device=DEVICE, dtype=torch.int64)
+    args = (x, w.T, mask, values, columns)
+    bound = staged_masked_topk._bind_isolated(args)
+    bound.compile_config(bound.config_spec.default_config())(*args)
+    scores = torch.where(mask, x.float() @ w.float().T, -torch.inf)
+    expected = scores.topk(2).values
+    torch.testing.assert_close(values, expected, rtol=0, atol=0)
+    torch.testing.assert_close(scores.gather(1, columns), expected, rtol=0, atol=0)

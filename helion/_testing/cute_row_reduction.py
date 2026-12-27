@@ -409,3 +409,43 @@ def bmm_xy_partials(
             s = v.sum(0)
             y[z.begin, i.id, j] = s.relu() if post == "relu" else s
     return out, x, y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def staged_integer_topk(
+    x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, op: hl.constexpr
+) -> None:
+    """The two best scores of each row as INT32, less a fold of the two."""
+    for rows in hl.tile(x.size(0)):
+        acc = hl.zeros([rows, w.size(1)], dtype=torch.float32)
+        for tk in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[rows, tk], w[tk, :])
+        best = torch.topk(acc.to(x.dtype), 2, -1).values.to(torch.int32)
+        if op == "sum":
+            fold = torch.sum(best, -1, keepdim=True, dtype=torch.int32)
+        elif op == "widened":
+            fold = torch.sum(best, -1, keepdim=True, dtype=torch.float32)
+        elif op == "amax":
+            fold = torch.amax(best, -1, keepdim=True)
+        else:
+            fold = torch.amin(best, -1, keepdim=True)
+        out[rows, :] = best - fold
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def staged_masked_topk(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    mask: torch.Tensor,
+    values: torch.Tensor,
+    columns: torch.Tensor,
+) -> None:
+    """The two best scores of each row where a BOOL mask is set."""
+    for rows in hl.tile(x.size(0)):
+        acc = hl.zeros([rows, w.size(1)], dtype=torch.float32)
+        for tk in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[rows, tk], w[tk, :])
+        scores = torch.where(mask[rows, :], acc, -torch.inf)
+        best, chosen = torch.topk(scores, 2, -1)
+        values[rows, :] = best
+        columns[rows, :] = chosen
