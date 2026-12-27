@@ -2035,9 +2035,8 @@ these labelled lines.
   where reference mode stores the new ones; `a.neg_()` and
   `a.clamp_max_(0.0)` do since they compile.
 - Since: on `main` when this entry was added.
-- Why deferred: what an in-place update means for a second name of the
-  tensor is a decision about the language: eager's aliasing, or the copy
-  that `c = e` makes and the rebinding that `+=` is lowered as today. The
+- Why deferred: a kernel means what eager mode does, where an update in
+  place reaches every name and view of the tensor. The
   tracer has no notion of two names of one tensor: a second name sees an
   update only where both names share a traced value. Eager's meaning needs
   alias sets that follow copies, loop and branch inputs and merges, in the
@@ -8337,45 +8336,110 @@ these labelled lines.
   `helion/language/_tracing_ops.py`, which makes two values one variable
   with `merge_variable_names`); measured on the Triton and CuTe backends
   at the default config: a loop or branch that rebinds a name of a tensor
-  whose value has a second holder.
+  whose value has a second holder, in a kernel whose device code updates
+  a tensor in place (`CompilerState.updates_in_place`): any, also in a
+  function that it calls. And, in any kernel, a `while` loop that rebinds a
+  name of a tensor and that has a read of another name that holds the same
+  tensor, itself or in a container (a tuple, a list or a dict). That goes by
+  the source of the loop: a read in an arm that the config rules out counts,
+  one of another item of the container, and an assignment in an arm, whose
+  other arm hands the old value on.
 - What is wrong: the merge behind a loop or branch makes the old and the
   new value of a name that the statement rebinds one variable, which the
-  statement writes. A second holder of the old value is that variable too
-  wherever nothing gave it one of its own, and reads the statement's
-  value afterwards: a helper's result or parameter, a tuple target, a copy
-  that is lowered to its operand's variable (`clone`). The sharing has
-  the other direction too: where the name that the statement rebinds
-  itself holds such a copy of a live value (`last = saved.clone()` ahead
-  of a loop that rebinds `last`), the operand `saved` is the statement's
-  variable and reads its value afterwards. A plain assignment
-  `c = e` ahead of the statement, in the place of the helper in the
-  kernel below, gives `c` a variable of its own and is right there on
-  both backends. With `def same(value): return value` outside the kernel
-  and `x` fp32 of m x n:
+  statement writes. A second holder of the old value that is read later
+  gets a variable of its own (`GraphInterpreter._shares_a_rebound_variable`),
+  but not in these kernels, as an update in place may have to reach it.
+  There it reads the statement's value. With `x` fp32 of m x n:
 
   ```python
   for tile in hl.tile(m):
+      other = x[tile, 1] * 2
+      other += 1
       e = x[tile, 0] + 0.0
-      c = same(e)  # or: (c,) = (e,)  or: c = e.clone()
-      for j in hl.grid(n):
+      c = e.detach()  # or: (c,) = (e,)
+      for j in hl.grid(n):  # or: if flag[0] > 0:
           e = e * 0
-      out[tile, 0] = c
+      out[tile, 0] = c + other
   ```
 
-  `out[:, 0]` is zero in 8 of 8 rows, where reference mode has `x[:, 0]`,
-  with each of the three spellings on both backends (generated code at
-  the default config, executed on the CPU, Triton in its interpreter and
-  CuTe thread by thread through scalar stand-ins for the DSL, on a random
-  8 x 6 input). The same 8 rows with `if flag[0] > 0: e = e * 0` in the
-  place of the loop where the branch is taken (the helper, the clone),
-  and with a `while` loop that runs (the helper). The other direction,
-  with `x` fp32 of 8 x 3 x 64 at `block_sizes=[4]`:
-  `saved = hl.zeros([rows], dtype=x.dtype)`, `last = saved.clone()`, a
-  `while` loop of three steps that binds `last` to
-  `x[rows, 1, :].amax(-1)`, then `out[rows] = saved`: `out` holds the
-  maximum in 8 of 8 rows where reference mode has zero, on Triton (its
-  CPU interpreter) and on CuTe (a B200), and so it does with `detach` in
-  the place of `clone`.
+  `out[:, 0]` lacks `x[:, 0]` in 8 of 8 rows, with the loop and with the
+  branch on both backends (a B200, on a random 8 x 6 input). With
+  `other = other + 1` in the place of the update it is right, and so are
+  `c = e.clone()` and `c = e` in either kernel.
+
+  A `while` loop that reads one tensor by two names does the same in every
+  kernel, if it rebinds one of them. With `x` fp32 of 64 elements:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      a = x[tile]
+      (b,) = (a,)  # or: b = a.float()
+      step = hl.full([], 0, dtype=torch.int32)
+      while step < 3:
+          b = b + a
+          step = step + 1
+      out[tile] = b
+  ```
+
+  `out` is `8 * x` on both backends (a B200), where eager mode has `4 * x`:
+  each pass adds the new `b`. With a `for` loop it is right, and so it is with
+  `b = a`, `a.clone()` or `a.detach()`, and if the `while` loop does not read
+  `a`. A loop starts from a copy of such a tensor (`WalkDeviceAST._start_apart`).
+  A `for` loop gets it ahead of the trace of its body. The body of a `while`
+  loop is traced with the tensors from ahead of the loop: it may ask `b is a`,
+  itself or in a function from outside the kernel, or update `b` in place,
+  which `a` has to see. Its copies are made behind the trace, when the graph
+  does not tell any more which name a statement read.
+
+  So does a loop that reads only `pair[1]` of `pair = (a, 2 * a)`, or of
+  `pair = {0: a, 1: 2 * a}`: with
+  `b = b + pair[1]` twice, `100 * a + b` is `505 * x`, in eager mode
+  `105 * x`.
+
+  In a kernel that updates a tensor in place, the values that a loop's body
+  leaves in one variable also join what its names held ahead of the loop.
+  With `x` fp32 of 64 elements:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      v, w, saved = x[tile], x[tile] * 2, x[tile] * 3
+      other = x[tile] + 0.0
+      other += 1
+      for _ in range(2):
+          total = v + w + saved
+          v, w = total, total.clone()
+          saved = w.detach()
+      out[tile] = v + w + saved + other
+  ```
+
+  `out` is `82 * x + 1` on both backends (a B200), where eager mode has
+  `55 * x + 1`: the first pass reads one value for the three names. With
+  `saved = w` the clone gets a variable of its own (`_results_apart`). Here
+  a view of the clone is a result as well, and an update of either has to
+  reach the other, so the two have to be told from `total` together.
+
+  And an update in place can miss a name that eager mode updates. With `x`
+  fp32 of 64 elements:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      v, w = x[tile] * 2, x[tile] * 3
+      for _i in range(2):
+          if flag[0] > 0:
+              t = x[tile] + 1
+              v, w = t, t.detach()
+          else:
+              s = x[tile] + 2
+              v, w = s, s.detach()
+      for _j in range(3):
+          v += 1
+      out[tile] = 100 * v + w
+  ```
+
+  With `flag[0] = 1`, CuTe has `100 * (x + 4) + (x + 1)` in 64 of 64 rows (a
+  B200), where eager mode has `101 * (x + 4)`: an arm gives `w` a variable of
+  its own, which the second loop does not change. On Triton `v` and `w` are
+  one variable there, and the result is right.
 
   The copy that `c = e` makes is wrong where the statement updates the
   tensor in place: in eager mode `c` is a second name of that one tensor
@@ -8394,35 +8458,21 @@ these labelled lines.
   ```
 
   `out[:, 2]` differs from reference mode in 8 of 8 rows where the branch
-  is taken, on both backends (generated code at the default config,
-  executed on the CPU as above, on a random 8 x 6 input), and `out[:, 1]`
+  is taken, on both backends (the same device and input), and `out[:, 1]`
   is right; with `e = e + 1.0` in the place of the update both columns
-  are right. A fix takes the decision under "Why deferred" and then knows
-  which names hold one tensor, through copies, views, the merges of loops
-  and branches and every call.
+  are right.
 - Since: on `main` when this entry was added.
-- Why deferred: the statement has to take a copy of the value for the
-  name it rebinds wherever the value has another holder that is read
-  again. That was built, as one change with a rule for a tile's index
-  (`tile-index-written-by-a-loop-or-branch`), and that change has not
-  landed: the index rule turned results wrong that are right today, in
-  four builds. Without that rule the change has not been measured, and it
-  is no local correction: it gives a variable to copies that are names
-  today, so it alters the generated code of kernels that are right today
-  (23 of 2472 generated programs that are right on every path took a
-  copy, with the same results). Where an update in place may reach the
-  value, the statement has to be left as it is: in eager mode a second
-  name of a tensor sees an update in place of it. Whether a kernel means
-  that aliasing or the copy of the value that an assignment `c = e`
-  makes today is a decision about the language; that decision is the
-  user's and has not been taken. And a
-  copy where nothing is updated in place is not safe as it stands
-  either: in a `while` loop whose body hands one name of a value what
-  another name of it holds (`e, c = c, new`), that copy turned 152 of
-  3808 results wrong that are right today (a generated family of 816
-  programs), so such loops have to be told apart as well. Judging the
-  change takes the test lanes and the code censuses of its own.
-- Pinned by: none.
+- Why deferred: a kernel means what eager mode does, where an update in
+  place reaches every name and view of the tensor. The compiler has to know
+  which names hold one tensor for that, through copies, views, the merges
+  of loops and branches and every call, for a function outside the kernel
+  also from its source. That is a change of its own. Until then the
+  statement is left as it is wherever an update in place may reach the
+  value. The `while` loop takes another way to trace its body: one that
+  records which name each statement reads, where the tracer goes by the
+  tensor, and that answers `b is a` as eager mode does.
+- Pinned by: `test/test_control_flow.py::TestControlFlowJoins::test_an_update_in_place_leaves_shared_variables_alone`
+  (a kernel that updates in place keeps one variable).
 
 ## tile-index-written-by-a-loop-or-branch
 
@@ -8467,8 +8517,9 @@ these labelled lines.
 
   Every store of the tile lands in row 0: 7 of 8 rows of `out[:, 0]`
   differ from reference mode, with either spelling, on both backends
-  (generated code at the default config, executed on the CPU as in the
-  entry above, on a random 8 x 6 input), and the same 7 rows with
+  (generated code at the default config, executed on the CPU, Triton in
+  its interpreter and CuTe thread by thread through scalar stand-ins for
+  the DSL, on a random 8 x 6 input), and the same 7 rows with
   `if flag[0] > 0: index = index * 0` where the branch is taken.
 
   A second name of the index is on the same variable. With
