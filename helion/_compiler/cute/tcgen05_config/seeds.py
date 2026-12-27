@@ -32,6 +32,7 @@ from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import merged_pair_tile_wave_cost
@@ -176,6 +177,7 @@ from . import surface
 from .knobs import long_n_sweep_l2_grouping
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ....autotuner.config_fragment import BlockSizeFragment
@@ -6017,6 +6019,59 @@ def odd_row_tall_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
+def one_cta_cluster_split_tiles(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    num_sms: int,
+    capability: tuple[int, int] | None,
+    choices: Sequence[int],
+    tma_store: bool,
+) -> Iterator[tuple[int, int, int, int]]:
+    """Whole-tile geometries and their widest resident cluster split."""
+    candidate_bns: list[int] = [64, 128]
+    if n % 64 != 0:
+        narrow_bn = next((width for width in (32, 16, 8) if n % width == 0), None)
+        if narrow_bn is None:
+            return
+        candidate_bns = [narrow_bn]
+    bk = 64
+    for bm in ONE_CTA_ALIGNED_N_BLOCK_MS:
+        for bn in candidate_bns:
+            if m % bm or n % bn:
+                continue
+            tiles = (m // bm) * (n // bn)
+            if 2 * tiles > num_sms:
+                continue
+            splits = next(
+                (
+                    split
+                    for split in (16, 8, 4, 2)
+                    if split in choices
+                    and (
+                        (
+                            tma_store
+                            and tcgen05_one_cta_cluster_split_k_subtile(
+                                bm=bm, bn=bn, splits=split
+                            )
+                            is not None
+                        )
+                        or tcgen05_one_cta_cluster_split_k_thread_owned(
+                            bm=bm, bn=bn, splits=split
+                        )
+                    )
+                    and k % (split * bk) == 0
+                    and k // (split * bk)
+                    >= TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES
+                    and tiles <= resident_clusters(capability, num_sms, split)
+                ),
+                None,
+            )
+            if splits is not None:
+                yield bm, bn, bk, splits
+
+
 def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """One-CTA K-split cluster seeds (``tcgen05_split_k_cluster``) for a
     plain 16-bit GEMM of few output tiles and a long K loop: the S CTAs of a
@@ -6038,6 +6093,7 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
     fragments = facts._matmul_block_fragments(state)
     pid = facts._preferred_persistent_pid_type(state)
     pipeline_facts = state.pipeline_smem_facts
+    choices = surface.split_k_search_choices(state)
     if (
         not state.search_enabled
         or state.device_sm_count <= 0
@@ -6057,94 +6113,64 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
         or not state.matmul_inputs_tma_provable
         or state.split_k_reduction == "none"
         or state.matmul_radix_store is not None
-        or not surface.split_k_search_choices(state)
+        or not choices
     ):
         return []
     m, n, k = cast("tuple[int, int, int]", extents)
-    bk = 64
     capability = state.config_spec.target_device_capability
-    candidate_bns: list[int] = [64, 128]
-    if n % 64 != 0:
-        narrow_bn = next((width for width in (32, 16, 8) if n % width == 0), None)
-        if narrow_bn is not None:
-            candidate_bns.insert(0, narrow_bn)
     seeds: list[Config] = []
-    for bm in (64, 128):
-        for bn in candidate_bns:
-            if not _tile_in_fragments(fragments, (bm, bn, bk)) or m % bm or n % bn:
-                continue
-            tiles = (m // bm) * (n // bn)
-            if 2 * tiles > state.device_sm_count:
-                continue
-            splits = next(
-                (
-                    split
-                    for split in (16, 8, 4, 2)
-                    if (
-                        (
-                            state.matmul_operands_tma_provable
-                            and tcgen05_one_cta_cluster_split_k_subtile(
-                                bm=bm, bn=bn, splits=split
-                            )
-                            is not None
-                        )
-                        or tcgen05_one_cta_cluster_split_k_thread_owned(
-                            bm=bm, bn=bn, splits=split
-                        )
-                    )
-                    and k % (split * bk) == 0
-                    and k // (split * bk)
-                    >= TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K_TILES
-                    and tiles
-                    <= resident_clusters(capability, state.device_sm_count, split)
-                ),
-                None,
-            )
-            if splits is None:
-                continue
-            thread_owned = tcgen05_one_cta_cluster_split_k_thread_owned(
-                bm=bm, bn=bn, splits=splits
-            )
-            subtile = (
-                None
-                if thread_owned
-                else tcgen05_one_cta_cluster_split_k_subtile(
-                    bm=bm, bn=bn, splits=splits
-                )
-            )
-            blocks = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
-            assert blocks is not None
-            config = Config(
-                block_sizes=blocks,
-                pid_type=pid,
-                tcgen05_cluster_m=1,
-                tcgen05_cluster_n=1,
-                tcgen05_split_k=splits,
-                tcgen05_split_k_cluster=True,
-                tcgen05_ab_stages=2,
-                tcgen05_acc_stages=2,
-                tcgen05_c_stages=2,
-            )
-            stages = min(
-                smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1),
-                k // (splits * bk),
-            )
-            while stages >= 2 and not smem._config_arena_fits(
-                state,
-                config.config,
-                bm=bm,
-                bn=bn,
-                bk=bk,
-                cluster_m=1,
-                ab_stages=stages,
-                c_stages=0 if thread_owned else 2,
-                epi_subtile_n=None if subtile is None else subtile[1],
-            ):
-                stages -= 1
-            if stages < 2:
-                continue
-            config.config["tcgen05_ab_stages"] = stages
-            seeds.append(config)
+    for bm, bn, bk, splits in one_cta_cluster_split_tiles(
+        m,
+        n,
+        k,
+        num_sms=state.device_sm_count,
+        capability=capability,
+        choices=choices,
+        tma_store=state.matmul_operands_tma_provable,
+    ):
+        if not _tile_in_fragments(fragments, (bm, bn, bk)):
+            continue
+        thread_owned = tcgen05_one_cta_cluster_split_k_thread_owned(
+            bm=bm, bn=bn, splits=splits
+        )
+        subtile = (
+            None
+            if thread_owned
+            else tcgen05_one_cta_cluster_split_k_subtile(bm=bm, bn=bn, splits=splits)
+        )
+        blocks = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        assert blocks is not None
+        config = Config(
+            block_sizes=blocks,
+            pid_type=pid,
+            tcgen05_cluster_m=1,
+            tcgen05_cluster_n=1,
+            tcgen05_split_k=splits,
+            tcgen05_split_k_cluster=True,
+            tcgen05_ab_stages=2,
+            tcgen05_acc_stages=2,
+            tcgen05_c_stages=2,
+        )
+        stages = min(
+            smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1),
+            k // (splits * bk),
+        )
+        while stages >= 2 and not smem._config_arena_fits(
+            state,
+            config.config,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=1,
+            ab_stages=stages,
+            c_stages=0 if thread_owned else 2,
+            epi_subtile_n=None if subtile is None else subtile[1],
+        ):
+            stages -= 1
+        if stages < 2:
+            continue
+        config.config["tcgen05_ab_stages"] = stages
+        seeds.append(config)
     return seeds
 
 

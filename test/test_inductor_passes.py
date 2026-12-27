@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import importlib.metadata
+import operator
 import os
 import pathlib
 import re
@@ -36,14 +36,13 @@ from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_passes import pad_mm
 from torch._inductor.fx_passes import post_grad as inductor_post_grad
 from torch._inductor.graph import GraphLowering
-from torch._inductor.lowering import lowerings
-from torch._inductor.lowering import make_pointwise
+from torch._inductor.pattern_matcher import compute_mutation_region_ids
 from torch._inductor.scheduler import Scheduler
 from torch._inductor.utils import fresh_cache
 from torch._inductor.virtualized import V
-from torch._inductor.virtualized import ops as inductor_ops
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic
 import torch.nn.functional as F
@@ -62,14 +61,15 @@ from helion._testing import cpu_render_target
 from helion._testing import default_cute_mma_support
 from helion._testing import in_ref_eager_mode
 from helion._testing import patch_cute_mma_support
-from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import fake_cuda
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import restored_triton_libdevice
@@ -105,6 +105,8 @@ from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
 from helion.inductor.fx_passes.post_grad import HelionPostGradPrePass
+from helion.inductor.fx_passes.post_grad import remove_matmul_padding
+from helion.inductor.fx_passes.post_grad import reuse_matmul_padding
 from helion.inductor.lowering import register_lowerings
 from helion.inductor.lowering.cat import CAT
 from helion.inductor.lowering.division_modes import DIV_MODES
@@ -114,10 +116,6 @@ from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
 from helion.inductor.lowering.max_pool_gradient import pool_of
 from helion.inductor.lowering.max_pool_gradient import positive_zero
 from helion.inductor.lowering.max_pool_gradient import window_count
-from helion.inductor.lowering.mm import _computed_in_kernel
-from helion.inductor.lowering.mm import _read_past
-from helion.inductor.lowering.mm import _slices_keep
-from helion.inductor.lowering.mm import _zero_pad_source
 from helion.inductor.lowering.padded_softmax import ONLINE
 from helion.inductor.lowering.reduction_order import REDUCTIONS
 from helion.inductor.lowering.reduction_order import memory_order_permutation
@@ -1623,6 +1621,21 @@ class TestCatReductions(TestCase):
                 node.args = ()
         self.assertFalse(split_cat_reductions(gm.graph, devices=("cpu",)))
 
+    def test_copied_slice(self):
+        # copy_ reads the slice, which then is the part itself.
+        def fn(a, b, out):
+            x = torch.cat([a, b], -1)
+            out.copy_(x[:, :32])
+            return x.sum(-1)
+
+        a, b = torch.randn(4, 32), torch.randn(4, 8)
+        gm = make_fx(fn, tracing_mode="fake")(a, b, a.clone())
+        self.assertTrue(split_cat_reductions(gm.graph, devices=("cpu",)))
+        gm.recompile()
+        out = torch.zeros_like(a)
+        torch.testing.assert_close(gm(a, b, out), torch.cat([a, b], -1).sum(-1))
+        torch.testing.assert_close(out, a)
+
     def test_unsplit(self):
         # A use that is neither pointwise nor a reduction over the dim, a value
         # of the region that is an output, a slice inside a part, a slice that
@@ -2282,6 +2295,34 @@ class TestIndependentMatmul(TestCase):
         for source in helion_sources(transposed, x, w, v, b, c):
             self.assertEqual(source.count("torch.addmm("), 1)
 
+    def test_integer_stores_beside_a_product(self):
+        # Tensor cores cannot divide integers or shift them by a tensor. One
+        # kernel of both results would have no config that compiles.
+        def fn(op, a, w, x, s):
+            return op(x, s), a @ w.T + x.float()
+
+        def where(x, s):
+            return torch.where(x > s, x, s)
+
+        a = cuda_tensor(127, 512, dtype=torch.bfloat16)
+        w = cuda_tensor(384, 512, dtype=a.dtype)
+        for dtype, op, kernels in (
+            (torch.int32, operator.lshift, 2),
+            (torch.int32, lambda x, s: x << 3, 1),
+            (torch.int32, lambda x, s: x // 7, 2),
+            (torch.int32, lambda x, s: torch.fmod(x, 7), 1),
+            (torch.int32, torch.fmod, 2),
+            (torch.int32, torch.maximum, 2),
+            (torch.int8, torch.maximum, 1),
+            (torch.int32, lambda x, s: torch.maximum(x > 0, s > 0), 1),
+            (torch.int32, where, 2),
+            (torch.bfloat16, where, 1),
+        ):
+            with self.subTest(dtype=dtype, op=op, kernels=kernels):
+                x, s = [cuda_tensor(127, 384, dtype=dtype) for _ in range(2)]
+                sources = helion_sources(functools.partial(fn, op), a, w, x, s)
+                self.assertEqual(len(sources), kernels)
+
     def test_independent_stores_without_a_persistent_grid(self):
         def separate(a, g, u):
             return a @ g.t(), a @ u.t()
@@ -2520,6 +2561,32 @@ class TestIndependentMatmul(TestCase):
         sources = helion_sources(pair, a, w.transpose(1, 2), shape_padding=False)
         self.assertEqual([s.count("torch.addmm(") for s in sources], [1, 1])
         self.assertIn(".expand(", sources[0])
+
+    def test_scalar_ops_beside_a_product(self):
+        # The register epilogue takes the sign of a fragment and selects by the
+        # elements of one. One kernel of both results would not compile.
+        def fn(op, a, w, x, s):
+            return op(x, s), a @ w.T + x
+
+        a, w, x, s = (
+            cuda_tensor(shape, dtype=torch.bfloat16)
+            for shape in ((127, 512), (384, 512), (127, 384), ())
+        )
+        for op, kernels in (
+            (lambda x, s: x + torch.sign(s), 2),
+            (lambda x, s: x + torch.pow(s, 1.7), 2),
+            (lambda x, s: x + torch.pow(3.0, s), 2),
+            (lambda x, s: x + torch.atan2(s, s + 1), 2),
+            (lambda x, s: x + torch.copysign(s, s - 1), 2),
+            (lambda x, s: torch.pow(s, x), 1),
+            (lambda x, s: torch.where(s > 0, x, -x), 2),
+            (lambda x, s: x + torch.sign(x * s), 1),
+            (lambda x, s: torch.where(x > s, x, s), 1),
+            (operator.mul, 1),
+        ):
+            with self.subTest(op=op, kernels=kernels):
+                sources = helion_sources(functools.partial(fn, op), a, w, x, s)
+                self.assertEqual(len(sources), kernels)
 
     def test_independent_products_share_left(self):
         def fn(a, b, c, w):
@@ -2805,7 +2872,7 @@ class TestTransposeMatmul(TestCase):
         a = ir.TensorBox.create(
             ir.InputBuffer(name="a", layout=self.layout([128, 1024], [1024, 1]))
         )
-        gb300 = SimpleNamespace(major=10, multi_processor_count=152)
+        gb300 = SimpleNamespace(major=10, multi_processor_count=152, cc=103)
         with (
             V.set_graph_handler(graph),
             config.patch(cuda_backend="helion"),
@@ -2880,348 +2947,605 @@ class TestTransposeMatmul(TestCase):
             self.assertEqual(self.transposes(graph, c), transposes, offset)
 
 
-def native_mm(mat1: ir.TensorBox, mat2: ir.TensorBox) -> ir.TensorBox:
-    """aten.mm lowered on the CPU as Inductor's native matmul lowers it for
-    the dot of a GPU kernel (kernel/mm.py's tuned_mm): each operand read
-    where it is computed, not stored first as Inductor's CPU mm stores it, and
-    rounded to its dtype, ops.to_dtype(x, dtype, use_compute_types=False); a
-    sum over K of their products in place of the dot. (Back to the compute
-    type after the rounding, which the CPU backend drops where a product
-    rather than a cast reads it.)"""
+@skipUnlessBackends(["cute"])
+class TestRemoveMatmulPadding(TestCase):
+    @staticmethod
+    def tensor(*shape, mode=FAKE_MODE):
+        return cuda_tensor(*shape, dtype=torch.bfloat16, mode=mode)
 
-    def rounded(x: ir.TensorBox) -> ir.TensorBox:
-        dtype = x.get_dtype()
-        return make_pointwise(
-            lambda value: inductor_ops.to_dtype(
-                inductor_ops.to_dtype(value, dtype, use_compute_types=False), dtype
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_inductor_padding(self):
+        # Run pad_mm as on a device where it measured a win. Only the
+        # unaligned N-major right operand below needs the padded rows.
+        t = self.tensor
+        a, b = t(125, 128), t(121, 128).t()
+        with (
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
+        ):
+            for fn, args in (
+                (torch.mm, (a, b)),
+                (torch.addmm, (t(125, 121), a, b)),
+                (torch.addmm, (t(121), a, b)),
+            ):
+                with self.subTest(fn=fn, shape=args[0].shape):
+                    (dot,) = helion_sources(fn, *args)
+                    self.assertRegex(dot, r"hl\.tile\(\[(125, 121|121, 125)\]\)")
+                    self.assertNotIn("hl.load(", dot)
+
+            # out= copies the product into a matrix of the caller.
+            (dot,) = helion_sources(
+                lambda out, a, b: torch.mm(a, b, out=out), t(125, 121), a, b
             )
-        )(x)
+            self.assertNotIn("hl.load(", dot)
 
-    products = lowerings[aten.mul](
-        lowerings[aten.unsqueeze](rounded(mat1), -1),
-        lowerings[aten.unsqueeze](rounded(mat2), 0),
-    )
-    return lowerings[aten.sum](products, [1])
+            # All three dimensions were padded. Each batch still has
+            # 128-element row strides after trimming K to 125.
+            x = aten.slice.Tensor(t(3, 127, 128), 2, 0, 125)
+            y = aten.slice.Tensor(t(3, 91, 128), 2, 0, 125)
+            (dot,) = helion_sources(torch.bmm, x, y.mT)
+            self.assertRegex(dot, r"hl\.tile\(\[3, (127, 91|91, 127)\]\)")
+            self.assertIn("for tile_r in hl.tile(125):", dot)
 
+            *copies, dot = helion_sources(torch.mm, a, t(128, 121))
+            self.assertTrue(copies)
+            self.assertIn("hl.tile([128, 128])", dot)
 
-# The TPU job's compiles make no pad decisions, with HelionChoices installed or not
-skip_on_tpu = skipIfPallasTpu("Helion's mm lowering makes no pad decisions (#4746)")
+            # Removing the padded multiply can keep its 128-element row
+            # pitch, unless Inductor requires the original eager strides.
+            for strict, pitch in ((False, 128), (True, 121)):
+                code = helion_output_code(torch.mm, a, b, strict_output_strides=strict)
+                self.assertIn(f"empty_strided_cuda((125, 121), ({pitch}, 1)", code)
 
+            # A returned transpose is a view. The underlying dot must
+            # keep the aligned rows before GraphLowering sees that view.
+            with patch.object(HelionChoices, "transpose_matmul", return_value=True):
+                code = helion_output_code(torch.mm, a, b, strict_output_strides=False)
+                self.assertIn("empty_strided_cuda((121, 125), (1, 128)", code)
+                self.assertEqual(code.count("@helion.kernel"), 1)
 
-class TestZeroPadLowering(TestCase):
-    @skip_on_tpu
-    def test_dynamic_pad(self):
-        # A stock compile of an mm over a zero pad reads none of the pad's FX nodes
-        # (HelionChoices.may_rewrite()); where the plan may use it, a pad of a dynamic N
-        # or M is no pad (_zero_pad_source() None), not a failed compile.
-        sources = []
+            # AOTAutograd replays this view on the returned matrix. It
+            # must still be possible to flatten without copying.
+            def aliases(a, b):
+                y = a @ b
+                return y, y.view(-1)
 
-        def read(mat, operand):
-            sources.append(_zero_pad_source(mat, operand))
-            return sources[-1]
+            code = helion_output_code(aliases, a, b, strict_output_strides=False)
+            self.assertIn("empty_strided_cuda((125, 121), (121, 1)", code)
 
-        for tcgen05, fn, a_size, b_size in (
-            (False, lambda a, b: a @ F.pad(b, (0, 7)), (8, 16), (16, 9)),
-            (True, lambda a, b: a @ F.pad(b, (0, 7)), (8, 16), (16, 9)),
-            (True, lambda a, b: F.pad(a, (0, 0, 0, 7)) @ b, (9, 16), (16, 8)),
-        ):
-            sources.clear()
-            a, b = torch.randn(a_size), torch.randn(b_size)
-            torch._dynamo.reset()
-            with (
-                fresh_cache(),
-                # (HelionChoices itself: where another plugin registers its own
-                # choices, V.choices composes them and hides HelionChoices')
-                V.set_choices_handler(HelionChoices()),
-                patch.object(HelionChoices, "may_rewrite", return_value=True)
-                if tcgen05
-                else contextlib.nullcontext(),
-                patch("helion.inductor.lowering.mm._zero_pad_source", read),
-            ):
-                result = torch.compile(fn, dynamic=True)(a, b)
-            torch.testing.assert_close(result, fn(a, b))
-            self.assertEqual(sources, [None, None] if tcgen05 else [])
+            def flat_reader(a, b):
+                y = a @ b
+                return y, y.view(-1).relu()
 
-    def test_read_past_slice(self):
-        # Which readers of a slice of the padded product can read past it, into the pad
-        # (_read_past()): the caller of a returned slice or view of it, an as_strided
-        # (also through split's or unsafe_split's views) and a custom op; not ops that
-        # write a new tensor.
-        def product(a, b):
-            return aten.slice.Tensor(torch.mm(a, F.pad(b, (0, 7))), 1, 0, 1001)
+            code = helion_output_code(flat_reader, a, b, strict_output_strides=False)
+            self.assertIn("empty_strided_cuda((125, 121), (121, 1)", code)
+            self.assertEqual(code.count("@helion.kernel"), 1)
 
-        def unsafe_split(x):
-            return aten.unsafe_split(x, 500, 1)[0]
-
-        a, b = torch.randn(64, 128), torch.randn(128, 1001)
-        strided = ((64, 1008), (1008, 1))
-        for fn, read_past in (
-            (lambda a, b: product(a, b).relu(), False),
-            (lambda a, b: product(a, b).t().unsqueeze(0).relu(), False),
-            (lambda a, b: product(a, b).add_(1).relu(), False),
-            (product, True),
-            (lambda a, b: product(a, b).t().unsqueeze(0), True),
-            (lambda a, b: product(a, b).add_(1), True),
-            (lambda a, b: product(a, b).as_strided(*strided).relu(), True),
-            (
-                lambda a, b: product(a, b).t().as_strided((1008, 64), (1, 1008)).relu(),
-                True,
-            ),
-            (
-                lambda a, b: product(a, b).split(500, 1)[0].as_strided(*strided).relu(),
-                True,
-            ),
-            (lambda a, b: unsafe_split(product(a, b)).relu(), False),
-            (
-                lambda a, b: unsafe_split(product(a, b)).as_strided(*strided).relu(),
-                True,
-            ),
-            (lambda a, b: strided_copy(product(a, b), [64, 1008], [1008, 1]), True),
-        ):
-            gm = make_fx(fn, tracing_mode="fake")(a, b)
-            (node,) = gm.graph.find_nodes(op="call_function", target=aten.slice.Tensor)
-            self.assertTrue(_slices_keep(node, 1, 1001, 1008))
-            self.assertEqual(_read_past(node), read_past)
-
-    @contextlib.contextmanager
-    def tcgen05_path(
-        self, *, native: bool = False
-    ) -> Iterator[list[tuple[bool, bool]]]:
-        # Compiles on the CPU as on the tcgen05 path, for operands whose rows TMA loads
-        # and a product kept as written; with native, through a stand-in of the GPU's
-        # native matmul (native_mm()). Yields (exact, answer) of each
-        # pad_matmul_output() call.
-        decisions = []
-        decide = HelionChoices.pad_matmul_output
-
-        def spy(choices, *args, exact):
-            decisions.append((exact, decide(choices, *args, exact=exact)))
-            return decisions[-1][1]
-
-        torch._dynamo.reset()
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_layout_of_two_required_k_pads(self):
+        t = self.tensor
         with (
-            fresh_cache(),
-            V.set_choices_handler(HelionChoices()),  # as in test_dynamic_pad
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
+        ):
+            # Only a row of N values starts at a sector boundary for
+            # padded K=40. At K=48 keep the contiguous copy of w.
+            for m, n, k, shape in (
+                (4736, 1056, 35, (40, 1056)),
+                (4736, 1056, 43, (1056, 48)),
+                (192, 1056, 35, (1056, 40)),  # few reads of B
+                (8192, 160, 1009, (160, 1016)),  # K-major pair width
+                (8192, 288, 1009, (288, 1016)),
+                (4736, 1056, 1030, (1056, 1032)),  # pitch padding
+                (4735, 1056, 35, (1056, 40)),  # M also padded
+            ):
+                with self.subTest(m=m, n=n, k=k):
+                    code = helion_output_code(torch.mm, t(m, k), t(n, k).mT)
+                    self.assertIn(f"empty_strided_cuda({shape}", code)
+                    if shape == (40, 1056):
+                        self.assertIn("empty_strided_cuda((40, 1056), (1056, 1)", code)
+                        self.assertEqual(code.count("@helion.kernel"), 3)
+
+            def shared(x, w):
+                return x @ w.mT, F.pad(w, (0, 5)).float().sum()
+
+            code = helion_output_code(shared, t(4736, 35), t(1056, 35))
+            self.assertIn("empty_strided_cuda((1056, 40)", code)
+            self.assertNotIn("empty_strided_cuda((40, 1056)", code)
+
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_only_pad_k_contiguous_rows(self):
+        t = self.tensor
+        with (
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
+        ):
+            # Both inputs need aligned rows. Keep the original matrix
+            # addend, with one rounding after the FP32 accumulation.
+            left, right, dot = helion_sources(
+                torch.addmm, t(127, 251), t(127, 509), t(251, 509).mT
+            )
+            self.assertIn("hl.tile([127, 512])", left)
+            self.assertIn("hl.tile([251, 512])", right)
+            self.assertIn("hl.tile([127, 251])", dot)
+            self.assertIn("in2[tile_y, tile_x]", dot)
+            self.assertNotIn("hl.load(", dot)
+            self.assertNotIn("torch.where(", dot)
+
+            def total(a, b):
+                return (a @ b).sum(-1)
+
+            copy, dot, fold = helion_sources(
+                total, t(4096, 509), t(509, 1024), autotune_effort="full"
+            )
+            self.assertIn("hl.tile(509)", dot)
+
+            def maximum(a, b):
+                y = torch.bmm(a, b).float()
+                return y, y.amax(-1)
+
+            # B is already aligned. Its K pad would be a second copy.
+            copy, dot, fold = helion_sources(maximum, t(8, 1024, 125), t(8, 125, 1024))
+            self.assertIn("hl.load(", copy)
+            self.assertIn("hl.tile(125)", dot)
+            self.assertIn("torch.amax(", fold)
+
+    @config.patch(shape_padding=True, force_shape_pad=True, inplace_padding=True)
+    def test_inplace_pad_matrix_view(self):
+        def fn(x, w, d):
+            return (x @ w.mT).relu() @ d.mT
+
+        t = self.tensor
+        d = t(128, 1081)
+        with (
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
+        ):
+            # Inductor allocates and fills the seven extra columns, including
+            # those in the last row, before the second product reads them.
+            code = helion_output_code(fn, t(80, 128), t(1081, 128), d)
+            # Inductor may use as_strided or reinterpret_tensor for this view.
+            self.assertRegex(
+                code,
+                r"empty_strided_cuda\(\(80, 1088\), \(1088, 1\).*"
+                r"\(80, 1081\), \(1088, 1\)",
+            )
+            kernels = SOURCE_RE.findall(code)
+            fill = next(kernel for kernel in kernels if "hl.tile([80, 7])" in kernel)
+            self.assertIn("out0[tile_y, tile_x]", fill)
+            self.assertRegex(
+                code, r"reinterpret_tensor\(buf\d+, \(80, 7\), \(1088, 1\), 1081\)"
+            )
+            dot = kernels[-1]
+            self.assertIn("hl.tile(1088)", dot)
+            self.assertIn("in0[tile_y, tile_r]", dot)
+            self.assertRegex(
+                code, r"reinterpret_tensor\(buf\d+, \(80, 1088\), \(1088, 1\)"
+            )
+
+            # The same pitch on an input promises no trailing storage.
+            # The last row ends exactly at the end of this allocation.
+            x = t(79 * 1088 + 1081).as_strided((80, 1081), (1088, 1))
+            code = helion_output_code(torch.mm, x, d.mT)
+            # Keep K=1081 and only copy the right operand. The existing
+            # pitch of x is enough when its logical K is unchanged.
+            self.assertIn("for tile_r in hl.tile(1081):", code)
+            self.assertIn("empty_strided_cuda((128, 1088), (1088, 1)", code)
+            self.assertNotIn("empty_strided_cuda((80, 1088), (1088, 1)", code)
+            self.assertNotIn("reinterpret_tensor(arg0_1, (80, 1088)", code)
+
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_reuse_padded_operand(self):
+        def fn(x, g, u):
+            return (x @ g.mT).relu() * (x @ u.mT)
+
+        t = self.tensor
+        with (
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
+        ):
+            sources = helion_sources(fn, t(256, 509), t(768, 509), t(768, 509))
+        (dot,) = [source for source in sources if "torch.addmm(" in source]
+        self.assertEqual(dot.count("for tile_r in hl.tile(512)"), 1)
+        self.assertEqual(dot.count("torch.addmm("), 2)
+        self.assertNotIn("out1[", "".join(sources))
+
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_reuse_instead_of_trimming_k(self):
+        def shared_left(x, g, u):
+            return (x @ g).relu() * (x @ u)
+
+        def shared_right(x, g, u):
+            wt = x.mT
+            return (g @ wt).relu() * (u @ wt)
+
+        t = self.tensor
+        with (
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
+        ):
+            for fn, args in (
+                (shared_left, (t(256, 509), t(509, 768), t(509, 768))),
+                (shared_right, (t(768, 509), t(256, 509), t(256, 509))),
+            ):
+                with self.subTest(fn=fn.__name__):
+                    sources = helion_sources(fn, *args, autotune_effort="full")
+                    code = "".join(sources)
+                    self.assertNotIn("out1[", code)
+                    self.assertEqual(code.count("for tile_r in hl.tile("), 1)
+                    self.assertEqual(code.count("torch.addmm("), 2)
+
+    def test_price_whole_matmul_tiles(self):
+        def rows(x, w):
+            y = F.pad(x, (0, 0, 0, 1)) @ w
+            return aten.slice.Tensor(y, 0, 0, -1).sum(0)
+
+        def shared(x, w, dy):
+            dx = F.pad(dy.sin().mT, (0, 1)) @ F.pad(x, (0, 0, 0, 1))
+            return rows(x, w), dx
+
+        t = self.tensor
+        # The same row copy costs a launch in isolation, but is needed
+        # on K by the other product. A long K pays even for a new copy.
+        x, w, dy = t(127, 768), t(1024, 768).mT, t(127, 512)
+        self.check_padding(rows, x, w, removed=True)
+        self.check_padding(shared, x, w, dy)
+
+        def transposed(x, w, dy, extra_reader):
+            view = x.permute(1, 0)
+            dx = F.pad(view, (0, 1)) @ F.pad(dy.sin(), (0, 0, 0, 1))
+            if extra_reader:
+                reader = view if extra_reader == "same" else x.permute(1, 0)
+                return rows(x, w), dx, reader.cos()
+            other = F.pad(view, (0, 1)) @ F.pad(dy.cos(), (0, 0, 0, 1))
+            return rows(x, w), dx, other
+
+        def leading(x, w, dy):
+            dx = F.pad(dy.sin(), (0, 1)) @ F.pad(x.permute(1, 0), (1, 0))
+            return rows(x, w), dx
+
+        with config.patch(loop_ordering_after_fusion=True):
+            self.check_padding(transposed, x, w, dy, None)
+            for use in ("same", "separate"):
+                self.check_padding(transposed, x, w, dy, use, removed=True, remaining=2)
+            self.check_padding(leading, x, w, t(512, 767), removed=True, remaining=2)
+        with config.patch(loop_ordering_after_fusion=False):
+            self.check_padding(transposed, x, w, dy, None, removed=True, remaining=4)
+
+        def returned(x, w, dy):
+            copy = F.pad(x, (0, 0, 0, 1))
+            return rows(x, w), F.pad(dy.sin().mT, (0, 1)) @ copy, copy
+
+        self.check_padding(returned, x, w, dy, removed=True, remaining=2)
+
+        def cropped(x, w):
+            y = F.pad(x, (0, 0, 0, 1)) @ w
+            return aten.slice.Tensor(y, 0, 0, -1).relu()
+
+        self.check_padding(cropped, t(127, 1152), t(1152, 2048), removed=True)
+        self.check_padding(rows, t(127, 2048), t(2048, 2048))
+        # A tiny dot cannot repay an extra launch. With no K splitting
+        # allowed even a deep K cannot help this narrow single-CTA tile.
+        self.check_padding(rows, t(127, 2048), t(2048, 16), removed=True)
+        deep = t(127, 16384), t(16384, 16)
+        self.check_padding(rows, *deep)
+        with patch.object(post_grad, "split_k_reduction", return_value="none"):
+            self.check_padding(rows, *deep, removed=True)
+
+    @config.patch(loop_ordering_after_fusion=True)
+    def test_new_k_pad_before_transposed_reader(self):
+        def fn(h, z, w):
+            x = aten.slice.Tensor(h, 1, 0, 15).permute(1, 0)
+            a = F.pad(x.permute(1, 0), (0, 1)) @ F.pad(z, (0, 0, 0, 1))
+            b = F.pad(x, (0, 0, 0, 1)) @ w
+            return a, aten.slice.Tensor(b, 0, 0, -1).sum(0)
+
+        t = self.tensor
+        with (
+            fake_cuda(),
+            FAKE_MODE,
+            V.set_fake_mode(FAKE_MODE),
             helion_config.patch(backend="cute"),
-            patch.object(HelionChoices, "may_rewrite", return_value=True),
-            patch.object(HelionChoices, "_rewritable", return_value=True),
-            patch.object(HelionChoices, "transpose_matmul", return_value=False),
-            patch.object(HelionChoices, "copy_matmul_b", return_value=False),
-            patch.object(HelionChoices, "pad_matmul_output", spy),
-            patch.dict(lowerings, {aten.mm: native_mm})
-            if native
-            else contextlib.nullcontext(),
         ):
-            yield decisions
+            gm = make_fx(fn)(t(2048, 16), t(256, 15).mT, t(2048, 4096))
+            first = next(
+                iter(gm.graph.find_nodes(op="call_function", target=aten.mm.default))
+            )
+            original = first.args[0]
+            # The second product visits the new pad of x.T before the
+            # mutation regions have been recomputed for the graph.
+            self.assertTrue(remove_matmul_padding(gm.graph))
+            gm.graph.lint()
+            self.assertIsNot(first.args[0], original)
 
-    def assert_pad(self, pad, expected):
-        # The pad as eager holds it: NaN where eager's is, +0 (not -0) elsewhere
-        torch.testing.assert_close(pad, expected, equal_nan=True, rtol=0, atol=0)
-        self.assertFalse(torch.signbit(pad.nan_to_num(1.0)).any())
-
-    def assert_product_close(self, result, expected):
-        # A compile that pads the product's output multiplies the unpadded operands,
-        # eager the padded ones: a CPU BLAS may round the two products differently
-        # (MKL does under the MKL_CBWR=AVX2 that test.yml exports), past fp32's
-        # default tolerance where a sum cancels. The pads are compared exactly.
-        torch.testing.assert_close(
-            result, expected, equal_nan=True, rtol=1e-4, atol=1e-4
-        )
-
-    @skip_on_tpu
-    def test_returned_slice(self):
-        # The caller of a returned slice can view past it, into pad columns that hold
-        # eager's sum(|a| * 0, 1) (_pad_of_product()), whether AOTAutograd returns the
-        # slice or an _unsafe_view of it; an M pad's rows hold sum(|b| * 0, 0).
-        def n_pad(a, b):
-            return torch.mm(a, F.pad(b, (0, 7)))[:, :1001]
-
-        def m_pad(a, b):
-            return torch.mm(F.pad(a, (0, 0, 0, 7)), b)[:1001]
-
-        past = ((64, 7), (1008, 1), 1001)
-        for requires_grad in (False, True):
-            a = torch.randn(64, 128)
-            a[3, 5] = float("inf")
-            a[5] = -a[5].abs() - 1
-            a.requires_grad_(requires_grad)
-            # K-major, as pad_matmul_output() takes the pad's source
-            b = torch.randn(1001, 128, requires_grad=requires_grad).t()
-            with self.tcgen05_path() as decisions:
-                result = torch.compile(n_pad)(a, b).detach()
-            expected = n_pad(a, b).detach()
-            self.assertEqual(decisions, [(True, True)])
-            self.assert_product_close(result, expected)
-            self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
-            self.assertTrue(result.as_strided(*past)[3].isnan().all())
-
-        a, b = torch.randn(1001, 128), torch.randn(128, 64)
-        b[5, 3] = float("-inf")
-        with self.tcgen05_path() as decisions:
-            result = torch.compile(m_pad)(a, b)
-        expected = m_pad(a, b)
-        self.assertEqual(decisions, [(True, True)])
-        self.assert_product_close(result, expected)
-        past = ((7, 64), (64, 1), 1001 * 64)
-        self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
-
-    @skip_on_tpu
-    def test_computed_operand(self):
-        # An operand computed in the kernel, a prologue x * 2, is rounded to its dtype
-        # in the exact pad's reduction as in the dot: an fp16 x * 2 that overflows to
-        # inf gives eager's NaN in its pad row.
-        def fn(x, b):
-            return torch.mm(x * 2, F.pad(b, (0, 7)))[:, :1001]
-
-        x = torch.ones(64, 128, dtype=torch.float16)
-        x[3, 5] = 40000
-        b = torch.ones(1001, 128, dtype=torch.float16).t()
-        with self.tcgen05_path(native=True) as decisions:
-            result = torch.compile(fn)(x, b)
-        expected = fn(x, b)
-        self.assertEqual(decisions, [(True, True)])
-        torch.testing.assert_close(result, expected, equal_nan=True)
-        past = ((64, 7), (1008, 1), 1001)
-        self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
-        self.assertTrue(result.as_strided(*past)[3].isnan().all())
-
-    def test_computed_in_kernel(self):
-        # The operands the exact pad's reduction rounds (_computed_in_kernel()): x * 2
-        # inlined or stored by a kernel the reduction may fuse with; not a graph input
-        # or a view of one.
-        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
-        layout = ir.FixedLayout(torch.device("cpu"), torch.float16, [64, 128], [128, 1])
-        with V.set_graph_handler(graph):
-            x = ir.TensorBox.create(ir.InputBuffer(name="x", layout=layout))
-            stored = lowerings[aten.mul](x, 2)
-            stored.realize()
-            for node, computed in (
-                (x, False),
-                (lowerings[aten.permute](x, [1, 0]), False),
-                (lowerings[aten.mul](x, 2), True),
-                (lowerings[aten.permute](lowerings[aten.mul](x, 2), [1, 0]), True),
-                (stored, True),
-            ):
-                self.assertEqual(_computed_in_kernel(node), computed)
-
-    @skip_on_tpu
-    def test_op_reads_past_slice(self):
-        # A custom op may read past the slice it is handed, into the pad (_read_past()).
+    def test_k_padding_preserves_context(self):
         def fn(a, b):
-            product = torch.mm(a, F.pad(b, (0, 7)))[:, :1001]
-            return strided_copy(product, [64, 1008], [1008, 1])
+            return F.pad(a, (0, 3)) @ F.pad(b, (0, 0, 0, 3))
 
-        a, b = torch.randn(64, 128), torch.randn(1001, 128).t()
-        a[3, 5] = float("inf")
-        with self.tcgen05_path() as decisions:
-            result = torch.compile(fn)(a, b)
-        expected = fn(a, b)
-        self.assertEqual(decisions, [(True, True)])
-        self.assert_product_close(result[:, :1001], expected[:, :1001])
-        self.assert_pad(result[:, 1001:], expected[:, 1001:])
-        self.assertTrue(result[3, 1001:].isnan().all())
-
-    @skip_on_tpu
-    def test_as_strided_reads_eager_layout(self):
-        # An as_strided reads the slice by eager's layout of the padded product, whose
-        # rows comprehensive padding (forced here on the CPU) would widen.
-        def fn(a, b):
-            product = torch.mm(a, F.pad(b, (0, 9)))[:, :1031]
-            return product.as_strided((64, 1040), (1040, 1)) * 2
-
-        a, b = torch.randn(64, 128), torch.randn(1031, 128).t()
-        a[3, 5] = float("inf")
         with (
-            config.patch(comprehensive_padding=True, disable_padding_cpu=False),
-            self.tcgen05_path() as decisions,
+            fake_cuda(),
+            FAKE_MODE,
+            V.set_fake_mode(FAKE_MODE),
+            helion_config.patch(backend="cute"),
         ):
-            result = torch.compile(fn)(a, b)
-        expected = fn(a, b)
-        self.assertEqual(decisions, [(True, True)])
-        self.assert_product_close(result[:, :1031], expected[:, :1031])
-        # The view reads the pad columns, which hold eager's (NaN in row 3)
-        self.assert_pad(result[:, 1031:], expected[:, 1031:])
-        self.assertTrue(result[3, 1031:].isnan().all())
+            gm = make_fx(fn)(self.tensor(128, 125), self.tensor(125, 256))
+            graph = gm.graph
+            pads = list(
+                graph.find_nodes(
+                    op="call_function", target=aten.constant_pad_nd.default
+                )
+            )
+            custom = {"stream": 2, "mempool": 7, "mempool_device": 0}
+            pads[0].meta["custom"] = custom
+            self.assertTrue(remove_matmul_padding(graph))
+            graph.lint()
+            for target in (aten.constant_pad_nd.default, aten.slice.Tensor):
+                (new,) = graph.find_nodes(op="call_function", target=target)
+                self.assertEqual(new.meta["custom"], custom)
 
-    @skip_on_tpu
-    def test_slice_read_inside(self):
-        # Where every reader reads within the slice, the pad holds zeros: no reduction
-        # over a.
-        def fn(a, b):
-            return torch.mm(a, F.pad(b, (0, 7)))[:, :1001].relu()
-
-        a, b = torch.randn(64, 128), torch.randn(1001, 128).t()
-        a[3, 5] = float("inf")
-        with self.tcgen05_path() as decisions:
-            result = torch.compile(fn)(a, b)
-        self.assertEqual(decisions, [(False, True)])
-        self.assert_product_close(result, fn(a, b))
-
-    @skip_on_tpu
-    def test_source_written_before_the_product(self):
-        # A write into the pad's source between the pad and the product: left in
-        # the input's copy_ epilogue, the dot reads the source as the pad did;
-        # made in place before the product (reinplace_inplaceable_ops), into the
-        # source or through an int32 view aliasing it, the rule declines.
-        def fn(a, b, idx, v):
-            padded = F.pad(a, (0, 0, 0, 7))
-            a.index_put_((idx,), v)
-            return torch.mm(padded, b)[:1001]
-
-        def read_first(a, b, idx, v):
-            padded = F.pad(a, (0, 0, 0, 7))
-            edge = padded[:2] * 2
-            a.index_put_((idx,), v)
-            return torch.mm(padded, b)[:1001], edge
-
-        def through_view(a, b, idx, v):
-            padded = F.pad(a, (0, 0, 0, 7))
-            a.view(torch.int32).index_put_((idx,), v)
-            return torch.mm(padded, b)[:1001]
-
-        idx = torch.tensor([0, 3])
-        g = torch.Generator().manual_seed(0)
-        floats = (
-            torch.randn(1001, 128, generator=g),
-            torch.randn(128, 64, generator=g),
-            idx,
-            torch.randn(2, 128, generator=g),
-        )
-        ones = (  # writes pairs of bf16 1.0 into rows of zeros
-            torch.zeros(1001, 128, dtype=torch.bfloat16),
-            torch.ones(128, 64, dtype=torch.bfloat16),
-            idx,
-            torch.full((2, 64), 0x3F803F80, dtype=torch.int32),
-        )
-        no_reorder = {"reorder_for_locality": False}
-        for f, (a, *rest), patches, expected in (
-            (fn, floats, {}, [(True, True)]),
-            (fn, floats, no_reorder, []),
-            (read_first, floats, {}, []),
-            (through_view, ones, no_reorder, []),
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_keep_padding_that_folds_batch_into_rows(self):
+        t = self.tensor
+        with (
+            patch.object(pad_mm, "has_triton_for_device", return_value=True),
+            patch.object(pad_mm, "_pad_pass_measured", return_value=True, create=True),
         ):
-            with config.patch(patches), self.tcgen05_path() as decisions:
-                result = torch.compile(f)(a.clone(), *rest)
-            self.assertEqual(decisions, expected)
-            self.assert_product_close(result, f(a.clone(), *rest))
+            x = t(3, 53, 256).transpose(0, 1)
+            w = t(512, 256).t().expand(53, -1, -1)
 
-    @skip_on_tpu
-    def test_exact_pad_cost(self):
-        # The exact pad's reduction reads a once, the pad kernel it saves copies b: with
-        # a larger than b the rule declines, and the pad kernel's padded b gives eager's
-        # pad columns.
+            def private(x, w):
+                return torch.bmm(x, w).relu()
+
+            # Packing the transposed rows lets bmm use one large mm.
+            kernels = helion_sources(private, x, w)
+            dot = next(src for src in kernels if "torch.addmm(" in src)
+            self.assertIn("hl.tile([424, 512])", dot)
+
+            # A dense left operand can already fold the batch. A
+            # distinct weight per batch cannot share a single mm.
+            (dense,) = helion_sources(private, t(53, 3, 256), w)
+            self.assertIn("hl.tile([159, 512])", dense)
+            (batched,) = helion_sources(private, x, t(53, 512, 256).mT)
+            self.assertIn("hl.tile([53, 3, 512])", batched)
+
+            # A full row tile needs no pack. Returning the product
+            # itself must not expose an eight-row batch stride.
+            (large,) = helion_sources(
+                private,
+                t(1001, 4, 256).transpose(0, 1),
+                t(512, 256).t().expand(4, -1, -1),
+            )
+            self.assertIn("hl.tile([4, 1001, 512])", large)
+            (returned,) = helion_sources(torch.bmm, x, w)
+            self.assertIn("hl.tile([53, 3, 512])", returned)
+
+    def test_private_padding_only(self):
+        def fn(x, w):
+            a = F.pad(x, (0, 1))
+            b = F.pad(x, (0, 1))
+            c = F.pad(x, (0, 1))
+            d = F.pad(x, (0, 1))
+            e = F.pad(x, (0, 1), value=1.0)
+            y = a @ w, b @ w, c @ w, d @ w, e @ w
+            x.zero_()
+            return (*y, a, b.mT, F.pad(x, (0, 1)) @ w)
+
+        with fake_cuda(), FAKE_MODE:
+            gm = make_fx(fn)(self.tensor(8, 15), self.tensor(16, 32))
+            reuse_matmul_padding(gm)
+        gm.graph.lint()
+        products = gm.graph.find_nodes(op="call_function", target=aten.mm.default)
+        a, b, c, d, e, after = (node.args[0] for node in products)
+        self.assertIs(c, d)
+        self.assertEqual(len({a, b, c, e, after}), 5)
+
+    def test_padded_output_strides(self):
         def fn(a, b):
-            return torch.mm(a, F.pad(b, (0, 7)))[:, :9]
+            n = b.size(2)
+            y = torch.bmm(F.pad(a, (0, 0, 0, 1)), F.pad(b, (0, 96 - n)))
+            y = aten.slice.Tensor(y, 1, 0, 127)
+            if n < 96:
+                y = aten.slice.Tensor(y, 2, 0, n)
+            return y.relu(), y
 
-        a, b = torch.randn(256, 64), torch.randn(9, 64).t()
-        a[3, 5] = float("inf")
-        with self.tcgen05_path() as decisions:
-            result = torch.compile(fn)(a, b)
-        expected = fn(a, b)
-        self.assertEqual(decisions, [(True, False)])
-        torch.testing.assert_close(result, expected, equal_nan=True)
-        past = ((256, 7), (16, 1), 9)
-        self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
+        for n, recorded in ((91, True), (96, True), (91, False)):
+            with (
+                self.subTest(n=n, recorded=recorded),
+                fake_cuda(),
+                FAKE_MODE,
+                V.set_fake_mode(FAKE_MODE),
+                helion_config.patch(backend="cute"),
+                config.patch(strict_output_strides=False),
+            ):
+                gm = make_fx(fn)(self.tensor(3, 127, 128), self.tensor(3, n, 128).mT)
+                out = gm.graph.output_node()
+                # pad_mm transfers the matched bmm to the last slice.
+                out.args[0][1].meta["original_aten"] = aten.bmm.default
+                plain = (127 * n, n, 1)
+                if recorded:
+                    out.meta["user_visible_output_idxs"] = [0, 1]
+                    out.meta["original_output_strides"] = [plain, plain]
+                self.assertTrue(remove_matmul_padding(gm.graph))
+                if recorded:
+                    # Keep the batch and row pitch together. Padding only
+                    # M would change the batch pitch for no row benefit.
+                    direct = (128 * 96, 96, 1) if n < 96 else plain
+                    self.assertEqual(
+                        out.meta["original_output_strides"], [plain, direct]
+                    )
+                else:
+                    self.assertNotIn("original_output_strides", out.meta)
+
+    def check_padding(self, fn, *args, removed=False, remaining=0, mode=FAKE_MODE):
+        with (
+            fake_cuda(),
+            mode,
+            V.set_fake_mode(mode),
+            helion_config.patch(backend="cute"),
+        ):
+            gm = make_fx(fn)(*args)
+            graph = gm.graph
+            before = str(graph)
+            self.assertIn("constant_pad_nd", before)
+            self.assertEqual(remove_matmul_padding(graph), removed)
+            graph.lint()
+            if removed:
+                targets = [n.target for n in graph.nodes]
+                self.assertEqual(targets.count(aten.constant_pad_nd.default), remaining)
+                self.assertNotIn(aten.cat.default, targets)
+                self.assertNotIn(aten.slice.Tensor, targets)
+            else:
+                self.assertEqual(str(graph), before)
+            return graph
+
+    def test_baddbmm(self):
+        # pad_mm does not pad baddbmm. Spell out the broadcast bias and
+        # require the original operands, coefficients and updated metadata.
+        def fn(bias, a, b):
+            padded = torch.cat([bias, bias.new_zeros(7)])
+            y = torch.baddbmm(padded, a, F.pad(b, (0, 7)), alpha=2, beta=3)
+            return aten.slice.Tensor(y, 2, 0, 121).relu()
+
+        t = self.tensor
+        graph = self.check_padding(
+            fn, t(121), t(3, 125, 128), t(3, 121, 128).mT, removed=True
+        )
+        (dot,) = graph.find_nodes(op="call_function", target=aten.baddbmm.default)
+        self.assertEqual(dot.args, tuple(graph.find_nodes(op="placeholder")))
+        self.assertEqual(dot.kwargs, {"alpha": 2, "beta": 3})
+        self.assertEqual(dot.meta["val"].shape, (3, 125, 121))
+
+    def test_explicit_slice(self):
+        # A new tensor can lose the pad. A view of the product can
+        # expose all 128 columns, including NaNs from inf * 0.
+        def prefix(x):
+            return aten.slice.Tensor(x, 1, 0, 121)
+
+        def fn(reader, a, b):
+            return reader(a @ F.pad(b, (0, 7)))
+
+        def view_dtype(y):
+            # Viewing pairs of bf16 values as int32 needs an even row
+            # stride. The padded stride is 128, the unpadded one 121.
+            x = aten.slice.Tensor(prefix(y), 1, 0, 120)
+            return x.view(torch.int32).clone()
+
+        def past_split(y):
+            first = aten.unsafe_split(prefix(y), 60, 1)[0]
+            return first.as_strided((125, 128), (128, 1)).relu()
+
+        a, b = self.tensor(125, 128), self.tensor(121, 128).t()
+        zeros = functools.partial(torch.zeros, 125, 121, dtype=a.dtype, device=a.device)
+        for reader, removed in (
+            (lambda y: prefix(y).relu(), True),
+            (lambda y: (prefix(y).relu(), prefix(y).neg()), True),
+            (lambda y: (prefix(y).relu(), y.sum()), False),
+            (lambda y: aten.slice.Tensor(y, 1, 1, 122).relu(), False),
+            (lambda y: aten.slice.Tensor(y, 1, 0, 120).relu(), False),
+            (prefix, False),
+            (past_split, False),
+            (view_dtype, False),
+            (lambda y: prefix(y).t().unsqueeze(0), False),
+            (lambda y: prefix(y).add_(1).relu(), False),
+            # copy_ writes its first operand and only reads the second.
+            (lambda y: zeros().copy_(prefix(y)), True),
+            (lambda y: prefix(y).copy_(zeros()).relu(), False),
+            (lambda y: prefix(y).as_strided((125, 128), (128, 1)).relu(), False),
+            (lambda y: strided_copy(prefix(y), [125, 128], [128, 1]), False),
+        ):
+            with self.subTest(reader=reader):
+                self.check_padding(functools.partial(fn, reader), a, b, removed=removed)
+
+    def test_unsafe_operands(self):
+        def prefix(x):
+            return aten.slice.Tensor(x, 1, 0, 121).relu()
+
+        def write(a, b):
+            padded = F.pad(b, (0, 7))
+            b.t().add_(1)
+            return prefix(a @ padded)
+
+        def ignored_bias(a, b):
+            # CUDA addmm with beta=0 ignores even a higher-rank bias.
+            bias = a.new_ones((1, 1, 1))
+            return prefix(torch.addmm(bias, a, F.pad(b, (0, 7)), beta=0))
+
+        def short_bias(a, b):
+            # Only column zero has a bias. Dropping the cat would add
+            # one to every column via broadcasting.
+            bias = torch.cat([a.new_ones(1), a.new_zeros(127)])
+            return prefix(torch.addmm(bias, a, F.pad(b, (0, 7))))
+
+        a, b = self.tensor(125, 128), self.tensor(121, 128).t()
+        for fn in (
+            write,
+            short_bias,
+            ignored_bias,
+            lambda a, b: prefix(a @ F.pad(b, (7, 0))),
+            lambda a, b: prefix(a @ F.pad(b, (0, 7), value=1)),
+            lambda a, b: aten.slice.Tensor(a @ F.pad(b, (0, 121)), 1, 0, 242, 2).relu(),
+            lambda a, b: (
+                F.pad(aten.slice.Tensor(a, 1, 0, 125), (0, 3))
+                @ F.pad(aten.slice.Tensor(b, 0, 0, 127), (0, 0, 0, 1))
+            ),
+            lambda a, b: prefix(F.pad(a, (0, 0, 0, 3)) @ F.pad(b, (0, 7))),
+        ):
+            with self.subTest(fn=fn):
+                self.check_padding(fn, a, b)
+
+    def test_rows(self):
+        def fn(a, b):
+            y = F.pad(a, (0, 0, 0, 3)) @ b
+            return aten.slice.Tensor(y, 0, 0, -3).relu()
+
+        t = self.tensor
+        self.check_padding(fn, t(125, 128), t(128, 128), removed=True)
+        mode, m = symbolic_size(125)
+        self.check_padding(fn, t(m, 128, mode=mode), t(128, 128, mode=mode), mode=mode)
+
+    def test_moved_input_write(self):
+        def fn(a, b):
+            y = F.pad(a, (0, 0, 0, 3)) @ b
+            a.add_(1)
+            return aten.slice.Tensor(y, 0, 0, 125).relu()
+
+        with (
+            fake_cuda(),
+            FAKE_MODE,
+            V.set_fake_mode(FAKE_MODE),
+            helion_config.patch(backend="cute"),
+        ):
+            graph = make_fx(fn)(self.tensor(125, 128), self.tensor(128, 128)).graph
+            compute_mutation_region_ids(graph)
+            (product,) = graph.find_nodes(op="call_function", target=aten.mm.default)
+            (write,) = graph.find_nodes(op="call_function", target=aten.add_.Tensor)
+            # A preceding pass moves the write after the pad but before the mm.
+            # The product must still read the old value of a.
+            product.prepend(write)
+            graph.lint()
+            self.assertFalse(remove_matmul_padding(graph))
+
+    def test_computed_k_tail(self):
+        def fn(a, b, s):
+            return F.pad((2 * (s[0] - a)).T, (0, 3)) @ F.pad(b, (0, 0, 0, 3))
+
+        t = self.tensor
+        self.check_padding(fn, t(125, 128), t(125, 128), t(1))
+
+    def test_chained_products(self):
+        # Trimming the first product leaves a 121-column matrix.
+        # Its old shape would let the second dot drop a necessary K pad.
+        def fn(a, b, c):
+            x = aten.slice.Tensor(a @ F.pad(b, (0, 7)), 1, 0, 121)
+            return F.pad(x, (0, 7)) @ c
+
+        t = self.tensor
+        graph = self.check_padding(
+            fn, t(125, 128), t(121, 128).t(), t(128, 128), removed=True, remaining=1
+        )
+        first, second = graph.find_nodes(op="call_function", target=aten.mm.default)
+        self.assertEqual(first.meta["val"].shape, (125, 121))
+        self.assertIs(second.args[0].target, aten.constant_pad_nd.default)
 
 
 @skipUnlessBackends(["cute"])
@@ -3293,6 +3617,9 @@ class TestMatmulReduction(TestCase):
                 sources = helion_sources(fn, *self.matrices(4096, 128))
                 self.assertIn("for tile_y, tile_x in", sources[0])
                 self.assertNotIn("torch.sum(", sources[0])
+                if fn is not reversed_rows:
+                    self.assertNotIn(".index", sources[0])
+                    self.assertIn(".index" if fn is rows else "hl.arange(", sources[1])
 
     def test_whole_axis_singleton_dimensions(self):
         def bmm(a, b):
@@ -3899,6 +4226,86 @@ class TestMatmulFusion(TestCase):
                 self.assertEqual("in2[" in dot, not with_row)
                 self.assertEqual(" + " in row, with_row)
 
+    @config.patch(shape_padding=False)
+    def test_independent_matmul_store(self):
+        def fn(a, w, x, b):
+            v = x + b
+            return v.relu(), v + a @ w.T
+
+        def hypot(a, w, x):
+            return torch.hypot(x, x), a @ w.T + x
+
+        a = cuda_tensor(127, 512, dtype=torch.bfloat16)
+        w = cuda_tensor(384, 512, dtype=a.dtype)
+        x = cuda_tensor(127, 384, dtype=a.dtype)
+        # The independent store can use an entire tile or a device
+        # scalar with x, but not a row staged for the accumulator.
+        for shape, count in (((384,), 2), ((1,), 1), ((127, 384), 1)):
+            with self.subTest(shape=shape):
+                b = cuda_tensor(*shape, dtype=a.dtype)
+                kernels = helion_sources(fn, a, w, x, b)
+                self.assertEqual(len(kernels), count)
+        self.assertEqual(len(helion_sources(hypot, a, w, x)), 2)
+
+        def scalar(a, w, x, b):
+            return (x + b).relu(), x + a @ w.T
+
+        integer = cuda_tensor(1, dtype=torch.int32).squeeze()
+        self.assertEqual(len(helion_sources(scalar, a, w, x, integer)), 2)
+        # Realizing x + b hides the row read from the relu node.
+        with config.patch(realize_reads_threshold=0):
+            row = cuda_tensor(384, dtype=a.dtype)
+            self.assertEqual(len(helion_sources(fn, a, w, x, row)), 2)
+
+    def test_matmul_store_coordinates(self):
+        def repad(a, b):
+            y = a @ b
+            return F.pad(y[:-1, :-3], (0, 3, 0, 1)), F.pad(
+                y.T[:-3, :-1], (0, 1, 0, 3)
+            ).T
+
+        def offset(a, b):
+            return a @ b + torch.arange(b.size(1), device=b.device, dtype=b.dtype)
+
+        def offset_then_round(a, b):
+            y = torch.mm(a, b, out_dtype=torch.float32)
+            col = torch.arange(b.size(1), device=b.device, dtype=y.dtype)
+            return (y + col).bfloat16()
+
+        def select(a, b, mask):
+            return torch.where(mask, a @ b, 0.0)
+
+        a = cuda_tensor(160, 128, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 80, dtype=torch.bfloat16)
+        for fn in (repad, offset, offset_then_round):
+            with self.subTest(fn=fn):
+                dot, post = helion_sources(fn, a, b, shape_padding=False)
+                self.assertIn("torch.addmm(", dot)
+                self.assertNotIn(".index", dot)
+                self.assertIn(".index", post)
+
+        def batched_offset(x, y):
+            return torch.bmm(x, y) + torch.arange(
+                y.size(2), device=y.device, dtype=y.dtype
+            )
+
+        # A unit batch lowers to a matrix. A real batch keeps a third
+        # tile, which can supply the coordinates of a fragment store.
+        dot, post = helion_sources(
+            batched_offset, a[None], b[None], shape_padding=False
+        )
+        self.assertIn("torch.addmm(", dot)
+        self.assertIn(".index", post)
+        x = cuda_tensor(4, 128, 128, dtype=a.dtype)
+        (batched,) = helion_sources(batched_offset, x, x, shape_padding=False)
+        self.assertIn("torch.baddbmm(", batched)
+        self.assertIn(".index", batched)
+
+        # A predicate loaded from memory needs no tile coordinates.
+        mask = cuda_tensor(160, 80, dtype=torch.bool)
+        (dot,) = helion_sources(select, a, b, mask, shape_padding=False)
+        self.assertIn("torch.where(", dot)
+
     @skipUnlessBackends(["cute"])
     def test_scalar_of_a_product_beside_it(self):
         # The second kernel reduces the product and reads the scalar first.
@@ -4384,6 +4791,110 @@ class TestMatmulFusion(TestCase):
         )
         self.assertLess(src.index("torch.sum("), src.index("torch.mm("))
         self.assertNotIn("in1[()]", src)
+
+    def test_aligned_operand_rows(self):
+        # Both loads need aligned rows. The computed operand writes
+        # those rows directly. Only the other input needs a copy.
+        a = cuda_tensor(336, 515, dtype=torch.bfloat16)
+        w = cuda_tensor(384, 515, dtype=torch.bfloat16)
+        for side, fn in (
+            ("A", lambda x, y: F.linear(F.gelu(x), y)),
+            ("B", lambda x, y: F.linear(x, F.gelu(y))),
+        ):
+            with self.subTest(side=side):
+                src = helion_output_code(fn, a, w, autotune_effort="full")
+                self.assertEqual(src.count("@helion.kernel"), 3)
+                self.assertIn("empty_strided_cuda((336, 515), (520, 1)", src)
+                if side == "A":
+                    self.assertIn("empty_strided_cuda((515, 384), (1, 520)", src)
+                else:
+                    self.assertIn("empty_strided_cuda((384, 515), (520, 1)", src)
+
+    def test_sliced_matrix_partner(self):
+        # A's physical rows run over M. B needs staging even though
+        # the slice's logical K is already aligned.
+        a = cuda_tensor(520, 335, dtype=torch.bfloat16)
+        w = cuda_tensor(496, 527, dtype=torch.bfloat16)
+        code = helion_output_code(
+            lambda a, w: F.gelu(a).T @ w[:, :520].T,
+            a,
+            w,
+            autotune_effort="full",
+        )
+        self.assertIn("empty_strided_cuda((520, 335), (336, 1)", code)
+        self.assertIn("empty_strided_cuda((520, 496), (1, 520)", code)
+
+    def test_visible_operand_layout(self):
+        def product(a, w):
+            x = F.gelu(a)
+            return F.linear(x, w), x
+
+        a = cuda_tensor(336, 451, dtype=torch.bfloat16)
+        w = cuda_tensor(512, 451, dtype=torch.bfloat16)
+        src = helion_output_code(product, a, w, autotune_effort="full")
+        self.assertIn("empty_strided_cuda((336, 451), (451, 1)", src)
+        self.assertNotIn("(456, 1)", src)
+        self.assertNotIn("(1, 456)", src)
+
+    def test_avoid_unpaired_staging(self):
+        def product(x, w):
+            return F.linear(F.gelu(x), w)
+
+        # A producer that stays inside the dot cannot supply aligned
+        # rows. Staging only w would insert an unused copy.
+        x = cuda_tensor(2560, 33, dtype=torch.bfloat16)
+        w = cuda_tensor(496, 33, dtype=torch.bfloat16)
+        (src,) = helion_sources(product, x, w)
+        self.assertIn("torch.erf(", src)
+        # There is no suitable MMA for the short K, or no way to
+        # stage a row-major B with an unaligned physical row.
+        for k, n in ((9, 512), (451, 516)):
+            with self.subTest(k=k):
+                x = cuda_tensor(336, k, dtype=torch.bfloat16)
+                b = cuda_tensor(k, n, dtype=torch.bfloat16)
+                code = helion_output_code(lambda x, b: F.gelu(x) @ b, x, b)
+                self.assertNotIn(f"({((k + 7) // 8) * 8}, 1)", code)
+
+        # Staging the large graph input first must not qualify it as
+        # a private transform when deciding whether to copy the other.
+        for m, n in ((1024, 256), (256, 1024)):
+            with self.subTest(m=m):
+                x = cuda_tensor(m, 451, dtype=torch.bfloat16)
+                w = cuda_tensor(n, 451, dtype=torch.bfloat16)
+                code = helion_output_code(lambda x, w: x @ w.T, x, w)
+                self.assertNotIn("(1, 456)", code)
+                self.assertNotIn("(456, 1)", code)
+
+    def test_aligned_intermediate_product(self):
+        def statistics(x, w, residual):
+            h = x @ w.T
+            return h + residual, h.float().square().mean(-1)
+
+        x = cuda_tensor(8832, 528, dtype=torch.bfloat16)
+        w = cuda_tensor(483, 528, dtype=torch.bfloat16)
+        residual = cuda_tensor(8832, 483, dtype=torch.float32)
+        code = helion_output_code(statistics, x, w, residual)
+        self.assertEqual(code.count("@helion.kernel"), 2)
+        self.assertIn("empty_strided_cuda((8832, 483), (488, 1)", code)
+        self.assertIn("empty_strided_cuda((8832, 483), (483, 1)", code)
+        self.assertIn("hl.tile([8832, 483])", code)
+
+        # Inductor aligns rows of more than 1024 values to 128 bytes.
+        def softmax(x, w):
+            return torch.softmax(x @ w.T, -1, dtype=torch.float32)
+
+        wide = cuda_tensor(1030, 528, dtype=torch.bfloat16)
+        code = helion_output_code(softmax, x, wide)
+        self.assertIn("empty_strided_cuda((8832, 1030), (1088, 1)", code)
+
+        for fn in (
+            lambda x, w: x @ w.T,
+            lambda x, w: (x @ w.T).T,
+            lambda x, w: (x @ w.T).relu(),
+        ):
+            code = helion_output_code(fn, x, w)
+            self.assertNotIn("(488, 1)", code)
+            self.assertEqual(code.count("@helion.kernel"), 1)
 
     def test_dense_input_reuse(self):
         for m, n, fused in (
@@ -5192,6 +5703,11 @@ class TestLayoutSplit(TestCase):
         ):
             with self.subTest(str(index)):
                 self.assertIsNone(memory_order(index, [y, c, r], ranges))
+        # Only a gap between physical rows is row padding. A gap
+        # between batches or between adjacent elements is not.
+        self.assertEqual(memory_order(72 * r + c, [r, c], ranges, padded=True), [r, c])
+        for index in (200704 * y + c + 64 * r, 200704 * y + 2 * c + 128 * r):
+            self.assertIsNone(memory_order(index, [y, c, r], ranges, padded=True))
         # A symbolic range, as a split sum over a dynamic batch reads r of
         # 4*s0, declines where int() would fail ("Cannot convert symbols to
         # int").

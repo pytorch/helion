@@ -1257,8 +1257,6 @@ def tcgen05_copies_n_major_b(
         return False
     if a_strides[1] != 1 or b_strides[1] != 1 or b_strides[0] == 1:
         return False
-    if n < TCGEN05_TWO_CTA_BLOCK_N // 2:
-        return False
     if k * dtype.itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES:
         # (the copy's columns, k elements apart, would be off TMA's 16-byte
         # alignment where b's rows are on it: bf16 K = 100 leaves a 200-byte
@@ -1266,16 +1264,28 @@ def tcgen05_copies_n_major_b(
         return False
     if tcgen05_shape_rejected(m, n, k, dtype):
         return False
+    width = tcgen05_k_major_b_width(n, dtype)
+    if width is None:
+        return False
+    tiles = -(-m // TCGEN05_TWO_CTA_BLOCK_M) * -(-n // width)
+    return tiles >= TCGEN05_EPILOGUE_BOUND_MIN_WAVES * (num_sms // 2)
+
+
+def tcgen05_k_major_b_width(n: int, dtype: torch.dtype) -> int | None:
+    """K-major pair width when N-major B computes a third more columns.
+
+    A required pad can use this width without paying for another copy.
+    The comparison covers pair widths from half a full N tile through
+    a full tile. Below that range it makes no layout recommendation.
+    """
+    if n < TCGEN05_TWO_CTA_BLOCK_N // 2:
+        return None
     widths = range(TCGEN05_TWO_CTA_BLOCK_N // 2, TCGEN05_TWO_CTA_BLOCK_N + 1, 16)
     n_major_columns, _ = _pair_tile_columns(
         n, (w for w in widths if dense_aligned_n_mn_b_width(w, dtype.itemsize))
     )
     k_major_columns, k_major_width = _pair_tile_columns(n, widths)
-    tiles = -(-m // TCGEN05_TWO_CTA_BLOCK_M) * -(-n // k_major_width)
-    return (
-        3 * n_major_columns >= 4 * k_major_columns
-        and tiles >= TCGEN05_EPILOGUE_BOUND_MIN_WAVES * (num_sms // 2)
-    )
+    return k_major_width if 3 * n_major_columns >= 4 * k_major_columns else None
 
 
 def tcgen05_transposes_skinny_batched_product(
@@ -2016,9 +2026,7 @@ def _plan_cute_tcgen05_search_candidate(
         and static_n is not None
         and 0 < static_n < TCGEN05_PROLOGUE_SWAP_AB_MAX_M
         and lhs.dtype in (torch.float16, torch.bfloat16)
-        and _n_block_admits(
-            env, n, max(min_tcgen05_n, 1 << (static_n - 1).bit_length())
-        )
+        and _n_block_admits(env, n, tcgen05_n_cover(static_n, lhs.dtype))
     )
     is_small_n = (
         static_n is not None
