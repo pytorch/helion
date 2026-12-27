@@ -32,6 +32,7 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 from helion._testing.cute_output_addresses import generated_output_address_coverage
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion._testing.triton_codegen import interpret_triton_selection
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import PowerOfTwoFragment
@@ -44,6 +45,310 @@ pytestmark = [
     pytest.mark.cpu_only,
     skipIfRefEagerMark("checks generated Cartesian grid code"),
 ]
+
+
+@skipUnlessBackends(["triton"])
+def test_tile_index_load_keeps_explicit_and_reduction_masks(tmp_path, monkeypatch):
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(
+        out: torch.Tensor, total: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for t in hl.tile(3, block_size=4):
+            out[t] = hl.load(t.index, [slice(None)], extra_mask=t.index < 2)
+            total[0] = hl.load(t.index, [slice(None)]).sum()
+            mask = hl.full([1, 1], True, dtype=torch.bool)
+            total[1] = hl.load(t.index, [slice(None)], extra_mask=mask).sum()
+        return out, total
+
+    args = (torch.full((4,), -1), torch.zeros(2, dtype=torch.int64))
+    with cpu_render_target():
+        bound = cpu_bind(masked, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, args, tmp_path / "tile_masks.py", monkeypatch)
+    assert args[0].tolist() == [0, 1, 0, -1]
+    assert args[1].tolist() == [3, 3]
+
+
+@skipUnlessBackends(["triton"])
+def test_tile_index_mask_applies_before_new_axes(tmp_path, monkeypatch):
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(out: torch.Tensor) -> torch.Tensor:
+        for t in hl.tile(4, block_size=4):
+            out[t, :] = hl.load(t.index, [slice(None), None], extra_mask=t.index < 2)
+        return out
+
+    out = torch.full((4, 4), -1, dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(masked, (out,))
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, (out,), tmp_path / "tile_column.py", monkeypatch)
+    assert out.tolist() == [[0] * 4, [1] * 4, [0] * 4, [0] * 4]
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize(("rows", "block"), [(2, 1), (2, 2), (4, 4)])
+def test_tile_index_mask_broadcasts_from_row_block(tmp_path, monkeypatch, rows, block):
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(
+        out: torch.Tensor, columns: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for row, col in hl.tile([out.size(0), 4]):
+            keep_row = (row.index < 1)[:, None]
+            out[row, col] = hl.load(col.index, [None, slice(None)], extra_mask=keep_row)
+            keep_col = (col.index < 2)[None, :]
+            columns[row, col] = hl.load(
+                col.index, [None, slice(None)], extra_mask=keep_col
+            )
+        return out, columns
+
+    args = tuple(torch.full((rows, 4), -1, dtype=torch.int32) for _ in range(2))
+    with cpu_render_target():
+        bound = cpu_bind(masked, args)
+        source = bound.to_code(helion.Config(block_sizes=[block, 4]))
+    interpret_triton_selection(source, args, tmp_path / "tile_row.py", monkeypatch)
+    assert args[0].tolist() == [[0, 1, 2, 3]] + [[0, 0, 0, 0]] * (rows - 1)
+    assert args[1].tolist() == [[0, 1, 0, 0]] * rows
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize("rows", [2, 4])
+def test_tile_index_mask_keeps_shorter_row_axis(tmp_path, monkeypatch, rows):
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(out: torch.Tensor) -> torch.Tensor:
+        for batch, row, col in hl.tile([2, 4, 4]):
+            valid = (row.index < 1)[:, None]
+            out[batch, row, col] = hl.load(
+                col.index, [None, None, slice(None)], extra_mask=valid
+            )
+        return out
+
+    out = torch.full((2, 4, 4), -1, dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(masked, (out,))
+        source = bound.to_code(helion.Config(block_sizes=[1, rows, 4]))
+    interpret_triton_selection(source, (out,), tmp_path / "tile_batch.py", monkeypatch)
+    assert out.tolist() == [[[0, 1, 2, 3]] + [[0] * 4] * 3] * 2
+
+
+@skipUnlessBackends(["triton"])
+def test_tile_index_mask_scalar_and_extra_singleton_dims(tmp_path, monkeypatch):
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(
+        out: torch.Tensor, flat: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for row, col in hl.tile([2, 4], block_size=[1, 4]):
+            mask = (row.index < 2)[:, None]
+            out[row.begin, col] = hl.load(col.index, [slice(None)], extra_mask=mask)
+        for t in hl.tile(8, block_size=4):
+            flat[t] = hl.load(t.index, [slice(None)], extra_mask=t.begin < 4)
+        return out, flat
+
+    args = (
+        torch.full((2, 4), -1, dtype=torch.int32),
+        torch.full((8,), -1, dtype=torch.int32),
+    )
+    with cpu_render_target():
+        bound = cpu_bind(masked, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, args, tmp_path / "tile_scalar.py", monkeypatch)
+    assert args[0].tolist() == [[0, 1, 2, 3]] * 2
+    assert args[1].tolist() == [0, 1, 2, 3, 0, 0, 0, 0]
+
+
+@skipUnlessBackends(["triton"])
+@pytest.mark.parametrize("block", [2, 4])
+def test_tile_index_mask_preserves_independent_column(tmp_path, monkeypatch, block):
+    def masked(
+        out: torch.Tensor, other: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for row, col in hl.tile([4, 4]):
+            keep_col = (col.index < 2)[None, :]
+            out[row, col] = hl.load(row.index, [slice(None), None], extra_mask=keep_col)
+            keep_row = (row.index < 2)[None, :, None]
+            other[row, col] = hl.load(
+                col.index, [None, slice(None)], extra_mask=keep_row
+            )
+        return out, other
+
+    config = helion.Config(block_sizes=[block, 4])
+    args = (
+        torch.full((4, 4), -1, dtype=torch.int32),
+        torch.full((4, 4), -1, dtype=torch.int32),
+    )
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(masked, static_shapes=True, autotune_effort="none"), args
+        )
+        source = bound.to_code(config)
+    interpret_triton_selection(
+        source, args, tmp_path / "tile_column_mask.py", monkeypatch
+    )
+    assert args[0].tolist() == [[i, i, 0, 0] for i in range(4)]
+    assert args[1].tolist() == [[0, 1, 2, 3]] * 2 + [[0] * 4] * 2
+    ref = helion.kernel(
+        masked, static_shapes=True, ref_mode=helion.RefMode.EAGER, config=config
+    )
+    reference = ref(*(torch.full_like(t, -1) for t in args))
+    torch.testing.assert_close(args, reference)
+
+
+@skipUnlessBackends(["triton"])
+def test_tile_index_view_reduces_broadcast_mask_axis(tmp_path, monkeypatch):
+    def masked(out: torch.Tensor) -> torch.Tensor:
+        for row, col in hl.tile([2, 4], block_size=[2, 4]):
+            valid = (row.index < 2)[:, None]
+            value = hl.load(col.index, [None, slice(None)], extra_mask=valid)
+            out[row, col] = value.sum(0, keepdim=True)
+        return out
+
+    out = torch.full((2, 4), -1, dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(masked, static_shapes=True, autotune_effort="none"), (out,)
+        )
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, (out,), tmp_path / "tile_sum.py", monkeypatch)
+    assert out.tolist() == [[0, 2, 4, 6]] * 2
+    ref = helion.kernel(masked, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(out, ref(torch.full_like(out, -1)))
+
+
+@skipUnlessBackends(["triton"])
+def test_full_vector_mask_broadcasts_singleton_and_masks_tail(tmp_path, monkeypatch):
+    def read(
+        x: torch.Tensor, single: torch.Tensor, out: torch.Tensor, counts: torch.Tensor
+    ):
+        for row in hl.tile(3, block_size=4):
+            live = (row.index < 4)[:, None]
+            v = hl.load(x, [None, slice(None)], extra_mask=live)
+            out[row, :] = v.sum(0, keepdim=True)
+        for m, n in hl.tile([2, 4], block_size=[2, 4]):
+            pred = (m.index < 2)[:, None] & (n.index < 3)[None, :]
+            values = hl.load(single, [None, slice(None)], extra_mask=pred)
+            counts[m, n] = values.sum(1, keepdim=True)
+        return out, counts
+
+    args = (torch.ones(4), torch.ones(1), torch.zeros(3, 4), torch.zeros(2, 4))
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(read, static_shapes=True, autotune_effort="none"), args
+        )
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, args, tmp_path / "masked_vector.py", monkeypatch)
+    assert args[2].tolist() == [[3] * 4] * 3
+    assert args[3].tolist() == [[3] * 4] * 2
+    ref = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(
+        args[2:], ref(*args[:2], *(torch.zeros_like(t) for t in args[2:]))
+    )
+
+
+@skipUnlessBackends(["triton"])
+def test_mask_axis_survives_a_single_live_row(tmp_path, monkeypatch):
+    def read(out: torch.Tensor) -> torch.Tensor:
+        for batch, row, col in hl.tile([2, 3, 4], block_size=[2, 2, 4]):
+            pred = (row.index < 3)[:, None] & (col.index < 2)[None, :]
+            out[batch, row, col] = hl.load(
+                batch.index, [slice(None), None, None], extra_mask=pred
+            )
+        return out
+
+    out = torch.full((2, 3, 4), -1, dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(read, static_shapes=True, autotune_effort="none"), (out,)
+        )
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(
+        source, (out,), tmp_path / "masked_batch.py", monkeypatch
+    )
+    assert out.tolist() == [[[0] * 4] * 3, [[1, 1, 0, 0]] * 3]
+    ref = helion.kernel(read, static_shapes=True, ref_mode=helion.RefMode.EAGER)
+    torch.testing.assert_close(out, ref(torch.full_like(out, -1)))
+
+
+@skipUnlessBackends(["triton"])
+def test_coordinate_mask_cannot_add_undeclared_leading_axes(tmp_path, monkeypatch):
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(out: torch.Tensor) -> torch.Tensor:
+        for row, col in hl.tile([2, 4]):
+            keep = (row.index < 1)[:, None]
+            out[row.begin, col] = hl.load(col.index, [slice(None)], extra_mask=keep)
+        return out
+
+    out = torch.full((2, 4), -1, dtype=torch.int32)
+    with cpu_render_target():
+        bound = cpu_bind(masked, (out,))
+        source = bound.to_code(helion.Config(block_sizes=[1, 4]))
+        with pytest.raises(helion.exc.InvalidConfig, match="beyond the view"):
+            bound.to_code(helion.Config(block_sizes=[2, 4]))
+    interpret_triton_selection(source, (out,), tmp_path / "single_row.py", monkeypatch)
+    assert out.tolist() == [[0, 1, 2, 3], [0, 0, 0, 0]]
+
+
+@skipUnlessBackends(["triton"])
+def test_coordinate_mask_cannot_expand_an_untraced_axis():
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def vector(out: torch.Tensor) -> torch.Tensor:
+        for t in hl.tile(2, block_size=1):
+            valid = hl.full([4], True, dtype=torch.bool)
+            v = hl.load(t.index, [None, slice(None)], extra_mask=valid)
+            out[t.begin, :] = v.sum(1)
+        return out
+
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def matrix(out: torch.Tensor) -> torch.Tensor:
+        for t in hl.tile(2):
+            valid = hl.full([2, 4], True, dtype=torch.bool)
+            v = hl.load(t.index, [None, slice(None)], extra_mask=valid)
+            out[t.begin, :] = v.sum(1)
+        return out
+
+    with cpu_render_target():
+        for kernel, width in ((vector, 1), (matrix, 2)):
+            bound = cpu_bind(kernel, (torch.empty(2, width, dtype=torch.int32),))
+            config = (
+                bound.config_spec.default_config()
+                if width == 1
+                else helion.Config(block_sizes=[1])
+            )
+            with pytest.raises(helion.exc.InvalidConfig, match="beyond the traced"):
+                bound.to_code(config)
+
+
+@skipUnlessBackends(["triton"])
+def test_coordinate_mask_shape_constraint_survives_dead_load():
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def sizes(out: torch.Tensor) -> torch.Tensor:
+        for t in hl.tile(2):
+            mask = hl.full([2, 4], True, dtype=torch.bool)
+            v = hl.load(t.index, [None, slice(None)], extra_mask=mask)
+            out[t] = v.size(1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(sizes, (torch.zeros(2, dtype=torch.int32),))
+        with pytest.raises(helion.exc.InvalidConfig, match="beyond the traced"):
+            bound.to_code(helion.Config(block_sizes=[1]))
+
+
+@skipUnlessBackends(["triton"])
+def test_rolling_keeps_the_original_coordinate_constraints():
+    @helion.kernel(backend="triton", static_shapes=True, autotune_effort="none")
+    def masked(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for row in hl.tile(x.size(0)):
+            coord = hl.load(row.index, [slice(None)], extra_mask=row.index < 3)
+            out[row] = (x[row, :] + coord[:, None]).sum(1)
+        return out
+
+    with cpu_render_target():
+        bound = cpu_bind(masked, (torch.ones(8, 128), torch.zeros(8)))
+        ir = bound.host_function.device_ir
+        assert ir._coordinate_mask_extents
+        count = len(ir._coordinate_mask_extents)
+        for chunk in (32, 64):
+            bound.to_code(helion.Config(block_sizes=[4], reduction_loops=[chunk]))
+            assert len(ir._coordinate_mask_extents) == count
 
 
 @skipUnlessBackends(["triton"])

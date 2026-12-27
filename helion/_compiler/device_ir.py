@@ -1665,6 +1665,11 @@ class DeviceIR:
     def __init__(self) -> None:
         super().__init__()
         self.graphs: list[GraphInfo] = []
+        # (traced extent, mask extent). None marks an axis ahead of
+        # the declared view, which must be singleton in this config.
+        self._coordinate_mask_extents: list[
+            tuple[int | torch.SymInt | None, int | torch.SymInt]
+        ] = []
         self.root_ids: list[int] = []
         self.rolled_reductions: list[RolledReductionInfo] = []
         self.phases: list[KernelPhase] = []
@@ -1756,6 +1761,60 @@ class DeviceIR:
             parts.append("\n".join(lines))
         return "\n\n".join(parts)
 
+    def _record_coordinate_masks(self, graph: torch.fx.Graph) -> None:
+        # Even a load whose value is dead can supply an extent to a
+        # shape-only consumer. Preserve that extent's config constraint,
+        # without keeping the FX node or the load alive.
+        from ..language.memory_ops import is_tile_index_load
+        from ..language.memory_ops import load
+
+        for node in graph.find_nodes(op="call_function", target=load):
+            if len(node.args) < 3 or not is_tile_index_load(node):
+                continue
+            index, predicate = node.args[1:3]
+            if not isinstance(predicate, torch.fx.Node) or not isinstance(
+                index, (list, tuple)
+            ):
+                continue
+            mask = predicate.meta.get("val")
+            result = node.meta.get("val")
+            if not isinstance(mask, torch.Tensor) or not isinstance(
+                result, torch.Tensor
+            ):
+                continue
+            for leading in range(mask.ndim - len(index)):
+                self._coordinate_mask_extents.append((None, mask.shape[leading]))
+            for axis, key in enumerate(index):
+                if not isinstance(key, slice):
+                    continue
+                aligned = 0 if mask.ndim == 1 else axis + mask.ndim - len(index)
+                if 0 <= aligned < mask.ndim:
+                    self._coordinate_mask_extents.append(
+                        (result.shape[axis], mask.shape[aligned])
+                    )
+
+    def _check_coordinate_masks(self, config: Config) -> None:
+        from .compile_environment import _to_sympy
+        from .device_function import substitute_configured_block_sizes
+
+        def one(size: int | torch.SymInt) -> bool:
+            if isinstance(size, int):
+                return size == 1
+            return substitute_configured_block_sizes(_to_sympy(size), config) == 1
+
+        for extent, masked in self._coordinate_mask_extents:
+            if extent is None:
+                if not one(masked):
+                    raise exc.InvalidConfig(
+                        "A tile.index mask extends beyond the view. Add None axes "
+                        "to the load index for independent mask dimensions."
+                    )
+            elif one(extent) and not one(masked):
+                raise exc.InvalidConfig(
+                    "The tile.index mask would expand a singleton coordinate "
+                    "beyond the traced load shape"
+                )
+
     def add_graph(
         self,
         graph: torch.fx.Graph,
@@ -1773,6 +1832,11 @@ class DeviceIR:
             ):
                 raise exc.NotAllowedInHelperFunction
         resolve_scalar_index_aliases(graph)
+        if (
+            CompileEnvironment.has_current()
+            and CompileEnvironment.current().codegen_name == "triton"
+        ):
+            self._record_coordinate_masks(graph)
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
         _note_extrema_with_index(graph)
         graph_id = len(self.graphs)
@@ -2601,7 +2665,12 @@ class DeviceIR:
         resulting graphs. The original graphs are never modified.
         """
 
+        if self._coordinate_mask_extents:
+            self._check_coordinate_masks(config)
         temp = copy.copy(self)
+        # Rolling registers new graphs on the copy. Their masks were
+        # already checked above and must not accumulate on the bound IR.
+        temp._coordinate_mask_extents = []
         graphs = self.graphs if roll_reductions else self.source_graphs
         temp.graphs = [g.copy() for g in graphs]
         temp._rebind_control_flow_captures()

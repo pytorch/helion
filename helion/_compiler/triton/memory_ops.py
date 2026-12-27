@@ -22,6 +22,7 @@ from ...language import _decorators
 from ...language.matmul_ops import dot
 from ...language.memory_ops import PREFETCH_SLOT_META
 from ...language.memory_ops import _maybe_materialize_tile_index_load
+from ...language.memory_ops import coordinate_view_mask
 from ...language.memory_ops import load
 from ...language.memory_ops import prefetch
 from ...language.memory_ops import prefetch_is_bulk
@@ -31,9 +32,11 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _to_sympy
 from ..cross_loop_codegen import TaggedRefusal
 from ..cross_loop_codegen import cta_threads
 from ..device_function import SymbolArgument
+from ..device_function import substitute_configured_block_sizes
 from ..host_function import HostFunction
 from ..indexing_strategy import PointerIndexingStrategy
 from ..indexing_strategy import SubscriptIndexing
@@ -389,6 +392,52 @@ def _(state: CodegenState) -> ast.AST:
     raise NotImplementedError(f"Cannot store to type: {type(tensor)}")
 
 
+def _mask_tile_index_view(
+    state: CodegenState, view: ast.Subscript, mask: ast.AST, subscript: Sequence[object]
+) -> ast.AST:
+    """Apply a coordinate mask like reference mode's without_new_axes.
+
+    Only dimensions of size one can disappear at new axes. Other axes
+    select independently, even when a row and column have equal extents.
+    """
+    value = state.proxy_arg(2)
+    dims = value.shape if isinstance(value, torch.Tensor) else ()
+
+    def one(size: int | torch.SymInt) -> bool:
+        if isinstance(size, int):
+            return size == 1
+        return substitute_configured_block_sizes(_to_sympy(size), state.config) == 1
+
+    extra = len(dims) - len(subscript)
+    if coordinate_view_mask(subscript, dims):
+        # Start with the original mask: the pointer path may have already
+        # dropped some singleton axes. Drop only those ahead of the view.
+        mask = state.ast_arg(2)
+        if extra > 0:
+            mask = expr_from_string(
+                f"tl.reshape({{mask}}, {{mask}}.shape[{extra}:])", mask=mask
+            )
+        return expr_from_string("tl.where({mask}, {view}, 0)", mask=mask, view=view)
+
+    # Apply a vector mask to the coordinates before inserting new axes.
+    # A [B] mask on indices[:, None] would otherwise select columns.
+    singleton = all(one(size) for size in dims)
+    if len(dims) > 1 and not singleton:
+        mask = expr_from_string("tl.reshape({mask}, [{mask}.numel])", mask=mask)
+    selected = expr_from_string(
+        "tl.where({mask}, {index}, 0)", mask=mask, index=view.value
+    )
+    if len(dims) > 1 and singleton:
+        # A singleton mask may be a scalar. Drop any surplus axes on
+        # the block returned by the select, which is always reshapeable.
+        selected = expr_from_string(
+            "tl.reshape({value}, {index}.shape)", value=selected, index=view.value
+        )
+    assert isinstance(selected, ast.expr)
+    view.value = selected
+    return view
+
+
 @_decorators.codegen(load, "triton")
 def _(state: CodegenState) -> ast.AST | SharedValue:
     # A store or an atomic that may reach this load, earlier in the same loop
@@ -443,7 +492,12 @@ def _(state: CodegenState) -> ast.AST | SharedValue:
     if isinstance(tensor, torch.Tensor):
         tile_index_result = _maybe_materialize_tile_index_load(state, tensor, subscript)
         if tile_index_result is not None:
-            return tile_index_result
+            if extra_mask is None:
+                return tile_index_result
+            assert isinstance(tile_index_result, ast.Subscript)
+            return _mask_tile_index_view(
+                state, tile_index_result, extra_mask, subscript
+            )
 
         # Use the shared memory op index for indexing strategy
         indexing_idx = device_fn.device_memory_op_index

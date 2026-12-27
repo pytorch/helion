@@ -23,6 +23,21 @@ import helion.language as hl
 from helion.runtime.settings import _get_backend
 
 
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("uses the backend's register representation of tile.index")
+def test_masks_on_tile_index_views() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def copy_indices(out: torch.Tensor) -> torch.Tensor:
+        for t in hl.tile(4, block_size=4):
+            out[0, t] = hl.load(t.index, [slice(None)], extra_mask=t.index < 2)
+            mask = hl.full([1, 1], True, dtype=torch.bool)
+            out[1, t] = hl.load(t.index, [slice(None)], extra_mask=mask)
+        return out
+
+    out = torch.full((2, 4), -1, dtype=torch.int32, device=DEVICE)
+    assert copy_indices(out).tolist() == [[0, 1, 0, 0], [0, 1, 2, 3]]
+
+
 @pytest.mark.cpu_only
 def test_stack_fill_accounts_for_dtype_and_physical_selector_lanes() -> None:
     for source_dtype, result_dtype, value, count, expected in (

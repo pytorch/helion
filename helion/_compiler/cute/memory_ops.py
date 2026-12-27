@@ -45,6 +45,7 @@ from ...language.atomic_ops import ATOMIC_OPS
 from ...language.creation_ops import full
 from ...language.matmul_ops import dot as hl_dot
 from ...language.matmul_ops import dot_scaled as hl_dot_scaled
+from ...language.memory_ops import is_tile_index_load
 from ...language.memory_ops import load
 from ...language.memory_ops import prefetch
 from ...language.memory_ops import store
@@ -11136,14 +11137,7 @@ def _(state: CodegenState) -> object:
     if not isinstance(tensor, torch.Tensor):
         raise exc.BackendUnsupported("cute", f"load tensor type: {type(tensor)}")
 
-    from ...language import tile_index
-
-    tensor_node = state.fx_node.args[0] if state.fx_node is not None else None
-    if (
-        isinstance(tensor_node, torch.fx.Node)
-        and tensor_node.op == "call_function"
-        and tensor_node.target == tile_index
-    ):
+    if state.fx_node is not None and is_tile_index_load(state.fx_node):
         env = CompileEnvironment.current()
         block_id = env.get_block_id(tensor.size(0))
         if block_id is None:
@@ -11156,6 +11150,13 @@ def _(state: CodegenState) -> object:
                 continue
             raise exc.BackendUnsupported(
                 "cute", f"tile_index load index type: {type(idx)}"
+            )
+        if extra_mask is not None:
+            assert isinstance(extra_mask, ast.AST)
+            # Match the active index's width, which can exceed the
+            # tensor's traced dtype. The index variable has no effects.
+            return expr_from_string(
+                f"({index_var} if {{mask}} else {index_var} * 0)", mask=extra_mask
             )
         return expr_from_string(index_var)
 
