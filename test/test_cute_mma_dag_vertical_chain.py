@@ -571,6 +571,28 @@ def test_vertical_chain_is_not_taken_behind_a_root_guard() -> None:
             assert bool(seeds) == chain
 
 
+def test_vertical_chain_keeps_its_partial_k_tiles() -> None:
+    # The chain zero-fills the last 16-deep tile of K = 24 with its own TMA
+    # box, and so the last 32 columns of N = 40.  A warp seed runs the partial
+    # trip of the same K loop under a bound, which must not take the loop from
+    # the chain: every seed of the kernel renders.
+    with gb300_target(), forbid_cuda_work():
+        for k, n in ((24, 40), (40, 32)):
+            args = (
+                torch.empty((38913, k), dtype=torch.bfloat16),
+                torch.empty((64, k), dtype=torch.bfloat16),
+                torch.empty((n, 64), dtype=torch.bfloat16),
+            )
+            bk = _b2b_relu._bind_isolated(args)
+            seeds = bk.config_spec.compiler_seed_configs
+            assert any(
+                seed.config.get(MMA_DAG_EPILOGUE_KEY) == MMA_DAG_EPILOGUE_CHAIN
+                for seed in seeds
+            )
+            for seed in seeds:
+                bk.to_code(seed)
+
+
 @_SM100_GPU
 @pytest.mark.cuda
 def test_vertical_chain_gpu_mlp5_and_nan_propagation() -> None:

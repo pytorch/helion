@@ -159,12 +159,22 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     plan: dict[str, Any] = {
         "may_transpose": sixteen_bit or facts.tf32,
         "may_rewrite": native,
+        "row_alignment": tcgen05_constants.TCGEN05_TMA_ROW_ALIGN_BYTES
+        // facts.dtype.itemsize
+        if native
+        else 1,
     }
     m, n, k = facts.m, facts.n, facts.k
     if m is None or n is None or k is None:
         return MatmulPlan(**plan)
     if native:
         small_n = facts.rank == 2 and tcgen05_small_n_zero_fills(m, n, k, facts.dtype)
+        # The tcgen05 pipeline streams K in tiles. A product too small for it
+        # reads K whole, and the warp MMA DAG runs that dot in either dtype:
+        #     tmp2 = torch.mm(in0[tile_y, :], in1[:, tile_x])
+        #     tmp2 = hl.dot(in0[tile_y, :], in1[:, tile_x], out_dtype=torch.float32)
+        # In a loop over tile_r of a K shorter than one MMA it would lose
+        # that DAG and accumulate in the threads.
         plan["keep_k_loop"] = not tcgen05_shape_rejected(
             m, n, k, facts.dtype, small_n_supported=small_n
         )
@@ -172,7 +182,6 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         # the stored product runs them.
         plan["whole_k"] = (
             facts.rank == 3
-            and facts.out_dtype == facts.dtype
             and tcgen05_shape_rejected(m, n, k, facts.dtype)
             and n >= tcgen05_min_n(facts.dtype)
             and k <= SMALL_MATRIX_WHOLE_K_MAX

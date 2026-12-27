@@ -102,6 +102,7 @@ from .cute_mma_dag import _storage
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import frag_word_blocks
 from .cute_mma_dag import mma_dag_int_slots
+from .cute_mma_dag import store_granule_bytes
 from .cute_mma_dag import swar_byte_ops
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import _TC
@@ -633,8 +634,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         and chunk ``pch`` of a 2-D tile of ``access`` (its rows along tile
         dim ``rows_pos``) exists (None: every packet does): its row does
         (``row_exists``), and so does its first column where the contiguous
-        dim runs ragged, whose extent fills whole packets
-        (``ragged_root_axes``), so the packet is all inside or all past it.
+        dim runs ragged (``ragged_root_axes``): the packet is all past the
+        extent, or ``packet_bytes`` of it are inside.
         A 64-wide tile of B over N = 56 (bf16, 112-byte rows) loads its
         last packet of each row as
             md_zf = cutlass.Int32(16) if md_a2 + md_pc8 * 8 < 56 else cutlass.Int32(0)
@@ -653,6 +654,27 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if guard is not None
         ]
         return " and ".join(terms) if terms else None
+
+    def packet_bytes(self, access: Access, rows_pos: int, pch: str) -> str:
+        """The bytes that exist of a packet of ``access`` that does
+        (``packet_exists``), an Int32: all 16, but for the last one of a row
+        that ends inside a packet. The last row of a tensor of 13 bf16 columns
+        in rows 16 elements apart need not have the three elements of padding
+        that the others have:
+            md_zb = cutlass.Int32(16) if md_a2 + (md_pc8 * 8 + 7) < 13 else cutlass.Int32(10)
+            md_zf = md_zb if md_a2 + md_pc8 * 8 < 13 else cutlass.Int32(0)
+            _helion_mma_dag.cp_async_16_zfill(..., md_zf)"""
+        axis = access.tile_dims[1 - rows_pos]
+        elements = 16 // access.dtype.itemsize
+        if not self.plan.ragged(axis) or axis.dynamic or not axis.extent % elements:
+            return "cutlass.Int32(16)"
+        last = self.row_exists(
+            access, 1 - rows_pos, f"({pch} * {elements} + {elements - 1})"
+        )
+        tail = axis.extent % elements * access.dtype.itemsize
+        return self.bind(
+            "md_zb", f"cutlass.Int32(16) if {last} else cutlass.Int32({tail})"
+        )
 
     def bounds_pred(self, access: Access, coords: Coords) -> str | None:
         """The Int32 predicate of a per-lane load of ``access`` at ``coords``
@@ -676,8 +698,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             md_hi_8 = ldg_bf16_as_f32_pred(md_lb + 2, md_ok_17)
         With column 48's predicate for both, the second load would read
         column 49 (the next row's first element; past the tensor on the last
-        matrix's last row). A paired load moves both or neither
-        (``ragged_root_axes``: a pair never straddles the extent)."""
+        matrix's last row). A paired load moves both or neither."""
         pred = self.bounds_pred(access, coords)
         if paired:
             return pred, None
@@ -1371,7 +1392,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             if guard is not None:
                 src_bytes = self.bind(
                     "md_zf",
-                    f"cutlass.Int32(16) if {guard} else cutlass.Int32(0)",
+                    f"{self.packet_bytes(load, rows_pos, pk.pch)} if {guard}"
+                    " else cutlass.Int32(0)",
                 )
                 self.emit(
                     f"{_RUNTIME}.cp_async_16{suffix}_zfill({dst}, {src}, {src_bytes}{policy})"
@@ -1795,8 +1817,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             ]
             if paired or col_guards[0] == col_guards[1]:
                 # A pair lies wholly inside a ragged contiguous dim's extent or
-                # wholly past it where its moves are pairs (``ragged_root_
-                # axes``): its first column decides.
+                # wholly past it, since ``pairs_aligned`` takes no odd extent:
+                # its first column decides.
                 guard = " and ".join(
                     term
                     for term in (
@@ -2261,7 +2283,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         slot = self.program.frag_slots[store.frag]
         layout = self.slot_layouts[slot]
         positions = access.tile_positions
-        paired = self.pairs_aligned(access, 1) and not store.swap
+        # out[i, :, tile_m] = p.T holds columns 0 and 1 of a fragment 64
+        # elements apart, in two rows of out. Stored as a pair,
+        #     stg_b32(md_lb, pack_bf16x2(md_v, md_v_1))
+        # would write column 1 over the next element of column 0's row.
+        paired = (
+            not store.swap
+            and self.pairs_aligned(access, 1)
+            and store_granule_bytes(store) > access.dtype.itemsize
+        )
         self.hoist_scalars(store.value)
         self.evaluator.enter_frag(slot)
         for am in range(layout.atoms_m):
@@ -3321,19 +3351,32 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
 
     def masked(self, dot: Dot, operand: Operand, coords: Coords, value: str) -> str:
         """``value`` (the operand element at ``coords`` of the operand value)
-        zeroed where its K position is at or past the loop bound."""
+        zeroed where its K position is at or past the loop bound, or past the
+        K of a padded row (``padded_row_axes``).
+
+        An MMA takes 16 columns of a K of 8. The other eight are loaded as
+        zeros, which ``x - mean`` turns into ``-mean``, so that a product of
+        two such operands would be off by ``8 * mean(x) * mean(w)``:
+            md_v_10, md_v_11 = cute.arch.sub_packed_f32x2((md_lo, md_hi), ...)
+            pack_f16x2(cutlass.Float32(md_v_10) if (md_pc2 * 8 + 0 < 8) else cutlass.Float32(0.0), ...)
+        The frontend's ``_mask_to`` does not decide it. An operand has none
+        where the other one is zero there, and yet both may be read again:
+        ``f(x) @ w``, ``v @ f(u)`` and ``f(x) @ f(u)`` share their tiles."""
         end = self.bound_mask_end(dot, operand)
-        if end is None:
+        if end is not None:
+            position = operand.dims.index(dot.k)
+            inside = f"({self.axis_base(dot.k)} + {coords[position]}) < {end}"
+        elif operand.pointwise and dot.k.kind == AXIS_RDIM and self.plan.ragged(dot.k):
+            inside = self.in_bounds(dot.k, coords[operand.dims.index(dot.k)])
+        else:
             return value
-        position = operand.dims.index(dot.k)
-        k = f"({self.axis_base(dot.k)} + {coords[position]})"
         # Both branches of the DSL's conditional expression must share a type.
         if operand.dtype == torch.int8:
             return CompileEnvironment.current().backend.where_expr(
-                f"{k} < {end}", f"cutlass.Int32({value})", "cutlass.Int32(0)"
+                inside, f"cutlass.Int32({value})", "cutlass.Int32(0)"
             )
         return CompileEnvironment.current().backend.where_expr(
-            f"{k} < {end}", f"cutlass.Float32({value})", "cutlass.Float32(0.0)"
+            inside, f"cutlass.Float32({value})", "cutlass.Float32(0.0)"
         )
 
     def ring_ordinal(
@@ -3386,6 +3429,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 tuple(self.scope_path),
             )
         )
+        if region < 0:
+            self.hoists[-1].bound.update(self.name_depth)
         if loop.innermost:
             ring = self.ring_items(loop.index)
             ordinal = self.ring_ordinal(loop, ring)
@@ -3493,7 +3538,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 self.values[loop.index] = var
                 self.emit_outer_iteration(loop, body_written)
                 del self.values[loop.index]
-        self.hoists.pop()
+        hoist = self.hoists.pop()
+        if region < 0:
+            # Threads load an unaligned operand themselves, on every trip:
+            #     for md_i in cutlass.range(0, 2):
+            #         md_lo, md_hi = unpack_bf16x2(ldg_b32_pred(md_p, md_ok))
+            # Reading the bias ahead of two or more such trips measured 0.73x
+            # to 1.10x: x[4000, 256] @ w[256, 12] took 6.1 instead of 4.9 us.
+            own_loads = self.plan.ring_pairs(loop.index, (ROUTE_SYNC,))
+            self.root_hoist = None if own_loads and trip_static != 1 else hoist
         self.fill_aux_anchors(loop.index)
         self.forget_iteration_bases(loop.index)
         # Values memoized inside the loop are not in scope after it.

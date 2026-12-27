@@ -45,6 +45,7 @@ from torch._inductor.utils import sympy_product
 from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
 from torch.fx.operator_schemas import normalize_function
+from torch.fx.passes.reinplace import _is_view_op
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Identity
@@ -79,6 +80,8 @@ from .support import is_native_matmul
 from .support import mix_order_split
 from .support import native_matmul_enabled
 from .support import python_wrapper
+from .support import rounded_dot
+from .support import unrounded_product
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -460,8 +463,9 @@ def _dot_plans(features: SIMDKernelFeatures) -> Iterator[MatmulPlan]:
 
 def dot_keeps_k_loop(features: SIMDKernelFeatures) -> bool:
     """Whether a kernel's dot keeps its loop over K however short K is
-    (MatmulPlan.keep_k_loop): K in one block is written as a stored
-    torch.mm / torch.bmm, which a backend may run on another path."""
+    (MatmulPlan.keep_k_loop): K in one block is written as one torch.mm /
+    torch.bmm, or hl.dot for an fp32 product, which a backend may run on
+    another path."""
     return any(plan.keep_k_loop for plan in _dot_plans(features))
 
 
@@ -676,10 +680,19 @@ def reindex_onto_reduction(
     # config.loop_ordering_after_fusion off, Inductor fuses pointwise nodes
     # of one numel that keep loops of different sizes, and such a group keeps
     # its kernel.
+    #
+    # The node that rounds an addmm keeps the loops of its dot for the same
+    # reason. With the loops of the sum in torch.addmm(bias, a, b).sum(0), it
+    # left the dot to store the fp32 product,
+    #     out0[tile_y, tile_x] = acc
+    # which the sum's kernel read to add the bias and round.
     for dep in pointwise.unmet_dependencies:
         # A buffer's defining op is the node that wrote it, never a fused group.
         producer = scheduler.name_to_buf[dep.name].defining_op
-        if isinstance(producer, SchedulerNode) and not producer.is_reduction():
+        if isinstance(producer, SchedulerNode) and (
+            not producer.is_reduction()
+            or any(rounded_dot(sn) is producer for sn in pointwise.get_nodes())
+        ):
             return 0
     snodes = cast("list[SchedulerNode]", pointwise.get_nodes())
     if pointwise.has_aliasing_or_mutation() or any(
@@ -904,9 +917,10 @@ EXPENSIVE_PROLOGUE_OPS = (
 
 
 def dot_operand_reductions(pw: Pointwise) -> set[str | None]:
-    """The reductions feeding a computed operand. None denotes a pointwise input."""
+    """The reductions feeding a computed operand. None denotes a pointwise
+    input. An addmm counts as its dot."""
     return {
-        buf.get_reduction_type()
+        (unrounded_product(buf) or buf).get_reduction_type()
         for name in pw.get_read_names()
         if isinstance(buf := V.graph.try_get_buffer(name), ComputedBuffer)
     }
@@ -977,6 +991,17 @@ def realize_dot_operand(operand: IRNode) -> None:
     storage.realize()
 
 
+def align_matrix_rows(matrix: IRNode, alignment: int) -> None:
+    """Choose a row pitch for an internal matrix, retaining its logical size."""
+    if alignment == 1 or not isinstance(matrix.maybe_get_layout(), FlexibleLayout):
+        return
+    rows = list(map(int, matrix.get_size()))
+    if len(rows) < 2 or rows[-1] % alignment == 0 or min(rows) <= 1:
+        return
+    rows[-1] = -(-rows[-1] // alignment) * alignment
+    matrix.freeze_layout_with_exact_strides(FlexibleLayout.contiguous_strides(rows))
+
+
 def projected_operand(node: BaseSchedulerNode) -> bool:
     """A pending broadcast can fuse only into its consumer. In any other
     kernel several tiles would write each element. Check the current loop
@@ -990,7 +1015,9 @@ def projected_operand(node: BaseSchedulerNode) -> bool:
 
 
 def reduce_matmul_side_output(
-    scheduler: Scheduler, pointwise: BaseSchedulerNode, reduction: BaseSchedulerNode
+    scheduler: Scheduler,
+    pointwise: BaseSchedulerNode,
+    reduction: BaseSchedulerNode | OutputNode,
 ) -> bool:
     """Whether to break a fusion tie in favor of the row reduction.
 
@@ -1057,16 +1084,18 @@ def reduce_matmul_side_output(
         for read in pointwise.read_writes.reads
         if isinstance(read, MemoryDep) and read.index == write.index
     }
-    return len(dense) >= 2 and any(
-        dep.name in dense
-        and isinstance(
-            producer := scheduler.name_to_buf[dep.name].defining_op, SchedulerNode
-        )
-        and isinstance(producer.node, ComputedBuffer)
-        and producer.is_native_matmul()
-        and tuple(producer.get_ranges()[0]) == (rows, width)
-        for dep in pointwise.unmet_dependencies
-    )
+    if len(dense) < 2:
+        return False
+    for dep in pointwise.unmet_dependencies:
+        producer = scheduler.name_to_buf[dep.name].defining_op
+        dot = rounded_dot(producer) or producer
+        if (
+            dep.name in dense
+            and is_native_matmul(dot)
+            and tuple(dot.get_ranges()[0]) == (rows, width)
+        ):
+            return True
+    return False
 
 
 def project_dot_prologue(
@@ -1147,7 +1176,7 @@ def project_dot_prologue(
         )
         return score
     if not any(
-        sn.is_native_matmul() and write.name in sn.used_buffer_names()
+        is_native_matmul(sn) and write.name in sn.used_buffer_names()
         for sn in consumer.get_nodes()
     ):
         return 0
@@ -1969,6 +1998,53 @@ def sum_reduced_dims(node: torch.fx.Node) -> frozenset[int] | None:
     return frozenset(d % ndim for d in dims)
 
 
+def reduces_matrix_axis(node: torch.fx.Node, axes: Sequence[tuple[int, int]]) -> bool:
+    """Can a reduction use one full matrix axis after views?
+
+    For [P, N, M/P] reduced over (0, 2), collapse the two reduced
+    sizes into M only if their strides form one run with step N.
+    The span alone cannot distinguish gaps from repeated reads.
+    """
+    dims = sum_reduced_dims(node)
+    value = node.all_input_nodes[0].meta.get("val")
+    if (
+        not dims
+        or not isinstance(value, torch.Tensor)
+        or not all(isinstance(v, int) for v in (*value.shape, *value.stride()))
+    ):
+        return False
+    expected = sorted(pair for pair in axes if pair[0] != 1)
+    layout = list(zip(value.shape, value.stride(), strict=True))
+    if sorted(pair for pair in layout if pair[0] != 1) == expected:
+        return True
+    kept = []
+    step = 0
+    extent = 1
+    for i, (size, stride) in enumerate(layout):
+        if size == 1:
+            continue
+        if i in dims:
+            extent *= size
+            step = stride
+        else:
+            kept.append((size, stride))
+    if not step or contiguous_run(value, list(dims), stride=step) != extent * step:
+        return False
+    kept.append((extent, step))
+    return sorted(kept) == expected
+
+
+def same_sum_axes(node: torch.fx.Node, matrix: torch.fx.Node) -> bool:
+    value = matrix.meta.get("val")
+    return (
+        isinstance(value, torch.Tensor)
+        and all(isinstance(v, int) for v in (*value.shape, *value.stride()))
+        and reduces_matrix_axis(
+            node, list(zip(value.shape, value.stride(), strict=True))
+        )
+    )
+
+
 def sibling_sums(node: torch.fx.Node) -> list[torch.fx.Node]:
     """Other aten.sum nodes reducing the same pre-conversion tensor
     (input_sources()[-1]) over the same dims (sum_reduced_dims()): e.g. a
@@ -2566,6 +2642,30 @@ class HelionChoices(InductorChoices):
         computed operand."""
         return self.may_rewrite(mat1) and self.use_native_matmul(mat1, mat2)
 
+    def matmul_output_alignment(self, mat1: IRNode, mat2: IRNode) -> int:
+        """Choose the pitch only for a private, unaliased dot result.
+
+        For a BF16 linear followed by statistics, both kernels index
+        h[y, x] over 483 columns. A 488-element row pitch lets the
+        first kernel issue a TMA store without computing extra columns.
+        Views and graph outputs retain Inductor's layout constraints.
+        """
+        if not self._rewritable(mat1, mat2):
+            return 1
+        plan = self._plan(mat1, mat2)
+        alignment = plan.row_alignment
+        node = V.graph.current_node
+        if (
+            not plan.keep_k_loop
+            or int(mat2.get_size()[-1]) % alignment == 0
+            or node.meta.get("dislike_padding")
+            or any(
+                user.op == "output" or _is_view_op(user.target) for user in node.users
+            )
+        ):
+            return 1
+        return alignment
+
     def stage_matmul_operand(
         self, mat1: IRNode, mat2: IRNode, operand: int
     ) -> int | None:
@@ -2714,6 +2814,103 @@ class HelionChoices(InductorChoices):
         ) or dot_reads_k_whole(features)
 
     @staticmethod
+    def align_dot_reader(
+        producer: BaseSchedulerNode, reader: BaseSchedulerNode, shared: int
+    ) -> int:
+        """Undo a view that split a dot dimension into adjacent loops.
+        A sum of y.view(M, N // 32, 32) over the last two dimensions
+        should read the same tile as y.sum(1). A sum over just 32 must
+        keep the group dimension. A later trial can already credit the
+        shared bytes. Still check a split pointwise view in the dot's
+        coordinates before using that score.
+        """
+        if (
+            inductor_config.cuda_backend != "helion"
+            or config.backend != "cute"
+            or not isinstance(reader, SchedulerNode)
+            or not isinstance(reader.node, ComputedBuffer)
+            or (shared and len(reader.get_ranges()[0]) <= 2)
+            or reader.has_aliasing_or_mutation()
+        ):
+            return shared
+        dot = producer.get_nodes()[0]
+        if (
+            not is_native_matmul(dot)
+            or not (producer.get_buffer_names() & reader.read_writes.buffer_names())
+            or len(dot.get_ranges()[0]) != 2
+        ):
+            return shared
+        sizes = dot.get_ranges()[0]
+        iters, reductions = reader.get_ranges()
+        if sympy_product([*iters, *reductions]) != sympy_product(sizes):
+            return shared
+        if isinstance(reader.node.data, Pointwise) and len(iters) > 2:
+            # For h = (a @ b).view(m, groups, -1) + r, rewriting h as
+            # [m, n] leaves its statistics reading [m, groups, n // groups].
+            # Keep the matching indices when the reduction should take h.
+            if any(
+                reduce_matmul_side_output(dot.scheduler, reader, user.node)
+                for output in reader.get_outputs()
+                for user in output.users
+            ):
+                return 0
+            state = reader.snapshot_loop_state()
+            reader.apply_loop_reindexing(sizes)
+            # Reindexing a bias shared by groups of 128 columns would
+            # emit bias[tile_x.index // 128] in the dot. Keep computed
+            # indices outside the tcgen05 epilogue.
+            #
+            # The reader takes the product or a value that the dot's kernel
+            # made from it. For a stored y = x @ w + b, relu(y) reads tmp3:
+            #     tmp3 = tmp2 + acc
+            #     tmp4 = torch.relu(tmp3)
+            #     out0[tile_y, tile_x] = tmp3
+            #     out1[tile_y, tile_x] = tmp4
+            # Its loads never match the store of acc. Comparing with that
+            # one alone leaves relu in a second kernel that loads y again:
+            #     tmp0 = in0[tile_x]
+            #     tmp1 = torch.relu(tmp0)
+            #     out0[tile_x] = tmp1
+            # A reader of s = relu(c), stored beside x @ w + s, takes nothing
+            # from the product. It keeps its own loop.
+            if any(
+                sn.read_writes.writes <= reader.read_writes.reads
+                for sn in producer.get_nodes()
+                if sn is dot or dot.get_name() in sn.ancestors
+            ) and HelionChoices.full_row_pointwise(reader._body, unit_stride=True):
+                score = dot.scheduler.score_fusion_memory(producer, reader)
+                if score:
+                    _UNFUSED_REINDEX.setdefault(
+                        reader, (frozenset(reader.get_operation_names()), state)
+                    )
+                    return score
+        elif (
+            reader.node.get_reduction_type() in ("sum", "max")
+            and len(reductions) > 1
+            and len(iters) == 1
+            and iters[0] in sizes
+        ):
+            state = reader.snapshot_loop_state()
+            # merge_loops normally runs after fusion. During a trial
+            # tell Inductor to restore [N // 32, 32] if a later check
+            # rejects the fused [N] read.
+            reader._before_loop_state_mutation()
+            reader.merge_loops()
+            reader.refresh_dependencies(normalize=False, need_clear_tiling_cache=True)
+            if len(reader.get_ranges()[1]) == 1:
+                score = dot.scheduler.score_fusion_memory(
+                    producer, reader
+                ) or HelionChoices.align_matmul_reduction(producer, reader)
+                if score and HelionChoices.matmul_reduction(
+                    [*producer.get_nodes(), reader]
+                ):
+                    return score
+        else:
+            return shared
+        reader.restore_loop_state(state)
+        return 0
+
+    @staticmethod
     def align_matmul_reduction(
         producer: BaseSchedulerNode, reader: BaseSchedulerNode
     ) -> int:
@@ -2735,9 +2932,7 @@ class HelionChoices(InductorChoices):
         parts = producer.get_nodes()
         if (
             not isinstance(producer, (SchedulerNode, FusedSchedulerNode))
-            or not isinstance(parts[0], SchedulerNode)
-            or not isinstance(parts[0].node, ComputedBuffer)
-            or not parts[0].is_native_matmul()
+            or not is_native_matmul(parts[0])
             or any(
                 not isinstance(sn, SchedulerNode)
                 or not isinstance(sn.node, ComputedBuffer)
@@ -2774,7 +2969,7 @@ class HelionChoices(InductorChoices):
         return 32 <= n <= 128 and next_power_of_2(n) == n
 
     @staticmethod
-    def full_row_pointwise(body: LoopBody) -> bool:
+    def full_row_pointwise(body: LoopBody, *, unit_stride: bool = False) -> bool:
         # z = (a @ b) + arange(M)[:, None] needs tile_y.index,
         # which has no loop in a full row. Index-based epilogues
         # also lose the tensor-core path. Allow ordinary views,
@@ -2789,6 +2984,15 @@ class HelionChoices(InductorChoices):
                     return False
                 rest -= axis * stride
             if not isinstance(rest, sympy.Integer) or rest < 0:
+                return False
+            # A vector view like bias[::2] would become
+            # reinterpret_tensor(bias, (N,), (2,), 0). The tcgen05
+            # auxiliary load needs one contiguous axis or a scalar.
+            if (
+                unit_stride
+                and index.free_symbols
+                and not any(index.coeff(axis) == 1 for axis in body.iter_vars)
+            ):
                 return False
         return True
 
@@ -2876,19 +3080,25 @@ class HelionChoices(InductorChoices):
                 ):
                     return False
                 if epilogue not in origins:
-                    if len(origins) != 1:
+                    # The inputs' views are also in get_origins(), e.g.
+                    # squeeze(a) @ squeeze(b). Start at the dot itself.
+                    roots = [
+                        n for n in origins if not any(u in origins for u in n.users)
+                    ]
+                    if len(roots) != 1:
                         return False
-                    (origin,) = origins
+                    (matrix,) = roots
+                    origin = matrix
                     while origin is not epilogue:
                         uses = [u for u in origin.users if u.op != "output"]
                         if len(uses) != 1:
                             return False
                         (origin,) = uses
                         target = origin.target
-                        if not isinstance(target, torch._ops.OpOverload) or is_view(
-                            target
-                        ):
+                        if not isinstance(target, torch._ops.OpOverload):
                             return False
+                    if not same_sum_axes(node, matrix):
+                        return False
             product = producers[0]
         if (
             not isinstance(product, ComputedBuffer)
@@ -2960,23 +3170,7 @@ class HelionChoices(InductorChoices):
             pending.extend(user.users)
         if node not in seen:
             return False
-        # The sum can drop singleton dimensions or transpose the two
-        # coordinates. Reshaping [M, N] to [N, M] changes their strides.
-
-        def axes(value: torch.fx.Node) -> list[tuple[int, int]] | None:
-            tensor = value.meta.get("val")
-            if not isinstance(tensor, torch.Tensor) or not all(
-                isinstance(v, int) for v in (*tensor.shape, *tensor.stride())
-            ):
-                return None
-            return sorted(
-                (size, stride)
-                for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
-                if size != 1
-            )
-
-        order = axes(matrix)
-        return order is not None and order == axes(node.all_input_nodes[0])
+        return same_sum_axes(node, matrix)
 
     @staticmethod
     def matrix_operands(
@@ -3005,6 +3199,7 @@ class HelionChoices(InductorChoices):
             }
         ):
             return False
+        product = cast("Reduction", dot.data)
         (r,) = body.reduce_vars
         for read in body.memory_usage[MemoryUsageType.LOAD]:
             index = body.indexing_exprs[read.index_name]
@@ -3012,7 +3207,7 @@ class HelionChoices(InductorChoices):
             if (
                 read.buffer_name is None
                 or read.buffer_name in V.graph.unaligned_buffers
-                or V.graph.get_dtype(read.buffer_name) != dot.get_dtype()
+                or V.graph.get_dtype(read.buffer_name) != product.src_dtype
                 or len(axes) != 1
                 or (order := memory_order(index, [*axes, r], body.var_ranges)) is None
                 # In b.T[tile_x, tile_r] @ a.T[tile_r, :], the slice of
@@ -3026,25 +3221,35 @@ class HelionChoices(InductorChoices):
     def matmul_reduction(nodes: Sequence[BaseSchedulerNode]) -> bool:
         """One terminal reduction over the dot or its tile-local epilogue.
         The matrix may also be returned. A reduction reapplied to the matrix
-        needs a different schedule.
+        needs a different schedule. The matrix of an addmm is the value that
+        the node after the dot rounds.
         """
         if (
             inductor_config.cuda_backend != "helion"
             or config.backend != "cute"
-            or len(nodes) not in (2, 3)
+            or len(nodes) < 2
         ):
             return False
-        dot, *siblings, row = nodes
+        dot, *epilogues, row = nodes
+        if not is_native_matmul(dot):
+            return False
+        # The readers of h = addmm(bias, a, b) take h as the product.
+        source, siblings = dot, epilogues
+        if epilogues and rounded_dot(epilogues[0]) is dot:
+            source, siblings = cast("SchedulerNode", epilogues[0]), epilogues[1:]
+            if not dot.read_writes.writes <= source.read_writes.reads:
+                return False
+        (value,) = source.get_buffer_names()
+        product = cast("ComputedBuffer", dot.node)
+        dtype = cast("ComputedBuffer", source.node).get_dtype()
         if (
             not isinstance(row, SchedulerNode)
             or not isinstance(row.node, ComputedBuffer)
             or not isinstance(row.node.data, Reduction)
             or row.node.data.reduction_type not in ("sum", "max")
-            or not isinstance(dot, SchedulerNode)
-            or not isinstance(dot.node, ComputedBuffer)
-            or not dot.is_native_matmul()
-            or dot.node.get_dtype() not in (torch.bfloat16, torch.float16)
-            or row.node.get_dtype() not in (dot.node.get_dtype(), torch.float32)
+            or dtype not in (torch.bfloat16, torch.float16)
+            or row.node.get_dtype() not in (dtype, torch.float32)
+            or len(siblings) > 1
             or any(sn.has_aliasing_or_mutation() for sn in nodes)
         ):
             return False
@@ -3054,19 +3259,19 @@ class HelionChoices(InductorChoices):
             len(sizes) != 2
             or len(reduction) != 1
             or not all(isinstance(d, sympy.Integer) for d in (*sizes, *reduction))
-            or dot.node.get_size() != list(sizes[::-1] if rows_on_x else sizes)
+            or product.get_size() != list(sizes[::-1] if rows_on_x else sizes)
         ):
             return False
         m, n = sizes
         persistent = HelionChoices.full_reduction_width(int(n))
         if not HelionChoices.matmul_reduction_pays(
-            int(m), int(n), int(reduction[0]), dot.node.get_device_or_error()
+            int(m), int(n), int(reduction[0]), product.get_device_or_error()
         ):
             return False
         # For (a @ b).sum(0), the row of a @ b runs on x after
         # align_matmul_reduction(). Lowering may have already expressed
         # the product as b.T @ a.T with a transposed output layout.
-        layout = dot.node.get_layout()
+        layout = product.get_layout()
         if not (layout.is_transposed() or layout.is_contiguous()):
             return False
         columns = HelionChoices.reduces_matrix_rows(dot)
@@ -3075,27 +3280,46 @@ class HelionChoices(InductorChoices):
         )
         if columns and siblings and not chained:
             return False
+        # The threads that reduce a tile of the product load nothing else. For
+        # F.linear(x, w, b).float().sum(0) CuTe refuses to compile
+        #     tmp3 = in2[tile_x].to(torch.float32) + acc
+        #     ws[tile_y.id, tile_x] = torch.sum(tmp3, -2)
+        # Beside a store of the product they reuse the values with b.
+        names = OrderedSet(sn.get_name() for sn in nodes)
+        buffers = [name for sn in (dot, *epilogues) for name in sn.get_buffer_names()]
+        stored = any(
+            not dot.scheduler.can_buffer_be_removed_through_fusion(name, names)
+            for name in buffers
+        )
+        if not stored and any(
+            dep.name not in buffers for sn in epilogues for dep in sn.read_writes.reads
+        ):
+            return False
         # A full-column sum transposes the product. Keep the original
         # output layout when the product or its epilogue is returned.
         if (
             columns
             and persistent
-            and (siblings or dot.node.get_name() in V.graph.get_output_names())
+            and (
+                siblings
+                or source is not dot
+                or product.get_name() in V.graph.get_output_names()
+            )
         ):
             return False
         if not HelionChoices.matrix_operands(
-            dot.node, dot._body, transpose=columns and persistent
+            product, dot._body, transpose=columns and persistent
         ):
             return False
         if (
             tuple(map(tuple, row.get_ranges())) != ((m,), (n,))
             or row.node.get_size() not in ([m], [m, 1], [1, m])
             or not row.node.get_layout().is_contiguous()
-            or (not chained and row.read_writes.reads != dot.read_writes.writes)
+            or (not chained and row.read_writes.reads != source.read_writes.writes)
             or (
-                dot.node.get_name() not in V.graph.get_output_names()
+                value not in V.graph.get_output_names()
                 and not dot.scheduler.can_buffer_be_removed_through_fusion(
-                    dot.node.get_name(), OrderedSet(sn.get_name() for sn in nodes)
+                    value, OrderedSet(sn.get_name() for sn in nodes)
                 )
             )
         ):
@@ -3118,14 +3342,15 @@ class HelionChoices(InductorChoices):
             and (not persistent or HelionChoices.full_row_pointwise(sn._body))
             and tuple(sn.get_ranges()[0]) == tuple(sizes)
             and (
-                sn.read_writes.reads == dot.read_writes.writes
+                sn is source
+                or sn.read_writes.reads == source.read_writes.writes
                 or (
                     chained
-                    and dot.read_writes.writes <= sn.read_writes.reads
-                    and sn.node.get_dtype() == dot.node.get_dtype()
+                    and source.read_writes.writes <= sn.read_writes.reads
+                    and sn.node.get_dtype() == dtype
                 )
             )
-            for sn in siblings
+            for sn in epilogues
         ) and all(
             not isinstance(user.node, BaseSchedulerNode)
             for output in row.get_outputs()
@@ -3235,7 +3460,9 @@ class HelionChoices(InductorChoices):
         the elements of its array, as Inductor counts the pairs it fuses. A
         pointwise node and a reduction that access a buffer in different
         orders share no data either until the pointwise node is reindexed onto
-        the reduction's loops (reindex_onto_reduction()). A pointwise node
+        the reduction's loops (reindex_onto_reduction()). Nor does a reader of
+        a dot whose view splits a matrix axis, until its loops are merged
+        (align_dot_reader()). A pointwise node
         computing a cat of equal parts stays out of a reduction kernel that
         loops over long chunks or runs (masked_into_looped_split()), and a
         reduction stays out of a BatchNorm over a cat kept as one kernel
@@ -3254,6 +3481,10 @@ class HelionChoices(InductorChoices):
             and HelionChoices.matmul_reduction(group.get_nodes())
             for group in (node1, node2)
         ):
+            # silu(x) keeps the loops [M, N, K] of an earlier pair with the
+            # dot, whose sum over M has since swapped them to [N, M, K].
+            # Inductor's reorder round would try to merge the two.
+            restore_unfused_reindex(node1)
             return False
         if (
             config.backend == "cute"
@@ -3275,7 +3506,10 @@ class HelionChoices(InductorChoices):
                 isinstance(node1, SchedulerNode)
                 and not node1.is_reduction()
                 and (
-                    (node2.is_reduction() and node2.is_native_matmul())
+                    (
+                        node2.is_reduction()
+                        and any(map(is_native_matmul, node2.get_nodes()))
+                    )
                     or (
                         not node2.is_reduction()
                         and node1.group[1][0] == 1
@@ -3314,10 +3548,12 @@ class HelionChoices(InductorChoices):
             shared_data_score = max(
                 shared_data_score, MixOrderReduction.get_fusion_score(node1, node2)
             )
-        elif shared_data_score == 0:
-            shared_data_score = reindex_onto_reduction(
-                scheduler, node1, node2
-            ) or HelionChoices.align_matmul_reduction(node1, node2)
+        else:
+            shared_data_score = (
+                HelionChoices.align_dot_reader(node1, node2, shared_data_score)
+                or reindex_onto_reduction(scheduler, node1, node2)
+                or HelionChoices.align_matmul_reduction(node1, node2)
+            )
         return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
 
     @staticmethod
@@ -3350,7 +3586,8 @@ class HelionChoices(InductorChoices):
         score_fusion_memory() gives such a pair 0: it only breaks ties of the
         memory score. When a matrix has both a pointwise reader and a
         terminal sum or maximum, prefer the dot and pointwise pair on a
-        tie so both readers can use the dot tile. For a returned matmul
+        tie so both readers can use the dot tile. The node that rounds an
+        addmm goes to its dot first (rounded_dot()). For a returned matmul
         epilogue read by a row reduction, break ties with the proximity
         score only (reduce_matmul_side_output())."""
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
@@ -3363,18 +3600,26 @@ class HelionChoices(InductorChoices):
         if (
             inductor_config.cuda_backend == "helion"
             and config.backend == "cute"
-            and isinstance(node1, SchedulerNode)
-            and isinstance(node1.node, ComputedBuffer)
-            and node1.is_native_matmul()
+            and is_native_matmul(dot := rounded_dot(node1) or node1)
             and not node2.is_reduction()
-            and any(
+        ):
+            if rounded_dot(node2) is dot:
+                # First of all, so that the readers of h = addmm(bias, a, b)
+                # rank against each other with h in the dot's kernel.
+                return dataclasses.replace(score, template_score=3)
+            if dot is not node1:
+                # Rank the readers of an addmm as those of its dot, a
+                # reduction. Two pointwise nodes would score higher.
+                score = dataclasses.replace(score, node_type_score=0)
+            if any(
                 isinstance(user.node, SchedulerNode)
-                and HelionChoices.matmul_reduction([node1, node2, user.node])
+                and HelionChoices.matmul_reduction(
+                    [*OrderedSet([dot, node1]), node2, user.node]
+                )
                 for output in node1.get_outputs()
                 for user in output.users
-            )
-        ):
-            return dataclasses.replace(score, node_type_score=1)
+            ):
+                return dataclasses.replace(score, node_type_score=1)
         if HelionChoices.mix_order_reductions(node1, node2):
             return dataclasses.replace(
                 score,

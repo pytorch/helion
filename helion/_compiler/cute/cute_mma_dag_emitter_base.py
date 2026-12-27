@@ -37,6 +37,7 @@ from .cute_mma_dag import AXIS_LOOP
 from .cute_mma_dag import AXIS_RDIM
 from .cute_mma_dag import AXIS_ROOT
 from .cute_mma_dag import BOUND_ID
+from .cute_mma_dag import MMA_DAG_MAX_FRAG_REGS
 from .cute_mma_dag import MMA_DAG_TCGEN05
 from .cute_mma_dag import Access
 from .cute_mma_dag import Axis
@@ -51,12 +52,14 @@ from .cute_mma_dag import _is_pointwise
 from .cute_mma_dag import _node_inputs
 from .cute_mma_dag import _storage
 from .cute_mma_dag import _tile_index_position
+from .cute_mma_dag import _view_index
 from .cute_mma_dag import loop_bound_terms
 from .cute_mma_dag import loop_trip_range
 from .cute_mma_dag import rounded_dot_dtype
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .cute_warp_mma_gemm import warp_mma_warp_layout
 from .math_templates import float_literal
+from .tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -296,7 +299,6 @@ class _Evaluator:
     def evaluate(self, node: Node, coords: Coords) -> str:
         from ...language import _tracing_ops
         from ...language import creation_ops
-        from ...language import view_ops
 
         em = self.emitter
         if node.op == "call_function" and node.target is _tracing_ops._new_var:
@@ -334,7 +336,12 @@ class _Evaluator:
             cached = self._lookup(key)
             if cached is None:
                 inner = self.evaluate(source, coords)
-                fill = em.constant(node.args[1], node.meta["val"].dtype)
+                # Under .bfloat16().T the value is not rounded yet, and both
+                # branches of a conditional expression must share a type.
+                dtype = (
+                    torch.float32 if self.unrounded_scope else node.meta["val"].dtype
+                )
+                fill = em.constant(node.args[1], dtype)
                 cached = em.bind("md_v", f"{inner} if {bounds} else {fill}")
                 self.scopes[-1][key] = cached
             return cached
@@ -412,14 +419,10 @@ class _Evaluator:
         elif node.op == "call_function" and node.target is _tracing_ops._get_symnode:
             val = node.meta["val"]
             result = em.df.sympy_expr(val._sympy_())
-        elif node.op == "call_function" and node.target is view_ops.subscript:
-            index = cast("list[object]", node.args[1])
-            base_coords = tuple(
-                coord
-                for coord, item in zip(coords, index, strict=True)
-                if item is not None
+        elif (index := _view_index(node)) is not None:
+            result = self.evaluate(
+                cast("Node", node.args[0]), _subscript_in(coords, index)
             )
-            result = self.evaluate(cast("Node", node.args[0]), base_coords)
         elif node.op == "call_function" and node.target in (
             torch.ops.aten.permute.default,
             torch.ops.aten.transpose.int,
@@ -511,7 +514,6 @@ class _Evaluator:
         uniform over the pair is rendered once; everything else lane by lane
         through ``evaluate``, which memoizes per (node, coords) so the two
         paths share their inputs."""
-        from ...language import view_ops
 
         lo, hi = lanes
         if lo.coords == hi.coords and lo.element == hi.element and lo.reg == hi.reg:
@@ -549,8 +551,7 @@ class _Evaluator:
                     hi._replace(coords=_permute_in(resolved, hi.coords)),
                 ),
             )
-        elif resolved.op == "call_function" and resolved.target is view_ops.subscript:
-            index = cast("list[object]", resolved.args[1])
+        elif (index := _view_index(resolved)) is not None:
             names = self.pair(
                 cast("Node", resolved.args[0]),
                 (
@@ -596,7 +597,6 @@ class _Evaluator:
         expand -- ``k_i.transpose(-2, -1)`` of ``k_i.to(bf16)``), whose
         rounding a consumer that rounds itself may perform instead; None
         when a pointwise op or anything else sits between."""
-        from ...language import view_ops
 
         source = self.program.resolve(node)
         while source.op == "call_function":
@@ -612,7 +612,7 @@ class _Evaluator:
                     torch.ops.aten.transpose.int,
                     torch.ops.aten.expand.default,
                 )
-                or source.target is view_ops.subscript
+                or _view_index(source) is not None
             ):
                 source = self.program.resolve(cast("Node", source.args[0]))
                 continue
@@ -821,10 +821,15 @@ class _Evaluator:
             )
             op = "lds_f32" if access.dtype == torch.float32 else "lds_b32"
             return em.bind("md_v", f"{_RUNTIME}.{op}({address})")
-        address = em.address(access, coords)
-        # An element past a ragged axis' extent loads as zero (the
-        # frontend's masked-value model), under a predicate.
-        bounds = em.bounds(access, coords)
+        ahead = em.ahead_of_root_loop(access, coords)
+        # The address of a load ahead of the loop is bound there as well.
+        with contextlib.nullcontext() if ahead is None else em.redirected(ahead):
+            address = em.address(access, coords)
+            # An element past a ragged axis' extent loads as zero (the
+            # frontend's masked-value model), under a predicate.
+            bounds = em.bounds(access, coords)
+        if ahead is not None and not ahead.binds(address, bounds or ""):
+            ahead = None
         if access.grouped:
             # Grouped scales are read at the current logical coordinate.
             # They do not share the affine vector ring/prefetch protocol.
@@ -839,7 +844,7 @@ class _Evaluator:
                 self.scopes[-1][("raw", (node, coords))] = value
                 return em.retyped(value, access.dtype)
             return em.bind("md_v", em.typed(value, access.dtype))
-        hoist = em.hoist_level(access, coords)
+        hoist = em.hoist_level(access, coords) or ahead
         if hoist is not None:
             # A loop-invariant per-thread load goes out once, ahead of the
             # loop (in flight under its prologue), and the iterations read
@@ -1253,7 +1258,7 @@ def _split_coord(coord: str) -> tuple[str | None, int]:
     return coord, 0
 
 
-def _subscript_in(coords: Coords, index: list[object]) -> Coords:
+def _subscript_in(coords: Coords, index: Sequence[object]) -> Coords:
     """Coordinates of the base of a ``subscript`` view given the view's."""
     return tuple(
         coord for coord, item in zip(coords, index, strict=True) if item is not None
@@ -1371,6 +1376,14 @@ class _Hoist:
         # The block the loop sits in (values hoisted ahead of it are visible
         # to every block inside the loop).
         self.scope_path = scope_path
+        # The names bound ahead of a root loop, whose hoist outlives it (see
+        # ``ahead_of_root_loop``).
+        self.bound: set[str] = set()
+
+    def binds(self, *texts: str) -> bool:
+        """Whether every name of ``texts`` is bound ahead of the loop."""
+        names = {name for text in texts for name in re.findall(_IDENTIFIER, text)}
+        return names - _MODULES <= self.bound
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1486,6 +1499,8 @@ class MmaDagEmitterBase:
     lane_bases: dict[tuple[object, ...], str]
     redirect: _Hoist | None
     hoists: list[_Hoist]
+    # The root loop emitted last (see ``ahead_of_root_loop``).
+    root_hoist: _Hoist | None = None
     loop_entries: list[_Hoist]
     prefetch_sites: dict[int, dict[tuple[Node, Coords], str]]
     aux_sites: dict[int, dict[tuple[Node, Coords], int]]
@@ -1530,6 +1545,8 @@ class MmaDagEmitterBase:
         self.name_depth[name] = (
             self.redirect.depth if self.redirect is not None else len(self.values)
         )
+        if self.redirect is not None:
+            self.redirect.bound.add(name)
 
     def bind_pair(self, prefix: str, expr: str) -> tuple[str, str]:
         """``a, b = expr`` (a packed f32x2 op's two lanes)."""
@@ -1568,6 +1585,40 @@ class MmaDagEmitterBase:
                 return hoist
         return None
 
+    def ahead_of_root_loop(self, access: Access, coords: Coords) -> _Hoist | None:
+        """The root loop in front of the steps being emitted, if a per-thread
+        scalar load of ``access`` at ``coords`` can go out ahead of it. A bias
+        then arrives while the products run:
+
+            md_sl = ldg_bf16_as_f32(md_lb)
+            md_sl_2 = ldg_bf16_as_f32(md_lb + 2)
+            for md_i in cutlass.range(0, 2):
+                ...
+            md_v, md_v_1 = add_packed_f32x2((md_sl, md_sl_2), (md_c0, md_c1))
+
+        With the loads behind the loop, each thread waits for memory once more
+        before it stores: 2.9 instead of 2.2 us for Q, K and V of 100 queries
+        in DETR. The address must not use a value bound in the loop, and the
+        kernel must not store to the tensor. The values share the registers
+        that fragments may use, so a 128 x 128 tile loads them behind the loop."""
+        hoist = self.root_hoist
+        if hoist is None or self.hoists or self.indent != hoist.indent:
+            return None
+        if access.grouped or not self.readonly(access):
+            return None
+        if not hoist.binds(*coords, self.iter_vars[access.node]):
+            return None
+        if (access.node, coords) in hoist.loads:
+            return hoist
+        words = sum(4 * layout.atoms_m * layout.atoms_n for layout in self.slot_layouts)
+        held = len(hoist.loads) + 1
+        if (
+            words + held > MMA_DAG_MAX_FRAG_REGS
+            or 4 * held > TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
+        ):
+            return None
+        return hoist
+
     def hoist(self, hoist: _Hoist, line: str) -> None:
         """Insert ``line`` ahead of ``hoist``'s loop."""
         self.insert_line(hoist, line)
@@ -1580,6 +1631,7 @@ class MmaDagEmitterBase:
         self.lines.insert(position, f"{anchor.indent}{line}")
         anchors = [
             *self.hoists,
+            *([] if self.root_hoist is None else [self.root_hoist]),
             *(a for v in self.aux_anchors.values() for a, _, _ in v),
             *self.loop_entries,
         ]
@@ -1802,11 +1854,16 @@ class MmaDagEmitterBase:
 
     def pairs_aligned(self, access: Access, cols_pos: int) -> bool:
         """Whether adjacent elements along tile dim ``cols_pos`` may move as
-        one aligned pair (contiguous columns, pair-aligned strides and base)."""
+        one aligned pair (contiguous columns, pair-aligned strides and base,
+        and no odd extent inside a tile: the pair of column 12 of 13 would
+        read past the end of the tensor in its last row)."""
         from .memory_ops import cute_tensor_base_is_aligned
 
         es = access.dtype.itemsize
-        if access.tile_dim_strides[cols_pos] != 1:
+        axis = access.tile_dims[cols_pos]
+        if access.tile_dim_strides[cols_pos] != 1 or (
+            not axis.dynamic and axis.extent % 2 and self.plan.ragged(axis)
+        ):
             return False
         if not cute_tensor_base_is_aligned(
             self.env, access.fake, 2 * es, symbolic_sizes=True

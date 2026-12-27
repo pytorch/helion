@@ -115,6 +115,22 @@ def stored_entry(
     return out
 
 
+def mirrored_batch(a: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A program of the tile's shape stored at the mirrored batch: a scalar
+    store subscript that is an expression of the tile's begin."""
+    batches = a.shape[0]
+    for batch, m, n in hl.tile(
+        (a.shape[0], a.shape[1], w.shape[2]), block_size=(1, None, None)
+    ):
+        e = batch.begin
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(a.shape[2]):
+            acc = torch.addmm(acc, a[e, m, k], w[e, k, n])
+        v = acc.to(torch.float64)
+        out[batches - 1 - e, m, n] = (torch.sin(v) + torch.cos(v)).to(torch.bfloat16)
+    return out
+
+
 def operands(
     device: torch.device | str = "cpu", *, values: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:

@@ -16,6 +16,8 @@ from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.simd import SIMDKernel
 from torch._inductor.codegen.simd import SIMDScheduling
 from torch._inductor.ir import ComputedBuffer
+from torch._inductor.ir import Pointwise
+from torch._inductor.ir import Reduction
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.runtime_utils import last_power_of_2
@@ -35,7 +37,8 @@ if TYPE_CHECKING:
     from torch._inductor.ir import IRNode
     from torch._inductor.scheduler import BaseSchedulerNode
 
-MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+HALF_DTYPES = OrderedSet([torch.float16, torch.bfloat16])
+MATMUL_DTYPES = OrderedSet([*HALF_DTYPES, torch.float32])
 
 # The storage_range() of each graph input that a view leaves, by its name.
 VIEWED_RANGES: weakref.WeakKeyDictionary[
@@ -67,6 +70,36 @@ def is_native_matmul(node: object) -> TypeGuard[SchedulerNode]:
         and isinstance(node.node, ComputedBuffer)
         and node.is_native_matmul()
     )
+
+
+def unrounded_product(value: object) -> ComputedBuffer | None:
+    """The bf16 or fp16 dot whose fp32 results the pointwise buffer `value`
+    rounds, such as the product to which an addmm adds its bias
+    (lowering_of_addmm()). What reads `value` treats it as the dot's result."""
+    if not isinstance(value, ComputedBuffer) or not isinstance(value.data, Pointwise):
+        return None
+    for name in value.data.get_read_names():
+        buffer = V.graph.try_get_buffer(name)
+        if (
+            isinstance(buffer, ComputedBuffer)
+            and isinstance(dot := buffer.data, Reduction)
+            and dot.reduction_type == "dot"
+            and dot.src_dtype in HALF_DTYPES
+            and (dot.src_dtype, torch.float32) == (value.get_dtype(), dot.dtype)
+        ):
+            return buffer
+    return None
+
+
+def rounded_dot(node: object) -> SchedulerNode | None:
+    """The scheduler node of the dot that `node` rounds (unrounded_product())."""
+    if not isinstance(node, SchedulerNode):
+        return None
+    product = unrounded_product(node.node)
+    if product is None:
+        return None
+    dot = node.scheduler.name_to_buf[product.get_name()].defining_op
+    return dot if is_native_matmul(dot) else None
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.
@@ -269,7 +302,8 @@ def dot_layouts(
     for snode in node.get_nodes():
         if not is_native_matmul(snode):
             continue
-        size = cast("ComputedBuffer", snode.node).get_size()
+        product = cast("ComputedBuffer", snode.node)
+        size = product.get_size()
         if 1 in size[-2:]:
             shape = size[1:] if len(size) == 3 and size[0] == 1 else size
             layouts.add((False, tuple(shape)))
@@ -278,7 +312,7 @@ def dot_layouts(
         pointwise = list(body.var_ranges)[: len(snode._sizes[0])]
         (store,) = body.memory_usage[MemoryUsageType.STORE_REDUCTION]
         index = body.indexing_exprs[store.index_name]
-        row_stride = cast("ComputedBuffer", snode.node).get_layout().stride[-2]
+        row_stride = product.get_layout().stride[-2]
         rows_on_x = len(pointwise) >= 2 and index.coeff(pointwise[-1]) == row_stride
         layouts.add((rows_on_x, ()))
     return layouts

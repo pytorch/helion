@@ -1406,3 +1406,54 @@ def test_a_warp_copies_only_its_members_columns_of_a_bias() -> None:
                     )
                 ]
             assert copied == {64: [], 128: [128, 128]}
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def gated_pair(x: torch.Tensor, g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    m, k = x.size()
+    n = g.size(0)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        gate = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        up = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            gate = torch.addmm(gate, xa, g[tile_n, tile_k].T)
+            up = torch.addmm(up, xa, u[tile_n, tile_k].T)
+        y[tile_m, tile_n] = (torch.nn.functional.silu(gate) * up).to(x.dtype)
+    return y
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_products_of_one_short_operand_use_register_mma(dtype: torch.dtype) -> None:
+    # No tcgen05 tile has 16 rows, so the operand analyzer's candidates of
+    # these loops enter no search. The biases are proved disjoint from y0
+    # and y1 only after binding: before that the analyzer has no candidate
+    # and the dag registers its knobs, and rendering with the recorded proof
+    # must not take them back.
+    x = torch.empty((16, 1008), dtype=dtype)
+    w = torch.empty((64, 1008), dtype=dtype)
+    b = torch.empty((64,), dtype=dtype)
+    y = torch.empty((16, 64), dtype=dtype)
+    with gb300_target(), forbid_cuda_work():
+        heads = biased_heads.bind(
+            (x, w, w.clone(), b, b.clone(), y, torch.empty_like(y))
+        )
+        gated = gated_pair.bind((x, w[:16], w[16:32]))
+        for bound in (heads, gated):
+            spec = bound.config_spec
+            assert not spec.tcgen05.search_enabled
+            assert spec.compiler_seed_configs[0].config["cute_mma_dag"] == "warp"
+            configs = [
+                spec.default_config(),
+                *(
+                    config
+                    for _, config in ConfigGeneration(spec).seed_flat_config_pairs()
+                ),
+            ]
+            for config in configs:
+                code = bound.to_code(config)
+                if config.config["cute_mma_dag"] == "warp":
+                    assert code.count("_helion_mma_dag.mma_") >= 2
+                    assert "cute.gemm(" not in code
+            assert len(spec.cute_mma_dag_facts.dots) == 2

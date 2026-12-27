@@ -56,10 +56,12 @@ from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
+from ..support import HALF_DTYPES
 from ..support import MIX_ORDER_LAYOUTS
 from ..support import dot_layouts
 from ..support import factory_names_rdim
 from ..support import indexes_with_int32
+from ..support import is_native_matmul
 from ..support import names_rdim
 from ..support import split_k_reduction
 from ..support import storage_range
@@ -234,8 +236,9 @@ def dot_reduction(node: torch.fx.Node | None) -> tuple[bool, torch.dtype | None]
     reduction's dtype, reached through casts to that dtype only, as
     in ops.reduction(bf16, bf16, "dot", dot) for a bf16 a @ b, or with
     to_dtype(dot, bf16) between them when the product is saved for backward.
-    None for a product read in fp32, as torch.mm(a, b, out_dtype=torch.float32)
-    reads it."""
+    fp32 for a product read in fp32, as torch.mm(a, b, out_dtype=torch.float32)
+    and the bias of an addmm (lowering_of_addmm()) read it. None when the
+    casts disagree."""
     dtypes: list[torch.dtype] = []
     while node is not None and len(node.users) == 1:
         (node,) = node.users
@@ -1349,7 +1352,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         plain = {"load", "to_dtype", "dot", "reduction", "store_reduction", "output"}
         shared = None
         for node in schedule:
-            if not isinstance(node, SchedulerNode) or not node.is_native_matmul():
+            if not is_native_matmul(node):
                 return False
             body = node._body
             loads = body.memory_usage[MemoryUsageType.LOAD]
@@ -4346,13 +4349,30 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #     out0[tile_z, tile_y, tile_x] = acc.to(torch.bfloat16)
             # Both round the fp32 sum once, so the first gives the same result
             # and leaves the backend a plain matmul, which its matmul path can
-            # take as it stands. A product read in fp32 (rounded is None), as
-            # by torch.mm(a, b, out_dtype=torch.float32), keeps the
-            # accumulator: torch.mm of bf16 tiles would round it to bf16.
+            # take as it stands.
             op = "bmm" if batch else "mm"
             tiles = tuple(TILE_NAMES[axis] for axis in self.outer_axes)
             line = f"torch.{op}({lhs}, {rhs})"
             return self.cse.generate(self.compute, line, dtype=rounded, shape=tiles)
+        if (
+            self.persistent_reduction
+            and lhs.dtype == rhs.dtype
+            and lhs.dtype in HALF_DTYPES
+        ):
+            # The same for a product read in fp32, as by the bias of
+            # baddbmm(bias, a, b), before which torch.bmm would round it:
+            #     tmp2 = hl.dot(tmp0, tmp1, out_dtype=torch.float32)
+            #     tmp4 = tmp3 + tmp2  # tmp3 = in2[tile_x].to(torch.float32)
+            #     out0[tile_z, tile_y, tile_x] = tmp4.to(torch.bfloat16)
+            # An accumulator would hold the same sum, but CuTe's default for
+            #     acc = torch.baddbmm(acc, tmp0, tmp1)
+            # over the whole rows is a thread per output, not the MMA that
+            # torch.bmm(tmp0, tmp1) and this hl.dot run on.
+            tiles = self.value_shape(self.outer_axes)
+            line = f"hl.dot({lhs}, {rhs}, out_dtype=torch.float32)"
+            return self.cse.generate(
+                self.compute, line, dtype=torch.float32, shape=tiles
+            )
         # Each dot has its own accumulator, so horizontally fused dots stay apart.
         acc = self.accumulator(0, torch.float32)
         op = "baddbmm" if batch else "addmm"

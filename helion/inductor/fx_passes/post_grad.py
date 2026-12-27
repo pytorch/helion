@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import torch
 from torch._inductor import config as inductor_config
+from torch._inductor.choices import InductorChoices
+from torch._inductor.choices import create_inductor_choices
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._inductor.custom_graph_pass import get_hash_for_files
 from torch._inductor.fx_passes.reinplace import _get_view_base
+from torch._inductor.virtualized import V
 from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from .. import config
@@ -48,9 +51,24 @@ class HelionPostGradPrePass(CustomGraphPass):
     Inductor's post-grad remove_noop_ops runs after it, but its joint-graph
     passes (use_joint_graph_passes, on by default) remove the no-ops before
     it; with them off, a no-op between the cat and its reductions, such as an
-    alias, can stop the split."""
+    alias, can stop the split.
+
+    Every addmm and baddbmm in the graph is still one of the program, which
+    eager rounds once, after the bias. Inductor's patterns add those of
+    a @ b + r later, with the metadata of the add. Its joint-graph passes
+    give the same to an addmm whose + 0 or * 1 they remove. So
+    lowering_of_addmm() would round y = addmm(r, a, b) + 0 twice: 256.5 of
+    the product and -256 of r would give 0 instead of 0.5. Name the target
+    of the program's again."""
 
     def __call__(self, graph: torch.fx.Graph) -> None:
+        if inductor_config.cuda_backend == "helion":
+            for target in (
+                torch.ops.aten.addmm.default,
+                torch.ops.aten.baddbmm.default,
+            ):
+                for node in graph.find_nodes(op="call_function", target=target):
+                    node.meta["original_aten"] = target
         # As Inductor applies its replacements, under pattern_matcher.
         if (
             inductor_config.cuda_backend == "helion"
@@ -136,6 +154,23 @@ def preserve_matmul_output_strides(graph: torch.fx.Graph) -> None:
             source.meta["inductor_realize_to_strides"] = True
 
 
+def use_registered_choices() -> None:
+    """Compile with HelionChoices in any thread.
+
+    Each thread has its own V.choices, and importing helion.inductor sets that
+    of the importing thread. The autograd thread compiles the backward. If it
+    has compiled one with cuda_backend="triton", it keeps InductorChoices, and
+    the matmuls of Helion's backward stay
+
+        extern_kernels.mm(tangents_1, permute_1, out=buf0)
+
+    instead of helion_fused_mm_0(tangents_1, permute_1, buf0). Choices that a
+    user has set in the thread remain."""
+    if type(V.choices) is InductorChoices:
+        choices = create_inductor_choices(inductor_config.inductor_choices_class)
+        V.set_choices_handler(choices)
+
+
 class HelionPostGradPass(CustomGraphModulePass):
     """Runs after Inductor's post-grad passes on a graph with a CUDA tensor, as
     the CUDA device's custom backend pass, after the one that was registered
@@ -154,6 +189,7 @@ class HelionPostGradPass(CustomGraphModulePass):
 
     def __call__(self, gm: torch.fx.GraphModule) -> None:
         if inductor_config.cuda_backend == "helion":
+            use_registered_choices()
             restore_conversions(gm.graph)
         if self.inner is not None:
             self.inner(gm)

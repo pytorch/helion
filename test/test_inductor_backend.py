@@ -1457,12 +1457,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
         self.assertNotIn("acc", source)
 
     def test_persistent_out_dtype(self):
-        # An fp32 product of bf16 operands keeps its accumulator: torch.mm of the
-        # bf16 tiles would round it to bf16.
+        # An fp32 product of bf16 operands is an hl.dot: torch.mm of the bf16
+        # tiles would round it to bf16.
         fn = lambda a, b: torch.mm(a, b, out_dtype=torch.float32)  # noqa: E731
         (source,) = self.compile(fn, randn(40, 32), randn(32, 136), tol=1e-3)
-        self.assertIn("acc = torch.addmm(acc, tmp0, tmp1)", source)
-        self.assertIn("out0[tile_y, tile_x] = acc\n", source)
+        self.assertIn("tmp2 = hl.dot(tmp0, tmp1, out_dtype=torch.float32)", source)
+        self.assertIn("out0[tile_y, tile_x] = tmp2\n", source)
 
     @parametrize("dtype", [torch.bfloat16, torch.float16])
     def test_split_k_reduction_follows_torch_flags(self, dtype):
@@ -2588,6 +2588,38 @@ class TestInductorCute(InductorBackendTestCase):
         self.assertEqual(out, torch.full_like(out, 25.6), atol=0, rtol=0)
 
     @needs_native_matmul
+    def test_matmul_views(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def row_groups(a, b, v):
+            y = (a @ b).view(4096, 8, -1)
+            return y.flatten(1), y.float().sum((1, 2))
+
+        def column_groups(a, b, v):
+            y = a @ b
+            return y, y.unflatten(0, (4, -1)).transpose(1, 2).float().sum((0, 2))
+
+        # The add reads v[tile_x.index // 128], which the dot cannot load.
+        def group_bias(a, b, v):
+            return (a @ b).view(4096, 8, -1) + v.view(1, 8, 1)
+
+        def values(*shape):
+            return torch.randint(-1, 2, shape, dtype=torch.bfloat16, device=DEVICE)
+
+        args = values(4096, 64), values(64, 1024), values(8)
+        for fn, partials in (
+            (row_groups, True),
+            (column_groups, True),
+            (group_bias, False),
+        ):
+            with self.subTest(fn=fn.__name__):
+                dot, _ = self.compile(
+                    fn, *args, expected=fn(*args), backend="cute", tol=0
+                )
+                self.assertEqual("return ws" in dot, partials)
+
+    @needs_native_matmul
     @skipIfRefEager("ref mode does not trace Helion template kernels")
     def test_matmul_epilogue_feeds_template(self):
         # The next SchedulerNode wraps a template, not a native matmul.
@@ -2681,6 +2713,55 @@ class TestInductorCute(InductorBackendTestCase):
                 sources = self.compile(one, x, w, tol=0, backend="cute")
                 self.assertEqual(len(sources), kernels)
                 self.compile(two, x, w, v, b, tol=0, backend="cute")
+
+    @needs_native_matmul
+    def test_addmm_rounds_after_the_bias(self):
+        # 256 + 1 - 256 in bf16. Rounding the product first gives zero.
+        def row_squares(bias, a, b):
+            return torch.addmm(bias, a, b).float().square().sum(-1)
+
+        def inputs(dtype, base):
+            a = torch.zeros((200, 128), device=DEVICE, dtype=dtype)
+            b = torch.zeros((128, 192), device=DEVICE, dtype=dtype)
+            a[:, 0], a[:, 1] = base, 1
+            b[:2] = 1
+            return torch.full((192,), -base, device=DEVICE, dtype=dtype), a, b
+
+        def check(fn, *args, expected):
+            with self.subTest(fn=fn.__name__):
+                self.compile(fn, *args, expected=expected, tol=0, backend="cute")
+
+        # In fp16 the first integer that does not fit is 2049. The second kernel
+        # reads 191 values from each 192-element row. Alternating 1 and 3
+        # exposes a read from the neighboring row.
+        bias, a, b = inputs(torch.float16, 2048)
+        a[1::2, 1] = 3
+        expected = 191 * a[:, 1].float().square()
+        with config.patch(shape_padding=False):
+            check(row_squares, bias[:-1], a, b[:, :-1], expected=expected)
+
+        # K=9 is one block, whose product hl.dot returns in fp32.
+        def pair(bias, x, w):
+            return torch.baddbmm(bias, x, w) * torch.baddbmm(bias, x, w + w)
+
+        bias, a, b = inputs(torch.bfloat16, 256)
+        x, w = a[:, :9], b[:9]
+        ones = torch.ones((200, 192), device=DEVICE, dtype=a.dtype)
+        batch = [t.expand(3, *t.shape).contiguous() for t in (x, w)]
+        check(torch.addmm, bias, x, w, expected=ones)
+        ones3 = ones.expand(3, 200, 192)
+        check(torch.baddbmm, bias, *batch, expected=ones3)
+        check(pair, bias, *batch, expected=258 * ones3)
+
+        # Inductor removes the + 0 and names the addmm after the add.
+        def shifted(bias, x, w):
+            return torch.addmm(bias, x, w) + 0
+
+        def scaled(bias, x, w):
+            return (torch.baddbmm(bias, x, w) * 1).relu()
+
+        check(shifted, bias, x, w, expected=ones)
+        check(scaled, bias, *batch, expected=ones3)
 
     @needs_native_matmul
     def test_singleton_returned_operand(self):

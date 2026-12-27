@@ -36,6 +36,7 @@ from helion._compiler.device_ir import GraphInfo
 from helion._compiler.device_ir import HelperFunctionGraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._testing import cute_epilogue
+from helion._testing.cute_mma_dag_scalar_entries import mirrored_batch
 import helion.language as hl
 from helion.language import memory_ops
 from helion.language import random_ops
@@ -314,34 +315,22 @@ def test_store_at_a_tile_begin_beside_index_tensors_was_a_candidate(group: int) 
     assert names_tcgen05_option(bound.config_spec.default_config().config)
 
 
-@helion.kernel(backend="cute", static_shapes=True, fast_math=False)
-def mirrored_batch(a: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """A program of the tile's shape stored at the mirrored batch: a scalar
-    store subscript that is an expression of the tile's begin."""
-    batches = a.shape[0]
-    for batch, m, n in hl.tile(
-        (a.shape[0], a.shape[1], w.shape[2]), block_size=(1, None, None)
-    ):
-        e = batch.begin
-        acc = hl.zeros([m, n], dtype=torch.float32)
-        for k in hl.tile(a.shape[2]):
-            acc = torch.addmm(acc, a[e, m, k], w[e, k, n])
-        v = acc.to(torch.float64)
-        out[batches - 1 - e, m, n] = (torch.sin(v) + torch.cos(v)).to(torch.bfloat16)
-    return out
-
-
-def test_store_at_an_expression_of_a_tile_begin_keeps_its_lowering() -> None:
+def test_store_at_an_expression_of_a_tile_begin_is_no_epilogue_candidate() -> None:
     # ``out[batches - 1 - tile.begin, rows, columns]`` names no block of the
-    # contraction: the kernel was no tcgen05 candidate and compiled through
-    # the generic lowering, and it still does, under the configs it had.
+    # contraction: the kernel is no candidate of the fragment epilogue planner,
+    # and every config compiles as it did. The MMA dataflow program, which
+    # stores at any scalar subscript, owns the default; the smaller and larger
+    # tiles stay on the generic lowering.
     args = (OPS.a, OPS.w, torch.empty([4, 128, 512], dtype=torch.bfloat16))
-    bound = mirrored_batch._bind_isolated(args)
+    kernel = helion.kernel(
+        mirrored_batch, backend="cute", static_shapes=True, fast_math=False
+    )
+    bound = kernel._bind_isolated(args)
     state = bound.config_spec.tcgen05
     assert not state.search_enabled
     assert state.epilogue_decline is not None
     assert state.epilogue_decline.code == "E-STORE"
-    before = _before_the_forms(mirrored_batch, args)
+    before = _before_the_forms(kernel, args)
     default = _same_search_start(bound, before)
     tiles = [
         helion.Config(block_sizes=[16, 16, 16]),
@@ -349,7 +338,7 @@ def test_store_at_an_expression_of_a_tile_begin_keeps_its_lowering() -> None:
     ]
     for config in (default, *tiles):
         code = bound.to_code(config)
-        assert "tcgen05" not in code
+        assert ("tcgen05" in code) == (config is default)
         assert code == before.to_code(config)
     with pytest.raises(exc.InvalidConfig, match="E-STORE: the store subscripts"):
         bound.to_code(NATIVE)
