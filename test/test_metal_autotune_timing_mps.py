@@ -192,23 +192,44 @@ class TestMetalAutotuneTimingMps(unittest.TestCase):
 
     @_needs_gpu_timestamps
     def test_host_bound_candidates_rank_by_gpu_time(self) -> None:
-        """Two candidates the host dispatches at the same pace, one with far
-        more GPU work: a wall clock reads both at the host's pace, this timer
-        reads the GPU's difference."""
+        """The host dispatches the cheap shader more slowly, but the GPU
+        executes it faster. The two clocks must rank the candidates in
+        opposite orders, even if the GPU-time ratio varies by device."""
         x = torch.zeros(1 << 14, device=DEVICE)
 
         def cheap() -> None:
-            _busy(200)
+            _busy(500)
             _work(x, 16)
 
-        def pricey() -> None:
+        def pricey(reps: int) -> None:
             _busy(200)
-            _work(x, 4096)
+            _work(x, reps)
 
-        t_cheap, t_pricey = metal_autotune.interleaved_bench_metal(
-            [cheap, pricey], repeat=50
+        # Establish the host-bound fixture before checking the GPU timer. If
+        # the pricey shader dominates the wall clock on this device, reduce
+        # its work until the CPU delay gives the opposite order with room
+        # for noise. Do not select a workload using the GPU timer's result.
+        wall_times = []
+        with patch.object(metal_autotune, "_GPU_EVENT_TIMESTAMPS", False):
+            for reps in (4096, 2048, 1024, 512):
+                pricey_call = functools.partial(pricey, reps)
+                wall_cheap, wall_pricey = metal_autotune.interleaved_bench_metal(
+                    [cheap, pricey_call], repeat=50
+                )
+                wall_times.append((reps, wall_cheap, wall_pricey))
+                if wall_cheap - wall_pricey > 0.05:
+                    break
+            else:
+                self.fail(f"No host-bound candidate pair (reps, wall ms): {wall_times}")
+
+        gpu_cheap, gpu_pricey = metal_autotune.interleaved_bench_metal(
+            [cheap, pricey_call], repeat=50
         )
-        self.assertGreater(t_pricey / t_cheap, 4.0)
+        self.assertTrue(
+            0 < gpu_cheap < gpu_pricey < float("inf"),
+            "GPU timer ranked the candidates incorrectly. "
+            f"{wall_times=}, GPU times (ms): {gpu_cheap=:.4f}, {gpu_pricey=:.4f}",
+        )
 
     def test_identical_candidates_measure_the_same(self) -> None:
         """N copies of one kernel rank as a tie: the true ratio is exactly 1
