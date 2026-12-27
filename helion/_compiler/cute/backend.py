@@ -2697,6 +2697,9 @@ class CuteBackend(Backend):
         from .paged_attention_config import paged_attention_config_reason
         from .pdl_ops import config_conflicts_with_required_owner
 
+        if lanes := config_spec.cute_topk_search_lanes:
+            if config.get("cute_topk_lanes_per_row", lanes[0]) not in lanes:
+                return False
         if config.get(GRID_INIT_KEY) and not grid_init_schedule(
             config_spec, config.config
         ):
@@ -4766,6 +4769,13 @@ class CuteBackend(Backend):
                 # output tile (the split index is ``block_idx % divisor``).
                 return f"{index_dtype}(cute.arch.block_idx()[0] // {divisor})"
         return f"{index_dtype}(cute.arch.block_idx()[{dim}])"
+
+    def supports_row_topk(
+        self, dtype: torch.dtype, n: int, k: int, *, largest: bool, matmul: bool
+    ) -> bool:
+        from .inductor_plan import supports_row_topk
+
+        return supports_row_topk(dtype, n, k, largest=largest, matmul=matmul)
 
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         from .inductor_plan import matmul_plan

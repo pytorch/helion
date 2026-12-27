@@ -201,6 +201,7 @@ from ..row_lookahead_config import row_lookahead_config_refusal
 from ..scalar_store_policy import DESCRIPTOR_POLICIES as SCALAR_DESCRIPTOR_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICY_KEY
+from ..selection.ordered_selection import topk_keys_may_fit
 from ..selection.radix_selection_config import ALGORITHM_KEY as RADIX_ALGORITHM_KEY
 from ..selection.radix_selection_config import ALGORITHMS as RADIX_ALGORITHMS
 from ..selection.radix_selection_config import BOOLEAN_KEYS as RADIX_BOOLEAN_KEYS
@@ -1012,7 +1013,10 @@ def enable_cute_affine_scan_search(
 
 
 def enable_cute_topk_search(
-    config_spec: ConfigSpec, selection_dtype: torch.dtype | None = None
+    config_spec: ConfigSpec,
+    selection_dtype: torch.dtype | None = None,
+    *,
+    n: int | None = None,
 ) -> None:
     """Expose the independent row, lane, and vector geometry of top-k."""
     config_spec.cute_topk_search_enabled = True
@@ -1025,6 +1029,12 @@ def enable_cute_topk_search(
             "cute_topk_key_encoder": ("dsl",),
             "cute_topk_defer_value_gathers": (False,),
         }
+    if n is not None:
+        key = "cute_topk_lanes_per_row"
+        lanes = cast("tuple[int, ...]", config_spec.cute_topk_choices[key])
+        keep = tuple(w for w in lanes if topk_keys_may_fit(n, w)) or (max(lanes),)
+        if keep != lanes:
+            config_spec.cute_topk_search_lanes = keep
     # The root emitter supplies its own tiling. Ordinary block sizes do
     # not change its code; retain valid defaults for shared compiler
     # bookkeeping without searching duplicate generated kernels.
@@ -7782,10 +7792,16 @@ def cute_flat_fields(
         # barrier phases) the knob is inert and stays off the surface.
         fields["cute_pointwise_pid_type"] = EnumFragment(choices=("inherit", "flat"))
     if config_spec.cute_topk_search_enabled:
-        fields.update(
-            (key, EnumFragment(choices=choices))
-            for key, choices in config_spec.cute_topk_choices.items()
-        )
+        for key, choices in config_spec.cute_topk_choices.items():
+            search = None
+            if key == "cute_topk_lanes_per_row":
+                search = config_spec.cute_topk_search_lanes
+                if search:
+                    # EnumFragment takes its default from choices[0]. Start
+                    # at a viable width while keeping every explicit config
+                    # legal, including a stored schedule for a narrower row.
+                    choices = search + tuple(w for w in choices if w not in search)
+            fields[key] = EnumFragment(choices=choices, search_choices=search)
     elif config_spec.tcgen05.search_enabled:
         fields.update(surface.flat_fields(config_spec.tcgen05))
         sites = _searched_grouped_tma_slots(config_spec)

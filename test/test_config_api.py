@@ -732,6 +732,17 @@ def _mask_rows_causally_then_sum_them(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _normalize_selected_values(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    probs = x.new_empty(x.size(0), 50)
+    index = torch.empty_like(probs, dtype=torch.int64)
+    for rows in hl.tile(x.size(0)):
+        values, picked = torch.topk(x[rows, :], 50, dim=-1)
+        weights = (values - values.amax(-1)[:, None]).exp()
+        probs[rows, :] = weights / weights.sum(-1)[:, None]
+        index[rows, :] = picked
+    return probs, index
+
+
 def _sum_a_range_then_the_bare_range(x: torch.Tensor) -> torch.Tensor:
     m = x.size(0)
     out = torch.zeros([m, 2], dtype=x.dtype, device=x.device)
@@ -2098,6 +2109,35 @@ class TestConfigAPI(TestCase):
                         spec.normalized_config(config).reduction_loops,
                         [None if pinned else 64 for _, pinned in slots],
                     )
+
+    @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
+    def test_reductions_over_selected_ranks_stay_in_one_block(self) -> None:
+        # The softmax over the top 50 of a row, as in top-k sampling. The
+        # selection yields its 50 values at once. CuTe's default used to
+        # loop over 32 of them at a time, a kernel it refuses to generate
+        # ("torch.topk output that feeds anything but a store"). Triton's
+        # config with that loop added all 50 values in each iteration:
+        #     for roffset_2 in tl.range(0, 50, _REDUCTION_BLOCK_2):
+        #         sum_1_acc = sum_1_acc + topk_values
+        # The slot stays for the configs that were saved with one.
+        x = torch.empty(64, 1024)
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend), cpu_render_target():
+                kernel = helion.kernel(
+                    _normalize_selected_values,
+                    backend=backend,
+                    autotune_effort="none",
+                    static_shapes=True,
+                )
+                bound = cpu_bind(kernel, (x,))
+                (slot,) = bound.config_spec.reduction_loops
+                self.assertTrue(slot.pinned)
+                self.assertEqual(slot.size_hint, 50)
+                config = bound.config_spec.default_config().config
+                self.assertEqual(config["reduction_loops"], [None])
+                code = bound.to_code(helion.Config(**config))
+                saved = helion.Config(**{**config, "reduction_loops": [32]})
+                self.assertEqual(bound.to_code(saved), code)
 
     @skipIfRefEager("ref mode has no config spec or reduction-loop slots")
     def test_reduction_loop_slots_line_up_with_origin_main(self) -> None:

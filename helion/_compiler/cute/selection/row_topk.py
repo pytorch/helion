@@ -22,6 +22,7 @@ from ..row_fragment import row_fragment_logical_extent
 from ..row_fragment import supports_row_fragment_node
 from .ordered_selection import is_ordered_selection
 from .ordered_selection import selection_args
+from .ordered_selection import supports_row_topk
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -249,11 +250,7 @@ def match_row_topk(
     source, k, largest, stable_ties = arguments
     source = resolve(source)
     source_tensor = _tensor(source)
-    if (
-        source_tensor is None
-        or source_tensor.ndim != 2
-        or source_tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-    ):
+    if source_tensor is None or source_tensor.ndim != 2:
         return None
     n = _extent(source_tensor.size(1))
     if k is None:
@@ -262,7 +259,7 @@ def match_row_topk(
     if (
         n is None
         or k is None
-        or not 0 < k <= n <= 32768
+        or not supports_row_topk(source_tensor.dtype, n, k)
         or row_block_id is None
         or row_block_id in noncanonical_block_ids
         or env.block_sizes[row_block_id].reduction
@@ -404,7 +401,11 @@ def match_row_topk(
             or tensor.size(1) not in widths
             or tensor.stride(1) < 0
             or (tensor.size(1) > 1 and tensor.stride(1) == 0)
-            or tensor.stride(0) < (tensor.size(1) - 1) * tensor.stride(1) + 1
+            or tensor.stride(0) <= 0
+            or (
+                tensor.stride(0) <= (tensor.size(1) - 1) * tensor.stride(1)
+                and tensor.stride(1) <= (tensor.size(0) - 1) * tensor.stride(0)
+            )
         ):
             # Conservative span proof: separate rows cannot write the same
             # address, including outputs with padded or sliced column strides.

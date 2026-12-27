@@ -421,6 +421,27 @@ def _qknorm_rc_gpu(
     return out
 
 
+@pytest.mark.parametrize("n", [128, 120])
+def test_online_softmax_sums_small_terms(n: int) -> None:
+    _requires_sm100()
+    # exp(-17) is below half an FP32 ulp at 1. Adding the terms
+    # individually to the leading 1 loses the rest of the subtile.
+    x = torch.zeros(256, 64, dtype=torch.bfloat16, device=DEVICE)
+    x[:, 0] = 1
+    wt = x.new_full((64, n), -17)
+    wt[0, 0] = 0
+    tgt = torch.zeros(256, dtype=torch.int32, device=DEVICE)
+    p = torch.empty(256, 1, dtype=torch.float32, device=DEVICE)
+    args = (x, wt, tgt, p, torch.empty_like(p), torch.empty_like(p))
+    config = helion.Config(block_sizes=[128, 128, 64], pid_type="flat")
+    fn = _lse_ce_gpu.bind(args).compile_config(config)
+    _, _, sums, _ = fn(*args)
+    ref = wt[0].double().exp().sum().float().expand_as(sums)
+    torch.testing.assert_close(
+        sums, ref, atol=2 * torch.finfo(torch.float32).eps, rtol=0
+    )
+
+
 def test_staged_epilogue_lse_ce_tail_n_and_target_gather_gpu() -> None:
     _requires_sm100()
     torch.manual_seed(0)
@@ -623,3 +644,101 @@ def test_full_width_sum_of_bf16_exp() -> None:
     got = _narrow_exp_sum(x, w.T)
     # The exponential rounds to BF16 before the FP32 sum.
     torch.testing.assert_close(got, torch.full_like(got, 31.3671875), atol=0, rtol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _staged_topk(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    softmax: hl.constexpr,
+    renorm: hl.constexpr,
+    transposed: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = w.size(0) if transposed else w.size(1)
+    vals = torch.empty((m, 4), device=x.device, dtype=torch.float32)
+    ids = torch.empty((m, 4), device=x.device, dtype=torch.int32)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            if transposed:
+                acc = torch.addmm(acc, x[tm, tk], w[:, tk].T)
+            else:
+                acc = torch.addmm(acc, x[tm, tk], w[tk, :])
+        if softmax:
+            v, i = torch.topk(torch.softmax(acc, -1), 4, -1)
+        else:
+            v, i = torch.topk(acc, 4, -1)
+        if renorm:
+            v = v / v.sum(-1, keepdim=True)
+        vals[tm, :] = v
+        ids[tm, :] = i.to(torch.int32)
+    return vals, ids
+
+
+# Exercise the three store paths (raw logits, probabilities and renormalized
+# picks) with a padded tile, a single fragment, a partial warp and a full warp.
+# Recheck each store after merging 64-row lane pairs (including a padded
+# half) and after the warp-pair SMEM exchange across a two-CTA tile. A
+# placeholder beating a real -inf or NaN gives an invalid index, and using
+# just half the logits to normalize changes the probabilities.
+@pytest.mark.parametrize(
+    ("softmax", "renorm"), [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize(
+    "n, transposed, rows, ctas",
+    [
+        (8, True, 128, 1),
+        (24, True, 128, 1),
+        (32, True, 128, 1),
+        (17, False, 128, 1),
+        (8, True, 64, 1),
+        (17, False, 64, 1),
+        (64, True, 128, 2),
+    ],
+)
+def test_staged_topk_keeps_valid_columns(
+    n: int, softmax: bool, renorm: bool, transposed: bool, rows: int, ctas: int
+) -> None:
+    _requires_sm100()
+    x = torch.zeros(512, 256, device=DEVICE, dtype=torch.bfloat16)
+    w = torch.zeros(n, 256, device=DEVICE, dtype=torch.bfloat16)
+    x[:, 0] = 1
+    cfg = helion.Config(
+        block_sizes=[rows, 64],
+        tcgen05_cta_group="two" if ctas == 2 else "auto",
+        tcgen05_cluster_m=ctas,
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+    )
+    args = (x, w if transposed else w.T, softmax, renorm, transposed)
+    bound = _staged_topk.bind(args)
+    assert "tcgen05_st_tkv_" in bound.to_code(cfg)
+    launch = bound.compile_config(cfg)
+    # The first product supplies each logit exactly, including infinities.
+    # For k=4, a row with only two finite logits needs two distinct -inf
+    # columns. Empty slots used to supply index zero repeatedly.
+    for first in (
+        [-torch.inf] * 4,
+        [1.0, 0.0, -torch.inf, -torch.inf],
+        [1.0, torch.inf, torch.nan, torch.nan],
+        [torch.nan] * n,
+        [0.0] * (n - 1) + [torch.nan],
+        [torch.inf, 1.0, 0.0, -1.0],
+        [0.0] * 4,
+    ):
+        w[:, 0] = -torch.inf
+        w[-len(first) :, 0] = torch.tensor(first, device=DEVICE, dtype=w.dtype)
+        scores = w[:, 0].float()
+        if softmax:
+            scores = scores.softmax(-1)
+        values, ids = launch(*args)
+        assert ((ids >= 0) & (ids < n)).all()
+        assert (ids.sort(-1).values.diff(dim=-1) != 0).all()
+        # Torch does not specify the index order within ties.
+        for expected in (scores.topk(4).values.expand_as(values), scores[ids.long()]):
+            if renorm:
+                expected = expected / expected.sum(-1, keepdim=True)
+            torch.testing.assert_close(values, expected, equal_nan=True)

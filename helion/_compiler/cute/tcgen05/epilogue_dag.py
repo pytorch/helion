@@ -185,6 +185,7 @@ class EpilogueReduction:
     # For ``op == "topk"``: top-k count (``k <= 8``) and optional fused softmax.
     k_top: int | None = None
     softmax_fused: bool = False
+    softmax_reciprocal: bool = False
     # Index into ``Tcgen05StagedEpilogue.online_lse_pairs`` when fused with a
     # softmax (decomposed or direct ``aten._softmax``).
     softmax_lse_pair_index: int | None = None
@@ -293,6 +294,27 @@ class Tcgen05StagedEpilogue:
     @property
     def is_subgroup_only(self) -> bool:
         return self.subgroup_width is not None
+
+    @property
+    def lane_selection(self) -> bool:
+        # LD.16x64b splits a row by column parity. Selection merges the
+        # winners before writing a row. A tile store needs its own layout.
+        return not self.paired_even_odd and all(
+            s.topk_reduction_index is not None for s in self.stores
+        )
+
+    @property
+    def requires_thread_ownership(self) -> bool:
+        return self.is_subgroup_only or (
+            not self.lane_selection and any(r.op == "topk" for r in self.reductions)
+        )
+
+    @property
+    def exchange_slots_per_row(self) -> int:
+        # Scalar reductions and top-k share scratch. Each selected value
+        # travels with its column, one 32-bit slot each.
+        k = max((r.k_top or 0 for r in self.reductions), default=0)
+        return max(1, len(self.reductions), 2 * k)
 
     @property
     def all_store_nodes(self) -> frozenset[Node]:
@@ -414,6 +436,20 @@ def _is_tile_index_expr(node: Node, n_block_id: int | None) -> bool:
     if n_block_id is None:
         return False
     cur = _unwrap_views(node)
+    # arange(n) == target[:, None] widens tile_n.index to int64.
+    # Widen only a bare tile index. index[:, None].expand_as(acc)
+    # varies by row even when the tile has as many rows as columns.
+    if (
+        cur.target is torch.ops.prims.convert_element_type.default
+        and cur.args[1] == torch.int64
+        and all(
+            user.target in (torch.ops.aten.eq.Tensor, torch.ops.aten.ne.Tensor)
+            for user in cur.users
+        )
+        and isinstance(cur.args[0], Node)
+        and cur.args[0].target is tile_ops.tile_index
+    ):
+        cur = cur.args[0]
     if (
         cur.op == "call_function"
         and cur.target is memory_ops.load
@@ -1091,6 +1127,11 @@ def _is_getitem_of(node: Node, src: Node, idx: int) -> bool:
     )
 
 
+def supports_staged_topk(k: int, *, largest: object) -> bool:
+    """The staged insertion sort keeps up to eight descending entries."""
+    return 1 <= k <= 8 and largest is True
+
+
 def _match_topk_renorm_value(val_node: Node, topk_node: Node) -> bool:
     """True strictly for ``v / torch.sum(v, -1, keepdim=True)`` where ``v = topk[0]``."""
     if (
@@ -1369,11 +1410,7 @@ def analyze_tcgen05_staged_epilogue(
             if len(rnode.args) < 2 or not isinstance(rnode.args[0], Node):
                 return None
             k_top = rnode.args[1]
-            if (
-                not isinstance(k_top, int)
-                or isinstance(k_top, bool)
-                or not (1 <= k_top <= 8)
-            ):
+            if type(k_top) is not int:
                 return None
             dim = rnode.args[2] if len(rnode.args) >= 3 else rnode.kwargs.get("dim", -1)
             if dim not in (-1, 1):
@@ -1383,10 +1420,11 @@ def analyze_tcgen05_staged_epilogue(
                 if len(rnode.args) >= 4
                 else rnode.kwargs.get("largest", True)
             )
-            if largest is not True:
+            if not supports_staged_topk(k_top, largest=largest):
                 return None
             inp = rnode.args[0]
             softmax_fused = False
+            reciprocal = False
             if (
                 inp.op == "call_function"
                 and inp.target is torch.ops.aten._softmax.default
@@ -1398,17 +1436,28 @@ def analyze_tcgen05_staged_epilogue(
                 inp = cast("Node", inp.args[0])
             elif (
                 inp.op == "call_function"
-                and inp.target is torch.ops.aten.div.Tensor
+                and inp.target in (torch.ops.aten.div.Tensor, torch.ops.aten.mul.Tensor)
                 and len(inp.args) >= 2
                 and isinstance(inp.args[0], Node)
                 and isinstance(inp.args[1], Node)
                 and inp.args[0].op == "call_function"
                 and inp.args[0].target is torch.ops.aten.exp.default
             ):
-                sum_node = _unwrap_views(inp.args[1])
+                # exp(x) * w stays a pointwise input to topk. Only a
+                # reciprocal can supply the denominator in the mul form.
+                rhs = _unwrap_views(inp.args[1])
+                sum_node = rhs if inp.target is torch.ops.aten.div.Tensor else None
+                if (
+                    inp.target is torch.ops.aten.mul.Tensor
+                    and rhs.target is torch.ops.aten.reciprocal.default
+                    and len(rhs.args) == 1
+                    and isinstance(rhs.args[0], Node)
+                ):
+                    sum_node = _unwrap_views(rhs.args[0])
                 exp_arg = _unwrap_views(cast("Node", inp.args[0].args[0]))
                 if (
-                    sum_node in reduction_nodes
+                    sum_node is not None
+                    and sum_node in reduction_nodes
                     and exp_arg.op == "call_function"
                     and exp_arg.target is torch.ops.aten.sub.Tensor
                     and not exp_arg.kwargs
@@ -1419,6 +1468,7 @@ def analyze_tcgen05_staged_epilogue(
                     max_node = _unwrap_views(exp_arg.args[1])
                     if max_node in reduction_nodes:
                         softmax_fused = True
+                        reciprocal = inp.target is torch.ops.aten.mul.Tensor
                         inp = exp_arg.args[0]
                         topk_decomposed_softmax[rnode] = (sum_node, max_node)
             reductions.append(
@@ -1430,6 +1480,7 @@ def analyze_tcgen05_staged_epilogue(
                     input_node=inp,
                     k_top=k_top,
                     softmax_fused=softmax_fused,
+                    softmax_reciprocal=reciprocal,
                 )
             )
             reduction_nodes.add(rnode)
@@ -1964,7 +2015,9 @@ def analyze_tcgen05_staged_epilogue(
     if (
         fn_res is not None
         and fn_res[4].rhs_k_stride_dim == 0
-        and not any(store.kind == "row" for store in stores)
+        and not any(
+            store.kind in ("row", "topk_values", "topk_indices") for store in stores
+        )
     ):
         return None
 

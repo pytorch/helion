@@ -194,16 +194,19 @@ def _qknorm_rc_kernel(
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _router_topk_kernel(
-    x: torch.Tensor, w: torch.Tensor
+    x: torch.Tensor, w: torch.Tensor, transposed: hl.constexpr = True
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = x.size()
-    n = w.size(0)
+    n = w.size(0) if transposed else w.size(1)
     out_w = torch.empty([m, 4], dtype=torch.float32, device=x.device)
     out_i = torch.empty([m, 4], dtype=torch.int32, device=x.device)
     for tile_m in hl.tile(m):
         acc = hl.zeros([tile_m, n], dtype=torch.float32)
         for tile_k in hl.tile(k):
-            acc = torch.addmm(acc, x[tile_m, tile_k], w[:, tile_k].T)
+            if transposed:
+                acc = torch.addmm(acc, x[tile_m, tile_k], w[:, tile_k].T)
+            else:
+                acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, :])
         p = torch.softmax(acc, -1)
         v, i = torch.topk(p, 4, -1)
         v = v / torch.sum(v, -1, keepdim=True)
@@ -598,6 +601,16 @@ def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
         code = bk.to_code(cfg)
         assert "tcgen05_st_lse_nm" in code
         assert "cute.where(" in code
+        # Only the fourth tile of 128 has columns past 504. The three
+        # complete ones scan their columns without a comparison.
+        _, scans = code.split(
+            "if tile_offset_1 + cutlass.Int32(128) <= cutlass.Int32(504):\n"
+        )
+        complete, partial = scans.split("else:\n", 1)
+        assert "consumer_release(" in complete
+        assert ".reduce(cute.ReductionOp.ADD, 0.0, 0)" in complete
+        assert "< cutlass.Int32(504)" not in complete
+        assert "[1] < cutlass.Int32(504)" in partial
         assert "if tcgen05_warp_idx == cutlass.Int32(0):" in code
         assert "for _st_s2 in" not in code
         assert "unroll_full=True" not in code
@@ -742,6 +755,80 @@ def test_staged_epilogue_keeps_single_group_default() -> None:
         bound.to_code(default)
 
 
+@pytest.mark.parametrize("m, rows, ctas", [(64, 64, 1), (512, 128, 2)])
+def test_topk_full_row_search(m: int, rows: int, ctas: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((m, 256), dtype=torch.bfloat16)
+        w = torch.empty((64, 256), dtype=torch.bfloat16)
+        bound = _router_topk_kernel._bind_isolated((x, w.T, False))
+        spec = bound.config_spec
+        assert spec.tcgen05.search_enabled
+        # Check all seeds, but render only the default for each ownership.
+        layouts = set()
+        for seed in spec.autotune_seed_configs():
+            group = seed.config.get("tcgen05_cluster_m", 1)
+            assert (seed.config.get("tcgen05_cta_group") == "two") == (group == 2)
+            layouts.add((seed.block_sizes[0], group))
+        assert (rows, ctas) in layouts
+        assert layouts <= {(64, 1), (128, 1), (128, 2), (256, 2)}
+        default = spec.default_config()
+        assert default.block_sizes[0] == rows
+        assert default.config["tcgen05_cluster_m"] == ctas
+        source = bound.to_code(default)
+        assert "cute.gemm(" in source
+        assert "tcgen05_st_tk_rsum" in source
+        assert ("tcgen05_st_exch" in source) == (ctas == 2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _topk_full_slice(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    values: torch.Tensor,
+    side: torch.Tensor,
+    other: torch.Tensor,
+    op: hl.constexpr,
+) -> None:
+    m, k = x.size()
+    for i in hl.tile(m):
+        acc = hl.zeros([i, wt.size(1)], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], wt[t, :])
+        values[i, :] = torch.topk(acc, 4, -1).values
+        if op == "sum":
+            other[i, 0] = side[i, :].sum(-1)
+        elif op == "store":
+            other[i, :] = side[i, :] + 1
+
+
+@pytest.mark.parametrize("op", ["none", "sum", "store"])
+def test_topk_full_slice_ownership(op: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((64, 256), dtype=x.dtype).T
+        outputs = tuple(torch.empty((512, 4)) for _ in range(3))
+        bound = _topk_full_slice._bind_isolated((x, wt, *outputs, op))
+        spec = bound.config_spec
+        assert spec.tcgen05.staged_epilogue
+        # The four-column slice has an ID even without a reduction over it.
+        # Neither a sum nor a store beside top-k belongs to the epilogue.
+        assert spec.reduction_block_ids
+        facts = spec.tcgen05.pipeline_smem_facts
+        if op != "none":
+            assert facts is None
+            return
+        assert facts is not None and facts.exchange_bytes == 64 * 4 * 2 * 4
+        single = bound.to_code(helion.Config(block_sizes=[64, 64], pid_type="flat"))
+        assert "shuffle_sync_bfly(tcgen05_st_tkv_" in single
+        assert "shuffle_sync_bfly(tcgen05_st_tki_" in single
+        pair = bound.to_code(staged_pair_config())
+        assert (
+            "tcgen05_st_exch = cute.arch.alloc_smem(cutlass.Float32, cutlass.Int32(512))"
+            in pair
+        )
+        assert " = tcgen05_st_tki_0_3.bitcast(cutlass.Float32)" in pair
+
+
 def test_router_topk_softmax_analysis() -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((512, 256), dtype=torch.bfloat16)
@@ -759,8 +846,44 @@ def test_router_topk_softmax_analysis() -> None:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _weighted_exp_topk_kernel(
+    x: torch.Tensor, wt: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    values = torch.empty([m, 4], dtype=torch.float32, device=x.device)
+    indices = torch.empty([m, 4], dtype=torch.int32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
+        v, i = torch.topk(torch.exp(acc) * scale[None, tile_n], 4, -1)
+        values[tile_m, :] = v
+        indices[tile_m, :] = i.to(torch.int32)
+    return values, indices
+
+
+def test_weighted_exp_topk_keeps_pointwise_input() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=torch.bfloat16)
+        scale = torch.empty(128)
+        bound = _weighted_exp_topk_kernel._bind_isolated((x, wt, scale))
+        plan = _staged_plan(bound)
+        assert plan is not None
+        assert not plan.online_lse_pairs
+        (topk,) = plan.reductions
+        assert topk.op == "topk" and not topk.softmax_fused
+        assert topk.input_node.target is torch.ops.aten.mul.Tensor
+        assert topk.input_node.args[0].target is torch.ops.aten.exp.default
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_st_tkv_" in code
+        assert "cute.math.exp(" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _tiled_softmax_topk_codegen_kernel(
-    x: torch.Tensor, wt: torch.Tensor
+    x: torch.Tensor, wt: torch.Tensor, form: hl.constexpr = "softmax"
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = x.size()
     _, n = wt.size()
@@ -770,12 +893,38 @@ def _tiled_softmax_topk_codegen_kernel(
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
-        p = torch.softmax(acc, -1)
+        if form == "softmax":
+            p = torch.softmax(acc, -1)
+        else:
+            e = torch.exp(acc - torch.amax(acc, 1)[:, None])
+            total = e.sum(-1, keepdim=True)
+            if form == "reciprocal":
+                p = e * torch.reciprocal(total)
+            elif form == "divide":
+                p = e / total
+            elif form == "multiply":
+                p = e * total
+            else:
+                p = e / torch.reciprocal(total)
         v, i = torch.topk(p, 4, -1)
         v = v / torch.sum(v, -1, keepdim=True)
         out_w[tile_m, :] = v
         out_i[tile_m, :] = i.to(torch.int32)
     return out_w, out_i
+
+
+def test_topk_preserves_softmax_scaling() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=torch.bfloat16)
+        for form in ("divide", "reciprocal", "multiply", "divide_by_reciprocal"):
+            bound = _tiled_softmax_topk_codegen_kernel._bind_isolated((x, wt, form))
+            if form in ("multiply", "divide_by_reciprocal"):
+                assert _staged_plan(bound) is None
+                continue
+            code = bound.to_code(helion.Config(block_sizes=[128, 64]))
+            assert "cute.math.exp(tcgen05_st_tkv_" in code
+            assert ("* (cutlass.Float32(1.0) / " in code) == (form == "reciprocal")
 
 
 def test_tiled_softmax_topk_codegen_and_all_neg_inf_lse_nan() -> None:
@@ -940,10 +1089,12 @@ def _lse_ce_int64_target_kernel(
     pmax: torch.Tensor,
     psum: torch.Tensor,
     ptl: torch.Tensor,
+    widen: hl.constexpr = False,
+    rename: hl.constexpr = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     m, k = x.size()
     _, n = wt.size()
-    for tile_m, tile_n in hl.tile([m, n], block_size=[None, 128]):
+    for tile_m, tile_n in hl.tile([m, n], block_size=[128 if rename else None, 128]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, x[tile_m, tile_k], wt[tile_k, tile_n])
@@ -951,7 +1102,13 @@ def _lse_ce_int64_target_kernel(
         mx = torch.amax(vf, 1)
         pmax[tile_m, tile_n.id] = mx
         psum[tile_m, tile_n.id] = torch.sum(torch.exp(vf - mx[:, None]), 1)
-        hit = tile_n.index[None, :] == target[tile_m][:, None]
+        column = target[tile_m]
+        if rename:
+            hit = tile_n.index[:, None].expand_as(vf).to(torch.int64) == column[:, None]
+        elif widen:
+            hit = tile_n.index.to(torch.int64) == column[:, None]
+        else:
+            hit = tile_n.index[None, :] == column[:, None]
         ptl[tile_m, tile_n.id] = torch.sum(torch.where(hit, vf, 0.0), 1)
     return pmax, psum, ptl
 
@@ -1071,6 +1228,19 @@ def test_staged_epilogue_guards_amin_mean_int64_target_and_ewg_refusal() -> None
         code_ce = bk_ce.to_code(cfg)
         assert "cutlass.Int64(" in code_ce
         assert "tcgen05_st_lse_msub" in code_ce
+        widened = _lse_ce_int64_target_kernel._bind_isolated(
+            (x, wt, target, pmax, psum, ptl, True)
+        )
+        code = widened.to_code(cfg)
+        assert "cute.gemm(" in code
+        assert "tcgen05_st_lse_msub" in code
+        assert "cutlass.Int64(" in code
+        # index[:, None] is constant across columns. Lowering it as
+        # col == target would select one column instead of a whole row.
+        renamed = _lse_ce_int64_target_kernel._bind_isolated(
+            (x, wt, target, pmax, psum, ptl, False, True)
+        )
+        assert _staged_plan(renamed) is None
 
         # Negative admission guards: multi tile store, tiled dependent reduction,
         # topk(largest=False), and tile_m.index must all be declined.

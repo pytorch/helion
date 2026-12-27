@@ -51,6 +51,17 @@ class MatmulFacts:
 
 
 @dataclasses.dataclass(frozen=True)
+class ReducedGrid:
+    """The grid of a dot whose epilogue reduces each tile."""
+
+    # Output slots in all of its waves, including padding and idle SMs.
+    elements: int
+    # Device time that the dot alone saves with a grid of its own, in
+    # equivalent multiply-adds.
+    lost_macs: float
+
+
+@dataclasses.dataclass(frozen=True)
 class MatmulTile:
     """Representative geometry for costing a dot. Does not constrain tuning."""
 
@@ -67,6 +78,14 @@ class MatmulTile:
     partial_rows: int
     partials: bool = False
     rates: MatmulRates | None = None
+    # Requested bytes per tile row for partial results and their fold reads.
+    partial_bytes: int = 0
+    # Grids of a kernel that reduces each of its tiles, or whole rows.
+    partials_grid: ReducedGrid | None = None
+    full_width_grid: ReducedGrid | None = None
+    # Strips in which a CTA stores a tile of whole rows: thirteen of 16 columns
+    # for the 208 that hold a row of 200. Zero on a CTA pair.
+    full_width_strips: int = 0
 
     @property
     def programs(self) -> int:
@@ -109,6 +128,10 @@ class MatmulRates:
     bandwidth: float  # bytes/s
     mma: float  # multiply-adds/s
     launch: float = 1.05e-6  # seconds per launch, measured with one-warp kernels
+    # Staging one strip of a tile for its TMA store, where all threads of the
+    # CTA wait for each other before and after it, and each column in it.
+    strip: float = 0.16e-6
+    strip_column: float = 0.004e-6
 
     def split_seconds(self, intermediate_bytes: int) -> float:
         """Launching another kernel and writing and rereading the live result."""

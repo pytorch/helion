@@ -1937,6 +1937,8 @@ def _paired_pipeline_seed_configs(
     # graphs over cold inputs, in one process).
     one_tile = repair.batched_pair128_one_tile_matrices(state)
     for bm in (128, 256):
+        if state.staged_thread_rows and bm != TCGEN05_TWO_CTA_BLOCK_M:
+            continue
         for bn in (64, 128, 256):
             for bk in (
                 (64, 128, 256) if pipeline_facts.input_dtype_bytes == 1 else (64, 128)
@@ -3812,7 +3814,7 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             "tcgen05_ab_stages": 2,  # set below, from the ring that fits
             "tcgen05_c_stages": 2,
             "tcgen05_acc_stages": 2,
-            "l2_groupings": [1],
+            "l2_groupings": [1] * len(state.config_spec.l2_groupings),
             "tcgen05_l2_swizzle_size": 1,
             "tcgen05_persistence_model": "static_persistent",
             "tcgen05_strategy": "role_local_monolithic",

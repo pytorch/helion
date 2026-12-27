@@ -42,6 +42,7 @@ from . import target_facts
 from .analysis.match_common import node_tensor
 from .atomic_output_promotions import fresh_half_atomic_outputs
 from .dense_aligned_n import ALIGNED_N_CHOICES
+from .dense_aligned_n import PARTIAL_BYTES_PER_UNIT
 from .dense_aligned_n import TILE_N_KEY as DENSE_TILE_N_KEY
 from .dense_aligned_n import carrier_n
 from .dense_aligned_n import dense_aligned_n_mn_b_atom_bytes
@@ -1589,17 +1590,6 @@ def workspace_tile_n_choices(proof: SplitKWorkspaceProof) -> tuple[int, ...]:
     )
 
 
-# The partials' bytes per unit of ``pair_tile_wave_cost``, whose unit is one
-# output column of a 256-row CTA pair over a 64-deep K block (2 x 256 x 64
-# FLOP at a pair's ~30 TFLOP/s, ~1.1 ns on GB300; a 256x256 tile's K block
-# costs 256): the producer's epilogues store the partials after the last
-# wave's K loop and the reducer reads them back, at about the HBM rate (~8
-# TB/s, ~8.7 KB per 1.1 ns). Measured on GB300: bf16 2304 x 768 x 25344 on
-# 256x192 tiles in four partitions (two waves of 99 K blocks) against two
-# (one wave of 198), 28 MB more fp32 partials, 59.78 against 55.54 us.
-WORKSPACE_PARTIAL_BYTES_PER_UNIT = 8700
-
-
 def workspace_modeled_cost(
     proof: SplitKWorkspaceProof,
     *,
@@ -1616,7 +1606,7 @@ def workspace_modeled_cost(
     ``plain_store_chunk``-deep K loop on its ``bm`` x ``bn`` pair, plus the
     partials' traffic, which the producer stores and the reducer reads back
     (``2 x partitions x M x N`` elements of ``partial_bytes``:
-    ``WORKSPACE_PARTIAL_BYTES_PER_UNIT``).
+    ``PARTIAL_BYTES_PER_UNIT``).
 
     Wave quantization ranks the partition counts of one tile as the wave
     fill does, and ranks the tiles against each other: bf16 2304 x 768 x
@@ -1646,7 +1636,7 @@ def workspace_modeled_cost(
         stream_cost=stream_cost,
     )
     traffic = 2 * partitions * proof.m * proof.n * partial_bytes
-    return mainloop + traffic / WORKSPACE_PARTIAL_BYTES_PER_UNIT
+    return mainloop + traffic / PARTIAL_BYTES_PER_UNIT
 
 
 def workspace_tile_max_stages(

@@ -7,6 +7,8 @@ The CPU side, which pins the rendered walk, is
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -733,13 +735,24 @@ def test_gelu_bwd_pre_cast_epi32_clc_and_tile224_gpu(fast_math: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "dtype,kind", [(torch.bfloat16, "sum"), (torch.float16, "max")]
+    "dtype,kind",
+    [
+        (torch.bfloat16, "sum"),
+        (torch.float16, "max"),
+        (torch.float16, "min"),
+        (torch.bfloat16, "min"),
+    ],
 )
 def test_xy_partials_mask_the_last_tiles(dtype: torch.dtype, kind: str) -> None:
     # Neither output axis nor K ends at the tile boundary. All-negative
-    # maxima catch using the sum identity (zero) in place of -inf.
+    # maxima and all-positive minima catch using the sum identity (zero) in
+    # place of -inf and inf. A NaN is the extremum of its row and columns.
     a = torch.rand((3, 144, 80), device=DEVICE, dtype=dtype)
-    w = -torch.rand((3, 208, 80), device=DEVICE, dtype=dtype)
+    w = torch.rand((3, 208, 80), device=DEVICE, dtype=dtype)
+    if kind == "min":
+        a[1, 140, 7] = math.nan
+    else:
+        w = -w
     args = (a, w.mT, kind)
     bound = bmm_xy_partials.bind(args)
     config = helion.Config(
@@ -748,10 +761,14 @@ def test_xy_partials_mask_the_last_tiles(dtype: torch.dtype, kind: str) -> None:
     assert "tcgen05_acc_pipeline" in bound.to_code(config)
     bound.set_config(config)
     out, x, y = bound(*args)
-    torch.testing.assert_close(out, torch.bmm(a, w.mT), rtol=0.02, atol=0.01)
-    reduce = torch.sum if kind == "sum" else torch.amax
+    torch.testing.assert_close(
+        out, torch.bmm(a, w.mT), rtol=0.02, atol=0.01, equal_nan=True
+    )
+    reduce = {"sum": torch.sum, "max": torch.amax, "min": torch.amin}[kind]
     for dim, actual in ((2, x), (1, y)):
         expected = torch.stack(
             [reduce(t, dim=dim) for t in out.float().split(128, dim=dim)], dim=dim
         )
-        torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-5)
+        torch.testing.assert_close(
+            actual, expected, atol=1e-3, rtol=1e-5, equal_nan=True
+        )

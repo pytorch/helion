@@ -77,6 +77,7 @@ from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
 from .dynamo import dynamo_backend
 from .fx_passes.explicit_casts import register_explicit_casts
+from .fx_passes.gelu import register_gelu
 from .fx_passes.post_grad import HelionPostGradPass
 from .fx_passes.post_grad import HelionPostGradPrePass
 from .fx_passes.post_grad import register_pre_pass
@@ -110,7 +111,7 @@ def _register() -> None:
     options' "helion." namespace, which puts it in the FX graph cache key,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
     before it, HelionPostGradPrePass as a post-grad custom pre-pass, after any
-    set before it, the decomposition of fx_passes.explicit_casts and the user
+    set before it, the decompositions of explicit casts and GELU and the user
     lowerings of helion.inductor.lowering (both inert outside the compiles
     helion.inductor serves; see there). Under
     cuda_backend "helion", MPS kernels are Helion's too where helion.backend
@@ -121,6 +122,7 @@ def _register() -> None:
     register_bmm()
     register_lowerings()
     register_pre_pass()
+    register_gelu()
     register_explicit_casts()
     if inductor_config._post_fusion_custom_pass is None:
         inductor_config._post_fusion_custom_pass = FuseMatmulReductions()

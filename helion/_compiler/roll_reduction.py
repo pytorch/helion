@@ -19,6 +19,7 @@ from ..language.matmul_ops import dot_scaled as hl_dot_scaled
 from ..language.memory_ops import load
 from ..language.memory_ops import prefetch
 from ..language.memory_ops import prefetch_is_bulk
+from ..language.memory_ops import store
 from ..language.reduce_ops import _reduce
 from ..language.reduce_ops import histogram
 from ..language.scan_ops import _associative_scan
@@ -216,19 +217,49 @@ class ReductionRoller:
                 and self._selects_over_rdim(node)
             ):
                 return False
-            # ``k`` sizes the results' dim, which spans the rolled dim when it
-            # resolves to that block (a literal extent, the reduction block of
-            # that extent: ``literal_dims``) or the two extents are the same.
-            _source, k, _dim, _largest = topk_args(node)
-            size = self.rdim.size
-            env = CompileEnvironment.current()
-            return not (
-                (isinstance(size, int) and size == k)
-                or env.resolve_block_id(k) == self.rdim.block_id
-            )
+            return not self._ranks_span_rdim(node)
         return (
             isinstance(lowering := node.meta["lowering"], ReductionLowering)
             and lowering.block_index == self.rdim.block_id
+        )
+
+    def _ranks_span_rdim(self, node: torch.fx.Node) -> bool:
+        """Whether the ``k`` results of a top-k lie along the rolled dim."""
+        # ``k`` sizes the results' dim, which spans the rolled dim when it
+        # resolves to that block (a literal extent, the reduction block of
+        # that extent: ``literal_dims``) or the two extents are the same.
+        _source, k, _dim, _largest = topk_args(node)
+        size = self.rdim.size
+        return (isinstance(size, int) and size == k) or (
+            CompileEnvironment.current().resolve_block_id(k) == self.rdim.block_id
+        )
+
+    def reads_selected_ranks(self, graph: torch.fx.Graph) -> bool:
+        """Check if a computation over the rdim reads the ranks of a top-k.
+
+            values, indices = torch.topk(x[row, :], 50)
+            total = torch.sum(values, -1)
+
+        The selection produces its 50 ranks together, before a loop over
+        them. Every chunk of that loop would add all of them again:
+
+            for rank in range(0, 50, 32):
+                acc = acc + values
+
+        Such a dim stays persistent and keeps its reduction_loops slot,
+        pinned (``ReductionLoopSpec.pinned``): older versions offered it.
+        Ranks that are only stored leave the dim to its other reads, e.g.
+        ``flags[row, :]`` in the mask of that store.
+        """
+        return any(
+            node.target is torch.ops.aten.topk.default
+            and self._ranks_span_rdim(node)
+            and any(
+                user.target is not store
+                for result in node.users
+                for user in result.users
+            )
+            for node in graph.nodes
         )
 
     def _selects_over_rdim(self, node: torch.fx.Node) -> bool:

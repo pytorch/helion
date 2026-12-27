@@ -32,6 +32,7 @@ from ...autotuner.config_spec import CuteLaneLayoutSpec
 from ...autotuner.config_spec import CuteReductionReloadSpec
 from ...autotuner.config_spec import CuteVectorWidthSpec
 from ...autotuner.config_spec import NumThreadsSpec
+from ...language import memory_ops
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..fx_side_effects import is_impure_node
@@ -149,7 +150,6 @@ def _side_effect_reads_a_tile(
     # The language and DeviceIR finish registering their lowerings after
     # this search module is imported.
     from ...language import _tracing_ops
-    from ...language import memory_ops
     from ...language.atomic_ops import ATOMIC_OPS
     from ..device_ir import IfGraphInfo
     from ..device_ir import control_flow_child_graph_ids
@@ -1506,8 +1506,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             config_spec._cute_tcgen05_config.dual_b_allowed_stores = (
                 dual_b.all_stores if dual_b is not None else None
             )
-            config_spec._cute_tcgen05_config.staged_epilogue = (
-                candidate.staged_epilogue is not None
+            staged = candidate.staged_epilogue
+            config_spec._cute_tcgen05_config.staged_epilogue = staged is not None
+            config_spec._cute_tcgen05_config.staged_thread_rows = (
+                staged is not None and staged.requires_thread_ownership
             )
             if candidate.staged_epilogue is not None:
                 from .tcgen05.staged_epilogue import row_operand_facts
@@ -1579,6 +1581,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 )
                 config_spec.reduction_block_ids.difference_update(sk_inactive)
                 config_spec.cute_inactive_tile_block_ids.update(sk_inactive)
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+            # A staged reduction consumes one accumulator per work tile.
+            # A paired M tile emits two producer_commit() calls but just
+            # one consumer_release(), even when it also stores the matrix.
+            config_spec.tcgen05.has_reduction_sink = (
+                bool(col_sinks_for_mma) or candidate.staged_epilogue is not None
+            )
             enable_cute_tcgen05_search(
                 lhs,
                 plan=search_plan,
@@ -1662,9 +1671,9 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 dual_b_preact_dtype_bytes=dual_b_preact_dtype_bytes,
                 dual_b_interleaved_only=dual_b_interleaved_only,
                 has_col_reduction_sink=any(
-                    sink_uses_col_exchange(sink)
-                    for sink in tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
+                    sink_uses_col_exchange(sink) for sink in col_sinks_for_mma
                 ),
+                staged_lane_selection=staged is not None and staged.lane_selection,
                 fixed_n_width=(
                     candidate.operands.rhs.rhs_fixed_n.width
                     if candidate.operands.rhs.rhs_fixed_n is not None
@@ -1783,6 +1792,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 config_spec.tcgen05.swap_ab_option_node = mma_node.name
             if pending_tile_factor is not None:
                 bind_tile_factor_to_block_source(env, pending_tile_factor)
+            # The tile factor marks the sinks that store per CTA or per strip.
+            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             if config_spec.tcgen05.tile_factor is not None:
                 tf = config_spec.tcgen05.tile_factor
                 m_f, n_f, k_f = config_spec.tcgen05.matmul_fixed_block_sizes
@@ -1791,7 +1802,6 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 elif tf.axis == "n" and n_f is None:
                     n_f = tf.logical_size
                 config_spec.tcgen05.matmul_fixed_block_sizes = (m_f, n_f, k_f)
-            col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             config_spec.tcgen05.matmul_rhs_k_major_tma_b = (
                 candidate.operands.rhs.matrix_major == "col"
                 and _tensor_tma_aligned(candidate.operands.rhs.source_fake)
@@ -1800,19 +1810,19 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     or candidate.operands.lhs.matrix_major == "col"
                 )
             )
-            config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)
             config_spec.tcgen05.row_reduction_aux_rides_required = any(
                 bool(sink.chain.auxiliary_tensor_loads) for sink in col_sinks_for_mma
             )
+            staged_selection_only = False
             per_cta_col_red_block_ids: set[int] = set()
-            if candidate.staged_epilogue is not None or any(
+            if staged is not None or any(
                 sink.per_cta_128 or sink.per_strip_128 for sink in col_sinks_for_mma
             ):
                 from ..device_ir import ReductionLoopGraphInfo
 
                 per_cta_owned: set[torch.fx.Node] = set()
-                if candidate.staged_epilogue is not None:
-                    per_cta_owned.update(candidate.staged_epilogue.owned_nodes)
+                if staged is not None:
+                    per_cta_owned.update(staged.owned_nodes)
                 for sink in col_sinks_for_mma:
                     if sink.per_cta_128 or sink.per_strip_128:
                         per_cta_owned.update(sink.owned)
@@ -1832,6 +1842,22 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     and isinstance((lw := n.meta.get("lowering")), ReductionLowering)
                     and lw.block_index is not None
                 }
+                if (
+                    staged is not None
+                    and staged.lane_selection
+                    and not external_col_red
+                    and not device_ir.has_atomic_ops()
+                ):
+                    # out[t, :] = topk(acc, k).values registers a reduction
+                    # dimension for the slice, but stores its picks directly.
+                    # Keep the ID active. Another slice of width k can share it.
+                    stores = staged.all_store_nodes
+                    staged_selection_only = all(
+                        n in stores
+                        for gi in device_ir.graphs
+                        for n in gi.graph.nodes
+                        if n.target is memory_ops.store
+                    )
                 per_cta_col_red_block_ids = owned_col_red - external_col_red
                 config_spec.reduction_block_ids.difference_update(
                     per_cta_col_red_block_ids
@@ -1867,7 +1893,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         env_state.fission_plan is not None
                         and env_state.fission_plan.row_stats_region_indices
                     )
-                    else bool(
+                    else not staged_selection_only
+                    and bool(
                         config_spec.reduction_block_ids
                         - {candidate.operands.k_block_id}
                         - per_cta_col_red_block_ids

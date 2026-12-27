@@ -1972,6 +1972,23 @@ def mean_ulp(result: torch.Tensor, expected: torch.Tensor) -> float:
     return error.mean().item()
 
 
+def check_decomposition_asserts(test: InductorBackendTestCase, backend: str) -> None:
+    """binary_cross_entropy() and one_hot() check their inputs with
+    torch._assert_async(), also while a CUDA graph records."""
+
+    def fn(p, target, index):
+        return F.binary_cross_entropy(p, target), F.one_hot(index, 64)
+
+    p = torch.rand(4096, device=DEVICE)
+    index = torch.randint(0, 64, (256, 8), device=DEVICE)
+    test.compile(fn, p, p.round(), index, backend=backend)
+    test.assertEqual(test.code.count("torch.ops.aten._assert_async.msg("), 4)
+    with helion_config.patch(backend=backend):
+        compiled = torch.compile(fn, backend="helion", mode="reduce-overhead")
+        for _ in range(3):
+            test.assertEqual(compiled(p, p.round(), index), fn(p, p.round(), index))
+
+
 def check_window_spans(test: InductorBackendTestCase, backend: str) -> None:
     """Swin's residual LayerNorm, roll by 3 and window partition over a [2, 14,
     14, 128] bf16 image: the window kernel reads the rolled tokens, whose
@@ -2411,6 +2428,32 @@ class TestStridedInputs(InductorBackendTestCase):
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestInductorCute(InductorBackendTestCase):
+    def test_gelu_tanh(self):
+        def fn(x):
+            return F.gelu(x, approximate="tanh")
+
+        for dtype in (torch.bfloat16, torch.float16):
+            limit = torch.finfo(dtype).max
+            x = torch.tensor(
+                [-torch.inf, -limit, -6.0, -1.0, 0.0, 1.0, limit, torch.inf, torch.nan],
+                device=DEVICE,
+                dtype=dtype,
+            )
+            (source,) = self.compile(
+                fn, x, expected=fn(x.double()).to(dtype), tol=0, backend="cute"
+            )
+            self.assertIn("torch.sigmoid(", source)
+
+    def test_gelu_tanh_keeps_opmath(self):
+        def fn(x, b):
+            return F.gelu((x + b) + b, approximate="tanh").float() * 0.5
+
+        # Each add rounds down in eager. Inductor keeps 65520 in FP32.
+        # Forcing the implicit downcast before the multiply gives inf.
+        x = torch.full((256,), 65504.0, dtype=torch.float16, device=DEVICE)
+        b = torch.full_like(x, 8.0)
+        self.compile(fn, x, b, expected=fn(x.float(), b.float()), tol=0, backend="cute")
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_returned_cast_and_sum(self):
@@ -2464,6 +2507,83 @@ class TestInductorCute(InductorBackendTestCase):
         sources = self.compile(fn, a, b, x, backend="cute", expected=expected, tol=0)
         self.assertIn("return ws0, ws1, ws2, ws3", sources[0])
 
+    @needs_native_matmul
+    def test_matmul_online_statistics(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def pair(a, b):
+            y = (a @ b).float()
+            peak = y.amax(-1, True)
+            return peak, (y - peak).exp().sum(-1, True)
+
+        # Every row contains a full tile of -inf and a finite maximum
+        # in a different tile. A NaN from -inf - -inf must not leak out.
+        a = torch.ones(4096, 256, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(256, 2048, dtype=a.dtype, device=DEVICE)
+        b[0, :1024] = -torch.inf
+        b[0, 1024:] = 1
+        dot, fold = self.compile(pair, a, b, backend="cute", expected=pair(a, b), tol=0)
+        self.assertIn("ws1[tile_y, tile_x.id]", dot)
+        self.assertIn("torch.exp(", fold)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_matmul_guarded_online_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def loss(a, b, target):
+            x = (a @ b).float()
+            return torch.logsumexp(x, 1, True) - x.gather(1, target)
+
+        def guarded(a, b):
+            return torch.logsumexp((a @ b).float(), 1)
+
+        a = torch.ones(4096, 256, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(256, 2048, dtype=a.dtype, device=DEVICE)
+        for end in (1024, 1027, 2048):
+            b[0, :end] = -torch.inf
+            expected = guarded(a, b)
+            dot, fold = self.compile(
+                guarded, a, b, backend="cute", expected=expected, tol=1e-5
+            )
+            self.assertIn("return ws0, ws1", dot)
+            self.assertIn("torch.where(", fold)
+
+        b[0, -1] = torch.inf
+        self.compile(guarded, a, b, backend="cute", expected=guarded(a, b), tol=0)
+        # Exactly representable scores that vary across rows and columns.
+        rows = torch.arange(a.shape[0], device=DEVICE)
+        cols = torch.arange(1024, device=DEVICE)
+        a[:, 1] = rows % 3
+        b[0, 1024:] = 64 + cols % 17
+        b[1, 1024:] = cols % 5
+        target = (rows % 1024 + 1024)[:, None]
+        sources = self.compile(
+            loss, a, b, target, backend="cute", expected=loss(a, b, target), tol=1e-5
+        )
+        self.assertTrue(any("return ws0, ws1, ws2" in src for src in sources))
+
+        def returned(a, b, target):
+            y = a @ b
+            x = y.float()
+            return y, torch.logsumexp(x, 1, True) - x.gather(1, target)
+
+        # A returned product keeps the indirect gather. Use the
+        # Helion backend default for it, as in test_gathered_operand.
+        with config.patch(assert_indirect_indexing=False):
+            sources = self.compile(
+                returned,
+                a,
+                b,
+                target,
+                backend="cute",
+                expected=returned(a, b, target),
+                tol=1e-5,
+            )
+        self.assertTrue(any("return ws0, ws1" in src for src in sources))
+
     @pytest.mark.slow
     @needs_native_matmul
     def test_matmul_reduction(self):
@@ -2489,11 +2609,14 @@ class TestInductorCute(InductorBackendTestCase):
                     fn, a, b, backend="cute", expected=fn(a, b), tol=0
                 )
                 self.assertIn(f"torch.{op.__name__}(", sources[0])
-                self.assertEqual(len(sources), 1 if n in (96, 100, 128, 200) else 2)
+                # TMA cannot read the 200-byte rows of a [64, 100] weight.
+                # The matmul then writes partial maxima, and a second kernel
+                # folds them.
+                self.assertEqual(len(sources), 1 if n in (96, 128, 192) else 2)
 
         check(8192, 96, 1, torch.sum, False)
         check(8192, 100, 1, torch.amax, False)
-        check(4096, 200, 1, torch.sum, True)
+        check(8192, 192, 1, torch.sum, True)
         check(4096, 128, 1, torch.sum, False)
         check(4096, 128, 1, torch.sum, True)
         check(4096, 1024, 1, torch.sum, False)
@@ -2676,9 +2799,11 @@ class TestInductorCute(InductorBackendTestCase):
             (1008, 128, 512, torch.float16, True),
             (1024, 128, 528, torch.float16, True),
             (1008, 128, 528, torch.float16, True),
-            (272, 128, 240, torch.float16, False),
-            (240, 128, 240, torch.bfloat16, False),
-            (272, 96, 240, torch.float16, False),
+            (272, 128, 240, torch.float16, True),
+            (240, 128, 240, torch.bfloat16, True),
+            (272, 96, 240, torch.float16, True),
+            # A tile with partial sums has 128 rows.
+            (112, 128, 240, torch.bfloat16, False),
             (960, 80, 512, torch.bfloat16, True),
         ):
             a = torch.randint(-1, 2, (8, m, k), device=DEVICE, dtype=dtype)
@@ -3856,6 +3981,104 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         (source,) = self.compile(fn, x, tol=1e-4, backend="cute")
         self.assertIn("torch.maximum(acc, ", source)
 
+    @needs_native_matmul
+    def test_topk_router(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def router(x, w):
+            p = torch.mm(x, w, out_dtype=torch.float32).softmax(-1)
+            v, i = p.topk(4)
+            return v / v.sum(-1, True), i.int()
+
+        # Distinct, exact logits make every selected index observable.
+        x = torch.zeros((512, 256), dtype=torch.bfloat16, device=DEVICE)
+        w = x.new_zeros((64, 256))
+        x[:, 0] = 1
+        w[:, 0] = torch.arange(64, device=DEVICE) / 8
+        expected = router(x, w.T)
+        (source,) = self.compile(
+            router, x, w.T, expected=expected, backend="cute", tol=1e-5
+        )
+        self.assertEqual(source.count("torch.topk("), 1)
+
+    def test_topk_axes(self):
+        x = torch.arange(256, device=DEVICE).float().view(8, 32)
+        x[0, :3] = x.new_tensor([torch.nan, torch.inf, -torch.inf])
+        for arg, select in (
+            (x, lambda a: a.topk(3)),
+            (x[:, :23], lambda a: a.topk(3)),
+            (x.bfloat16(), lambda a: a.topk(3, dim=0, largest=False)),
+            (x.half().view(2, 4, 32), lambda a: a.topk(3, largest=False)),
+            (x.view(2, 4, 32), lambda a: a.topk(3, dim=-2)),
+        ):
+            with self.subTest(shape=arg.shape, dtype=arg.dtype):
+                sources = self.compile(
+                    select, arg, backend="cute", expected=select(arg), tol=0
+                )
+                self.assertEqual(sum(s.count("torch.topk(") for s in sources), 1)
+
+    @config.patch(loop_ordering_after_fusion=False)
+    def test_topk_computed_axis(self):
+        def select(x):
+            return (x + 1).topk(3, dim=0)
+
+        x = torch.arange(256, device=DEVICE).float().view(8, 32)
+        self.compile(select, x, backend="cute", expected=select(x), tol=0)
+
+    def test_topk_shared(self):
+        def select(x):
+            p = x.softmax(-1)
+            v, i = p.topk(3)
+            return p, v, i, v.sum(-1, True).expand_as(x).sum(-1)
+
+        x = torch.arange(2048, device=DEVICE).float().view(64, 32) / 8
+        self.compile(select, x, backend="cute", expected=select(x), tol=1e-5)
+
+    def test_topk_constants(self):
+        def select(x):
+            v, i = x.softmax(-1).topk(3)
+            return v / v.sum(-1, True).clamp(min=1e-9), v**1.5, v.double() * 3, i + 1
+
+        x = torch.arange(2048, device=DEVICE).float().view(64, 32) / 8
+        self.compile(select, x, backend="cute", expected=select(x), tol=1e-5)
+
+    def test_topk_masked(self):
+        def select(x, mask):
+            v, i = x.masked_fill(mask, -torch.inf).softmax(-1).topk(3)
+            return v, i, (x / 0.7).softmax(-1).topk(2).values
+
+        x = torch.arange(2048, device=DEVICE).float().view(64, 32) / 8
+        mask = torch.arange(2048, device=DEVICE).view(64, 32) % 5 == 0
+        self.compile(
+            select, x, mask, backend="cute", expected=select(x, mask), tol=1e-5
+        )
+
+    def test_topk_returned_softmax(self):
+        def select(x, w):
+            y = (x @ w).softmax(-1)
+            return y, y.topk(2).values
+
+        x = torch.arange(64, device=DEVICE).float().view(8, 8) / 16
+        w = torch.eye(8, device=DEVICE)
+        self.compile(select, x, w, backend="cute", expected=select(x, w), tol=1e-5)
+
+    def test_topk_returned_probability(self):
+        def select(x):
+            p = x.float().softmax(-1).bfloat16()
+            return p, p.float().topk(3).values, p.float().sum(0)
+
+        x = torch.arange(29, device=DEVICE).expand(256, 29).contiguous().bfloat16()
+        self.compile(select, x, backend="cute", expected=select(x), tol=1e-4)
+
+    def test_topk_independent_inputs(self):
+        def select(x, y):
+            return *x.topk(3), *y.topk(3), *x.bfloat16().float().topk(3)
+
+        # Rounding drops the fraction in the largest values and keeps their order.
+        x = torch.arange(256, device=DEVICE).view(8, 32) + 1 / 64
+        self.compile(select, x, -x, backend="cute", expected=select(x, -x), tol=0)
+
     def test_long_rdim_named_by_input(self):
         # TestInductorBackend.test_long_rdim_named_by_input's rdim of 4096,
         # named by the input's full rdim, whose load Helion drops.
@@ -3884,7 +4107,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # over an rdim the autotuner can keep in registers, where Triton's loop
         # reads it twice (TestInductorBackend.test_long_softmax_rdim). A kernel
         # that only reduces the rdim, as cross-entropy's max and sum of exps,
-        # keeps the loop, which reads it once (rereads_rdim()).
+        # is one block too. Its loop would merge both for every chunk.
         x = torch.randn(64, 4096, device=DEVICE)
         fn = lambda x: torch.softmax(x, -1)  # noqa: E731
         (source,) = self.compile(fn, x, tol=1e-4, backend="cute")
@@ -3894,13 +4117,13 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         fn = lambda x, t: F.cross_entropy(x, t, reduction="none")  # noqa: E731
         with config.patch(assert_indirect_indexing=False):
             sources = self.compile(fn, x, t, tol=1e-4, backend="cute")
-        self.assertTrue(any("for tile_r in hl.tile(4096):" in s for s in sources))
-        # So does one that also writes y = x * 2, which the softmax's results
-        # do not reach: the loop writes it in the pass that reduces the rdim.
+        self.assertFalse(any("for tile_r" in s for s in sources))
+        # So is one that also writes y = x * 2, which the softmax's results do
+        # not reach.
         (source,) = self.compile(
             self.logsumexp_beside_logits, x, tol=1e-4, backend="cute"
         )
-        self.assertIn("for tile_r in hl.tile(4096):", source)
+        self.assertNotIn("for tile_r", source)
 
     def test_long_welford_rdim(self):
         # A LayerNorm over rdims of 1536 reads each rdim as one block, up to
@@ -4792,6 +5015,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertIn("for tile_r in hl.tile(12544)", source)
         self.assertIn(" - acc3", source)
         self.assertIn(" - acc4", source)
+
+    def test_decomposition_asserts(self):
+        check_decomposition_asserts(self, "cute")
 
     def test_window_spans(self):
         check_window_spans(self, "cute")
@@ -7613,6 +7839,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_max_pool_gradient_computed_offsets(self):
         check_max_pool_gradient_computed_offsets(self, "triton")
+
+    def test_decomposition_asserts(self):
+        check_decomposition_asserts(self, "triton")
 
     def test_window_spans(self):
         check_window_spans(self, "triton")
