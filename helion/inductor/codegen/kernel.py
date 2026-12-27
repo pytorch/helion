@@ -4913,15 +4913,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         dims = [str(dim) for dim in value.shape or ()]
         tile = TILE_NAMES[axis]
         kept = [TILE_AXES[dim] for dim in dims if dim not in (tile, "1")]
-        if self.fold is not None and fn == "sum":
-            # The matrix values were 16-bit but the partial sums are
-            # FP32. With 256 partials of 0.1 and 32 reduction threads,
-            # torch.sum(tmp0, -1) chains eight per thread and misses the
-            # rounded 25.6 by one ULP. Widen only the final reduction.
-            dim = dims.index(tile) - len(dims)
-            part = f"torch.sum({value}.to(torch.float64), {dim}).to(torch.float32)"
-        else:
-            part = reduce_call(fn, value, tile, dtype)
+        part = reduce_call(fn, value, tile, dtype)
         aligned = scope_shape(kept, [name for name in self.outer_axes if name != axis])
         if aligned != self.value_shape(kept):
             part = f"{part}.reshape([{self.dims_code(aligned)}])"
@@ -5185,6 +5177,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if self.persistent_reduction
             else tuple(self.accumulator(0, dtype) for _ in range(5))
         )
+        matmul_columns = (
+            self.persistent_reduction
+            and self.current_node is not None
+            and isinstance(self.current_node.node, ComputedBuffer)
+            and matmul_welford_stage(self.current_node.node, self.features)
+        )
         if reduction_type == "welford_reduce":
             (value,) = values
             # A loop's block takes the mean sum(x * s) / (weight * s), s = 1 / B
@@ -5227,12 +5225,6 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # small spread need to stay within stock's errors.
             # A returned h = (a @ b).float() may store the FP32 accumulator
             # directly. Check the actual load even for a BF16 matmul.
-            matmul_columns = (
-                self.persistent_reduction
-                and self.current_node is not None
-                and isinstance(self.current_node.node, ComputedBuffer)
-                and matmul_welford_stage(self.current_node.node, self.features)
-            )
             corrected = not self.mix_order_reduction and (
                 (matmul_columns and not self.exact_binade_sums(value))
                 or (
@@ -5457,6 +5449,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             dev = ops.sub(value, mean)
             spread = ops.add(part_m2, ops.mul(ops.mul(part_weight, dev), dev))
             m2 = block_sum(spread, empty)
+            if matmul_columns:
+                # A group with a lone inf has mean inf and m2 NaN (inf - inf).
+                # torch.sum(means * fraction, dim) would keep the infinity
+                # where the next Welford update gives inf + (-inf). Select
+                # the NaN once per column, after summing the partials.
+                mean = ops.where(ops.isnan(m2), m2, mean)
         if accumulators is None:
             # The row is one block, so its mean, m2 and weight are the result, a
             # two-pass variance as in Triton's persistent reductions, with no

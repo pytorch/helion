@@ -431,24 +431,13 @@ def contiguous_run(value: torch.Tensor, dims: Sequence[int], *, stride: int = 1)
     return run
 
 
-# Keep the ordinary split for small matrices. On GB300, grouping
-# 256 rows at a time took 7.71 vs 6.71 us for a [4096, 512] output.
-# At [8192, 1024] it took 11.01 vs 11.25 us and at [4096, 2048]
-# it took 9.70 vs 10.33 us (BF16, quick tuning).
-MIN_MATMUL_WELFORD_ROWS = 4096
-MIN_MATMUL_WELFORD_COLUMNS = 128
-MIN_MATMUL_WELFORD_VALUES = 2**22
-# Aim for 256 independent row groups without cutting below 256 rows
-# for parallelism alone. On [65536, 256], 256 rows per group took
-# 21.06 us end to end, 1024 took 26.15 us. On [25088, 384], 256
-# rows took 11.46 us and 128 took 12.67 us. Use a smaller group to
-# fit a whole number of groups, as for 6272 rows (49 groups of 128).
-MATMUL_WELFORD_TARGET = 256
-MAX_MATMUL_WELFORD_RDIM = 1024
-
-
 def matmul_welford_parts(
-    x: torch.fx.Node, value: torch.Tensor, dims: Sequence[int], rows: int, columns: int
+    x: torch.fx.Node,
+    value: torch.Tensor,
+    dims: Sequence[int],
+    rows: int,
+    columns: int,
+    split: int,
 ) -> int | None:
     """Split a tall matmul's column statistics into two persistent reductions.
 
@@ -457,10 +446,7 @@ def matmul_welford_parts(
     recursive split takes three kernels over 128, 128 and 4 rows.
     """
     if (
-        rows < MIN_MATMUL_WELFORD_ROWS
-        or columns < MIN_MATMUL_WELFORD_COLUMNS
-        or rows * columns < MIN_MATMUL_WELFORD_VALUES
-        or value.dtype != torch.float32
+        value.dtype != torch.float32
         or len(dims) + 1 != value.ndim
         or (columns, 1) not in zip(value.shape, value.stride(), strict=True)
         or contiguous_run(value, dims, stride=columns) != value.numel()
@@ -490,17 +476,30 @@ def matmul_welford_parts(
         return None
     if not isinstance(product := x.meta.get("val"), torch.Tensor):
         return None
-    # A constant column must sum exactly. Otherwise subtracting its
-    # rounded mean can give a nonzero (even infinite) variance.
-    target = max(MATMUL_WELFORD_TARGET, rows // MATMUL_WELFORD_TARGET)
-    for group in (MAX_MATMUL_WELFORD_RDIM, 512, 256, 128):
-        if group <= target and rows % group == 0:
-            parts = rows // group
-            if parts <= MAX_MATMUL_WELFORD_RDIM and binade_sums_exact(
-                product.dtype, group
-            ):
-                return parts
-            return None
+    # Balance the two reductions. For 25088 rows, groups of 256
+    # produce 98 partials. For 6272 rows, groups of 128 produce 49.
+    # A power-of-two divisor gives every group equal weight and an
+    # exact scale for its mean. Rounding the mean of a constant column
+    # can otherwise make (x - mean) ** 2 overflow.
+    # For a wide output the fold can be smaller than the square
+    # root. Grow the first group to fit Inductor's partials budget.
+    target = next_power_of_2(max(math.isqrt(rows - 1) + 1, (rows + split - 1) // split))
+    # [4096, 2048] takes groups of 128 rows from Inductor's split of 32
+    # (ceil(4096 / 32); the square root alone would give 64):
+    #     for tile_y, tile_x in hl.tile([32, 2048]):
+    #         tmp0 = in0[tile_y, :, tile_x]
+    # Over a matrix of this size 16 groups fill the SMs as well, and the
+    # fold reads half as many partials. The variance took 9.4 us, not 11.4.
+    if rows >= 16 * 256 and rows * columns >= 2**22:
+        target = max(target, 256)
+    group = math.gcd(rows, target)
+    parts = rows // group
+    if (
+        1 < group <= UNROLLED_RDIM_MAX
+        and 1 < parts <= min(split, UNROLLED_RDIM_MAX)
+        and binade_sums_exact(product.dtype, group)
+    ):
+        return parts
     return None
 
 
@@ -4999,10 +4998,16 @@ class HelionChoices(InductorChoices):
         ):
             return 1
         node = V.graph.current_node
-        # Inductor asks again when reducing the partial statistics.
-        if node is not None and node.meta.get(MATMUL_WELFORD) == (
-            numel_hint,
-            reduction_numel_hint,
+        # Inductor asks again for both stages. The first writes
+        # [*ranges, split], exactly the elements the fold reduces.
+        # Splitting either again would introduce another fold.
+        if (
+            node is not None
+            and (fold := node.meta.get(MATMUL_WELFORD)) is not None
+            and (
+                (numel_hint, reduction_numel_hint) == fold
+                or numel_hint == math.prod(fold)
+            )
         ):
             return 1
         layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint, split)
@@ -5262,7 +5267,7 @@ class HelionChoices(InductorChoices):
             and node.target
             in (torch.ops.aten.var_mean.correction, torch.ops.aten.var.correction)
         ):
-            parts = matmul_welford_parts(x, value, dims, rnumel, numel)
+            parts = matmul_welford_parts(x, value, dims, rnumel, numel, split)
             if parts is not None:
                 node.meta[MATMUL_WELFORD] = (numel, parts)
                 return parts

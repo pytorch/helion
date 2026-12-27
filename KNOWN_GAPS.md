@@ -17073,6 +17073,32 @@ these labelled lines.
   of 3 instead of 16, eager gives [NaN, inf, NaN] for those means and
   stock Inductor gives [inf, inf, inf], as does helion.inductor once
   the two-step variance's `square` compiles.
+
+  On GB300 at `ebd2f0080` with PyTorch 2.16.0.dev20261121, a whole
+  row of infinities separates helion.inductor from stock Inductor.
+  Compile with `torch.compile(stats, fullgraph=True, dynamic=False)`
+  for stock. For Helion, also pass `backend=dynamo_backend` from
+  `helion.inductor.dynamo` and
+  `options={"helion.backend": "cute", "helion.autotune_effort": "none"}`.
+
+  ```python
+  def stats(x, wt, b, r):
+      h = torch.addmm(b, x, wt) + r
+      return h, *torch.var_mean(h.float(), 1, correction=0, keepdim=True)
+
+  kw = dict(device="cuda", dtype=torch.bfloat16)
+  x = torch.zeros(2048, 2560, **kw)
+  wt = torch.zeros(2560, 2560, **kw).T
+  b = torch.zeros(2560, **kw)
+  r = torch.zeros_like(x)
+  r[0], r[1], r[2, -1] = torch.inf, -torch.inf, torch.inf
+  ```
+
+  The first three variances are NaN throughout. The means are
+  `[inf, -inf, inf]` in CuTe, `[NaN, NaN, inf]` in eager and all NaN in
+  stock Inductor. Both Helion backends share the loop merge in
+  `HelionKernel.welford`, which gives equal means a delta of zero,
+  even when subtracting them would give NaN.
 - Since: reproduced for rdims of 16 and 17 on main at `148b6d980` with
   both Helion backends, and for all three sizes with stock Inductor.
 - Why deferred: matching eager requires its Welford reduction order.
@@ -17080,7 +17106,12 @@ these labelled lines.
   second mean wrong at an rdim of 3. Replicating eager's assignment of
   elements to threads and its merges would replace the reduction strategy
   for working kernels and change finite results and performance.
-- Pinned by: none.
+  Removing the equal-mean guard in the loop alone would make a row
+  of infinities change its mean with the block size. A persistent
+  reduction still takes the sum and gets inf.
+- Pinned by: `test/test_inductor_backend.py`,
+  `TestInductorBackend.test_welford_extremes` (`rows` and `split_empty`)
+  expects inf for all-inf rows on Triton.
 
 ## inductor-persistent-welford-sum-overflows
 
@@ -17116,11 +17147,12 @@ these labelled lines.
 
 ## inductor-div-by-constant-reciprocal
 
-- Area: helion.inductor on every backend, and stock Inductor alike: a
-  division by a constant, which Inductor's lowering (`div_prim`) turns into
-  a multiplication by the reciprocal rounded to the compute dtype on a GPU
-  (pytorch/pytorch#157959 turned it off on the CPU for its precision), and
-  helion.inductor keeps.
+- Area: on GPUs Inductor's `div_prim` can replace division by a
+  constant with multiplication by the reciprocal rounded to the compute
+  dtype (pytorch/pytorch#157959 turned it off on CPU for precision).
+  This affects stock Inductor and every helion.inductor backend.
+  Helion also applies this lowering to divisions by constants that
+  helion.inductor introduces in generated kernels.
 - What is wrong: where `1 / c` is not exact (`c` not a power of two),
   `x * fl(1 / c)` can be one ulp from eager's correctly rounded `x / c`, and
   a later cancellation turns that ulp into a large error. A BatchNorm
@@ -17140,8 +17172,34 @@ these labelled lines.
   spacings off for stock Inductor and for helion.inductor's one-kernel
   BatchNorm backward, 62.5 for its layout split (H100, autotune effort
   none), against a float64 reference.
-- Since: on `main` when this entry was added; the lowering is Inductor's.
-- Why deferred: the fix changes the code of every division by a constant:
+
+  A LayerNorm example on GB300 at `ebd2f0080` with PyTorch
+  2.16.0.dev20261121 uses the same `torch.compile` calls as the GB300
+  example in `inductor-var-mean-nonfinite-mean` above, with `project`
+  in place of `stats`.
+
+  ```python
+  def project(x, g, b, wt):
+      return torch.nn.functional.layer_norm(x, (768,), g, b, 1e-5) @ wt
+
+  kw = dict(device="cuda", dtype=torch.bfloat16)
+  x = torch.full((16384, 768), 2**23, **kw)
+  g, b = torch.ones(768, **kw), torch.zeros(768, **kw)
+  wt = torch.zeros(3072, 768, **kw).T
+  wt.diagonal().fill_(1)
+  ```
+
+  Stock Triton divides the row sum by a `tl.full` tensor. Helion's
+  persistent `HelionKernel.welford` divides by the number `768.0`.
+  With default `fp_contraction=True`, CuTe's `fuse_fma` pass emits
+  `cute.math.fma(-row_sum, fl(1 / 768), x)` even with fast math off.
+  The rounded FP32 reciprocal leaves -0.25, which normalizes to
+  about -0.99992. The first 768 BF16 output columns are -1. Eager
+  and stock Inductor return zeros.
+- Since: on `main` when this entry was added for BatchNorm. The
+  LayerNorm case is present on `main` at `ebd2f0080`.
+- Why deferred: for graph divisions, a general fix changes the code of
+  every division by a constant:
   a user lowering of `aten.div` under `cuda_backend == "helion"` that keeps
   the division where `fl(1 / c)` is inexact, correctly rounded (`div.rn`;
   Helion's fp32 `/` is within 2 ulp, AGENTS.md, and
@@ -17153,6 +17211,12 @@ these labelled lines.
   it: sum `g - p` for a value `p` of the channel, and compute dx's
   `g - s1 / n` as `(g - p) - sum(g - p) / n`, which is 0 here in any
   rounding.
+  For LayerNorm, a graph lowering would miss the division that
+  codegen introduces. Using `hl._div_rn` for the mean would cost one
+  correctly rounded division per row. This changes the generated
+  code and rounding of shared persistent Welford reductions across
+  backends, including variance and normalization outside matmul.
+  It needs separate accuracy and timing checks on those kernels.
 - Pinned by: none.
 
 ## unrolled-sequence-index-types-a-library-call-with-an-unselected-mapping

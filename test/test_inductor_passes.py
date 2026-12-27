@@ -2880,7 +2880,8 @@ class TestMatmulReduction(TestCase):
                     code.count("tile_y.begin // 128 + hl.arange(0, parts)"), 2
                 )
                 self.assertIn("return ws0, ws1, ws2, ws3", code)
-                self.assertEqual(code.count(".to(torch.float64)"), 4)
+                self.assertEqual(code.count("torch.sum("), 8)
+                self.assertNotIn("torch.float64", code)
                 self.assertRegex(code, r"buf\d+ = empty_strided_cuda\(\(16384, 1\)")
                 self.assertRegex(
                     code,
@@ -3660,7 +3661,7 @@ class TestMatmulReduction(TestCase):
         self.assertIn("torch.relu(acc)", dot)
         self.assertIn("ws[tile_y, tile_x.id] = torch.sum(", dot)
         self.assertIn("in0[tile_x, :]", fold)
-        self.assertIn("torch.float64", fold)
+        self.assertIn("torch.sum(tmp0, -1)", fold)
 
     def test_masked_sibling_and_irregular_operands(self):
         def masked(a, b):
@@ -5224,6 +5225,31 @@ class TestLayoutSplit(TestCase):
                 self.assertIn("hl.tile([256, 256])", parts)
                 self.assertIn("torch.isinf(", parts)
                 self.assertNotIn("for tile_r", parts + fold)
+
+        # Over 2**22 values, groups of 256 rows leave the fold fewer
+        # partials than a square split. A matrix with few columns needs
+        # the 64 groups to fill the SMs.
+        wide = cuda_tensor(64, 2048, dtype=torch.bfloat16)
+        for rows, groups in ((4096, 16), (8192, 32)):
+            _, parts, fold = helion_sources(columns, a[:rows], wide, backend="cute")
+            self.assertIn(f"hl.tile([{groups}, 2048])", parts)
+            self.assertNotIn("for tile_r", parts + fold)
+        _, parts, _ = helion_sources(columns, a[:8192], b, backend="cute")
+        self.assertIn("hl.tile([64, 256])", parts)
+
+        # Inductor may request fewer partials than either. Grow the first
+        # group so the fold still reads at most that many.
+        wider = cuda_tensor(64, 8192, dtype=torch.bfloat16)
+        _, parts, fold = helion_sources(columns, a[:8192], wider, backend="cute")
+        self.assertIn("hl.tile([16, 8192])", parts)
+        self.assertNotIn("for tile_r", parts + fold)
+
+        # Even with few columns neither stage should split again.
+        narrow = cuda_tensor(64, 17, dtype=torch.bfloat16)
+        _, parts, fold = helion_sources(
+            columns, a[:32768], narrow, backend="cute", shape_padding=False
+        )
+        self.assertNotIn("for tile_r", parts + fold)
 
         # An unrelated var_mean on the same layout keeps its loop, as
         # does the matmul when persistent reductions are disabled.
