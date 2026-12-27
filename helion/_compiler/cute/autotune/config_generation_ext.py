@@ -49,6 +49,8 @@ from ....runtime.config import _copy_config_structure
 from ....runtime.config_cache import ConfigSet
 from ...per_thread_planning import cap_auto_thread_axes
 from ...per_thread_planning import demote_auto_thread_axes
+from ...per_thread_planning import fit_reduction_threads
+from ...per_thread_planning import fit_rolled_threads
 from ...per_thread_planning import reductions_keep_threads
 from ...per_thread_planning import shrink_auto_thread_counts
 from ..cute_flash import FLASH_DERIVED_CONFIG_KEYS
@@ -94,7 +96,6 @@ from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
 from ..pdl_release import capture_policy_available
 from ..reduction_lanes import THREADED_SEQUENCES
-from ..reduction_lanes import fit_reduction_threads
 from ..reduction_lanes import sequence_tile_holds_warp_lanes
 from ..search_surface import RegisterRunThreadsSpec
 from ..thread_budget import MAX_THREADS_PER_BLOCK
@@ -193,6 +194,9 @@ class _Reduction(NamedTuple):
     # a thread per element of its extent (of its loop chunk when rolled) in a
     # power of two, or the configured count when that is smaller.
     asks: int
+    # Whether a loop walks it in chunks and a reduction folds its threads
+    # (``fit_rolled_threads``).
+    rolled_fold: bool
 
 
 def _reduction_axes(reductions: Sequence[_Reduction], tile_threads: int) -> int:
@@ -208,7 +212,12 @@ def _reduction_axes(reductions: Sequence[_Reduction], tile_threads: int) -> int:
     axes = 0
     others = tile_threads
     for reduction in reductions:
-        threads = fit_reduction_threads(reduction.asks, others)
+        fit = functools.partial(fit_reduction_threads, other_threads=others)
+        threads = (
+            fit_rolled_threads(reduction.asks, fit)
+            if reduction.rolled_fold
+            else fit(reduction.asks)
+        )
         if threads > 1:
             axes += 1
             others *= threads
@@ -1633,6 +1642,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         under ``counted``, each asking for a thread per element of its extent
         or, under a ``config`` that rolls it, of its loop chunk."""
         config_spec = self.generation.config_spec
+        reduced = config_spec.reduced_block_ids()
         reductions = []
         for block_id, extent, index, limit in reduction_slots:
             configured = 0 if index is None else cast("int", counted[index])
@@ -1649,6 +1659,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                     extent,
                     configured,
                     configured if 0 < configured < asks else asks,
+                    chunk is not None and block_id in reduced,
                 )
             )
         return reductions

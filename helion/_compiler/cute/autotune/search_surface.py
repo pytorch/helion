@@ -11,6 +11,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 from __future__ import annotations
 
 import dataclasses
+import functools
 import itertools
 import logging
 import math
@@ -39,6 +40,8 @@ from ....autotuner.config_spec import fit_thread_count
 from ....autotuner.config_spec import generic_block_size_default
 from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
+from ...per_thread_planning import fit_reduction_threads
+from ...per_thread_planning import fit_rolled_threads
 from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from ..bf16_kv_attention_config import normalize_bf16_kv_attention_config
 from ..block_scaled_config import ACCUMULATOR_STAGES
@@ -174,7 +177,6 @@ from ..ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ..ragged_k_gemm_config import ragged_k_sm100_search_fields
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import WARP_THREADS
-from ..reduction_lanes import fit_reduction_threads
 from ..reduction_lanes import fits_row_packets
 from ..reduction_lanes import looped_reduction_lanes
 from ..reduction_lanes import requested_lane_unroll
@@ -4996,7 +4998,8 @@ def _cute_reduction_plans(
       power of two, at most the CTA's budget and a warp for argmin/argmax,
       or the config's smaller ``num_threads`` entry; then halved to fit
       beside the tile axes' threads and the reductions before it
-      (``fit_reduction_threads``).
+      (``fit_reduction_threads``, and ``fit_rolled_threads`` for a rolled row
+      that a reduction reduces).
     * Unpadded: under ``cute_unpadded_rows``, a persistent row whose static
       extent (``cute_static_reduction_extents``) is not a power of two and
       that no ``hl.reduce`` reduces (``cute_user_reduce_block_ids``), when
@@ -5043,6 +5046,7 @@ def _cute_reduction_plans(
         _tile_axis_threads(config_spec, config, _reduction_axis_block_ids(config_spec))
     )
     rolled = config_spec.reduction_loops.valid_block_ids()
+    reduced = config_spec.reduced_block_ids()
     plans: list[_CuteReductionPlan] = []
     for block_id in sorted(config_spec.reduction_block_ids):
         if block_id not in config_spec.num_threads.valid_block_ids():
@@ -5062,7 +5066,12 @@ def _cute_reduction_plans(
         requested = config_spec.num_threads.config_get(nt_list, block_id, 0)
         if isinstance(requested, int) and 0 < requested < threads:
             threads = requested
-        threads = fit_reduction_threads(threads, others)
+        fit = functools.partial(fit_reduction_threads, other_threads=others)
+        threads = (
+            fit(threads)
+            if chunk is None or block_id not in reduced
+            else fit_rolled_threads(threads, fit)
+        )
         vec = config_spec.cute_vector_widths.config_get(vw_list, block_id, 1)
         vec = vec if isinstance(vec, int) else 1
         masked = size & (size - 1) != 0

@@ -1004,7 +1004,7 @@ class TileStrategyDispatch:
             and low < strategy.block_index < high
             and strategy.thread_axes_used()
         ]
-        if threaded and self._reduced_block_ids & {
+        if threaded and self.reduced_block_ids & {
             block_id,
             *(strategy.block_index for strategy in threaded),
         }:
@@ -1042,7 +1042,7 @@ class TileStrategyDispatch:
         return threads
 
     @functools.cached_property
-    def _reduced_block_ids(self) -> frozenset[int]:
+    def reduced_block_ids(self) -> frozenset[int]:
         """The blocks a lowered reduction of the kernel reduces (a full slice
         no reduction reduces is a reduction block, not one of these)."""
         return frozenset(
