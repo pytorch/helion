@@ -422,7 +422,10 @@ def _(state: CodegenState) -> ast.Name:
     assert isinstance(lhs, ast.Name), lhs
     rhs = state.ast_arg(1)
     assert isinstance(rhs, ast.Name), rhs
-    state.device_function.merge_variable_names(lhs.id, rhs.id)
+    assert state.fx_node is not None
+    state.device_function.merge_variable_names(
+        lhs.id, rhs.id, state.fx_node.meta.get("val")
+    )
     return lhs
 
 

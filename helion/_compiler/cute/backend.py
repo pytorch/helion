@@ -8022,9 +8022,13 @@ class CuteBackend(Backend):
     def demote_loop_tile_vec_stores(
         self, strategy: TileStrategy, block_ids: list[int]
     ) -> None:
+        from .memory_ops import CuteLaneRelocation
         from .memory_ops import demote_reordered_tile_vec_stores
 
         for block_id in block_ids:
             context = strategy.fn.lane_contexts[block_id]
-            assert context.vloop is not None
+            assert context.vloop is not None and context.lane_body is not None
+            CuteLaneRelocation(
+                context.lane_body, context.vloop, context.relocated
+            ).restore(context.vloop.body, strategy.fn)
             demote_reordered_tile_vec_stores(context, strategy.fn, context.vloop.body)

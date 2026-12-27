@@ -66,6 +66,8 @@ class LaneLoopContext:
     predicate.
     ``vec_loads`` caches the hoisted packets by ``(tensor, base pointer,
     guard)`` and ``vec_stores`` records the collected stores in source order.
+    ``relocated`` holds the statements that the packets of a device loop took
+    from the V-loop's body.
     """
 
     block_id: int
@@ -81,6 +83,7 @@ class LaneLoopContext:
         dataclasses.field(default_factory=dict)
     )
     vec_stores: list[CuteTileVecStoreSite] = dataclasses.field(default_factory=list)
+    relocated: list[ast.AST] = dataclasses.field(default_factory=list)
     first_vec_store_serial: int | None = None
 
     def vloop_position(self) -> int:
