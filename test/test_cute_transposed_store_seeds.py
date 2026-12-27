@@ -28,6 +28,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import matrix_transpose_seeds
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows
 from helion._testing.cute_grid_lane_jam_kernels import centered_rows_transposed
 from helion.autotuner.config_generation import ConfigGeneration
@@ -1701,7 +1702,7 @@ def test_a_literal_mask_counts_as_a_mask_of_the_load(mask: bool) -> None:
     mask tensor only, so no config of such a kernel renders and a seed would
     prove nothing about it).  A bf16 ``[1001, 256]`` copied transposed, into
     rows that no packet divides, keeps the heuristic and every seed of the
-    copy without a mask but the load-packet and shared-strip seeds.  Reading
+    copy without a mask but the load-packet and staged-tile seeds.  Reading
     the literal as a node raised inside the guard that drops a heuristic, and
     the kernel lost the heuristic's seeds without a word."""
     x = torch.empty(1001, 256, dtype=torch.bfloat16)
@@ -1712,15 +1713,13 @@ def test_a_literal_mask_counts_as_a_mask_of_the_load(mask: bool) -> None:
         twin = cpu_bind(_transposed_copy_literal_mask, (x, None))
         (seed,) = _load_packet_seeds(twin)
         assert seed["cute_vector_widths"] == [1, 16]
-        (strip,) = [
-            s
-            for s in twin.config_spec.compiler_seed_configs
-            if s.get("cute_matrix_transpose")
-        ]
+        staged = matrix_transpose_seeds(twin)
+        assert len(staged) == 3
+        assert matrix_transpose_seeds(bound) == []
         assert [dict(s.config) for s in bound.config_spec.compiler_seed_configs] == [
             dict(s.config)
             for s in twin.config_spec.compiler_seed_configs
-            if dict(s.config) != seed and s != strip
+            if dict(s.config) not in (seed, *staged)
         ]
 
 
@@ -1959,7 +1958,8 @@ def test_a_store_that_takes_no_packets_gets_packets_of_the_load() -> None:
             [1, 1, 8],
         ]
 
-        # A load one element into its storage holds no aligned packet.
+        # A load one element into its storage holds no aligned packet, and the
+        # staging pass takes no such base.
         offset = torch.empty(4 * 49 * 96 + 1, dtype=torch.bfloat16)[1:]
         bound = cpu_bind(_from_channels_last, (offset.view(4, 49, 96),))
         assert _NAME not in bound.config_spec.autotuner_heuristics
@@ -2101,7 +2101,7 @@ def test_batched_seeds_need_packets_the_lowering_proves() -> None:
         assert code.count("_cute_store_u16_vec(") == 1
 
         bound = cpu_bind(_channels_last, (torch.empty(4, 60, 50, dtype=bf16),))
-        assert _NAME not in bound.config_spec.autotuner_heuristics
+        assert _batched_seeds(bound) == []
 
         # ``out`` as an argument: aligned, it gets the seeds.
         x = torch.empty(4, 96, 50, dtype=bf16)
@@ -2109,7 +2109,7 @@ def test_batched_seeds_need_packets_the_lowering_proves() -> None:
         assert len(_batched_seeds(bound)) == 3
         offset = torch.empty(4 * 50 * 96 + 1, dtype=bf16)[1:].view(4, 50, 96)
         bound = cpu_bind(_channels_last_into, (x, offset))
-        assert _NAME not in bound.config_spec.autotuner_heuristics
+        assert _batched_seeds(bound) == []
         # 88 of 96 channels: the rows are 32-byte aligned, but the tile's 88
         # channels are whole 16-byte packets only.
         narrow = torch.empty(4, 50, 96, dtype=bf16)[:, :, :88]
@@ -2155,7 +2155,7 @@ def test_batched_seeds_need_tiles_that_begin_on_a_packet() -> None:
         assert code.count("_cute_store_u16_vec(") == 1
 
         bound = cpu_bind(_channels_last_window, (wide, last, 3, 99))
-        assert _NAME not in bound.config_spec.autotuner_heuristics
+        assert _batched_seeds(bound) == []
 
         bound = cpu_bind(_from_channels_last_window, (last, wide, 8, 104))
         seeds = _batched_seeds(bound)
@@ -2169,7 +2169,7 @@ def test_batched_seeds_need_tiles_that_begin_on_a_packet() -> None:
         assert code.count("cute.arch.load(") == 1
 
         bound = cpu_bind(_from_channels_last_window, (last, wide, 3, 99))
-        assert _NAME not in bound.config_spec.autotuner_heuristics
+        assert _batched_seeds(bound) == []
 
 
 def test_both_sides_packets_seed_2d_register_transpose() -> None:
@@ -2447,9 +2447,6 @@ def test_no_batched_seeds_without_a_layout_change_the_seeds_serve() -> None:
                 _channels_last,
                 (torch.empty(4, 48, 96, dtype=bf16).permute(0, 2, 1),),
             ),
-            # A masked store takes no packets (and rows of 50 positions hold
-            # none of the load).
-            (_channels_last_masked, (torch.empty(4, 96, 50, dtype=bf16),)),
             # No loop order spans the three tiles (the channel tiles, whose
             # packets the store would take, are the root loop's).
             (
@@ -2467,6 +2464,11 @@ def test_no_batched_seeds_without_a_layout_change_the_seeds_serve() -> None:
         ):
             bound = cpu_bind(kernel, args)
             assert _NAME not in bound.config_spec.autotuner_heuristics
+        # A masked store takes no packets, and rows of 50 positions hold none of
+        # the load: the staged tiles are all that is left.
+        bound = cpu_bind(_channels_last_masked, (torch.empty(4, 96, 50, dtype=bf16),))
+        assert _batched_seeds(bound) == []
+        assert len(matrix_transpose_seeds(bound)) == 3
 
 
 def test_batched_seeds_need_a_kernel_that_renders_their_layout() -> None:
@@ -2520,7 +2522,7 @@ def test_batched_seeds_leave_the_search_space_as_it_was() -> None:
             _channels_last, (torch.empty(4, 60, 50, dtype=torch.bfloat16),)
         )
         assert len(_batched_seeds(served)) == 6
-        assert _NAME not in declined.config_spec.autotuner_heuristics
+        assert _batched_seeds(declined) == []
         assert (
             served.config_spec.structural_fingerprint()
             == declined.config_spec.structural_fingerprint()
@@ -2536,8 +2538,9 @@ def test_a_store_tile_without_a_packet_seeds_staged_loads_of_the_loads_packets()
     in the loop order and the others innermost first; the staged pass then
     images the statistic and relabels the threads for the stores.  A 3-D
     layout change whose whole power-of-two tiles leave fewer than a warp
-    (49 positions of 4 images) instead gets a strip seed: it allows a
-    partial tile along x and reads a packet at a time from shared memory."""
+    (49 positions of 4 images) instead gets the staged tiles of an odd row:
+    they allow a partial tile along x and read a packet at a time from shared
+    memory."""
     with cpu_render_target():
         bound = cpu_bind(_fold_center, _fold_args())
         spec = bound.config_spec
@@ -2563,15 +2566,17 @@ def test_a_store_tile_without_a_packet_seeds_staged_loads_of_the_loads_packets()
         bound = cpu_bind(
             _from_channels_last, (torch.empty(4, 49, 96, dtype=torch.bfloat16),)
         )
-        # The direct load-packet seed needs a full tile. The shared strip
-        # instead predicates its fill at the ragged x boundary.
-        (strip,) = [
+        # The direct load-packet seed needs a full tile. The staged tiles
+        # instead predicate their fill at the ragged x boundary.
+        staged = [
             seed
             for seed in bound.config_spec.compiler_seed_configs
             if seed.get("cute_staged_load")
         ]
-        assert strip.get("cute_matrix_transpose")
-        assert "_cta_strip" in bound.to_code(bound.config_spec.normalized_config(strip))
+        assert len(staged) == 3
+        assert all(strip.get("cute_matrix_transpose") for strip in staged)
+        code = bound.to_code(bound.config_spec.normalized_config(staged[0]))
+        assert "_cta_strip" in code
 
 
 def test_a_staged_load_packet_seed_keeps_block_floors_and_three_thread_axes() -> None:
@@ -3611,8 +3616,10 @@ def test_a_pure_layout_change_keeps_the_staged_seed_before_matrix() -> None:
         spec = bound.config_spec
         seeds = [dict(seed.config) for seed in spec.compiler_seed_configs]
         (seed,) = _staged_seeds(bound)
-        assert seeds[-1]["cute_matrix_transpose"]
-        assert seeds[-2] == seed
+        matrix = [bool(s.get("cute_matrix_transpose")) for s in seeds]
+        first = matrix.index(True)
+        assert all(matrix[first:])
+        assert seeds[first - 1] == seed
         assert seed == {
             "block_sizes": [1, 2, 32, 64],
             "num_threads": [1, 2, 4, 16],
@@ -4603,8 +4610,10 @@ def test_rank2_staged_load_seed_emitted_and_renders_smem() -> None:
             for s in bound.config_spec.compiler_seed_configs
             if s.config.get("cute_staged_load") is True
         ]
-        assert len(staged_seeds) == 3
-        assert staged_seeds[2].get("cute_matrix_transpose")
+        assert len(staged_seeds) == 4
+        assert [
+            s["block_sizes"] for s in staged_seeds if s.get("cute_matrix_transpose")
+        ] == [[64, 64], [128, 64]]
         assert staged_seeds[0].config["block_sizes"] == [256, 64]
         assert staged_seeds[0].config["num_threads"] == [64, 4]
         assert staged_seeds[0].config["cute_lane_layouts"] == ["strided", "strided"]
@@ -4628,19 +4637,20 @@ def test_rank2_staged_load_seed_emitted_and_renders_smem() -> None:
 
         # Small rank-2 transpose whose 256x64 and 128x64 grids fall below
         # `RANK2_STAGED_MIN_CTAS` (1500x384 -> 36 and 72 CTAs) declines so large
-        # 256-thread SMEM tiles do not underutilize the GPU. The smaller
-        # matrix tile has 288 CTAs and stays in the search.
+        # 256-thread SMEM tiles do not underutilize the GPU. The tiles with
+        # 144 and 288 CTAs stay in the search.
         in_small_r2 = torch.empty_strided((1500, 384), (1, 1500), dtype=torch.bfloat16)
         out_small_r2 = torch.empty_strided((1500, 384), (384, 1), dtype=torch.bfloat16)
         bound_small_r2 = cpu_bind(
             _rank2_pad_transpose, (in_small_r2, out_small_r2), capability=(10, 3)
         )
-        (small,) = [
+        small = [
             s
             for s in bound_small_r2.config_spec.compiler_seed_configs
             if s.get("cute_staged_load")
         ]
-        assert small.get("cute_matrix_transpose")
+        assert [s["block_sizes"] for s in small] == [[64, 64], [128, 16]]
+        assert all(s.get("cute_matrix_transpose") for s in small)
 
         # Sub-range tile loop (`hl.tile([128, 128])`) over a large (4096, 4096)
         # tensor: the 128-CTA cutoff counts the tiled loop range (2 CTAs), not

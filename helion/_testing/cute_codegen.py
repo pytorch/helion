@@ -373,6 +373,15 @@ def cpu_bind(
         return kernel._bind_isolated(args)
 
 
+def matrix_transpose_seeds(bound: BoundKernel[object]) -> list[dict[str, object]]:
+    """The compiler seeds of ``bound`` with ``cute_matrix_transpose``, in order."""
+    return [
+        dict(seed.config)
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed.get("cute_matrix_transpose")
+    ]
+
+
 def with_index_type(
     kernel: Kernel[object], index_dtype: torch.dtype = torch.int32
 ) -> Kernel[object]:

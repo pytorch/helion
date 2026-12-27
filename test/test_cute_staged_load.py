@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import functools
 import itertools
+import math
 import re
 from typing import TYPE_CHECKING
 from typing import cast
@@ -20,9 +21,11 @@ import torch
 
 import helion
 from helion._compiler.cute import staged_loads
+from helion._compiler.cute import staged_stores
 from helion._compiler.cute._ast_pass_utils import deep_clone
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import thread_symbol
+from helion._compiler.cute.autotune.heuristics import cute_transposed_store_seeds
 from helion._compiler.cute.autotune.heuristics.cute_transposed_store_seeds import (
     CuteTransposedStoreSeedsHeuristic,
 )
@@ -33,6 +36,7 @@ from helion._compiler.cute.staged_stores import _Grid
 from helion._compiler.cute.staged_stores import _Symbol
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import matrix_transpose_seeds
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -131,8 +135,8 @@ def test_matrix_transpose_declines_overlapping_storage() -> None:
 
 def test_matrix_transpose_search_is_the_same_at_every_extent_and_dtype() -> None:
     # ``autotune_multi`` refuses two bindings of a kernel whose full
-    # fingerprints differ. Of these extents only the first can be seeded,
-    # and of these dtypes the pass reads fp16 and bf16 alone in packets.
+    # fingerprints differ. The two extents get different seeds, and of these
+    # dtypes the pass reads fp16 and bf16 alone in packets.
     fingerprints = {
         _bound(
             copy3d, _transposed(y=y, x=x, dtype=dtype)
@@ -220,8 +224,10 @@ def test_matrix_transpose_seed_for_unaligned_destination() -> None:
             seeds = CuteTransposedStoreSeedsHeuristic.get_seed_configs(
                 bound.env, bound.host_function.device_ir
             )
-        (strip,) = [s for s in seeds if s.get("cute_matrix_transpose")]
-        assert "_cta_strip" in bound.to_code(bound.config_spec.normalized_config(strip))
+        strips = [s for s in seeds if s.get("cute_matrix_transpose")]
+        assert len(strips) == 3
+        code = bound.to_code(bound.config_spec.normalized_config(strips[0]))
+        assert "_cta_strip" in code
 
 
 def test_matrix_transpose_seed_for_packet_destination() -> None:
@@ -232,7 +238,7 @@ def test_matrix_transpose_seed_for_packet_destination() -> None:
             seeds = CuteTransposedStoreSeedsHeuristic.get_seed_configs(
                 bound.env, bound.host_function.device_ir
             )
-        (seed,) = [s for s in seeds if s.get("cute_matrix_transpose")]
+        seed = next(s for s in seeds if s.get("cute_matrix_transpose"))
         code = bound.to_code(bound.config_spec.normalized_config(seed))
         assert code.index("sync_threads()") < code.index("_cta_matrix = ")
         assert code.count("_cta_matrix.append(_cute_ldmatrix_x4_trans(") == 2
@@ -427,8 +433,9 @@ def test_the_transposed_store_seeds_plant_a_staged_load() -> None:
                 bound.env, bound.host_function.device_ir
             )
         staged = [seed for seed in seeds if seed.config.get("cute_staged_load")]
-        assert len(staged) == 2 and staged[-1].get("cute_matrix_transpose")
-        assert [dict(seed.config) for seed in staged[:-1]] == [
+        assert len(staged) == 4
+        assert all(seed.get("cute_matrix_transpose") for seed in staged[1:])
+        assert [dict(seed.config) for seed in staged[:1]] == [
             {
                 "block_sizes": [1, 64, 64],
                 "num_threads": [1, 16, 8],
@@ -438,6 +445,400 @@ def test_the_transposed_store_seeds_plant_a_staged_load() -> None:
         ]
         code = bound.to_code(bound.config_spec.normalized_config(staged[0]))
     assert "_cta_image" in code
+
+
+def _tile(seed: dict[str, object]) -> tuple[int, object, int]:
+    """Threads, block sizes, values of a store."""
+    threads = math.prod(cast("list[int]", seed["num_threads"]))
+    return (
+        threads,
+        seed["block_sizes"],
+        cast("list[int]", seed["cute_vector_widths"])[-1],
+    )
+
+
+@pytest.mark.parametrize(
+    ("shape", "tiles", "barriers"),
+    [
+        (
+            (2048, 256, 192),
+            [(128, [1, 64, 64], 16), (64, [1, 128, 16], 8), (256, [1, 128, 64], 8)],
+            1,
+        ),
+        # The first tile reads by ldmatrix.  The others cover a row of 24 whole or
+        # take 16 of it.
+        (
+            (4096, 512, 24),
+            [
+                (128, [1, 64, 32], 8),
+                (128, [1, 128, 32], 8),
+                (64, [1, 128, 16], 8),
+                (256, [1, 256, 32], 8),
+            ],
+            1,
+        ),
+        ((4096, 256, 8), [(64, [1, 256, 8], 8)], 1),
+        # Too few y for 64 threads: several z, whose rows follow in memory.  The
+        # tile reaches past the last y, so the pass stages one trip of its lane
+        # loop at a time, with two barriers each.
+        ((4096, 100, 8), [(64, [2, 128, 8], 8)], 2),
+        # Rows that take 8-byte stores only.
+        ((2048, 192, 540), [(64, [1, 32, 32], 4), (256, [1, 64, 64], 4)], 1),
+        # Rows that take no packets: one element per store.
+        (
+            (2048, 192, 517),
+            [(64, [1, 32, 32], 1), (128, [1, 32, 64], 1), (64, [1, 16, 64], 1)],
+            1,
+        ),
+        # ... of a source whose own rows take none either.
+        (
+            (2048, 195, 517),
+            [(128, [1, 32, 64], 1), (64, [1, 16, 64], 1), (64, [1, 32, 32], 1)],
+            1,
+        ),
+    ],
+    ids=["wide", "24", "8", "short-y", "540", "odd", "odd-pitch"],
+)
+def test_the_staged_tiles_of_a_layout_change(
+    shape: tuple[int, int, int], tiles: list[tuple[int, list[int], int]], barriers: int
+) -> None:
+    seeds = matrix_transpose_seeds(_bound(copy3d, _transposed(*shape)))
+    assert [_tile(seed) for seed in seeds] == tiles
+    code = _code(copy3d, _transposed(*shape), seeds[0])
+    assert code.count("cute.arch.sync_threads()") == barriers
+    # After the first barrier the threads read the image, not the source.
+    fill, _, body = code.partition("cute.arch.sync_threads()")
+    assert "= cute.arch.alloc_smem(cutlass.BFloat16, " in fill
+    assert "x.iterator" in fill
+    assert "x.iterator" not in body
+    assert ("_cute_store_u16_vec(" in body) is (tiles[0][-1] > 1)
+
+
+def test_the_search_starts_at_a_staged_tile_below_its_smallest_block() -> None:
+    # On this grid the search draws blocks of z from 16 up.  A tile of one z is in
+    # it only as a seed.
+    spec = _bound(copy3d, _transposed(8192, 512, 8)).config_spec
+    assert spec.block_sizes[0]._fragment(spec).low == 16
+    pairs = spec.create_config_generation().seed_flat_config_pairs()
+    assert [1, 256, 8] in [dict(config.config)["block_sizes"] for _, config in pairs]
+
+
+def test_a_cropped_transpose_gets_the_staged_tiles() -> None:
+    # 250 of 256 positions: the last tile of y ends inside a packet, which the
+    # image's fill narrows.  A direct load takes no packets there.
+    x = torch.empty(1024, 96, 256, dtype=torch.bfloat16)[:, :, :250].transpose(1, 2)
+    args = (x, torch.empty(1024, 250, 96, dtype=torch.bfloat16))
+    seeds = matrix_transpose_seeds(_bound(copy3d, args))
+    assert [_tile(seed)[1] for seed in seeds] == [
+        [1, 64, 64],
+        [1, 128, 16],
+        [1, 128, 64],
+    ]
+    assert "_cta_image" in _code(copy3d, args, seeds[0])
+
+
+def _copy_tiles(x: torch.Tensor, kernel: Any = copy3d, *begins: int) -> list[object]:
+    """The block sizes of the staged tiles of a copy of ``x``; the last one is
+    rendered, and stages."""
+    args = (x, *begins, torch.empty(x.shape, dtype=x.dtype))
+    seeds = matrix_transpose_seeds(_bound(kernel, args))
+    if seeds:
+        assert "_cta_image" in _code(kernel, args, seeds[-1])
+    return [_tile(seed)[1] for seed in seeds]
+
+
+def test_several_z_are_staged_only_where_their_rows_are_one_run() -> None:
+    tiles = _copy_tiles
+    # y of 16 takes 8 z for 64 threads.  The rows of the next z follow only where
+    # the tile is as wide as x and nothing lies between two z.  A row of 24 is
+    # left with the tile of 32 threads that ldmatrix asks for.
+    assert tiles(_transposed(4096, 16, 16)[0]) == [[8, 16, 16], [8, 16, 16]]
+    assert tiles(_transposed(4096, 16, 24)[0]) == [[1, 16, 32]]
+    gap = torch.empty(4096, 32, 16, dtype=torch.bfloat16)[:, :16].transpose(1, 2)
+    assert tiles(gap) == []
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_of_few_z(x: torch.Tensor, out: torch.Tensor) -> None:
+    block_z = hl.register_block_size(1, 2)
+    for tile_z, tile_y, tile_x in hl.tile(out.size(), block_size=[block_z, None, None]):
+        out[tile_z, tile_y, tile_x] = x[tile_z, tile_y, tile_x]
+
+
+def test_no_staged_tile_that_the_pass_or_the_kernel_refuses() -> None:
+    tiles = _copy_tiles
+    x = _transposed(4096, 256, 64)[0]
+    assert len(tiles(x)) == 3
+    # The pass reads fp16 and bf16 images in packets.
+    for dtype in (torch.int16, torch.float32):
+        assert tiles(_transposed(4096, 256, 64, dtype)[0]) == []
+    # ... whose tensors start on a packet: this one starts 8 bytes into its buffer.
+    buffer = torch.empty(x.numel() + 4, dtype=x.dtype)
+    assert tiles(buffer[4:].view(4096, 64, 256).transpose(1, 2)) == []
+    # A tile longer than the pitch of the source is staged a trip at a time: not
+    # with stores of one value, and never beyond the grid the pass walks.
+    assert tiles(_transposed(4096, 10, 133)[0]) == []
+    assert tiles(_transposed(4096, 20, 133)[0]) == [[1, 16, 64]]
+    # The kernel's own bound on the blocks of z.
+    assert tiles(_transposed(4096, 16, 16)[0], _copy_of_few_z) == []
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_in_tall_tiles(x: torch.Tensor, out: torch.Tensor) -> None:
+    block_y = hl.register_block_size(32, 256)
+    for tile_z, tile_y, tile_x in hl.tile(out.size(), block_size=[None, block_y, None]):
+        out[tile_z, tile_y, tile_x] = x[tile_z, tile_y, tile_x]
+
+
+def test_no_staged_tile_below_a_registered_smallest_block() -> None:
+    # 32 y where the loop has 16, or 48, which takes a tile of 32.
+    for y, tiles in ((16, []), (48, [[32, 1, 32]])):
+        x, out = _transposed(64, y, 32)
+        seeds = matrix_transpose_seeds(_bound(_copy_in_tall_tiles, (x, out)))
+        assert [_tile(seed)[1] for seed in seeds][:1] == tiles
+
+
+def _windows(
+    size: int, step: int, x: int = 128, gap: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x`` windows of ``size`` neighbours along y, one every ``step``, and ``gap``
+    elements between two z."""
+    length = (x - 1) * step + size
+    source = torch.empty(512, length + gap, dtype=torch.bfloat16)[:, :length]
+    windows = source.unfold(1, size, step).transpose(1, 2)
+    return windows, torch.empty(windows.shape, dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize(
+    ("windows", "tiles"),
+    [
+        # The windows of 128 overlap.  The 64 of each that the first tile reads do
+        # not; the other tiles are one run of memory.
+        ({"size": 128, "step": 96}, [[1, 64, 64], [1, 128, 16], [1, 128, 64]]),
+        # The 16 y of a trip are one step.
+        ({"size": 64, "step": 16}, [[1, 64, 64]]),
+        # Each thread holds all of x: the tile is one run, and the pass takes that in
+        # whole packets only,
+        ({"size": 256, "step": 64, "x": 8}, [[1, 256, 8]]),
+        # so not where the run has a part of a packet,
+        ({"size": 256, "step": 36, "x": 8, "gap": 4}, []),
+        # where z starts off a packet,
+        ({"size": 256, "step": 64, "x": 8, "gap": 1}, []),
+        # where the last x ends inside the tile (an [1, 256, 16] of 12 x),
+        ({"size": 256, "step": 48, "x": 12, "gap": 0}, [[1, 64, 16]]),
+        # and not where the last y ends inside the tile.
+        ({"size": 250, "step": 64, "x": 8}, []),
+    ],
+)
+def test_windows_get_the_tiles_that_stage(
+    windows: dict[str, int], tiles: list[list[int]]
+) -> None:
+    args = _windows(**windows)
+    seeds = matrix_transpose_seeds(_bound(copy3d, args))
+    assert [_tile(seed)[1] for seed in seeds] == tiles
+    if seeds:
+        assert "_cta_image" in _code(copy3d, args, seeds[-1])
+
+
+def test_windows_along_x_are_staged_where_z_does_not_move_their_columns() -> None:
+    # 1,024 windows of 24 rows, one from every row or every second one.  A tile of 32
+    # x is masked by ``x < 24``, and the row of the source is z + x or 2 * z + x.
+    rows = torch.empty(2 * 1023 + 24, 512, dtype=torch.bfloat16)
+    assert _copy_tiles(rows[: 1023 + 24].unfold(0, 24, 1)) == []
+    assert len(_copy_tiles(rows.unfold(0, 24, 2))) == 4
+    # 32 x are a whole tile, without a mask.
+    assert len(_copy_tiles(rows[: 1023 + 32].unfold(0, 32, 1))) == 4
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_from(
+    x: torch.Tensor, first_y: hl.constexpr, first_x: hl.constexpr, out: torch.Tensor
+) -> None:
+    for tile_z, tile_y, tile_x in hl.tile([0, first_y, first_x], out.size()):
+        out[tile_z, tile_y, tile_x] = x[tile_z, tile_y, tile_x]
+
+
+def test_a_tile_in_one_run_is_whole_and_starts_on_a_packet() -> None:
+    # A y that starts at 8, or at 1.
+    for first, tiles in ((8, [[1, 256, 8]]), (1, [])):
+        windows = _windows(first + 256, 64, 8, gap=8 - first)[0]
+        assert _copy_tiles(windows, _copy_from, first, 0) == tiles
+    # Two z in one run, for 512 z or 513.
+    for z, tiles in ((512, [[2, 128, 8]]), (513, [])):
+        run = torch.empty(z * 128 + 112, dtype=torch.bfloat16).unfold(0, 128, 16)
+        assert _copy_tiles(run.view(z, 8, 128).transpose(1, 2)) == tiles
+
+
+def test_no_staged_tile_of_a_tensor_beyond_32_bit_indices() -> None:
+    def tiles(limit: int, kernel: Any, args: tuple[object, ...]) -> int:
+        with patch.object(cute_transposed_store_seeds, "INDEX_LIMIT", limit):
+            return len(matrix_transpose_seeds(_bound(kernel, args)))
+
+    # Two z of 200 x in rows of 256 y.  The last tile of 16 x ends at the 208th x of
+    # the second z, that of 32 x at the 224th, those of 64 x at the 256th.
+    x, out = _transposed(2, 256, 200)
+    for end, count in ((256, 4), (255, 2), (224, 2), (223, 1), (208, 1), (207, 0)):
+        assert tiles((201 + end) * 256, copy3d, (x, out)) == count
+    # From the ninth of 192 x on, the last tile of every size ends at the 200th.
+    x, out = _transposed(2, 256, 192)
+    for end, count in ((200, 4), (199, 0)):
+        assert tiles((193 + end) * 256, _copy_from, (x, 0, 8, out)) == count
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_from_the_ninth_y(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        out[tile_z, tile_y, tile_x] = x[tile_z, tile_y + 8, tile_x]
+
+
+def test_a_load_that_adds_to_y_gets_no_staged_tile() -> None:
+    # Its bound ``y + 8 < 264`` stays in the kernel although no tile is cut off, and
+    # the pass does not find it with z between y and x in memory.
+    x = torch.empty(512, 64, 264, dtype=torch.bfloat16).permute(1, 2, 0)
+    out = torch.empty(64, 256, 512, dtype=torch.bfloat16)
+    assert matrix_transpose_seeds(_bound(_copy_from_the_ninth_y, (x, out))) == []
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_beside_full(
+    a: torch.Tensor, shift: hl.constexpr, flat: torch.Tensor, full: torch.Tensor
+) -> None:
+    n, h, w = a.shape
+    for z, y, x in hl.tile([n, h, w]):
+        rows = z.index.reshape([z, 1, 1]) * (h * w) + y.index.reshape([y, 1]) * w
+        flat[rows + x.index + shift] = a[z, y, x]
+        full[z, y, x] = a[z, y, x]
+
+
+@pytest.mark.parametrize(
+    ("shift", "beyond", "tiles"),
+    [
+        (16, 0, [[1, 64, 64]]),
+        (16, 8, [[1, 64, 32]]),
+        (8, 0, [[1, 64, 32]]),
+        (4, 0, []),
+        (1, 0, [[1, 32, 32]]),
+    ],
+)
+def test_a_flat_output_gets_the_first_tile_of_the_packets_it_takes(
+    shift: int, beyond: int, tiles: list[list[int]]
+) -> None:
+    # Its offset and its length are whole packets.  An output in the layout of the
+    # source has no tiles of its own.
+    a = _transposed(128, 64, 784)[0]
+    flat = torch.empty(a.numel() + shift + beyond, dtype=a.dtype)
+    args = (a, shift, flat, torch.empty_like(a))
+    seeds = matrix_transpose_seeds(_bound(_flat_beside_full, args))
+    assert [_tile(seed)[1] for seed in seeds] == tiles
+    if seeds:
+        code = _code(_flat_beside_full, args, seeds[0])
+        assert "_cta_image" in code
+        assert ("_cute_store_u16_vec(" in code) is (shift % 8 == 0)
+
+
+def test_a_widened_odd_row_is_staged_only_from_rows_without_whole_packets() -> None:
+    # An odd row of fp32 is stored in single values, of 4 bytes each.  Direct loads
+    # of 16-byte packets are ahead of the image there; rows of 98 take none.
+    for y, tiles in ((96, []), (98, [[1, 32, 64], [1, 16, 64], [1, 32, 32]])):
+        x = _transposed(2048, y, 129)[0]
+        out = torch.empty(x.shape, dtype=torch.float32)
+        seeds = matrix_transpose_seeds(_bound(copy3d, (x, out)))
+        assert [_tile(seed)[1] for seed in seeds] == tiles
+
+
+def test_a_tile_staged_a_trip_at_a_time_counts_its_trips_in_the_grid() -> None:
+    # [2, 128, 8] over rows of 100, and [1, 256, 8] over 250 of 256 or over windows of
+    # 300 every 256, whose tile is one run of memory with a masked end.  Each CTA
+    # makes 4 trips of its y lanes; the pass walks every trip of every CTA, up to a
+    # limit.
+    short = _transposed(4096, 100, 8)
+    cropped = _transposed(2048, 256, 8)[0][:, :250]
+    whole = (cropped, torch.empty(cropped.shape, dtype=cropped.dtype))
+    windows = _windows(300, 256, 8)
+    for args, tile, grid in (
+        (short, [2, 128, 8], 2048),
+        (whole, [1, 256, 8], 2048),
+        (windows, [1, 256, 8], 1024),
+    ):
+        for limit, seeded in ((4 * grid, True), (2 * grid, False)):
+            with patch.object(staged_stores, "_MAX_BLOCKS", limit):
+                seeds = matrix_transpose_seeds(_bound(copy3d, args))
+            assert (tile in [_tile(seed)[1] for seed in seeds]) is seeded
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_flat_copies(
+    a: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> None:
+    n, h, w = a.shape
+    for z, y, x in hl.tile([n, h, w]):
+        rows = z.index.reshape([z, 1, 1]) * (h * w) + y.index.reshape([y, 1]) * w
+        first[rows + x.index] = a[z, y, x].to(first.dtype)
+        second[rows + x.index] = a[z, y, x].to(second.dtype)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "start", "beyond"),
+    [
+        (torch.float32, 0, 0),
+        (torch.int32, 0, 0),
+        (torch.bfloat16, 4, 0),
+        (torch.bfloat16, 0, 1),
+    ],
+)
+def test_the_order_of_two_flat_outputs_picks_no_seeds(
+    dtype: torch.dtype, start: int, beyond: int
+) -> None:
+    # The second one has another dtype, starts off a packet or ends in a part of one.
+    a = _transposed(128, 64, 784)[0]
+    flat = torch.empty(a.numel(), dtype=torch.bfloat16)
+    twin = torch.empty(start + a.numel() + beyond, dtype=dtype)[start:]
+    seeds = [
+        set(_bound(_two_flat_copies, (a, *outs)).config_spec.compiler_seed_configs)
+        for outs in ((flat, twin), (twin, flat))
+    ]
+    assert seeds[0] == seeds[1]
+
+
+def test_each_flat_output_brings_seeds_of_the_stores_it_takes() -> None:
+    a = _transposed(128, 64, 784)[0]
+    whole, late, odd = (
+        torch.empty(start + a.numel() + beyond, dtype=a.dtype)[start:]
+        for start, beyond in ((0, 0), (4, 0), (0, 1))
+    )
+    # An output that starts 8 bytes off a packet takes stores of 4 values, one of an
+    # odd length single ones, whatever is beside it.
+    for outs, widest in (((whole, odd), 16), ((late, odd), 4)):
+        bound = _bound(_two_flat_copies, (a, *outs))
+        with cpu_render_target(reduction_smem_budget_bytes=232448), bound.env:
+            seeds = CuteTransposedStoreSeedsHeuristic.get_seed_configs(
+                bound.env, bound.host_function.device_ir
+            )
+        assert max(_tile(dict(seed.config))[-1] for seed in seeds) == widest
+
+
+def test_a_cropped_y_is_staged_only_where_its_rows_are_innermost() -> None:
+    def args(order: tuple[int, int, int], y: int) -> tuple[torch.Tensor, torch.Tensor]:
+        size = {0: 64, 1: 256, 2: 512}
+        x = torch.empty([size[d] for d in order], dtype=torch.bfloat16)
+        x = x.permute([order.index(d) for d in range(3)])[:, :y]
+        return x, torch.empty(64, y, 512, dtype=torch.bfloat16)
+
+    def count(order: tuple[int, int, int], y: int) -> int:
+        return len(matrix_transpose_seeds(_bound(copy3d, args(order, y))))
+
+    # z between y and x in memory: the pass does not follow ``y < 250`` there.  Only
+    # a tile that divides y has no such bound: the one of 64 divides 192, none 224.
+    assert [count((0, 2, 1), y) for y in (256, 250, 224)] == [3, 3, 3]
+    assert [count((2, 0, 1), y) for y in (256, 250, 224, 192)] == [3, 0, 0, 1]
+    # One z, cropped out of four, has a stride below that of x but no other rows.
+    one = torch.empty(512, 4, 256, dtype=torch.bfloat16)[:, :1, :250].permute(1, 2, 0)
+    out = torch.empty(one.shape, dtype=torch.bfloat16)
+    assert len(matrix_transpose_seeds(_bound(copy3d, (one, out)))) == 3
+    between = args((2, 0, 1), 256)
+    assert "_cta_image" in _code(
+        copy3d, between, matrix_transpose_seeds(_bound(copy3d, between))[0]
+    )
 
 
 @pytest.mark.parametrize(
@@ -831,6 +1232,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
         dict(s.config)
         for s in bound3.config_spec.compiler_seed_configs
         if s.config.get("cute_staged_load")
+        and not s.config.get("cute_matrix_transpose")
     ]
     assert len(staged3) == 1
     assert staged3[0]["block_sizes"][1] == 32
@@ -849,6 +1251,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
             dict(s.config)
             for s in bound4.config_spec.compiler_seed_configs
             if s.config.get("cute_staged_load")
+            and not s.config.get("cute_matrix_transpose")
         ]
         assert len(staged4) == 1
         assert staged4[0]["block_sizes"][1:] == [32, 32, 2]
@@ -874,6 +1277,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
             dict(s.config)
             for s in bound5.config_spec.compiler_seed_configs
             if s.config.get("cute_staged_load")
+            and not s.config.get("cute_matrix_transpose")
         ]
         assert len(staged5) == 1
         assert staged5[0]["block_sizes"] == [1, 32, 64]
@@ -897,12 +1301,12 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
             for s in bound6.config_spec.compiler_seed_configs
             if s.config.get("cute_staged_load")
         ]
-        assert floor0 > 1 and len(staged6) == 2
+        assert floor0 > 1 and len(staged6) == 3
         assert staged6[0]["block_sizes"][0] == floor0
-        # The matrix seed gets a single batch plane without changing the
-        # search floor or the older seed. Its tile spans the full y axis.
-        assert staged6[1]["cute_matrix_transpose"]
-        assert staged6[1]["block_sizes"][0] == 1
+        # The staged tiles get a single batch plane without changing the
+        # search floor or the older seed.
+        assert all(s["cute_matrix_transpose"] for s in staged6[1:])
+        assert all(s["block_sizes"][0] == 1 for s in staged6[1:])
         assert "_cta_matrix" in _code(copy3d, (x6, out6), staged6[1])
 
 

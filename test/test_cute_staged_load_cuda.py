@@ -132,6 +132,52 @@ def test_matrix_transpose_padded_batches(
     assert storage[:, :, 96:].isnan().all()
 
 
+@pytest.mark.parametrize(
+    ("shape", "crop", "blocks"),
+    [
+        ((40, 100, 72), 0, [1, 64, 64]),
+        # y ends inside a packet of the image.
+        ((40, 250, 24), 6, [1, 128, 32]),
+        # Two z in one image, and an odd z at the end.
+        ((321, 100, 8), 0, [2, 128, 8]),
+        # Rows that take 8-byte stores, from a source of the same kind.
+        ((40, 100, 76), 0, [1, 64, 64]),
+        # Rows that take no packets, from sources that take 16, 4 and 2 bytes.
+        ((40, 96, 133), 0, [1, 32, 64]),
+        ((40, 90, 133), 0, [1, 16, 64]),
+        ((40, 91, 45), 6, [1, 32, 32]),
+    ],
+    ids=["wide", "cropped", "short-y", "76", "odd", "odd-pitch-4", "odd-pitch-2"],
+)
+def test_a_staged_tile_of_the_seeds_copies_every_element(
+    shape: tuple[int, int, int], crop: int, blocks: list[int]
+) -> None:
+    z, y, x = shape
+    source = torch.full(
+        (z, x, y + crop), torch.nan, device=DEVICE, dtype=torch.bfloat16
+    )
+    source[:, :, :y].normal_()
+    src = source[:, :, :y].transpose(1, 2)
+    storage = torch.full((z + 2, y, x), torch.nan, device=DEVICE, dtype=torch.bfloat16)
+    out = storage[1:-1]
+    untuned = helion.kernel(
+        _copy, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    seeds = untuned.bind((src, out)).config_spec.compiler_seed_configs
+    seed = next(
+        seed
+        for seed in seeds
+        if seed.get("cute_matrix_transpose") and seed["block_sizes"] == blocks
+    )
+    kernel = helion.kernel(_copy, backend="cute", static_shapes=True, config=seed)
+    bound = kernel.bind((src, out))
+    code = bound.to_code(bound.config_spec.normalized_config(seed))
+    assert "_cta_image" in code
+    kernel(src, out)
+    assert torch.equal(out, src)
+    assert storage[0].isnan().all() and storage[-1].isnan().all()
+
+
 def _config(dtype: torch.dtype) -> dict[str, object]:
     # 16-byte stores along x: 8 bf16 or 4 fp32 per thread.
     vec = 16 // dtype.itemsize

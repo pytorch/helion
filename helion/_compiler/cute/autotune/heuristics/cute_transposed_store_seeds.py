@@ -3,13 +3,17 @@ from __future__ import annotations
 import functools
 import math
 from typing import TYPE_CHECKING
+from typing import ClassVar
 from typing import NamedTuple
 from typing import cast
 
 import numpy as np
+import sympy
+import torch
 
 from ....._compat import num_compute_units
 from ....._utils import next_power_of_2
+from ....._utils import prev_power_of_2
 from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from .....autotuner.config_spec import GRID_PROGRAMS_PER_COMPUTE_UNIT
 from .....language import memory_ops as lang_mem_ops
@@ -22,6 +26,7 @@ from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
 from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import base_aligned_for_seed
 from ...jam_grid_lanes import MAX_PRIVATE_CACHE_ELEMENTS
+from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
 from ...staged_stores import grid_admitted
 from ...staged_stores import span_layout
@@ -39,6 +44,7 @@ from ...transposed_stores import moves_values
 from ...transposed_stores import permuted_inner_stores
 from ...transposed_stores import rank2_staged_load_stores
 from ...transposed_stores import rolled_transposed_stores
+from ...transposed_stores import root_tile_begin
 from ...transposed_stores import root_tile_begins_at_multiple
 from ...transposed_stores import transposed_accesses
 from ...transposed_stores import transposed_stores
@@ -50,8 +56,6 @@ from .cute import _cached_sweep_values
 from .cute import _seq_config_list
 
 if TYPE_CHECKING:
-    import torch
-
     from .....autotuner.config_spec import ConfigSpec
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
@@ -410,113 +414,249 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
             assert host_function is not None
             with host_function:
                 for candidate in (*rank2_stores, *batched_stores):
-                    seed = cls._matrix_strip_seed(env, device_ir, candidate)
-                    if seed is not None and seed not in seeds:
-                        seeds.append(seed)
+                    seeds.extend(
+                        seed
+                        for seed in cls._staged_tile_seeds(env, device_ir, candidate)
+                        if seed not in seeds
+                    )
         return seeds
 
-    @classmethod
-    def _matrix_strip_seed(
-        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
-    ) -> Config | None:
-        """One strip per thread across a layout change dst[y,x] = src[x,y].
+    # The staged tiles of a layout change of 16-bit values: elements of ``x``,
+    # elements of a store, threads.  One row for each kind of store that the
+    # rows of ``x`` take: of 8 elements, of 4, of one (an odd ``x``).
+    STAGED_TILES: ClassVar[dict[int, tuple[tuple[int, int, int], ...]]] = {
+        8: ((64, 16, 128), (16, 8, 64), (64, 8, 256)),
+        4: ((32, 4, 64), (64, 4, 256)),
+        1: ((64, 1, 128), (64, 1, 64), (32, 1, 64)),
+    }
+    # Elements that a thread moves through the image, which give the ``y``.
+    STAGED_THREAD_ELEMENTS: ClassVar[dict[int, int]] = {8: 32, 4: 16, 1: 16}
+    STAGED_MIN_THREADS = 64
 
-        If x admits an 8-element packet, ldmatrix.x4.trans hands each
-        thread its packet from four 8x8 matrices. With an odd x pitch,
-        read two shared packets along y instead. A warp still writes
-        32 adjacent x's: for bf16, 64 bytes spanning two aligned sectors
-        or three when the row starts inside one. Keep the existing seeds.
+    @classmethod
+    def _staged_tile_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
+    ) -> list[Config]:
+        """The tiles of a layout change of 16-bit values that go through a
+        shared-memory image (``cute_staged_load`` with ``cute_matrix_transpose``).
+
+        For ``out[z, y, x] = a[z, y, x]`` with ``a`` contiguous along ``y``, a tile has
+        a few ``x``, as many ``y`` as its threads can move, and one ``z``.  Where the
+        rows of ``x`` take stores of 8 values::
+
+            block_sizes [1, 64, 64],  128 threads, stores of 16 values
+            block_sizes [1, 128, 16],  64 threads, stores of 8
+            block_sizes [1, 128, 64], 256 threads, stores of 8
+
+        A shorter ``x`` is taken whole, with more ``y``: rows of 24 values give
+        ``[1, 128, 32]``, rows of 8 ``[1, 256, 8]``.  Where ``y`` is too short for
+        that, the tile has fewer threads, and with 64 of them more ``z``:
+        ``[2, 128, 8]`` for a ``y`` of 100.
+
+        Rows that take only stores of 4 values (``x`` of 540) give ``[1, 32, 32]`` and
+        ``[1, 64, 64]``.  Odd rows are stored one value per thread, 64 or 32
+        neighbours at once: ``[1, 32, 64]``, ``[1, 16, 64]`` and ``[1, 32, 32]``.
+
+        The rows of ``a`` need not be whole packets: its image is filled in packets of
+        16, 8 or 4 bytes or one by one.  Where they are, one more tile, the first,
+        has a layout that reads the image by strips.  With stores of 8 or 16 values
+        that is ldmatrix, whose four 8x8 matrices hand each of 4 threads a packet
+        of ``x``: ``[1, 64, 64]`` or ``[1, 64, 32]``, or 32 or 16 of a shorter ``y``.
+        With stores of one value it is two packets along ``y`` for each of 32
+        threads, ``[1, 32, 32]``.
+
+        A flat output (``out[y.index * X + x.index + 8]``) gets that first tile alone,
+        with the stores that its offsets and its length take.
+
+        On many large grids the search draws no block of ``z`` below 16
+        (``raise_grid_block_minimums``): there it meets these tiles only as seeds.
+
+        Whether a tile stages, the pass decides on the generated body.  The conditions
+        below and in ``_staged_tile_seed`` follow it for a copy ``out[z, y, x] =
+        a[z, y, x]`` of any strides: crops, windows, padding.  A kernel can hold more
+        that the pass refuses: a load of ``a`` at ``z + 1`` or, of some windows, at
+        ``x + 1``, a second one at another index or under a mask of its own, an exact
+        GELU, random numbers, a store into the storage of ``a``.  A tile loads
+        directly there, as without the option.
         """
         spec = env.config_spec
         x, y = store.contiguous, store.other
         blocks = {x, y, *store.batch}
-        if store.load_tensor.dtype.itemsize != 2 or not cls._layout_holds(spec, blocks):
-            return None
+        rows, columns = env.block_sizes[y].size, env.block_sizes[x].size
+        itemsize = store.tensor.dtype.itemsize
+        offsets = store.flat_row_shift_gcd
+        if (
+            store.load_tensor.dtype not in (torch.float16, torch.bfloat16)
+            or store.load_masked
+            or store.load_shifted
+            or not isinstance(rows, int)
+            or not isinstance(columns, int)
+            or not cls._layout_holds(spec, blocks)
+            # The pass's own condition on the tensor.
+            or not base_aligned_for_seed(env, store.load_tensor, PACKET_BYTES)
+        ):
+            return []
 
-        def can_store(size: int) -> bool:
+        def stores(packet: int) -> bool:
+            tensor, dim, size = store.tensor, store.lane_dim, packet * itemsize
+            masks = store.masked, store.shifted
+            return (offsets is None or offsets % packet == 0) and (
+                cls._packet(env, device_ir, tensor, dim, x, size, *masks) is not None
+            )
+
+        def loads(packet: int) -> bool:
+            tensor, dim = store.load_tensor, store.load_lane_dim
+            size = packet * tensor.dtype.itemsize
+            unmasked = False, False
             return (
-                cls._packet(
-                    env,
-                    device_ir,
-                    store.tensor,
-                    store.lane_dim,
-                    x,
-                    size,
-                    store.masked,
-                    store.shifted,
-                )
-                is not None
+                cls._packet(env, device_ir, tensor, dim, y, size, *unmasked) is not None
             )
 
-        matrix = can_store(8 * store.tensor.dtype.itemsize)
-        # Four bytes are two halfwords, which an odd x pitch does not take, or
-        # one fp32, which every pitch does: an fp32 output whose store has no
-        # mask and starts where its tile does gets no strip seed.  Of a bf16
-        # [4096, 96, 129] stored as fp32 the strips took 75.6 us on
-        # B200, the best seed that loads its packets directly 69.2 us.
-        if not matrix and can_store(4):
-            return None
-        if (
-            cls._packet(
-                env,
-                device_ir,
-                store.load_tensor,
-                store.load_lane_dim,
-                y,
-                8 if matrix else 16,
-                store.load_masked,
-                store.load_shifted,
+        least_store = 8 if stores(8) else 4 if stores(4) else 1
+        # (batch, height, width, values a store, values a thread)
+        tiles: list[tuple[int, int, int, int, int]] = []
+        if least_store == 8 and loads(4):
+            vector = 16 if stores(16) and cls._block_size(spec, x, 64) == 64 else 8
+            height = prev_power_of_2(min(rows, 64))
+            tiles.append((1, height, 4 * vector, vector, 2 * vector))
+        elif least_store == 1 and loads(8):
+            # An odd row takes no 4 bytes of a 16-bit output.  fp32 does, and is
+            # better off with direct loads: 69.2 against 75.6 us at an output of
+            # ``[4096, 96, 129]`` on a B200, 23.5 against 26.0 us at
+            # ``[2048, 96, 129]`` on a GB300.
+            if itemsize == 4 and stores(1):
+                return []
+            if not (itemsize == 2 and stores(2)):
+                tiles.append((1, prev_power_of_2(min(rows, 32)), 32, 1, 16))
+        tall = next_power_of_2(rows)
+        moved = cls.STAGED_THREAD_ELEMENTS[least_store]
+        shapes = cls.STAGED_TILES[least_store] if offsets is None else ()
+        for width, vector, threads in shapes:
+            vector = vector if vector == least_store or stores(vector) else least_store
+            width = min(width, next_power_of_2(columns))
+            least = cls.STAGED_MIN_THREADS * moved // width
+            height = min(threads * moved // width, max(tall, least))
+            tiles.append(
+                (max(1, height // tall), min(height, tall), width, vector, moved)
             )
-            is None
-        ):
-            return None
-        vector = 8 if matrix else 1
-        if (
-            matrix
-            and can_store(16 * store.tensor.dtype.itemsize)
-            and cls._block_size(spec, x, 64) == 64
-        ):
-            vector = 16
-        # A warp is four vector threads by eight columns, or 32 scalar
-        # threads. With vectors, use two strided y iterations, e.g.
-        # y = thread_y + 32*i. Each gets one ldmatrix (two for a 32-byte
-        # store); scalar stores use one contiguous strip instead.
-        columns = 4 * vector if matrix else 32
-        strip = cls.STAGED_LOAD_PACKET_BYTES // store.load_tensor.dtype.itemsize
+        seeds: list[Config] = []
+        for tile in tiles:
+            seed = cls._staged_tile_seed(env, device_ir, store, *tile)
+            if seed is not None and seed not in seeds:
+                seeds.append(seed)
+        return seeds
+
+    @classmethod
+    def _staged_tile_seed(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        store: BatchedLayoutStore,
+        batch: int,
+        height: int,
+        width: int,
+        vector: int,
+        moved: int,
+    ) -> Config | None:
+        """The seed of the tile ``[batch, height, width]`` whose threads move
+        ``moved`` values each and store ``vector`` of them at once, or None where it
+        does not fit or a plain layout change would not stage it."""
+        spec = env.config_spec
+        x, y = store.contiguous, store.other
+        blocks = {x, y, *store.batch}
+        itemsize = store.load_tensor.dtype.itemsize
+        strides = dict(zip(store.load_blocks, store.load_tensor.stride(), strict=True))
+        extents: dict[int, int] = {}
+        for b in blocks:
+            extent = env.block_sizes[b].size
+            if not isinstance(extent, int):
+                return None
+            extents[b] = extent
         sizes = cls._default_block_sizes(spec)
         sizes.update(dict.fromkeys(store.batch, 1))
-        sizes[x] = cls._block_size(spec, x, columns)
-        extent = store.load_tensor.size(store.load_lane_dim)
-        if not isinstance(extent, int):
-            return None
-        want = (
-            cls.STAGED_LINE_BYTES // store.load_tensor.dtype.itemsize
-            if matrix
-            else 2 * strip
-        )
-        sizes[y] = cls._block_size(spec, y, min(extent, want))
-        threads = dict.fromkeys(blocks, 1)
-        threads[x] = columns // vector
-        threads[y] = sizes[y] // (2 if matrix else strip)
-        # Like the sub-16B staged seed, let a CTA cover one batch plane
-        # even below its occupancy floor, subject to the exact grid limit.
+        if batch > 1:
+            # Several z are one image where the tile is exactly x wide and the rows
+            # of the next z follow in memory.
+            behind = [b for b in store.batch if strides[b] == width * strides[x]]
+            if width != extents[x] or not behind:
+                return None
+            largest = spec.block_sizes.block_id_lookup(behind[0]).max_size
+            sizes[behind[0]] = min(
+                batch, prev_power_of_2(min(extents[behind[0]], largest))
+            )
+        sizes[x] = cls._block_size(spec, x, width)
+        sizes[y] = cls._block_size(spec, y, height)
+        threads = {b: sizes[b] for b in store.batch}
+        threads[x] = width // vector
+        threads[y] = sizes[y] * vector // moved
+        # Like the sub-16B staged seed, let a CTA cover one batch plane even below
+        # its occupancy floor, subject to the exact grid limit.
         grid = math.prod(
             -(-spec.block_sizes.block_id_lookup(b).size_hint // sizes[b])
             for b in blocks
         )
         if (
-            sizes[x] != columns
-            or sizes[y] % strip
-            or sizes[y] > extent
-            or not 32 <= threads[x] * threads[y] <= cls.SEED_CTA_THREADS
+            sizes[x] != width
+            or not 32 <= math.prod(threads.values()) <= cls.SEED_CTA_THREADS
+            # A registered smallest block can be larger than the loop.
             or any(
-                spec.block_sizes.block_id_lookup(b).min_size > 1 for b in store.batch
+                spec.block_sizes.block_id_lookup(b).min_size > sizes[b] for b in blocks
             )
+            or math.prod(sizes[b] for b in blocks) * itemsize > static_smem_budget()
             or (not store.batch and grid < cls.RANK2_STAGED_MIN_CTAS)
-            or not grid_admitted(grid)
         ):
             return None
-        order = (*store.batch, y, x) if matrix else (x, y, *store.batch)
+        # What the pass takes.  It indexes ``a`` in 32 bits, up to the end of the last
+        # tile.
+        last = strides[x]
+        for b in blocks:
+            begin = root_tile_begin(device_ir, b)
+            if not isinstance(begin, sympy.Integer):
+                return None
+            end = int(begin) - (-extents[b] // sizes[b]) * sizes[b]
+            last += (end - 1) * strides[b]
+        if last >= INDEX_LIMIT:
+            return None
+        # A tile that ends past the last y, x or z is masked by a bound on the columns
+        # or the rows of its image.  The pass does not find it where another batch axis
+        # moves them, too: between y and x in memory (``a.permute(2, 0, 1)``), or with
+        # the stride of x (windows along x, ``a.unfold(0, 24, 1)``).
+        cut = {b for b in blocks if extents[b] % sizes[b]}
+        for b in store.batch:
+            if extents[b] != 1 and (
+                (y in cut and strides[b] < strides[x])
+                or (cut - {y} and strides[b] == strides[x])
+            ):
+                return None
+
+        def stages(height: int) -> bool:
+            """Whether the pass takes ``height`` neighbours along y under every x of
+            the tile as one image."""
+            pitch = strides[x]
+            if height < pitch:
+                return True
+            if threads[x] > 1 and height % pitch == 0:
+                # Whole rows, told apart by the threads along x.
+                return height == pitch
+            # One run of memory: no part of it masked, all of it in packets.
+            packet = PACKET_BYTES // itemsize
+            return (
+                not cut
+                and all(strides[b] % packet == 0 for b in blocks if b != y)
+                and root_tile_begins_at_multiple(env, device_ir, y, packet)
+            )
+
+        # The whole tile, or else a trip of the y lanes at a time.  A trip is a run
+        # of ``threads[y]`` neighbours; with stores of one value it is every 16th y,
+        # which is slower than direct loads.
+        trips = 1
+        if not stages(sizes[y]):
+            trips = sizes[y] // threads[y]
+            if vector == 1 or not stages(threads[y]):
+                return None
+        if not grid_admitted(grid * trips):
+            return None
+        order = (*store.batch, y, x) if vector > 1 else (x, y, *store.batch)
         orders = {
             item.block_id: [item.block_ids.index(b) for b in order]
             for item in spec.loop_orders
@@ -533,7 +673,7 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 "cute_lane_layouts": _seq_config_list(
                     spec.cute_lane_layouts,
                     dict.fromkeys(blocks, "blocked")
-                    | {y: "strided" if matrix else "blocked"},
+                    | {y: "strided" if vector > 1 else "blocked"},
                 ),
                 "cute_staged_load": True,
                 "cute_matrix_transpose": True,

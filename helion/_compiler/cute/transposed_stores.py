@@ -113,8 +113,8 @@ class BatchedLayoutStore(NamedTuple):
     ``_mask_reads_tile``), ``blocks`` and ``load_blocks`` (the block IDs
     indexing each dim of the stored tensor and of ``load_tensor``), and
     ``flat_row_shift_gcd`` (for a 1-D flat-row store, the GCD of all non-lane
-    integer shift factors across flat stores matching this pair, constraining
-    packet width; None for N-D direct stores)."""
+    integer shift factors across flat stores along this lane and of the length
+    of ``tensor``, constraining packet width; None for N-D direct stores)."""
 
     other: int
     contiguous: int
@@ -620,26 +620,26 @@ def batched_layout_stores(
                         None,
                     )
                 )
-        flat_by_pair: dict[tuple[int, int], int] = {}
-        for store_node, store_tensor, store_bid, shift_gcd in flat_stores:
+        for store_node, store_tensor, store_bid, _ in flat_stores:
+            # Every flat store has its own entry, so that their order picks no seeds:
+            # the GCD of the shifts of all stores with the lanes of ``store_bid``, which
+            # they share, and of its own length, which a packet store takes only as a
+            # multiple of the packet.
+            gcd = math.gcd(
+                env.static_kernel_tensor_extent(store_tensor.size(0)) or 1,
+                *(factor for *_, bid, factor in flat_stores if bid == store_bid),
+            )
+            others = set()
             for load, (load_dim, load_blocks), load_node in accesses:
                 other = load_blocks[load_dim]
                 if (
                     load.kind != "load"
                     or store_bid not in load_blocks
                     or other == store_bid
+                    or other in others
                 ):
                     continue
-                pair = (other, store_bid)
-                if pair in flat_by_pair:
-                    prev = found[flat_by_pair[pair]]
-                    prev_gcd = prev.flat_row_shift_gcd
-                    assert prev_gcd is not None
-                    found[flat_by_pair[pair]] = prev._replace(
-                        flat_row_shift_gcd=math.gcd(prev_gcd, shift_gcd)
-                    )
-                    continue
-                flat_by_pair[pair] = len(found)
+                others.add(other)
                 found.append(
                     BatchedLayoutStore(
                         other,
@@ -655,7 +655,7 @@ def batched_layout_stores(
                         _shifted(load_node, load_dim),
                         (store_bid,),
                         load_blocks,
-                        shift_gcd,
+                        gcd,
                     )
                 )
     return found
