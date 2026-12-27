@@ -24,6 +24,8 @@ from ..._utils import prev_power_of_2
 from ...runtime.cute import arg_signature
 from .. import inductor_matmul
 from ..inductor_matmul import WHOLE_K_MAX
+from ..inductor_matmul import EpilogueShares
+from ..inductor_matmul import IdleLoop
 from ..inductor_matmul import MatmulPlan
 from ..inductor_matmul import MatmulTile
 from . import cp_async_operand
@@ -125,6 +127,54 @@ def supports_matmul_side_output(
         and scalar_ops.isdisjoint(("sign", "where", "pow", "atan2", "copysign"))
         and all(pointwise_epilogue.is_tensorssa_dtype(dt) for dt in dtypes)
     )
+
+
+def _idle_loop(
+    m: int, n: int, k: int, facts: MatmulFacts, *, pairs: bool
+) -> IdleLoop | None:
+    """The smallest tiles of a dot on tcgen05 that fill at most one wave.
+
+    128 x 128 outputs have four tiles of 64 x 64. Alone, sixteen CTAs per
+    tile can each run 256 of 4096 columns of K:
+
+        tcgen05_split_k=16
+    """
+    c = tcgen05_constants
+    if facts.rank != 2:
+        return None
+
+    def smallest(ctas: int) -> tuple[int, int] | None:
+        # One CTA copies the rows and columns of its tile in each K step, a CTA
+        # of a pair half of the columns.
+        tiles = (
+            (bm, bn)
+            for bm in (c.TCGEN05_ONE_CTA_MIN_BLOCK_M, c.TCGEN05_ONE_CTA_MAX_BLOCK_M)
+            for bn in (64, 128, 256)
+            if cdiv(m, ctas * bm) * cdiv(n, bn) * ctas <= facts.sm_count
+        )
+        return min(tiles, key=lambda t: t[0] + t[1] / ctas, default=None)
+
+    several = smallest(1)
+    if several is None:
+        return None
+    blocks = cdiv(k, dense_aligned_n.DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K)
+    slices = min(
+        facts.sm_count // (cdiv(m, several[0]) * cdiv(n, several[1])),
+        blocks // c.TCGEN05_SPLIT_K_MIN_SLICE_K_TILES,
+        max(c.TCGEN05_SPLIT_K_SEARCH_CHOICES),
+    )
+    return IdleLoop(
+        several,
+        pair=smallest(2) if pairs else None,
+        slices=prev_power_of_2(slices) if slices > 1 else 1,
+    )
+
+
+def supports_batched_vectors(result: torch.dtype) -> bool:
+    # The staged epilogue reads whole matrices and one bias[tile_x]. Others go
+    # through fragment_epilogue, which declines to store
+    # out0[tile_z, tile_y, tile_x] in FP32 ("E-STORE").
+    return dense_aligned_n_sixteen_bit(result)
 
 
 def takes_tcgen05(facts: MatmulFacts, *, small_n: bool = False) -> bool:
@@ -733,6 +783,19 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 ),
                 warp_side=min_side,
                 input_spans=spans,
+                idle_loop=(
+                    # One column does not run on tcgen05 in any case.
+                    _idle_loop(m, n, k, facts, pairs=ctas == 2)
+                    if single_tcgen05 and n > 1
+                    else None
+                ),
+                # Fitted on GB300 to 42 BF16 and FP16 products of 32 to 16384
+                # rows. For x @ w.T + b with 1024x3072 outputs and K = 768,
+                # storing gelu(y) and its gradient takes 14.3 us, against
+                # 5.3 us for the dot and 4.5 us for a kernel of their own.
+                epilogue_shares=EpilogueShares(
+                    paired=0.8, small=0.15, clipped=0.08, compute=0.5, loaded=0.3
+                ),
                 # Keep the output tile fixed. The epilogue ring needs
                 # whole tiles, but K can shrink to a single instruction.
                 aux_epilogue=aux_load
@@ -827,6 +890,7 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             plan["transpose"],
             plan["plain_store_macs"],
             plan["transpose_macs"],
+            plan["plain_grid_macs"],
         ) = _store_plan(facts, m, n, k, (a[0], a[1]), (b[0], b[1]), plan.get("tile"))
         # With one CTA, if both the dot and the residual need a
         # fallback load, a plain store does not recover a direct TMA
@@ -1010,12 +1074,12 @@ def _store_plan(
     a: tuple[int, int],
     b: tuple[int, int],
     tile: MatmulTile | None,
-) -> tuple[bool, float | None, float | None]:
+) -> tuple[bool, float | None, float | None, float | None]:
     """Whether to transpose the dot, and the equivalent multiply-adds saved
-    by using the best plain grid instead of staging a residual and by the
-    transposed grid."""
+    by moving a residual out of the dot, by the transposed grid, and by the
+    best plain grid alone."""
     if facts.major != 10:
-        return False, None, None
+        return False, None, None, None
     rule_args: dict[str, Any] = {
         "a_strides": a,
         "b_strides": b,
@@ -1026,9 +1090,10 @@ def _store_plan(
             tcgen05_transposes_wide_tf32_product(m, n, k, facts.dtype, **rule_args),
             None,
             None,
+            None,
         )
     if not dense_aligned_n_sixteen_bit(facts.dtype):
-        return False, None, None
+        return False, None, None, None
     if (
         tcgen05_transposes_skinny_product(
             m,
@@ -1044,10 +1109,10 @@ def _store_plan(
         or tcgen05_transposes_misaligned_a_rows(m, n, k, facts.dtype, **rule_args)
         or tcgen05_transposes_epilogue_bound_product(m, n, k, facts.dtype, **rule_args)
     ):
-        return True, None, None
+        return True, None, None, None
     b_k_major = b[-2] == 1
     if a[-1] != 1 or not (b_k_major or b[-1] == 1):
-        return False, None, None
+        return False, None, None, None
     pair = transposed_pair_tile_orientation(
         m,
         n,
@@ -1057,6 +1122,14 @@ def _store_plan(
         column_major_aux=facts.column_major_aux,
     )
     saved = pair.plain_store_macs
+    # Skinny, deep and short grids over an N-major b are not modeled. A store
+    # of acc + r loses the same narrow pairs there as over a K-major one.
+    grid = (
+        saved
+        or transposed_pair_tile_orientation(
+            m, n, k, sm_pairs=facts.sm_count // 2
+        ).plain_store_macs
+    )
     if facts.aux_stride is not None and tile is not None and not tile.aux_epilogue:
         # The warp MMA tiles M in 16-row steps. A masked tcgen05
         # epilogue need not be masked on the warp grid.
@@ -1075,7 +1148,7 @@ def _store_plan(
             )
             is None
         ):
-            return pair.transposes, None, pair.transposed_macs
+            return pair.transposes, None, pair.transposed_macs, grid
         # The producer can overlap a masked load with the next tile.
         # Price the exposed tail as one pipeline fill/drain, not one
         # per wave. Use the larger of this and the change of grid
@@ -1087,7 +1160,7 @@ def _store_plan(
             * dense_aligned_n.DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
         )
         saved = max(saved, fixed)
-    return pair.transposes, saved, pair.transposed_macs
+    return pair.transposes, saved, pair.transposed_macs, grid
 
 
 def _aligned(facts: MatmulFacts, row_stride: int, offset: int | None) -> bool:

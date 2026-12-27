@@ -8,6 +8,7 @@ import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import TypeGuard
 from typing import cast
 from unittest.mock import patch
 import weakref
@@ -23,11 +24,14 @@ from torch._inductor.codegen.common import OptimizationContext
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import StarDep
+from torch._inductor.dependencies import WeakDep
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import InputBuffer
 from torch._inductor.ir import MutableBox
+from torch._inductor.ir import MutationLayoutSHOULDREMOVE
 from torch._inductor.ir import PermuteView
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
@@ -109,6 +113,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from torch._inductor.codegen.simd import SIMDScheduling
+    from torch._inductor.dependencies import Dep
     from torch._inductor.ir import IRNode
     from torch._inductor.loop_body import LoopBody
     from torch._inductor.scheduler import Scheduler
@@ -581,19 +586,16 @@ def split_matmul_stores(
     reader: BaseSchedulerNode,
 ) -> bool:
     """Check support and price the pointwise stores surviving dot fusion."""
-    dots = [
-        n
-        for n in nodes
-        if isinstance(n, SchedulerNode)
-        and isinstance(n.node, ComputedBuffer)
-        and n.is_native_matmul()
-    ]
+    dots = [n for n in nodes if is_native_matmul(n)]
     if not dots:
         return False
     products = OrderedSet(n.get_name() for n in dots)
     names = OrderedSet(n.get_name() for n in nodes)
     numel = dots[0].group[1][0]
+    size = cast("ComputedBuffer", dots[0].node).get_size()
     stores = []
+    side_outputs = []
+    vector_results = set()
     for n in nodes:
         if (
             not isinstance(n, SchedulerNode)
@@ -607,14 +609,13 @@ def split_matmul_stores(
         ):
             continue
         stores.append(n)
-        if products & n.ancestors:
-            continue
         # For v = x + b followed by return v.relu(), v + a @ w,
         # relu may only read v. After fusion it also needs b[tile_x].
         chain = [
             sn
             for sn in nodes
             if isinstance(sn, SchedulerNode)
+            and sn not in dots
             and (sn is n or sn.get_name() in n.ancestors)
         ]
         reads = [
@@ -623,8 +624,18 @@ def split_matmul_stores(
             for dep in sn.read_writes.reads
             if isinstance(dep, MemoryDep)
         ]
+        if not products & n.ancestors:
+            side_outputs.append((chain, reads))
+        elif len(size) == 3 and any(
+            dep.get_numel() not in (1, size[-1], numel) for dep in reads
+        ):
+            vector_results.add(n.node.get_dtype())
+    backend = get_backend(config.backend)
+    # Without tcgen05 the loops of the warp MMA can compute any other store.
+    staged = not all(map(backend.supports_batched_vectors, vector_results))
+    for chain, reads in [] if staged else side_outputs:
         tiles = [dep for dep in reads if not dep.is_scalar()]
-        if not get_backend(config.backend).supports_matmul_side_output(
+        if not backend.supports_matmul_side_output(
             products=len(dots),
             full_tiles=bool(tiles)
             and all(HelionChoices.full_row_pointwise(sn._body) for sn in chain)
@@ -639,16 +650,116 @@ def split_matmul_stores(
             scalar_ops=frozenset().union(*(scalar_ops(sn._body) for sn in chain)),
         ):
             return True
-    # Compare materializing one product with adding independent pointwise
-    # stores. Reductions and stores feeding one another have different loops.
-    return (
-        producer is dots[0]
-        and isinstance(reader, FusedSchedulerNode)
-        and len(stores) + 1 == len(nodes)
-        and not any((names - products) & n.ancestors for n in stores)
-        and isinstance(numel, (int, sympy.Integer))
-        and split_repeated_epilogue(dots[0], stores, int(numel))
+    # Reductions have different loops.
+    moved = reader.get_nodes()
+    if (
+        len(dots) != 1
+        or dots[0] not in producer.get_nodes()
+        or any(n.is_reduction() for n in producer.get_nodes() if n is not dots[0])
+        or not isinstance(numel, (int, sympy.Integer))
+        or any(
+            not isinstance(n, SchedulerNode)
+            or n.group[1] != (numel, 1)
+            or not _reads_rows(n, staged=staged)
+            for n in moved
+        )
+    ):
+        return False
+    # Only out0[tile_y, tile_x] = gelu(acc + b), without acc + b itself.
+    single = len(stores) == 1 and all(
+        dots[0].scheduler.can_buffer_be_removed_through_fusion(name, names)
+        for name in dots[0].get_buffer_names()
     )
+    return separate_epilogue_wins(
+        dots[0],
+        producer,
+        cast("Sequence[SchedulerNode]", moved),
+        OrderedSet(stores),
+        names,
+        joining_products(dots[0], FusedSchedulerNode.fuse(producer, reader)),
+        single=single,
+        staged=staged,
+    )
+
+
+def loops_over_store(reader: object, store: SchedulerNode) -> TypeGuard[SchedulerNode]:
+    """Whether a reader of an [M, N] store could be fused with it.
+
+    Inductor sums the 278 rows of dy.sum(0) in chunks of 70, over the loops
+
+        for tile_z, tile_y, tile_x in hl.tile([2, 2, 3072]):
+            tmp0 = in0[tile_z, tile_y, :, tile_x]
+
+    of 280 rows. A copy into padded rows has other loops, too. And for
+    h.flip(-1) the loops of h do not hold the element that out0[y, x] needs:
+
+        for tile_y, tile_x in hl.tile([65, 644]):
+            tmp0 = in0[tile_y, 643 - tile_x.index]
+    """
+    if (
+        not isinstance(reader, SchedulerNode)
+        or is_native_matmul(reader)
+        or math.prod(reader.group[1]) != store.group[1][0]
+    ):
+        return False
+    # h.sum(0) reads the elements of h in another order of the loops.
+    writes = {
+        dep.name: dep.normalize_with_stride_order()
+        for dep in store.read_writes.writes
+        if isinstance(dep, MemoryDep)
+    }
+    return all(
+        isinstance(dep, MemoryDep)
+        and dep.normalize_with_stride_order() == writes[dep.name]
+        for dep in reader.read_writes.reads
+        if dep.name in writes
+    )
+
+
+def joining_products(dot: SchedulerNode, group: BaseSchedulerNode) -> OrderedSet[str]:
+    """The other products that this group of a dot and its epilogue would take.
+
+    For a @ w + b @ u + x Inductor first asks about b @ u and the sum. The sum
+    then reads a @ w, but not if both products share one loop:
+
+        for tile_r in hl.tile(64):
+            acc = torch.addmm(acc, in0[tile_y, tile_r], in1[tile_r, tile_x])
+            acc1 = torch.addmm(acc1, in2[tile_y, tile_r], in3[tile_r, tile_x])
+        tmp4 = acc + acc1 + in4[tile_y, tile_x].to(torch.float32)
+
+    HelionChoices.can_fuse() asks more, also split_matmul_stores(), which calls
+    this. A product that it rejects leaves a load that the price does not have.
+    """
+    scheduler = dot.scheduler
+    scheduling = scheduler.get_backend(dot.get_device())
+    epilogue = group.get_operation_names() - dot.get_operation_names()
+    joining = OrderedSet[str]()
+    peers: list[BaseSchedulerNode] = []
+    for dep in group.read_writes.reads:
+        buf = scheduler.name_to_buf.get(dep.name)
+        if (
+            buf is None
+            or (product := buf.defining_op) is dot
+            or not is_native_matmul(product)
+            # y - y.mean(0) reads the stored y. So does the dot of y + y @ u.
+            or not scheduler.can_buffer_be_removed_through_fusion(dep.name, epilogue)
+        ):
+            continue
+        peer = scheduler.get_fused_node(product)
+        # The kernel of b @ u can already hold b @ v.
+        if peer not in peers:
+            if (
+                # Two products of the same shape can still have different loops.
+                # One can run as (w @ x.T).T, with rows and columns swapped.
+                not scheduler.can_fuse_vertical(peer, group)
+                or not scheduling.can_fuse_vertical(peer, group)
+                or split_products(peer, group)
+            ):
+                continue
+            peers.append(peer)
+            group = FusedSchedulerNode.fuse(peer, group)
+        joining.add(dep.name)
+    return joining
 
 
 class _StoreOps(OpCounterCSE):
@@ -667,60 +778,265 @@ class _StoreOps(OpCounterCSE):
         return value
 
 
-def split_repeated_epilogue(
-    dot: SchedulerNode, stores: Sequence[SchedulerNode], numel: int
-) -> bool:
-    """Does reusing work across the outputs pay for storing the dot?"""
-    product = dot.node
-    assert isinstance(product, ComputedBuffer) and isinstance(product.data, Reduction)
-    seen_reads: set[MemoryDep] = set()
-    seen_ops: set[str] = set()
-    ops = _StoreOps()
-    read_bytes = instructions = 0
-    for store in stores:
-        body = store._body
-        if body.subblocks or body.var_ranges != stores[0]._body.var_ranges:
-            return False
-        # pow(0) can leave a dead sin(load(...)) in the body. Replaying
-        # it would charge both a load and a sine that codegen drops.
-        if any(
+def _reads_rows(store: SchedulerNode, *, staged: bool = False) -> bool:
+    """Can a separate kernel compute the store from whole rows?
+
+    The threads of a warp MMA (``staged``) load every input of the epilogue.
+    Other accesses than x[y, :] then cost both kernels the same.
+    """
+    body = store._body
+    # pow(0) can leave a dead sin(load(...)) in the body. Replaying it
+    # would charge both a load and a sine that codegen drops.
+    if (
+        not isinstance(store.node, ComputedBuffer)
+        or store.is_reduction()
+        or body.subblocks
+        or len(store.read_writes.writes) != 1
+        or not (staged or HelionChoices.full_row_pointwise(body))
+        or any(
             not op.users and op.op != "output" and op.target != "store"
             for op in body.root_block.graph.nodes
-        ):
-            return False
-        # The bandwidth estimate assumes the split loop can flatten to
-        # in0[tile_x]. Gaps between rows, e.g. x[:, :n] from [m, 2*n],
-        # can leave in0[tile_y, tile_x] with strided reads across lanes.
-        write = next(iter(store.read_writes.writes), None)
-        if not isinstance(write, MemoryDep) or not write.normalize().is_contiguous():
-            return False
-        for dep in store.read_writes.reads:
-            if not isinstance(dep, MemoryDep) or dep.index != write.index:
-                return False
-            if dep.name != product.get_name():
-                if dep in seen_reads:
-                    read_bytes += V.graph.get_dtype(dep.name).itemsize
-                seen_reads.add(dep)
-        # For f(g) * acc and f(g) * dy the separate subtile loops each
-        # evaluate f. Count common indexed expressions once per store.
-        ops.work.clear()
-        with V.set_ops_handler(ops):
-            body(body.iter_vars, allow_same_symbol_in_index=True)
-        instructions += sum(cost for v, cost in ops.work.items() if v in seen_ops)
-        seen_ops.update(ops.work)
-    if not (read_bytes or instructions) or not any(
-        plan.tile is not None for plan in _dot_plans([dot])
+        )
     ):
         return False
+    # x[:, :n] from [m, 2*n] still has n neighbors in every row. A transposed
+    # read would leave in0[tile_y, tile_x] with strided reads across lanes.
+    layout = store.node.get_layout()
+    for dep in store.read_writes.reads_and_writes():
+        # addmm(b, x, w, out=y) overwrites y and only waits for its readers.
+        if isinstance(dep, WeakDep) or (
+            isinstance(layout, MutationLayoutSHOULDREMOVE)
+            and isinstance(dep, StarDep)
+            and dep.name == layout.get_buffer().get_name()
+        ):
+            continue
+        if not isinstance(dep, MemoryDep) or dep.is_indirect():
+            return False
+        rows = dep.normalize()
+        if (
+            not staged
+            and rows.var_names
+            and rows.index.coeff(rows.var_names[-1]) not in (0, 1)
+        ):
+            return False
+    return True
+
+
+def epilogue_loss(
+    dot: SchedulerNode,
+    tile: MatmulTile,
+    matrices: Sequence[MemoryDep],
+    rates: MatmulRates,
+) -> tuple[float, float] | None:
+    """Time that the dot loses to one store that reads these matrices, on its
+    grid and to their loads, or None if it keeps the tiles of the plain dot.
+
+    out0[tile_y, tile_x] = f(acc) costs the dot nothing. Three things can go
+    wrong for f(acc, g). The best grid may swap the operands or clip rows where
+    g cannot be staged. The loads of g on clipped tiles are masked, which stalls
+    the math between them, e.g. of gelu_backward(acc, g). And without aligned
+    rows every thread loads one g[y, x] at a time.
+    """
+    ranges = dot.get_ranges()[0]
+    if len(ranges) != 2:
+        return None
+    # A dot of 100 x 2048 outputs runs as (w.T @ x.T).T. The 32 threads of a
+    # warp then load neighbors in g: 3.2 us, against 4.3 us in two kernels.
+    swapped = cast("ComputedBuffer", dot.node).get_stride()[-1] != 1
+    grid = loads = 0.0
+    masked = False
+    for dep in matrices:
+        # An FP32 matrix beside a BF16 product has no plan.
+        aux = tile
+        plan = residual_plan(dot, int(ranges[0]), int(ranges[1]), dep)
+        if plan is not None and plan.tile is not None:
+            # With neither b nor g in aligned rows, a plain store does not
+            # make the dot faster.
+            if plan.plain_store_macs is None and not plan.direct_loads:
+                return None
+            aux = plan.tile
+            masked |= not aux.aux_epilogue
+            # The estimate compares grids of CTA pairs.
+            if aux.ctas > 1:
+                grid = max(grid, (plan.plain_grid_macs or 0) / rates.mma)
+        if not aux.aux_load and not swapped:
+            elements = int(cast("sympy.Expr", dot.group[1][0]))
+            loads += elements * rates.scalar_cycles / rates.scalar
+    return (grid, loads) if masked or grid or loads else None
+
+
+def separate_epilogue_wins(
+    dot: SchedulerNode,
+    producer: BaseSchedulerNode,
+    moved: Sequence[SchedulerNode],
+    stores: OrderedSet[SchedulerNode],
+    names: OrderedSet[str],
+    joining: OrderedSet[str],
+    *,
+    single: bool,
+    staged: bool,
+) -> bool:
+    """Is it faster to store the dot and compute these nodes in one kernel?
+
+    Every store of an epilogue has its own loop over the tile. For
+    y = x @ w + b, stored as gelu(y) and gelu_backward(g, y), CuTe emits
+
+        for i in cutlass.range(subtiles):
+            cute.copy(t2r, tmem[i], acc)
+            h[...] = ...tanh(...acc + b...)
+        for i in cutlass.range(subtiles):
+            cute.copy(t2r, tmem[i], acc)
+            dy[...] = ...g...tanh(...acc + b...)
+
+    on the few warps of the CTAs that hold a tile of the dot. A separate
+    kernel writes y and reads it back, but spreads over the GPU, reads each
+    input once and shares the tanh:
+
+        for tile_x in hl.tile(3145728):
+            tmp0 = in0[tile_x].to(torch.float32)
+            ...
+            out0[tile_x] = tmp15.to(torch.bfloat16)
+            out1[tile_x] = tmp29.to(torch.bfloat16)
+    """
+    product = dot.node
+    assert isinstance(product, ComputedBuffer) and isinstance(product.data, Reduction)
+    plan = next(_dot_plans([dot]), MatmulPlan())
+    tile = plan.tile
     rates = matmul_rates(product.data.src_dtype, product.get_device_or_error())
-    if rates is None:
+    if tile is None or tile.epilogue_shares is None or rates is None:
         return False
-    return not inline_repeated_work(
-        rates,
-        once=numel,
-        itemsize=product.get_dtype().itemsize,
-        extra=numel * (read_bytes / rates.bandwidth + instructions / rates.scalar),
+    numel = int(cast("sympy.Expr", dot.group[1][0]))
+    kept = producer.get_buffer_names()
+    inner = OrderedSet(name for n in moved for name in n.get_buffer_names())
+    ops = _StoreOps()
+
+    def work(bodies: Sequence[LoopBody]) -> dict[str, int]:
+        ops.work = {}
+        with V.set_ops_handler(ops):
+            for body in bodies:
+                body(body.iter_vars, allow_same_symbol_in_index=True)
+        return ops.work
+
+    def loads_of(nodes: Sequence[SchedulerNode]) -> OrderedSet[MemoryDep]:
+        reads = [dep for sn in nodes for dep in sn.read_writes.reads]
+        return OrderedSet(dep for dep in reads if isinstance(dep, MemoryDep))
+
+    def element_bytes(dep: Dep) -> float:
+        # A row vector is read once, not once per output.
+        size = V.graph.get_dtype(dep.name).itemsize
+        return size * int(dep.get_numel()) / numel
+
+    # Bytes and instructions per element of the epilogue. Each of its loops
+    # evaluates acc + b again, with its loads. A single one has replaced the
+    # store of acc + b.
+    epilogue_bytes = 0.0
+    instructions = 0
+    matrices: list[MemoryDep] = []
+    earlier = () if single else producer.get_nodes()
+    for store in stores:
+        if store not in moved:
+            continue
+        chain = [
+            sn
+            for sn in (*earlier, *moved)
+            if isinstance(sn, SchedulerNode)
+            and sn is not dot
+            and (sn is store or sn.get_name() in store.ancestors)
+        ]
+        instructions += sum(work([sn._body for sn in chain]).values())
+        epilogue_bytes += sum(map(element_bytes, store.read_writes.writes))
+        for dep in loads_of(chain):
+            if dep.name not in kept and dep.name not in inner | joining:
+                epilogue_bytes += element_bytes(dep)
+                if int(dep.get_numel()) == numel:
+                    matrices.append(dep)
+    # Bytes per element of the separate kernel, and of the results that only
+    # this kernel reads. It keeps h = silu(y) of h, y * h in a register.
+    kernel_bytes = stored_bytes = 0.0
+    for dep in loads_of(moved):
+        if dep.name not in inner:
+            kernel_bytes += element_bytes(dep)
+            if dep.name in joining or (
+                dep.name in kept
+                and dot.scheduler.can_buffer_be_removed_through_fusion(dep.name, names)
+            ):
+                stored_bytes += element_bytes(dep)
+    for store in stores:
+        if store in moved:
+            kernel_bytes += sum(map(element_bytes, store.read_writes.writes))
+    shared = work([sn._body for sn in moved])
+    transfer = epilogue_bytes / rates.bandwidth
+    work_seconds = instructions / rates.scalar
+    tile = dataclasses.replace(tile, batch=numel // (tile.m * tile.n))
+    # Without staged rows every thread loads one g[y, x] at a time, and a warp
+    # 32 rows of a column. These are neighbors in memory if the kernel swaps the
+    # operands of the product, (w.T @ x.T).T.
+    one_by_one = numel * rates.scalar_cycles / rates.scalar
+    scattered = product.get_stride()[-1] == 1
+    loads = len(matrices) * one_by_one if staged or scattered else 0.0
+    if staged:
+        # The warp MMA waits for its own loads in every step of K, too.
+        grid = tile.batch, tile.m, tile.n
+        slower = staged_dot_seconds(plan, rates, grid, tile.k, rates.staged_cycles)
+        dense = matmul_seconds(tile, rates, (tile.bm, tile.bn)) + rates.pipeline
+        epilogue = slower - dense + loads + numel * (transfer + work_seconds)
+    elif single:
+        lost = epilogue_loss(dot, tile, matrices, rates)
+        if lost is None:
+            return False
+        grid, loads = lost
+        assert tile.epilogue_shares is not None
+        work_seconds /= tile.epilogue_shares.loaded
+        epilogue = grid + loads + numel * (transfer + work_seconds)
+    elif (
+        matrices
+        and tile.aux_epilogue
+        and any(inner & {dep.name for dep in sn.read_writes.reads} for sn in moved)
+    ):
+        # The dot can stage r of h = acc + r and leave h to the readers of h.
+        return False
+    else:
+        if tile.aux_load:
+            loads = 0.0
+        epilogue = tile.epilogue_seconds(
+            rates, transfer=transfer, work=work_seconds, matrix=bool(matrices)
+        )
+        if scattered and not joining:
+            # TMA cannot store rows of 677 bf16 values. Threads store them, and
+            # pack the elements of a dot with one result only. The loop of
+            # several products runs on register MMA, whose threads do that.
+            align = plan.row_alignment * product.data.src_dtype.itemsize
+            for store in (dot, *stores):
+                node = cast("ComputedBuffer", store.node)
+                pitch = tile.n
+                if len(node.get_size()) > 1:
+                    pitch = max(map(int, node.get_stride()[-2:]))
+                if pitch * node.get_dtype().itemsize % align and not all(
+                    dot.scheduler.can_buffer_be_removed_through_fusion(name, names)
+                    for name in store.get_buffer_names()
+                ):
+                    loads += one_by_one
+        epilogue += loads
+    launch = rates.launch
+    if (staged or loads) and any(
+        loops_over_store(user.node, store) and user.node.get_name() not in names
+        for store in stores
+        for out in store.get_outputs()
+        for user in out.users
+    ):
+        # Another kernel loops over the store. It can compute it instead.
+        launch = 0.0
+    # The products that would have joined keep their kernels.
+    scheduler = dot.scheduler
+    peers = {
+        scheduler.name_to_fused_node[scheduler.name_to_buf[name].defining_op_name()]
+        for name in joining
+    }
+    launch += len(peers) * rates.launch
+    separate = stored_bytes / rates.bandwidth + max(
+        kernel_bytes / rates.bandwidth, sum(shared.values()) / rates.scalar
     )
+    return epilogue > launch + numel * separate
 
 
 def _product_epilogue(

@@ -3308,6 +3308,7 @@ class TestTransposeMatmul(TestCase):
             self.assertIn("hl.tile([1024, 8192])", dot)
             unaligned = cuda_tensor(m, n + 1, dtype=torch.bfloat16)[:, :n]
             shifted = cuda_tensor(m * n + 1, dtype=torch.bfloat16)[1:].view(m, n)
+            # A warp of the transposed dot loads 32 neighbors of these rows.
             for other in (unaligned, shifted):
                 (dot,) = helion_sources(fn, a, b, v, other)
                 self.assertIn("hl.tile([1024, 8192])", dot)
@@ -4852,7 +4853,9 @@ class TestMatmulReduction(TestCase):
             with self.subTest(dtype=dtype, store="unrelated"):
                 c = cuda_tensor(1008, 1024, dtype=dtype)
                 dot, reader = helion_sources(unrelated, *args, c)
-                self.assertEqual(dot.count("[tile_y, tile_x] = "), 2)
+                # Clipped BF16 tiles only store the product.
+                stores = 2 if dtype is torch.float32 else 1
+                self.assertEqual(dot.count("[tile_y, tile_x] = "), stores)
                 self.assertNotIn("torch.addmm(", reader)
 
     def test_rejected_reduction_view_restores_loops(self):
@@ -5079,6 +5082,44 @@ class TestMatmulFusion(TestCase):
             row = cuda_tensor(384, dtype=a.dtype)
             self.assertEqual(len(helion_sources(fn, a, w, x, row)), 2)
 
+    def test_batched_matmul_with_vectors_in_its_epilogue(self):
+        def attention(q, k, x, bias, total):
+            p = (x + bias.permute(2, 0, 1)).float().exp() / total[..., None]
+            return p, torch.bmm(q, k).float() * p
+
+        def product(*args):
+            return attention(*args)[1]
+
+        def both(*args):
+            p, y = attention(*args)
+            return p.to(args[0].dtype), y
+
+        def backward(q, k, x, bias, total):
+            # Its sum over a row flattens the loops to [12 * rows, rows].
+            p = (x + bias.permute(2, 0, 1)).float().softmax(-1)
+            grad = torch.bmm(q, k).float()
+            grad = torch._softmax_backward_data(grad, p, -1, torch.float32)
+            return p.to(q.dtype), grad.to(q.dtype)
+
+        # total[tile_z, tile_y] keeps an FP32 result off tcgen05. Few rows do
+        # not pay for another launch. The warp MMA can then store p as well.
+        for fn, rows, count in (
+            (product, 512, 2),
+            (backward, 512, 5),
+            (product, 64, 1),
+            (both, 64, 1),
+        ):
+            with self.subTest(fn=fn.__name__, rows=rows):
+                q = cuda_tensor(12, rows, 64, dtype=torch.bfloat16)
+                k = cuda_tensor(12, 64, rows, dtype=q.dtype)
+                x = cuda_tensor(12, rows, rows, dtype=q.dtype)
+                bias = cuda_tensor(rows, rows, 12, dtype=q.dtype)
+                total = cuda_tensor(12, rows, dtype=torch.float32)
+                sources = helion_sources(fn, q, k, x, bias, total)
+                self.assertEqual(len(sources), count)
+                (dot,) = [src for src in sources if "torch.baddbmm(" in src]
+                self.assertEqual("torch.exp(" in dot, count == 1)
+
     @config.patch(shape_padding=False)
     def test_row_statistics_with_several_matrix_inputs(self):
         def add(a, b, r, s):
@@ -5186,9 +5227,11 @@ class TestMatmulFusion(TestCase):
             with patch("helion.inductor.choices.matmul_rates", return_value=rates):
                 return helion_sources(fn, a, b, u, d, shape_padding=False)
 
-        # The two extra input loads alone cost exactly the dot's round trip.
-        # The repeated exp and arithmetic have to outweigh a launch too.
-        self.assertEqual(len(sources(128, 1e-6)), 1)
+        # The repeated loads, exp and arithmetic have to outweigh a launch.
+        # On GB300: 2.8 against 5.6 us split at 32 rows, 6.3 against 4.8 us at
+        # 128 rows, 112 against 48 us at 4096 rows.
+        self.assertEqual(len(sources(32, 1e-6)), 1)
+        self.assertEqual(len(sources(128, 1e-6)), 2)
         dot, stores = sources(4096, 1e-6)
         self.assertIn("torch.addmm(", dot)
         self.assertNotIn("torch.exp(", dot)
@@ -5219,10 +5262,400 @@ class TestMatmulFusion(TestCase):
         with patch("helion.inductor.choices.matmul_rates", return_value=rates):
             (joint,) = helion_sources(dead, a, b, u, shape_padding=False)
             self.assertEqual(joint.count("torch.sin("), 1)
+            # Halves of a row are still contiguous.
             left, right = cuda_tensor(4096, 8192, dtype=a.dtype).chunk(2, dim=1)
-            self.assertEqual(
-                len(helion_sources(fn, a, b, left, right, shape_padding=False)), 1
+            _, stores = helion_sources(fn, a, b, left, right, shape_padding=False)
+            self.assertEqual(stores.count("torch.exp("), 1)
+
+    def test_separate_matmul_epilogue(self):
+        # A training step recomputes y = x @ w.T + b for the activation and
+        # for its gradient. Both stores need tanh(y).
+        def step(x, w, b, g):
+            y = torch.addmm(b, x, w.T)
+            t = y.tanh()
+            return y * t, g * (1 - t * t)
+
+        def saved(x, w, b, g):
+            y = torch.addmm(b, x, w.T)
+            return y, y * y.tanh()
+
+        def single(x, w, b, g):
+            y = torch.addmm(b, x, w.T)
+            return y * y.tanh()
+
+        def chained(x, w, b, g):
+            y = torch.addmm(b, x, w.T)
+            h = y * y.tanh()
+            return y, h, y * h
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=1.25e15)
+        for fn, m, n, k, count in (
+            (step, 1031, 3072, 768, 2),
+            (step, 512, 3072, 768, 2),
+            (saved, 1024, 3072, 768, 2),
+            # Another kernel reuses h. The epilogue computes it twice.
+            (chained, 769, 2080, 3344, 2),
+            # A single store keeps the tiles of the plain dot.
+            (single, 1024, 3072, 768, 1),
+            # Few outputs: a launch costs more than the epilogue.
+            (step, 128, 1024, 256, 1),
+            # The epilogue overlaps the multiply-adds of the next tile.
+            (step, 2048, 16384, 4096, 1),
+            (saved, 16384, 3072, 768, 1),
+        ):
+            x, w, b, g = [
+                cuda_tensor(*shape, dtype=torch.bfloat16)
+                for shape in ((m, k), (n, k), (n,), (m, n))
+            ]
+            with (
+                self.subTest(fn=fn.__name__, m=m, n=n, k=k),
+                patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            ):
+                sources = helion_sources(fn, x, w, b, g)
+                self.assertEqual(len(sources), count)
+                self.assertIn("torch.addmm(", sources[0])
+                # The dot keeps its bias. One loop computes tanh for all stores.
+                self.assertIn("in2[tile_x]", sources[0])
+                self.assertEqual("torch.tanh(" in sources[0], count == 1)
+                self.assertEqual("".join(sources).count("torch.tanh("), 1)
+
+    def test_inputs_of_a_separate_matmul_epilogue(self):
+        def relu(x, w, b, g):
+            y = torch.addmm(b, x, w.T)
+            return y.relu(), torch.where(y > 0, g, 0)
+
+        def halves(x, w, b, g):
+            y = x @ w.T
+            up, grad = g.chunk(2, dim=1)
+            return F.silu(y) * up, torch.ops.aten.silu_backward(grad, y)
+
+        def vector(x, w, b, g):
+            y = x @ w.T
+            return y * b, y + b
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=1.25e15)
+        for fn, m, n, k, width, count in (
+            # Each loop of the epilogue adds the bias again.
+            (relu, 1024, 3072, 768, 3072, 2),
+            # On the clipped tiles of 278 rows, reading halves of a row
+            # beside acc costs the CTA pair.
+            (halves, 278, 1280, 320, 2560, 2),
+            # A row vector is not another matrix.
+            (vector, 127, 3072, 768, 3072, 1),
+        ):
+            x, w, b, g = [
+                cuda_tensor(*shape, dtype=torch.bfloat16)
+                for shape in ((m, k), (n, k), (n,), (m, width))
+            ]
+            with (
+                self.subTest(fn=fn.__name__),
+                patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            ):
+                dot, *stores = helion_sources(fn, x, w, b, g, shape_padding=False)
+                self.assertEqual(1 + len(stores), count)
+                self.assertIn("torch.addmm(", dot)
+
+    def test_matmul_epilogue_that_leaves_sms_idle(self):
+        # Only a dot with a single result can add up the products of slices of
+        # K, or share its tiles between two CTAs. Both use SMs that have no
+        # tile of the output.
+        def results(b, x, w):
+            h = torch.addmm(b, x, w)
+            return h, F.silu(h)
+
+        def reduced(b, x, w):
+            h = torch.addmm(b, x, w)
+            return h, F.silu(h).float().sum(-1)
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=1.25e15)
+        for fn, m, n, k, count in (
+            # Slices of K.
+            (results, 128, 128, 4096, 2),
+            (results, 960, 8, 14720, 2),
+            (reduced, 128, 128, 4096, 2),
+            # A short loop does not pay for another launch.
+            (results, 128, 128, 1024, 1),
+            # Two slices per tile would wait for the same reads of w.
+            (results, 64, 4096, 4096, 1),
+            # Two CTAs per tile.
+            (results, 640, 640, 16384, 2),
+            (results, 1280, 512, 4096, 2),
+            (results, 640, 448, 2048, 1),
+            # One column does not run on tcgen05.
+            (results, 148, 1, 6000, 1),
+            # These tiles take several waves, so no SM is idle.
+            (results, 4096, 4096, 1024, 1),
+        ):
+            args = [
+                cuda_tensor(*shape, dtype=torch.bfloat16)
+                for shape in ((n,), (m, k), (k, n))
+            ]
+            with (
+                self.subTest(fn=fn.__name__, m=m, n=n, k=k),
+                patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            ):
+                dot, *rest = helion_sources(fn, *args)
+                self.assertEqual(1 + len(rest), count)
+                self.assertEqual("out1" in dot, count == 1)
+
+    def test_matmul_epilogue_with_a_matrix(self):
+        def accumulate(x, w, g):
+            return x @ w + g
+
+        def grad(x, w, g):
+            return torch.ops.aten.gelu_backward(x @ w, g, approximate="tanh")
+
+        rates = MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=1.25e15)
+        for fn, m, n, k, column_major, count in (
+            (accumulate, 1024, 3072, 768, True, 1),
+            (accumulate, 384, 3072, 768, True, 1),
+            # The plain dot runs on pairs of CTAs that do not stage g.
+            (accumulate, 278, 2048, 8192, True, 2),
+            (accumulate, 278, 2048, 2048, False, 2),
+            # One CTA per tile either way.
+            (accumulate, 139, 2048, 2048, True, 1),
+            # Threads load rows of 2002 bytes one value at a time.
+            (accumulate, 701, 1001, 512, True, 2),
+            (accumulate, 300, 301, 512, True, 1),
+            # Whole tiles stage g and compute beside the next product.
+            (grad, 1024, 3072, 768, True, 1),
+            (grad, 4096, 3072, 768, True, 1),
+            # Masked loads of g on clipped tiles stall the math.
+            (grad, 394, 3072, 768, True, 2),
+        ):
+            x = cuda_tensor(m, k, dtype=torch.bfloat16)
+            w = cuda_tensor(k, n, dtype=x.dtype)
+            if column_major:
+                w = cuda_tensor(n, k, dtype=x.dtype).T
+            g = cuda_tensor(m, n, dtype=x.dtype)
+            with (
+                self.subTest(fn=fn.__name__, m=m, n=n, k=k),
+                patch("helion.inductor.choices.matmul_rates", return_value=rates),
+            ):
+                dot, *rest = helion_sources(fn, x, w, g)
+                self.assertEqual(1 + len(rest), count)
+                self.assertIn("torch.addmm(", dot)
+
+        def bias_grad(y, g, w, x):
+            d = torch.ops.aten.gelu_backward(g @ w, y)
+            return d.T @ x, d.sum(0)
+
+        # Inductor sums 278 rows in chunks of 70. The tiles of the dot have 128,
+        # so the epilogue would stay there for nothing.
+        sizes = (278, 3072), (278, 768), (768, 3072), (278, 768)
+        y, g, w, x = (cuda_tensor(*size, dtype=torch.float16) for size in sizes)
+        sources = helion_sources(bias_grad, y, g, w, x, shape_padding=False)
+        self.assertTrue(any("torch.erf(" in src for src in sources))
+        for src in sources:
+            self.assertFalse("torch.addmm(" in src and "torch.erf(" in src, src)
+
+    def test_matmul_epilogue_with_rows_that_threads_store(self):
+        # TMA stores rows of 680 bf16 values. Threads store those of 677, and with
+        # two results one element at a time.
+        def both(x, w):
+            h = x @ w
+            return h, F.silu(h)
+
+        x = cuda_tensor(9129, 512, dtype=torch.bfloat16)
+        for n, together in ((677, False), (680, True)):
+            w = cuda_tensor(512, n, dtype=x.dtype)
+            self.assertEqual(len(helion_sources(both, x, w)) == 1, together)
+
+    def test_swapped_matmul_loads_an_epilogue_matrix_in_columns(self):
+        # The dot runs as (w.T @ x.T).T. The threads of a warp hold neighbors of
+        # g, also where its rows are 2049 elements apart.
+        x = cuda_tensor(100, 512, dtype=torch.bfloat16)
+        w = cuda_tensor(512, 2048, dtype=x.dtype)
+        for pitch in (2048, 2049):
+            g = cuda_tensor(100, pitch, dtype=x.dtype)[:, :2048]
+            (dot,) = helion_sources(lambda x, w, g: F.gelu(x @ w + g), x, w, g)
+            self.assertIn("hl.tile([2048, 100])", dot)
+
+    def test_matmul_epilogue_beside_other_products(self):
+        # The bias would join a third product with two ragged matrices.
+        def fn(a, w, a1, w1, a2, w2, b):
+            return F.gelu(a @ w + a1 @ w1.T + F.linear(a2.T, w2, b))
+
+        dtype = torch.bfloat16
+        *dots, last = helion_sources(
+            fn,
+            cuda_tensor(4322, 21, dtype=dtype),
+            cuda_tensor(21, 1241, dtype=dtype),
+            cuda_tensor(4322, 21, dtype=dtype),
+            cuda_tensor(1241, 21, dtype=dtype),
+            cuda_tensor(21, 4322, dtype=dtype),
+            cuda_tensor(1241, 21, dtype=dtype),
+            cuda_tensor(1241, dtype=dtype),
+        )
+        for dot in dots:
+            self.assertNotIn("torch.erf(", dot)
+        self.assertIn("torch.erf(", last)
+        self.assertNotIn("torch.addmm(", last)
+
+    def test_matmul_epilogue_beside_a_product_of_its_loop(self):
+        def total(a, w, b, u, x):
+            return F.gelu(a @ w + b @ u + x)
+
+        def returned(a, w, b, u, x):
+            y = a @ w
+            return F.gelu(y + b @ u + x), y
+
+        def centered(a, w, b, u, x):
+            y = a @ w
+            return F.gelu(y + b @ u - y.mean(0))
+
+        def chained(a, w, b, u, x):
+            y = a @ w
+            return F.gelu(y + y @ u + x)
+
+        def bf16(*size):
+            return cuda_tensor(*size, dtype=torch.bfloat16)
+
+        a, b, x = bf16(4322, 21), bf16(4322, 21), bf16(1241)
+        w, u = bf16(21, 1241), bf16(21, 1241)
+        for fn, args, dots in (
+            # The sum does not load a @ w if the loop of b @ u also computes
+            # it. One kernel takes 22.4 us, with the products apart 33.2 us.
+            (total, (a, w, b, u, x), 2),
+            (returned, (a, w, b, u, x), 2),
+            # Threads would load a matrix x: 31.7 us together, 29.2 us apart.
+            (total, (a, w, b, u, bf16(4322, 1241)), 0),
+            # Other sums keep loading a @ w.
+            (total, (a, w, bf16(4322, 32), bf16(32, 1241), x), 0),
+            (centered, (a, w, b, u, x), 0),
+            (chained, [bf16(m, 65) for m in (4322, 65, 65, 65, 4322)], 0),
+        ):
+            with self.subTest(fn=fn, shapes=[tuple(t.shape) for t in args]):
+                *_rest, last = helion_sources(fn, *args, shape_padding=False)
+                self.assertEqual(last.count("torch.addmm("), dots)
+
+    def test_matmul_epilogues_of_ragged_mlps(self):
+        def gemma(x, scale, gate, up, down):
+            h = (x.float() * x.float().square().mean(-1, keepdim=True).rsqrt()).to(
+                x.dtype
             )
+            h = h * scale
+            gated = F.gelu(F.linear(h, gate), approximate="tanh") * F.linear(h, up)
+            return x + F.linear(gated, down)
+
+        def gelu_mlp(x, w1, b, w2, g):
+            y = torch.addmm(b, x, w1)
+            h = F.gelu(y, approximate="tanh")
+            dy = torch.ops.aten.gelu_backward(g @ w2.T, y, approximate="tanh")
+            return h @ w2, h.T @ g, dy @ w1.T, x.T @ dy, dy.sum(0)
+
+        def bert(x, w1, b, w2, g):
+            y = torch.addmm(b, x, w1.T)
+            h = F.gelu(y)
+            dy = torch.ops.aten.gelu_backward(g @ w2, y)
+            return h @ w2.T, g.T @ h, dy @ w1, dy.T @ x, dy.sum(0)
+
+        def swiglu(x, w1, w2, w3, g):
+            y, u, dh = x @ w1.T, x @ w2.T, g @ w3
+            act = F.silu(y)
+            dy = torch.ops.aten.silu_backward(dh * u, y)
+            return dy.T @ x, (dh * act).T @ x, g.T @ (act * u)
+
+        # The last tile of 278 rows is clipped, so the matmuls store their
+        # products. Two of them have the same M, N and K, but one runs as
+        # (w @ x.T).T and shares no loop with the other.
+        for fn, sizes in (
+            (gemma, [(2, 139, 1152), (1152,), *[(6912, 1152)] * 2, (1152, 6912)]),
+            (gelu_mlp, [(278, 768), (768, 3072), (3072,), (3072, 768), (278, 768)]),
+            (bert, [(278, 768), (3072, 768), (3072,), (768, 3072), (278, 768)]),
+            (swiglu, [(278, 2048), *[(8192, 2048)] * 2, (2048, 8192), (278, 2048)]),
+        ):
+            with self.subTest(fn=fn.__name__):
+                args = [cuda_tensor(*size, dtype=torch.bfloat16) for size in sizes]
+                sources = helion_sources(fn, *args, shape_padding=False)
+                activation = re.compile(r"torch\.(tanh|erf|exp|sigmoid)\(")
+                self.assertTrue(any(map(activation.search, sources)))
+                for src in sources:
+                    self.assertFalse(
+                        "torch.addmm(" in src and activation.search(src), src
+                    )
+
+    def test_matmul_epilogue_with_a_later_reader(self):
+        def alone(b, x, w):
+            h = torch.addmm(b, x, w.T)
+            return h, torch.sigmoid(h)
+
+        def reduced(b, x, w):
+            h, s = alone(b, x, w)
+            return h, s, h.float().square().mean(-1)
+
+        # The sum of h needs a kernel in any case, which can load b as well.
+        x = cuda_tensor(65, 56, dtype=torch.bfloat16)
+        w = cuda_tensor(644, 56, dtype=x.dtype)
+        b = cuda_tensor(65, 645, dtype=x.dtype)[:, :644]
+        (dot,) = helion_sources(alone, b, x, w)
+        self.assertIn("in2[", dot)
+        dot, _reader = helion_sources(reduced, b, x, w)
+        self.assertNotIn("in2[", dot)
+
+        def mirrored(b, x, w):
+            h = torch.addmm(b, x, w.T)
+            return h, h.flip(-1)
+
+        # This kernel reads h[y, 643 - x] and cannot add b to h[y, x].
+        dot, _reader = helion_sources(mirrored, b, x, w)
+        self.assertIn("in2[", dot)
+
+        def several(b, x, w):
+            h, s = alone(b, x, w)
+            return h, s, h * s
+
+        # Every store of the epilogue loads b again.
+        x = cuda_tensor(240, 56, dtype=torch.bfloat16)
+        w = cuda_tensor(1001, 56, dtype=x.dtype)
+        b = cuda_tensor(240, 1001, dtype=x.dtype)
+        dot, _reader = helion_sources(several, b, x, w)
+        self.assertNotIn("torch.exp(", dot)
+
+        def relu_grad(g, w, h, x):
+            d = torch.ops.aten.threshold_backward(g @ w, h, 0)
+            return d.T @ x, d.sum(0), h.clone()
+
+        # The sum reads 139 rows in chunks of 70 and cannot compute d. One more
+        # launch costs more than the loads of h: 3.0 us together, 3.4 us apart.
+        # The dot of 1024 columns runs as (w.T @ g.T).T. Its warps load h in
+        # contiguous columns: 3.6 us together, 3.9 us apart.
+        for k, n in ((256, 512), (512, 1024)):
+            sizes = (139, k), (k, n), (139, n), (139, 1024)
+            args = [cuda_tensor(*size, dtype=torch.bfloat16) for size in sizes]
+            dot, *_rest = helion_sources(relu_grad, *args)
+            self.assertIn("torch.where(", dot)
+
+    def test_matmul_epilogue_loads_do_not_depend_on_their_order(self):
+        # The rows of g are off by one element, so every thread loads its own
+        # value. h is FP32 and has no plan. It must not take that of g.
+        x, w = (cuda_tensor(size, 256, dtype=torch.bfloat16) for size in (300, 1024))
+        g = cuda_tensor(300, 1025, dtype=x.dtype)[:, 1:]
+        h = cuda_tensor(300, 1024)
+        epilogue_loss = choices.epilogue_loss
+        losses = []
+
+        def both_orders(dot, tile, matrices, rates):
+            for order in matrices, matrices[::-1]:
+                losses.append(epilogue_loss(dot, tile, order, rates))
+            return losses[-1]
+
+        with patch.object(choices, "epilogue_loss", both_orders):
+            helion_sources(lambda x, w, g, h: x @ w.T + g + h, x, w, g, h)
+        self.assertEqual(len(set(losses)), 1)
+
+    def test_matmul_epilogue_written_in_place(self):
+        def fn(b, x, w, out):
+            torch.addmm(b, x, w.T, out=out)
+            return F.silu(out), out
+
+        x = cuda_tensor(969, 376, dtype=torch.bfloat16)
+        w = cuda_tensor(4913, 376, dtype=x.dtype)
+        b = cuda_tensor(969, 4913, dtype=x.dtype)
+        dot, reader = helion_sources(fn, b, x, w, torch.empty_like(b))
+        self.assertNotIn("torch.exp(", dot)
+        self.assertNotIn("in2[", dot)
+        self.assertIn("torch.exp(", reader)
 
     def test_matmul_store_coordinates(self):
         def repad(a, b):
@@ -6885,9 +7318,10 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor, in3: torch.T
         self.assertIn(" + ", products[0])
         self.assertEqual(sources, products)
 
-        # A residual keeps the box of the transform from ending early.
+        # A residual keeps the box of the transform from ending early. With
+        # rows of 252 bytes it has a kernel of its own as well.
         x = cuda_tensor(8192, 512, dtype=half)
-        for n, kernels in ((126, 2), (128, 1)):
+        for n, kernels in ((126, 3), (128, 1)):
             with self.subTest(n=n, residual=True):
                 w = cuda_tensor(n, 512, dtype=half)
                 r = cuda_tensor(8192, n, dtype=half)

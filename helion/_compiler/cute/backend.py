@@ -4823,6 +4823,11 @@ class CuteBackend(Backend):
             products, full_tiles, scalars, ops, dtypes, integer_ops, scalar_ops
         )
 
+    def supports_batched_vectors(self, result: torch.dtype) -> bool:
+        from .inductor_plan import supports_batched_vectors
+
+        return supports_batched_vectors(result)
+
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         from .inductor_plan import matmul_plan
 
