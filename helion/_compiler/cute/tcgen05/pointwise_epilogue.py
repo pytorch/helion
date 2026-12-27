@@ -157,9 +157,13 @@ class _Val:
     rounded_dtype: torch.dtype | None = None
 
 
-def supports_tensorssa_op(name: str) -> bool:
+# The register handler emits these on fragments alone.
+_FRAGMENT_OPS = frozenset({"atan2", "copysign", "pow", "sign"})
+
+
+def supports_tensorssa_op(name: str, *, scalar: bool = False) -> bool:
     """Operations implemented by the register handler, including its unary tables."""
-    return (
+    return not (scalar and name in _FRAGMENT_OPS) and (
         name in _UNARY_TRANSCENDENTAL_MATH_OPS
         or name in _UNARY_ROUNDING_MATH_OPS
         or (not name.startswith("_") and name in vars(_TensorSSAOpsHandler))

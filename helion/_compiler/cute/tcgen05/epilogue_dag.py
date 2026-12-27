@@ -25,6 +25,7 @@ Supported regimes through this single IR:
 from __future__ import annotations
 
 import dataclasses
+from itertools import starmap
 import math
 import operator
 import re
@@ -170,6 +171,17 @@ class EpilogueAuxInput:
 
 
 @dataclasses.dataclass(frozen=True)
+class SelectionFold:
+    """A reduction of the selected values, e.g. v.sum(-1, keepdim=True)."""
+
+    node: Node
+    op: Literal["sum", "amax", "amin"]
+    input_node: Node
+    # Computes the input for one rank, with earlier folds among its leaves.
+    dag: LoweredFxDag
+
+
+@dataclasses.dataclass(frozen=True)
 class EpilogueReduction:
     """One reduction barrier between Stage 1 and Stage 1b/2."""
 
@@ -185,7 +197,19 @@ class EpilogueReduction:
     # For ``op == "topk"``: top-k count (``k <= 8``) and optional fused softmax.
     k_top: int | None = None
     softmax_fused: bool = False
-    softmax_reciprocal: bool = False
+    # A key with a 16-bit value shares its word with the column:
+    #     key = max(key, bits(x) | (255 - column))
+    # An FP32 value keeps its column in a second register.
+    packed_key: bool = False
+    # The value of one rank as a function of its key x, for example
+    # exp(x - amax) * (1 / sum) when the keys order softmax(x).
+    value_dag: LoweredFxDag | None = None
+    # The aten._softmax node that value_dag reads instead of its key.
+    probability: Node | None = None
+    # Pointwise work on the ranks: v / (v.sum(-1, keepdim=True) + eps)
+    # has one fold and one dag for the quotient of each rank.
+    folds: tuple[SelectionFold, ...] = ()
+    selection_dag: LoweredFxDag | None = None
     # Index into ``Tcgen05StagedEpilogue.online_lse_pairs`` when fused with a
     # softmax (decomposed or direct ``aten._softmax``).
     softmax_lse_pair_index: int | None = None
@@ -216,7 +240,8 @@ class EpilogueStore:
     sf_group_width: int | None = None
     paired_slot: int | None = None
     topk_reduction_index: int | None = None
-    topk_renormalize: bool = False
+    # Ranks stored per row in out[tile_m, :]. Zero for out[tile_m].
+    topk_columns: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -312,9 +337,10 @@ class Tcgen05StagedEpilogue:
     @property
     def exchange_slots_per_row(self) -> int:
         # Scalar reductions and top-k share scratch. Each selected value
-        # travels with its column, one 32-bit slot each.
-        k = max((r.k_top or 0 for r in self.reductions), default=0)
-        return max(1, len(self.reductions), 2 * k)
+        # travels with its column, one 32-bit slot each unless both share
+        # a word.
+        words = [(r.k_top or 0) * (1 if r.packed_key else 2) for r in self.reductions]
+        return max(1, len(self.reductions), *words)
 
     @property
     def all_store_nodes(self) -> frozenset[Node]:
@@ -1132,28 +1158,141 @@ def supports_staged_topk(k: int, *, largest: object) -> bool:
     return 1 <= k <= 8 and largest is True
 
 
-def _match_topk_renorm_value(val_node: Node, topk_node: Node) -> bool:
-    """True strictly for ``v / torch.sum(v, -1, keepdim=True)`` where ``v = topk[0]``."""
+# topk(g(x)) = g(topk(x)) if g keeps the order of every row. log and
+# sqrt do not qualify: their NaNs of negative inputs would rank first.
+_INCREASING_OPS = frozenset(
+    {
+        torch.ops.aten.sigmoid.default,
+        torch.ops.aten.exp.default,
+        torch.ops.aten.tanh.default,
+    }
+)
+
+
+def _increasing_input(node: Node) -> Node | None:
+    """``x`` of a pointwise ``g(x)`` that ranks the columns like ``x``."""
     if (
-        val_node.op != "call_function"
-        or val_node.target is not torch.ops.aten.div.Tensor
-        or len(val_node.args) < 2
+        node.op != "call_function"
+        or not node.args
+        or not isinstance(node.args[0], Node)
+        or node.kwargs
     ):
+        return None
+    src = _unwrap_views(node.args[0])
+    val, src_val = node.meta.get("val"), src.meta.get("val")
+    known_equal = CompileEnvironment.current().known_equal
+    if (
+        not isinstance(val, torch.Tensor)
+        or not isinstance(src_val, torch.Tensor)
+        or val.ndim != src_val.ndim
+        or val.dtype not in _FLOAT_AUX_DTYPES
+        or src_val.dtype not in _FLOAT_AUX_DTYPES
+        or not all(starmap(known_equal, zip(val.shape, src_val.shape, strict=True)))
+    ):
+        return None
+    if (
+        node.target is torch.ops.prims.convert_element_type.default
+        or node.target in _INCREASING_OPS
+    ):
+        return src
+    if len(node.args) == 2 and isinstance(c := node.args[1], (int, float)):
+        shift = node.target in (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
+        scale = node.target in (torch.ops.aten.mul.Tensor, torch.ops.aten.div.Tensor)
+        if math.isfinite(c) and (shift or (scale and c > 0)):
+            return src
+    return None
+
+
+def _holds_sixteen_bits(node: Node) -> bool:
+    """Whether every value of ``node`` is a bf16 or fp16 value."""
+    node = _unwrap_views(node)
+    val = node.meta.get("val")
+    if not isinstance(val, torch.Tensor):
         return False
-    num, den = val_node.args[0], val_node.args[1]
-    if not (isinstance(num, Node) and isinstance(den, Node)):
-        return False
-    if not _is_getitem_of(num, topk_node, 0):
-        return False
-    den_u = _unwrap_views(den)
-    return bool(
-        den_u.op == "call_function"
-        and den_u.target is torch.ops.aten.sum.dim_IntList
-        and len(den_u.args) >= 2
-        and isinstance(den_u.args[0], Node)
-        and den_u.args[1] in ([-1], [1])
-        and _is_getitem_of(_unwrap_views(den_u.args[0]), topk_node, 0)
+    if val.dtype == torch.float32 and (
+        node.target is torch.ops.prims.convert_element_type.default
+        and isinstance(node.args[0], Node)
+    ):
+        val = node.args[0].meta.get("val")
+    return isinstance(val, torch.Tensor) and val.dtype in (
+        torch.bfloat16,
+        torch.float16,
     )
+
+
+def _selection_key(node: Node) -> Node:
+    """The value to compare in place of ``node`` in its topk.
+
+    sigmoid(acc.to(bfloat16)) ranks like the rounded product. Comparing
+    that saves n - k sigmoids per row and fits a value and its column in
+    one word. The product before its rounding would need two words.
+    """
+    key = node
+    packed = _holds_sixteen_bits(node)
+    while (src := _increasing_input(node)) is not None:
+        node = src
+        if _holds_sixteen_bits(node):
+            key, packed = node, True
+        elif not packed:
+            key = node
+    return key
+
+
+def _only_ranked(node: Node, selections: set[Node]) -> bool:
+    """Whether ``node`` reaches nothing but the order of the selections."""
+    return all(
+        user in selections
+        or (_increasing_input(user) is node and _only_ranked(user, selections))
+        for user in node.users
+    )
+
+
+def _match_softmax(node: Node, reductions: set[Node]) -> tuple[Node, Node, Node] | None:
+    """``(x, amax, sum)`` of ``exp(x - amax) / sum`` or its reciprocal form."""
+    if (
+        node.op != "call_function"
+        or node.target not in (torch.ops.aten.div.Tensor, torch.ops.aten.mul.Tensor)
+        or len(node.args) < 2
+        or not isinstance(node.args[0], Node)
+        or not isinstance(node.args[1], Node)
+        or node.args[0].target is not torch.ops.aten.exp.default
+    ):
+        return None
+    # exp(x) * w stays a pointwise input to topk. Only a
+    # reciprocal can supply the denominator in the mul form.
+    total = _unwrap_views(node.args[1])
+    if node.target is torch.ops.aten.mul.Tensor:
+        if (
+            total.target is not torch.ops.aten.reciprocal.default
+            or len(total.args) != 1
+            or not isinstance(total.args[0], Node)
+        ):
+            return None
+        total = _unwrap_views(total.args[0])
+    shifted = _unwrap_views(cast("Node", node.args[0].args[0]))
+    if (
+        total not in reductions
+        or shifted.target is not torch.ops.aten.sub.Tensor
+        or shifted.kwargs
+        or len(shifted.args) < 2
+        or not isinstance(shifted.args[0], Node)
+        or not isinstance(shifted.args[1], Node)
+    ):
+        return None
+    peak = _unwrap_views(shifted.args[1])
+    return (shifted.args[0], peak, total) if peak in reductions else None
+
+
+def _selected_column(node: Node, topk: Node) -> bool:
+    """Whether ``node`` is the topk's columns, in their dtype or converted."""
+    node = _unwrap_views(node)
+    if (
+        node.target is torch.ops.prims.convert_element_type.default
+        and isinstance(node.args[0], Node)
+        and node.args[1] in (torch.int32, torch.int64)
+    ):
+        node = _unwrap_views(node.args[0])
+    return _is_getitem_of(node, topk, 1)
 
 
 def _is_canonical_scaled_col_index(
@@ -1219,6 +1358,93 @@ def _is_canonical_scaled_col_index(
 
     return (_is_tile_begin_div(a0) and _is_unit_iota_of_tile_div(a1)) or (
         _is_tile_begin_div(a1) and _is_unit_iota_of_tile_div(a0)
+    )
+
+
+def _lower_selection(
+    reduction: EpilogueReduction,
+    *,
+    folds: Sequence[Node],
+    values: Sequence[Node],
+    rows: int | torch.SymInt,
+    leaves: dict[Node, PointwiseInputSpec],
+) -> EpilogueReduction | None:
+    """Lower the work on the ``k`` selected values, one rank at a time.
+
+    In ``v / (v.sum(-1, keepdim=True) + eps)`` every operand holds one
+    value per rank or one per row, a scalar of the lane that owns the row.
+    """
+    env = CompileEnvironment.current()
+    topk = reduction.node
+    known = dict(leaves)
+
+    def scalar(node: Node) -> PointwiseInputSpec:
+        dtype = node.meta["val"].dtype
+        return PointwiseInputSpec(
+            name=node.name,
+            fx_dtype=dtype,
+            # The INT32 sum of 16777216 and 1 has no FP32 value.
+            actual_dtype=torch.float32 if dtype.is_floating_point else dtype,
+            is_tensor=False,
+            operand_index=0,
+        )
+
+    def lower(roots: Sequence[Node]) -> LoweredFxDag | None:
+        # v.reshape([4, tile_m]) or t[:, None] with four entries could
+        # broadcast against the ranks along another axis.
+        stack, seen = list(roots), set(known)
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            val = node.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.ndim:
+                if (
+                    val.ndim > 2
+                    or not env.known_equal(val.shape[0], rows)
+                    or (val.ndim == 2 and val.shape[1] not in (1, reduction.k_top))
+                ):
+                    return None
+            stack.extend(node.all_input_nodes)
+        return lower_fx_dag_to_tensorssa(roots, known)
+
+    leaf = reduction.probability or reduction.input_node
+    value = lower_fx_dag_to_tensorssa(
+        [cast("Node", topk.args[0])], {**known, leaf: scalar(leaf)}
+    )
+    if value is None:
+        return None
+    for user in topk.users:
+        if _is_getitem_of(user, topk, 0):
+            known[user] = scalar(user)
+    lowered = []
+    for node in folds:
+        if not _node_uses_any(node, {topk}):
+            continue
+        dims = node.args[1] if len(node.args) > 1 else None
+        inp = node.args[0]
+        if (
+            node.target not in _REDUCTION_OPS
+            or node.target is torch.ops.aten.mean.dim
+            or dims not in ([-1], [1])
+            or not isinstance(inp, Node)
+            or not isinstance(val := inp.meta.get("val"), torch.Tensor)
+            or val.ndim != 2
+            or val.shape[1] != reduction.k_top
+            or node.meta["val"].dtype not in (val.dtype, torch.float32)
+        ):
+            return None
+        dag = lower([inp])
+        if dag is None:
+            return None
+        lowered.append(SelectionFold(node, _REDUCTION_OPS[node.target][0], inp, dag))
+        known[node] = scalar(node)
+    dag = lower(values) if values else None
+    if values and dag is None:
+        return None
+    return dataclasses.replace(
+        reduction, value_dag=value, folds=tuple(lowered), selection_dag=dag
     )
 
 
@@ -1402,7 +1628,9 @@ def analyze_tcgen05_staged_epilogue(
     reductions: list[EpilogueReduction] = []
     reduction_nodes: set[Node] = set()
     subgroup_widths_seen: set[int] = set()
-    topk_decomposed_softmax: dict[Node, tuple[Node, Node]] = {}
+    topk_decomposed_softmax: dict[Node, tuple[Node, Node, Node]] = {}
+    topk_direct_softmax: dict[Node, Node] = {}
+    selection_folds: list[Node] = []
     for rnode in (n for n in root_graph.nodes if n in set(reductions_raw)):
         if rnode in nibble_pack_sums:
             continue
@@ -1422,55 +1650,30 @@ def analyze_tcgen05_staged_epilogue(
             )
             if not supports_staged_topk(k_top, largest=largest):
                 return None
-            inp = rnode.args[0]
-            softmax_fused = False
-            reciprocal = False
-            if (
-                inp.op == "call_function"
-                and inp.target is torch.ops.aten._softmax.default
-                and len(inp.args) >= 2
-                and isinstance(inp.args[0], Node)
-                and inp.args[1] in (-1, 1)
+            # topk(softmax(x).to(bfloat16)) ranks like softmax(x), which ranks
+            # like x. The other values are computed for the selected ranks.
+            source = rnode.args[0]
+            while (
+                source.target is not torch.ops.aten._softmax.default
+                and _match_softmax(source, reduction_nodes) is None
+                and (below := _increasing_input(source)) is not None
             ):
-                softmax_fused = True
-                inp = cast("Node", inp.args[0])
+                source = below
+            softmax_fused = True
+            if (parts := _match_softmax(source, reduction_nodes)) is not None:
+                inp = _selection_key(parts[0])
+                topk_decomposed_softmax[rnode] = parts
             elif (
-                inp.op == "call_function"
-                and inp.target in (torch.ops.aten.div.Tensor, torch.ops.aten.mul.Tensor)
-                and len(inp.args) >= 2
-                and isinstance(inp.args[0], Node)
-                and isinstance(inp.args[1], Node)
-                and inp.args[0].op == "call_function"
-                and inp.args[0].target is torch.ops.aten.exp.default
+                source.target is torch.ops.aten._softmax.default
+                and len(source.args) >= 2
+                and isinstance(source.args[0], Node)
+                and source.args[1] in (-1, 1)
             ):
-                # exp(x) * w stays a pointwise input to topk. Only a
-                # reciprocal can supply the denominator in the mul form.
-                rhs = _unwrap_views(inp.args[1])
-                sum_node = rhs if inp.target is torch.ops.aten.div.Tensor else None
-                if (
-                    inp.target is torch.ops.aten.mul.Tensor
-                    and rhs.target is torch.ops.aten.reciprocal.default
-                    and len(rhs.args) == 1
-                    and isinstance(rhs.args[0], Node)
-                ):
-                    sum_node = _unwrap_views(rhs.args[0])
-                exp_arg = _unwrap_views(cast("Node", inp.args[0].args[0]))
-                if (
-                    sum_node is not None
-                    and sum_node in reduction_nodes
-                    and exp_arg.op == "call_function"
-                    and exp_arg.target is torch.ops.aten.sub.Tensor
-                    and not exp_arg.kwargs
-                    and len(exp_arg.args) >= 2
-                    and isinstance(exp_arg.args[0], Node)
-                    and isinstance(exp_arg.args[1], Node)
-                ):
-                    max_node = _unwrap_views(exp_arg.args[1])
-                    if max_node in reduction_nodes:
-                        softmax_fused = True
-                        reciprocal = inp.target is torch.ops.aten.mul.Tensor
-                        inp = exp_arg.args[0]
-                        topk_decomposed_softmax[rnode] = (sum_node, max_node)
+                inp = source.args[0]
+                topk_direct_softmax[rnode] = source
+            else:
+                softmax_fused = False
+                inp = _selection_key(rnode.args[0])
             reductions.append(
                 EpilogueReduction(
                     node=rnode,
@@ -1480,21 +1683,22 @@ def analyze_tcgen05_staged_epilogue(
                     input_node=inp,
                     k_top=k_top,
                     softmax_fused=softmax_fused,
-                    softmax_reciprocal=reciprocal,
+                    packed_key=_holds_sixteen_bits(inp),
                 )
             )
             reduction_nodes.add(rnode)
             continue
 
-        # Skip post-topk renormalization sum (``sum(getitem(topk, 0), -1)``).
+        # v.sum(-1) and v.amax(-1) of the selected values fold k registers.
         if topk_nodes and _node_uses_any(rnode, topk_nodes):
+            selection_folds.append(rnode)
             continue
 
         if rnode.target is torch.ops.aten._softmax.default:
             if (
                 len(rnode.args) >= 2
                 and rnode.args[1] in (-1, 1)
-                and all(u.target is torch.ops.aten.topk.default for u in rnode.users)
+                and _only_ranked(rnode, topk_nodes)
             ):
                 continue
             return None
@@ -1622,14 +1826,14 @@ def analyze_tcgen05_staged_epilogue(
     for i, r in enumerate(list(reductions)):
         if r.op == "topk" and r.softmax_fused:
             if r.node in topk_decomposed_softmax:
-                sum_n, max_n = topk_decomposed_softmax[r.node]
+                x_node, max_n, sum_n = topk_decomposed_softmax[r.node]
                 pair_idx = lse_by_sum_node.get(sum_n)
                 if pair_idx is None:
                     return None
                 pair = online_lse_pairs[pair_idx]
                 if max_n is not reductions[pair.max_reduction_index].node:
                     return None
-                if _unwrap_views(pair.input_node) is not _unwrap_views(r.input_node):
+                if _unwrap_views(pair.input_node) is not _unwrap_views(x_node):
                     return None
                 reductions[i] = dataclasses.replace(r, softmax_lse_pair_index=pair_idx)
             else:
@@ -1677,15 +1881,14 @@ def analyze_tcgen05_staged_epilogue(
     for i, r in enumerate(reductions):
         if i in fused_sum_idxs or not _node_uses_any(r.input_node, reduction_nodes):
             continue
-        if r.op == "topk":
-            if not r.softmax_fused:
-                return None
-        elif (
-            r.scope == "row" and n_block_id is None and full_row_width(n_size) == n_size
+        if (
+            r.op == "topk"
+            or r.scope != "row"
+            or n_block_id is not None
+            or full_row_width(n_size) != n_size
         ):
-            dependent.append(i)
-        else:
             return None
+        dependent.append(i)
 
     # 3. Partition stores & reductions cleanly into:
     #    - Stage 1: per-element ops over acc + aux feeding Stage-1 reductions & Pass-1 stores
@@ -1730,46 +1933,33 @@ def analyze_tcgen05_staged_epilogue(
             None,
         )
         if matched_topk is not None:
-            tk_node = reductions[matched_topk].node
+            # out[tile_m, :] stores one value per rank, or a statistic of
+            # the ranks kept as [tile_m, 1]. out[tile_m] stores a scalar.
             st_indices = st.args[1] if isinstance(st.args[1], (list, tuple)) else ()
+            k_top = reductions[matched_topk].k_top
             if (
-                dst_val.ndim != 2
-                or len(st_indices) != 2
+                dst_val.ndim not in (1, 2)
+                or len(st_indices) != dst_val.ndim
                 or _sym_block_id(st_indices[0]) != m_block_id
+                or st_indices[1:] not in ([], [slice(None)], (), (slice(None),))
+                or not isinstance(columns := (*dst_val.shape, 0)[1], int)
+                or (columns not in (0, 1) and columns != k_top)
                 or not (
-                    isinstance(st_indices[1], slice) and st_indices[1] == slice(None)
+                    is_tensorssa_dtype(dst_val.dtype) or dst_val.dtype == torch.int64
                 )
             ):
-                return None
-            is_idx_store = dst_val.dtype in (torch.int32, torch.int64)
-            topk_renorm = False
-            if is_idx_store:
-                idx_src = val_node
-                if (
-                    idx_src.op == "call_function"
-                    and idx_src.target is torch.ops.prims.convert_element_type.default
-                    and len(idx_src.args) >= 2
-                    and isinstance(idx_src.args[0], Node)
-                    and idx_src.args[1] in (torch.int32, torch.int64)
-                ):
-                    idx_src = idx_src.args[0]
-                if not _is_getitem_of(idx_src, tk_node, 1):
-                    return None
-            elif _is_getitem_of(val_node, tk_node, 0):
-                topk_renorm = False
-            elif _match_topk_renorm_value(val_node, tk_node):
-                topk_renorm = True
-            else:
                 return None
             stores.append(
                 EpilogueStore(
                     store_node=st,
-                    kind="topk_indices" if is_idx_store else "topk_values",
+                    kind="topk_indices"
+                    if _selected_column(val_node, reductions[matched_topk].node)
+                    else "topk_values",
                     value_node=val_node,
                     tensor=dst_val,
                     stage_index=1,
                     topk_reduction_index=matched_topk,
-                    topk_renormalize=topk_renorm,
+                    topk_columns=columns,
                 )
             )
             continue
@@ -2129,8 +2319,19 @@ def analyze_tcgen05_staged_epilogue(
                     work.append(v)
 
     fold_roots = [reductions[i].input_node for i in dependent]
+    selection_roots = [
+        *selection_folds,
+        *(s.value_node for s in stores if s.kind == "topk_values"),
+    ]
     _discover_leaves(
-        [*stage1_roots, *fold_roots, *stage1b_roots, *stage2_roots], reduction_nodes
+        [
+            *stage1_roots,
+            *fold_roots,
+            *stage1b_roots,
+            *stage2_roots,
+            *selection_roots,
+        ],
+        reduction_nodes,
     )
     col_dependent_leaves = {
         n
@@ -2272,6 +2473,24 @@ def analyze_tcgen05_staged_epilogue(
         if dag is None or not dag.output_specs[inp].is_tensor:
             return None
         reductions[i] = dataclasses.replace(reductions[i], input_dag=dag)
+
+    for i, r in enumerate(reductions):
+        if r.op == "topk":
+            selection = _lower_selection(
+                dataclasses.replace(r, probability=topk_direct_softmax.get(r.node)),
+                folds=selection_folds,
+                values=[
+                    s.value_node
+                    for s in stores
+                    if s.kind == "topk_values" and s.topk_reduction_index == i
+                ],
+                rows=acc_val.shape[0],
+                # A matrix value has no rank axis, even for k == n.
+                leaves={n: sp for n, sp in red_leaves.items() if not sp.is_tensor},
+            )
+            if selection is None:
+                return None
+            reductions[i] = selection
 
     stage1b_dag = (
         lower_fx_dag_to_tensorssa(stage1b_roots, red_leaves) if stage1b_roots else None

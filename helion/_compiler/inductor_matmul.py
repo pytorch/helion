@@ -75,6 +75,10 @@ class MatmulTile:
     ctas: int
     itemsize: int
     full_width: int
+    # Can the kernel of the dot also rank its rows? It holds them whole:
+    #     acc = torch.addmm(acc, in0[tile_y, tile_r], in1[tile_r, :])
+    #     tmp2, tmp3 = torch.topk(acc, 4, -1)
+    ranks_rows: bool
     partial_rows: int
     partials: bool = False
     rates: MatmulRates | None = None
@@ -111,6 +115,8 @@ class MatmulPlan:
     copy_b_k_major: bool = False
     # Row strides of aligned copies of a and b; None reads an operand as it is.
     stage: tuple[int | None, int | None] = (None, None)
+    # All supplied strides admit direct tile loads without alignment copies.
+    direct_loads: bool = False
     # Whether pad_mm's zero pad of a's M (b's N) may move to the output.
     pad_output: tuple[bool, bool] = (False, False)
     # A kernel's dot keeps its K loop however short K is, or reads K whole.
@@ -128,6 +134,8 @@ class MatmulRates:
     bandwidth: float  # bytes/s
     mma: float  # multiply-adds/s
     launch: float = 1.05e-6  # seconds per launch, measured with one-warp kernels
+    # The same for kernels that load a matrix and rank its rows of eight.
+    reader: float = 2.2e-6
     # Staging one strip of a tile for its TMA store, where all threads of the
     # CTA wait for each other before and after it, and each column in it.
     strip: float = 0.16e-6

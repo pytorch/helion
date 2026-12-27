@@ -25,6 +25,7 @@ from torch.fx import Node
 
 from ...._utils import cdiv
 from ...._utils import next_power_of_2
+from .sorting_networks import COMPACT_SORT_LAYERS
 
 
 def supports_row_topk(dtype: torch.dtype, n: int, k: int) -> bool:
@@ -61,6 +62,22 @@ def topk_comparison_words(dtype: torch.dtype, n: int, k: int, lanes: int) -> int
     merges = chunks - 1 + (lanes.bit_length() - 1)
     words = 2 if dtype == torch.float32 else 1
     return words * width * (sort_layers + merges * (depth + 1))
+
+
+def register_topk_ops(dtype: torch.dtype, n: int, k: int) -> int:
+    """Count the instructions of the thread that ranks a row in register_topk.
+
+    It sorts as many values as it keeps and merges them with the largest ones
+    so far. Exchanging two 16-bit values with their columns takes one maximum
+    and one minimum. FP32 values take a compare and four selects. The first
+    layer of a merge keeps only the larger halves.
+    """
+    width = next_power_of_2(k)
+    exchanges = sum(map(len, COMPACT_SORT_LAYERS.get(width, ())))
+    exchanges += width // 2 * (width.bit_length() - 1)
+    swap, keep = (5, 3) if dtype == torch.float32 else (2, 1)
+    # Sign, inversion, NaN test, its select and the column.
+    return cdiv(n, width) * (swap * exchanges + keep * width) + 5 * n
 
 
 def is_ordered_selection(node: Node) -> bool:

@@ -14,12 +14,17 @@ Covers all multi-stage and sub-group regimes lowered through one shared
 
 from __future__ import annotations
 
+import random
+import re
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 import helion
 from helion import exc
+from helion._compiler.cute import register_topk
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
@@ -30,6 +35,8 @@ from helion._testing.cute_row_reduction import full_width_store
 from helion._testing.cute_row_reduction import full_width_variance
 from helion._testing.cute_row_reduction import grouped_config
 from helion._testing.cute_row_reduction import grouped_rotary
+from helion._testing.cute_row_reduction import staged_integer_topk
+from helion._testing.cute_row_reduction import staged_masked_topk
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
 from helion._testing.cute_row_reduction import weighted_variance
@@ -826,7 +833,69 @@ def test_topk_full_slice_ownership(op: str) -> None:
             "tcgen05_st_exch = cute.arch.alloc_smem(cutlass.Float32, cutlass.Int32(512))"
             in pair
         )
-        assert " = tcgen05_st_tki_0_3.bitcast(cutlass.Float32)" in pair
+        assert " = cutlass.Int32(tcgen05_st_tki_0_3).bitcast(cutlass.Float32)" in pair
+
+
+@pytest.mark.parametrize("op", ["sum", "amax", "amin", "widened"])
+def test_topk_folds_integers_in_their_type(op: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        w = torch.empty((64, 256), dtype=torch.bfloat16)
+        dtype = torch.float32 if op == "widened" else torch.int32
+        args = (x, w.T, torch.empty((512, 2), dtype=dtype), op)
+        bound = staged_integer_topk._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "tcgen05_st_tkv_" in code
+    fold = "tcgen05_st_tk_r" + ("sum" if op == "widened" else op)
+    if op == "widened":
+        # v.sum(-1, dtype=torch.float32) converts each INT32 value first.
+        assert re.search(rf"{fold} = cutlass.Float32\(\S+\) \+ cutlass.Float32", code)
+        return
+    # FP32 rounds the INT32 sum of 16777216 and 1, and fmax takes no integers:
+    #     tcgen05_st_tk_2 = cutlass.Float32(v) - cutlass.Float32(cutlass.Int32(sum))
+    assert re.search(
+        rf"{fold} = cutlass.Int32\({fold} \+|{fold} = cutlass.Int32\(cutlass.select_",
+        code,
+    )
+    assert f"cutlass.Float32(cutlass.Int32({fold}" not in code
+    assert f"- {fold}" in code
+
+
+def test_masked_topk_loads_bools() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        w = torch.empty((64, 256), dtype=torch.bfloat16)
+        mask = torch.empty((512, 64), dtype=torch.bool)
+        outputs = torch.empty((512, 2)), torch.empty((512, 2)).long()
+        bound = staged_masked_topk._bind_isolated((x, w.T, mask, *outputs))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "tcgen05_st_tkv_" in code
+    # A BOOL is a byte in memory and a bit in a register.
+    assert re.search(r"mask\[[^\n]*\] != cutlass.Uint8\(0\)", code)
+
+
+@pytest.mark.parametrize("columns", [False, True])
+@pytest.mark.parametrize("size", [1, 2, 4, 8])
+def test_topk_register_networks(size: int, columns: bool) -> None:
+    with (
+        patch.object(register_topk, "Int32", int),
+        patch.object(register_topk, "select_", lambda c, a, b: a if c else b),
+    ):
+        for seed in range(100):
+            values = random.Random(seed).choices(range(-20, 20), k=5 * size)
+            top = register_topk.Candidates([-99] * size, [0] * size if columns else ())
+            for start in range(0, len(values), size):
+                keys = values[start : start + size]
+                group = register_topk.Candidates(
+                    keys, range(start, start + size) if columns else ()
+                )
+                group.sort()
+                assert group.keys == sorted(keys, reverse=True)
+                top.merge(group)
+            assert top.keys == sorted(values, reverse=True)[:size]
+            if columns:
+                assert len(set(top.columns)) == size
+                assert [values[column] for column in top.columns] == top.keys
 
 
 def test_router_topk_softmax_analysis() -> None:
@@ -841,7 +910,10 @@ def test_router_topk_softmax_analysis() -> None:
         assert any(
             r.op == "topk" and r.k_top == 4 and r.softmax_fused for r in plan.reductions
         )
-        assert any(s.kind == "topk_values" and s.topk_renormalize for s in plan.stores)
+        (selection,) = (r for r in plan.reductions if r.op == "topk")
+        assert not selection.packed_key
+        assert [fold.op for fold in selection.folds] == ["sum"]
+        assert any(s.kind == "topk_values" for s in plan.stores)
         assert not plan.has_tile_store
 
 
@@ -923,8 +995,9 @@ def test_topk_preserves_softmax_scaling() -> None:
                 assert _staged_plan(bound) is None
                 continue
             code = bound.to_code(helion.Config(block_sizes=[128, 64]))
-            assert "cute.math.exp(tcgen05_st_tkv_" in code
-            assert ("* (cutlass.Float32(1.0) / " in code) == (form == "reciprocal")
+            ranks = code[code.index("tcgen05_st_tk_p") :]
+            assert ranks.count("cute.math.exp(tcgen05_st_tk_p") == 4
+            assert ("= 1.0 / tcgen05_st_r" in ranks) == (form == "reciprocal")
 
 
 def test_tiled_softmax_topk_codegen_and_all_neg_inf_lse_nan() -> None:
