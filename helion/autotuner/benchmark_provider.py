@@ -40,6 +40,7 @@ from torch.utils._pytree import keystr
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_flatten_with_path
 from torch.utils._pytree import tree_map_only
+from torch.utils._pytree import tree_unflatten
 
 from .. import exc
 from .._compat import is_hip
@@ -57,6 +58,7 @@ from ..runtime.precompile_shim import make_precompiler
 from ..runtime.settings import _env_get_bool
 from ..runtime.triton.launcher import HIP_DISPATCH_REFUSED
 from .accuracy import DEFAULT_TOL
+from .accuracy import AccuracyCheck
 from .accuracy import RoundoffLimits
 from .accuracy import assert_close as _assert_close
 from .accuracy import effective_fp8_accuracy
@@ -66,6 +68,7 @@ from .accuracy import is_fp8_dtype
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import roundoff_limits
+from .accuracy import same_values
 from .accuracy import tensor_dtypes
 from .accuracy import unlisted_allocator_backend
 from .benchmark_job import AccuracyCheckJob
@@ -116,11 +119,18 @@ from .input_banks import InputBankMemoryError
 from .input_banks import _tensor_operands
 from .input_banks import check_input_bank_mode
 from .input_banks import tensor_storage_bytes
+from .kernel_args import ArgsSnapshot
 from .kernel_args import _clone_args
 from .kernel_args import _input_tree_leaves
+from .kernel_args import _leaf_paths
 from .kernel_args import _make_portable_args
+from .kernel_args import _nodes_with_paths
 from .kernel_args import _NotPortable
+from .kernel_args import path_order
 from .kernel_args import release_private_kernel_args
+from .kernel_args import signal_pad_places
+from .kernel_args import symmetric_tensors
+from .kernel_args import without_signal_pads
 from .logger import SUPPRESSED_TRITON_CODE_MSG
 from .logger import AutotuneLogEntry
 from .logger import capture_output
@@ -145,6 +155,8 @@ from .render_pool import RenderAhead
 from .render_pool import shape_env_state
 from .tensor_serialization import save_tensor_tree
 from helion._dist_utils import all_gather_object
+from helion._dist_utils import all_ranks_agree
+from helion._dist_utils import is_symm_mem_tensor
 from helion._dist_utils import sync_object
 
 if TYPE_CHECKING:
@@ -154,6 +166,7 @@ if TYPE_CHECKING:
     from collections.abc import MutableMapping
     from collections.abc import MutableSet
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from .._compiler.backend import Backend
     from ..runtime.kernel import BoundKernel
@@ -263,6 +276,59 @@ def _abandoned_batch_reading(result: BenchmarkResult) -> IsolatedBenchmarkTiming
     if _benchmark_result_has_reading(result):
         return result.perf
     return IsolatedBenchmarkFailure("error")
+
+
+class _NotRestored(exc.AutotuneError):
+    """A search leaves the caller's arguments with what its candidates wrote."""
+
+
+def _versions(tensors: Sequence[torch.Tensor]) -> list[tuple[int, int]]:
+    """The ids of the tensors of an argument and their version counters, which
+    PyTorch's in-place ops advance, also where they write the values that a tensor
+    holds. (An inference tensor has none.)"""
+    return [
+        (id(tensor), 0 if tensor.is_inference() else tensor._version)
+        for tensor in tensors
+    ]
+
+
+def _leaf_versions(args: Sequence[object]) -> list[list[tuple[int, int]]]:
+    return [_versions(_tensor_operands((leaf,))) for leaf in tree_flatten(args)[0]]
+
+
+def _values_changed(
+    old: object,
+    new: object,
+    equal: Callable[[torch.Tensor, torch.Tensor], bool] = lambda new, old: torch.equal(
+        fp4_bytes(new), fp4_bytes(old)
+    ),
+) -> bool:
+    """Whether a run changed a tensor of an argument, ``new`` being the copy of
+    ``old`` that it ran on."""
+    for old_leaf, new_leaf in zip(
+        _input_tree_leaves(old), _input_tree_leaves(new), strict=True
+    ):
+        if not (
+            isinstance(old_leaf, torch.Tensor) and isinstance(new_leaf, torch.Tensor)
+        ):
+            continue
+        try:
+            # torch.equal finds a tensor holding a NaN different from itself, so
+            # such an input counts as written and the accuracy check compares it
+            # (a NaN matches a NaN).
+            unchanged = equal(new_leaf, old_leaf)
+        except RuntimeError as error:
+            # Without memory for the comparison, or on a device in a bad state,
+            # nothing is known.
+            if _baseline_failure_is_oom(error) or _baseline_failure_is_unrecoverable(
+                error
+            ):
+                raise
+            # Keep the existing device-specific equality fallback.
+            unchanged = True
+        if not unchanged:
+            return True
+    return False
 
 
 def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
@@ -1056,7 +1122,9 @@ class BenchmarkProvider(abc.ABC):
 
         When nothing has been measured yet and every config in the batch
         fails to compile, the compile error is re-raised so a broken kernel
-        surfaces its real cause instead of ``NoConfigFound``. Callers that
+        surfaces its real cause instead of ``NoConfigFound`` (not where the
+        benchmark prelude took a reading of another config: that one may run
+        alone, ``prelude_failure_cascade``). Callers that
         hold a fallback population (a seed-only initial batch) pass
         ``raise_if_no_viable_config=False`` to receive ``perf=inf`` rows
         instead; the error is kept for :meth:`take_no_viable_config_error` so
@@ -1241,6 +1309,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # the picklability flag must resolve even before setup()/__init__ set it.
     _args_unpicklable: bool = False
     _last_baseline_config: Config | None = None
+    # The arguments that only the baseline of another rank wrote.
+    _written_by_other_ranks: AbstractSet[int] = frozenset()
+    # The arguments that the host code wrote in the last run for a baseline: a version
+    # counter tells, as for ``out.copy_(result)``, also where the values stay.
+    _host_writes: AbstractSet[int] = frozenset()
+    # Where the arguments hold a number that points to the signal pads of a tensor.
+    _signal_pad_places: AbstractSet[tuple[object, ...]] = frozenset()
+    # The arguments that are compared though the baseline left their values: an input
+    # that holds a NaN.
+    _unchanged_arg_indices: AbstractSet[int] = frozenset()
+    # Whether a baseline attempt ran out of memory (``_kernel_baseline``).
+    _baseline_out_of_memory: bool = False
+    # What ``cleanup`` puts back (``_compute_baseline``).
+    _caller_snapshot: ArgsSnapshot | None = None
     _roundoff = RoundoffLimits()
     _faulted: _FaultedKernels | None = None
     _subprocess_wrapper_unloadable: bool = False
@@ -2039,25 +2121,28 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # Before the first run the check judges, and outside the output
             # captures the later ones run in.
             self._warn_unpoisoned_allocator()
+        process_group_name = self.kernel.env.process_group_name
+        self._agree_on_copies()
+        self._signal_pad_places = signal_pad_places(self.args, process_group_name)
         # Use custom baseline function if provided
         if self.settings.autotune_baseline_fn is not None:
-            new_args = _clone_args(self.args, self.kernel.env.process_group_name)
-            try:
-                baseline_output = self.settings.autotune_baseline_fn(*new_args)
-                synchronize_device()
-            except Exception as e:
-                raise exc.AutotuneError(
-                    "Custom baseline function failed while computing baseline.\n"
-                    f"Baseline function: {self.settings.autotune_baseline_fn}\n"
-                ) from e
+            baseline_output, new_args, leaves, written = self._custom_baseline()
         else:
             baseline_output, new_args = self._kernel_baseline()
+            leaves = tree_flatten(new_args)[0]
+            written = self.kernel.written_arg_indices(self.args) | self._host_writes
 
-        mutated_arg_idxs = self._baseline_mutations(new_args)
+        mutated_arg_idxs = self._with_symmetric_memory_of_other_ranks(
+            self._baseline_mutations(leaves, written)
+        )
+        del leaves
+        # (Only the values are read. Of a tensor that this rank's baseline put in another
+        # one's place, the other ranks have none.)
         baseline_post_args = _clone_args(
             new_args,
-            self.kernel.env.process_group_name,
+            process_group_name,
             idx_to_clone=mutated_arg_idxs,
+            in_ordinary_memory=True,
         )
         if self._baseline_args_may_cycle and mutated_arg_idxs:
             # The mutation check's frame is gone, and the new snapshot
@@ -2123,40 +2208,176 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         _free_failed_attempt(failed)
                     elif self._baseline_args_may_cycle:
                         gc.collect()
+        if self.settings.autotune_baseline_fn is not None and (
+            shared := self.kernel.possibly_written_arg_indices(self.args)
+            - {*mutated_arg_idxs}
+        ):
+            # A function that returns the kernel's result may leave arguments alone
+            # that the kernel writes. Every candidate that runs in this process
+            # writes the caller's memory there.
+            self._caller_snapshot = ArgsSnapshot(self.args, shared)
+            if self.kernel.takes_other_tensor_objects:
+                self.args = self._caller_snapshot.args
         return baseline_output, mutated_arg_idxs, baseline_post_args
 
-    def _baseline_mutations(self, new_args: Sequence[object]) -> list[int]:
-        original_args_flat, _ = tree_flatten(self.args)
-        new_args_flat, _ = tree_flatten(new_args)
-        mutated_arg_idxs = []
-        # Keep the original pytree positions used by every candidate-copy path.
-        # An opaque dataclass or callback occupies one position even when
-        # several fields, closure cells or defaults contain tensors.
-        arg_idx = 0
-        for old, new in zip(original_args_flat, new_args_flat, strict=False):
-            for old_leaf, new_leaf in zip(
-                _input_tree_leaves(old), _input_tree_leaves(new), strict=True
-            ):
-                if not (
-                    isinstance(old_leaf, torch.Tensor)
-                    and isinstance(new_leaf, torch.Tensor)
-                ):
-                    continue
-                try:
-                    # torch.equal finds a tensor holding a NaN different from
-                    # itself, so such an input counts as written and the
-                    # accuracy check compares it (a NaN matches a NaN): an
-                    # output buffer the baseline rewrites with NaNs, or with
-                    # the values it held, is checked.
-                    equal = torch.equal(fp4_bytes(new_leaf), fp4_bytes(old_leaf))
-                except RuntimeError:
-                    # Keep the existing device-specific equality fallback.
-                    equal = True
-                if not equal:
-                    mutated_arg_idxs.append(arg_idx)
-                    break
-            arg_idx += 1
-        return mutated_arg_idxs
+    def _custom_baseline(
+        self,
+    ) -> tuple[object, Sequence[object], Sequence[object], set[int]]:
+        """Run ``autotune_baseline_fn``. Returns its output, the arguments that it left,
+        their leaves by the positions from before the run, and the positions of those
+        that it wrote or replaced. (Not what the kernel's code writes: the function may
+        leave such an argument alone.)"""
+        baseline_fn = self.settings.autotune_baseline_fn
+        assert baseline_fn is not None
+        process_group_name = self.kernel.env.process_group_name
+        # (an inference tensor has no version counter)
+        with torch.inference_mode(False):
+            new_args = _clone_args(self.args, process_group_name)
+        before, structure = tree_flatten(new_args)
+        paths = _leaf_paths(new_args)
+        # (Held until the comparison: an id serves again once its tensor is freed.)
+        held = [_tensor_operands((leaf,)) for leaf in before]
+        versions = [_versions(tensors) for tensors in held]
+        try:
+            baseline_output = baseline_fn(*new_args)
+            synchronize_device()
+        except Exception as e:
+            raise exc.AutotuneError(
+                "Custom baseline function failed while computing baseline.\n"
+                f"Baseline function: {baseline_fn}\n"
+            ) from e
+        leaves, structure_after = tree_flatten(new_args)
+        now = [_tensor_operands((leaf,)) for leaf in leaves]
+        written = {
+            index
+            for index, (tensors, version) in enumerate(zip(held, versions, strict=True))
+            if _versions(tensors) != version
+        }
+        custom_check = self.settings.autotune_baseline_accuracy_check_fn is not None
+        moved = set[int]()
+        if structure_after == structure:
+            written.update(
+                index
+                for index, (old, new) in enumerate(zip(held, now, strict=True))
+                if new and [*map(id, new)] != [*map(id, old)]
+            )
+        else:
+            # The function added or dropped an entry of a list or a dict, which no
+            # candidate does. The tensors from before count, if the arguments still hold
+            # them in the same order or each in its place. Otherwise it is not known what
+            # it computed for which place: insert(0, x) moves the others.
+            if [id(t) for ts in now for t in ts] != [id(t) for ts in held for t in ts]:
+                places = {path: node for path, node, _ in _nodes_with_paths(new_args)}
+                moved = {
+                    index
+                    for index, path in enumerate(paths)
+                    if held[index]
+                    and places.get(path, before[index]) is not before[index]
+                }
+                written |= moved
+            leaves = before
+            if not custom_check:  # (which gets what the function left)
+                new_args = tree_unflatten(before, structure)
+        compared = (
+            self.settings.autotune_accuracy_check
+            and not custom_check
+            and os.getenv("CHECK_INPUT_ACCURACY", "1") == "1"
+        )
+        if not all_ranks_agree(not (moved and compared), process_group_name):
+            raise exc.AutotuneError(
+                "Custom baseline function added or dropped entries of its arguments and "
+                "moved or replaced others, so no config can be compared with it. Write "
+                f"to the tensors in place.\nBaseline function: {baseline_fn}\n"
+            )
+        return baseline_output, new_args, leaves, written
+
+    def _agree_on_copies(self) -> None:
+        """Raise on every rank if copies of the arguments would not take the same tensors
+        in symmetric memory in the same order. Each such copy is a collective, and a rank
+        would wait in it alone."""
+        name = self.kernel.env.process_group_name
+        if name is None:
+            return
+        # (A tensor that is in several places is copied once.)
+        first: dict[int, int] = {}
+        plan = [
+            (
+                path_order(path),
+                first.setdefault(id(tensor), len(first)),
+                (tuple(tensor.shape), str(tensor.dtype), tensor.is_contiguous()),
+            )
+            for path, tensor in symmetric_tensors(self.args, name)
+        ]
+        if any(other != plan for other in all_gather_object(plan, name)):
+            raise exc.AutotuneError(
+                "The arguments in symmetric memory are not alike on all ranks (their "
+                "places, sizes, dtypes and layouts, and which are one tensor), so the "
+                "ranks cannot copy them together."
+            )
+
+    def _with_symmetric_memory_of_other_ranks(
+        self, indices: Sequence[int]
+    ) -> list[int]:
+        """``indices`` and those of the arguments in symmetric memory that another rank's
+        baseline wrote. Copying one is a collective, in which every rank takes part."""
+        name = self.kernel.env.process_group_name
+        if name is None or not dist.is_initialized():
+            return [*indices]
+        # By their paths: a rank may have the entries of a dict in another order.
+        places = [path_order(path) for path in _leaf_paths(self.args)]
+        leaves = tree_flatten(self.args)[0]
+        own = [
+            places[index]
+            for index in indices
+            if any(
+                is_symm_mem_tensor(tensor, name)
+                for tensor in _tensor_operands((leaves[index],))
+            )
+        ]
+        written = {place for rank in all_gather_object(own, name) for place in rank}
+        self._written_by_other_ranks = {
+            index for index, place in enumerate(places) if place in written
+        } - {*indices}
+        return sorted({*indices, *self._written_by_other_ranks})
+
+    @property
+    def _compared_arg_indices(self) -> list[int]:
+        """The arguments that this rank's baseline wrote. If there are any, the accuracy
+        check compares every argument."""
+        return [
+            index
+            for index in self.mutated_arg_indices
+            if index not in self._written_by_other_ranks
+        ]
+
+    def _baseline_mutations(
+        self, leaves: Sequence[object], written: AbstractSet[int]
+    ) -> list[int]:
+        """The arguments that the baseline's run wrote, by their positions in
+        ``leaves``, the flattened copies that it ran on: those in ``written``, and
+        any other whose values changed.
+
+        The values alone miss an output buffer that held the baseline's result
+        before the run: one that an earlier call filled, or that the allocator
+        made of a freed result, as for a graph compiled again and called on the
+        same inputs. No candidate's output would then be compared, and a config
+        that writes wrong values could win."""
+        # The original pytree positions, which every candidate-copy path uses:
+        # an opaque dataclass or callback has one, also with several fields,
+        # closure cells or defaults that contain tensors.
+        pairs = [*zip(tree_flatten(self.args)[0], leaves, strict=False)]
+        mutated = [
+            index
+            for index, (old, new) in enumerate(pairs)
+            if index in written or _values_changed(old, new)
+        ]
+        self._unchanged_arg_indices = {
+            index
+            for index in mutated
+            if index not in written
+            and not _values_changed(*pairs[index], equal=same_values)
+        }
+        return mutated
 
     def _warn_unpoisoned_allocator(self) -> None:
         """Say once per process that the runs this process checks get no
@@ -2238,13 +2459,31 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         raises it, not ``exc.InvalidConfig`` for a config that failed.  The
         attempts are those of every failure: the fallbacks do not look at
         whose error it is.  An unrecoverable runtime error keeps its report:
-        the device may be in a bad state."""
+        the device may be in a bad state.  Behind a prelude, a search that is
+        left without a baseline after an attempt ran out of memory refuses the
+        prelude (``PreludeRefused``), as its arguments take memory too: alone,
+        the kernel may be tuned.  The error of the baseline can hide such an
+        attempt: it is that of the reference config, and the configs sampled
+        in its place may have run out of memory.  (Two configs that disagree,
+        an ``exc.AutotuneError``, did run.)"""
         errors: list[Exception] = []
         self._kernel_errors = errors
+        self._baseline_out_of_memory = False
         try:
             return self._compute_reference_baseline()
-        except exc.InvalidConfig as failed:
-            if not errors or _baseline_failure_is_unrecoverable(failed):
+        except Exception as failed:
+            if _baseline_failure_is_unrecoverable(failed):
+                raise
+            none_ran = isinstance(failed, exc.InvalidConfig)
+            if self._benchmark_prelude is not None and (
+                _baseline_failure_is_oom(failed)
+                or (none_ran and self._baseline_out_of_memory)
+            ):
+                raise PreludeRefused(
+                    "the accuracy baseline ran out of GPU memory beside the "
+                    "arguments of the benchmark prelude"
+                ) from failed
+            if not errors or not none_ran:
                 raise
         finally:
             self._kernel_errors = None
@@ -2277,8 +2516,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         ``BASELINE_CONSISTENCY_MAX_RELATIVE_L2`` in relative L2, or the
         search is refused (``exc.AutotuneError``) -- the two are lowerings
         of one kernel over one input, so a difference beyond accumulation
-        order means one of them is wrong, and the accuracy check cannot
-        tell which.
+        order means that one of them is wrong, or that the kernel picks one
+        of several nearly equal values (an argmax), which the two round
+        differently, and the accuracy check cannot tell which.
         """
         reference = self.config_spec.autotune_reference_config()
         execution = self.config_spec.default_config()
@@ -2310,6 +2550,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 "reference config"
             )
             return self._run_reference_or_sampled_baseline(reference, (execution,))
+        # (Of the run of the default. That of the reference config writes them again.)
+        host_writes = self._host_writes
         # The default's output is the baseline, once the reference agrees
         # with it: the accuracy check judges every candidate against the
         # baseline, so a default whose lowering is wrong would reject the
@@ -2365,30 +2607,36 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 assert failed is not None
                 _free_failed_attempt(failed)
                 self._last_baseline_config = execution
+                self._host_writes = host_writes
                 return promoted
             reason = relative_l2_disagreement(
                 promoted, conservative, BASELINE_CONSISTENCY_MAX_RELATIVE_L2
             )
             if reason is not None:
+                # The config that ran: with smaller block sizes where the
+                # reference config backed off to them.
+                compared = self._last_baseline_config
+                assert compared is not None
                 self.kernel.maybe_log_repro(self.log.error, self.args, execution)
                 raise exc.AutotuneError(
                     "The execution default and the autotuning reference config "
-                    f"disagree on the kernel's outputs ({reason}): one of the two "
-                    "lowerings is wrong, so neither output can be the accuracy "
-                    "baseline the candidates are judged against.\n"
+                    f"disagree on the kernel's outputs ({reason}), so neither "
+                    "output can be the accuracy baseline the candidates are judged "
+                    "against.\n"
                     "Execution default: "
                     f"{self.kernel.format_kernel_decorator(execution, self.settings)}\n"
                     "Autotuning reference config: "
-                    f"{self.kernel.format_kernel_decorator(consistency_ref, self.settings)}\n"
-                    "Set HELION_AUTOTUNE_ACCURACY_CHECK=0 to skip every accuracy check, "
-                    "or `@helion.kernel(autotune_baseline_fn=...)` to provide the "
-                    "baseline (e.g. a PyTorch eager implementation of your kernel)."
+                    f"{self.kernel.format_kernel_decorator(compared, self.settings)}\n"
+                    "Pass `autotune_baseline_fn=...` to `@helion.kernel` to provide "
+                    "the baseline (e.g. a PyTorch eager implementation of your "
+                    "kernel)."
                 )
             # Only the promoted result is used by the accuracy check.
             if self._baseline_args_may_cycle:
                 del conservative
                 gc.collect()
         self._last_baseline_config = execution
+        self._host_writes = host_writes
         return promoted
 
     def _run_reference_or_sampled_baseline(
@@ -2667,11 +2915,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             compiled = self._compile_baseline_config(config, refused=refused)
             # A config that did not compile clones no arguments: after an
             # unrecoverable error the device may be in a bad state.
-            new_args: Sequence[object] = (
-                ()
-                if isinstance(compiled, Exception)
-                else _clone_args(self.args, self.kernel.env.process_group_name)
-            )
+            new_args: Sequence[object] = ()
+            counters: list[list[tuple[int, int]]] = []
+            if not isinstance(compiled, Exception):
+                try:
+                    # (an inference tensor has no version counter)
+                    with torch.inference_mode(False):
+                        new_args = _clone_args(
+                            self.args, self.kernel.env.process_group_name
+                        )
+                    counters = _leaf_versions(new_args)
+                except Exception as e:
+                    self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
+                    raise
             try:
                 if isinstance(compiled, Exception):
                     raise compiled
@@ -2681,8 +2937,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     poison_cached_device_memory(self.kernel.env.device)
                 baseline_output = compiled(*new_args)
                 synchronize_device()
+                self._host_writes = frozenset(
+                    index
+                    for index, (before, after) in enumerate(
+                        zip(counters, _leaf_versions(new_args), strict=False)
+                    )
+                    if before != after
+                )
             except Exception as e:
                 failures.append(e)
+                self._baseline_out_of_memory |= _baseline_failure_is_oom(e)
                 # Read from the traceback, which the fallbacks drop.
                 if self._kernel_errors is not None and _raised_by_host_code(
                     e, compiled
@@ -3047,10 +3311,18 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         atol = self.settings.autotune_baseline_atol
         rtol = self.settings.autotune_baseline_rtol
 
-        # Collect all dtypes from baseline output and mutated args
+        # Collect the dtypes of the baseline's output and of the args that it wrote (not
+        # of an input that is compared because it holds a NaN)
         dtypes = tensor_dtypes(self._baseline_output)
-        if len(self.mutated_arg_indices) > 0 and self._baseline_post_args is not None:
-            dtypes.update(tensor_dtypes(self._baseline_post_args))
+        if (
+            self._compared_arg_indices
+            and self._baseline_post_args is not None
+            and self.settings.autotune_baseline_accuracy_check_fn is None
+        ):
+            post_args = tree_flatten(self._baseline_post_args)[0]
+            for index in self._compared_arg_indices:
+                if index not in self._unchanged_arg_indices:
+                    dtypes.update(tensor_dtypes(post_args[index]))
 
         # Only apply strict tolerances if ALL dtypes are fp8
         # Mixed dtypes (fp8 + fp32) would be too strict with atol=0.0, rtol=0.0
@@ -3300,6 +3572,25 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         )
 
     def cleanup(self) -> None:
+        """Undo what the candidates wrote to the caller's tensors
+        (``_caller_snapshot``), and release what the search holds. If a tensor cannot
+        be restored, this raises, also after a search that failed: its caller may go on
+        after a ``NoConfigFound``. (Last, since the caller of a search keeps the config
+        after the error of a worker that cannot be stopped.)"""
+        snapshot, self._caller_snapshot = self._caller_snapshot, None
+        try:
+            self._release()
+        finally:
+            if snapshot is not None:
+                try:
+                    snapshot.restore()
+                except Exception as error:
+                    raise _NotRestored(
+                        "The search wrote arguments of the call that autotune_baseline_fn "
+                        f"leaves alone, and cannot restore them: {error}"
+                    ) from error
+
+    def _release(self) -> None:
         """Release precompile tmpdir, baseline tensors, and the budget hook.
 
         The budget hook installed by ``BaseSearch._prepare`` is a bound
@@ -4080,7 +4371,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             custom_check = self.settings.autotune_baseline_accuracy_check_fn
             if custom_check is not None:
                 custom_check(output, baseline_output)
-                if len(self.mutated_arg_indices) > 0:
+                if self._compared_arg_indices:
+                    if type(custom_check) is AccuracyCheck:
+                        # (As below. Another function gets the numbers. The baseline's
+                        # point to the pads of the copy that it ran on, and its tensors
+                        # are copies in ordinary memory.)
+                        places = self._signal_pad_places
+                        args = without_signal_pads(args, places)
+                        assert baseline_post_args is not None
+                        baseline_post_args = without_signal_pads(
+                            baseline_post_args, places
+                        )
                     custom_check(args, baseline_post_args)
             else:
                 _assert_close(
@@ -4093,7 +4394,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     fp8_accuracy=self._fp8_accuracy,
                 )
                 if os.getenv("CHECK_INPUT_ACCURACY", "1") == "1":
-                    if len(self.mutated_arg_indices) > 0:
+                    if self._compared_arg_indices:
                         # For distributed kernel, group_name may also be a argument.
                         # torch.testing.assert_close does not handle str argument.
                         # Filter needed.
@@ -4107,9 +4408,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                                 "Sequence[object]", _load_uncached_baseline_output(path)
                             )
                             self._baseline_post_args = baseline_post_args
+                        # (Each copy has signal pads of its own.)
+                        places = self._signal_pad_places
                         _assert_close(
-                            args,
-                            baseline_post_args,
+                            without_signal_pads(args, places),
+                            without_signal_pads(baseline_post_args, places),
                             atol=self._effective_atol,
                             rtol=self._effective_rtol,
                             scale_atol_by_expected_rms=self._scale_atol,
@@ -5358,6 +5661,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         no_viable_config_error = self._no_viable_config_error
         if raise_if_no_viable_config and no_viable_config_error is not None:
             self._no_viable_config_error = None
+            if self.prelude_failure_cascade() is not None:
+                raise exc.NoConfigFound from no_viable_config_error
             raise no_viable_config_error
 
         # Repairs discovered in this batch update its positional results. The
@@ -5749,6 +6054,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self.log.warning(
                 f"Benchmark subprocess failed for {config!r}: {runtime_error_message(e)}"
             )
+            # (an error that this process cannot restore, as CuTe's of the driver)
+            self._count_out_of_memory(e)
             if isinstance(e, BenchmarkTimeout):
                 self._warn_timed_out_role(
                     config, e, retried_repetitions=retried_repetitions
@@ -5795,6 +6102,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.log.warning(
                     f"Accuracy check subprocess failed for {config!r}: {runtime_error_message(e)}"
                 )
+                self._count_out_of_memory(e)
                 self._record_worker_failure(
                     config,
                     "timeout" if isinstance(e, BenchmarkTimeout) else "error",
@@ -5818,14 +6126,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             # None means a custom check fn or uncommon kernel can't run in the
             # worker; validate in-process instead, on fresh copies of the
             # arguments the kernel writes into.
+            working_args = self.args
             if len(self.mutated_arg_indices) > 0:
-                working_args = _clone_args(
-                    self.args,
-                    self.kernel.env.process_group_name,
-                    idx_to_clone=self.mutated_arg_indices,
-                )
-            else:
-                working_args = self.args
+                try:
+                    working_args = _clone_args(
+                        self.args,
+                        self.kernel.env.process_group_name,
+                        idx_to_clone=self.mutated_arg_indices,
+                    )
+                except RuntimeError as error:
+                    # (No candidate of a search alone has the memory either.)
+                    if not self._count_out_of_memory(error):
+                        raise
+                    self._record_compile_failure(config)
+                    return inf
             try:
                 with capture_output():
                     # As before every run the accuracy check judges, where
@@ -5860,7 +6174,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.log.debug(
                     f"Accuracy check raised for {config!r}: {type(e).__name__}: {message}"
                 )
-                self._record_compile_failure(config, e)
+                self._record_compile_failure(
+                    config, None if self._count_out_of_memory(e) else e
+                )
                 return inf
             finally:
                 # Same as the in-process path: drop JIT fast-path caches so
@@ -5895,8 +6211,21 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             )
         else:
             self._report_worker_exception(phase.capitalize(), config, error)
-        self._record_compile_failure(config, error)
+        self._record_compile_failure(
+            config, None if self._count_out_of_memory(error) else error
+        )
         return inf
+
+    def _count_out_of_memory(self, error: BaseException) -> bool:
+        """Count a candidate that failed with ``error`` as one whose reading the
+        prelude took (``prelude_failure_cascade``) where that ran out of memory: the
+        copies of the prelude's arguments take some, and alone it may fit. Returns
+        whether it counts. (The failure then says nothing about the values of the
+        config.)"""
+        if self._benchmark_prelude is None or not match_device_out_of_memory(error):
+            return False
+        self._prelude_failures += 1
+        return True
 
     def _run_candidate_benchmark_job(
         self, config: Config, fn: CompiledConfig
@@ -6757,21 +7086,17 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             self.budget_exceeded_fn = _never_exceeded
 
     def _cleanup_children(self) -> None:
-        first_error: Exception | None = None
-        fatal_error: BenchmarkWorkerUnkillable | None = None
+        errors: list[Exception] = []
         for child in reversed(self.children):
             try:
                 child.cleanup()
-            except BenchmarkWorkerUnkillable as error:
-                if fatal_error is None:
-                    fatal_error = error
             except Exception as error:
-                if first_error is None:
-                    first_error = error
-        if fatal_error is not None:
-            raise fatal_error
-        if first_error is not None:
-            raise first_error
+                errors.append(error)
+        # (The caller of a search keeps the config after the second kind.)
+        for kind in (_NotRestored, BenchmarkWorkerUnkillable, Exception):
+            for error in errors:
+                if isinstance(error, kind):
+                    raise error
 
     def _measure_reference(
         self, child: LocalBenchmarkProvider, case_index: int

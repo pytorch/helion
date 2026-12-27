@@ -93,10 +93,11 @@ configs cost nothing) take it after the first random batch, ahead of the
 others. Until a config has run, every batch is timed as the first one is,
 and the first reading settles the timer of the candidates
 (``_first_batch``). The compile error of the first batch that had one is
-raised when no config runs. In the search of a kernel of a process group
-the recovery ends after its first random batch, and where a batch had a
-compile error by then and nothing ran, the search ends with it there,
-ahead of the seeds that wait.
+raised when no config runs, or ``NoConfigFound`` where the benchmark prelude
+took a reading (that config may run alone: ``prelude_failure_cascade``). In
+the search of a kernel of a process group the recovery ends after its first
+random batch, and where a batch had a compile error by then and nothing ran,
+the search ends with it there, ahead of the seeds that wait.
 
 A step that changes a loop's size or thread count can leave the width of its
 lane loop one that no longer divides it, which a backend ignores: the step
@@ -833,10 +834,10 @@ class HeuristicSearch(PopulationBasedSearch):
         batch of the recovery, no more than ``free`` are not counted
         (``_note_declined``). A batch of which nothing compiled keeps its
         compile error, and the search the first of them (``_first_error``),
-        which it ends with where nothing runs. Members that were never
-        attempted, or that the settled timer cannot read, are not returned:
-        the search does not keep them, and does not count them (module
-        docstring).
+        which it ends with where nothing runs (module docstring). Members that
+        were never attempted, or that the settled timer cannot read, are not
+        returned: the search does not keep them, and does not count them
+        (module docstring).
 
         The timer is settled over everything tried so far, not this batch
         alone: a config of this batch that runs can give a member of an
@@ -922,9 +923,9 @@ class HeuristicSearch(PopulationBasedSearch):
         the seeds that wait, for which ``_run_seeds`` asks the time budget.
 
         Where no config runs, the search ends with the first compile error
-        that a batch kept (``_first_batch``; ``_run_seeds`` raises it):
-        that of the seeds' first batch, where it had one, and not that of
-        the last random draw."""
+        that a batch kept (``_first_batch``; ``_run_seeds`` raises it, but
+        for a prelude's: module docstring): that of the seeds' first batch,
+        where it had one, and not that of the last random draw."""
         begun = self._recovery
         if begun is None:
             trials = min(self._budget - self._timed, _RECOVERY_TRIALS)
@@ -1189,7 +1190,7 @@ class HeuristicSearch(PopulationBasedSearch):
         can take the whole budget, only where none of them ran either.
         Where no config runs at all, the search ends with the first compile
         error that a batch kept (``_first_batch``), and with
-        ``NoConfigFound`` where none did.
+        ``NoConfigFound`` where none did or the prelude took a reading.
 
         ``autotune_budget_seconds`` ends the seeds once the provider
         attempted one of them, or a config ran, and not before. A search
@@ -1269,8 +1270,12 @@ class HeuristicSearch(PopulationBasedSearch):
                 timed = [m for m in self.population if math.isfinite(self._first(m))]
                 if not timed:
                     # The first compile error that a batch kept, where one
-                    # did (``_first_batch``).
-                    if self._first_error is not None:
+                    # did (``_first_batch``), and the prelude took no reading:
+                    # alone, a config may run (``prelude_failure_cascade``).
+                    if (
+                        self._first_error is not None
+                        and self.benchmark_provider.prelude_failure_cascade() is None
+                    ):
                         raise self._first_error
                     raise exc.NoConfigFound
                 self._incumbent = min(timed, key=self._first)

@@ -11361,10 +11361,11 @@ these labelled lines.
   A table that a kernel fills in place is written that way. Under Triton's
   CPU interpreter a Helion kernel that stores the starts of the table it
   is given (`table[tile, 1] = starts[tile]`) left the table's version
-  counter at 0, where a torch write in place moved it to 1; none of
+  counter at 0, where a torch write in place moved it to 1; of
   `increment_version`, `_unsafe_set_version_counter`, `_bump_version` and
-  `bump_version` occurs in a file under `helion/`. So are a write through
-  `table.data`, through a numpy array that shares the table's memory
+  `bump_version` only the first occurs in a file under `helion/`, and no
+  launch calls it (`ArgsSnapshot.restore`, after a search). So are a write
+  through `table.data`, through a numpy array that shares the table's memory
   (`torch.from_numpy`) and through another holder of its DLPack capsule
   (`torch.from_dlpack(table)`), which is how a kernel of another library
   writes a tensor.
@@ -18833,4 +18834,111 @@ these labelled lines.
   GPU of `envar.arch` cannot run. So Helion would have to switch the DSL's own
   setting for each compile, under the compile lock, and keep a launcher for each
   architecture. Judging that takes a machine with two.
+- Pinned by: none.
+
+## autotune-baseline-fn-leaves-a-written-argument-alone
+
+- Area: autotuning with `autotune_baseline_fn`, on every backend, where the
+  function leaves an argument alone that the kernel writes.
+- What is wrong: a candidate has copies of its own of the arguments that the
+  function wrote. It shares the others, with the writes of the candidates before
+  it, and the accuracy check compares either no argument or all of them. So a
+  search whose configs are all right fails, or does not compare them, where
+
+  - the kernel's result depends on such an argument:
+
+        @helion.kernel(autotune_baseline_fn=lambda x: x + 1)
+        def bump(x):
+            for tile in hl.tile(x.size(0)):
+                x[tile] = x[tile] + 1
+            return x
+
+    `bump(x)` raises `NoConfigFound` with Triton: the second run on the same
+    copy returns `x + 2`. With `HELION_AUTOTUNE_BENCHMARK_SUBPROCESS=0` the
+    first config that is checked passes and every later one fails (25 were
+    checked with Triton, 100 with CuTe), so no other one can win.
+  - the function writes another argument. For a kernel that writes `x * 2` to
+    `out` and counts in `hits`, and a function that writes `out` only, the check
+    compares `hits` too and the search raises `NoConfigFound`. Before this entry was
+    added, an `out` that held the result already counted as an input: such a search
+    compared nothing and took a config. So did one with an fp8 `out` under
+    `autotune_fp8_accuracy="bitwise"` and an fp32 `hits` where what the kernel writes
+    is within the default tolerances (0.01, absolute and relative) of what it held:
+    they applied to both.
+  - an input holds a NaN. It counts as written, so that the check compares it,
+    and with it every argument, as above.
+
+  Measured on a B200. A function that writes what the kernel writes has none of
+  this.
+- Since: on `main` when this entry was added.
+- Why deferred: every candidate would need a copy of each argument that the
+  kernel may write, and the check would have to know which of them the function
+  wrote, in the worker as well. A search that works today, of a kernel that
+  updates a large cache in place while the function returns the result only,
+  would then hold a second cache on the device and copy it for each run. And an
+  argument that is not compared at all would hide a config that writes wrong
+  values to it.
+- Pinned by: none.
+
+## autotune-runs-store-through-device-pointers
+
+- Area: autotuning, on every backend, of a kernel that updates memory through a
+  table of device pointers (`hl.stacktensor_like()`), such as
+  `tensors[tile] += x[tile][None, :]`.
+- What is wrong: every candidate that runs in the program's own process updates
+  the caller's memory. The search keeps no copy of it and does not put it back:
+
+      @helion.kernel(autotune_effort="quick")
+      def add(x, pointers, like):
+          hl.specialize(pointers.size(0))
+          for tile in hl.tile(x.size(0)):
+              tensors = hl.stacktensor_like(like, pointers[:])
+              tensors[tile] += x[tile][None, :]
+
+      x = torch.ones(4096, device="cuda")
+      a, b, like = (torch.zeros_like(x) for _ in range(3))
+      pointers = torch.tensor([a.data_ptr(), b.data_ptr()], dtype=torch.uint64)
+      add(x, pointers.cuda(), like)
+
+  With `HELION_AUTOTUNE_BENCHMARK_SUBPROCESS=0` this call left 241,430 in `a` and
+  `b` with Triton, and 508,342 with CuTe, on a B200. For an `@helion.aot_kernel`,
+  `HELION_AOT_MODE=collect` runs the kernel once more.
+  In the benchmark worker, the default, the pointers lead nowhere, and the search
+  raises `NoConfigFound`.
+- Since: on `main` when this entry was added.
+- Why deferred: only the arguments are known to the search. A copy of the pointers
+  leads to the same memory. To restore what they lead to, it would have to read
+  the table and to copy each tensor by its address, with the shape and the strides
+  of the tensor that `hl.stacktensor_like()` is given, for every table that the
+  kernel loads. The autotuner has nothing of that kind.
+- Pinned by: none.
+
+## kernel-stores-move-no-version-counter
+
+- Area: a call of a kernel that writes a tensor of the caller's from its device
+  code, on every backend, where autograd has saved that tensor.
+- What is wrong: PyTorch's in-place operations move the version counter of the
+  tensor that they write, and a pending backward pass that saved the tensor
+  raises then. A kernel's stores and atomics move no counter, so the pass reads
+  the new values without an error:
+
+      @helion.kernel(autotune_effort="none")
+      def add_one(x):
+          for tile in hl.tile(x.size(0)):
+              x[tile] += 1.0
+
+      x = torch.zeros(8, device="cuda")
+      w = torch.ones(8, device="cuda", requires_grad=True)
+      loss = (w * x).sum()  # d loss / d w is x: zeros
+      add_one(x)
+      loss.backward()  # w.grad is ones. After x.add_(1.0) this raises.
+
+  Measured on a B200 with Triton and with CuTe, also for a store beside the
+  elements of the argument, through `torch.as_strided()`.
+- Since: on `main` when this entry was added.
+- Why deferred: every call would have to move the counters of the tensors that it
+  writes. That takes about 0.6 us for one tensor, beside 13 us for the smallest
+  CuTe launch and 23 us for the smallest Triton one, in launch paths that the
+  commit that added this entry does not touch. And a program that updates a saved
+  tensor by a kernel on purpose, such as a cache, would raise.
 - Pinned by: none.

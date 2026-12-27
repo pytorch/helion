@@ -1440,6 +1440,7 @@ class Settings(_Settings):
             "Custom baseline function for computing baseline output during autotuning. "
             "If provided, this function will be called instead of running the default config. "
             "Should have the same signature as the kernel function. "
+            "It runs on copies of the arguments, and should write to them what the kernel writes. "
             "Pass as @helion.kernel(..., autotune_baseline_fn=my_baseline_fn)."
         ),
         "autotune_baseline_atol": (
@@ -1467,8 +1468,9 @@ class Settings(_Settings):
             "one-bucket flips a kernel that quantizes an intermediate to fp8 (e.g. an "
             "online-softmax P) produces when its reduction blocking changes, while still "
             "rejecting multi-ulp and biased differences. "
-            "'bitwise' requires identical bytes whenever every output is fp8 and no explicit "
-            "tolerance is set (the previous behavior). "
+            "'bitwise' requires identical bytes whenever every output, and every argument that the "
+            "baseline wrote, is fp8 and no explicit tolerance is set (the previous behavior). A "
+            "tensor given to an opaque op such as hl.inline_triton counts as written. "
             "Explicit zero tolerances (autotune_baseline_atol=0 with autotune_baseline_rtol=0) "
             "ask for exact outputs and select 'bitwise' whatever this setting says. "
             "Set HELION_AUTOTUNE_FP8_ACCURACY=bitwise to override. "

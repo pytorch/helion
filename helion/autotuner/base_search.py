@@ -402,6 +402,23 @@ class _AutotunableKernel(Protocol):
         """Whether this kernel supports the autotuning disk cache."""
         ...
 
+    def written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """The positions among the flattened ``args`` that a run of any config may
+        write, as far as the kernel's code tells: an external kernel's says
+        nothing."""
+        return frozenset()
+
+    def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """All of the positions that such a run may write. Every one if the code does
+        not tell."""
+        return frozenset(range(len(tree_flatten(args)[0])))
+
+    @property
+    def takes_other_tensor_objects(self) -> bool:
+        """Whether a run may get other tensor objects on the memory of the caller's. Not
+        an external kernel, which may need those themselves."""
+        return False
+
 
 # A code object's text in a key: as Python prints it (with its address, its
 # file and its first line), or as a key that outlives the process writes it
@@ -932,8 +949,8 @@ class BaseSearch(BaseAutotuner):
         if self._prepared:
             if self._caller_random_state is None:
                 # Prepared before, with the caller's stream put back since
-                # (AOT ``measure`` mode prepares the search to time its
-                # stored configs, and searches when it has none): seeded
+                # (AOT ``measure`` mode prepares the search, and searches
+                # when it has no stored config to time): seeded
                 # again, so a search draws its seed's stream whatever ran
                 # on it before.
                 self._seed_random()
@@ -1069,6 +1086,9 @@ class BaseSearch(BaseAutotuner):
                 log=self.log,
                 autotune_metrics=self._autotune_metrics,
             )
+        if isinstance(self.benchmark_provider, LocalBenchmarkProvider):
+            # The tensors that a candidate of this process may write (ArgsSnapshot).
+            self.args = self.benchmark_provider.args
         if self.config_spec.compiler_seed_timeout_retry_repetitions is not None:
             seed_config_gen = self.config_spec.create_config_generation(
                 overrides=self.settings.autotune_config_overrides or None,
@@ -4216,6 +4236,9 @@ class PopulationBasedSearch(BaseSearch):
             # Nothing to fall back to: surface the real compile error rather
             # than letting the search end in a generic NoConfigFound.
             if compile_error is not None:
+                if self.benchmark_provider.prelude_failure_cascade() is not None:
+                    # (Alone, a config may run.)
+                    raise exc.NoConfigFound from compile_error
                 raise compile_error
             return members
         if ran:

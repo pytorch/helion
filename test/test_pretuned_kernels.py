@@ -3896,14 +3896,30 @@ class TestPretunedCuteCodegen(TestCase):
                     .expand(rows, -1),
                 )
                 leaves = [x.clone().requires_grad_() for x in (gate, outputs)]
-                expected = torch.autograd.grad(entry.reference(*leaves), leaves, grad)
+                eager = torch.autograd.grad(entry.reference(*leaves), leaves, grad)
+                # The kernel computes the gate's gradient from PyTorch's sum of the row
+                # in fp32 and rounds it once, as autograd does since
+                # pytorch/pytorch#207780. An older PyTorch rounds each operation.
+                total = (grad * outputs).sum(1, keepdim=True)
+                scale = torch.sigmoid(gate)
+                gate_grad = total.float() * (1 - scale.float()) * scale.float()
+                expected = (gate_grad.to(gate.dtype), eager[1])
                 self.assertGreater(torch.unique(expected[0][:rows]).numel(), 1)
+
+                def same_bits(x: torch.Tensor, y: torch.Tensor) -> bool:
+                    return torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+                self.assertTrue(
+                    same_bits(eager[0], expected[0])
+                    or same_bits(eager[0], total * (1 - scale) * scale)
+                )
                 args = (gate, outputs, grad, lanes)
-                for result in (kernel(*args), entry.reference_grad(*args[:3])):
-                    for x, y in zip(result, expected, strict=True):
-                        self.assertTrue(
-                            torch.equal(x.view(torch.int16), y.view(torch.int16))
-                        )
+                for result, reference in (
+                    (kernel(*args), expected),
+                    (entry.reference_grad(*args[:3]), eager),
+                ):
+                    for x, y in zip(result, reference, strict=True):
+                        self.assertTrue(same_bits(x, y))
                 saved = table.autotune_shared_expert_gate_grad_cute(*args)
                 self.assertIsNotNone(saved)
                 bound = kernel.bind(args)

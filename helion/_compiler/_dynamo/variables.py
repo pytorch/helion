@@ -80,6 +80,7 @@ _DEVICE_HOST_ALIAS_FULL_STORAGE = "_device_host_alias_full_storage"
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from collections.abc import Set as AbstractSet
 
     from torch._dynamo.symbolic_convert import InstructionTranslator
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
@@ -429,9 +430,20 @@ def _bound_memory_destinations(
     )
 
 
-def _host_mutates_caller(bound: BoundKernel, params: dict[str, torch.Tensor]) -> bool:
+def _host_mutates_caller(
+    bound: BoundKernel,
+    params: dict[str, torch.Tensor],
+    *,
+    stores: AbstractSet[torch.Tensor] = frozenset(),
+    callbacks: bool = False,
+) -> bool:
+    """Whether the host code may write a tensor of ``params``. ``stores`` are further
+    tensors that it writes. ``callbacks``: a function that it calls may also write a
+    tensor that it is not given, but holds or finds (``def count(): hits.add_(1)``)."""
     host = bound.host_function
     assert host is not None
+    if callbacks and bound.env.host_calls_opaque_code:
+        return True
     if bound.env.host_changed_tensor_storage and any(
         bound.env.tensor_storage_provenance(t) is None for t in params.values()
     ):
@@ -477,7 +489,7 @@ def _host_mutates_caller(bound: BoundKernel, params: dict[str, torch.Tensor]) ->
     )
     # Type propagation sees the actual receiver selected by host loops,
     # unpacking and branches. Untaken constexpr statements produce no effect.
-    for receiver in bound.env.host_augmented_tensors:
+    for receiver in bound.env.host_augmented_tensors | stores:
         origins = bound.env.tensor_storage_provenance(receiver)
         if origins is None or any(
             storage in caller_storages or not fresh for storage, fresh in origins

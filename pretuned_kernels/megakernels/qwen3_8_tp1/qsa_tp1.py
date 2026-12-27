@@ -53,7 +53,6 @@ and times it::
 from __future__ import annotations
 
 import functools
-from itertools import starmap
 import os
 import sys
 
@@ -2100,8 +2099,8 @@ def hc_check(
     """The ``hc`` images (the HC launch folded into the out MK; route on / off) against hc_tp1's images on the same
     o_sum (the fused launch's own FP32 sums): R' bitwise; x within 1e-4 and the next write's gate logit partials
     within 1e-6 (FP32 sums whose order follows the partition's layout: 1-ulp flips, e.g. one x element at 12 / 20 / 28
-    rows, a token tile past T); the router logits within 1e-4 (FP32 atomics on that x); o_sum against the plain fold
-    image's within 1e-5; a rerun with the HC scratch NaN-filled bitwise."""
+    rows, a token tile past T); the router logits within 1e-4 (FP32 atomics on that x), and none past T; o_sum against
+    the plain fold image's within 1e-5; and all of that again for a rerun with the HC scratch and outputs NaN-filled."""
     dev = torch.device("cuda")
     w = _synthetic_weights(dev)
     pw = prepared_weights(w)
@@ -2144,61 +2143,64 @@ def hc_check(
         for route_on in (True, False):
             route = (router, logits) if route_on else None
             outs = hc_tp1.new_outputs(r)
-            front()
-            logits.zero_()
             ha = out_args(x, pw, md, sc, out, True, hc=(r, qlog, hw, outs, route))
             kern = compile_out(ha)
-            kern(*ha)
-            torch.cuda.synchronize()
-            got = [o.clone() for o in outs] + [logits.clone()]
-            o_hc = sc["o_sum"].clone()
-            ref_outs = hc_tp1.new_outputs(r)  # hc_tp1 on the same sums
-            ref_logits = torch.zeros_like(logits)
-            hargs = hc_tp1.kernel_args(
-                r,
-                o_hc,
-                qlog,
-                hw,
-                ref_outs,
-                route=(router, ref_logits) if route_on else None,
-            )
-            hc_tp1.compile_kernel(hargs)(*hargs)
-            torch.cuda.synchronize()
-            same = torch.equal(got[0], ref_outs[0])
-            same &= _errors(got[1], ref_outs[1])[1] <= 1e-4
-            same &= _errors(got[2], ref_outs[2])[1] <= 1e-6
-            if not same and verbose:
-                for name, a, b in zip(
-                    ("R'", "x", "qlog'"), got[:3], ref_outs, strict=True
-                ):
-                    d = (a.float() - b.float()).abs()
+            for nan_scratch in (False, True):  # a rerun, HC scratch and outputs NaN
+                if nan_scratch:
+                    # (``r.device``: ``_sq_rep`` keeps another buffer for "cuda")
+                    scratch_ = (
+                        *_hc.scratch(dev, T).values(),
+                        hc_tp1._sq_rep(r.device, T),
+                    )
+                    for buf in (*outs, *scratch_):
+                        buf.fill_(float("nan"))
+                front()
+                logits.zero_()
+                kern(*ha)
+                torch.cuda.synchronize()
+                # hc_tp1 on the sums of this very launch. Not one launch against
+                # the other: the atomics that make o_sum add in another order each
+                # time, so its last bits differ, and now and then an element of R'
+                # or qlog' rounds the other way.
+                o_hc = sc["o_sum"].clone()
+                ref_outs = hc_tp1.new_outputs(r)
+                ref_logits = torch.zeros_like(logits)
+                hargs = hc_tp1.kernel_args(
+                    r,
+                    o_hc,
+                    qlog,
+                    hw,
+                    ref_outs,
+                    route=(router, ref_logits) if route_on else None,
+                )
+                hc_tp1.compile_kernel(hargs)(*hargs)
+                torch.cuda.synchronize()
+                same = torch.equal(outs[0], ref_outs[0])
+                same &= _errors(outs[1], ref_outs[1])[1] <= 1e-4
+                same &= _errors(outs[2], ref_outs[2])[1] <= 1e-6
+                if not same and verbose:
+                    for name, a, b in zip(
+                        ("R'", "x", "qlog'"), outs, ref_outs, strict=True
+                    ):
+                        d = (a.float() - b.float()).abs()
+                        print(
+                            f"  {name}: {int((a != b).sum())}/{d.numel()} differ, max {float(d.max()):.3g}, rel "
+                            f"{_errors(a, b)[1]:.2g}",
+                            flush=True,
+                        )
+                lrel = _errors(logits[:T], ref_logits[:T])[1] if route_on else 0.0
+                zero = not bool(logits[T if route_on else 0 :].any())
+                orel = _errors(o_hc, o_plain)[1]
+                case_ok = same and lrel <= 1e-4 and zero and orel <= 1e-5
+                ok &= case_ok
+                if verbose:
                     print(
-                        f"  {name}: {int((d > 0).sum())}/{d.numel()} differ, max {float(d.max()):.3g}, rel "
-                        f"{_errors(a, b)[1]:.2g}",
+                        f"q38_qsa hc B={len(prefixes)} T={T} route={int(route_on)}"
+                        f"{' NaN scratch' if nan_scratch else ''}: R' bitwise, x + qlog' "
+                        f"{'ok' if same else 'DIFFER'}, logits rel {lrel:.2g}{'' if zero else ' (WRITTEN)'}, o_sum vs "
+                        f"fold rel {orel:.2g} {'ok' if case_ok else 'FAIL'}",
                         flush=True,
                     )
-            lrel = _errors(got[3][:T], ref_logits[:T])[1] if route_on else 0.0
-            zero = route_on or not bool(got[3].any())
-            orel = _errors(o_hc, o_plain)[1]
-            for buf in _hc.scratch(dev, T).values():  # a rerun with the HC scratch NaN
-                buf.fill_(float("nan"))
-            hc_tp1._sq_rep(dev, T).fill_(float("nan"))
-            front()
-            logits.zero_()
-            kern(*ha)
-            torch.cuda.synchronize()
-            rerun = all(starmap(torch.equal, zip(outs, got[:3], strict=True)))
-            if route_on:
-                rerun &= _errors(logits[:T], got[3][:T])[1] <= 1e-5
-            case_ok = same and lrel <= 1e-4 and zero and orel <= 1e-5 and rerun
-            ok &= case_ok
-            if verbose:
-                print(
-                    f"q38_qsa hc B={len(prefixes)} T={T} route={int(route_on)}: R' bitwise, x + qlog' "
-                    f"{'ok' if same else 'DIFFER'}, logits rel {lrel:.2g}{'' if zero else ' (WRITTEN)'}, o_sum vs "
-                    f"fold rel {orel:.2g}, NaN-scratch rerun {'same' if rerun else 'DIFFER'} {'ok' if case_ok else 'FAIL'}",
-                    flush=True,
-                )
     if verbose:
         print(f"q38_qsa hc check {'PASS' if ok else 'FAIL'}", flush=True)
     return ok

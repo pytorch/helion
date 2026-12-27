@@ -157,9 +157,10 @@ class PreludeFailed(RuntimeError):
 class PreludeRefused(exc.InvalidAPIUsage):
     """A search refused to time its candidates behind its prelude: the
     provider's checks (``benchmark_prelude_unsupported``, a prelude not of
-    the search's call), or a prelude or arguments that cannot reach the
-    benchmark worker. An ``InvalidAPIUsage``, of its own class for a caller
-    that tunes the kernel alone instead."""
+    the search's call), a prelude or arguments that cannot reach the
+    benchmark worker, or no GPU memory for the search beside the prelude's
+    arguments. An ``InvalidAPIUsage``, of its own class for a caller that tunes
+    the kernel alone instead."""
 
 
 class PreludeSearchFailed(exc.NoConfigFound):

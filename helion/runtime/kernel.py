@@ -48,6 +48,7 @@ from torch._inductor.codecache import compiled_fx_graph_hash
 from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
+from torch.utils._pytree import tree_flatten
 from torch.utils.weak import WeakIdKeyDictionary
 
 from .. import exc
@@ -93,6 +94,8 @@ from .._compiler.host_function import ReproValues
 from .._compiler.host_function import repro_symbol_value
 from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
+from .._compiler.loop_dependency_checker import _storage_id
+from .._compiler.loop_dependency_checker import written_storage_ids
 from .._compiler.output_header import assert_no_conflicts
 from .._compiler.runtime_tensor_guards import _CanonicalLayoutClassifier
 from .._compiler.tensor_utils import _holds_none_of_its_own
@@ -120,6 +123,8 @@ from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import _immutable_fragment_key
 from ..autotuner.config_fragment import _plain_builtin_fragment_key
+from ..autotuner.kernel_args import _input_tree_leaves
+from ..autotuner.kernel_args import _leaf_paths
 from ..autotuner.render_pool import in_render_worker
 from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
@@ -7386,6 +7391,57 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def is_cacheable(self) -> bool:
         return not self.env.requires_fresh_binding
+
+    def written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """The positions among the flattened ``args`` of those that hold a tensor
+        that the device code may write: with a store or an atomic, through a view or
+        a name that the host code gives it, or in an opaque op that is given the
+        tensor (``hl.inline_triton``, ``hl.triton_kernel``, a distributed op). Not
+        one that the code reaches through a device pointer only. Empty in reference
+        mode, which builds no device code."""
+        host = self.host_function
+        if host is None:
+            return frozenset()
+        with self.env, host:
+            written = written_storage_ids(host.device_ir)
+            # By their paths: this binding also serves a call whose dicts have their
+            # entries in another order.
+            stored = {
+                path
+                for path, arg in zip(
+                    _leaf_paths(self.fake_args),
+                    tree_flatten(self.fake_args)[0],
+                    strict=True,
+                )
+                if any(
+                    isinstance(leaf, torch.Tensor) and _storage_id(leaf) in written
+                    for leaf in _input_tree_leaves(arg)
+                )
+            }
+        return frozenset(
+            index for index, path in enumerate(_leaf_paths(args)) if path in stored
+        )
+
+    @property
+    def takes_other_tensor_objects(self) -> bool:
+        return self.host_function is not None
+
+    def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """``written_arg_indices``, or every position if the host code may write an
+        argument too: with ``x[...] = y`` or ``Tensor.add_``, say, or in a function that
+        it calls and that the trace cannot see into, which can find a tensor anywhere."""
+        from .._compiler._dynamo.variables import _host_mutates_caller
+        from .._compiler._dynamo.variables import _tensor_inputs
+
+        host = self.host_function
+        if host is None or _host_mutates_caller(
+            self,
+            _tensor_inputs(dict(host.params.arguments)),
+            stores=self.env.host_subscript_stores,
+            callbacks=True,
+        ):
+            return super().possibly_written_arg_indices(args)
+        return self.written_arg_indices(args)
 
     def get_cached_path(self, config: ConfigLike | None = None) -> str | None:
         """

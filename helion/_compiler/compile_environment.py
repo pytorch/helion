@@ -1203,6 +1203,11 @@ class CompileEnvironment:
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
         self.host_augmented_tensors: set[torch.Tensor] = set()
+        # Whether the host code calls what the trace cannot see into
+        # (``possibly_written_arg_indices``).
+        self.host_calls_opaque_code = False
+        # What the host code stores to with x[...] = y (likewise).
+        self.host_subscript_stores: set[torch.Tensor] = set()
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -3000,6 +3005,7 @@ class CompileEnvironment:
         # Repeated inference of the same loop site still needs stable symbols.
         mutation_site = tuple(ExtendedAST.current())
         if opaque:
+            self.host_calls_opaque_code = True
             # Python can replace .data and restore it without changing the
             # Tensor version. Its captures/record fields can reach owners not
             # present in the arguments, even before any join exists. Factories

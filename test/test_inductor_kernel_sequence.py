@@ -328,13 +328,17 @@ def test_a_search_that_fails_behind_the_prelude_is_tuned_alone(
 ) -> None:
     """A prelude that failed in the benchmark worker and left the search
     without a config, or that the provider refused: the kernel is tuned
-    alone."""
+    alone, once the copies that the failed search made are freed."""
+    copies: list[weakref.ref[torch.Tensor]] = []
 
     class _Fragile(_Kernel):
         def __call__(self, *args: object) -> object:
             if active_prelude() is not None:
                 self.preludes.append(active_prelude())
+                copy = torch.zeros(4)
+                copies.append(weakref.ref(copy))
                 raise failure
+            assert copies[0]() is None
             return super().__call__(*args)
 
     module: dict[str, object] = {}
@@ -460,7 +464,13 @@ def test_the_next_process_finds_the_config_of_a_kernel_tuned_alone(
 
 
 @pytest.mark.parametrize(
-    "failure", [exc.NoConfigFound(), exc.InvalidAPIUsage("a codegen error")]
+    "failure",
+    [
+        exc.NoConfigFound(),
+        exc.InvalidAPIUsage("a codegen error"),
+        # (of the kernel's own run, say, which may have written its arguments)
+        torch.OutOfMemoryError("CUDA out of memory."),
+    ],
 )
 def test_a_kernel_that_fails_behind_the_prelude_on_its_own_is_not_tuned_again(
     failure: Exception,
