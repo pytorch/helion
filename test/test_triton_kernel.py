@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math as nested_math
+from types import FunctionType
 import unittest
 
 import torch
@@ -13,6 +15,9 @@ import triton
 import triton.language as tl
 
 import helion
+from helion._compat import supports_torch_compile_template_lowering
+from helion._compat import use_tileir_tunables
+from helion._compiler._dynamo.variables import torch_compile_captures_kernel_hop
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
@@ -24,6 +29,72 @@ import helion.language as hl
 # Use tl.constexpr() for float constants to make them accessible in @triton.jit functions
 GLOBAL_SCALE_FACTOR = tl.constexpr(2.0)
 GLOBAL_EPSILON = tl.constexpr(1e-6)
+OFFSETS = tl.constexpr((2, 3))
+FACTOR = 3
+OUTPUT_DTYPE = tl.dtype("int32")
+PTR = tl.pi32_t
+CONST_PTR = tl.constexpr(PTR)
+
+
+# Mirror two imported functions with the same defining name and different
+# module globals, without importing extra test modules.
+def _inc():
+    def transform(x, scale=GLOBAL_SCALE_FACTOR):
+        return x + scale + GLOBAL_SCALE_FACTOR
+
+    return triton.jit(transform)
+
+
+def _times_five():
+    def transform(x):
+        return x * GLOBAL_SCALE_FACTOR
+
+    return triton.jit(
+        FunctionType(
+            transform.__code__,
+            {**globals(), "GLOBAL_SCALE_FACTOR": tl.constexpr(5.0)},
+        )
+    )
+
+
+inc = _inc()
+times_five = _times_five()
+
+
+@triton.jit
+def difference(x):
+    return inc(x) - times_five(x)
+
+
+@triton.jit
+def with_defaults(
+    x, dtype: tl.constexpr = OUTPUT_DTYPE, offsets: tl.constexpr = OFFSETS
+):
+    return x.to(dtype) + offsets[0]
+
+
+@triton.constexpr_function
+def nested_constant(n):
+    return sum(nested_math.ceil(FACTOR) for _ in range(n))
+
+
+@triton.jit
+def default_user(x):
+    return with_defaults(x) + x.to(OUTPUT_DTYPE) + OFFSETS[1] + nested_constant(2)
+
+
+@triton.jit
+def pointer_roundtrip(x):
+    return x.to(PTR).to(tl.int64)
+
+
+@triton.jit
+def constexpr_pointer_roundtrip(x):
+    return x.to(CONST_PTR).to(tl.int64)
+
+
+def plain_add(x):
+    return add_pairs(x, 2)
 
 
 @triton.jit
@@ -95,6 +166,242 @@ def triton_kernel_add_pairs(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 @onlyBackends(["triton"])
 class TestTritonKernel(RefEagerTestDisabled, TestCase):
+    def test_independent_inline_modules(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                first = hl.triton_kernel(
+                    "SCALE = tl.constexpr(3)\n"
+                    "def entry(x):\n    return operation(x, SCALE)\n"
+                    "def operation(x, SCALE):\n    return x + SCALE",
+                    args=(value,),
+                    output_like=value,
+                )
+                out[tile] = hl.triton_kernel(
+                    "SCALE = tl.constexpr(5)\n"
+                    "def entry(x):\n    return operation(x, 2) + SCALE\n"
+                    "def operation(x, SCALE):\n    return x * SCALE",
+                    args=(first,),
+                    output_like=value,
+                )
+            return out
+
+        x = torch.arange(65536, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(k(x), (x + 3) * 2 + 5)
+
+    def test_unsupported_inline_import(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor, src: hl.constexpr) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                out[tile] = hl.triton_kernel(src, args=(x[tile],), output_like=x[tile])
+            return out
+
+        x = torch.ones(32, device=DEVICE)
+        for line in ("from triton.language import *", "from .m import op"):
+            with self.assertRaisesRegex(
+                helion.exc.Base, "absolute imports with explicit names"
+            ):
+                k(x, f"{line}\ndef entry(x): return x + 1")
+
+    def test_inline_module_import(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                out[tile] = hl.triton_kernel(
+                    "import triton.language as lang\n"
+                    "def entry(v):\n    return lang.where(v >= 0, v + 2, v - 3)",
+                    args=(value,),
+                    output_like=value,
+                )
+            return out
+
+        x = torch.arange(-8, 8, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(k(x), torch.where(x >= 0, x + 2, x - 3))
+
+    def test_inline_module_definition_order(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                out[tile] = hl.triton_kernel(
+                    "def entry(x):\n    return second(alias(x))\n"
+                    "def helper(x):\n    return x * 2\n"
+                    "alias = helper\n"
+                    "def second(x, n=len(alias.arg_names)):\n    return x + n",
+                    args=(value,),
+                    output_like=value,
+                )
+            return out
+
+        x = torch.arange(16, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(k(x), x * 2 + 1)
+
+    def test_same_named_jit_dependencies(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                out[tile] = hl.triton_kernel(
+                    difference, args=(value,), output_like=value
+                )
+            return out
+
+        x = torch.arange(-4, 4, device=DEVICE, dtype=torch.float32)
+        torch.testing.assert_close(k(x), x + 4 - x * 5)
+
+    def test_plain_function_and_forward_constant(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                first = hl.triton_kernel(plain_add, args=(value,), output_like=value)
+                out[tile] = hl.triton_kernel(
+                    "LOW: int\n"
+                    "def entry(x, n=LOW+SCALE):\n    return plain_add(x) + n\n"
+                    "LOW, OTHER = (3, 7)\nMETA = (SCALE := 2)\n"
+                    "def plain_add(x):\n    return x * 3",
+                    args=(first,),
+                    output_like=value,
+                )
+            return out
+
+        x = torch.arange(16, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(k(x), (x + 2) * 3 + 5)
+
+    def test_pointer_dtype_globals(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                result = hl.triton_kernel(
+                    pointer_roundtrip, args=(value,), output_like=value
+                )
+                out[tile] = hl.triton_kernel(
+                    constexpr_pointer_roundtrip, args=(result,), output_like=value
+                )
+            return out
+
+        # The pointers are only converted back to integers, never read.
+        x = torch.arange(32, device=DEVICE, dtype=torch.int64)
+        torch.testing.assert_close(k(x), x)
+
+    def test_tuple_and_dtype_defaults(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                out[tile] = hl.triton_kernel(
+                    default_user, args=(x[tile],), output_like=x[tile]
+                )
+            return out
+
+        x = torch.arange(32, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(k(x), 2 * x + 11)
+
+    def test_inline_constexpr_helper(self) -> None:
+        @helion.kernel(autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                value = x[tile]
+                out[tile] = hl.triton_kernel(
+                    "def entry(x):\n    return x + offset(5)\n"
+                    "from triton import constexpr_function as compile_time\n"
+                    "@compile_time\n"
+                    "def offset(value):\n    return len(range(value))",
+                    args=(value,),
+                    output_like=value,
+                )
+            return out
+
+        x = torch.arange(16, device=DEVICE, dtype=torch.int32)
+        torch.testing.assert_close(k(x), x + 5)
+
+    def test_default_cache_identity(self) -> None:
+        @helion.kernel(
+            static_shapes=True, autotune_effort="none", output_origin_lines=False
+        )
+        def k(x: torch.Tensor, source: hl.constexpr) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                out[tile] = hl.triton_kernel(
+                    source, args=(x[tile],), output_like=x[tile]
+                )
+            return out
+
+        x = torch.arange(32, device=DEVICE, dtype=torch.int32)
+        for n in (-1, -2):
+            source = f"def entry(x, n={n}): return x + n"
+            torch.testing.assert_close(k(x, source), x + n)
+        source = (
+            "def entry(x, n=(lambda helper: helper)(1)):\n    return helper(x) + n\n"
+            "def helper(x, m=len(entry.__name__)):\n    return x + m"
+        )
+        torch.testing.assert_close(k(x, source), x + 6)
+        updated = (
+            "(N := 1)\nN += (M := 2)\n"
+            "def entry(x, n=(P := N)): return read(x) + n\n"
+            "def read(x, m=M, p=P): return x + m + p\n"
+            "M = 8\nN = 9\nP = 10"
+        )
+        torch.testing.assert_close(k(x, updated), x + 8)
+        ordered = (
+            "A = [0]\nA[(M := 0)] = 1\nflag = False\n"
+            "@triton.jit(debug=(flag := True))\n"
+            "def entry(x, n=int(flag) + M): return x + n\nM = 3"
+        )
+        torch.testing.assert_close(k(x, ordered), x + 1)
+        repeated = (
+            "def entry(x): return read(x)\n"
+            "def helper(x): return x\n"
+            "first = helper\n"
+            "def helper(x): return x + 1\n"
+            "def read(x, n=len(helper.__name__)): return helper(x) - first(x) + n"
+        )
+        torch.testing.assert_close(k(x, repeated), torch.full_like(x, 7))
+        for op in ("minimum", "maximum"):
+            source = (
+                f"from triton.language import {op} as op\ndef entry(x): return op(x, 0)"
+            )
+            expected = getattr(torch, op)(x, torch.zeros_like(x))
+            torch.testing.assert_close(k(x, source), expected)
+
+    @unittest.skipUnless(
+        supports_torch_compile_template_lowering()
+        and torch_compile_captures_kernel_hop("triton"),
+        "needs Helion template lowering",
+    )
+    def test_inline_under_inductor(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def k(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.shape):
+                out[tile] = hl.triton_kernel(
+                    "from triton.runtime.jit import jit as compile_fn\n"
+                    "@compile_fn\ndef k(x): return x + 1",
+                    args=(x[tile],),
+                    output_like=x[tile],
+                )
+            return out
+
+        x = torch.arange(32, device=DEVICE, dtype=torch.int32)
+        # TileIR lacks the KernelMetadata.shared field required by
+        # Inductor's static launcher. Still run the generated wrapper.
+        with torch._inductor.config.patch(
+            {"use_static_cuda_launcher": False} if use_tileir_tunables() else {}
+        ):
+            actual = torch.compile(lambda x: k(x), fullgraph=True, dynamic=False)(x)
+        torch.testing.assert_close(actual, x + 1)
+
     def test_triton_kernel_simple_add(self) -> None:
         x = torch.randn(128, device=DEVICE, dtype=torch.float32)
         y = torch.randn_like(x)

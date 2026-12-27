@@ -27,9 +27,6 @@ from torch._dynamo.source import GetItemSource
 from torch._dynamo.source import LocalSource
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
-from torch._inductor.codegen.wrapper import (
-    user_defined_triton_kernel_transitive_closure_source_code,
-)
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._subclasses import FakeTensor
 import torch.distributed as dist
@@ -4836,7 +4833,9 @@ class CompileEnvironment:
             from triton import JITFunction
 
             if isinstance(obj, JITFunction):
-                return user_defined_triton_kernel_transitive_closure_source_code(obj)
+                from .triton.inline_triton_ops import jit_source
+
+                return jit_source(obj)
         if is_api_func_itself(obj):
             # An API function is the object the compiler knows: the device
             # graph's nodes name it, and its side effect is registered for

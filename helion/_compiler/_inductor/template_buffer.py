@@ -72,6 +72,7 @@ from .._dynamo.variables import _get_flat_output
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
 from ..ast_extension import unparse
+from ..ast_read_writes import HELION_PRIVATE_GLOBALS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..backend_registry import get_backend
 from ..compile_environment import HELION_STATIC_DIMS_ATTR
@@ -1115,8 +1116,13 @@ class HelionTemplateBuffer(TemplateBuffer):
         }
 
         device_def: ast.FunctionDef | None = None
-        # Rename functions, module-level vars, and all references to them.
-        for node in ast.walk(root):
+        # Inline function factories execute with a private globals dict.
+        # Their own definitions and references do not belong to this scope.
+        for node in itertools.chain.from_iterable(
+            ast.walk(stmt)
+            for stmt in root.body
+            if not getattr(stmt, HELION_PRIVATE_GLOBALS_ATTR, False)
+        ):
             if isinstance(node, ast.FunctionDef):
                 if node.name == host_fn:
                     node.name = str(Placeholder.KERNEL_NAME)

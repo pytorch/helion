@@ -2211,9 +2211,8 @@ def libdevice_import(name: str, alternate: str) -> str:
     """``name``, a libdevice function that the Triton backend imports by name
     (``fast_expf``, ``fast_dividef``), as the device code calls it: imported
     under ``alternate`` when the kernel's host or device function or an
-    ``hl.triton_kernel`` source (whose functions after the first keep their
-    names) takes the name, whose definition would otherwise replace the
-    import, and in a kernel with ``hl.inline_triton`` code, whose locals
+    ``hl.triton_kernel`` source mentions the name, and in a kernel with
+    ``hl.inline_triton`` code, whose locals
     could take it.  The alias is reserved against the inline Triton code's
     names, as ``interpreter_hasattr`` reserves its helper."""
     from .triton.inline_triton_ops import inline_module_names

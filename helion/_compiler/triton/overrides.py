@@ -49,12 +49,8 @@ def _fast_expf_function() -> str:
     if CompileEnvironment.current().backend_name != "triton":
         return libdevice_import("fast_expf", "_helion_libdevice_fast_expf")
     fn = DeviceFunction.current()
-    # ``fast_expf`` is one of the library names that the device namespace
-    # reserves, but an ``hl.triton_kernel`` source's functions after the first
-    # keep their names, and a raw ``hl.inline_triton`` snippet's locals can
-    # take it; another name is reserved against the inline Triton code's
-    # names (a marker under raw snippets), as ``interpreter_hasattr``
-    # reserves its helper.
+    # Keep generated aliases clear of inline sources and raw locals,
+    # including any that a later snippet introduces.
     names = inline_module_names(fn)
     name = "fast_expf"
     if (
