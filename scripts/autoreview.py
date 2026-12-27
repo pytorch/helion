@@ -277,8 +277,9 @@ finding again and say what the explanation gets wrong. For a claimed defect
 author classified as invalid, the explanation holds only if it shows that
 the claim is wrong, that it does not apply here, or that the defect predates
 the change, in code the change leaves alone, and gets a commit of its own
-(AGENTS.md, "Fix What You Find"); for a suggestion, a factually correct
-reason to keep the code as it is holds.
+or, where the note says that the user ruled such fixes out of the task, is
+reported to them (AGENTS.md, "Fix What You Find"); for a suggestion, a
+factually correct reason to keep the code as it is holds.
 A `Deferred:` item names an entry of KNOWN_GAPS.md for a defect that stays in
 the code. It holds only if the defect is on origin/main as it is here (the
 base of the stack, not only the change's parent), the change neither

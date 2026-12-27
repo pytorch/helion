@@ -1,85 +1,92 @@
 ---
 name: cute-hillclimb
-description: Optimize a Helion kernel under HELION_BACKEND=cute through general compiler and autotuner changes. Verify against the fastest baseline, publish successful public kernels with their tuned configs, and check for regressions in earlier kernels.
+description: Optimize a Helion kernel, or a corpus of kernels, under HELION_BACKEND=cute through general compiler and autotuner changes. Verify against the fastest baseline, publish successful public kernels with their tuned configs, and check for regressions in earlier kernels.
 hooks:
   Stop:
     - hooks:
         - type: command
-          command: python3 "$CLAUDE_PROJECT_DIR/.claude/skills/cute-hillclimb/scripts/check_goal.py" --gate
+          # Does nothing when the session's project directory holds no such checker.
+          command: 'f="$CLAUDE_PROJECT_DIR/.claude/skills/cute-hillclimb/scripts/check_goal.py"; [ ! -f "$f" ] || python3 "$f" --gate'
 ---
 
-Your task is to improve the performance of a specific Helion kernel (with `HELION_BACKEND=cute`) until it matches the state of the art. Limit compiler changes to the CuTe backend and autotuner. Keep the Helion language unchanged. Make your changes as general as possible, so optimizations are likely to apply to many different kernels — don't over-specialize to one specific kernel. When you hit a meaningful choice (e.g. A is better for one kernel and B is better for another), add an autotuner knob so we can find the answer automatically. Avoid hardcoding shape- or kernel-specific heuristics. The one place heuristics are OK is autotuner seeds: a seed gives the autotuner a head start without hardcoding the choice. If the CuTe backend's design is a limiting factor, feel free to change the design and refactor.
+Your task is to make a Helion kernel under `HELION_BACKEND=cute` match the state of the art through changes to the CuTe backend and the autotuner. Keep the Helion language unchanged. Make changes general, so that an optimization applies to many kernels. Where the best choice differs between kernels, add an autotuner knob. Hardcode nothing by shape or kernel except autotuner seeds, which give the search a head start without fixing its answer. If the CuTe backend's design is the limit, change the design.
 
-# Goal contract — do not stop early
+# Goal contract
 
-Completion is defined operationally and enforced mechanically:
+- **Done:** every variant's ratio (best baseline's time / Helion time on the same GPU; above 1 Helion is faster) is at least 0.99 and the geomean is at least 1.0. Ratios come from cold full autotunes; an interleaved verify run, where one exists, replaces the autotune's number. A geomean above 1 with variants behind is not done.
+- **Goal file:** Step 1 creates `artifacts/goal.json` with one entry per variant. After every measurement you report, update that variant's `ratio` and `artifact`, the raw result file behind it. Record no ratio without an artifact. The checker in this skill's directory documents the schema and computes the verdict: run `python3 .agents/skills/cute-hillclimb/scripts/check_goal.py` rather than counting by hand, and trust its output over any summary in your context.
+- **Stop gate:** invoking this skill registers a Stop hook that runs the checker when you try to end a turn. The hook runs the checker under the session's project directory, so start the session in this checkout: started in a directory without the skill the hook does nothing (run the checker yourself), and started in another checkout it reads that checkout's goal file. While the goal is unmet, the turn can end in three states of the goal file:
+  - `waiting`, with `waiting_for` and `wake_by`: jobs are running and you armed a wake-up (Working through a long run). `wake_by` is when that wake-up fires at the latest, as an ISO time at most 12 hours ahead; the gate blocks again once it has passed.
+  - `paused`, with the user's instruction to stop quoted in `paused_reason`.
+  - `blocked`, with `question_for_user`: you need the user. That is any stop `AGENTS.md` asks for (a tool you cannot fix, a security alert, a decision that is theirs), and it is the remaining gap once you have evidence about it: a hand edit of the worst failing variant's generated kernel toward the baseline's structure, timed on the same GPU. When the baseline is another backend, first ablate its winning config to find the features that carry its edge and transplant those. A hand edit that reaches parity is the specification of the next compiler change: build it, unless it is large enough that the user should choose (days of work, or a capability no other kernel would use). One that does not reach parity shows what is missing. When you ask, the question gives the measurements and what each remaining variant would cost.
+- Do not lower the goal or present a final report while the checker says a variant fails.
+- **Log:** long runs get compacted. At the start of each iteration re-read the goal file and the log in your plan document; after each iteration add one line (worst variant, idea, result, checker verdict).
 
-- **Definition of done:** for EVERY variant, helion-cute matches or beats the best baseline within a 1% noise margin (the checker's built-in tolerance), AND the geomean speedup is >= 1.0. Both come from cold-full-autotune numbers; where interleaved ABAB verify runs exist, they are the ground truth. "Geomean >= 1 but some variants behind" is NOT done. There is no "close enough", and a persistent gap is never "inherent overhead" — the baseline's own number on the same GPU is a constructive proof the deficit is closable.
-- **Goal file:** in Step 1 you create `artifacts/goal.json` with one entry per variant. After every reported measurement, update that variant's `ratio` (helion throughput / best-baseline throughput, equivalently baseline time / helion time — >1 means helion is faster) and `artifact` (path to the raw result file that backs it). Never record a ratio without an artifact.
-- **Stop gate:** this skill registers a Stop hook — the same machinery the built-in `/goal` command uses — that runs `scripts/check_goal.py --gate` whenever you try to end your turn. While any variant fails, it blocks the stop and lists the failing variants: go back to Step 2 instead of summarizing. Run `python3 .claude/skills/cute-hillclimb/scripts/check_goal.py` yourself at any time to see the current verdict.
-- **Only two legitimate ways to end with the goal unmet:**
-  1. The user explicitly tells you to stop or pause → set `"status": "paused"` in the goal file, quoting their instruction in `"paused_reason"`.
-  2. You have falsification evidence the goal is unreachable within scope → set `"status": "blocked"` and put a concrete question in `"question_for_user"`, together with the evidence. Falsification evidence means: you hand-edited the generated kernel for the worst failing variant to adopt the baseline's exact structure and it still cannot reach parity on the same GPU. When the best baseline is another backend (no CuTe structure to copy literally), first ablate the baseline's own winning config to isolate which features carry its edge, transplant those mechanisms by hand, and include the ablation in the evidence. If the hand-edit DOES reach parity, that is not impossibility evidence — it is the specification of your next compiler pass; keep going.
-  Never silently downgrade the goal, and never present a final report while the checker says a variant fails.
-- **Context-loss protection:** long hillclimbs get compacted. At the start of every optimization iteration re-read `artifacts/goal.json` and the iteration log in your plan doc; after every iteration append one log line (worst variant, idea tried, cold-autotune result, checker verdict). If a summary in your context claims success, trust the checker output, not the summary.
+# Working through a long run
+
+A run over many variants takes days. What costs the most then is not a slow kernel but a stalled run.
+
+- **Decide once.** At the start ask the user what you can foresee, and record the answers under `decisions` in the goal file: the time or GPU budget, whether defects found on the way are fixed in this stack or left out and reported to them with a reproduction (`AGENTS.md`, Fix What You Find), whether you hand back each proven compiler change for submission when it is ready or all as one stack at the end. When the recorded budget is spent, set `paused` and quote that decision.
+- **Keep working.** Do not end a turn while work the user has authorized can run. Put a question in your message with the default you will follow and carry on; what `AGENTS.md` reserves to the user still waits for them. An odds threshold you set for yourself is not a reason to stop, and compiler work this skill puts in scope needs no further approval.
+- **Arm a wake-up before you wait.** A job that hangs never notifies you. When a turn ends with jobs running, start `scripts/gpu_board.py wait --timeout 4h --pid <job>` in the background so that the job's end, a board message or the timeout wakes you, and set the goal status to `waiting`; set it back to `running` when you wake. Report a blocked resource (a GPU that stays busy with no visible process, a tool you cannot fix) to the user when you see it, not when the work that needed it is due.
+- **Budget searches and kernels.** Give every search a time budget (`HELION_AUTOTUNE_BUDGET_SECONDS`; a search ended by its recorded budget counts as a cold full autotune) and look at a long search's phases: one far past its estimate is a defect to investigate. Give each failing kernel a budget as well. When it is spent without a crossing, stop trying variations and make the hand edit of the goal contract: one that reaches parity is built, and otherwise the status is `blocked`.
+- **Many variants.** Group them by the kernel that decides them (shapes often share one), take a timeline of each failing group's region on the GPU, and work on the largest measured gap. Reuse the harnesses in `benchmarks/cute/`; `better_benchmark/` has a campaign runner across GPUs, an interleaved bench with pinned configs and a port checker. (Its runner starts every search without the `HELION_*` settings of your shell, a search budget included; its own job timeout kills a search and loses the picks.) A driver script written for one job is where measurement mistakes come from.
 
 # General notes
 
 ## Subagents
 
-Use subagents for self-contained side tasks — babysitting a long autotune, sweeping shapes across GPUs, comparing generated code against the baseline, running a test suite — and have them report conclusions, not raw logs. Keep the optimization loop itself (idea selection, measurements you will report, goal-file updates) in the main session.
+Use subagents for self-contained side tasks (babysitting a long autotune, sweeping shapes across GPUs, comparing generated code against the baseline, running a test suite) and have them report conclusions, not raw logs. Keep the optimization loop itself (idea selection, measurements you will report, goal-file updates) in the main session, and keep it moving while helpers run: prepare the next GPU job while this one runs. An independent check is worth its cost before GPU time, a compiler commit or a number you report; a git step or a reworded message needs none.
 
 ## Scratch artifacts
 
-Pick a run name at the start (e.g. `softmax-2026-08-30`) and write ALL non-committed outputs — raw benchmark output (JSON), winning autotuner configs, probe logs — under `artifacts/<run-name>/` in the repo root; the goal file sits at the fixed path `artifacts/goal.json`. The `artifacts/` directory is gitignored; never delete or overwrite the raw files backing reported numbers.
+Pick a run name at the start (e.g. `softmax-2026-08-30`) and write all uncommitted outputs (raw benchmark JSON, winning configs, probe logs) under `artifacts/<run-name>/` in the repo root; the goal file sits at `artifacts/goal.json`. `artifacts/` is gitignored. Never delete or overwrite the raw files behind reported numbers.
 
 ## Shared machine
 
-Follow the GPU Usage rules in `AGENTS.md`: take GPUs through `scripts/gpu_board.py` (`pick` for a session, `run -- <command>` around one autotune or benchmark), and stick to the same GPU for the same benchmark+shape. Good ways to parallelize: `scripts/run_tests.py --backend triton,cute -n 2` runs both backends' lanes on two GPUs, shard different shapes or kernels across GPUs, or use a spare GPU to try out ideas or re-run autotuning to check robustness (autotuning is randomized).
+Follow GPU Usage in `AGENTS.md`. Compare a variant's Helion and baseline times on one GPU in one window. A variant may move to another idle GPU of the same model when its baseline is measured again there and a known config reads the same on both. Spare GPUs are for trying ideas, for other shapes, and for repeating a search to check that its result is robust (autotuning is randomized).
 
 ## Measurement pitfalls
 
-Each of these has produced a convincing-but-fake regression on this hardware; guard against all of them:
+Each of these has produced a convincing but fake result:
 
-- **Use the same timer for every backend.** Time all implementations with the same CUDA-event-based `do_bench`. A wall-clock timer charges per-launch host overhead to the kernel (~0.2 ms/launch for CuTe), which fabricates a deficit of roughly 0.5% on a tens-of-ms kernel while every other backend is event-timed.
-- **Control thermal state.** Under a power cap the GPU heat-soaks during long runs (roughly 1% slowdown per minute until it plateaus, on a B200 at 750 W), so a multi-hour autotune followed immediately by measurement makes the "after" number look worse than it is. Let the GPU idle back to near its process-startup temperature before any measurement you intend to compare or report, and interleave A/B runs (ABAB) rather than running all of A then all of B, so drift hits both sides equally.
-- **One config per process.** `kernel.bind(args)` memoizes by args: binding the same kernel+args twice returns the same object, so a second `set_config` clobbers the first and an in-process A/B silently measures one config twice. Compare configs in separate processes.
-- **Background runs re-read the working tree.** Benchmark and autotune subprocesses import the repo at spawn time, so editing compiler sources or running `git checkout`/`stash` while a background run is live corrupts or crashes it. Freeze the tree for the duration; do bisections and side experiments in a separate `git worktree`.
-- **Small-shape readings can be bimodal.** Kernels in the tens-of-µs range can flip between two stable do_bench readings (up to ~2× apart) across processes, even when profilers show identical kernels. Anchor every probe batch with a re-run of a known-good config and discard the batch if the anchor moved; never act on a single reading.
+- **Different timers.** Time every implementation with the same CUDA-event `do_bench`. A wall-clock timer charges per-launch host overhead (about 0.2 ms per CuTe launch) to the kernel.
+- **Thermal drift.** Under a power cap a GPU slows while it heat-soaks (about 1% per minute on a B200 at 750 W), so a measurement right after a long autotune reads low. Let the GPU cool to near its startup temperature before any measurement you compare or report, and interleave the implementations (ABAB) so drift hits both.
+- **Two configs in one process.** `kernel.bind(args)` memoizes by args, so a second `set_config` replaces the first and an in-process A/B times one config twice. Compare configs in separate processes.
+- **An edited tree under a running job.** Benchmark and autotune subprocesses import the repo when they start. Leave the tree alone while one runs; experiment in a separate `git worktree`.
+- **Short kernels.** Kernels of tens of microseconds can flip between two stable readings across processes (up to 2x apart), and the timer moves in steps. Where one step is more than 1% of the region, a margin of less than a step decides nothing. Anchor each batch with a known config and discard the batch if the anchor moved. Never act on a single reading, and before counting a result near the bar, see it in three separate processes.
+- **Work pushed out of the timed window.** A cache hint can defer work (an evict-last store leaves its write-back for later). Check such a gain with back-to-back calls or with the consumer in the timed region.
+- **A result without its compiler.** Record the compiler commit, the CUDA toolkit and the GPU with every counted result, and judge "same kernel" by the generated code, not by the config text. After a rebase or a compiler change, compare the generated code of counted kernels at their saved configs and time again only what changed.
 
 ## Check previously tuned kernels
 
-Before handing off a stack that changes the compiler, runtime or autotuner, run `python scripts/pretuned_codegen.py compare` once on the finished stack for each target with records. The default is B200. Use `--hardware gb300` for GB300. During development, use `--kernels softmax,scale_mm_cute` to investigate specific kernels. This is a local CPU check. It adds no per-PR benchmark.
+When a commit changes the compiler (the CuTe backend included), the runtime or the autotuner, run `python scripts/pretuned_codegen.py compare` for each hardware with records: B200 by default, then `--hardware gb300` (CPU only; `--kernels a,b` narrows it while developing). Run it before the commit's first review and once more on the finished stack. It compares recorded launches against the merge base with `origin/main` at fixed configs: generated source, imported helpers and compiler dependencies. It says nothing about numerical correctness, speed or what a fresh search selects.
 
-The script compares recorded launches against the merge base with `origin/main`. It uses fixed configs and compares generated source, imported helpers and compiler dependencies. It cannot establish numerical correctness, runtime speed or what a fresh search selects.
+- `IDENTICAL`: the comparable launches matched. Read the coverage notes for stale or missing records and launches the CPU could not reproduce.
+- `DIFFERENT`: inspect the diffs and time the affected kernels on their hardware. Claim one idle GPU for both worktrees, alternate base and candidate, and run `env -u HELION_BACKEND python pretuned_kernels/run.py --kernels <names> --output <unique-path>` in each, with the outputs under `artifacts/<run-name>/`. Check the outputs for skipped kernels, errors and missing baselines. Fix confirmed regressions before handoff. If the hardware is unavailable, name the unmeasured kernels and the missing coverage in the PR.
+- `INCOMPLETE`: investigate the failed comparisons and rerun; report what remains.
 
-- `IDENTICAL` means the comparable launches matched. Read the coverage notes for stale or missing records, unsupported devices and launches the CPU could not reproduce. A new kernel has no before measurement in the base.
-- On `DIFFERENT`, inspect the diffs and changed modules. Retime affected kernels on their hardware. If the hardware is unavailable, name the unmeasured kernels and the missing coverage in the PR.
-- On `INCOMPLETE`, investigate the failed comparisons and rerun. Report any remaining gaps explicitly.
+The comparison holds configs fixed, so for a change to the search also verify the affected selections with fresh full searches, whatever the verdict.
 
-For timings, claim one idle GPU through the board for both worktrees. Alternate the base and candidate on that GPU. In each checkout run `env -u HELION_BACKEND python pretuned_kernels/run.py --kernels <names> --output <unique-path>` with a separate output under `artifacts/<run-name>/` for every run. Check for skipped kernels, errors and missing baselines. Fix confirmed regressions before handoff. For search changes, also verify the affected selection with fresh full searches.
+## Compiler work and commits
 
-## Commit your work as you go
-
-Group work into logical, complete chunks where everything is working, and commit each chunk (`AGENTS.md`, Commits and the Stack). Use the verify skill to test and review each chunk before committing it.
+Build a compiler change once a hand edit of the generated code has reached the bar on the GPU: a design that was not measured is a guess, and a few minutes of timing decide more than a day of design. Before building for a hazard read from documentation, test the hazard on the device. Commit logical, working chunks as you go (`AGENTS.md`, Commits and the Stack) and use the verify skill on each; for CuTe changes that includes the GPU lane before review, because the CPU lane skips GPU-only tests and the reviewers run none.
 
 # Hillclimbing task
 
 ## Step 1: Establish a target kernel and baseline
 
-Decide what to optimize and get a good baseline. The prompt should say what the target kernel is; if not, ask the user. Pick a small number of variants of that kernel to test and optimize (use 8 if not otherwise specified). Variants can be different input shapes or minor variations of the kernel.
+The prompt should name the target; if not, ask. Pick the variants to optimize (8 if nothing else is said): input shapes or minor variations of the kernel. Choose realistic, memory- or compute-bound shapes with some variety, from existing benchmarks or the baselines' own benchmark setups. Shapes that are too small are overhead-bound and say little.
 
-Find or write a Helion implementation of the target kernel. There may already be one in `examples/` or `benchmarks/cute/` — reuse it where possible. Verify the kernel is correct under both `HELION_BACKEND=triton` and `HELION_BACKEND=cute`; fix bugs if necessary.
+Find or write the Helion kernel (`examples/` and `benchmarks/cute/` may have it) and check that it is correct under both `HELION_BACKEND=triton` and `HELION_BACKEND=cute`.
 
-Next, find a good baseline to compare performance against. We will optimize the Helion version, but to know whether it is good we need a fair baseline. There may already be one in `benchmarks/` or `examples/`. At minimum you should have a PyTorch baseline and a CuTe baseline; more is fine too. A baseline written in CuTe is extremely useful because you can compare Helion's generated CuTe code against it for optimization ideas. A good source of CuTe kernels is Quack (`./quack` or https://github.com/Dao-AILab/quack.git); if you don't find one there, you may need to search the web or write one yourself. Spend a little time optimizing the baseline to make sure we are comparing against something solid.
+Find fair baselines: at least PyTorch and a kernel written in CuTe. The CuTe baseline matters most, because you can read Helion's generated code against it. Quack (https://github.com/Dao-AILab/quack) is a good source; otherwise search or write one, and spend a little time making sure it is solid.
 
-Next, select the variants or shapes to test on. Pick realistic shapes — you may need to do some research here. Existing benchmarks, or the shapes used in our baselines' own benchmarking setups, are good sources. Don't pick shapes that are too small: they will be overhead-bound (mainly waiting for kernel launches), and you are looking for memory- or compute-bound shapes. Some variety is good, since you want your optimizations to generalize.
+Put the benchmark in `benchmarks/cute/`, reusing what is there. Report TFLOPS or GB/s, whichever bounds the kernel. Make it possible from the start to pin each implementation's config independently: the verify runs of Step 3 alternate implementations at their own winners.
 
-You can create a benchmark harness in `benchmarks/cute/`; reuse code where possible. Report performance in TFLOPS or GB/s, depending on whether we expect the kernel to be compute- or memory-bound. Build in a way to pin each implementation's config independently from the start — the interleaved ABAB verify runs in Step 3 alternate implementations with their own autotune winners.
+Create the goal file before the first search, with every variant listed and no ratio yet, so that the gate and the `waiting` state cover that search too. A goal file already at `artifacts/goal.json` is another run's. Move it into that run's directory only when the run left it behind: its status is `running`, no job of it is alive and nothing was written to its run directory lately. A `waiting`, `paused` or `blocked` file belongs to a run that is not over: ask, and so too when you cannot tell. While that run goes on, work in a worktree of your own with the session started there, since a checkout has one goal file.
 
-Measure and record the starting performance. At the end you will need to report the original numbers, so measure and save them now: write the raw benchmark output (JSON) and the winning autotuner configs under `artifacts/<run-name>/`. Record every implementation's winning config, baselines included — you will need the baseline's config later for ablations and ABAB verify runs. These artifacts back the "before" column of the final report — do not lose them. Allow a full autotuning run from a cold start — fresh random seed, autotune cache bypassed — which might take an hour or more; never cut autotuning short or reuse a warm cache for any number reported to the user. These runs re-read the working tree, so let them finish before making Step 2 source changes (or explore in a separate `git worktree` meanwhile).
-
-Now create the goal file (see the goal contract above); if `artifacts/goal.json` already exists from a previous run, archive it into that run's directory first. Write `artifacts/goal.json` with one entry per variant, and fill in the starting ratios and artifact paths from the run you just did. The Stop gate is active from this point on. Schema documented in `scripts/check_goal.py`; minimal example:
+Then measure the starting performance from a cold full autotune (fresh random seed, autotune cache bypassed; never a warm cache for a reported number) and save the raw output and every implementation's winning config, baselines included, under `artifacts/<run-name>/`. They are the "before" column of the final report and the input of later ablations. The search reads the working tree, so let it finish before changing sources, or work in a worktree. Fill in the starting ratios and their artifacts:
 
 ```json
 {
@@ -93,56 +100,42 @@ Now create the goal file (see the goal contract above); if `artifacts/goal.json`
 }
 ```
 
-If needed, make a commit to save your progress before moving on to the next step.
+## Step 2: Optimize the worst variant
 
-## Step 2: Optimize the performance of one shape+variant
+Take the variant with the largest gap to its best baseline. A quick way to find ideas is to edit Helion's generated code by hand and time it, reading it against the handwritten CuTe baseline; this needs no compiler pass. Then implement what wins as generally as you can, with knobs for the choices. If the autotuner does not find the best config, improve its seeding.
 
-Pick the shape/variant with the largest performance gap to the best baseline, and optimize it until we are beating that baseline. You will need to come up with optimization ideas. One good way is to experiment with manual modifications to Helion's output code, especially comparing it against the handwritten CuTe baseline — this lets you iterate on ideas quickly without first implementing a general compiler pass. Then implement the winning ideas as generally as possible, adding autotuner knobs to expose choices where needed. If the autotuner is unable to find the best configuration, you may need to improve the autotuner seeding algorithm.
+Keep a ranked list of ideas in your plan document. Running out of knob- and seed-level ideas is not the end: compare the generated kernel with the baseline down to the instructions, transplant the baseline's structure by hand, and turn what reaches parity into a compiler pass or a redesigned lowering.
 
-Maintain a ranked idea backlog in your plan doc. Exhausting the backlog at the knob/seed level is not a stopping condition — escalate to structural changes: diff the generated kernel against the handwritten baseline down to the instruction level, transplant the baseline's structure into the generated code by hand, and turn whatever reaches parity into a general compiler pass or a redesigned lowering.
+An optimization counts once a cold full autotune finds it. A config that wins only when hand-picked is a hardcoded heuristic: fix the search space or the seeds until the search finds it.
 
-An optimization only counts once a *cold* full autotune finds it: run a fresh full-effort search (new random seed, autotune cache bypassed) and confirm it lands on the improvement. A config that only wins when hand-picked is a hardcoded heuristic in disguise — fix the search space or the seeding until the autotuner finds it on its own.
+## Step 3: Check, then loop or finish
 
-If needed, make a commit to save your progress before moving on to the next step.
+Update `artifacts/goal.json` from the newest cold-autotune numbers and run the checker. The bar of 0.99 is a 1% noise margin, about the run-to-run spread on a power-capped B200; on other hardware measure the spread and the timer's step and say in the report how they compare. Settle a variant within about 2% of the bar with an interleaved verify run on one GPU and record that ratio.
 
-## Step 3: Completion check, or loop again
-
-Refresh `artifacts/goal.json` from your newest cold-full-autotune numbers, then run the checker and believe it:
-
-```
-python3 .claude/skills/cute-hillclimb/scripts/check_goal.py
-```
-
-It applies the goal contract mechanically: every variant's ratio must be >= 0.99 (a fixed 1% noise margin, about the run-to-run spread on a power-capped B200) with an artifact on disk behind it, and the geomean must meet the minimum. When a variant sits within about twice the noise margin of the bar, settle it with an interleaved ABAB verify run (alternate helion and baseline on the same GPU) and record THAT ratio — one-sided thermal drift of ~1% is enough to flip a verdict in either direction.
-
-GOAL MET is a floor, not a ceiling: once the checker passes, go above and beyond — spend some time pushing the speedups higher still (remaining backlog ideas, structural tricks the baseline has that you haven't adopted), and move on to Step 4 only after all good performance leads are explored. Otherwise go back to Step 2 and attack the worst failing variant. A gap that persists on a subset of variants (often the largest shapes, which should be the easiest to saturate) means the backend is missing a capability the baseline has; the fix is usually structural, not another knob sweep. Keep looping until the checker passes (the goal contract lists the only legitimate exits).
+If the checker fails, go back to Step 2 with the lowest ratio. A gap that stays on some variants usually means the backend lacks a capability the baseline has, and another knob sweep will not close it. When the checker passes, spend a bounded effort on the leads still open, then go on.
 
 ## Step 4: Publish each successful kernel
 
-After the goal check passes, add **every successfully tuned public kernel** to `pretuned_kernels/` as part of the hillclimb. Extend the existing entry for that kernel and backend when possible. Keep private code, data, exploratory configs and held-out evaluation cases out of the submission.
+Add every successfully tuned public kernel to `pretuned_kernels/`, extending the kernel's existing entry where there is one. Keep private code, data, exploratory configs and held-out cases out.
 
-1. Follow `pretuned_kernels/README.md`. Keep a single kernel definition. For an existing example, reuse the wrapper in `pretuned_kernels/_example_kernel.py` as in `rms_norm_bwd_cute`. For a standalone kernel, define it beside its heuristic with `@helion.aot_kernel(backend="cute", ...)`. Preserve the settings used for tuning.
-2. Check in the winning configs from the verified cold searches for the measured hardware and shapes. Guard their inputs and preserve the fallback for other shapes. Add a correctness test that exercises the saved config.
-3. Provide a `main()` that measures the tuned shapes against the named baselines. Register the entry once in `KERNELS` in `pretuned_kernels/run.py` and update the README. The nightly and manual benchmark workflows use this list on supported runners. Ordinary PR tests cover correctness separately.
-4. Run the registered benchmark on the target GPU through the board, with `HELION_BACKEND` unset. Check that it uses the saved configs and reproduces the final performance within noise. Save the JSON under `artifacts/<run-name>/`. Record or refresh launch data on that device as described in the README. Inspect the record for skipped launches and private data before committing it. If the device lacks a CPU model, report the gap.
+1. Follow `pretuned_kernels/README.md`. Keep a single kernel definition: for an existing example reuse the wrapper in `pretuned_kernels/_example_kernel.py` as `rms_norm_bwd_cute` does; define a standalone kernel beside its heuristic with `@helion.aot_kernel(backend="cute", ...)`. Preserve the settings used for tuning.
+2. Check in the winning configs of the verified cold searches for the measured hardware and shapes. Guard their inputs, keep the fallback for other shapes, and add a correctness test that exercises a saved config.
+3. Provide a `main()` that times the tuned shapes against the named baselines, register the entry once in `KERNELS` in `pretuned_kernels/run.py`, and update the README.
+4. Run the registered benchmark on the target GPU through the board with `HELION_BACKEND` unset. Check that it uses the saved configs and reproduces the final numbers within noise; save the JSON under `artifacts/<run-name>/`. Record launch data on that device as the README describes and inspect the record for skipped launches and private data. If the device has no CPU model, report the gap.
 
-Commit the entry with its tests above any compiler changes it needs. Include the kernel name, shapes, device, baselines and measured speedup in the PR description.
+Commit the entry with its tests above the compiler changes it needs, and name the kernel, shapes, device, baselines and measured speedup in the message.
 
 ## Step 5: Clean up git history
 
-You should now have a git history (relative to `origin/main`) of all the optimization work. Rewrite this history into clear logical chunks with good commit messages:
+Rewrite the history above `origin/main` into reviewable commits (stack-history skill; `AGENTS.md` has the rules for messages, review and submission):
 
-- Put shared benchmark harnesses and baselines before the optimizations that use them. Put each published pretuned entry, including its benchmark, verified configs and launch records, after the changes it needs.
-- Keep raw search logs, exploratory configs, timing files, plans and the goal file under `artifacts/`. Preserve the final checker output there.
-- Group the remaining work into logical pieces that are easy to review. Avoid numerous small commits, but use your best judgment.
-- Prefix CuTe backend commits with `[cutedsl]`.
-- Each commit message is a pull request description. Near its top it says which kernels the commit makes faster and by how much: before and after against the baseline, with the shapes and the GPU, or that the commit changes no performance on its own.
-- Summarize the stack comparison in a `Regression check:` paragraph on the relevant PR. Include the base revision, verdict, coverage gaps and timings for changed kernels. Distinguish stack-wide measurements from the effect of an individual commit.
-
-Use the stack-history skill for rewriting and the verify skill to test and review the changes. Keep the repository's rules for submission and landing.
+- Shared harnesses and baselines come before the optimizations that use them; each published entry comes after the changes it needs.
+- Raw logs, exploratory configs and plans stay under `artifacts/`, with the final checker output.
+- Near its top each message says which kernels the commit makes faster and by how much (before and after against the baseline, shapes, GPU), or that it changes no performance by itself.
+- A `Regression check:` paragraph on the relevant PR gives the base revision, the verdict, coverage gaps and timings of changed kernels. Keep stack-wide measurements apart from the effect of one commit.
 
 ## Step 6: Final report
 
-Prepare a final report for the user. Write it only once `check_goal.py` prints GOAL MET (or the user has explicitly accepted a paused/blocked outcome), and include the checker output in the report. It should include a table listing the performance of each variant and each baseline, with Helion+CuTe numbers from both before this hillclimbing process and after, ending with a summary row: geomean for speedup/ratio columns, arithmetic mean for absolute-value columns (GB/s, TFLOPS). Every number in the table must be traceable to a raw artifact under `artifacts/<run-name>/` (name the backing file for each row) — the "before" column comes from the Step 1 artifacts. Label the numbers with version numbers and the GPU model and power cap.
+Write it once the checker prints GOAL MET or the user has accepted a paused or blocked outcome, and include the checker's output. Give a table of every variant against every baseline, with Helion CuTe before and after, and a summary row (geomean for ratios, arithmetic mean for GB/s or TFLOPS). Name the raw artifact behind each row, the versions, the GPU model and its power cap. Then summarize the changes, the entries added to `pretuned_kernels/`, the regression check, and risks for other kernels or backends.
 
-Summarize the changes. Name the entries added or updated in `pretuned_kernels/`, summarize the regression check and flag any risks for other kernels or backends.
+When the run is over (the report is written, or the user dropped the run), move `artifacts/goal.json` into `artifacts/<run-name>/` beside the checker's last output. A goal file left in place gates every later session that uses this skill in the checkout.

@@ -6,9 +6,9 @@ description: Recipes for rewriting the local commit stack above origin/main with
 # Rewriting the stack
 
 `AGENTS.md` (Commits and the Stack) says when to rewrite: freely before the
-stack is submitted; afterwards only by amending into the commit of the pull
-request a change belongs to, keeping each commit's `stack-info:` trailer as
-its last line and never squashing or reordering pull requests.
+stack is submitted; afterwards only by amending each change into its pull
+request's commit or dropping a commit you mean to drop, keeping each
+`stack-info:` trailer last and never squashing or reordering pull requests.
 
 Before any rewrite:
 
@@ -101,8 +101,8 @@ GIT_SEQUENCE_EDITOR="cp $todo" git rebase -i <base>
 Then reword the survivor if its message should mention the folded work. Use
 `fixup` rather than `squash`: `squash` opens an editor for the combined
 message. Both recipes keep the older commit's review line. Drop it when the
-newer commit had none (unless that commit only holds fixes for the older
-one's own review) or when the two lines name no reviewer in common, and
+newer commit had none (unless that commit only holds small, mechanical fixes
+for the older one's own review) or when the two lines name no reviewer in common, and
 otherwise trim it to the reviewers both lines name. Both recipes also drop
 the newer commit's message: copy its `Review notes:` items into the
 survivor's paragraph, or the next review raises those findings again.
@@ -160,17 +160,20 @@ git log --oneline HEAD..origin/main -- $(git diff --name-only <base> HEAD)   # u
 git rebase origin/main
 ```
 
-Read each listed upstream commit: if it does the same thing as one of yours,
-drop or shrink yours and say so in its message. On a conflict, keep both
-main's change and the commit's intent, `git add` the files, and `GIT_EDITOR=true
-git rebase --continue`; never `--skip` a commit of yours (git drops commits
-whose pull request already merged by itself). Afterwards:
+Read each listed upstream commit. Drop a commit of yours that one duplicates
+or whose pull request is `MERGED` (`git rebase --skip` when the rebase stops
+on it) once nothing of it is missing from `origin/main`: a change amended
+after its last submit did not land, and goes into a new commit. Name what you
+dropped in your reply; a commit you shrink says so in its message. On
+a conflict in a commit you keep, keep both main's change and its intent, `git
+add` the files and `GIT_EDITOR=true git rebase --continue`: `--skip` is for a
+commit you mean to drop, never a way past a conflict. Afterwards:
 
 ```
 git range-diff <base>..<rollback sha> origin/main..HEAD
 ```
 
-shows what the rebase changed per commit. Rerun the lanes for files the
+shows what the rebase changed or dropped. Rerun the lanes for files the
 upstream commits also touched. A commit whose own lines the rebase left as
 they were keeps its review line, and one that it changed needs a new review:
 AGENTS.md (Recording the review) gives the `git patch-id` check that decides
@@ -183,8 +186,8 @@ which.
 - `git diff <rollback sha> HEAD`: empty when you only reorganized history;
   otherwise exactly the content you meant to change.
 - Every `stack-info:` line you recorded before the rewrite is still there, on
-  the commit with the same title, and still last. Check it every time, not
-  only when you believe the stack is submitted:
+  the commit with the same title, and still last, unless you dropped that
+  commit. Check it every time, submitted or not:
 
   Repeat the raw-message inventory above and compare its `stack-info:` lines
   with the ones recorded before the rewrite.

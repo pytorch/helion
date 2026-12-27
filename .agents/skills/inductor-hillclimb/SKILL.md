@@ -5,14 +5,15 @@ hooks:
   Stop:
     - hooks:
         - type: command
-          command: python3 "$CLAUDE_PROJECT_DIR/.claude/skills/inductor-hillclimb/scripts/check_goal.py" --gate
+          # Does nothing when the session's project directory holds no such checker.
+          command: 'f="$CLAUDE_PROJECT_DIR/.claude/skills/inductor-hillclimb/scripts/check_goal.py"; [ ! -f "$f" ] || python3 "$f" --gate'
 ---
 
 Your task is to make helion.inductor — `torch.compile` with `cuda_backend="helion"`, code in `helion/inductor/` — generate the fastest possible code for a given model or FX graph. Ask for the graphs and the GPU if the prompt leaves them out; the baseline, the Helion backend (`helion.backend`) and the shapes have the defaults below.
 
 **The goal:** first beat the prompt's baseline on every target, by default the best code stock Inductor generates (at least `max_autotune=True` with `coordinate_descent_tuning=True`). Then match or beat the best known implementation of the same computation: Helion kernels you write by hand for the graph, a better-benchmark port, or the fastest library code for the pattern.
 
-**The method:** write (or find) the Helion program that reaches the target, then change the backend so it generates that program. `pretuned_kernels/`, `examples/`, `benchmarks/` and better-benchmark's `kernels/` hold fast Helion kernels to start from. Where the generated Helion code is already what you would write and still loses, the Helion compiler is the limit: optimize it with the cute-hillclimb skill on CuTe, or change the Triton backend or the autotuner on Triton, under the same rules. Inside this run, use cute-hillclimb's optimize-and-measure loop only: write no `artifacts/goal.json` (its Stop gate would then block this run's stops; archive one left over), and skip its history cleanup and report.
+**The method:** write (or find) the Helion program that reaches the target, then change the backend so it generates that program. `pretuned_kernels/`, `examples/`, `benchmarks/` and better-benchmark's `kernels/` hold fast Helion kernels to start from. Where the generated Helion code is already what you would write and still loses, the Helion compiler is the limit: optimize it with the cute-hillclimb skill on CuTe, or change the Triton backend or the autotuner on Triton, under the same rules. Inside this run, use cute-hillclimb's optimize-and-measure loop only: write no `artifacts/goal.json` (its Stop gate would then block this run's stops; cute-hillclimb's Step 1 says what to do with one that is there), and skip its history cleanup and report.
 
 # Rules for every change
 
@@ -61,8 +62,8 @@ Each commit message gets a `Generality:` paragraph saying which of these the cha
   - `artifact` = the raw result file under `inductor_artifacts/` that backs the ratio.
   - The schema is in `<skill>/scripts/check_goal.py`.
 - **Done** means every target's ratio is at least 0.99 (1.0 within the 1% noise margin), from cold compiles at full autotune effort; interleaved ABAB runs are the ground truth where they exist. The targets start against the baseline. When they all pass, rewrite every graph target's ratio against the best known implementation (the corpus target keeps its before / after ratio), unless the prompt limits the run to the baseline: the gate then blocks again until those pass too.
-- **Stop gate:** a Stop hook runs `<skill>/scripts/check_goal.py --gate` whenever you try to end your turn. While a target fails, it blocks the stop: go back to Step 2 instead of summarizing. Run `python3 .claude/skills/inductor-hillclimb/scripts/check_goal.py` yourself to see the verdict.
-- **The only ways to end with the goal unmet:** the user tells you to stop (`"status": "paused"`, their words in `"paused_reason"`), or you have evidence the goal is unreachable within scope (`"status": "blocked"`, the question and the evidence in `"question_for_user"`). There are two kinds of evidence:
+- **Stop gate:** a Stop hook runs `<skill>/scripts/check_goal.py --gate` whenever you try to end your turn. It runs the checker under the session's project directory, so start the session in this checkout: started in a directory without the skill the hook does nothing (run the checker yourself), and started in another checkout it reads that checkout's goal file. While a target fails, it blocks the stop: go back to Step 2 instead of summarizing. Run `python3 .claude/skills/inductor-hillclimb/scripts/check_goal.py` yourself to see the verdict.
+- **The only ways to end with the goal unmet:** jobs are running and you armed a wake-up such as `scripts/gpu_board.py wait` in the background (`"status": "waiting"`, with `"waiting_for"` and a `"wake_by"` ISO time at most 12 hours ahead, after which the gate blocks again), the user tells you to stop (`"status": "paused"`, their words in `"paused_reason"`), or you have evidence the goal is unreachable within scope (`"status": "blocked"`, the question and the evidence in `"question_for_user"`). There are two kinds of evidence:
   - The hand-written Helion version of the worst target loses to what the target is measured against (the baseline, then the best known implementation) after a full autotune, and you could not close the gap in the Helion compiler.
   - The change needs a hook PyTorch does not have.
 
@@ -134,7 +135,7 @@ New code goes where its stage lives: `fx_passes/` (one module per pattern family
 1. **Targets:** each graph × input shape from the prompt, reproduced standalone (an FX graph module plus inputs; better-benchmark repros, Dynamo graph dumps and the minifier all work). Pick 4-8 realistic shapes if the prompt does not say. Record the backend in the goal file's `"backend"` and keep it for every number.
 2. **Baselines:** eager, stock Inductor at its defaults, and its best configuration (`max_autotune` with `coordinate_descent_tuning`, plus the configurations that can win for the pattern). Also measure the best known implementation: a better-benchmark port when one exists, else a hand-written Helion version or composed library kernels (FlashAttention, FlashInfer, CUTLASS, Quack, Liger and the like; run them on your GPU and shapes). Record each one's version, config and source.
 3. **Regression corpus:** graphs that run through the same backend code without being targets, at least the better-benchmark selection. Save their output code (the module Inductor writes: the Helion kernels and the wrapper that calls them) and cold times under `inductor_artifacts/<run-name>/before/`.
-4. **Measure** helion.inductor cold at full effort on every target, then create the goal file. Archive one left by an earlier run into that run's directory first.
+4. **Measure** helion.inductor cold at full effort on every target, then create the goal file. A goal file already there is another run's. Move it into that run's directory only when the run left it behind: its status is `running`, no job of it is alive and nothing was written to its directory lately. A `waiting`, `paused` or `blocked` file belongs to a run that is not over: ask, and so too when you cannot tell. While that run goes on, work in a worktree of your own with the session started there, since a checkout has one goal file.
 
 ## Step 2: Optimize the worst target
 
@@ -157,7 +158,7 @@ Keep a ranked idea backlog in your plan doc. Running out of knob and seed ideas 
 Rewrite the history into reviewable pull requests (the stack-history skill has the recipes):
 - One per compiler stage or concern, about 400-800 lines of code each. Prefix helion.inductor commits with `[inductor]`; compiler, backend and autotuner commits use their own areas.
 - Benchmark and harness code goes first. Files generated from the stack's own code, such as pinned helion.inductor output code, go after the commits that generate them, with harness code that needs them.
-- Planning files go in a final `[noland]` commit. Raw results, reference kernels and the goal file stay uncommitted under `inductor_artifacts/`.
+- Planning files go in a final `[noland]` commit. Raw results and reference kernels stay uncommitted under `inductor_artifacts/`. When the run is over, the goal file moves into the run's directory with the last checker output: left in place it gates every later session.
 - A Helion bug unrelated to the stack gets its own commit at the bottom of the stack (AGENTS.md, Fix What You Find).
 - A submitted stack keeps its pull requests (AGENTS.md). If the user has you squash one anyway, list the pull requests left orphaned for them to close.
 

@@ -72,7 +72,8 @@ adjacent `autoreview passed:` record can make it omit an existing PR trailer. Fo
 gh pr view <number> --repo pytorch/helion --json title,state,headRefOid,mergeable
 ```
 
-- `MERGED` or `CLOSED`, or no stack-info (never submitted): leave the commit alone.
+- `MERGED` (step 3 drops it once nothing of it is missing from `main`),
+  `CLOSED`, or no stack-info: fix nothing in it.
 - `headRefOid` differs from the local sha: the commit changed after the last
   submit, so its CI results are stale; reproduce locally instead of trusting
   them. Check this now, before the shas change.
@@ -131,7 +132,7 @@ submitting and stop, so the user can submit it.
 If replaying the next commit conflicts with a fix you just amended, resolve the
 conflict keeping both intents, `git add` the files, and `GIT_EDITOR=true git
 rebase --continue`; the rebase then stops at that commit's `break` as usual.
-Never `git rebase --skip` here: it drops a pull request's commit.
+`--skip` is no way past this conflict: it drops that commit.
 
 ## 3. Rebase onto origin/main only when needed
 
@@ -139,8 +140,11 @@ Every rebase re-runs CI for the whole stack, so rebase when GitHub reports a
 conflict (`mergeable` is `CONFLICTING`), when a lower pull request merged, or
 when `main` carries a fix a failing job needs; otherwise leave the base alone.
 The stack-history skill has the recipe and the checks (every unmerged pull
-request once, in order, trailer intact; the only commits you may `--skip` are
-ones whose pull request is `MERGED`).
+request you keep once, in order, trailer intact). `--skip` a commit you mean
+to drop, such as one whose pull request is `MERGED`: first compare it with
+what landed, and carry a change amended after the last submit into a new
+commit. An open pull request whose commit you drop is left for the user to
+close.
 
 `main` can also move into conflict with the stack between two submits, and
 that has to be caught before the next one: `stack-pr submit` points every pull
@@ -211,7 +215,8 @@ request.
 - Per pull request (number and title): CI failures fixed, review comments
   addressed, infrastructure jobs rerun, and anything still open and why.
 - Stale-CI warnings from step 1, rebases and how each conflict was resolved,
-  commits dropped as merged, `main` fixes folded into the bottom pull request,
-  and any new commit waiting for the user to submit.
+  commits dropped and why, open pull requests left to close, `main` fixes
+  folded into the bottom pull request, and any new commit waiting for the
+  user to submit.
 - Whether a WIP commit was restored to uncommitted changes.
 - Lint and lane results at the final head, and jobs whose logs you could not read.
