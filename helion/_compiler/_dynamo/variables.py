@@ -14,14 +14,14 @@ import sympy
 import torch
 from torch._dynamo import variables
 from torch._dynamo.guards import install_guard
+from torch._dynamo.variables import ListVariable
+from torch._dynamo.variables import TupleVariable
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.builder import GuardBuilder
 from torch._dynamo.variables.builder import VariableBuilder
 from torch._dynamo.variables.dicts import ConstDictVariable
 from torch._dynamo.variables.higher_order_ops import OutputSpec as _HopOutputSpec
 from torch._dynamo.variables.higher_order_ops import _call_function_and_unflatten_output
-from torch._dynamo.variables.lists import ListVariable
-from torch._dynamo.variables.lists import TupleVariable
 from torch._prims_common import make_contiguous_strides_for
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.experimental.symbolic_shapes import guard_int
