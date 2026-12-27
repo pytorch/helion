@@ -91,7 +91,7 @@ from .fuse_two_pass_loads import _is_store_call
 from .hoist_lane_invariant_loads import _address_roots
 from .hoist_lane_invariant_loads import _store_root
 from .hoist_lane_invariant_reductions import _is_atomic_call
-from .hoist_lane_invariant_reductions import _is_private_store_staging_append
+from .hoist_lane_invariant_reductions import _is_private_append
 from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
 from .scalar_recipe import is_rounded_multiply
@@ -820,7 +820,7 @@ def _loop_write_roots(
             elif path == "operator.getitem" or not (
                 _is_proven_relocatable_call(node, allow_load=True)
                 or path in _POLICY_LOAD_CALLS
-                or _is_private_store_staging_append(node)
+                or _is_private_append(node)
                 or path in _LOOP_CALLS
                 or (
                     isinstance(node.func, ast.Attribute)

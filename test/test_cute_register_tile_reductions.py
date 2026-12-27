@@ -224,10 +224,13 @@ def _assert_defined_before_use(code: str) -> None:
             elif isinstance(stmt, ast.Assign):
                 check(stmt.value)
                 for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        assigned.add(target.id)
-                    else:
-                        check(target)
+                    # (a packed pair assigns both lanes)
+                    names = target.elts if isinstance(target, ast.Tuple) else [target]
+                    for name in names:
+                        if isinstance(name, ast.Name):
+                            assigned.add(name.id)
+                        else:
+                            check(name)
             else:
                 check(stmt)
 

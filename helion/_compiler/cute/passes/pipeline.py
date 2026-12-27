@@ -647,10 +647,12 @@ def _finalize_shared_reduce_groups(s: _DeviceBodyState) -> None:
 
 
 def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
+    from ..carry_unrolled_sweeps import carry_unrolled_sweeps
     from ..early_sweep_loads import copy_early_sweep_loads
     from ..early_sweep_loads import drop_unused_early_loads
     from ..fuse_rolled_sweeps import fuse_independent_rolled_sweeps
     from ..fuse_two_pass_loads import fuse_two_pass_loads
+    from ..fuse_two_pass_loads import held_in_registers
 
     ctx = s.ctx
     exact_thread_block_dims = ctx.exact_thread_block_dims
@@ -662,6 +664,17 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
         s.kernel_body = fuse_independent_rolled_sweeps(
             s.kernel_body, rename_groups=ctx.rename_groups
         )
+    # A row held in registers whose lanes the trace unrolls: each sweep
+    # computes what no earlier one did, so the fuser below finds no load of
+    # its to cache.
+    carry_unrolled_sweeps(
+        s.kernel_body,
+        held=lambda loop: held_in_registers(loop, ctx.reload_modes),
+        tensors=ctx.tensor_dtypes_str_skip,
+        disjoint=ctx.proven_disjoint_tensor_pairs,
+        strides=ctx.proven_tensor_stride_values,
+        renames=ctx.rename_groups,
+    )
     # A later sweep's load of an operand no reduction reads goes in the first
     # sweep too, where the fuser below caches it; a copy it does not cache is
     # removed again after it.

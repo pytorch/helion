@@ -1032,11 +1032,11 @@ def test_non_power_of_two_row_below_the_occupancy_floor_gets_seeds() -> None:
             "strided"
         )
         assert config["cute_reduction_reloads"] == ["register_prefetch"]
-    # The unrolled masked row's seed follows: a warp per row holding one
-    # 16-byte packet per thread, four rows per CTA.
-    (unrolled,) = spec.compiler_seed_configs[len(seeds) :]
-    assert spec.compiler_seed_configs == [*seeds, unrolled]
-    assert unrolled.config["num_threads"] == [4, 32]
+    # The unrolled masked row's seeds follow: a warp per row holding one
+    # 16-byte packet per thread, or two of half its width, four rows per CTA.
+    unrolled = spec.compiler_seed_configs[len(seeds) :]
+    assert spec.compiler_seed_configs == [*seeds, *unrolled]
+    assert _values(unrolled, "num_threads") == [[4, 32], [4, 32]]
     assert spec.autotuner_heuristics == [
         CuteSubwarpRowHeuristic.name,
         "cute_unrolled_masked_rows",
@@ -1046,6 +1046,7 @@ def test_non_power_of_two_row_below_the_occupancy_floor_gets_seeds() -> None:
     assert [normalized.config["num_threads"] for _, normalized in pairs] == [
         [8, 8],
         [8, 4],
+        [4, 32],
         [4, 32],
     ]
     code = _render(bound, seeds[1])
@@ -1454,7 +1455,8 @@ def test_packet_rows_hold_every_tile_axis_at_its_floor() -> None:
     crowded = _bound(masked_softmax_over_heads, (64, 64, 64, 128), (64, 64, 128))
     assert _floors(crowded) == [2, 2, 2]
     assert _seeds(CuteFlooredPacketRowHeuristic, crowded) == []
-    assert crowded.config_spec.compiler_seed_configs == []
+    # (its one seed family is the last one, for what no other family seeds)
+    assert crowded.config_spec.autotuner_heuristics == ["cute_unrolled_masked_rows"]
 
 
 def test_packet_rows_follow_the_16_byte_warp_rows() -> None:
@@ -1616,7 +1618,7 @@ def test_rows_without_a_stream_get_no_packet_rows() -> None:
     assert _floors(bound) == [4, 4]
     assert CuteFlooredPacketRowHeuristic.row_trip(128, 16) == (8, 128)
     assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
-    assert bound.config_spec.compiler_seed_configs == []
+    assert bound.config_spec.autotuner_heuristics == ["cute_unrolled_masked_rows"]
     assert bound.config_spec.autotuner_lead_seeds == []
 
 
@@ -1851,7 +1853,7 @@ def test_packet_rows_need_a_floored_grid_of_small_ctas(
     wide = _layernorm(151552, 256)
     assert _floors(wide) == [16]
     assert _seeds(CuteFlooredPacketRowHeuristic, wide) == []
-    assert wide.config_spec.compiler_seed_configs == []
+    assert wide.config_spec.autotuner_heuristics == ["cute_unrolled_masked_rows"]
     # 6304 CTAs are fewer than eight for each of 1024 SMs.
     bound = _layernorm(25216, 256)
     assert _seeds(CuteFlooredPacketRowHeuristic, bound)

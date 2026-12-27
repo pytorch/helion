@@ -1202,7 +1202,7 @@ def _threads_left_by_tiles(
     return cast("int", config_spec.max_reduction_threads) // others
 
 
-def _row_keeps_requested_threads(
+def row_keeps_requested_threads(
     config_spec: ConfigSpec,
     config: Mapping[str, object],
     block_id: int,
@@ -1279,7 +1279,7 @@ def cute_config_forms_unrolled_masked_row(
     rolled, as before this layout (``BoundKernel.render_rolled_fallback``,
     which normalizes it with ``_wide_persistent_rows`` False).  An unpadded
     row (``cute_unpadded_rows``) keeps its layout, as in the emitter, and so
-    do the rows ``_row_keeps_requested_threads`` declines."""
+    do the rows ``row_keeps_requested_threads`` declines."""
     nt_list = cast("list[int]", config.get("num_threads", []) or [])
     vw_list = cast("list[int]", config.get("cute_vector_widths", []) or [])
     if block_id not in config_spec.num_threads.valid_block_ids():
@@ -1299,7 +1299,7 @@ def cute_config_forms_unrolled_masked_row(
         requested, vec, extent
     ):
         return False
-    if not _row_keeps_requested_threads(
+    if not row_keeps_requested_threads(
         config_spec, config, block_id, requested, available
     ):
         return False
@@ -1332,7 +1332,7 @@ def cute_config_forms_wide_vector_row(
     ``cute_config_forms_unrolled_masked_row``), so a row an operand sizes
     (``x[:].size(0)``) could not take it: 2048 bf16 elements on 256 threads
     of one 16-byte packet each, where the rolled form re-reads the row in
-    every sweep.  The rows ``_row_keeps_requested_threads`` declines keep
+    every sweep.  The rows ``row_keeps_requested_threads`` declines keep
     rolling: the emitter lays them out otherwise, and a config naming
     ``cute_lane_unroll`` meant the rolled row, whose lane loop takes it (no
     lane loop of this layout does)."""
@@ -1350,7 +1350,7 @@ def cute_config_forms_wide_vector_row(
     vec = config_spec.cute_vector_widths.config_get(vw_list, block_id, 1)
     if not unpadded_row_layout(requested, vec, extent):
         return False
-    if not _row_keeps_requested_threads(
+    if not row_keeps_requested_threads(
         config_spec, config, block_id, cast("int", requested), None
     ):
         return False

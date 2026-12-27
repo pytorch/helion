@@ -6121,7 +6121,11 @@ class CuteReductionReloadSpec(_BlockIdItem):
     the values that sweep computes from them with pure inline asm (the
     Philox chain of a word0 ``hl.rand`` draw) or a transcendental (``exp``,
     ``exp2``, ``log``, ``log2``, ``tanh``, ``erf``), which the later sweeps
-    then read instead of recomputing.  ``"gmem"`` re-loads from global memory
+    then read instead of recomputing.  In a row that is unrolled over a
+    thread's elements, each value goes from the sweep that first computes it
+    to every later one that reads it, plain arithmetic included, and a store
+    runs in the last sweep that reads one of its operands anyway
+    (``carry_unrolled_sweeps``).  ``"gmem"`` re-loads from global memory
     on later sweeps (the row is usually still resident in L2, and no
     registers are burned) and recomputes those values.  ``"auto"`` (default)
     keeps the legacy size heuristic in ``fuse_two_pass_loads`` and carries

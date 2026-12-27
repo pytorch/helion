@@ -54,6 +54,7 @@ from .fuse_two_pass_loads import _store_tensor_roots
 from .fuse_two_pass_loads import _tensor_arg_roots
 from .lane_loops.owner_guards import _is_atomic_call
 from .licm_profitability import repeated_work_is_profitable
+from .packet_access import SWEEP_LIST_PREFIX
 from .packet_access import match_packet_access
 from .scalar_recipe import PURE_HELPERS
 
@@ -200,7 +201,7 @@ def _assignment_target_writes(node: ast.AST) -> set[str]:
 def _mutation_roots(node: ast.AST) -> set[str]:
     result: set[str] = set()
     for child in ast.walk(node):
-        if isinstance(child, ast.Call) and _is_private_store_staging_append(child):
+        if isinstance(child, ast.Call) and _is_private_append(child):
             assert isinstance(child.func, ast.Attribute)
             assert isinstance(child.func.value, ast.Name)
             result.add(child.func.value.id)
@@ -367,12 +368,25 @@ def _is_allowed_pure_call(call: ast.Call) -> bool:
     return path in _PURE_LOAD_HELPERS and len(call.args) == 2 and not call.keywords
 
 
-def _is_private_store_staging_append(call: ast.Call) -> bool:
+def _is_private_append(call: ast.Call) -> bool:
+    """An append to a list that one loop fills: the lanes a packet store
+    writes, or the values a sweep hands on (``carry_unrolled_sweeps``)."""
     return (
         isinstance(call.func, ast.Attribute)
         and call.func.attr == "append"
         and isinstance(call.func.value, ast.Name)
-        and call.func.value.id.startswith("_persistent_branch_store_values_")
+        and call.func.value.id.startswith(
+            ("_persistent_branch_store_values_", SWEEP_LIST_PREFIX)
+        )
+    )
+
+
+def _is_sweep_append(call: ast.Call) -> bool:
+    return (
+        _is_private_append(call)
+        and isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id.startswith(SWEEP_LIST_PREFIX)
     )
 
 
@@ -380,7 +394,7 @@ def _has_only_known_effects(node: ast.AST) -> bool:
     return all(
         _is_allowed_pure_call(child)
         or _is_store_call(child)
-        or _is_private_store_staging_append(child)
+        or _is_private_append(child)
         for child in ast.walk(node)
         if isinstance(child, ast.Call)
     )
@@ -406,11 +420,15 @@ def _is_hoistable_statement(stmt: ast.stmt, tensor_names: set[str]) -> bool:
             return False
         if not all(_is_hoistable_statement(child, tensor_names) for child in stmt.body):
             return False
-    else:
+    elif not (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and _is_sweep_append(stmt.value)
+    ):
         return False
 
     for child in ast.walk(stmt):
-        if not isinstance(child, ast.Call):
+        if not isinstance(child, ast.Call) or _is_sweep_append(child):
             continue
         if _is_store_call(child) or _is_atomic_call(child):
             return False

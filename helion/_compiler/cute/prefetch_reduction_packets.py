@@ -30,6 +30,7 @@ from .fuse_two_pass_loads import _static_int
 from .fuse_two_pass_loads import _store_tensor_roots
 from .fuse_two_pass_loads import _tensor_arg_roots
 from .fuse_two_pass_loads import _trip_count_for
+from .fuse_two_pass_loads import reduction_block_id
 from .packet_access import match_packet_access
 from .proven_loop_bounds import _Context
 from .proven_loop_bounds import _Proof
@@ -551,7 +552,7 @@ def prefetch_reduction_packets(
     )
     loops = [(i, s) for i, s in enumerate(body) if isinstance(s, ast.For)]
     for (first_index, first), (last_index, last) in pairwise(loops):
-        block_id = helper._reduction_block_id(first)
+        block_id = reduction_block_id(first)
         if (
             block_id is None
             or _path(first.target) != _path(last.target)

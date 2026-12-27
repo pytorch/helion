@@ -57,6 +57,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import functools
 import itertools
+import os
 import re
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -80,6 +81,7 @@ from ._ast_pass_utils import names_read
 from ._ast_pass_utils import substitute_names
 from ._ast_pass_utils import tensor_roots_may_alias
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .packet_access import SWEEP_LIST_PREFIX
 from .packet_access import call_write_roots
 from .packet_access import is_store_call as _is_store_call  # noqa: F401
 from .packet_access import match_packet_access
@@ -146,7 +148,9 @@ def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
     by ``cute.make_rmem_tensor`` (a shared-memory cache is no register
     fragment), and every other use of the name subscripts it at an index of
     names, constants and arithmetic, so the fragment never escapes into a
-    call, an alias or an attribute.  ``vectorize_affine_tile_lanes`` then
+    call, an alias or an attribute.  So does the list of an unrolled sweep's
+    values (``carry_unrolled_sweeps``), bound to ``[]`` and filled by its
+    ``append``.  ``vectorize_affine_tile_lanes`` then
     loads and stores a sweep's elements as packets beside the cache's
     slots."""
     allocations: Counter[str] = Counter()
@@ -171,7 +175,9 @@ def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
         )
 
     def visit(node: ast.AST, parent: ast.AST | None) -> None:
-        if isinstance(node, ast.Name) and node.id.startswith(FUSE_CACHE_PREFIX):
+        if isinstance(node, ast.Name) and node.id.startswith(
+            (FUSE_CACHE_PREFIX, SWEEP_LIST_PREFIX)
+        ):
             if (
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
@@ -185,11 +191,15 @@ def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
                 isinstance(parent, ast.Assign)
                 and len(parent.targets) == 1
                 and parent.targets[0] is node
-                and isinstance(parent.value, ast.Call)
-                and call_path_str(parent.value.func) == "cute.make_rmem_tensor"
+                and (
+                    isinstance(parent.value, ast.Call)
+                    and call_path_str(parent.value.func) == "cute.make_rmem_tensor"
+                    or isinstance(parent.value, ast.List)
+                    and not parent.value.elts
+                )
             ):
                 allocations[node.id] += 1
-            else:
+            elif not (isinstance(parent, ast.Attribute) and parent.attr == "append"):
                 escaped.add(node.id)
         for child in ast.iter_child_nodes(node):
             visit(child, node)
@@ -1321,6 +1331,28 @@ def _subscript_reads(node: ast.AST) -> set[str]:
     }
 
 
+def reduction_block_id(loop: ast.For) -> int | None:
+    if not isinstance(loop.target, ast.Name):
+        return None
+    match = re.match(
+        r"(?:roffset|synthetic_lane|reduction_lane)_(\d+)",
+        loop.target.id,
+    )
+    return int(match.group(1)) if match is not None else None
+
+
+def held_in_registers(loop: ast.For, reload_modes: Mapping[int, str]) -> bool:
+    """Whether ``cute_reduction_reloads`` keeps the values of the reduction
+    sweep ``loop`` in registers for the later sweeps.  ``HELION_FUSER_MODE``
+    overrides it, as it does in the fuser."""
+    block_id = reduction_block_id(loop)
+    mode = "auto" if block_id is None else reload_modes.get(block_id, "auto")
+    return block_id is not None and os.environ.get("HELION_FUSER_MODE", mode) in (
+        "register",
+        "register_prefetch",
+    )
+
+
 def _stores_elements(*nodes: ast.AST) -> bool:
     """Whether ``nodes`` store into an element, through a subscript or by a
     call that stores into a fragment in place (``fragment_writes``, the
@@ -1603,16 +1635,6 @@ class _CuteFuseTwoPassLoads:
         indices = first_indices & later_indices
         later = {self._canonical(alias.get(name, name)) for name in bound_names(loop)}
         return (self._bound(first_loop, *between) | later) - indices
-
-    @staticmethod
-    def _reduction_block_id(loop: ast.For) -> int | None:
-        if not isinstance(loop.target, ast.Name):
-            return None
-        match = re.match(
-            r"(?:roffset|synthetic_lane|reduction_lane)_(\d+)",
-            loop.target.id,
-        )
-        return int(match.group(1)) if match is not None else None
 
     def _stores_distinct_elements(
         self,
@@ -2912,8 +2934,6 @@ class _CuteFuseTwoPassLoads:
             #   HELION_FUSER_MODE=smem — force SMEM-backed cache up to
             #     cache_size=1024.  Requires ``thread_count`` to be
             #     plumbed correctly from the dispatch layer.
-            import os
-
             # Effective per-thread cache footprint in ELEMENTS: for vec
             # loads each cache slot fans out into V scalar lanes, so the
             # raw slot count understates the register cost by V.
@@ -2921,7 +2941,7 @@ class _CuteFuseTwoPassLoads:
             cache_elems = cache_size * (int(_vec_m.group(1)) if _vec_m else 1)
             # Both rolled and persistent reduction sweeps have a reload-mode
             # knob; tile loops retain the automatic policy.
-            block_id = self._reduction_block_id(first_loop)
+            block_id = reduction_block_id(first_loop)
             is_reduction_sweep = block_id is not None
             _fuser_mode = os.environ.get("HELION_FUSER_MODE")
             if _fuser_mode is None:
