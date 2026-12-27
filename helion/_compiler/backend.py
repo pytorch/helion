@@ -618,6 +618,15 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def masks_dots_after_planning(self) -> bool:
+        """Whether the backend masks the operands of an ``hl.dot`` that may hold
+        inf or NaN past its K tile only once its planners have seen the graph
+        (``mask_bare_dot_operands``).  CuTe finds an attention by its
+        ``hl.dot(p, v)`` and Metal a 4-bit weight by the operand that unpacks
+        it. Neither knows them with ``_mask_to(p, 0)`` in place of ``p``."""
+        return False
+
+    @property
     def lowers_mask_select(self) -> bool:
         """Whether the backend lowers ``_mask_select``, with which
         ``mask_loop_carries`` keeps a partial tile's padded lanes out of a

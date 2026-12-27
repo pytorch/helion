@@ -175,6 +175,126 @@ class TestFillMaskedValue(unittest.TestCase):
         self.assertIsNone(fill_masked_value(None, torch.float32))
 
 
+@helion.kernel(
+    static_shapes=True,
+    dot_precision="ieee",
+    config=helion.Config(block_sizes=[16, 16, 16]),
+)
+def _dots_of_functions(
+    x: torch.Tensor, w: torch.Tensor, scores: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([9, m, n], device=x.device, dtype=torch.float32)
+    for tile_m, tile_n in hl.tile([m, n]):
+        logs = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        left = hl.zeros([tile_n, tile_m], dtype=torch.float32)
+        inverses = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        roots = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        shares = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        exps = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        loaded = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        overflown = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        rounded = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        first = scores[tile_m, 0]
+        for tile_k in hl.tile(k):
+            a = x[tile_m, tile_k]
+            b = w[tile_k, tile_n]
+            logs = hl.dot(a, torch.log(b), acc=logs)
+            left = hl.dot(torch.log(b).T, a.T, acc=left)
+            inverses = hl.dot(a, 1.0 / b, acc=inverses)
+            roots = hl.dot(a, torch.rsqrt(b), acc=roots)
+            p = torch.exp(scores[tile_m, tile_k] - first[:, None])
+            shares = hl.dot(p, b, acc=shares)
+            exps = hl.dot(a, torch.exp(b), acc=exps)
+            loaded = hl.dot(a, b, acc=loaded)
+            overflown = hl.dot(a, torch.exp(100.0 - 200.0 * b) * b, acc=overflown)
+            rounded = hl.dot(a, b / (b + 1.0 - 0.99999999), acc=rounded)
+        out[0, tile_m, tile_n] = logs
+        out[1, tile_m, tile_n] = left.T
+        out[2, tile_m, tile_n] = inverses
+        out[3, tile_m, tile_n] = roots
+        out[4, tile_m, tile_n] = shares
+        out[5, tile_m, tile_n] = exps
+        out[6, tile_m, tile_n] = loaded
+        out[7, tile_m, tile_n] = overflown
+        out[8, tile_m, tile_n] = rounded
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("k", (32, 40))
+def test_a_dot_adds_nothing_past_the_k_of_its_tiles(k: int) -> None:
+    """The lanes past K = 40 are loaded as 0. ``torch.log`` makes them -inf,
+    scores near -200 make ``p`` exp(200) there, and the product of inf and the
+    0 of the other operand is NaN. ``torch.exp(100.0 - 200.0 * w) * w`` is inf * 0
+    there and ``w / (w + 1.0 - 0.99999999)`` 0 / 0, though Python's exp(100) is
+    finite and its 1 - 0.99999999 is not 0."""
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    x = torch.randn(32, k, device=DEVICE, generator=g)
+    w = 0.5 + torch.rand(k, 32, device=DEVICE, generator=g)
+    scores = x - 200.0
+    operands = (w.log(), w.log(), 1 / w, w.rsqrt())
+    products = [x @ operand for operand in operands]
+    products += [torch.exp(scores - scores[:, :1]) @ w, x @ w.exp(), x @ w]
+    products.append(x @ (torch.exp(100.0 - 200.0 * w) * w))
+    products.append(x @ (w / (w + 1.0 - 0.99999999)))
+    out = _dots_of_functions(x, w, scores)
+    torch.testing.assert_close(out, torch.stack(products), rtol=1e-3, atol=1e-3)
+
+
+@helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[16, 16]))
+def _sums(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    overflown = torch.empty([m], device=x.device)
+    fused = torch.empty([m], device=x.device)
+    for tile_m in hl.tile(m):
+        first, second = hl.zeros([tile_m]), hl.zeros([tile_m])
+        for tile_k in hl.tile(k):
+            a = x[tile_m, tile_k]
+            first = first + (torch.exp(a + 100.0) * a).sum(-1)
+            rest = (a + (1 + 2.0**-23)) * (1 + 2.0**-23) - (1 + 2.0**-22)
+            second = second + (rest * 2.0**46).sum(-1)
+        overflown[tile_m], fused[tile_m] = first, second
+    return overflown, fused
+
+
+@onlyBackends(["triton", "cute"])
+def test_a_sum_adds_nothing_past_its_tiles() -> None:
+    """Past K = 40, ``torch.exp(x + 100) * x`` is inf * 0, though Python's exp(100) is
+    finite. And ``(x + c) * c - d`` may be a fused multiply-add there, which is 2**-46,
+    though it is 0 if fp32 rounds the product."""
+    x = torch.randn(32, 40, device=DEVICE) - 100.0
+    overflown, _ = _sums(x)
+    torch.testing.assert_close(
+        overflown, (torch.exp(x + 100) * x).sum(1), rtol=1e-3, atol=0
+    )
+    _, fused = _sums(torch.zeros_like(x))
+    # Each of the 40 columns adds 1, or 0 where nothing fuses, and no lane past them.
+    assert set(fused.tolist()) <= {0.0, 40.0}
+
+
+@helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[16, 16]))
+def _softmax_product(scores: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    m, n = scores.size(0), v.size(1)
+    out = torch.empty([m, n], device=v.device, dtype=torch.float32)
+    for tile_m, tile_n in hl.tile([m, n]):
+        p = torch.softmax(scores[tile_m, :], -1)
+        out[tile_m, tile_n] = hl.dot(p, v[:, tile_n], out_dtype=torch.float32)
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+def test_a_softmax_of_low_scores_adds_nothing_past_a_padded_k() -> None:
+    """A full slice of K = 40 has 64 lanes, whose scores past K are 0: the
+    softmax holds exp(200) there."""
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    scores = torch.randn(32, 40, device=DEVICE, generator=g) - 200.0
+    v = 0.5 + torch.rand(40, 32, device=DEVICE, generator=g)
+    out = _softmax_product(scores, v)
+    torch.testing.assert_close(out, torch.softmax(scores, -1) @ v, rtol=1e-2, atol=1e-2)
+
+
 @onlyBackends(["triton", "cute"])
 class TestMasking(RefEagerTestBase, TestCase):
     def test_mask_dot(self):

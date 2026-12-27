@@ -8851,32 +8851,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   backend and needs CUDA hardware to judge.
 - Pinned by: none.
 
-## dot-zero-partner-can-leak-nonfinite-padding
-
-- Area: Triton and CuTe masking of an incomplete K tile passed to
-  `hl.dot`.
-- What is wrong: take a 16×31 fp32 `a` filled with `2**127`, a device
-  `scale` holding the same value, and a 31×16 `b` of ones. Over 16×16
-  output tiles, a K tile of `block_size=32` computes
-  `hl.dot(2 * (scale[0] - a[m, k]), b[k, n], acc=acc)`. The live left
-  inputs are zero, but the inactive lane can overflow and multiply
-  infinity by the right input's zero. On GB300 all 256 outputs can be NaN
-  where zero is expected. A logical K of 32 with a scale of 128 gave the
-  expected values. In a `while` loop that changes the right matrix, as with
-  `rhs = b[k, n]` ahead of it and `rhs = rhs * 2` behind each product, the left
-  one keeps its mask, and the outputs are zero with Triton on an H100 (CuTe
-  refuses such a loop).
-- Since: reproduced on pristine main `3bf38e354` on GB300 using floating
-  tensor inputs only. It also reproduces on e55a682f4 when an ordinary
-  byte read selects the dot; no unsigned pointer-table read is present.
-- Why deferred: masking every operand with runtime-unknown padding changes
-  tensor-core specialization in the working FlexAttention and BT16 KDA
-  recurrence kernels. Validating their alternate schedules and performance
-  needs a separate compiler change.
-- Pinned by: `test_render_d256_cooperative_pair_load_warp` and
-  `test_render_extra_k_slot_deepens_the_k_ring_alone` cover two working
-  schedules affected by that general change.
-
 ## cute-raw-unsigned-member-joins-use-the-native-carrier
 
 - Area: CuTe pointer-table member loads with an explicit or implicit
