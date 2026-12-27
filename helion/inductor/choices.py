@@ -17,6 +17,8 @@ from torch._inductor import config as inductor_config
 from torch._inductor.choices import FusionScore
 from torch._inductor.choices import InductorChoices
 from torch._inductor.choices import Sortable
+from torch._inductor.codegen.common import DataTypePropagation
+from torch._inductor.codegen.common import OptimizationContext
 from torch._inductor.codegen.simd_kernel_features import DisableReduction
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.dependencies import MemoryDep
@@ -25,11 +27,13 @@ from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FlexibleLayout
 from torch._inductor.ir import InputBuffer
 from torch._inductor.ir import MutableBox
+from torch._inductor.ir import PermuteView
 from torch._inductor.ir import Pointwise
 from torch._inductor.ir import Reduction
 from torch._inductor.ir import ReinterpretView
 from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
+from torch._inductor.ir import get_align_for_dtype
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.ops_handler import MockHandler
 from torch._inductor.runtime.hints import DeviceProperties
@@ -437,6 +441,7 @@ def _facts(
         tf32=_tf32(dtype),
         major=props.major,
         sm_count=props.multi_processor_count,
+        capability=divmod(props.cc, 10) if isinstance(props.cc, int) else None,
         **sizes,
     )
 
@@ -458,6 +463,155 @@ def _matmul_plan(
         dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k, **layout
     )
     return backend.inductor_matmul_plan(facts)
+
+
+def matmul_tile(
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    batch: int = 1,
+) -> MatmulTile | None:
+    backend = _backend()
+    if backend is None or device.type != "cuda":
+        return None
+    facts = _facts(
+        dtype, device, rank=3 if batch > 1 else 2, batch=batch, m=m, n=n, k=k
+    )
+    return backend.inductor_matmul_plan(facts).tile
+
+
+def epilogue_dtypes(nodes: Sequence[SchedulerNode]) -> frozenset[torch.dtype]:
+    dtypes = {cast("ComputedBuffer", sn.node).get_dtype() for sn in nodes}
+    for sn in nodes:
+        body = sn._body
+        for block in (body.root_block, *body.subblocks.values()):
+            for op in block.graph.nodes:
+                # local_columns proves index_expr is a literal in
+                # each lane. Its comparisons use Python integers,
+                # e.g. 0 < 1, with no int64 register fragment.
+                if op.target not in ("index_expr", "constant"):
+                    dtypes.update(
+                        arg for arg in op.args if isinstance(arg, torch.dtype)
+                    )
+        dtypes.update(
+            V.graph.get_dtype(read.buffer_name)
+            for read in body.memory_usage[MemoryUsageType.LOAD]
+            if read.buffer_name is not None
+        )
+    return frozenset(dtypes)
+
+
+def integer_ops(body: LoopBody) -> set[tuple[str, torch.dtype, float | None]]:
+    """The ops on integers, for Backend.supports_matmul_side_output(). In
+
+        return x // 7, a @ w.T + x.float()
+
+    a kernel of both on tensor cores would have no config that compiles."""
+    DataTypePropagation.propagate_loopbody(body)
+    found = set()
+    for block in (body.root_block, *body.subblocks.values()):
+        for node in block.graph.nodes:
+            context = node.meta.get(OptimizationContext.key)
+            dtype = None if context is None else context.dtype
+            if dtype is None or dtype.is_floating_point:
+                continue
+            last = node.args[-1] if node.args else None
+            constant = None
+            if isinstance(last, torch.fx.Node) and last.target == "constant":
+                constant = cast("float", last.args[1])
+            found.add((node.target, dtype, constant))
+    return found
+
+
+def scalar_ops(body: LoopBody) -> set[str]:
+    """The ops on scalar tensors alone, and torch.where() with such a condition,
+    for Backend.supports_matmul_side_output(), as "sign" in
+
+        return x + torch.sign(s), a @ w.T + x
+
+    The register epilogue of tensor cores takes the sign of a fragment only. It
+    also computes torch.pow(s, x), whose exponent is one."""
+    varying: set[torch.fx.Node] = set()
+    scalars: set[torch.fx.Node] = set()
+    found = set()
+    for node in body.root_block.graph.nodes:
+        inputs = node.all_input_nodes
+        if node.target == "get_index":
+            varies = bool(body.indexing_exprs[node.args[0]].free_symbols)
+        else:
+            varies = node.op == "call_module" or not varying.isdisjoint(inputs)
+        if varies:
+            varying.add(node)
+        elif node.target == "load" or not scalars.isdisjoint(inputs):
+            scalars.add(node)
+        if node.op == "call_method" and (
+            node in scalars or (node.target == "where" and node.args[1] in scalars)
+        ):
+            found.add(node.target)
+    return found
+
+
+def unsupported_side_output(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Check independent stores that survive fusion into the dot's tile."""
+    dots = [
+        n
+        for n in nodes
+        if isinstance(n, SchedulerNode)
+        and isinstance(n.node, ComputedBuffer)
+        and n.is_native_matmul()
+    ]
+    if not dots:
+        return False
+    products = OrderedSet(n.get_name() for n in dots)
+    names = OrderedSet(n.get_name() for n in nodes)
+    numel = dots[0].group[1][0]
+    for n in nodes:
+        if (
+            not isinstance(n, SchedulerNode)
+            or not isinstance(n.node, ComputedBuffer)
+            or n.group[1] != (numel, 1)
+            or n.is_reduction()
+            or products & n.ancestors
+            or all(
+                n.scheduler.can_buffer_be_removed_through_fusion(name, names)
+                for name in n.get_buffer_names()
+            )
+        ):
+            continue
+        # For v = x + b followed by return v.relu(), v + a @ w,
+        # relu may only read v. After fusion it also needs b[tile_x].
+        chain = [
+            sn
+            for sn in nodes
+            if isinstance(sn, SchedulerNode)
+            and (sn is n or sn.get_name() in n.ancestors)
+        ]
+        reads = [
+            dep
+            for sn in chain
+            for dep in sn.read_writes.reads
+            if isinstance(dep, MemoryDep)
+        ]
+        tiles = [dep for dep in reads if not dep.is_scalar()]
+        if not get_backend(config.backend).supports_matmul_side_output(
+            products=len(dots),
+            full_tiles=bool(tiles)
+            and all(HelionChoices.full_row_pointwise(sn._body) for sn in chain)
+            and all(dep.get_numel() == numel for dep in tiles),
+            scalars=frozenset(
+                V.graph.get_dtype(dep.name) for dep in reads if dep.is_scalar()
+            ),
+            ops=frozenset(op for sn in chain for op in sn._body.op_counts)
+            - {"load", "store", "output"},
+            dtypes=epilogue_dtypes(chain),
+            integer_ops=frozenset().union(*(integer_ops(sn._body) for sn in chain)),
+            scalar_ops=frozenset().union(*(scalar_ops(sn._body) for sn in chain)),
+        ):
+            return True
+    return False
 
 
 def _product_epilogue(
@@ -1195,13 +1349,13 @@ def splitting_products_pays(
     return saved > rates.split_seconds(elements * tile.itemsize)
 
 
-def _dot_plans(features: SIMDKernelFeatures) -> Iterator[MatmulPlan]:
+def _dot_plans(nodes: Sequence[object]) -> Iterator[MatmulPlan]:
     """The backend's plan for each dot of a kernel on a GPU, with cuda_backend
     "helion"."""
     backend = _backend()
     if backend is None or inductor_config.cuda_backend != "helion":
         return
-    for node in features.node_schedule:
+    for node in nodes:
         if not (
             isinstance(node, SchedulerNode)
             and isinstance(node.node, ComputedBuffer)
@@ -1224,19 +1378,57 @@ def _dot_plans(features: SIMDKernelFeatures) -> Iterator[MatmulPlan]:
         )
 
 
+def unsupported_dot_coordinates(nodes: Sequence[BaseSchedulerNode]) -> bool:
+    """Does a pointwise reader need coordinates the dot cannot supply as values?"""
+    for dot in nodes:
+        if not is_native_matmul(dot):
+            continue
+        for node in nodes:
+            if (
+                not isinstance(node, SchedulerNode)
+                or node.is_reduction()
+                or dot.get_name() not in node.ancestors
+                or node.group[1] != (dot.group[1][0], 1)
+            ):
+                continue
+            body = node._body
+            if any(
+                body.indexing_exprs[ref.index_name].free_symbols.intersection(
+                    body.iter_vars
+                )
+                for ref in body.memory_usage[MemoryUsageType.INDEX_EXPR]
+            ):
+                # In addmm(cat([u, v]), a, b) the bias selects a part
+                # of the column loop. Each part writes (bias + acc).half().
+                # Test consumers of that rounded result, not the operation
+                # completing the product itself.
+                # A cast after mm(..., out_dtype=torch.float32) can also
+                # round a product. It comes from a separate operation.
+                # With no common origin, keep the coordinate check.
+                if rounded_dot(node) is dot:
+                    assert isinstance(node.node, ComputedBuffer)
+                    assert isinstance(dot.node, ComputedBuffer)
+                    if node.node.get_origin_node() in dot.node.get_origins():
+                        continue
+                if any(not plan.epilogue_coordinates for plan in _dot_plans([dot])):
+                    return True
+                break
+    return False
+
+
 def dot_keeps_k_loop(features: SIMDKernelFeatures) -> bool:
     """Whether a kernel's dot keeps its loop over K however short K is
     (MatmulPlan.keep_k_loop): K in one block is written as one torch.mm /
     torch.bmm, or hl.dot for an fp32 product, which a backend may run on
     another path."""
-    return any(plan.keep_k_loop for plan in _dot_plans(features))
+    return any(plan.keep_k_loop for plan in _dot_plans(features.node_schedule))
 
 
 def dot_reads_k_whole(features: SIMDKernelFeatures) -> bool:
     """Whether a kernel's dot reads K as one block where Inductor's rule would
     loop over it (MatmulPlan.whole_k)."""
     return inductor_config.triton.persistent_reductions and any(
-        plan.whole_k for plan in _dot_plans(features)
+        plan.whole_k for plan in _dot_plans(features.node_schedule)
     )
 
 
@@ -1246,13 +1438,16 @@ def memory_order(
     ranges: dict[Any, Any],
     *,
     padded: bool = False,
+    row_alignment: int | None = None,
 ) -> list[sympy.Symbol] | None:
     """`variables` (those of more than one element) in the order of their
     strides in `index`, outermost first, when `index` lays them out in C order
     and contiguous, each element once at an offset of 0: 100352*y + c + 64*r
     over y of 1024, c of 64 and r of 1568 is [y, r, c]. None for any other
     index: a stride that leaves gaps or overlaps, a // or %, an offset.
-    With padded=True, allow gaps between rows, still without overlaps."""
+    With padded=True, allow gaps between rows, still without overlaps.
+    With row_alignment, accept an aligned pitch for partial packets.
+    E.g. 520*y + r permits 509 BF16 values of r."""
     index = sympy.expand(index.replace(Identity, lambda arg: arg))
     index = index.xreplace({v: sympy.S.Zero for v in variables if ranges[v] == 1})
     kept = [v for v in variables if ranges[v] != 1]
@@ -1267,8 +1462,16 @@ def memory_order(
     order = sorted(kept, key=lambda v: -strides[v])
     step = 1
     for pos, v in enumerate(reversed(order)):
-        if strides[v] != step and not (padded and pos == 1 and strides[v] > step):
-            return None
+        if strides[v] != step:
+            if pos != 1 or strides[v] < step:
+                return None
+            if not padded and (
+                row_alignment is None
+                or len(order) != 2
+                or strides[v] % row_alignment != 0
+                or step % row_alignment == 0
+            ):
+                return None
         step = int(strides[v]) * int(ranges[v])
     return order
 
@@ -1736,7 +1939,7 @@ def padded_operand(pw: Pointwise) -> bool:
     return "masked" in pw.inner_fn_opcount().used_ops and len(pw.get_read_names()) == 1
 
 
-def fuse_repeated_operand(pw: Pointwise, read: MemoryDep, extent: int) -> bool:
+def fuse_repeated_operand(pw: Pointwise, shape: Sequence[Any], extent: int) -> bool:
     """Use N for a left operand and M for a right operand.
 
     At N=1024 and K=4096 on GB300, gelu(a) @ b took 53.25 us
@@ -1759,9 +1962,9 @@ def fuse_repeated_operand(pw: Pointwise, read: MemoryDep, extent: int) -> bool:
         return True
     if not expensive:
         return extent <= 4096
-    if len(read.size) != 3:
+    if len(shape) != 3:
         return True
-    rows, cols, k = map(int, read.size)
+    rows, cols, k = map(int, shape)
     if extent <= 512:
         # With a long K, computing an expensive prologue in every
         # tile can cost more than a separate pass even over a short
@@ -1785,7 +1988,13 @@ def _pointwise_storage(operand: TensorBox) -> tuple[StorageBox, Pointwise] | Non
     return storage, storage.data
 
 
-def realize_dot_operand(operand: IRNode) -> None:
+def realize_dot_operand(
+    operand: IRNode,
+    *,
+    plan: MatmulPlan | None = None,
+    left: bool = False,
+    shape: Sequence[Any] = (),
+) -> None:
     """Expose a pointwise operand to fusion, also under a reshape or transpose.
 
     For gelu(a @ b) @ c this gives the scheduler a chance to attach gelu to
@@ -1797,19 +2006,69 @@ def realize_dot_operand(operand: IRNode) -> None:
     if not isinstance(operand, TensorBox):
         return
     pointwise = _pointwise_storage(operand)
-    if pointwise is not None:
-        pointwise[0].realize()
+    if pointwise is None:
+        return
+    storage, pw = pointwise
+    storage.realize()
+    # A pointwise kernel can write its intermediate with aligned rows.
+    # For gelu(x) @ w.T with x [336, 451], the product then sees
+    #     buf0 = empty_strided_cuda((336, 451), (456, 1), torch.bfloat16)
+    #     tmp0 = in0[tile_y, tile_r]
+    # instead of staging each element of a 902-byte row separately.
+    # Reshaping padded storage could turn the load into a gather. Only
+    # a matrix or its permutation reads the same rows.
+    if not (
+        plan is not None
+        and plan.keep_k_loop
+        and plan.row_alignment > 1
+        and (plan.direct_loads or plan.stage[1 if left else 0] is not None)
+        and isinstance(operand.data, (StorageBox, PermuteView))
+        and (operand.data is storage or operand.data.data is storage)
+        and isinstance(storage.get_layout(), FlexibleLayout)
+        and pw.get_read_names().issubset(V.graph.graph_inputs)
+    ):
+        return
+    if len(pw.get_size()) < 2 or int(pw.get_size()[-1]) % plan.row_alignment == 0:
+        return
+    origin = pw.get_origin_node()
+    if origin is None or origin.meta.get("dislike_padding"):
+        return
+    # Staging the opposite input alone cannot enable paired TMA.
+    extent = int(shape[-2] if left else shape[-3])
+    if not fuse_repeated_operand(pw, shape, extent):
+        align_matrix_rows(storage, plan.row_alignment)
+
+
+def aligned_strides(matrix: IRNode, alignment: int) -> list[int] | None:
+    """The strides of a matrix whose row pitch is a multiple of ``alignment``.
+
+    Rows of 483 BF16 values get a pitch of 488. Inductor pads rows of more
+    than 1024 values to 128 bytes itself:
+
+        buf0 = empty_strided_cuda((2048, 50257), (50304, 1), torch.bfloat16)
+
+    Keep that pitch. With 50264, every other row starts inside an L2 sector,
+    and the store of each tile writes only parts of the sectors at its edges.
+    None if the matrix needs no other pitch.
+    """
+    rows = list(map(int, matrix.get_size()))
+    if len(rows) < 2 or rows[-1] % alignment == 0 or min(rows) <= 1:
+        return None
+    if (
+        inductor_config.comprehensive_padding
+        and rows[-1] > inductor_config.padding_stride_threshold
+    ):
+        alignment = max(alignment, get_align_for_dtype(matrix.get_dtype()))
+    rows[-1] = -(-rows[-1] // alignment) * alignment
+    return list(map(int, FlexibleLayout.contiguous_strides(rows)))
 
 
 def align_matrix_rows(matrix: IRNode, alignment: int) -> None:
     """Choose a row pitch for an internal matrix, retaining its logical size."""
-    if alignment == 1 or not isinstance(matrix.maybe_get_layout(), FlexibleLayout):
-        return
-    rows = list(map(int, matrix.get_size()))
-    if len(rows) < 2 or rows[-1] % alignment == 0 or min(rows) <= 1:
-        return
-    rows[-1] = -(-rows[-1] // alignment) * alignment
-    matrix.freeze_layout_with_exact_strides(FlexibleLayout.contiguous_strides(rows))
+    if isinstance(matrix.maybe_get_layout(), FlexibleLayout) and (
+        strides := aligned_strides(matrix, alignment)
+    ):
+        matrix.freeze_layout_with_exact_strides(strides)
 
 
 def projected_operand(node: BaseSchedulerNode) -> bool:
@@ -1821,6 +2080,21 @@ def projected_operand(node: BaseSchedulerNode) -> bool:
         and node in _UNFUSED_REINDEX
         and isinstance(node.node, ComputedBuffer)
         and node.group[1][0] != node.node.get_numel()
+    )
+
+
+def matrix_rows(product: ComputedBuffer) -> bool:
+    """A dense matrix or a batch of matrices with padding only between rows."""
+    layout = product.get_layout()
+    if layout.is_contiguous():
+        return True
+    *batch, m, n = map(int, product.get_size())
+    pitch = product.get_stride()[-2]
+    return (
+        isinstance(pitch, (int, sympy.Integer))
+        and int(pitch) >= n
+        and list(product.get_stride())
+        == FlexibleLayout.contiguous_strides([*batch, m, int(pitch)])
     )
 
 
@@ -2003,8 +2277,16 @@ def project_dot_prologue(
     original = list(body.iter_vars)
     (store,) = body_indices(producer, write.name, stores=True)
     store_order = memory_order(store, original, body.var_ranges)
+    padded = store_order is None
     if store_order is None:
-        return 0
+        # A row-aligned tensor still maps stores to loads exactly:
+        #     out0[y, r] -> in0[y, r]  (both 456 * y + r).
+        # A reshape of padded rows cannot be decomposed by logical size.
+        store_order = memory_order(store, original, body.var_ranges, padded=True)
+        read_order = memory_order(read.index, used, read.ranges, padded=True)
+        if store_order is None or read_order is None:
+            return 0
+        order = read_order
     dims = [read.ranges[v] for v in order]
     if sympy_product(dims) != producer.group[1][0]:
         return 0
@@ -2012,7 +2294,7 @@ def project_dot_prologue(
     # For A with N=1 (or B with M=1), the dot has no broadcast axis.
     axis = perm.index(len(order)) if len(order) < len(perm) else None
     extent = int(read.size[axis]) if axis is not None else 1
-    if not fuse_repeated_operand(producer.node.data, read, extent):
+    if not fuse_repeated_operand(producer.node.data, read.size, extent):
         return 0
 
     state = producer.snapshot_loop_state()
@@ -2040,6 +2322,9 @@ def project_dot_prologue(
     target = sympy_subs(read.index, variables)
     flat = body_indices(producer, write.name, stores=True)[0]
     if flat != target:
+        if padded:
+            producer.restore_loop_state(state)
+            return 0
         indices = decompose_index(target, dims)
         sub = dict(zip((variables[v] for v in order), indices, strict=True))
 
@@ -3315,34 +3600,75 @@ class HelionChoices(InductorChoices):
         )
         if native and config.backend == "cute":
             # Expose competing placements to fusion (realize_dot_operand).
-            # A pad is computed by its own kernel, and the dot reads its buffer
-            # as tiles. For a @ b with b [512, 197951] column-major, whose N
-            # pad_mm pads to 197952:
-            #     # helion_fused_mm_0: the pad
-            #     for tile_y, tile_x in hl.tile([512, 197952]):
+            # A retained pad aligns the rows. For a @ b with row-major
+            # b [528, 483], the dot reads the padded buffer directly:
+            #     for tile_y, tile_x in hl.tile([528, 488]):
+            #         tmp5 = hl.load(in0, [tile_y, tile_x], extra_mask=tmp4).to(torch.float32)
             #         ...
-            #         out0[tile_y, tile_x] = tmp12.to(torch.bfloat16)
-            #     # helion_fused_mm_1: the matmul
+            #         out0[tile_y, tile_x] = tmp13.to(torch.bfloat16)
+            #     # in the dot
             #         tmp1 = in1[tile_r, tile_x]
             #         acc = torch.addmm(acc, tmp0, tmp1)
-            # Inlined in the dot, each [tile_r, tile_x] tile of the pad is
-            # recomputed for every tile_y, by a masked flat load of b:
-            #     tmp6 = hl.load(in1, [tile_r.index.reshape([tile_r, 1]) + 512*(tile_x.index)], extra_mask=tmp5).to(torch.float32)
-            #     tmp8 = torch.where(tmp5, tmp6, tmp7)
-            #     ...
-            #     acc = torch.addmm(acc, tmp0, tmp14)
-            # which CuTe runs on its SIMT dot: 50.5 ms against 1.0 ms for both
-            # kernels (256 x 197951 x 512 on a B200, default configs). Triton
-            # keeps the pad in the dot, where it costs the mask arithmetic of
-            # loads the dot makes anyway: 125 us, against 486 us for both
-            # kernels, whose pad reads and writes all of b.
-            for operand in (mat1, mat2):
-                realize_dot_operand(operand)
+            # Inlining the masked load would recompute the pad at each
+            # tile_y and lose the aligned input to the tensor core dot.
+            *batch, m, k = mat1.get_size()
+            shape = (*batch, m, mat2.get_size()[-1], k)
+            for i, operand in enumerate((mat1, mat2)):
+                other = (mat2, mat1)[i]
+                plan = None
+                if (
+                    operand.maybe_get_layout() is None
+                    and other.maybe_get_layout() is not None
+                ):
+                    plan = self._plan(mat1, mat2, (1 - i,), aligned_peer=True)
+                realize_dot_operand(operand, plan=plan, left=i == 0, shape=shape)
         return native
 
     @staticmethod
+    def direct_matmul_loads(a: torch.Tensor, b: torch.Tensor) -> bool:
+        """Ask the backend about a pair of unpadded FX operands."""
+        return HelionChoices.matmul_load_plan(a, b).direct_loads
+
+    @staticmethod
+    def matmul_load_plan(
+        a: torch.Tensor, b: torch.Tensor, *, padding_split_k: bool | None = None
+    ) -> MatmulPlan:
+        """Ask the backend about a pair of FX operands."""
+        backend = _backend()
+        if backend is None or a.device.type != "cuda":
+            return MatmulPlan()
+        for t in (a, b):
+            if not all(
+                isinstance(d, int) for d in (*t.shape, *t.stride(), t.storage_offset())
+            ):
+                return MatmulPlan()
+        *batch, m, k = a.shape
+        n = b.shape[-1]
+        if min(m, n, k) <= 1 or k != b.shape[-2]:
+            return MatmulPlan()
+        facts = _facts(
+            a.dtype,
+            a.device,
+            rank=a.ndim,
+            batch=batch[0] if batch else None,
+            padding_split_k=padding_split_k,
+            m=m,
+            n=n,
+            k=k,
+            a_strides=a.stride(),
+            b_strides=b.stride(),
+            a_offset=a.storage_offset(),
+            b_offset=b.storage_offset(),
+        )
+        return backend.inductor_matmul_plan(facts)
+
+    @staticmethod
     def _plan(
-        mat1: IRNode, mat2: IRNode | None = None, operands: Sequence[int] = ()
+        mat1: IRNode,
+        mat2: IRNode | None = None,
+        operands: Sequence[int] = (),
+        *,
+        aligned_peer: bool = False,
     ) -> MatmulPlan:
         """The backend's plan for mat1 @ mat2 (torch.bmm at rank 3). Without mat2
         it reads mat1's dtype and device only; with it, the sizes, which
@@ -3395,7 +3721,12 @@ class HelionChoices(InductorChoices):
                 strides = tuple(int(stride) for stride in mat.get_layout().stride)
                 sizes[f"{name}_strides"] = strides
                 sizes[f"{name}_offset"] = storage_offset(mat)
-        facts = _facts(mat1.get_dtype(), mat1.get_device_or_error(), **sizes)
+        facts = _facts(
+            mat1.get_dtype(),
+            mat1.get_device_or_error(),
+            aligned_peer=aligned_peer,
+            **sizes,
+        )
         return backend.inductor_matmul_plan(facts)
 
     def realize_addmm_bias(self, bias: IRNode, mat1: IRNode, mat2: IRNode) -> None:
@@ -3484,10 +3815,9 @@ class HelionChoices(InductorChoices):
 
     @staticmethod
     def may_rewrite(mat1: IRNode) -> bool:
-        """Whether the backend may copy, stage or pad the operands of a matmul of
-        mat1, or transpose it as a bmm (MatmulPlan.may_rewrite). Reads no layout
-        and realizes nothing, so lowering/mm.py asks it before it reads a zero
-        pad's FX nodes."""
+        """Whether the backend may copy or stage operands of a matmul of mat1,
+        or transpose it as a bmm (MatmulPlan.may_rewrite). Reads no layout
+        and realizes nothing."""
         return (
             mat1.get_device_or_error().type == "cuda"
             and inductor_config.cuda_backend == "helion"
@@ -3534,31 +3864,32 @@ class HelionChoices(InductorChoices):
         if (mat1, mat2)[operand].maybe_get_layout() is None:
             # a Pointwise not yet realized, whose strides are Inductor's to pick
             return None
-        return self._plan(mat1, mat2, (operand,)).stage[operand]
-
-    def pad_matmul_output(
-        self, mat1: IRNode, mat2: IRNode, operand: int, *, exact: bool
-    ) -> bool:
-        """Whether helion.inductor computes mat1 @ mat2, the product of the source
-        of pad_mm's zero pad of mat1's M (operand 0) or mat2's N (operand 1),
-        into a padded output instead (lowering/mm.py, MatmulPlan.pad_output),
-        for a product it lowers as written. With `exact`, something can read
-        past the slices, so the pad holds eager's values, a reduction over the
-        other operand: declined where that operand is larger than the source,
-        which the pad kernel would copy."""
-        if not self._rewritable(mat1, mat2):
-            return False
-        source, other = (mat1, mat2)[operand], (mat1, mat2)[1 - operand]
-        if source.maybe_get_layout() is None:
-            return False
-        if exact and int(other.get_numel()) > int(source.get_numel()):
-            return False
-        return (
-            self._plan(mat1, mat2, (operand,)).pad_output[operand]
-            and self.stage_matmul_operand(mat1, mat2, 1 - operand) is None
-            and not self.transpose_matmul(mat1, mat2)
-            and not self.copy_matmul_b(mat1, mat2)
-        )
+        plan = self._plan(mat1, mat2, (operand,))
+        stage = plan.stage[operand]
+        if stage is not None or not plan.keep_k_loop or plan.row_alignment == 1:
+            return stage
+        # A private pointwise result can supply one aligned input at
+        # no extra copy cost. A second unaligned operand would leave
+        # both inputs on the scalar loading path.
+        other = (mat2, mat1)[operand]
+        if (
+            other.maybe_get_layout() is None
+            or not isinstance(
+                peer := V.graph.try_get_buffer(other.get_name()), ComputedBuffer
+            )
+            or not isinstance(peer.data, Pointwise)
+            # A lowering-inserted staging copy has no source op.
+            # Never use that copy to demand another for a plain dot.
+            or peer.get_origin_node() is None
+            or isinstance(peer.layout, FlexibleLayout)
+            or len(peer.get_size()) != 2
+            # The physical rows can run along M or N as well as K.
+            or int(peer.get_size()[-1]) % plan.row_alignment == 0
+            or peer.get_stride()[-1] != 1
+            or int(peer.get_stride()[-2]) % plan.row_alignment
+        ):
+            return stage
+        return self._plan(mat1, mat2, (operand,), aligned_peer=True).stage[operand]
 
     @staticmethod
     def should_use_persistent_reduction(
@@ -4042,7 +4373,7 @@ class HelionChoices(InductorChoices):
         copied, also accept rows that a kernel copies into shared memory element
         by element, e.g. x[:, 1:] or 628 BF16 values without a gap. With
         tma_columns, TMA still has to load the operand with the columns."""
-        # The dot needs dense operands to use tensor cores.
+        # The dot needs contiguous, non-overlapping rows to use tensor cores.
         # An expanded operand or a cast in the dot
         # can turn it into a scalar reduction. Check both input alignment
         # and the actual access: a[:, 1:] can start off the TMA boundary
@@ -4066,6 +4397,11 @@ class HelionChoices(InductorChoices):
         ):
             return False
         product = cast("Reduction", dot.data)
+        alignment = (
+            16 // product.src_dtype.itemsize
+            if product.src_dtype in (torch.bfloat16, torch.float16)
+            else None
+        )
         (r,) = body.reduce_vars
         for read in body.memory_usage[MemoryUsageType.LOAD]:
             index = body.indexing_exprs[read.index_name]
@@ -4089,7 +4425,11 @@ class HelionChoices(InductorChoices):
                 or len(axes) != 1
                 or (
                     order := memory_order(
-                        index, [*axes, r], body.var_ranges, padded=copied
+                        index,
+                        [*axes, r],
+                        body.var_ranges,
+                        padded=copied,
+                        row_alignment=alignment,
                     )
                 )
                 is None
@@ -4155,7 +4495,7 @@ class HelionChoices(InductorChoices):
         # align_matmul_reduction(). Lowering may have already expressed
         # the product as b.T @ a.T with a transposed output layout.
         layout = product.get_layout()
-        if not (layout.is_transposed() or layout.is_contiguous()):
+        if not (layout.is_transposed() or matrix_rows(product)):
             return False
         columns = HelionChoices.reduces_matrix_rows(dot)
         chained = bool(
@@ -4354,11 +4694,12 @@ class HelionChoices(InductorChoices):
         pointwise producer after its reduction (holds_reduction_prologue()). A dot
         may take a private operand broadcast over one output axis
         (project_dot_prologue).
+        A pointwise reader that needs coordinates as values can prevent
+        the backend from keeping the dot (unsupported_dot_coordinates), as can
+        one that stores the product through a view (unsupported_dot_view).
         The projected producer may only fuse into its consumer. A terminal
         matrix reduction finishes its group. A full row writes the
-        result directly, a fold uses just its partials.
-        A pointwise reader that stores the product through a view can prevent
-        the backend from keeping the dot (unsupported_dot_view)."""
+        result directly, a fold uses just its partials."""
         if config.backend == "cute" and any(
             isinstance(group, FusedSchedulerNode)
             and HelionChoices.matmul_reduction(group.get_nodes())
@@ -4376,7 +4717,12 @@ class HelionChoices(InductorChoices):
             and device.type == "cuda"
         ):
             nodes = [*node1.get_nodes(), *node2.get_nodes()]
-            if unsupported_dot_view(nodes) or unsupported_stores_beside_dot(nodes):
+            if (
+                unsupported_side_output(nodes)
+                or unsupported_dot_coordinates(nodes)
+                or unsupported_dot_view(nodes)
+                or unsupported_stores_beside_dot(nodes)
+            ):
                 return False
             if split_products(node1, node2):
                 return False

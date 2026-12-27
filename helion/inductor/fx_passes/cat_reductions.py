@@ -88,7 +88,8 @@ def target(node: torch.fx.Node) -> Callable[..., Any]:
 # strides and offset (the scatters: select_scatter, slice_scatter and
 # diagonal_scatter, as as_strided_scatter, clone the storage from its element
 # 0, so cat([a, b], -1)[:, 32:].select_scatter(src, 0, 0)
-# .as_strided((4, 32), (40, 1), 0) reads a).
+# .as_strided((4, 32), (40, 1), 0) reads a). Reinterpreting a dtype can
+# also require a stride or offset the slice would lose on its own.
 STORAGE_OPS = frozenset(
     {
         aten.as_strided,
@@ -102,6 +103,8 @@ STORAGE_OPS = frozenset(
         aten._reshape_alias_copy,
         aten.resize_,
         aten.resize_as_,
+        aten.view_as_complex,
+        torch.ops.prims.view_of_dtype,
         aten.set_,
         aten.set,
         torch.ops.prims.as_strided,
@@ -117,7 +120,7 @@ UNMARKED_VIEWS = frozenset(
 )
 
 
-def needs_cat_storage(node: torch.fx.Node) -> bool:
+def needs_cat_storage(node: torch.fx.Node, *, allow_output: bool = False) -> bool:
     """Whether the slice `node` must stay a view of the cat's storage, where a
     part has its own: when what reads it, directly or through views of `node`,
     can reach the storage past it. An ATen or prims op reads the elements of
@@ -130,10 +133,15 @@ def needs_cat_storage(node: torch.fx.Node) -> bool:
     well, out.as_strided((4, 8), (40, 1), 32). The slice also stays when an op
     writes into it or a view of it, x[:, :32].add_(1), a write the cat's other
     readers must see. The views of an op with several (split, unbind, chunk)
-    are the getitems of its result."""
+    are the getitems of its result. For padding added by Inductor, allow_output
+    skips the output check through any number of views: only the original
+    unpadded storage is visible to the caller."""
     views = [node]
     while views:
-        for user in views.pop().users:
+        node = views.pop()
+        for user in node.users:
+            if allow_output and user.op == "output":
+                continue
             target = user.target
             if user.op == "call_function" and target is operator.getitem:
                 views.append(user)
@@ -143,7 +151,10 @@ def needs_cat_storage(node: torch.fx.Node) -> bool:
                 or not isinstance(target, torch._ops.OpOverload)
                 or target.namespace not in ("aten", "prims")
                 or target.overloadpacket in STORAGE_OPS
-                or writes_operand(user)
+                # Viewing BF16 pairs as int32 requires an even row stride.
+                or target is aten.view.dtype
+                or target is aten.view_copy.dtype
+                or writes_operand(user, node)
             ):
                 return True
             if target.is_view or target.overloadpacket in UNMARKED_VIEWS:
@@ -151,13 +162,19 @@ def needs_cat_storage(node: torch.fx.Node) -> bool:
     return False
 
 
-def writes_operand(node: torch.fx.Node) -> bool:
-    """Whether `node` writes into one of its operands (add_, copy_)."""
+def writes_operand(node: torch.fx.Node, operand: torch.fx.Node) -> bool:
+    """Whether `node` writes into `operand`, as add_(operand, x) does.
+    copy_(out, operand), which torch.mm(a, b, out=out) becomes, reads it."""
     target = node.target
-    return isinstance(target, torch._ops.OpOverload) and any(
-        argument.alias_info is not None and argument.alias_info.is_write
-        for argument in target._schema.arguments
-    )
+    if not isinstance(target, torch._ops.OpOverload):
+        return False
+    for i, argument in enumerate(target._schema.arguments):
+        if argument.alias_info is None or not argument.alias_info.is_write:
+            continue
+        value = node.args[i] if i < len(node.args) else node.kwargs.get(argument.name)
+        if value is operand or (isinstance(value, (list, tuple)) and operand in value):
+            return True
+    return False
 
 
 def pointwise(node: torch.fx.Node) -> bool:

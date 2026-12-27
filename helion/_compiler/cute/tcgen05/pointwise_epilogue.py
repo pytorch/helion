@@ -163,6 +163,37 @@ class _Val:
     rounded_dtype: torch.dtype | None = None
 
 
+def supports_tensorssa_op(name: str) -> bool:
+    """Operations implemented by the register handler, including its unary tables."""
+    return (
+        name in _UNARY_TRANSCENDENTAL_MATH_OPS
+        or name in _UNARY_ROUNDING_MATH_OPS
+        or (not name.startswith("_") and name in vars(_TensorSSAOpsHandler))
+    )
+
+
+def supports_tensorssa_integer_op(
+    name: str, dtype: torch.dtype, constant: float | None
+) -> bool:
+    """Whether the register handler takes an op on integers of ``dtype``.
+    ``constant`` is the value of a literal last operand, as 3 in ``x << 3``."""
+    # lower_pointwise_to_tensorssa() takes no division that rounds its quotient
+    # (rounds_its_quotient()), as x // 7 does. torch.fmod(x, 7) is no division.
+    if name in ("floordiv", "truncdiv", "remainder", "where"):
+        return False
+    if name == "mod":
+        return bool(constant)
+    if name == "bitwise_left_shift":
+        bits = dtype.itemsize * 8 - (2 if dtype in _SIGNED_INT_DTYPES else 1)
+        return constant is not None and 0 <= constant <= bits
+    # KNOWN_GAPS.md, ptxas-signed-extrema-chains
+    if name in ("maximum", "minimum"):
+        return dtype in (torch.bool, torch.int8, torch.uint8)
+    if name == "relu":
+        return dtype == torch.int8
+    return name != "sign" or dtype in _SIGNED_INT_DTYPES
+
+
 def is_tensorssa_dtype(dtype: torch.dtype) -> bool:
     """Whether ``dtype`` is supported as a ``cute.TensorSSA`` fragment element type."""
     return dtype in _TENSORSSA_DTYPE_STR

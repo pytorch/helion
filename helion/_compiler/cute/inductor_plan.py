@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+from itertools import starmap
 import pathlib
 import sys
 from typing import TYPE_CHECKING
@@ -17,7 +18,9 @@ from typing import Any
 import torch
 from torch._inductor.runtime.hints import DeviceProperties
 
+from ..._utils import cdiv
 from ..._utils import next_power_of_2
+from ..._utils import prev_power_of_2
 from ...runtime.cute import arg_signature
 from .. import inductor_matmul
 from ..inductor_matmul import MatmulPlan
@@ -30,6 +33,7 @@ from . import dense_aligned_n
 from . import radix_store
 from . import stage_aligned_operands
 from . import strategies
+from . import target_facts
 from . import tcgen05_constants
 from .cute_mma_dag import mma_dag_takes_row
 from .dense_aligned_n import dense_aligned_n_sixteen_bit
@@ -37,6 +41,8 @@ from .dense_aligned_n import transposed_pair_tile_orientation
 from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
 from .stage_aligned_operands import STAGING_MIN_ELEMENTS
 from .tcgen05 import dual_b
+from .tcgen05 import epilogue_dag
+from .tcgen05 import pointwise_epilogue
 from .tcgen05 import search_plan
 from .tcgen05.search_plan import batched_narrow_n_rejected
 from .tcgen05.search_plan import tcgen05_copies_n_major_b
@@ -52,6 +58,8 @@ from .tcgen05.search_plan import tcgen05_transposes_skinny_batched_product
 from .tcgen05.search_plan import tcgen05_transposes_skinny_product
 from .tcgen05.search_plan import tcgen05_transposes_wave_quantized_batched_product
 from .tcgen05.search_plan import tcgen05_transposes_wide_tf32_product
+from .tcgen05_config import seeds
+from .tcgen05_config import surface
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -69,12 +77,17 @@ RULE_MODULES = (
     cute_warp_mma_gemm,
     dense_aligned_n,
     dual_b,
+    epilogue_dag,
+    inductor_matmul,
+    pointwise_epilogue,
     radix_store,
     stage_aligned_operands,
     strategies,
     search_plan,
     arg_signature,
-    inductor_matmul,
+    seeds,
+    surface,
+    target_facts,
     tcgen05_constants,
     sys.modules[__name__],
 )
@@ -87,6 +100,30 @@ def rules_key() -> str:
         pathlib.Path(str(module.__file__)).read_bytes() for module in RULE_MODULES
     )
     return hashlib.sha256(b"".join(sources)).hexdigest()
+
+
+def supports_matmul_side_output(
+    products: int,
+    full_tiles: bool,
+    scalars: frozenset[torch.dtype],
+    ops: frozenset[str],
+    dtypes: frozenset[torch.dtype],
+    integer_ops: frozenset[tuple[str, torch.dtype, float | None]],
+    scalar_ops: frozenset[str],
+) -> bool:
+    # tcgen05_aux_only_epilogue_stores needs one accumulator. Its
+    # auxiliary tensors are full tiles or floating-point scalars.
+    return (
+        products == 1
+        and full_tiles
+        and scalars <= epilogue_dag._FLOAT_AUX_DTYPES
+        and all(pointwise_epilogue.supports_tensorssa_op(op) for op in ops)
+        and all(starmap(pointwise_epilogue.supports_tensorssa_integer_op, integer_ops))
+        # torch.sign(s), torch.pow(s, t) and torch.where(s > 0, x, y) have no
+        # fragment to work on.
+        and scalar_ops.isdisjoint(("sign", "where", "pow", "atan2", "copysign"))
+        and all(pointwise_epilogue.is_tensorssa_dtype(dt) for dt in dtypes)
+    )
 
 
 def takes_tcgen05(facts: MatmulFacts, *, small_n: bool = False) -> bool:
@@ -408,6 +445,7 @@ def _tf32_products(facts: MatmulFacts, m: int, n: int, k: int) -> MatmulPlan | N
             k_splits=splits,
             loop_tile=shared,
             warp_side=side,
+            bk=bk,
         ),
     )
 
@@ -485,14 +523,20 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
             m, n, k, facts.dtype, small_n_supported=small_n
         )
         plan["keep_k_loop"] = single_tcgen05
+        # out[y, x] = torch.where(y.index[:, None] < rows, acc, 0.)
+        # needs coordinates the TensorSSA handler cannot supply. The
+        # fragment epilogue can recover them for a batched store, but
+        # a plain matrix would fall back to a warp MMA.
+        plan["epilogue_coordinates"] = not single_tcgen05 or facts.rank != 2
         # A shifted TMA load is itself a prologue. The matcher can use
         # it for a plain dot but cannot combine it with a transform.
         # Use the same TensorMap test as the device matcher, including
         # the stride between matrices in a batch.
         itemsize = facts.dtype.itemsize
         direct = all(
-            arg_signature.tensor_map_describes(
-                (offset or 0) * itemsize,
+            offset is not None
+            and arg_signature.tensor_map_describes(
+                offset * itemsize,
                 ((s == 1, s * itemsize) for s in strides),
             )
             for strides, offset in ((a, facts.a_offset), (b, facts.b_offset))
@@ -516,6 +560,7 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 _, bn = search_plan._pair_tile_columns(n, widths)
             else:
                 bn = search_plan.tcgen05_n_cover(n, facts.dtype)
+            bk = dense_aligned_n.DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
             min_side = min(tcgen05_constants.COLLECTIVE_M_SIZES)
             spans = (1, 1)
             if not direct:
@@ -558,8 +603,9 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 facts.sm_count,
                 bm,
                 bn,
+                bk,
+                2 if paired else 1,
                 facts.dtype.itemsize,
-                ctas=2 if paired else 1,
                 loop_tile=loop_tile,
                 register_tiles=register_tiles,
                 # 5 to 7 columns round up to that tile in any case.
@@ -632,6 +678,57 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
                 b_strides=(b[0], b[1]),
                 num_sms=facts.sm_count,
             )
+            tile = plan.get("tile")
+            # If pad_mm already writes a dense B, a K-major copy can
+            # split a TMA row across an extra L2 sector. For example,
+            # in1[tile_r, tile_x] on K-major B[40, 1056] has an
+            # 80-byte pitch. A 32-element bf16 load touches three
+            # sectors on odd rows and two on even rows. N-major
+            # rows start aligned when their pitch is a sector multiple.
+            # A final partial tile touches the same number of sectors
+            # from either start. Count full tiles at a representative
+            # power-of-two depth that fits K. Charge one pass over B
+            # for losing coalescing in the copy. Check the pair width
+            # even on grids too small to pay for another copy.
+            sector = search_plan.TCGEN05_L2_SECTOR_BYTES
+            pitch = k * facts.dtype.itemsize
+            if (
+                tile is not None
+                and not plan["transpose"]
+                and b[-1] == 1
+                and b[-2] * facts.dtype.itemsize % sector == 0
+                and pitch % sector == sector // 2
+                and search_plan.tcgen05_k_major_b_width(n, facts.dtype) is None
+            ):
+                full_tiles = k // prev_power_of_2(k, tile.bk)
+                reads = cdiv(m, tile.bm) * full_tiles
+                plan["prefer_n_major_b"] = reads * (sector // 2) > pitch
+    if (
+        facts.padding_split_k is not None
+        and native
+        and plan.get("direct_loads")
+        and "tile" in plan
+    ):
+        # Estimate one wave at the representative single-CTA width.
+        # A pair or a cluster can divide that work among several SMs.
+        # After a transpose the padded rows are the search's columns.
+        rows, cols = (n, m) if plan["transpose"] else (m, n)
+        ctas = 2 if surface.paired_pipeline_full_tiles(rows, cols, k) else 1
+        if facts.padding_split_k:
+            for _, _, _, splits in seeds.one_cta_cluster_split_tiles(
+                rows,
+                cols,
+                k,
+                num_sms=facts.sm_count,
+                capability=facts.capability,
+                choices=tcgen05_constants.TCGEN05_SPLIT_K_SEARCH_CHOICES,
+                tma_store=True,
+            ):
+                ctas = max(ctas, splits)
+        width = tcgen05_constants.TCGEN05_ONE_CTA_MAX_BLOCK_M
+        columns = min(width, search_plan.tcgen05_n_cover(cols, facts.dtype))
+        wave = facts.sm_count * width * columns // ctas
+        plan["padding_macs"] = max(m * n, wave) * k
     plan["stage"] = (
         _staged_row_stride(facts, k, 0, m * k, a, facts.a_offset),
         _staged_row_stride(facts, k, 1, k * n, b, facts.b_offset),
@@ -642,10 +739,6 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         and plan["stage"] == (None, None)
     ):
         plan["scalar_peer"] = _scalar_peer(facts, m, n, k)
-    plan["pad_output"] = (
-        _loads_k_major_rows(facts, 0, a, facts.a_offset),
-        _loads_k_major_rows(facts, 1, b, facts.b_offset),
-    )
     return MatmulPlan(**plan)
 
 
@@ -734,25 +827,16 @@ def _staged_row_stride(
         strides is None
         or strides[k_dim] != 1
         or strides[1 - k_dim] == 0
-        or numel < STAGING_MIN_ELEMENTS
+        or (numel < STAGING_MIN_ELEMENTS and not facts.aligned_peer)
         or _aligned(facts, strides[1 - k_dim], offset)
     ):
         return None
-    align = STAGED_ALIGNMENT_BYTES // facts.dtype.itemsize
+    # Both operands must support the same TMA pipeline. With only one
+    # aligned, each runs a scalar loop copying in0[_gm, _gk] into sA
+    # or in1[_gk, _gn] into sB. Finish the pair with the minimum pitch.
+    align = (
+        tcgen05_constants.TCGEN05_TMA_ROW_ALIGN_BYTES
+        if facts.aligned_peer
+        else STAGED_ALIGNMENT_BYTES
+    ) // facts.dtype.itemsize
     return -(-k // align) * align
-
-
-def _loads_k_major_rows(
-    facts: MatmulFacts,
-    operand: int,
-    strides: tuple[int, ...] | None,
-    offset: int | None,
-) -> bool:
-    """Whether the TMA producer loads operand `operand`'s K-major rows as they
-    are."""
-    k_dim = 1 - operand
-    return (
-        strides is not None
-        and strides[k_dim] == 1
-        and _aligned(facts, strides[1 - k_dim], offset)
-    )

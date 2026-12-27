@@ -32,6 +32,11 @@ class MatmulFacts:
     b_strides: tuple[int, ...] | None = None
     a_offset: int | None = None
     b_offset: int | None = None
+    # A pad_mm cost query supplies torch's permission to split K.
+    padding_split_k: bool | None = None
+    capability: tuple[int, int] | None = None
+    # The other operand is written directly to aligned intermediate rows.
+    aligned_peer: bool = False
     # Number of dot updates in each K loop of a proposed fusion.
     products_per_loop: tuple[int, ...] = ()
     # A read with no matrix stride proof needs per-thread indexing.
@@ -67,8 +72,9 @@ class MatmulTile:
     sm_count: int
     bm: int
     bn: int
-    itemsize: int
+    bk: int
     ctas: int
+    itemsize: int
     rates: MatmulRates | None = None
     # Output tile of one product in the proposed group. This can
     # be a shared-input MMA or one of several serial K loops.
@@ -113,8 +119,6 @@ class MatmulPlan:
     copy_b_k_major: bool = False
     # Row strides of aligned copies of a and b; None reads an operand as it is.
     stage: tuple[int | None, int | None] = (None, None)
-    # Whether pad_mm's zero pad of a's M (b's N) may move to the output.
-    pad_output: tuple[bool, bool] = (False, False)
     # Alignment in elements of an intermediate row that a dot can read directly.
     row_alignment: int = 1
     # All supplied strides admit direct tile loads without alignment copies.
@@ -122,6 +126,9 @@ class MatmulPlan:
     # Even after materializing the transform, the plain dot must load
     # its other input with per-thread copies.
     scalar_peer: bool = False
+    # When B must be copied anyway, prefer a row-major destination.
+    # This never requests an additional copy.
+    prefer_n_major_b: bool = False
     # A kernel's dot keeps its K loop however short K is, or reads K whole.
     keep_k_loop: bool = False
     whole_k: bool = False
@@ -131,7 +138,13 @@ class MatmulPlan:
     # Scalar issue slots per output and K step for the proposed loops.
     # Zero if the backend did not estimate scalar work.
     scalar_issues: int = 0
+    # Can pointwise consumers use tile coordinates as values without
+    # losing the planned dot implementation?
+    epilogue_coordinates: bool = True
     tile: MatmulTile | None = None
+    # Equivalent multiply-adds on a short grid, including idle SMs.
+    # Only reported for padding queries with direct operand loads.
+    padding_macs: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)

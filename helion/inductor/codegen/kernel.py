@@ -2224,10 +2224,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             (size - 1) * stride
             for size, stride in zip(sizes, strides, strict=True)
         )
-        # The storage size can be symbolic, e.g. x[0] @ w with x [s, 40, 72] and a
-        # dynamic s: end = 2879 < 2880 * s holds since s >= 2.
+        # In-place padding allocates the whole last row and fills its tail.
+        # For a computed [M, 1081] with stride (1088, 1), a padded dot reads
+        # in0[tile_y, tile_r] from a [M, 1088] view. Its fill writes
+        # out0[tile_y, tile_x] through a [M, 7] view starting at 1081.
+        # The layout's storage size would flatten both, losing the matrix
+        # load. An input with that stride can end after 1081 elements in
+        # the last row.
         sizevars = V.graph.sizevars
         first, stop = storage_range(buffer)
+        if isinstance(buffer, ComputedBuffer):
+            stop = V.graph.get_allocation_storage_size(buffer)
+        # The storage size can be symbolic, e.g. x[0] @ w with x [s, 40, 72] and a
+        # dynamic s: end = 2879 < 2880 * s holds since s >= 2.
         if (
             not sizevars.statically_known_geq(offset, first)
             or any(stride < 0 for stride in strides)

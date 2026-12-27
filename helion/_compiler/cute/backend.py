@@ -4806,6 +4806,23 @@ class CuteBackend(Backend):
                 return f"{index_dtype}(cute.arch.block_idx()[0] // {divisor})"
         return f"{index_dtype}(cute.arch.block_idx()[{dim}])"
 
+    def supports_matmul_side_output(
+        self,
+        *,
+        products: int,
+        full_tiles: bool,
+        scalars: frozenset[torch.dtype],
+        ops: frozenset[str],
+        dtypes: frozenset[torch.dtype],
+        integer_ops: frozenset[tuple[str, torch.dtype, float | None]] = frozenset(),
+        scalar_ops: frozenset[str] = frozenset(),
+    ) -> bool:
+        from .inductor_plan import supports_matmul_side_output
+
+        return supports_matmul_side_output(
+            products, full_tiles, scalars, ops, dtypes, integer_ops, scalar_ops
+        )
+
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         from .inductor_plan import matmul_plan
 

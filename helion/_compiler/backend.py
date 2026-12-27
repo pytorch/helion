@@ -2633,6 +2633,30 @@ class Backend(abc.ABC):
         """The Inductor ``OpsHandler`` the pointwise lowering prints elementwise ops through."""
         raise exc.BackendUnsupported(self.name, "Inductor OpOverrides")
 
+    def supports_matmul_side_output(
+        self,
+        *,
+        products: int,
+        full_tiles: bool,
+        scalars: frozenset[torch.dtype],
+        ops: frozenset[str],
+        dtypes: frozenset[torch.dtype],
+        integer_ops: frozenset[tuple[str, torch.dtype, float | None]] = frozenset(),
+        scalar_ops: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Can the product's tile also write an independent pointwise result?
+
+        products counts native dots in the group. full_tiles requires a
+        non-scalar read and affine, full-size reads for all non-scalars.
+        scalars gives the device scalar dtypes in the store expression.
+        integer_ops gives the ops on integers with their dtype and a literal
+        last operand: ("floordiv", torch.int32, 7) for x // 7.
+        scalar_ops gives the ops whose first operand is computed from scalar
+        tensors alone: "sign" for torch.sign(s), "where" for
+        torch.where(s > 0, x, y).
+        """
+        return True
+
     def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
         """How helion.inductor lowers the matmul ``facts`` describes in kernels
         of this backend; the default plan lowers it as written."""

@@ -2437,6 +2437,22 @@ class TestInductorCute(InductorBackendTestCase):
                 )
 
     @needs_native_matmul
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_independent_matmul_store(self):
+        def fn(a, w, x, b):
+            v = x + b
+            return v.relu(), v + a @ w.T
+
+        # The row broadcast needs per-element coordinates even after
+        # removing the input padding. Check both results at the tail.
+        a = torch.ones((127, 128), device=DEVICE, dtype=torch.bfloat16)
+        w = torch.ones((256, 128), device=DEVICE, dtype=a.dtype)
+        x = torch.ones((256, 127), device=DEVICE, dtype=a.dtype).T
+        b = torch.arange(-128, 128, device=DEVICE, dtype=a.dtype)
+        args = (a, w, x, b)
+        self.compile(fn, *args, backend="cute", expected=fn(*args), tol=0)
+
+    @needs_native_matmul
     def test_matmul_terminal_cast(self):
         # Each product is exact in BF16, so rounding it there or keeping
         # the FP32 accumulator gives one result. The values include ties
@@ -3464,70 +3480,167 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         b = randn(3, 61, 66, dtype=torch.float16)
         self.compile(fn, a, b, backend="cute")
 
+    def assertDotShape(self, source, *shape):
+        # The matmul plan can transpose the product, keeping its batch axis.
+        *batch, m, n = shape
+        self.assertRegex(source, DOT_RE)
+        self.assertTrue(
+            f"hl.tile({[*batch, m, n]})" in source
+            or f"hl.tile({[*batch, n, m]})" in source,
+            source,
+        )
+
     @needs_native_matmul
-    @config.patch(force_shape_pad=True)
+    @config.patch(shape_padding=True, force_shape_pad=True, strict_output_strides=False)
     def test_padded_operand(self):
-        # pad_mm pads N from 1001 to 1008; over an N-major b the pad is a kernel of its
-        # own, whose output the dot reads as tiles.
+        # pad_mm pads N from 1001 to 1008. An N-major b needs the pad kernel.
         a, b = randn(64, 128), randn(128, 1001)
         sources = self.compile(torch.matmul, a, b, tol=1e-2, backend="cute")
         self.assertEqual([bool(DOT_RE.search(s)) for s in sources], [False, True])
         self.assertNotIn("hl.load(", sources[1])
-        # Over a K-major b the product writes the first 1001 columns of the padded
-        # output (HelionChoices.pad_matmul_output()). The graph returns the slice, so
-        # the pad columns hold eager's sum(|a| * 0, 1) (_pad_of_product()).
-        a, b = randn(64, 128), randn(1001, 128).t()
+
+        # With aligned K-major rows the SM100 dot reads the original tensors,
+        # including when the product itself is returned.
+        b = randn(1001, 128).t()
         sources = self.compile(torch.matmul, a, b, backend="cute")
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.assertEqual([bool(DOT_RE.search(s)) for s in sources], [False, True])
             self.assertIn("tmp1 = in1[tile_r, tile_x]", sources[1])
             self.assertNotIn("hl.load(", sources[1])
             return
-        (dot,) = [s for s in sources if DOT_RE.search(s)]
-        self.assertIn("for tile_y, tile_x in hl.tile([64, 1001]):", dot)
-        self.assertIn("tmp1 = in1[tile_r, tile_x]", dot)
+        (dot,) = sources
+        self.assertDotShape(dot, 64, 1001)
         self.assertNotIn("hl.load(", dot)
-        self.assertTrue(any("torch.abs(" in s and "torch.sum(" in s for s in sources))
-        self.assertIn(
-            "empty_strided_cuda((64, 1008), (1008, 1), torch.bfloat16)", self.code
+        self.assertEqual(self.result.stride(), (1008, 1))
+
+        # Joint-graph pad_mm can run before stride recording. AOTAutograd
+        # must be able to replay the flattened view on this same output.
+        def aliases(a, b):
+            y = a @ b
+            return y, y.view(-1)
+
+        self.compile(aliases, a.detach().requires_grad_(), b, backend="cute")
+        matrix, flat = self.result
+        self.assertEqual(matrix.data_ptr(), flat.data_ptr())
+        self.assertEqual(matrix.stride(), (1001, 1))
+
+        with config.patch(strict_output_strides=True):
+            self.compile(torch.mm, a.detach().requires_grad_(), b, backend="cute")
+            self.assertEqual(self.result.stride(), (1001, 1))
+
+        # A separate differentiable output also runs the joint graph,
+        # but AOTAutograd does not replay aliases of a non-grad result.
+        def transpose(a, b, c):
+            y = a @ b
+            return y, y.T, c.relu()
+
+        def views(a, b, c):
+            y = a @ b
+            return y.view(-1), y.T, c.relu()
+
+        for fn in (transpose, views):
+            with config.patch(strict_output_strides=True):
+                self.compile(fn, a, b, randn(16).requires_grad_(), backend="cute")
+            base, view, _ = self.result
+            self.assertEqual(base.data_ptr(), view.data_ptr())
+            self.assertEqual(view.stride(), (1, 1001))
+
+        # A pad of M disappears too, leaving the epilogue in the dot.
+        (dot,) = self.compile(lambda a, b: (a @ b).relu(), b.t(), a.t(), backend="cute")
+        self.assertDotShape(dot, 1001, 64)
+        self.assertIn("torch.relu(", dot)
+
+    @needs_native_matmul
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_padded_linear_and_bmm(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matmul scheduling")
+
+        # addmm loses both input pads and the zeros concatenated to the bias.
+        (dot,) = self.compile(
+            lambda x, w, bias: F.linear(x, w, bias).relu(),
+            randn(125, 128).sign(),
+            randn(1001, 128).sign(),
+            randn(1001).sign(),
+            backend="cute",
+            tol=0,
         )
-        # Where every reader reads within the slice, a small kernel zeroes the pad.
-        relu = lambda a, b: torch.matmul(a, b).relu()  # noqa: E731
-        sources = self.compile(relu, a, b, backend="cute")
-        self.assertTrue(
-            any(
-                "tmp0 = 0.0" in s and "hl.full([], tmp0, dtype=torch.float32)" in s
-                for s in sources
+        self.assertDotShape(dot, 125, 1001)
+        self.assertIn("torch.relu(", dot)
+
+        # Odd K with 128-element row strides. Neither side may read past K.
+        a, b = randn(3, 127, 128), randn(3, 91, 128)
+        a[..., 125:] = b[..., 125:] = float("nan")
+        (dot,) = self.compile(torch.bmm, a[..., :125], b[..., :125].mT, backend="cute")
+        self.assertDotShape(dot, 3, 127, 91)
+        self.assertIn("for tile_r in hl.tile(125):", dot)
+
+        # Keep a single backing buffer even if comprehensive padding
+        # could align its batch stride by adding extra elements.
+        with config.patch(strict_output_strides=True, comprehensive_padding=True):
+            self.compile(
+                lambda x, w: torch.bmm(x, w.mT).chunk(3, -1),
+                randn(3, 125, 128),
+                randn(3, 121, 128),
+                backend="cute",
             )
-        )
-        self.assertFalse(any("torch.abs(" in s for s in sources))
-        # An M pad over a K-major a likewise: the pad rows hold sum(|b| * 0, 0).
-        a, b = randn(1001, 128), randn(64, 128).t()
-        sources = self.compile(torch.mm, a, b, backend="cute")
-        (dot,) = [s for s in sources if DOT_RE.search(s)]
-        self.assertIn("for tile_y, tile_x in hl.tile([1001, 64]):", dot)
-        self.assertTrue(any("torch.abs(" in s and "torch.sum(" in s for s in sources))
-        self.assertIn(
-            "empty_strided_cuda((1008, 64), (64, 1), torch.bfloat16)", self.code
-        )
-        # A pad whose columns the program reads keeps its pad kernel: a @ 0 is NaN in a
-        # row of a that holds inf.
-        a, b = randn(64, 128), randn(1001, 128).t()
-        a[3, 5] = float("inf")
-        fn = lambda a, b: a @ F.pad(b, (0, 7))  # noqa: E731
-        sources = self.compile(fn, a, b, backend="cute")
-        self.assertEqual([bool(DOT_RE.search(s)) for s in sources], [False, True])
+        chunks = self.result
+        self.assertEqual([t.storage_offset() for t in chunks], [0, 41, 82])
+        for part in chunks:
+            self.assertEqual(part.stride(), (15125, 121, 1))
+            self.assertEqual(
+                part.untyped_storage().data_ptr(),
+                chunks[0].untyped_storage().data_ptr(),
+            )
+
+    @needs_native_matmul
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_explicit_padded_operand(self):
+        # The user wrote the pad. Keep the 1008-column dot even for a slice
+        # with the same bounds as pad_mm's. Its storage is observable:
+        # as_strided reads inf * 0 as NaN in the last seven columns of row 3.
+        def padded(a, b):
+            return a @ F.pad(b, (0, 7, 0, 0))
+
+        def sliced(a, b):
+            return padded(a, b)[:, :-7]
 
         def strided(a, b):
-            return (a @ F.pad(b, (0, 7)))[:, :1001].as_strided((64, 1008), (1008, 1))
+            return sliced(a, b).as_strided((64, 1008), (1008, 1))
 
-        # An as_strided that reads past the slice (_read_past()) reads eager's pad
-        # values; no kernel copies b.
-        sources = self.compile(strided, a, b, backend="cute")
-        (dot,) = [s for s in sources if DOT_RE.search(s)]
-        self.assertIn("for tile_y, tile_x in hl.tile([64, 1001]):", dot)
-        self.assertTrue(any("torch.abs(" in s and "torch.sum(" in s for s in sources))
-        self.assertNotIn("empty_strided_cuda((128, 1008)", self.code)
+        a, b = randn(64, 128), randn(1001, 128).t()
+        a[3, 5] = float("inf")
+        for fn in (padded, sliced, strided):
+            with self.subTest(fn=fn.__name__):
+                pad, dot = self.compile(fn, a, b, backend="cute")
+                self.assertNotRegex(pad, DOT_RE)
+                self.assertNotIn("torch.sum(", pad)
+                self.assertDotShape(dot, 64, 1008)
+                self.assertEqual(self.result.stride(), (1008, 1))
+                if fn is not sliced:
+                    self.assertTrue(self.result[3, 1001:].isnan().all())
+
+    @needs_native_matmul
+    @config.patch(shape_padding=False, assert_indirect_indexing=False)
+    def test_write_between_pad_and_dot(self):
+        # After removing the pad, the new read of a must still happen
+        # before the write. The FX rewrite precedes Inductor's reinplacing.
+        def fn(a, b, idx, v):
+            padded = F.pad(a, (0, 0, 0, 3))
+            a.index_put_((idx,), v)
+            return (padded @ b)[:125].relu()
+
+        a, b = randn(125, 128).sign(), randn(128, 128).sign()
+        idx = torch.tensor([0, 3], device=DEVICE)
+        v = -a[idx]
+        expected = fn(a.clone(), b, idx, v)
+        sources = self.compile(
+            fn, a, b, idx, v, expected=expected, backend="cute", tol=0
+        )
+        self.assertEqual(a[idx], v)
+        if DeviceProperties.create(torch.device(DEVICE)).major == 10:
+            (dot,) = (s for s in sources if DOT_RE.search(s))
+            self.assertDotShape(dot, 125, 128)
 
     @needs_native_matmul
     @config.patch(shape_padding=False)

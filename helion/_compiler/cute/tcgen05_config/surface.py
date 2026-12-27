@@ -549,6 +549,11 @@ def unbatched_pair128_m_edge_admitted(state: CuteTcgen05Config) -> bool:
     )
 
 
+def paired_pipeline_full_tiles(m: int, n: int, k: int) -> bool:
+    """Shape test for the whole-tile two-CTA paired pipeline."""
+    return m % 128 == 0 and n % 64 == 0 and k % 64 == 0
+
+
 def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -606,7 +611,7 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
         (
             state.batched_pair128_matrix
             or unbatched_pair128_m_edge_admitted(state)
-            or (m % 128 == 0 and n % 64 == 0 and k % 64 == 0)
+            or paired_pipeline_full_tiles(m, n, k)
         )
         and _tile_ok()
     )
