@@ -35,6 +35,10 @@ from __future__ import annotations
 import dataclasses
 import math
 import textwrap
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +92,7 @@ def render_round_subtile_loop(
     acc_rhs: str,
     acc_wait: bool,
     acc_release: bool,
+    packet_tail: Callable[[str, str], str] | None = None,
 ) -> str:
     """Render the per-tile TMA-store epilogue as rounds (see the module doc).
 
@@ -155,6 +160,14 @@ def render_round_subtile_loop(
             body.append(
                 f"{slot_name(names.trs_rd, slot)}.store({slot_name(names.acc_vec, slot)})"
             )
+            if packet_tail is not None:
+                # Subtile 3 of a two-subtile round reads slot 1. The TMA
+                # descriptor still ends at the preceding whole packet.
+                body.extend(
+                    packet_tail(
+                        str(subtile), slot_name(names.ttr_rd, slot)
+                    ).splitlines()
+                )
         for slot, subtile in enumerate(group):
             body.extend(
                 [
@@ -203,6 +216,7 @@ def render_last_tile_staging(
     acc_rhs: str,
     default_loop: str,
     acc_prelude: str = "",
+    packet_tail: str = "",
 ) -> str:
     """The plain TMA-store epilogue with its CTA's last tile staged in the
     drained A ring.
@@ -265,6 +279,7 @@ def render_last_tile_staging(
         "        with cute.arch.elect_one():",
         f"            {r.acc_pipeline}.consumer_release({r.acc_consumer_state})",
         f"    {r.trs_rd}.store({r.acc_vec})",
+        *textwrap.indent(packet_tail, "    ").splitlines(),
         (
             f"    cute.copy({r.tiled_copy_r2s}, {r.trs_rd}, "
             f"{names.trs_sd}[(None, None, None, cutlass.Int32(_tcgen05_subtile))])"

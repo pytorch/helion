@@ -12,6 +12,7 @@ that stored value (its auxiliary loads ride along). Each partial is
 ``part[tile_m, tile_n.id]``: one value per row and N tile, which the caller
 folds over the N tiles (``reference_partials`` computes them in torch).
 ``staged_rounded_row_sum`` stores a rounded sum and uses it in the matrix output.
+``staged_row_sum_into`` subtracts a row sum and stores into a matrix view.
 ``staged_pair_config`` exercises the reduction across paired CTAs. ``full_width_store``
 writes the complete sum to a vector with an optional matrix output.
 ``bmm_xy_partials`` stores the rounded matrix and reduces the same tile
@@ -222,6 +223,16 @@ def staged_rounded_row_sum(
         sums[tile_m, tile_n.id] = s
         y[tile_m, tile_n] = (v + s[:, None].float()).to(x.dtype)
     return y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def staged_row_sum_into(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for i in hl.tile(x.size(0)):
+        acc = hl.zeros([i, w.size(0)], dtype=torch.float32)
+        for t in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[i, t], w[:, t].T)
+        y = acc.to(out.dtype).float()
+        out[i, :] = (y - y.sum(1)[:, None]).to(out.dtype)
 
 
 def staged_pair_config() -> helion.Config:

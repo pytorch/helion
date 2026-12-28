@@ -1659,6 +1659,11 @@ def test_tma_clipped_edges_excludes_size_one_extents_and_dynamic_d_extents() -> 
         ([1, 256], {}, "cute.make_layout((cutlass.Int32(1), 256),"),
         ([256, 1], {}, "cute.make_layout((256, cutlass.Int32(1)),"),
         (
+            [1, 128],
+            {"d_flat_view": {"shape": [1, 128], "stride_dims": [0, 1]}},
+            "cute.make_layout((cutlass.Int32(1), 128),",
+        ),
+        (
             [1, 256],
             {"d_leading_passthrough": True},
             "cute.make_layout((cutlass.Int32(1), 256, arg2_shape0),",

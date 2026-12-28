@@ -400,6 +400,10 @@ class CuteTcgen05Config:
         # (``host_function_matmul_output_matches_extents``): the persistent
         # one-CTA N-edge tiles were measured on exact-shape outputs only.
         self.matmul_output_matches_extents: bool = True
+        # Whether every MMA store writes its tile in place
+        # (``host_function_matmul_stores_tiles``). Computed only for a kernel
+        # with an operand prologue.
+        self.matmul_stores_tiles: bool = True
         # The element size every matmul store writes, and whether every
         # destination is a fresh rank-2 allocation with contiguous rows
         # (``host_function_matmul_output_staging``): the staged store packs

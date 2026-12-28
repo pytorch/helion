@@ -13183,7 +13183,7 @@ these labelled lines.
   configs the heuristic's key picks one. It checks nothing else that the
   runtime keys a binding on: no runtime input specialization
   (`CompileEnvironment.runtime_input_specializations`, CuTe's packet
-  residues `cute_persistent_vec_alignment_matrix_v3` among them), no size
+  residues `cute_persistent_vec_alignment_matrix_v4` among them), no size
   guard fact (`BoundKernel._guarded_input_facts`), no dtype and no rank.
   The code is the binding's own, generated with its dispatch guards taken
   as enforced, so it holds for the class of the exporting call alone.
