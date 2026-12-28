@@ -65,6 +65,7 @@ from ..host_function import HostFunction
 from ..indexing_strategy import exact_tile_block_ids
 from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import is_tile_subscript
+from ..indexing_strategy import subscript_index_scale
 from ..indexing_strategy import subscript_tile_info
 from ..inductor_lowering import PointwiseLowering
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
@@ -15979,6 +15980,8 @@ def _tcgen05_operand_l2_prefetch_lines(
         # An M-major A and an N-major B prefetch along K instead
         # (``_tcgen05_operand_l2_prefetch_lines_mn_major``).
         return _tcgen05_operand_l2_prefetch_lines_mn_major(plan, max_lines=max_lines)
+    if not _operand_rows_addressable(plan):
+        return 0
     pair = 2 if plan.tcgen05_is_two_cta else 1
     return tcgen05_operand_l2_prefetch_lines(
         k=plan.k_total_size,
@@ -15988,12 +15991,97 @@ def _tcgen05_operand_l2_prefetch_lines(
     )
 
 
-def _operand_source_dim(info: _MmaOperandInfo | None, logical_dim: int) -> int:
-    """The argument layout dim a logical operand dim reads: the operand's own
-    dim, or for an operand transposed inside the kernel the source dim it
-    comes from (``_build_operand_l2_prefetch``)."""
-    order = None if info is None else info.source_to_logical_order
-    return logical_dim if order is None else order[logical_dim]
+def _operand_step_dim(info: _MmaOperandInfo | None, logical_dim: int) -> int | None:
+    """The argument layout dim that steps ``logical_dim`` of an operand, (M, K)
+    of A or (K, N) of B, whose other dim is contiguous in the argument. None if
+    there is no such dim: no prefetch finds the operand's lines.
+
+    It is the dim that the block of ``logical_dim`` indexes in the load, or the
+    slice of all its rows::
+
+        o[head, tile_m, tile_d]     o.layout.stride[1]
+        w[head, :, 0, tile_k].T     w.layout.stride[2]
+
+    The kernel can write the tile of ``torch.relu(w[tile_k, tile_n])`` by rows
+    of K for any ``w``. Stored by rows of N, ``w`` has none of those rows.
+    """
+    if info is None:
+        return logical_dim
+    source, fixed_n, head = info.source_fake, info.rhs_fixed_n, info.hier_k
+    if head is not None and head.k_in_size * source.element_size() % 128:
+        # (K goes on in the next head after whole lines: ``_operand_line_offset``)
+        return None
+    if fixed_n is not None:
+        dims = [fixed_n.rhs_k_stride_dim, fixed_n.rhs_n_stride_dim]
+    else:
+        env = CompileEnvironment.current()
+        subscripts = list(cast("Sequence[object]", info.load.args[1]))
+        if head is not None:
+            subscripts[head.k_out_dim] = 0
+        # The rows of batch 2, or of the second slot in w[tile_n, 1, tile_k],
+        # start at an offset that no prefetch adds.
+        dims = [dim for dim, index in enumerate(subscripts) if index != 0]
+        blocks = [subscript_index_scale(env, subscripts[dim])[0] for dim in dims]
+        if len(dims) != 2 or set(blocks) != {*info.block_ids[-2:]}:
+            return None
+        if blocks[0] != info.block_ids[-2]:
+            dims.reverse()
+    stride = source.stride(dims[1 - logical_dim])
+    return dims[logical_dim] if type(stride) is int and stride == 1 else None
+
+
+def _b_row_offset(plan: Tcgen05PipelinePlan) -> str:
+    """The first row of B, stored [N, K], that the tile reads.
+
+    ``plan.n_offset_var`` counts heads for ``w[head, :, tile_k].T`` of [8, 128,
+    K], whose rows are ``head * 128`` on, and pairs of rows for ``w[tile_n, 0,
+    tile_k].T`` beside ``w[tile_n, 1, tile_k].T``.
+    """
+    fixed_n = plan.rhs_operand.rhs_fixed_n
+    if fixed_n is None:
+        rows = 1
+    elif fixed_n.tiled_n_block_id is not None:
+        rows = 2
+    else:
+        rows = fixed_n.width if fixed_n.head_block_id is not None else 1
+    offset = plan.n_offset_var
+    return offset if rows == 1 else f"({offset} * cutlass.Int32({rows}))"
+
+
+def _operand_rows_addressable(plan: Tcgen05PipelinePlan) -> bool:
+    """Whether the prefetches of K-major A and B find the rows of both."""
+    analysis = plan.analysis
+    return analysis is None or (
+        _operand_step_dim(analysis.lhs, 0) is not None
+        and _operand_step_dim(analysis.rhs, 1) is not None
+    )
+
+
+def _operand_line_offset(
+    info: _MmaOperandInfo | None,
+    tensor: str,
+    line: str,
+    line_elems: int,
+    fn: DeviceFunction,
+) -> str:
+    """The element offset of the 128-byte line ``line`` of a K-major row.
+
+    A row of ``for head in hl.grid(32): for tile_d in hl.tile(128)`` over
+    ``o[head, tile_y, tile_d]`` goes on in the next head after its two lines::
+
+        (
+            cutlass.Int64(o.layout.stride[0]) * floordiv_nonneg(line, 2)
+            + cutlass.Int32(64) * mod_nonneg(line, 2)
+        )
+    """
+    if info is not None and info.hier_k is not None:
+        per_head = info.hier_k.k_in_size // line_elems
+        return (
+            f"cutlass.Int64({tensor}.layout.stride[{info.hier_k.k_out_dim}]) * "
+            f"{floordiv_nonneg_expr(fn, line, per_head)} + "
+            f"cutlass.Int32({line_elems}) * {mod_nonneg_expr(fn, line, per_head)}"
+        )
+    return f"cutlass.Int32({line_elems}) * {line}"
 
 
 def _l2_prefetch_stmt(tensor: str, index: str, dim: int, offset: str) -> str:
@@ -16096,7 +16184,7 @@ def _build_tma_l2_prefetch(
             (
                 a_atom,
                 a_views,
-                plan.n_offset_var,
+                _b_row_offset(plan),
                 plan.bn,
                 -(-plan.n_size // plan.bn),
                 a_guard,
@@ -16322,21 +16410,23 @@ def _build_operand_l2_prefetch(
     # on a grid of 2x2 clusters a B200 cannot co-schedule all of, a
     # later-wave tile prefetches its turns only after the release (slower,
     # never wrong).
-    for tensor, row_stride, offset, extent, cta_rows, tile_offset, tile, sharers in (
+    for tensor, info, row_dim, offset, extent, cta_rows, tile_offset, tile, sharers in (
         (
             plan.lhs_arg_name,
-            _operand_source_dim(None if analysis is None else analysis.lhs, 0),
+            None if analysis is None else analysis.lhs,
+            0,
             plan.m_offset_var,
             plan.m_size,
             plan.tcgen05_mma_bm // pair,
-            plan.n_offset_var,
+            _b_row_offset(plan),
             plan.bn,
             -(-plan.n_size // plan.bn),
         ),
         (
             plan.rhs_arg_name,
-            _operand_source_dim(None if analysis is None else analysis.rhs, 1),
-            plan.n_offset_var,
+            None if analysis is None else analysis.rhs,
+            1,
+            _b_row_offset(plan),
             plan.n_size,
             plan.tcgen05_mma_bn // pair,
             plan.m_offset_var,
@@ -16364,8 +16454,10 @@ def _build_operand_l2_prefetch(
             f"        for {r} in cutlass.range_constexpr({turns}):",
             f"            {k} = {first} + cutlass.Int32({step}) * cutlass.Int32({r})",
         ]
+        dim = _operand_step_dim(info, row_dim)
+        assert dim is not None  # (``_operand_rows_addressable``)
         prefetch = _l2_prefetch_stmt(
-            tensor, index, row_stride, f"cutlass.Int32({line_elems}) * {k}"
+            tensor, index, dim, _operand_line_offset(info, tensor, k, line_elems, fn)
         )
         if turns * step > lines:
             # (the last turn of a tile whose first line lies past the
@@ -16403,7 +16495,11 @@ def _tcgen05_pdl_l2_warmup_kblocks(
     an M-major A and an N-major B (K rows of lines) gain nothing
     (768x768x2048 CR on GB300: -0.2..+0.4%).
     """
-    if not (plan.tcgen05_mma_a_k_major and plan.tcgen05_mma_b_k_major):
+    if not (
+        plan.tcgen05_mma_a_k_major
+        and plan.tcgen05_mma_b_k_major
+        and _operand_rows_addressable(plan)
+    ):
         return 0
     return tcgen05_pdl_l2_warmup_kblocks(
         m=plan.m_size,
@@ -16429,6 +16525,7 @@ def _build_pdl_l2_warmup(
     epi_warps: int,
     release: str,
     names: Callable[[str], str],
+    fn: DeviceFunction,
 ) -> ast.stmt:
     """The epilogue warps of the grid's first ``TCGEN05_PDL_L2_WARMUP_CTAS``
     CTAs prefetch the first ``kblocks`` k-blocks of every A and B row into L2
@@ -16509,14 +16606,27 @@ def _build_pdl_l2_warmup(
     rows = m + plan.n_size
     cta_rows = tcgen05_pdl_l2_warmup_cta_rows(plan.m_size, plan.n_size)
     threads = 32 * epi_warps
-    analysis = plan.analysis
-    a_row_dim = _operand_source_dim(None if analysis is None else analysis.lhs, 0)
-    b_row_dim = _operand_source_dim(None if analysis is None else analysis.rhs, 1)
+    lhs = None if plan.analysis is None else plan.analysis.lhs
+    rhs = None if plan.analysis is None else plan.analysis.rhs
     cta, tid, k, j, local, row = (
         names(f"tcgen05_l2_warm_{field}")
         for field in ("cta", "tid", "line", "j", "local", "row")
     )
-    line = f"cutlass.Int32({line_elems}) * cutlass.Int32({k})"
+    line = f"cutlass.Int32({k})"
+    a_dim, b_dim = _operand_step_dim(lhs, 0), _operand_step_dim(rhs, 1)
+    assert a_dim is not None and b_dim is not None  # (``_operand_rows_addressable``)
+    prefetch_a = _l2_prefetch_stmt(
+        plan.lhs_arg_name,
+        row,
+        a_dim,
+        _operand_line_offset(lhs, plan.lhs_arg_name, line, line_elems, fn),
+    )
+    prefetch_b = _l2_prefetch_stmt(
+        plan.rhs_arg_name,
+        f"({row} - cutlass.Int32({m}))",
+        b_dim,
+        _operand_line_offset(rhs, plan.rhs_arg_name, line, line_elems, fn),
+    )
     in_cta = f"{local} < cutlass.Int32({cta_rows}) and " if cta_rows % threads else ""
     src = [
         (
@@ -16533,15 +16643,12 @@ def _build_pdl_l2_warmup(
         f"                {local} = {tid} + cutlass.Int32({threads}) * cutlass.Int32({j})",
         f"                {row} = {cta} * cutlass.Int32({cta_rows}) + {local}",
         f"                if {in_cta}{row} < cutlass.Int32({m}):",
-        f"                    {_l2_prefetch_stmt(plan.lhs_arg_name, row, a_row_dim, line)}",
+        f"                    {prefetch_a}",
         (
             f"                if {in_cta}{row} >= cutlass.Int32({m}) and "
             f"{row} < cutlass.Int32({rows}):"
         ),
-        "                    "
-        + _l2_prefetch_stmt(
-            plan.rhs_arg_name, f"({row} - cutlass.Int32({m}))", b_row_dim, line
-        ),
+        f"                    {prefetch_b}",
     ]
     return statement_from_string(
         f"if {epi_active}:\n" + textwrap.indent("\n".join(src), "    ")
@@ -16588,13 +16695,13 @@ def _mn_major_operand_segments(
         or plan.tcgen05_mma_b_k_major
         or analysis.lhs.matrix_major != "col"
         or analysis.rhs.matrix_major != "row"
-        # An operand transposed inside the kernel (``x[k, m].T``): the
-        # emitted address reads the argument's layout, whose strides are in
-        # source order; with x [128, 1000] row-major, ``x.layout.stride[1]``
-        # is 1, so K would step one element instead of 1000 and the
-        # prefetch would pull other lines.
+        # An operand transposed inside the kernel (``x[k, m].T``) has no
+        # prefetch: none was measured.
         or analysis.lhs.source_to_logical_order is not None
         or analysis.rhs.source_to_logical_order is not None
+        # (one stride steps K: it does not go on in the next head)
+        or analysis.lhs.hier_k is not None
+        or analysis.rhs.hier_k is not None
     ):
         return None
     pair = 2 if plan.tcgen05_is_two_cta else 1
@@ -16613,7 +16720,7 @@ def _mn_major_operand_segments(
         ),
         (
             plan.rhs_arg_name,
-            plan.n_offset_var,
+            _b_row_offset(plan),
             plan.n_size,
             plan.tcgen05_mma_bn // pair,
             analysis.rhs,
@@ -16622,6 +16729,9 @@ def _mn_major_operand_segments(
     ):
         k_stride = operand.logical_fake.stride(k_axis)
         offset_elems = operand.logical_fake.storage_offset()
+        k_dim = _operand_step_dim(operand, k_axis)
+        if k_dim is None:
+            return None
         cta_bytes = cta_elems * item_bytes
         lines = -(-cta_bytes // 128)
         if (
@@ -16634,7 +16744,7 @@ def _mn_major_operand_segments(
             or (pair == 2 and cta_bytes % 128 + cta_bytes > lines * 128)
         ):
             lines += 1
-        segments.append((tensor, offset, extent, cta_elems, k_axis, lines))
+        segments.append((tensor, offset, extent, cta_elems, k_dim, lines))
     return tuple(segments)
 
 
@@ -16802,8 +16912,8 @@ def _flat_operand_l2_prefetch_footprint(
     or for mixed majors a CTA pair's CTA's: below), per operand of either
     major (``_build_flat_operand_l2_prefetch``: the flat pipeline, and the
     persistent pipeline for mixed majors); ``None`` for an operand
-    transposed inside the kernel (``x[k, m].T``), whose argument strides are
-    in source order.
+    transposed inside the kernel (``x[k, m].T``), for which no prefetch was
+    measured.
 
     A K-major row of ``K * itemsize`` bytes starting ``o`` bytes into a line
     covers ``ceil((o + K * itemsize) / 128)`` lines: its elements one line
@@ -16860,6 +16970,9 @@ def _flat_operand_l2_prefetch_footprint(
         analysis is None
         or analysis.lhs.source_to_logical_order is not None
         or analysis.rhs.source_to_logical_order is not None
+        # (``elements`` do not go on in the next head: ``_operand_line_offset``)
+        or analysis.lhs.hier_k is not None
+        or analysis.rhs.hier_k is not None
     ):
         return None
     item_bytes = plan.input_dtype.itemsize
@@ -16887,7 +17000,7 @@ def _flat_operand_l2_prefetch_footprint(
         ),
         (
             plan.rhs_arg_name,
-            plan.n_offset_var,
+            _b_row_offset(plan),
             plan.n_size,
             plan.tcgen05_mma_bn // pair,
             analysis.rhs,
@@ -16900,10 +17013,11 @@ def _flat_operand_l2_prefetch_footprint(
             if row_dim == 0 and cluster_n_rank is not None:
                 cta_elems //= 2
                 offset = f"{offset} + {cluster_n_rank} * cutlass.Int32({cta_elems})"
-        k_dim = 1 - row_dim
-        stride = operand.logical_fake.stride(row_dim if k_major else k_dim)
+        step_dim = row_dim if k_major else 1 - row_dim
+        dim = _operand_step_dim(operand, step_dim)
+        stride = operand.logical_fake.stride(step_dim)
         offset_elems = operand.logical_fake.storage_offset()
-        if type(stride) is not int or type(offset_elems) is not int:
+        if type(stride) is not int or type(offset_elems) is not int or dim is None:
             return None
         run = k if k_major else cta_elems
         elements = list(range(0, run, line_elems))
@@ -16929,7 +17043,7 @@ def _flat_operand_l2_prefetch_footprint(
                 extent,
                 cta_elems,
                 k_major,
-                row_dim if k_major else k_dim,
+                dim,
                 tuple(elements),
             )
         )
@@ -30018,6 +30132,7 @@ def _emit_mma_pipeline(
                     epi_warps=tcgen05_epi_warp_count_value,
                     release=tcgen05_l2_warm_release,
                     names=df.new_var,
+                    fn=df,
                 )
             )
         prefix.append(
