@@ -96,6 +96,7 @@ ascending literal step it is itself the unknown.
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import math
 import re
@@ -105,6 +106,7 @@ from typing import cast
 import sympy
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -1360,6 +1362,16 @@ class AddressMaps:
         return ranges
 
     # -- proofs ----------------------------------------------------------------
+
+    def with_one_thread(self, axes: Collection[int]) -> AddressMaps:
+        """These maps, in a launch with one thread along each of ``axes``."""
+        if not axes:
+            return self
+        result = copy.copy(self)
+        result._proofs = {}
+        result.axis_sizes = {**self.axis_sizes, **dict.fromkeys(axes, 1)}
+        result.ranges = {**self.ranges, **{thread_symbol(axis): 1 for axis in axes}}
+        return result
 
     def same_thread(
         self,

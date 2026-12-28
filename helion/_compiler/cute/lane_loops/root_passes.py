@@ -39,6 +39,8 @@ from .defer_tile_reductions import defer_tile_reductions
 from .markers import has_lane_reduce_markers
 from .markers import restore_unprocessed_lane_reduce_markers
 from .markers import validate_lane_reduce_owners
+from .nest_check import thread_axis_sizes
+from .nest_check import waits_for_threads
 from .owner_guards import _scalar_uniform_names
 from .placement import place_kept_lane_loops
 from .placement import place_register_tile_accesses
@@ -266,7 +268,8 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             slices.keys(),
             _rename_groups(fn),
             proven_disjoint_pairs,
-            codegen.launch_thread_axis_sizes(),
+            thread_axis_sizes(fn),
+            waits=waits_for_threads(),
         )
     # Restructure chunked-recurrence ``for chunk: for lane:``
     # nests whose matmul ``dot_acc`` running-sum needs the

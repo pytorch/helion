@@ -27,6 +27,7 @@ from ...language import _tracing_ops
 from ...language import creation_ops
 from ..device_ir import IfGraphInfo
 from ..device_ir import control_flow_child_graph_ids
+from ..rebound_dims import VIEW_TARGETS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -47,6 +48,12 @@ SAME_VALUE = frozenset(
         torch.ops.aten.unsqueeze.default,
     }
 )
+# The same values in other dims, in the same order.
+RESHAPES = VIEW_TARGETS | {
+    torch.ops.aten.squeeze.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
+}
 # Operations whose second argument is one number for all elements.
 FULL = frozenset({creation_ops.full, torch.ops.aten.full.default})
 # ``operator.add`` gives the index of an epilogue's piece of a tile.
@@ -67,6 +74,16 @@ def is_elementwise(target: object) -> bool:
     return target in _ELEMENTWISE or (
         isinstance(target, torch._ops.OpOverload) and torch.Tag.pointwise in target.tags
     )
+
+
+def long_dims(value: object) -> list[object]:
+    """The sizes of the dims of ``value`` that are not one."""
+    assert isinstance(value, torch.Tensor)
+    sizes = [
+        _tracing_ops._val_to_sympy(size) if isinstance(size, torch.SymInt) else size
+        for size in value.shape
+    ]
+    return [size for size in sizes if size != 1]
 
 
 class Dependence(Generic[T]):

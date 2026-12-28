@@ -336,7 +336,9 @@ _CUTE_CROSS_THREAD_ENTRY_POINTS = frozenset(
 _CUTE_CROSS_THREAD_ENTRY_PREFIXES = ("make_tiled_copy",)
 
 
-def _cross_thread_constructs(statements: Sequence[ast.AST]) -> list[str]:
+def _cross_thread_constructs(
+    statements: Sequence[ast.AST], *, waits: bool = False
+) -> list[str]:
     """The constructs of a kernel body that reach other threads or hand a tile to a collective.
 
     Each was emitted for the static launch shape: the lanes a warp reduction
@@ -346,7 +348,10 @@ def _cross_thread_constructs(statements: Sequence[ast.AST]) -> list[str]:
     axis has more than one thread (a warp reduction over 32 column threads
     beside eight row threads sums across rows).  Fail closed: every
     ``cute.arch`` call outside ``_CUTE_ARCH_PER_THREAD_CALLS`` and every
-    ``_cute_`` helper outside ``_CUTE_PER_THREAD_HELPERS`` counts.
+    ``_cute_`` helper outside ``_CUTE_PER_THREAD_HELPERS`` counts.  Only the
+    barrier of the CTA does not: it waits for all threads, however many the
+    launch has.  With ``waits`` it counts, too: the threads may wait for one
+    another (``waits_for_threads``), and more of them at a barrier can hang.
     """
     found: set[str] = set()
     for statement in statements:
@@ -375,6 +380,7 @@ def _cross_thread_constructs(statements: Sequence[ast.AST]) -> list[str]:
                 and owner.value.id == "cute"
                 and owner.attr == "arch"
                 and node.attr not in _CUTE_ARCH_PER_THREAD_CALLS
+                and (waits or node.attr != "sync_threads")
                 and not node.attr.startswith("atomic_")
             ):
                 found.add(f"cute.arch.{node.attr}")
@@ -7364,6 +7370,8 @@ class CuteBackend(Backend):
         wrong; the reduction over the symbolic dim itself is declined by
         ``BlockReductionStrategy.codegen_reduction``.
         """
+        from .lane_loops.nest_check import waits_for_threads
+
         read_axes = _thread_axes_read_outside_leader_guards(statements)
         live_axes = {
             axis: expr for axis, expr in symbolic_axes.items() if axis in read_axes
@@ -7378,7 +7386,7 @@ class CuteBackend(Backend):
                     f"{live_axes[axis]} but static tracking claims {dims[axis]} "
                     "threads on it",
                 )
-        cross_thread = _cross_thread_constructs(statements)
+        cross_thread = _cross_thread_constructs(statements, waits=waits_for_threads())
         if cross_thread:
             raise exc.BackendUnsupported(
                 self.name,

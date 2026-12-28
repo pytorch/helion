@@ -34,9 +34,15 @@ import torch
 
 from ...language import _tracing_ops
 from ...language import memory_ops
+from ...language._gelu_tanh_approx import _gelu_erf
+from ...language._gelu_tanh_approx import _gelu_tanh_approx
+from ...language._rounded_ops import _div_rn
+from ...language._rounded_ops import _mul_rn
 from ...language.atomic_ops import ATOMIC_OPS
 from ...language.inline_asm_ops import inline_asm_elementwise
+from ...language.quantized_ops import float4_e2m1fn_x2_to_float32
 from ...language.tile_ops import tile_index
+from ...language.view_ops import subscript
 from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import control_flow_child_graph_ids
@@ -44,14 +50,18 @@ from ..fx_side_effects import is_impure_node
 from ..host_function import HostFunction
 from ..inductor_lowering import SympyExprLowering
 from ..inductor_lowering import config_scalar_value
+from ..loop_dependency_checker import flat_offset_loads
 from ..loop_dependency_checker import memory_effects
 from ..variable_origin import GridOrigin
 from ..variable_origin import TileCountOrigin
-from .block_uniform import loads_what_nothing_writes
+from .block_uniform import loads_none_of
+from .block_uniform import written_tensors
 from .dependence import FULL
+from .dependence import RESHAPES
 from .dependence import SAME_VALUE
 from .dependence import Dependence
 from .dependence import is_elementwise
+from .dependence import long_dims
 from .pure_lane_packets import is_pure_scalar_assembly
 from .state import cute_codegen_state
 from .tile_packing import packed_grid_block
@@ -59,11 +69,14 @@ from .tile_packing import packed_grid_block
 if TYPE_CHECKING:
     from collections.abc import Hashable
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
 
+# What a value can depend on (``_Values``).
+_Fact = int | str | torch.fx.Node | None
 # Of a value that is another one on each thread.
 _THREAD = "thread"
 # The registers that all threads of a CTA read alike.
@@ -71,13 +84,36 @@ _SHARED_REGISTERS = re.compile(r"%(?:n?ctaid|ntid)\.[xyz]\b")
 _ADD = frozenset({operator.add, torch.ops.aten.add.Tensor, torch.ops.aten.add.Scalar})
 _SUB = frozenset({operator.sub, torch.ops.aten.sub.Tensor, torch.ops.aten.sub.Scalar})
 _MUL = frozenset({operator.mul, torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar})
+_LOADS = flat_offset_loads() | {memory_ops.load}
+# Operations in which each thread works on its own element, beside those of
+# ``dependence.py``.
+_OWN_ELEMENT = (
+    _LOADS
+    | ATOMIC_OPS
+    | SAME_VALUE
+    | {
+        memory_ops.store,
+        subscript,
+        # One of several results.
+        operator.getitem,
+        float4_e2m1fn_x2_to_float32,
+        _gelu_erf,
+        _gelu_tanh_approx,
+        _mul_rn,
+        _div_rn,
+        torch.ops.aten.alias.default,
+        torch.ops.aten.detach.default,
+        torch.ops.aten.view.dtype,
+    }
+)
 
 
 class DivergentCalls(NamedTuple):
-    """What ``divergent_loops`` and ``divergent_branches`` give."""
+    """What ``divergent_loops``, ``divergent_branches`` and ``another_barrier_can_hang`` give."""
 
-    loops: frozenset[torch.fx.Node]
-    branches: frozenset[torch.fx.Node]
+    loops: frozenset[torch.fx.Node] = frozenset()
+    branches: frozenset[torch.fx.Node] = frozenset()
+    another_barrier_can_hang: bool = False
 
 
 def divergent_loops(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
@@ -96,12 +132,24 @@ def divergent_branches(codegen: GenerateAST) -> frozenset[torch.fx.Node]:
     return _divergent_calls(codegen).branches
 
 
+def another_barrier_can_hang(codegen: GenerateAST) -> bool:
+    """Whether a barrier that the kernel can do without might hang it.
+
+    - ``while hl.atomic_cas(lock, [row], 0, 1) == 1: pass`` takes a lock: a ``while``
+      loop that reads, again in each iteration, memory that the kernel writes may wait
+      for another thread.  With a barrier ahead of its release, the thread that holds the
+      lock waits for the others at the barrier, and they wait for the lock.
+    - Two threads may load different lengths for a ``for`` loop from such memory.
+    - Threads combine values, as in a sum over a warp, in a branch or a loop that others
+      skip.  Those wait at a barrier behind it, and the sum waits for them.  An operation
+      that ``_combined`` does not know counts as one.
+    """
+    return _divergent_calls(codegen).another_barrier_can_hang
+
+
 def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
     state = cute_codegen_state(codegen)
     if state.divergent_calls is None:
-        function = codegen.device_function
-        spec = CompileEnvironment.current().config_spec
-        side_by_side = packed_grid_block(spec, function.config) is not None
         calls = [
             node
             for info in codegen.codegen_graphs
@@ -110,12 +158,12 @@ def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
                 # Not where the host gives the bounds.
                 _nodes_of((node.args[1:3], node.args[4:]))
                 if _tracing_ops.is_for_loop_target(node.target)
-                else side_by_side and control_flow_child_graph_ids(node)
+                else control_flow_child_graph_ids(node)
             )
         ]
-        state.divergent_calls = DivergentCalls(frozenset(), frozenset())
+        state.divergent_calls = DivergentCalls()
         if calls:
-            values = _Values(codegen.codegen_graphs, function)
+            values = _Values(codegen.codegen_graphs, codegen.device_function)
             loops = {
                 call for call in calls if _tracing_ops.is_for_loop_target(call.target)
             }
@@ -126,6 +174,7 @@ def _divergent_calls(codegen: GenerateAST) -> DivergentCalls:
                     for call in calls
                     if call not in loops and values.tiles_differ(call)
                 ),
+                any(map(values.holds_threads_up, calls)),
             )
     return state.divergent_calls
 
@@ -198,12 +247,14 @@ def _scalar(node: torch.fx.Node, function: DeviceFunction) -> Hashable:
 
 
 def _equal_values(
-    graph: torch.fx.Graph, function: DeviceFunction
+    graph: torch.fx.Graph,
+    function: DeviceFunction,
+    written: AbstractSet[torch.fx.Node],
 ) -> dict[torch.fx.Node, torch.fx.Node]:
     """For each node of ``graph`` the first one that has the same value on every thread.
 
     That is the same operation on the same values: ``hl.tile(ids[c], ids[c] + 4)`` loads
-    one element twice.
+    one element twice.  Not a load in ``written``: the kernel may write what it reads.
     """
     equal: dict[torch.fx.Node, torch.fx.Node] = {}
     first: dict[Hashable, torch.fx.Node] = {}
@@ -232,7 +283,7 @@ def _equal_values(
             control_flow_child_graph_ids(node)
             or is_impure_node(node)
             or (
-                not loads_what_nothing_writes(node)
+                node in written
                 if node.target is memory_ops.load
                 else memory_effects(node)
             )
@@ -240,6 +291,14 @@ def _equal_values(
             named = tuple((name, key(value)) for name, value in node.kwargs.items())
             equal[node] = first.setdefault((node.target, key(node.args), named), node)
     return equal
+
+
+def _is_scalar_assembly(node: torch.fx.Node) -> bool:
+    """Whether ``node`` is an inline assembly that computes a thread's result from its operands alone."""
+    if node.target is not inline_asm_elementwise:
+        return False
+    assembly = _SHARED_REGISTERS.sub("0", cast("str", node.args[0]))
+    return is_pure_scalar_assembly(assembly, node.args[1], node.args[4])
 
 
 def _nodes_of(arguments: object) -> list[torch.fx.Node]:
@@ -250,10 +309,13 @@ def _nodes_of(arguments: object) -> list[torch.fx.Node]:
     return found
 
 
-class _Values(Dependence["int | str | None"]):
-    """What each value of the kernel depends on: the blocks by whose elements it differs, None for the elements of a dim that no block gives, as of ``hl.arange(4)``, or ``_THREAD``.
+class _Values(Dependence[_Fact]):
+    """What each value of the kernel depends on.
 
-    For a ``for`` loop it is what the number of its iterations depends on.
+    That is the blocks by whose elements it differs, None for the elements of a dim that
+    no block gives, as of ``hl.arange(4)``, ``_THREAD``, and each load or atomic that
+    reads what the kernel writes, perhaps between the loads of two threads.  For a
+    ``for`` loop it is what the number of its iterations depends on.
     """
 
     def __init__(self, graphs: Sequence[GraphInfo], function: DeviceFunction) -> None:
@@ -271,6 +333,14 @@ class _Values(Dependence["int | str | None"]):
             self._env.canonical_block_id(block)
             for block in function.tile_strategy.threaded_block_ids()
         }
+        # The loads and atomics that read what the kernel writes.
+        written = written_tensors()
+        self._written = frozenset(
+            node
+            for node in self._nodes
+            if node.target in ATOMIC_OPS
+            or (node.target in _LOADS and not loads_none_of(written, node))
+        )
         # ``_equal_values`` of each graph.
         self._equal: dict[torch.fx.Graph, dict[torch.fx.Node, torch.fx.Node]] = {}
         # The loops over each block.
@@ -290,16 +360,66 @@ class _Values(Dependence["int | str | None"]):
 
     def tiles_differ(self, call: torch.fx.Node) -> bool:
         """Whether the tiles that a CTA runs side by side take the branch or ``while`` loop ``call`` differently."""
-        differs = self._packed | {_THREAD}
+        differs = self._packed | {_THREAD} if self._packed else self._packed
         return call in self._known and not differs.isdisjoint(self._control(call))
 
-    def _control(self, call: torch.fx.Node) -> frozenset[int | str | None]:
+    def holds_threads_up(self, call: torch.fx.Node) -> bool:
+        """Whether the branch or loop ``call`` is one of ``another_barrier_can_hang``."""
+        if call not in self._known:
+            return False
+        passes = self._control(call)
+        read = passes & self._written
+        if read and _tracing_ops.is_for_loop_target(call.target):
+            return True
+        if not read and passes.isdisjoint(self._threaded):
+            return False
+        inside = self._run_by(call)
+        if call.target is _tracing_ops._while_loop and not inside.isdisjoint(read):
+            return True
+        return any(self._combined(node) & self._threaded for node in inside)
+
+    def _run_by(self, call: torch.fx.Node) -> set[torch.fx.Node]:
+        """The nodes of the graphs that ``call`` runs."""
+        found: set[torch.fx.Node] = set()
+        pending = [*control_flow_child_graph_ids(call)]
+        while pending:
+            nodes = self._graphs[pending.pop()].graph.nodes
+            # Two calls can run one graph (``Dependence.__init__``).
+            if not found.isdisjoint(nodes):
+                continue
+            for node in nodes:
+                found.add(node)
+                pending += control_flow_child_graph_ids(node)
+        return found
+
+    def _combined(self, node: torch.fx.Node) -> frozenset[_Fact]:
+        """The blocks over whose elements ``node`` may combine or exchange its operands: those that a sum leaves out, or all of them, as for a scan."""
+        if (
+            node.op != "call_function"
+            or control_flow_child_graph_ids(node)
+            # ``x.size(0)`` reads no element.
+            or isinstance(node.meta.get("val"), (int, torch.SymInt))
+            or node.target in _OWN_ELEMENT
+            or is_elementwise(node.target)
+            or _is_scalar_assembly(node)
+        ):
+            return frozenset()
+        inputs = [item.meta.get("val") for item in node.all_input_nodes]
+        # Beside its dims of one, a view can have those of its operand.
+        if node.target in RESHAPES and (
+            long_dims(inputs[0]) == long_dims(node.meta["val"])
+        ):
+            return frozenset()
+        held = self._held(inputs)
+        return held - self._held(node.meta.get("val")) or held
+
+    def _control(self, call: torch.fx.Node) -> frozenset[_Fact]:
         """As for any graph, but only the length of a ``for`` loop counts, not where it begins."""
         if _tracing_ops.is_for_loop_target(call.target):
             return self._known[call]
         return super()._control(call)
 
-    def _length(self, loop: torch.fx.Node) -> frozenset[int | str | None]:
+    def _length(self, loop: torch.fx.Node) -> frozenset[_Fact]:
         """What the number of the iterations of ``loop`` depends on."""
         begins, ends = (cast("Sequence[object]", bounds) for bounds in loop.args[1:3])
         depends = self._of(loop.args[4:])
@@ -309,7 +429,7 @@ class _Values(Dependence["int | str | None"]):
 
     def _difference(
         self, graph: torch.fx.Graph, end: object, begin: object
-    ) -> frozenset[int | str | None]:
+    ) -> frozenset[_Fact]:
         """What ``end - begin`` depends on, for two values of ``graph``.
 
         What both hold cancels: ``range(c.index - 1, c.index + 2)`` has three iterations
@@ -340,7 +460,7 @@ class _Values(Dependence["int | str | None"]):
                     # pyrefly: ignore [unsupported-operation]
                     add(addend, count * factor)
         if graph not in self._equal:
-            self._equal[graph] = _equal_values(graph, self._function)
+            self._equal[graph] = _equal_values(graph, self._function, self._written)
         equal = self._equal[graph]
         left: dict[torch.fx.Node, sympy.Expr | int] = collections.defaultdict(int)
         for node, count in counts.items():
@@ -354,10 +474,10 @@ class _Values(Dependence["int | str | None"]):
 
     def _number(
         self, value: torch.SymInt | torch.SymFloat | torch.SymBool
-    ) -> frozenset[int | str | None]:
+    ) -> frozenset[_Fact]:
         return self._places(_tracing_ops._val_to_sympy(value))
 
-    def _places(self, number: sympy.Expr) -> frozenset[int | str | None]:
+    def _places(self, number: sympy.Expr) -> frozenset[_Fact]:
         """What the places of the tiles depend on that ``number`` is computed from, as ``row.begin``.
 
         That is where the loop over the tiles begins and ends, as in ``hl.tile(c.index,
@@ -365,7 +485,7 @@ class _Values(Dependence["int | str | None"]):
         number of the tiles, ``row.count``, depends on the length of the loop alone.
         """
         origins = HostFunction.current().expr_to_origin
-        found: frozenset[int | str | None] = frozenset()
+        found: frozenset[_Fact] = frozenset()
         for symbol in number.free_symbols:
             origin = origins[symbol].origin if symbol in origins else None
             if not isinstance(origin, GridOrigin):
@@ -377,13 +497,13 @@ class _Values(Dependence["int | str | None"]):
                 found |= self._begins(block) | (self._packed & {block})
         return found
 
-    def _begins(self, block: int) -> frozenset[int | str | None]:
+    def _begins(self, block: int) -> frozenset[_Fact]:
         """What it depends on where the loops over ``block`` begin and end."""
         return frozenset().union(
             *(self._of(loop.args[1:3]) for loop in self._loops[block])
         )
 
-    def _subscript(self, index: object) -> frozenset[int | str | None]:
+    def _subscript(self, index: object) -> frozenset[_Fact]:
         """What the place depends on that ``index`` names; the size of a tile stands for the tile in it, as in ``x[:, row]``."""
         found = self._of(index)
         for entry in index if isinstance(index, (list, tuple)) else (index,):
@@ -400,11 +520,11 @@ class _Values(Dependence["int | str | None"]):
             if (block := self._env.get_block_id(symbol)) is not None
         }
 
-    def _held(self, value: object) -> frozenset[int | str | None]:
+    def _held(self, value: object) -> frozenset[_Fact]:
         """The blocks of the dims of the tensor ``value``, or of several: a thread holds one element of each."""
         if isinstance(value, (list, tuple)):
             return frozenset().union(*map(self._held, value))
-        found: set[int | str | None] = set()
+        found: set[_Fact] = set()
         for size in value.shape if isinstance(value, torch.Tensor) else ():
             if isinstance(size, torch.SymInt):
                 found |= self._blocks(size) or {None}
@@ -412,7 +532,7 @@ class _Values(Dependence["int | str | None"]):
                 found.add(None)
         return frozenset(found)
 
-    def _node(self, node: torch.fx.Node) -> frozenset[int | str | None]:
+    def _node(self, node: torch.fx.Node) -> frozenset[_Fact]:
         if _tracing_ops.is_for_loop_target(node.target):
             return self._length(node)
         if node.op == "output" or control_flow_child_graph_ids(node):
@@ -448,28 +568,34 @@ class _Values(Dependence["int | str | None"]):
         if target in FULL:
             return self._of(node.args[1])
         if target is inline_asm_elementwise:
-            assembly = _SHARED_REGISTERS.sub("0", cast("str", node.args[0]))
-            if is_pure_scalar_assembly(assembly, node.args[1], node.args[4]):
-                return self._of(operands)
-            # It can read the number of the thread.
-            return self._of(operands) | {_THREAD}
+            # Any other can read the number of the thread.
+            thread = frozenset() if _is_scalar_assembly(node) else {_THREAD}
+            return self._of(operands) | thread
         held = self._held(value)
+        written = self._written & {node}
         if target is tile_index:
             return held | self._subscript(source)
         if target is memory_ops.load:
-            return self._of(operands) | self._subscript(node.args[1]) | held
-        if target in ATOMIC_OPS:
             place = self._subscript(node.args[1])
-            return self._of(operands) | place | held | self._issuers(node)
+            return self._of(operands) | place | held | written
+        if target in ATOMIC_OPS:
+            place = self._subscript(node.args[1]) | self._issuers(node)
+            return self._of(operands) | place | held | written
+        if target in RESHAPES:
+            assert isinstance(source, torch.fx.Node)
+            if long_dims(value) == long_dims(source.meta["val"]):
+                # As an elementwise operation: each thread keeps its element.
+                return self._of(source)
         # The dims of an operand that go are combined, and all threads get the result,
         # but one for each of the tiles side by side.
-        found = held | self._of(torch.fx.map_arg(operands, lambda _operand: None))
+        numbers = torch.fx.map_arg(operands, lambda _operand: None)
+        found = held | self._of(numbers) | written
         for operand in node.all_input_nodes:
             lost = self._held(operand.meta.get("val")) - held - self._packed
             found |= self._known[operand] - lost
         return found
 
-    def _issuers(self, atomic: torch.fx.Node) -> frozenset[int | str | None]:
+    def _issuers(self, atomic: torch.fx.Node) -> frozenset[_Fact]:
         """The blocks by whose elements the threads differ that issue ``atomic``, each of which gets another old value.
 
         They are those of its index and of its update.  At an index tensor without a dim
@@ -485,9 +611,7 @@ class _Values(Dependence["int | str | None"]):
             return blocks | {_THREAD}
         return blocks
 
-    def _updates(
-        self, call: torch.fx.Node, initial: object
-    ) -> frozenset[int | str | None]:
+    def _updates(self, call: torch.fx.Node, initial: object) -> frozenset[_Fact]:
         if _tracing_ops.is_for_loop_target(call.target) and self._runs_once(call):
             return frozenset()
         return super()._updates(call, initial)

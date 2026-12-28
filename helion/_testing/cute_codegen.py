@@ -34,7 +34,7 @@ from .._compiler.cute import cute_mma
 from .._compiler.cute import tcgen05_constants
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
-from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
+from .._compiler.cute.lane_loops.statements import is_barrier as is_barrier
 from .._compiler.cute.target_facts import B200
 from .._compiler.tensor_utils import host_dispatch_mode
 from .._utils import triton_is_available
