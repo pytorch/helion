@@ -1538,6 +1538,9 @@ def _codegen_cute_store_tcgen05_tile(
         raise exc.BackendUnsupported(
             "cute", "tcgen05 fragment epilogues require one output store"
         )
+    # The value the accumulator registered: what its stores have in common
+    # (a second tile store's copy below carries its own descriptor names).
+    tcgen05_accumulator_value = tcgen05_value
     if after_tile_store and tcgen05_value.use_tma_store_epilogue:
         tcgen05_value = dataclasses.replace(
             tcgen05_value,
@@ -3622,6 +3625,14 @@ def _codegen_cute_store_tcgen05_tile(
             "cute",
             "shared fanout does not compose with secondary SMEM-staged rowvec aux",
         )
+
+    def _rowvec_stage_rows(stage: _RowvecAuxStageRecord) -> int:
+        """Rows of ``bn`` elements the stage allocates: one per epilogue
+        warp, the lookahead's slots, or the one shared row."""
+        if stage.warp_private:
+            return tcgen05_aux_epi_warp_count
+        return TCGEN05_ROW_LOOKAHEAD_SLOTS if stage.prefetch else 1
+
     # Exact-shape auxiliary records read through the register ring: ``d``
     # subtile fragments ahead (``tcgen05_aux_prefetch_subtiles``), or -- with
     # several epilogue warp groups -- the group's whole fragment hoisted
@@ -3765,12 +3776,9 @@ def _codegen_cute_store_tcgen05_tile(
                     (
                         f"{stage.smem_layout} = cute.make_layout("
                         + (
-                            f"({tcgen05_aux_epi_warp_count}, {tcgen05_aux_bn}), "
+                            f"({_rowvec_stage_rows(stage)}, {tcgen05_aux_bn}), "
                             f"stride=({tcgen05_aux_bn}, 1))"
-                            if stage.warp_private
-                            else f"({TCGEN05_ROW_LOOKAHEAD_SLOTS}, {tcgen05_aux_bn}), "
-                            f"stride=({tcgen05_aux_bn}, 1))"
-                            if stage.prefetch
+                            if stage.warp_private or stage.prefetch
                             else f"({tcgen05_aux_bn},), stride=(1,))"
                         )
                     ),
@@ -10273,6 +10281,40 @@ def _codegen_cute_store_tcgen05_tile(
             f"{textwrap.indent(edge_store_body_source, '    ')}"
         ),
     ]
+    smem_left = tcgen05_value.demoted_cta_smem_left
+    if smem_left is not None and not diagnose_skip_epilogue_store:
+        # A tile demoted to one CTA: the emitter fitted its rings alone
+        # (``_decline_demoted_cluster_rings``), before the lowering of each
+        # of the accumulator's stores chose the rows it stages beside them
+        # (``tma_store_smem_setup``, which every store body but the
+        # suppressed one allocates). Their element bytes are a lower bound
+        # of those allocations, so nothing that assembles is declined; like
+        # the rings, a sum that takes all that is left does not fit, since
+        # the barriers need room too. (A promoted lookahead row keeps its
+        # two 16-bit slots and one FP32 row, the bytes of two FP32 rows;
+        # each hoisted row-vector expression is one FP32 row:
+        # ``_rowvec_aux_smem_setup_lines``.)
+        row_stage_bytes = df.cute_state.stage_tcgen05_demoted_rows(
+            tcgen05_accumulator_value,
+            sum(
+                _rowvec_stage_rows(stage)
+                * tcgen05_aux_bn
+                * (4 if stage.promote else rec.aux_dtype_bits // 8)
+                for rec, stage in zip(
+                    aux_step_records, rowvec_aux_stage_records, strict=True
+                )
+                if stage is not None
+            )
+            + len(hoisted_rowvec_records) * tcgen05_aux_bn * 4,
+        )
+        if row_stage_bytes >= smem_left:
+            raise exc.InvalidConfig(
+                "the row vectors staged for this accumulator's stores take "
+                f"{row_stage_bytes} bytes of shared memory, and the A/B and "
+                f"C rings of the {tcgen05_aux_bm}x{tcgen05_aux_bn}x"
+                f"{tcgen05_value.bk} tile, which renders as one CTA, leave "
+                f"{smem_left}: lower tcgen05_ab_stages or tcgen05_c_stages"
+            )
     if diagnose_skip_epilogue_store:
         store_body_core = suppressed_store_body_core
     elif tcgen05_value.tma_store_full_tiles_only:

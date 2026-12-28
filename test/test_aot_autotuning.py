@@ -1434,13 +1434,17 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
 
 
 @pytest.mark.parametrize("reads", [False, True])
-def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
-    reads: bool,
+@pytest.mark.parametrize("dtypes_enforced", [False, True])
+def test_an_aot_hold_drops_compiled_code_only_where_code_generation_reads_it(
+    reads: bool, dtypes_enforced: bool
 ) -> None:
     """An AOT cache holds a binding to the code that an export launches.
-    What the binding compiled before is dropped where the backend's code
-    generation reads the hold, and stays where it does not: there the same
-    code would only be compiled again."""
+    What the binding compiled before is dropped where code generation reads
+    the hold, and stays where it does not: there the same code would only be
+    compiled again.  The backend says whether it reads the residue, the
+    guard-fact and the per-call-fact switches; host code generation, which
+    every backend shares, reads the dtype switch, so the hold that first
+    takes the dtypes drops the code of any backend."""
     bound = SimpleNamespace(
         config_spec=SimpleNamespace(
             unversioned_aot_code=False,
@@ -1450,6 +1454,7 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
         settings=SimpleNamespace(static_shapes=False),
         env=SimpleNamespace(
             guard_facts_enforced=True,
+            input_dtypes_enforced=dtypes_enforced,
             per_call_facts_released=False,
             backend=SimpleNamespace(reads_aot_export_facts=reads),
         ),
@@ -1460,9 +1465,10 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
     cache._hold_to_exported_code(bound)
     assert bound.config_spec.unversioned_aot_owner
     assert not bound.env.guard_facts_enforced
+    assert not bound.env.input_dtypes_enforced
     assert bound.env.per_call_facts_released
-    assert bound._forget_compiled_configs.call_count == int(reads)
-    # The Triton backend generates the same code either way.
+    assert bound._forget_compiled_configs.call_count == int(reads or dtypes_enforced)
+    # The Triton backend generates the same device code either way.
     assert not get_backend("triton").reads_aot_export_facts
 
 

@@ -1234,6 +1234,10 @@ routing must preserve all specialization facts, including storage-disjointness
 predicates when the compiler reorders input loads around output stores. Call the
 `Kernel` or configured `BoundKernel` when these relationships can change: their
 dispatch guards select a separately compiled binding for overlapping inputs.
+That binding has a config of its own: a `set_config` on the `BoundKernel` that
+was called does not reach it, and its first call selects a config as any first
+call of a binding does, which can be an autotune search. Configure it as well
+(`kernel.bind(overlapping_inputs).set_config(...)`) where the search must not run.
 
 - With `static_shapes=True` (default) the bound kernel only works for the
 exact shape/stride signature of the example inputs.  The generated code

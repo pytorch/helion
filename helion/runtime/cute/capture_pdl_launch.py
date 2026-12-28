@@ -71,18 +71,26 @@ def _launch_stream_capturing(tensor: torch.Tensor) -> bool:
         return torch.cuda.is_current_stream_capturing()
 
 
+def has_capture_contract(kernel: object) -> bool:
+    """Whether ``kernel``'s wrapper plans carry the capture PDL contract:
+    only such a kernel's launches can enter the guard
+    (``prepare_capture_launch``).  The plans are set once, with the kernel."""
+    plans = getattr(cast("Any", kernel), "_helion_cute_wrapper_plans", ())
+    return (
+        len(plans) == 2
+        and plans[0].get("kind") == "helion_paged_attention"
+        and plans[0].get("capture_pdl_contract") == "paired-output-stores-v1"
+        and plans[1].get("kind") == "helion_mma_dag_alias"
+    )
+
+
 def prepare_capture_launch(
     kernel: object, args: tuple[object, ...], grid: tuple[int, ...]
 ) -> PendingCaptureLaunch | None:
     """Only a warmed, fully audited single-kernel wrapper may enter the guard."""
-    plans = getattr(cast("Any", kernel), "_helion_cute_wrapper_plans", ())
-    if (
-        len(plans) != 2
-        or plans[0].get("kind") != "helion_paged_attention"
-        or plans[0].get("capture_pdl_contract") != "paired-output-stores-v1"
-        or plans[1].get("kind") != "helion_mma_dag_alias"
-    ):
+    if not has_capture_contract(kernel):
         return None
+    plans = cast("Any", kernel)._helion_cute_wrapper_plans
     indices = plans[1]["tensor_idx"]
     if not indices:
         return None

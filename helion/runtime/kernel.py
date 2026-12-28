@@ -91,6 +91,7 @@ from .._compiler.fragment_call import _PLAIN_WALK_HOLDERS
 from .._compiler.fragment_call import _WALKED
 from .._compiler.fragment_call import _WalkMemo
 from .._compiler.generate_ast import generate_ast
+from .._compiler.generate_ast import host_expressions_as_written
 from .._compiler.host_function import ReproValues
 from .._compiler.host_function import repro_symbol_value
 from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
@@ -125,6 +126,7 @@ from ..autotuner.base_search import _normalize_spec_key_str
 from ..autotuner.benchmark_provider import _SEARCHING_CANDIDATES
 from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
+from ..autotuner.config_fragment import ConfigSpecFragment
 from ..autotuner.config_fragment import _immutable_fragment_key
 from ..autotuner.config_fragment import _plain_builtin_fragment_key
 from ..autotuner.kernel_args import _input_tree_leaves
@@ -168,7 +170,6 @@ if TYPE_CHECKING:
     from .._compiler.host_function import HostFunction
     from ..autotuner import ConfigSpec
     from ..autotuner.base_cache import BoundKernelInMemoryCacheKey
-    from ..autotuner.config_fragment import ConfigSpecFragment
     from .cute.structural_config import CuteStructuralPolicyRequest
     from .cute.structural_policy import CuteStructuralPolicy
 
@@ -568,16 +569,152 @@ def _fast_dispatch_tensor_presence(
                     return None
                 has_tensor = has_tensor or present
             else:
+                # (no record: the key of a kernel with a ``key=`` function
+                # has none, ``Kernel._fast_dispatch_key``)
                 nested = _nested_fast_dispatch_key(
                     arg,
                     specialize_numeric=specialized,
                     check_only=True,
                     markers=markers,
+                    records=False,
                 )
                 if nested is None:
                     return None
                 has_tensor = has_tensor or nested[1]
     return has_tensor
+
+
+class _NamedTupleProbe(NamedTuple):
+    """A namedtuple as Python generates one, for its ``_asdict``."""
+
+
+# The code of the ``_asdict`` that every generated namedtuple class has
+# (``collections.namedtuple``, ``typing.NamedTuple`` and their subclasses).
+_NAMEDTUPLE_ASDICT_CODE = _NamedTupleProbe._asdict.__code__
+
+
+def _is_generated_namedtuple(record_type: type) -> bool:
+    """Whether ``record_type`` is a class that ``collections.namedtuple``
+    made (a ``typing.NamedTuple`` class is one), and no subclass of one.
+
+    Such a class holds its field names and the generated ``_asdict`` in its
+    own dict, and its instances have no ``__dict__`` (checked: a class
+    built by hand from a generated one's parts may have one, in which an
+    instance can shadow ``_fields``), so ``x._fields`` names the tuple's
+    items in their order for every instance.  A subclass can change what
+    its instances answer (a descriptor for ``_fields``, an instance
+    ``__dict__``) and is left to the full key, which reads the record's
+    own ``_fields`` (``namedtuple_fields``).
+    """
+    own = vars(record_type)
+    asdict = own.get("_asdict")
+    return (
+        record_type.__bases__ == (tuple,)
+        and record_type.__dictoffset__ == 0
+        and type(own.get("_fields")) is tuple
+        and type(asdict) is types.FunctionType
+        and asdict.__code__ is _NAMEDTUPLE_ASDICT_CODE
+    )
+
+
+def _record_argument_fields(
+    value: object,
+) -> tuple[tuple[str, object], ...] | None:
+    """The fields of a namedtuple or dataclass argument, in declaration
+    order, each as the source suffix that reads it and its value; None for
+    any other value.
+
+    These are the fields the full key walks
+    (``_specialization_extractors["namedtuple"]`` and ``["dataclass"]``,
+    ``_walk_input_tensors``).  A record that the argument walks treat as
+    something else as well stays with the full key: a ``ConstExpr``, a
+    config fragment (a dataclass with identity rules of its own), a tensor
+    or module subclass, a dataclass that is also a builtin container,
+    whose items the device lookup would walk, and one with a field whose
+    name begins with ``__closure__``, whose guard path would be taken for a
+    function's cells and left out of the alias partition
+    (``_is_input_path``).  So does a namedtuple that may read or name its
+    items its own way: the full key and the trace pair the record's
+    ``_fields`` with the tuple's items (``namedtuple_fields``), the fast
+    key iterates the record and the prepared guard indexes it, and all of
+    them must read the same fields.  That holds for a class that Python
+    generated as a namedtuple (``_is_generated_namedtuple``: not a subclass
+    of one) whose ``__getitem__``, ``__iter__``, ``__len__`` and
+    ``__getattribute__`` are tuple's (a ``typing.NamedTuple`` body may
+    define them).
+    """
+    value_type = type(value)
+    if isinstance(value, tuple):
+        tuple_type = cast("type[tuple[object, ...]]", value_type)
+        if (
+            not _is_generated_namedtuple(value_type)
+            or tuple_type.__getitem__ is not tuple.__getitem__
+            or tuple_type.__iter__ is not tuple.__iter__
+            or tuple_type.__len__ is not tuple.__len__
+            or tuple_type.__getattribute__ is not tuple.__getattribute__
+            or len(vars(value_type)["_fields"]) != len(value)
+            or isinstance(value, ConstExpr)
+            or dataclasses.is_dataclass(value)
+        ):
+            return None
+        return tuple((f"[{index}]", item) for index, item in enumerate(value))
+    if not hasattr(value_type, "__dataclass_fields__") or isinstance(
+        value,
+        (
+            type,
+            list,
+            dict,
+            torch.Tensor,
+            torch.nn.Module,
+            ConfigSpecFragment,
+        ),
+    ):
+        return None
+    # pyrefly: ignore [bad-argument-type]
+    names = [field.name for field in dataclasses.fields(value)]
+    if not all(_is_input_path(f".{name}") for name in names):
+        return None
+    return tuple((f".{name}", getattr(value, name)) for name in names)
+
+
+def _record_fast_dispatch_key(
+    value: object,
+    *,
+    device_lookups: list[object] | None = None,
+    check_only: bool = False,
+    markers: _Markers | None = None,
+) -> tuple[Hashable, bool, bool] | None:
+    """``_nested_fast_dispatch_key`` of a namedtuple or dataclass argument:
+    its type and the key of every field, which refines the full key's
+    ``(type, fields by name)`` because each field's key refines that
+    field's.  None for anything else, and for a field without a key.
+
+    ``device_lookups`` collects from a namedtuple's items, which the device
+    lookup walks like a tuple's, and from no dataclass field, which it does
+    not enter (``_find_device``).
+    """
+    fields = _record_argument_fields(value)
+    if fields is None:
+        return None
+    if not isinstance(value, tuple):
+        device_lookups = None
+    items: list[Hashable] = []
+    has_tensor = False
+    has_fragment = False
+    for _suffix, item in fields:
+        nested = _nested_fast_dispatch_key(
+            item,
+            device_lookups=device_lookups,
+            check_only=check_only,
+            markers=markers,
+        )
+        if nested is None:
+            return None
+        item_key, item_has_tensor, item_has_fragment = nested
+        items.append(item_key)
+        has_tensor = has_tensor or item_has_tensor
+        has_fragment = has_fragment or item_has_fragment
+    return (type(value), tuple(items)), has_tensor, has_fragment
 
 
 def _nested_fast_dispatch_key(
@@ -587,15 +724,21 @@ def _nested_fast_dispatch_key(
     device_lookups: list[object] | None = None,
     check_only: bool = False,
     markers: _Markers | None = None,
+    records: bool = True,
 ) -> tuple[Hashable, bool, bool] | None:
     """Return a safe key, tensor presence, and canonicalized fragment presence.
 
     With ``check_only``, check eligibility and tensor presence without
     reading tensor metadata that a custom key can still change.
 
+    ``records=False`` gives None for a namedtuple or dataclass among the
+    values: the fast key of a kernel with a ``key=`` function
+    (``Kernel._fast_dispatch_key``).
+
     ``device_lookups`` collects what the device of a call can depend on
-    beyond this key, among the lists, tuples and dicts of ``value`` that
-    the device lookup walks: the accelerator devices without an index,
+    beyond this key, among the lists, tuples (namedtuples too) and dicts of
+    ``value`` that the device lookup walks: the accelerator devices without
+    an index,
     which follow the current device, and the dicts of more than one entry,
     whose insertion order the key does not hold
     (``Kernel._fast_dispatch_key``).
@@ -672,6 +815,7 @@ def _nested_fast_dispatch_key(
                 device_lookups=device_lookups,
                 check_only=check_only,
                 markers=markers,
+                records=records,
             )
             if nested is None:
                 return None
@@ -696,6 +840,7 @@ def _nested_fast_dispatch_key(
                 device_lookups=device_lookups,
                 check_only=check_only,
                 markers=markers,
+                records=records,
             )
             if nested is None:
                 return None
@@ -710,11 +855,22 @@ def _nested_fast_dispatch_key(
         return (value_type, tuple(entries)), has_tensor, has_fragment
     if value_type is types.FunctionType and not specialize_numeric:
         return _function_fast_dispatch_key(
-            cast("types.FunctionType", value), check_only=check_only, markers=markers
+            cast("types.FunctionType", value),
+            check_only=check_only,
+            markers=markers,
+            records=records,
         )
     if value_type is types.BuiltinFunctionType:
         # ``_specialization_extractors`` keys builtins by identity.
         return (value_type, value), False, False
+    if records and not specialize_numeric:
+        # A constexpr record keys by its own equality (``_constexpr_key``).
+        return _record_fast_dispatch_key(
+            value,
+            device_lookups=device_lookups,
+            check_only=check_only,
+            markers=markers,
+        )
     return None
 
 
@@ -723,6 +879,7 @@ def _function_fast_dispatch_key(
     *,
     check_only: bool = False,
     markers: _Markers | None = None,
+    records: bool = True,
 ) -> tuple[Hashable, bool, bool] | None:
     """Refine ``_function_key``: the code object, every closure cell's key and
     every default value's key.
@@ -767,7 +924,7 @@ def _function_fast_dispatch_key(
             if not filled:
                 return None
             nested = _nested_fast_dispatch_key(
-                contents, check_only=check_only, markers=markers
+                contents, check_only=check_only, markers=markers, records=records
             )
             if nested is None:
                 return None
@@ -2503,6 +2660,22 @@ def _make_prepared_arg_guard(
         elif value_type is types.BuiltinFunctionType:
             namespace[f"value_{token}"] = value
             checks.append(f"{prefix} is value_{token}")
+        elif (
+            annotation is not ConstExpr
+            and (fields := _record_argument_fields(value)) is not None
+        ):
+            # A namedtuple or dataclass: the exact type (checked above) fixes
+            # the fields, each guarded like an argument of its own type.
+            walked = isinstance(value, tuple)
+            if walked:
+                checks.append(f"len({prefix}) == {len(fields)}")
+            lookups = len(indexless_devices), len(reorderable_dicts)
+            for suffix, item in fields:
+                append_checks(item, f"{prefix}{suffix}")
+            if not walked:
+                # The device lookup does not enter a dataclass.
+                del indexless_devices[lookups[0] :]
+                del reorderable_dicts[lookups[1] :]
         else:
             raise TypeError(f"unsupported prepared-call argument: {value_type!r}")
 
@@ -2653,7 +2826,10 @@ def _holds_nested_tensor(args: Sequence[Any]) -> bool:
     wraps, is among ``args``, in a list, a tuple or a dict among them, or
     in the closure cells or the defaults of a function among them, at any
     depth: wherever a prepared argument guard reads a tensor
-    (``_make_prepared_arg_guard``), and so wherever its C++ check can.  A
+    (``_make_prepared_arg_guard``), and so wherever its C++ check can, but
+    for the fields of a namedtuple or dataclass argument.  Those are not
+    walked: a tensor there relies on the metadata check of each guard that
+    is tried, whose error is a miss.  A
     batched nested tensor, which ``torch.vmap`` over a nested tensor
     passes (and which can be kept after it returns), is not nested by
     ``is_nested`` but is wrapped.  Any wrapped tensor sends the call to its
@@ -2816,7 +2992,7 @@ class _PreparedCall:
         ):
             return None
         # The caller already obtained a non-None ``_fast_dispatch_key``, which
-        # proves every argument has an exact supported type.
+        # proves every argument has a supported type.
         try:
             return cls(
                 bound,
@@ -3057,9 +3233,10 @@ def _argument_device_is_fixed(args: Sequence[object]) -> bool:
     reach is one device, and that device is indexed (or has no index to
     resolve).  The fast-key prefix sorts dict entries, so with several devices
     a dict's insertion order can change which one is found first.  ``args``
-    are arguments ``_fast_dispatch_key`` admits, every value of an exact
-    type, so exact type checks walk what ``_find_device``'s ``isinstance``
-    checks do (a ``ConstExpr`` is not a plain tuple).
+    are arguments ``_fast_dispatch_key`` admits: every value has an exact
+    type or is a namedtuple or a dataclass, so these checks walk what
+    ``_find_device``'s ``isinstance`` checks do (a namedtuple's items, but
+    neither a ``ConstExpr``'s value nor a dataclass's fields).
     """
     device: torch.device | None = None
     pending = list(args)
@@ -3075,6 +3252,8 @@ def _argument_device_is_fixed(args: Sequence[object]) -> bool:
                 pending.extend(cast("Sequence[object]", value))
             elif value_type is dict:
                 pending.extend(cast("dict[object, object]", value).values())
+            elif isinstance(value, tuple) and not isinstance(value, ConstExpr):
+                pending.extend(value)
             continue
         if device is None:
             device = value_device
@@ -3086,10 +3265,11 @@ def _argument_device_is_fixed(args: Sequence[object]) -> bool:
 def _dict_devices_differ(mapping: dict[object, object]) -> bool:
     """Whether the insertion order of ``mapping`` decides which device the
     lookup takes from it: the values that ``_find_device`` can reach in it
-    are on more than one device.  (Of the exact types that the fast key and
-    the prepared guard admit, as in ``_argument_device_is_fixed``, which
-    walks the values where one of them is a container, and which also
-    counts one accelerator device without an index as open there.)
+    are on more than one device.  (Of the types that the fast key and the
+    prepared guard admit, as in ``_argument_device_is_fixed``, which walks
+    the values where one of them is a container, a namedtuple among them,
+    and which also counts one accelerator device without an index as open
+    there.)
     """
     first: torch.device | None = None
     for value in mapping.values():
@@ -3098,7 +3278,12 @@ def _dict_devices_differ(mapping: dict[object, object]) -> bool:
             device = cast("torch.Tensor", value).device
         elif value_type is torch.device:
             device = cast("torch.device", value)
-        elif value_type is tuple or value_type is list or value_type is dict:
+        elif (
+            value_type is tuple
+            or value_type is list
+            or value_type is dict
+            or (isinstance(value, tuple) and not isinstance(value, ConstExpr))
+        ):
             return not _argument_device_is_fixed(tuple(mapping.values()))
         else:
             continue
@@ -3360,6 +3545,12 @@ class Kernel(Generic[_R]):
         self._specialization_generation = 0
         self._reset_generation = 0
         self._has_specialization_extras = False
+        # Whether a binding of this kernel has a call that takes a record
+        # the fast key reads (``CompileEnvironment.call_input_records_keyed``).
+        # The per-call guard such an input had was a specialization extra,
+        # which sent the direct calls of every binding of the kernel through
+        # its cache; they still go there (``BoundKernel._binding_of_call``).
+        self._has_keyed_call_records = False
         # What the bindings of a signature keyed from their traces, by
         # descriptor (``BoundKernel._described_specialize_extra``), with the
         # extractor that the schema holds for it, so each is keyed once: the
@@ -3960,9 +4151,11 @@ class Kernel(Generic[_R]):
 
         A strided nested tensor is exactly ``torch.Tensor`` and has an
         element count, so the hint reads it as any tensor.  A call that the
-        front refused tries the back only when it holds no nested tensor
-        (``_holds_nested_tensor``, which ``__call__`` walks once the bucket
-        of the call's hint is not empty). A batched nested tensor has
+        front refused tries the back only when the walk finds no nested
+        tensor in it (``_holds_nested_tensor``, which reads no field of a
+        namedtuple or dataclass argument and which ``__call__`` walks once
+        the bucket of the call's hint is not empty). A batched nested
+        tensor has
         count zero and is identified by its functorch wrapper. The walk
         avoids trying a whole bucket of calls that cannot accept these
         tensors. A metadata error in any individual guard propagates to
@@ -5146,6 +5339,14 @@ class Kernel(Generic[_R]):
 
         None as well for an argument whose read does not end: the key does
         not raise for it (``_endless_read``).
+
+        A kernel with a ``key=`` function gets no key for a namedtuple or
+        dataclass among its arguments (as an argument, in a container or in
+        a function's cell), as before records had one: its first call reads
+        this key again behind the launch (the publication in ``__call__``),
+        which asks the function once more, on arguments the kernel may have
+        written.  A record keeps that call on the full path, where the bind
+        alone asks.
         """
         try:
             custom_key: object = _CUSTOM_KEY_UNSET
@@ -5167,6 +5368,8 @@ class Kernel(Generic[_R]):
                         raise
                 else:
                     custom_key = signature[-1]
+            # (see the docstring: no record for a kernel with a key function)
+            records = self._key_fn is None
             key: list[Hashable] = []
             has_tensor = False
             # Top-level tensors, for the alias partition below; a container
@@ -5260,6 +5463,7 @@ class Kernel(Generic[_R]):
                         specialize_numeric=annotation is ConstExpr,
                         device_lookups=device_lookups,
                         markers=markers,
+                        records=records,
                     )
                     if nested is None:
                         return None
@@ -5271,7 +5475,24 @@ class Kernel(Generic[_R]):
                     if t is tuple or t is list or t is dict:
                         has_container = True
                 else:
-                    return None
+                    # A namedtuple or dataclass; a constexpr one keys by its
+                    # own equality, which the fields' keys do not refine.
+                    if markers is None:
+                        markers = {}
+                    nested = (
+                        None
+                        if annotation is ConstExpr or not records
+                        else _record_fast_dispatch_key(
+                            a, device_lookups=device_lookups, markers=markers
+                        )
+                    )
+                    if nested is None:
+                        return None
+                    nested_key, nested_has_tensor, nested_has_fragment = nested
+                    key.append(nested_key)
+                    has_tensor = has_tensor or nested_has_tensor
+                    has_fragment = has_fragment or nested_has_fragment
+                    has_container = True
             if not has_tensor:
                 return None
             if markers and not replay:
@@ -5874,6 +6095,8 @@ class Kernel(Generic[_R]):
                     # a fresh unmanaged binding for this exact invocation.
                     return bound_kernel
                 if created:
+                    if bound_kernel.env.call_input_records_keyed:
+                        self._has_keyed_call_records = True
                     # Read before either schema changes: a trace that the
                     # extras cannot key is refused here.
                     extensions = self._bind_specialization_extensions(
@@ -6822,8 +7045,9 @@ class Kernel(Generic[_R]):
             if self._prepared_back:
                 # The front refused the call: the back's prepared calls of
                 # its hint, the only ones of the back it can match, unless
-                # it holds a nested tensor or one that a functorch transform
-                # wraps (``_prepared_hint``).  Walked only when there are
+                # the walk finds a nested tensor in it or one that a
+                # functorch transform wraps (``_prepared_hint``; a record's
+                # fields are not walked).  Walked only when there are
                 # some, so that a call of a new shape does not pay for the
                 # walk.
                 bucket = self._prepared_index.get(self._prepared_hint(args), ())
@@ -7116,6 +7340,7 @@ class Kernel(Generic[_R]):
                 self._cute_reduction_extent_descriptors = {}
                 self._late_descriptor_extractors = {}
                 self._has_specialization_extras = False
+                self._has_keyed_call_records = False
                 self._specialization_generation += 1
                 with self._fresh_selections_lock:
                     # Together: a binding from before stores none behind this.
@@ -7212,6 +7437,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # up, inside a fourth one.
         try:
             self._has_input_fragment_aliases = _input_fragment_aliases(args) is not None
+            # Which of the inputs are one tensor (or, where the backend
+            # orders overlapping inputs, share storage): what the binding
+            # was keyed and traced for, and what a direct call is compared
+            # with (``_binding_of_call``).
+            self._bound_tensor_aliases = _input_tensor_aliases(
+                args, by_storage=kernel._keys_storage_aliases
+            )
             if is_distributed is None:
                 dist_initialized = dist.is_initialized()
                 is_distributed = kernel._compute_is_distributed(
@@ -7883,6 +8115,20 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         entrypoint. Their original default expressions are never re-executed.
         :meth:`compile_config` retains all original evaluated defaults.
 
+        Where the kernel's host code calls ``torch.promote_types`` on the
+        dtypes of its inputs, the generated host code names the dtype that
+        call returns for this binding's dtypes, as the module that
+        :meth:`compile_config` builds does (the source is the same), and
+        keeps the call for a launch under a torch function mode, which sees
+        and may answer it: ``torch.float32 if not
+        torch._C._is_torch_function_mode_enabled() else
+        torch.promote_types(x.dtype, y.dtype)``.  The
+        kernel's dispatch checks those dtypes on every call; the callable
+        that :meth:`compile_config` returns does not, and is for inputs of
+        the binding's types.  A dependency-free export
+        (``allow_helion_deps=False``) and ``jax_fn`` keep the call alone:
+        whoever loads such a module may pass other dtypes.
+
         Returns:
             str: The generated code as a string.
 
@@ -7935,6 +8181,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 if dependency_free
                 else contextlib.nullcontext(),
                 measure("BoundKernel.generate_ast"),
+                # an export is called by whoever loads it
+                host_expressions_as_written()
+                if jax_fn or dependency_free
+                else contextlib.nullcontext(),
             ):
 
                 def render(config: Config) -> ast.Module:
@@ -9713,6 +9963,21 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         Returns:
             _R: The result of the kernel execution.
         """
+        # The repeat of a call this binding prepared (``_prepare_direct_call``)
+        # goes straight to the compiled wrapper: every frame in front of the
+        # launch is host time a short kernel waits for.  A prepared call that
+        # a ``Kernel.reset`` retired does not match.
+        prepared = self._direct_prepared_call
+        if (
+            prepared is not None
+            and prepared.bound is self
+            and self._cache_managed
+            and not self._env.requires_fresh_binding
+            and not torch.compiler.is_compiling()
+            and prepared.matches(self.kernel, args)
+            and (run := self._run) is not None
+        ):
+            return run(*args)
         if self.env.requires_fresh_binding:
             rebound = self.kernel.bind(args)
             config, was_set = self._config_in_place
@@ -9737,19 +10002,23 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         ):
             return self.kernel.bind(args)(*args)
         is_compiling = torch.compiler.is_compiling()
-        if (
-            not is_compiling
-            and self._cache_managed
-            and (prepared := self._direct_prepared_call) is not None
-            and prepared.bound is self
-            and prepared.matches(self.kernel, args)
-            and self._run is not None
-        ):
-            return self._run(*args)
         if len(args) < self.kernel._keyed_default_args:
             # As ``Kernel.__call__``: the call that passes its defaults,
             # which a prepared call of this binding is built from.
-            return self._call_with_bound_args(*self.kernel.normalize_args(*args))
+            # (``__call__`` tried the prepared call on the arguments as they
+            # were given, which leave a default out: only this call asks here.)
+            args = self.kernel.normalize_args(*args)
+            if (
+                not is_compiling
+                and self._cache_managed
+                and (prepared := self._direct_prepared_call) is not None
+                and prepared.bound is self
+                and prepared.matches(self.kernel, args)
+                and self._run is not None
+            ):
+                return self._run(*args)
+            return self._call_with_bound_args(*args)
+        # (``__call__`` has tried this binding's prepared call.)
 
         if self._cache_managed and self._compiler_seed_specialization_extractors:
             # With the defaults that the call leaves out, as the key of its
@@ -9848,11 +10117,41 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def _binding_of_call(self, args: tuple[object, ...]) -> BoundKernel[_R]:
         """The binding that the kernel's cache routes ``args`` to: this one,
         or another where a late specialization or the storage that the
-        inputs share sets the call apart from the binding."""
-        if self._cache_managed and (
-            self.kernel._has_specialization_extras or self._has_input_fragment_aliases
+        inputs share sets the call apart from the binding.  Asked of the
+        cache for a kernel with specialization extras, for one with a
+        binding whose calls take a record that the fast key reads
+        (``Kernel._has_keyed_call_records``: the per-call guard such an
+        input had was an extra), and for a call whose tensors alias
+        otherwise than the binding's did (one tensor passed twice; storage
+        that overlaps, where the backend orders such inputs): the binding
+        was traced for its own partition.  The binding that a call reaches
+        has its config, not this one's: one that was set on it or selected
+        for it, and otherwise the one its first call selects."""
+        if not self._cache_managed:
+            return self
+        kernel = self.kernel
+        if (
+            kernel._has_specialization_extras
+            or self._has_input_fragment_aliases
+            or kernel._has_keyed_call_records
         ):
-            return self.kernel.bind(args)
+            return kernel.bind(args)
+        if not torch.compiler.is_compiling():
+            # (while Dynamo captures, a partition is by identity alone and
+            # a bind is an isolated one: the call keeps this binding)
+            passed = (
+                args
+                if len(args) == kernel._num_params
+                else kernel.normalize_args(*args)
+            )
+            try:
+                aliases = _input_tensor_aliases(
+                    passed, by_storage=kernel._keys_storage_aliases
+                )
+            except RecursionError as error:
+                raise kernel._endless_read(error) from error
+            if aliases != self._bound_tensor_aliases:
+                return kernel.bind(args)
         return self
 
     def _prepare_direct_call(self, args: tuple[object, ...]) -> None:
@@ -9862,7 +10161,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             run is None
             or self.kernel._key_fn is not None
             or not self.env.backend.supports_eager_prepared_call
-            or not self.kernel._has_specialization_extras
+            or not (
+                self.kernel._has_specialization_extras
+                or self.kernel._has_keyed_call_records
+            )
         ):
             return
         try:

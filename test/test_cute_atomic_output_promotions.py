@@ -450,4 +450,10 @@ def test_promotion_setting_off_keeps_the_requested_half_storage(
     assert "val=cutlass.Float16(" in code
     assert "return out.to(" not in code
     assert "dtype=torch.float32, device=" not in code
-    assert "dtype=torch.promote_types(x.dtype, y.dtype), device=" in code
+    # (the host code names the dtype that the kernel's
+    # ``torch.promote_types(x.dtype, y.dtype)`` returns for this binding,
+    # and keeps the call for a launch under a torch function mode)
+    assert (
+        "dtype=torch.float16 if not torch._C._is_torch_function_mode_enabled() "
+        "else torch.promote_types(x.dtype, y.dtype), device="
+    ) in code

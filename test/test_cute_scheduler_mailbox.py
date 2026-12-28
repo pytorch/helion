@@ -25,6 +25,7 @@ from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import rank_two_code
 from helion._testing.cute_aux import rank_two_inputs
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
+from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import clc_fringe_config
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion.exc import InvalidConfig
@@ -355,3 +356,30 @@ def test_clc_peer_cta_writes_every_tile_it_reads_from_the_mailbox() -> None:
         torch.testing.assert_close(
             out.float(), torch.mm(lhs, rhs).float(), atol=0.06, rtol=0.02
         )
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe runtime")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires TCgen05 GPU")
+@pytest.mark.parametrize("cluster_n", [1, 2])
+def test_clc_tiles_add_the_row_bias_of_their_own_columns(cluster_n: int) -> None:
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("requires a TCgen05-capable GPU")
+    # bf16 4096x8192x64 + a row bias: 512 tiles of 256x256, several per CTA
+    # pair, each handed out by the CLC scheduler; the epilogue loads the bias
+    # of the columns of the tile it was handed (a search of a row-bias GEMM
+    # samples this schedule).  The bias dominates the product, so a tile
+    # that took another tile's columns is far outside the tolerance.
+    torch.manual_seed(0)
+    lhs, rhs, out = bf16_mm_args(4096, 8192, 64, rhs_k_major=False, device=DEVICE)
+    bias = (
+        torch.arange(8192, device=DEVICE, dtype=torch.float32).sub_(4096.0) / 4.0
+    ).to(torch.bfloat16)
+    bound = bias_mm_into.bind((lhs, rhs, bias, out))
+    config = clc_fringe_config(tcgen05_cluster_n=cluster_n)
+    assert "issue_clc_query" in bound.to_triton_code(config)
+    bound.set_config(config)
+    expected = torch.mm(lhs, rhs).float() + bias.float()
+    for _ in range(3):
+        out.fill_(float("nan"))
+        bound(lhs, rhs, bias, out)
+        torch.testing.assert_close(out.float(), expected, atol=0.5, rtol=0.02)

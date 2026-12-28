@@ -330,6 +330,13 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     bm: int = 0
     bn: int = 0
     bk: int = 0
+    # Shared memory the A/B and C rings leave in the one CTA that a tile
+    # renders as when it cannot keep the cluster its config names
+    # (``cute_mma``'s ``_decline_demoted_cluster_rings``); ``None`` on every
+    # other tile. The store lowering holds the row stages that the
+    # accumulator's stores allocate against it
+    # (``stage_tcgen05_demoted_rows``).
+    demoted_cta_smem_left: int | None = None
     tiled_mma: str = ""
     thr_mma: str = ""
     # Epilogue warps per warp group (the four TMEM datapath warps the CUTLASS
@@ -1382,6 +1389,18 @@ class CuteDeviceFunctionState:
         first one, so that the free does not wait for what the others stored
         through TMA."""
         return not is_secondary if value.use_role_local_epi else is_final
+
+    def stage_tcgen05_demoted_rows(
+        self, value: CuteTcgen05StoreValue, row_stage_bytes: int
+    ) -> int:
+        """Add the row stages that one store of the accumulator ``value``
+        allocates to those of its earlier stores and return the total
+        (keyed as ``claim_tcgen05_store_site`` keys the accumulator's store
+        sites, which admits each store once)."""
+        staged = self.tcgen05.demoted_row_stage_bytes
+        key = tcgen05_store_site_key(value)
+        staged[key] = staged.get(key, 0) + row_stage_bytes
+        return staged[key]
 
     def register_tcgen05_matmul_plan(
         self, plan: CuteTcgen05MatmulPlan, *, graph: torch.fx.Graph

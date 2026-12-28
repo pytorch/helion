@@ -558,6 +558,11 @@ class CuteTcgen05State:
     emitted_store_nodes: dict[int, set[Node | None]] = dataclasses.field(
         default_factory=dict
     )
+    # Bytes of the row stages that the stores of one accumulator have
+    # allocated in the one CTA its tile renders as (keyed like
+    # ``emitted_store_nodes``; ``CuteTcgen05StoreValue.demoted_cta_smem_left``
+    # is what they are held against).
+    demoted_row_stage_bytes: dict[int, int] = dataclasses.field(default_factory=dict)
     pending_paired_stores: dict[Node, list[FanoutStore]] = dataclasses.field(
         default_factory=dict
     )

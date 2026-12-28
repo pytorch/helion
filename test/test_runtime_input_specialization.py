@@ -1702,6 +1702,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
         self.assertEqual(extractor((state, other)), (True,))
         self.assertEqual(extractor((state_view, other_view)), (False,))
 
+    @pytest.mark.cpu_only
     def test_direct_stale_bound_rebinds_after_kernel_reset(self) -> None:
         calls = 0
 
@@ -1719,11 +1720,13 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
         bound.kernel = kernel
         bound._cache_managed = True
         bound._reset_generation = 1
+        bound._direct_prepared_call = None
 
         value = object()
         self.assertIs(bound(value), value)
         self.assertEqual(calls, 1)
 
+    @pytest.mark.cpu_only
     def test_direct_bound_call_uses_prepared_fast_path(self) -> None:
         tensor = torch.empty(8)
         kernel = SimpleNamespace(

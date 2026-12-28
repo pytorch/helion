@@ -959,6 +959,15 @@ class AOTAutotuneCache(AutotuneCacheBase):
         binding, so a dynamic-shape binding generates its code without them
         from here on (``CompileEnvironment.guard_facts_enforced``).
 
+        Without a structural policy that dispatcher checks no dtype
+        either, so a dynamic-shape binding's host code computes what its
+        input dtypes fix instead of naming it
+        (``CompileEnvironment.input_dtypes_enforced``).  The switch is off
+        for every dynamic-shape binding the cache holds, also under a
+        structural policy, whose dispatcher keys the dtype: one rule for
+        the dynamic export.  A static-shape export keys its variants by
+        dtype, shape and stride, and its binding keeps naming the dtype.
+
         The export has no binding dispatch. From here on the cache renders its
         measured candidates and its exports without unverified per-call facts
         (``CompileEnvironment.per_call_facts_released``). A static tensor-only
@@ -975,13 +984,17 @@ class AOTAutotuneCache(AutotuneCacheBase):
         of code that it does not run.
 
         What the binding compiled before is not what the export holds.  It
-        is dropped where the backend's code generation reads any of the
-        three (``Backend.reads_aot_export_facts``), so that a config is compiled
-        again as it is exported.  A callable that the binding already runs
-        (``set_config`` before the cache was made) stays installed.
+        is dropped where the backend's code generation reads the bundle's
+        flag, the guard facts or the per-call facts
+        (``Backend.reads_aot_export_facts``), and for every backend when the
+        hold first takes the dtypes: host code generation, which reads that
+        switch, is shared.  A config is then compiled again as it is
+        exported.  A callable that the binding already runs (``set_config``
+        before the cache was made) stays installed.
         """
         spec = bound.config_spec
         changed = False
+        dtypes_released = False
         if (
             bound_structural_policy(self.kernel) is None
             and not spec.unversioned_aot_code
@@ -990,13 +1003,17 @@ class AOTAutotuneCache(AutotuneCacheBase):
             if spec.seeds_rest_on_addresses:
                 bound._rank_compiler_seeds_again(args)
             changed = True
-        if not bound.settings.static_shapes and bound.env.guard_facts_enforced:
-            bound.env.guard_facts_enforced = False
-            changed = True
+        if not bound.settings.static_shapes:
+            if bound.env.guard_facts_enforced:
+                bound.env.guard_facts_enforced = False
+                changed = True
+            if bound.env.input_dtypes_enforced:
+                bound.env.input_dtypes_enforced = False
+                dtypes_released = True
         if not bound.env.per_call_facts_released:
             bound.env.per_call_facts_released = True
             changed = True
-        if changed and bound.env.backend.reads_aot_export_facts:
+        if dtypes_released or (changed and bound.env.backend.reads_aot_export_facts):
             bound._forget_compiled_configs()
 
     def _can_reuse(self, config: Config) -> bool:

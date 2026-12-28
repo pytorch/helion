@@ -24,6 +24,8 @@ These tests pin down:
 8. The device of the call is in the key and in the prepared argument guard
    where the arguments leave it open: an index-less accelerator device, or a
    dict whose insertion order decides among several devices.
+9. Namedtuple and dataclass arguments key, and are guarded, by their type and
+   every field.
 
 The key checks run on CPU. Fragment integration tests also bind kernels and
 render generated source under a CPU target; callable-default checks inspect
@@ -79,6 +81,7 @@ from helion._compiler.cute.runtime_hooks import _CuteReductionExtentExtractor
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.binding_observation import observe_compiled_binding
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner import AOTAutotuneCache
 from helion.autotuner import EnumFragment
@@ -624,6 +627,162 @@ class _Point(NamedTuple):
 class _Mode(enum.Enum):
     A = 1
     B = 2
+
+
+class _Pair(NamedTuple):
+    first: object
+    second: object
+
+
+class _OtherPair(NamedTuple):
+    first: object
+    second: object
+
+
+class _FirstItemPair(NamedTuple):
+    """A namedtuple whose every index reads its first field."""
+
+    first: object
+    second: object
+
+    def __getitem__(self, index: object) -> object:  # type: ignore[override]
+        return tuple.__getitem__(self, 0)
+
+
+class _ReversedPair(NamedTuple):
+    """A namedtuple that iterates its fields in reverse."""
+
+    first: object
+    second: object
+
+    def __iter__(self) -> Iterator[object]:  # type: ignore[override]
+        return iter((tuple.__getitem__(self, 1), tuple.__getitem__(self, 0)))
+
+
+class _RedirectedPair(NamedTuple):
+    """A namedtuple that looks an attribute up its own way."""
+
+    first: object
+    second: object
+
+    def __getattribute__(self, name: str) -> object:
+        if name == "_asdict":
+            return lambda: {"first": self[0], "second": str(self[1])}
+        return tuple.__getattribute__(self, name)
+
+
+class _RenderedPair(_Pair):
+    """A subclass of a namedtuple with an ``_asdict`` of its own.  A
+    subclass can change what its instances answer for the names that the
+    full key and the trace read (``_fields`` through a descriptor or an
+    instance ``__dict__``), so none has a fast key."""
+
+    __slots__ = ()
+
+    def _asdict(self) -> dict[str, object]:  # type: ignore[override]
+        return {"first": self.first, "second": str(self.second)}
+
+
+class _SubPair(_Pair):
+    """A subclass of a namedtuple that changes nothing."""
+
+
+class _HandBuiltPair(tuple):  # type: ignore[type-arg]  # noqa: SLOT001
+    """A direct tuple subclass assembled from a generated namedtuple's
+    parts, without ``__slots__``: an instance has a ``__dict__``, in which
+    it can shadow the ``_fields`` that the full key reads."""
+
+    _fields = _Pair._fields
+    _asdict = _Pair._asdict
+    __new__ = _Pair.__new__
+    first = _Pair.first
+    second = _Pair.second
+
+
+@dataclasses.dataclass
+class _Record:
+    first: object
+    second: object
+
+
+@dataclasses.dataclass
+class _TurningRecord:
+    """A dataclass whose ``first`` answers each read with the next of the
+    objects it was given, and with the last of them from then on."""
+
+    first: object
+    second: object
+
+    def __getattribute__(self, name: str) -> object:
+        value = object.__getattribute__(self, name)
+        if name != "first":
+            return value
+        assert type(value) is list
+        return value.pop(0) if len(value) > 1 else value[0]
+
+
+class _IsNestedAnsweredFalsely(torch.overrides.TorchFunctionMode):
+    """A mode that answers ``Tensor.is_nested`` with False and forwards the
+    rest."""
+
+    def __torch_function__(
+        self,
+        func: Callable[..., object],
+        types: object,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        if getattr(func, "__self__", None) is torch.Tensor.is_nested:
+            return False
+        return func(*args, **(kwargs or {}))
+
+
+@dataclasses.dataclass
+class _ListRecord(list):  # type: ignore[type-arg]
+    first: object = None
+
+
+@dataclasses.dataclass
+class _ClosureRecord:
+    __closure__: object
+
+
+@dataclasses.dataclass
+class _ClosurePrefixRecord:
+    """A field whose guard path, ``.__closure__tensor__``, reads like a
+    function's cells (``_is_input_path``)."""
+
+    __closure__tensor__: object
+
+
+class _CallableRecord(NamedTuple):
+    """A callable argument that pickles: the kernel lifts ``fn``."""
+
+    offset: torch.Tensor
+
+    @property
+    def fn(self) -> Callable[[torch.Tensor, object], torch.Tensor]:
+        offset = self.offset
+
+        def apply(t: torch.Tensor, tile: object) -> torch.Tensor:
+            return t + offset[tile]
+
+        return apply
+
+    def __call__(self, t: torch.Tensor, tile: object) -> torch.Tensor:
+        return self.fn(t, tile)
+
+    @property
+    def __closure__(self) -> tuple[object, ...] | None:
+        return self.fn.__closure__
+
+
+class _TensorSubclass(torch.Tensor):
+    pass
+
+
+class _TupleSubclass(tuple):  # type: ignore[type-arg]
+    __slots__ = ()
 
 
 @dataclasses.dataclass
@@ -3388,6 +3547,719 @@ class TestFastDispatchKey(unittest.TestCase):
         self.assertIsNone(fast(holding(hl.atomic_add)))
 
 
+class TestRecordFastDispatchKey(unittest.TestCase):
+    """Namedtuple and dataclass arguments on the fast key and the prepared
+    guard: keyed by their type and every field, as the full key keys them."""
+
+    def _variants(self) -> dict[str, tuple[object, ...]]:
+        x = torch.empty(64)
+        return {
+            "pair": (_Pair(x, 2),),
+            "pair_f64": (_Pair(torch.empty(64, dtype=torch.float64), 2),),
+            "pair_128": (_Pair(torch.empty(128), 2),),
+            "pair_float": (_Pair(x, 2.0),),
+            "pair_swapped": (_Pair(2, x),),
+            "other_pair": (_OtherPair(x, 2),),
+            "record": (_Record(x, 2),),
+            "record_128": (_Record(torch.empty(128), 2),),
+            "record_nested": (_Record(_Pair(x, 2), None),),
+            "record_nested_128": (_Record(_Pair(torch.empty(128), 2), None),),
+            "tuple": ((x, 2),),
+            "list_of_pair": ([_Pair(x, 2)],),
+            "dict_of_record": ({"a": _Record(x, 2)},),
+        }
+
+    def test_record_fast_keys_refine_full_keys(self) -> None:
+        variants = self._variants()
+        full = {n: _static_add1.specialization_key(a) for n, a in variants.items()}
+        fast = {n: _static_add1._fast_dispatch_key(a) for n, a in variants.items()}
+        for name, key in fast.items():
+            self.assertIsNotNone(key, msg=name)
+        names = list(variants)
+        distinct = 0
+        for i, a in enumerate(names):
+            for b in names[i + 1 :]:
+                if full[a] != full[b]:
+                    distinct += 1
+                    self.assertNotEqual(fast[a], fast[b], msg=f"{a} vs {b}")
+        # Every variant has a full key of its own.
+        self.assertEqual(distinct, len(names) * (len(names) - 1) // 2)
+
+    def test_a_marker_in_a_record_precedes_the_tensors_metadata(self) -> None:
+        """A tensor's ``_dynamo_static_indices`` can be an iterator of the
+        caller's, whose read resizes an earlier tensor.  In a record's field
+        it is read once, ahead of every tensor's metadata, as in a list: the
+        key is the resized tensor's."""
+
+        class ResizeOnRead:
+            def __init__(self, tensor: torch.Tensor) -> None:
+                self.tensor = tensor
+                self.reads = 0
+
+            def __iter__(self) -> Iterator[int]:
+                self.reads += 1
+                if self.reads == 1:
+                    self.tensor.resize_(32)
+                return iter(())
+
+        def inputs(make: Callable[..., object], size: int, marker: object = None):
+            x, trigger = torch.empty(size), torch.empty(1)
+            x._dynamo_static_indices = set()  # type: ignore[attr-defined]
+            if isinstance(marker, list):
+                marker.append(ResizeOnRead(x))
+                marker = marker[-1]
+            trigger._dynamo_static_indices = (  # type: ignore[attr-defined]
+                set() if marker is None else marker
+            )
+            return (make(x, trigger),)
+
+        key = _static_add1._fast_dispatch_key
+        for make in (_Pair, _Record):
+            with self.subTest(make=make):
+                small, large = key(inputs(make, 16)), key(inputs(make, 32))
+                self.assertIsNotNone(small)
+                self.assertNotEqual(small, large)
+                markers: list[ResizeOnRead] = []
+                self.assertEqual(key(inputs(make, 16, markers)), large)
+                self.assertEqual(markers[0].reads, 1)
+
+    def test_runtime_values_and_fresh_records_share_the_key(self) -> None:
+        x = torch.empty(64)
+        for make in (_Pair, _Record):
+            with self.subTest(make=make):
+                key = _static_add1._fast_dispatch_key((make(x, 2),))
+                self.assertEqual(
+                    key, _static_add1._fast_dispatch_key((make(torch.empty(64), 3),))
+                )
+                self.assertEqual(
+                    _static_add1.specialization_key((make(x, 2),)),
+                    _static_add1.specialization_key((make(torch.empty(64), 3),)),
+                )
+
+    def test_records_the_full_key_reads_otherwise_return_none(self) -> None:
+        x = torch.empty(64)
+        fragment = BooleanFragment()
+        for name, args in (
+            ("unsupported field", (x, _Pair(object(), 2))),
+            ("unsupported nested field", (x, _Record(_Pair(object(), 2), 1))),
+            ("fragment field", (x, _Record(fragment, 2))),
+            ("fragment", (x, fragment)),
+            ("dataclass that is a list", (x, _ListRecord(1))),
+            ("tensor subclass field", (x, _Pair(x.as_subclass(_TensorSubclass), 2))),
+            ("dataclass type", (x, _Record)),
+            ("field named like a function's cells", (x, _ClosureRecord(x))),
+            # (its tensor would be left out of the prepared guard's alias
+            # partition, which the full key holds)
+            ("field named from __closure__ on", (x, _ClosurePrefixRecord(x))),
+            ("plain tuple subclass", (x, _TupleSubclass((1, 2)))),
+            # The key iterates a record, the prepared guard indexes it and
+            # the full key pairs its ``_fields`` with the tuple's items:
+            # only a class that Python generated as a namedtuple, with
+            # tuple's own access methods, reads the same fields through
+            # all three.
+            ("namedtuple with its own __getitem__", (x, _FirstItemPair(1, 2))),
+            ("namedtuple with its own __iter__", (x, _ReversedPair(1, 2))),
+            (
+                "namedtuple with its own __getattribute__",
+                (x, _RedirectedPair(1, 2)),
+            ),
+            ("namedtuple subclass with its own _asdict", (x, _RenderedPair(1, 2))),
+            ("namedtuple subclass", (x, _SubPair(1, 2))),
+            ("hand-built namedtuple with a __dict__", (x, _HandBuiltPair(1, 2))),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(_dynamic_add_scalar._fast_dispatch_key(args))
+                with self.assertRaisesRegex(TypeError, "prepared-call argument"):
+                    _make_prepared_arg_guard(_dynamic_add_scalar, args)
+
+    def test_constexpr_record_returns_none(self) -> None:
+        """A constexpr record keys by its own equality in the full key, which
+        the fields' keys do not refine."""
+        x = torch.empty(64)
+        for value in (_Point(1, 2), ConstExpr(_Point(1, 2))):
+            with self.subTest(value=value):
+                args = (x, value)
+                if isinstance(value, ConstExpr):
+                    # A ``ConstExpr`` is itself a namedtuple: it keys as one.
+                    self.assertEqual(
+                        _dynamic_add_scalar._fast_dispatch_key(args)[1],
+                        (ConstExpr, _Point(1, 2)),
+                    )
+                else:
+                    self.assertIsNone(_dynamic_add_constexpr._fast_dispatch_key(args))
+                    with self.assertRaisesRegex(TypeError, "prepared-call argument"):
+                        _make_prepared_arg_guard(_dynamic_add_constexpr, args)
+
+    def test_record_tensors_enter_the_alias_partition(self) -> None:
+        x = torch.empty(64)
+        y = torch.empty(64)
+        for make in (_Pair, _Record):
+            with self.subTest(make=make):
+                key = _dynamic_add_scalar._fast_dispatch_key
+                shared = key((make(x, x), x))
+                distinct = key((make(x, y), x))
+                apart = key((make(x, y), torch.empty(64)))
+                self.assertIn(("input_tensor_aliases", (0, 0, 0)), shared)
+                self.assertIn(("input_tensor_aliases", (0, 1, 0)), distinct)
+                self.assertFalse(
+                    any(
+                        type(item) is tuple and item[:1] == ("input_tensor_aliases",)
+                        for item in apart
+                    )
+                )
+                self.assertEqual(len({shared, distinct, apart}), 3)
+
+    def test_prepared_guard_checks_record_type_and_fields(self) -> None:
+        x = torch.empty(64)
+        y = torch.empty(128)
+        for make, other in ((_Pair, _OtherPair), (_Record, _Pair)):
+            with self.subTest(make=make):
+                guard = _make_prepared_arg_guard(
+                    _dynamic_add_scalar, (make(x, [y, 2]), make(None, "mode"))
+                )
+                fresh = (
+                    make(torch.empty_like(x), [torch.empty_like(y), 3]),
+                    make(None, "mode"),
+                )
+                self.assertTrue(guard(fresh))
+                self.assertFalse(guard((other(x, [y, 2]), make(None, "mode"))))
+                self.assertFalse(guard((make(y, [y, 2]), make(None, "mode"))))
+                self.assertFalse(guard((make(x, (y, 2)), make(None, "mode"))))
+                self.assertFalse(guard((make(x, [y, 2]), make(None, "other"))))
+                self.assertFalse(guard((make(x, [x, 2]), make(None, "mode"))))
+                self.assertFalse(guard(((x, [y, 2]), make(None, "mode"))))
+                # A tensor both records hold is another alias partition.
+                z = torch.empty_like(x)
+                guard = _make_prepared_arg_guard(
+                    _dynamic_add_scalar, (make(x, 1), make(z, 1))
+                )
+                self.assertTrue(guard((make(z, 1), make(x, 1))))
+                self.assertFalse(guard((make(z, 1), make(z, 1))))
+
+    def test_prepared_guard_rereads_a_mutated_dataclass(self) -> None:
+        x = torch.empty(64)
+        record = _Record(x, 2)
+        guard = _make_prepared_arg_guard(_static_add1, (record,))
+        self.assertTrue(guard((record,)))
+        record.second = 3
+        self.assertTrue(guard((record,)))
+        record.second = 3.0
+        self.assertFalse(guard((record,)))
+        record.second = 2
+        record.first = torch.empty(128)
+        self.assertFalse(guard((record,)))
+
+    def test_prepared_guard_checks_a_namedtuple_length(self) -> None:
+        x = torch.empty(64)
+        guard = _make_prepared_arg_guard(_static_add1, (_Pair(x, 2),))
+        self.assertTrue(guard((_Pair(x, 3),)))
+        short = tuple.__new__(_Pair, (x,))
+        self.assertFalse(guard((short,)))
+        self.assertIsNone(_static_add1._fast_dispatch_key((short,)))
+
+    def test_prepared_guard_does_not_retain_record_tensors(self) -> None:
+        x = torch.empty(64)
+        reference = weakref.ref(x)
+        guard = _make_prepared_arg_guard(_static_add1, (_Pair(x, _Record(x, None)),))
+        del x
+        gc.collect()
+        self.assertIsNone(reference())
+        fresh = torch.empty(64)
+        self.assertTrue(guard((_Pair(fresh, _Record(fresh, None)),)))
+        self.assertFalse(guard((_Pair(fresh, _Record(torch.empty(64), None)),)))
+
+    def test_record_in_a_closure_cell_keys_like_an_argument(self) -> None:
+        x = torch.empty(64)
+
+        def closing_over(record: object) -> Callable[[torch.Tensor], torch.Tensor]:
+            def apply(t: torch.Tensor) -> torch.Tensor:
+                return t + len(record)  # type: ignore[arg-type]
+
+            return apply
+
+        keys = [
+            _dynamic_add_scalar._fast_dispatch_key((x, closing_over(record)))
+            for record in (_Pair(1, 2), _Pair(3, 4), _Pair(1.0, 2), _Record(1, 2))
+        ]
+        self.assertIsNotNone(keys[0])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys)), 3)
+        guard = _make_prepared_arg_guard(
+            _dynamic_add_scalar, (x, closing_over(_Pair(1, 2)))
+        )
+        self.assertTrue(guard((x, closing_over(_Pair(3, 4)))))
+        self.assertFalse(guard((x, closing_over(_Pair(1.0, 2)))))
+        self.assertFalse(guard((x, closing_over(_Record(1, 2)))))
+
+    def test_a_guard_that_reads_a_record_misses_a_nested_tensor(self) -> None:
+        """A prepared guard's C++ check raises on a strided nested tensor and
+        on a batched one, and a prepared call takes an error of its guard as
+        a miss (``_PreparedCall.matches``).  So it is for the tensors that
+        the guard of a call with a namedtuple or dataclass argument reads:
+        asked as a prepared call asks it, such a guard accepts no call that
+        holds a nested tensor, of another element count or of the guard's
+        own, or a tensor that ``torch.vmap`` wraps, in a field of the
+        record, in a container or a cell there or beside the record, also
+        under a ``TorchFunctionMode`` that answers ``is_nested``.  None is
+        built for a call that holds a nested tensor, and a field that
+        answers one of the guard's reads with a nested tensor is a miss."""
+        x = torch.empty(64)
+        y = torch.empty(64)
+        nested = torch.nested.nested_tensor([torch.empty(3), torch.empty(5)])
+        # Of the element count of ``x``: the guard's count check passes it.
+        nested64 = torch.nested.nested_tensor([torch.empty(24), torch.empty(40)])
+
+        def asked(
+            guard: Callable[[tuple[object, ...]], bool], args: tuple[object, ...]
+        ) -> bool:
+            # ``_PreparedCall.matches`` takes any error as a miss; the
+            # metadata check's error for these tensors is a RuntimeError.
+            try:
+                return guard(args)
+            except RuntimeError:
+                return False
+
+        def closing_over(value: object) -> Callable[[], object]:
+            return lambda: value
+
+        def asked_in_vmap(
+            guard: Callable[[tuple[object, ...]], bool],
+            make: Callable[[object, object], object],
+            hold: Callable[[object], object],
+            batch: torch.Tensor,
+            in_record: bool,
+        ) -> list[bool]:
+            answers = []
+
+            def ask(wrapped: torch.Tensor) -> torch.Tensor:
+                answers.append(
+                    asked(
+                        guard,
+                        (x, make(hold(wrapped), 2))
+                        if in_record
+                        else (wrapped, make(hold(y), 2)),
+                    )
+                )
+                return torch.zeros(())
+
+            torch.vmap(ask)(batch)
+            return answers
+
+        for make in (_Pair, _Record):
+            for hold in (
+                lambda tensor: tensor,
+                lambda tensor: [tensor],
+                lambda tensor: {"a": (tensor,)},
+                closing_over,
+            ):
+                with self.subTest(make=make, hold=hold(None)):
+                    args = (x, make(hold(y), 2))
+                    guard = _make_prepared_arg_guard(_dynamic_add_scalar, args)
+                    self.assertTrue(guard(args))
+                    self.assertTrue(
+                        guard((torch.empty(64), make(hold(torch.empty(64)), 2)))
+                    )
+                    for bad in (nested, nested64):
+                        self.assertFalse(asked(guard, (x, make(hold(bad), 2))))
+                        self.assertFalse(asked(guard, (bad, make(hold(y), 2))))
+                        with torch.device("cpu"):
+                            self.assertTrue(guard(args))
+                            self.assertFalse(asked(guard, (x, make(hold(bad), 2))))
+                        with _IsNestedAnsweredFalsely():
+                            self.assertFalse(bad.is_nested)
+                            self.assertTrue(guard(args))
+                            self.assertFalse(asked(guard, (x, make(hold(bad), 2))))
+                            self.assertFalse(asked(guard, (bad, make(hold(y), 2))))
+                    # A tensor that ``torch.vmap`` wraps, and the batched
+                    # nested tensor it passes for a nested one (which
+                    # ``is_nested`` does not name).
+                    for batch in (torch.empty(2, 64), nested, nested64):
+                        for in_record in (True, False):
+                            self.assertEqual(
+                                asked_in_vmap(guard, make, hold, batch, in_record),
+                                [False],
+                            )
+                    with self.assertRaisesRegex(RuntimeError, "NestedTensorImpl"):
+                        _make_prepared_arg_guard(
+                            _dynamic_add_scalar, (x, make(hold(nested), 2))
+                        )
+        # A dataclass's field can answer every read with another object: the
+        # field below answers ``dense`` reads with ``y`` and the later ones
+        # with a nested tensor.  The guard accepts the call only where none
+        # of its reads gave the nested tensor.
+        guard = _make_prepared_arg_guard(
+            _dynamic_add_scalar, (x, _TurningRecord([y], 2))
+        )
+        self.assertTrue(guard((x, _TurningRecord([y], 2))))
+        answers = set()
+        for dense in range(12):
+            for which, bad in enumerate((nested, nested64)):
+                with self.subTest(dense=dense, which=which):
+                    turning = _TurningRecord([y] * dense + [bad, bad], 2)
+                    answer = asked(guard, (x, turning))
+                    left = object.__getattribute__(turning, "first")
+                    self.assertEqual(answer, len(left) > 1)
+                    answers.add(answer)
+        self.assertEqual(answers, {False, True})
+        # ``is_nested`` assigned on ``torch.Tensor`` is not what is asked.
+        with patch.object(torch.Tensor, "is_nested", False):
+            self.assertFalse(nested64.is_nested)
+            self.assertFalse(asked(guard, (x, _TurningRecord([nested64], 2))))
+            self.assertFalse(asked(guard, (nested64, _TurningRecord([y], 2))))
+        # The walk of the calls behind the front reads the holders a guard
+        # without a record reads, and no record.
+        holds = kernel_module._holds_nested_tensor
+        self.assertTrue(holds((x, [nested])))
+        self.assertFalse(holds((x, _Pair(nested, 2))))
+        self.assertFalse(holds((x, _Record(2, nested))))
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_record_call_with_a_nested_tensor_goes_to_its_dispatch(self) -> None:
+        """Through ``Kernel.__call__``, with the launches replaced: a call
+        that holds a record and a nested tensor, in the record or beside it,
+        is refused by its prepared call in the front, and behind the front
+        by the one that its hint names, and goes to its dispatch, which
+        raises.  The prepared calls stay as they were.  (The steps of
+        test_prepared_call.py's
+        test_nested_tensor_behind_the_front_goes_to_its_dispatch for a
+        record, which runs them on a device.)"""
+
+        def axpy(x, ys, alpha, k: hl.constexpr):
+            y = ys.first
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + y[tile] * alpha * k
+            return out
+
+        y = torch.empty(64)
+
+        def nested() -> torch.Tensor:
+            return torch.nested.nested_tensor([torch.empty(3), torch.empty(5)])
+
+        with (
+            cpu_render_target(),
+            patch.object(
+                kernel_module.BoundKernel, "__call__", observe_compiled_binding
+            ),
+            patch.object(kernel_module, "_PREPARED_CALL_FRONT_SIZE", 2),
+        ):
+            for make in (_Pair, _Record):
+                kernel = helion.kernel(
+                    axpy,
+                    static_shapes=False,
+                    config=helion.Config(block_sizes=[64]),
+                )
+
+                def call(n: int, k: int, kernel=kernel, make=make) -> object:
+                    return kernel(torch.empty(n), make(y[:n], None), 2.0, k)
+
+                def refused(prepared: object, kernel=kernel, make=make) -> None:
+                    kept = kernel._prepared_calls
+                    for args in (
+                        (torch.empty(8), make(nested(), None), 2.0, 3),
+                        (nested(), make(y[:8], None), 2.0, 3),
+                    ):
+                        # (what a direct call of the binding asks its
+                        # prepared call)
+                        self.assertFalse(prepared.matches(kernel, args))
+                        with self.assertRaisesRegex(RuntimeError, "NestedTensorImpl"):
+                            kernel(*args)
+                    self.assertEqual(kernel._prepared_calls, kept)
+
+                with self.subTest(make=make):
+                    # Both bindings first: no later call binds.
+                    for k in (3, 4):
+                        call(64, k)
+                    call(8, 3)
+                    of_8 = kernel._prepared_call
+                    self.assertIs(of_8, kernel._prepared_front[0])
+                    refused(of_8)
+                    for n in (16, 24):
+                        call(n, 4)
+                    hint = kernel._prepared_hint(
+                        (torch.empty(8), make(y[:8], None), 2.0, 3)
+                    )
+                    self.assertEqual(kernel._prepared_index[hint], (of_8,))
+                    self.assertIn(of_8, kernel._prepared_back)
+                    refused(of_8)
+                    # A call without one takes that prepared call.
+                    with patch.object(
+                        kernel, "bind", side_effect=AssertionError("bound again")
+                    ):
+                        call(8, 3)
+                    self.assertIs(kernel._prepared_call, of_8)
+
+    def test_argument_device_walks_namedtuples_not_dataclasses(self) -> None:
+        """As ``_find_device`` does: a namedtuple is a tuple to it, a
+        dataclass's fields it does not read."""
+        is_fixed = kernel_module._argument_device_is_fixed
+        x = torch.empty(64)
+        meta = torch.empty(64, device=torch.device("meta"))
+        for args, fixed in (
+            ((x, _Pair(x, 1)), True),
+            ((x, _Pair(meta, 1)), False),
+            ((x, [_Pair(1, meta)]), False),
+            ((x, _Record(meta, 1)), True),
+            ((_Pair(torch.device("cuda"), x),), False),
+        ):
+            with self.subTest(args=args):
+                self.assertIs(is_fixed(args), fixed)
+        self.assertEqual(_find_argument_device((_Record(meta, 1), x)), x.device)
+        self.assertEqual(_find_argument_device((_Pair(meta, 1), x)), meta.device)
+
+    def test_records_open_the_device_of_the_call_where_the_lookup_walks_them(
+        self,
+    ) -> None:
+        """The key and the prepared guard hold the device of the call where a
+        namedtuple, which the lookup walks like a tuple, leaves it open: an
+        accelerator device without an index in one ahead of every tensor, or
+        namedtuples on two devices as the values of a dict.  A dataclass's
+        fields are not the lookup's to read, and open nothing."""
+
+        @helion.kernel(static_shapes=False)
+        def fill(holder: object, x: object) -> torch.Tensor:
+            out = torch.empty(64)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = 1.0
+            return out
+
+        x = torch.empty(64)
+        meta = torch.empty(64, device=torch.device("meta"))
+        cuda = torch.device("cuda")
+        current = [0]
+
+        def keys_and_guards(
+            args: tuple[object, ...],
+        ) -> tuple[list[tuple[Hashable, ...] | None], list[bool]]:
+            current[0] = 0
+            guard = _make_prepared_arg_guard(fill, args)
+            keys, guards = [], []
+            for index in (0, 1, 0):
+                current[0] = index
+                keys.append(fill._fast_dispatch_key(args))
+                self.assertEqual(keys[-1], _unmemoized_key(fill, args))
+                guards.append(guard(args))
+            return keys, guards
+
+        differ = kernel_module._dict_devices_differ
+        self.assertTrue(differ({"a": _Pair(x, 1), "b": _Pair(meta, 1)}))
+        self.assertFalse(differ({"a": _Pair(x, 1), "b": _Pair(x, 2)}))
+        self.assertFalse(differ({"a": _Record(x, 1), "b": _Record(meta, 1)}))
+        with (
+            patch(
+                "helion._argument_device._current_device_index",
+                lambda device_type: current[0],
+            ),
+            patch(
+                "helion._compat._target_device_capability",
+                side_effect=_CudaUnavailable,
+            ),
+            patch("helion._hardware.get_hardware_info", side_effect=RuntimeError),
+        ):
+            for args in ((_Pair(cuda, 1), x), ([_Pair(1, cuda)], x)):
+                with self.subTest(args=args):
+                    keys, guards = keys_and_guards(args)
+                    self.assertEqual(keys[0], keys[2])
+                    self.assertNotEqual(keys[0], keys[1])
+                    for key, index in zip(keys, (0, 1, 0), strict=True):
+                        assert key is not None
+                        self.assertIn(
+                            ("argument_device", torch.device("cuda", index)), key
+                        )
+                    self.assertEqual(guards, [True, False, True])
+            first = {"a": _Pair(x, 1), "b": _Pair(meta, 1)}
+            second = {"b": _Pair(meta, 1), "a": _Pair(x, 1)}
+            guards = [
+                _make_prepared_arg_guard(fill, (order, x)) for order in (first, second)
+            ]
+            keys = [fill._fast_dispatch_key((order, x)) for order in (first, second)]
+            self.assertTrue(guards[0]((first, x)))
+            self.assertTrue(guards[1]((second, x)))
+            self.assertFalse(guards[0]((second, x)))
+            self.assertFalse(guards[1]((first, x)))
+            self.assertNotEqual(keys[0], keys[1])
+            self.assertIn(("argument_device", x.device), keys[0])  # type: ignore[arg-type]
+            self.assertIn(("argument_device", meta.device), keys[1])  # type: ignore[arg-type]
+            # A tensor comes first: the device does not follow the current one.
+            keys, guards = keys_and_guards((x, _Pair(cuda, 1)))
+            self.assertEqual(len(set(keys)), 1)
+            self.assertEqual(guards, [True, True, True])
+            # The lookup does not enter a dataclass: nothing is looked up for
+            # one, nor by the key of a call with a leading tensor.
+            with (
+                patch.object(
+                    kernel_module,
+                    "_resolved_argument_device",
+                    side_effect=AssertionError("looked up a device that is fixed"),
+                ),
+                patch.object(
+                    kernel_module,
+                    "_argument_device",
+                    side_effect=AssertionError("looked up a device that is fixed"),
+                ),
+            ):
+                for args in (
+                    (_Record(cuda, 1), x),
+                    (_Record({"a": x, "b": meta}, _Pair(cuda, 1)), x),
+                    ({"a": _Record(x, 1), "b": _Record(meta, 1)}, x),
+                ):
+                    with self.subTest(args=args):
+                        keys, guards = keys_and_guards(args)
+                        self.assertIsNotNone(keys[0])
+                        self.assertEqual(len(set(keys)), 1)
+                        self.assertEqual(guards, [True, True, True])
+                self.assertIsNotNone(fill._fast_dispatch_key((x, _Pair(cuda, 1))))
+
+    def test_memoized_key_matches_unmemoized_key_for_records(self) -> None:
+        @helion.kernel(static_shapes=False)
+        def total(pair: _Pair, n: int) -> torch.Tensor:
+            out = torch.empty_like(pair.first)
+            for tile in hl.tile(out.size(0)):
+                out[tile] = pair.first[tile] + n
+            return out
+
+        x = torch.empty(64)
+        meta = torch.empty(64, device=torch.device("meta"))
+        matrix = [
+            (_Pair(x, x), 2),
+            (_Pair(x, torch.empty(64)), 2),
+            (_Pair(x, torch.empty(32)), 2),
+            (_Pair(x, _Record(x, 1)), 2),
+            (_OtherPair(x, x), 2),
+            (_Pair(x, meta), 2),
+        ]
+        counted = _Counted(lambda args: args[0].first.size(0) > 32)
+        for args in matrix:
+            _publish(total, args, [counted])
+        for _ in range(2):
+            keys = [total._fast_dispatch_key(args) for args in matrix]
+            self.assertEqual(keys, [_unmemoized_key(total, args) for args in matrix])
+            self.assertEqual(len(set(keys)), len(keys))
+        # Tensors on two devices leave the last row's device to the walk.
+        self.assertEqual(len(total._fast_dispatch_schemas), len(matrix) - 1)  # type: ignore[attr-defined]
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_callable_record_dispatches_through_the_prepared_call(self) -> None:
+        """A picklable callable (a namedtuple with ``fn``) keeps repeat
+        calls off the binding path, through ``Kernel`` and ``BoundKernel``."""
+
+        def apply_fn(x, fn):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = fn(x[tile], tile)
+            return out
+
+        def observe_bound(bound, *call_args):
+            bound._run = lambda *run_args: bound
+            return bound._run(*call_args)
+
+        x = torch.empty(64)
+        args = (x, _CallableRecord(torch.empty(64)))
+        with (
+            cpu_render_target(),
+            patch.object(kernel_module.BoundKernel, "__call__", observe_bound),
+        ):
+            kernel = helion.kernel(apply_fn, autotune_effort="none")
+            bound = kernel(*args)
+            self.assertFalse(
+                any(
+                    key.startswith("fragment_call_input:")
+                    for key in bound.env.runtime_input_specializations
+                )
+            )
+            self.assertIs(kernel(*args), bound)
+            prepared = kernel._prepared_call
+            self.assertIsNotNone(prepared)
+            fresh = (torch.empty(64), _CallableRecord(torch.empty(64)))
+            self.assertTrue(prepared.matches(kernel, fresh))
+            self.assertFalse(
+                prepared.matches(kernel, (x, _CallableRecord(torch.empty(32))))
+            )
+            with patch.object(kernel, "bind", side_effect=AssertionError("cache miss")):
+                self.assertIs(kernel(*fresh), bound)
+            other = kernel(x, _CallableRecord(torch.empty(64, dtype=torch.float64)))
+            self.assertIsNot(other, bound)
+            with patch.object(kernel, "bind", side_effect=AssertionError("cache miss")):
+                self.assertIs(kernel(*fresh), bound)
+        # ``BoundKernel.__call__`` itself, with the prepared call that such a
+        # binding makes for its repeats: a fresh record goes straight to the
+        # compiled wrapper (``observe_bound`` left one that returns the
+        # binding), with no key and no bind.
+        bound._direct_prepared_call = prepared
+        with (
+            patch.object(kernel, "bind", side_effect=AssertionError("bound again")),
+            patch.object(
+                kernel,
+                "_fast_dispatch_key_and_guards",
+                side_effect=AssertionError("built the dispatch key again"),
+            ),
+        ):
+            self.assertIs(bound(*fresh), bound)
+
+    def test_a_kernel_with_a_key_function_keeps_records_on_the_full_path(self) -> None:
+        """A first call of a kernel with a ``key=`` function reads its fast
+        key again behind the launch, which asks the function once more, on
+        arguments the kernel may have written (here the launch zeroes ``x``).
+        A record among the arguments gets no fast key there, as before
+        records had one: the function is not reached, the bind alone asks
+        it, ahead of the launch, and nothing is published.  Without a key
+        function the same arguments take the fast key."""
+        x = torch.empty(64)
+        pair = _Pair(x, 2)
+
+        def reads_pair(t):  # a record in a function's cell
+            return t + pair.second
+
+        asked: list[int] = []
+
+        def key(*args: object) -> int:
+            asked.append(1)
+            return 0
+
+        keyed = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False, key=key)
+        plain = helion.kernel(_dynamic_add_scalar.fn, static_shapes=False)
+        for name, value in (
+            ("argument", pair),
+            ("dataclass argument", _Record(x, 2)),
+            ("in a list", [pair]),
+            ("in a dict", {"pair": pair}),
+            ("in a function's cell", reads_pair),
+        ):
+            with self.subTest(name=name):
+                self.assertIsNotNone(plain._fast_dispatch_key((x, value)))
+                self.assertIsNone(keyed._fast_dispatch_key((x, value)))
+        self.assertEqual(asked, [])
+
+        def apply_fn(x, fn):
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = fn(x[tile], tile)
+            return out
+
+        events: list[str] = []
+
+        def first_element(x, *rest):
+            events.append("key")
+            return float(x[0])
+
+        def launch(bound, *call_args):
+            events.append("launch")
+            call_args[0].zero_()
+            bound._run = lambda *run_args: bound
+            return bound
+
+        with (
+            cpu_render_target(),
+            patch.object(kernel_module.BoundKernel, "__call__", launch),
+        ):
+            kernel = helion.kernel(apply_fn, autotune_effort="none", key=first_element)
+            kernel(torch.ones(64), _CallableRecord(torch.empty(64)))
+            self.assertEqual(events, ["key", "launch"])
+            self.assertEqual(kernel._dispatch_cache, {})
+
+
 class TestMemoizedFastDispatchKey(unittest.TestCase):
     def _extractors(self) -> dict[str, Callable[[Sequence[object]], Hashable]]:
         params = ("x", "y", "n")
@@ -4053,13 +4925,21 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
         """The prefix sorts dict entries while ``_find_device`` follows their
         insertion order, so with tensors on two devices two dicts differ in
         their base signature, and in the prefix by the device of the call
-        alone; neither may be memoized."""
+        alone; neither may be memoized.  The same holds for the dict in a
+        namedtuple's field, which the lookup walks."""
 
         @helion.kernel(static_shapes=False)
         def first(d: dict[str, torch.Tensor]) -> torch.Tensor:
             out = torch.empty_like(d["a"])
             for tile in hl.tile(out.size(0)):
                 out[tile] = d["a"][tile]
+            return out
+
+        @helion.kernel(static_shapes=False)
+        def first_of_pair(pair: _Pair) -> torch.Tensor:
+            out = torch.empty_like(pair.first["a"])  # type: ignore[index]
+            for tile in hl.tile(out.size(0)):
+                out[tile] = pair.first["a"][tile]  # type: ignore[index]
             return out
 
         cpu, meta = torch.empty(64), torch.empty(64, device=torch.device("meta"))
@@ -4069,6 +4949,15 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             first._base_specialization_key(cpu_first),
             first._base_specialization_key(meta_first),
         )
+        pair_keys = [
+            first_of_pair._fast_dispatch_key((_Pair(args[0], 1),))
+            for args in (cpu_first, meta_first)
+        ]
+        self.assertEqual(
+            [key[-1] for key in pair_keys],  # type: ignore[index]
+            [("argument_device", cpu.device), ("argument_device", meta.device)],
+        )
+        self.assertEqual(pair_keys[0][:-1], pair_keys[1][:-1])  # type: ignore[index]
         _publish(first, cpu_first, [lambda values: "cpu first"])
         _publish(first, meta_first, [lambda values: "meta first"])
         for _ in range(2):
@@ -4092,6 +4981,9 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
                 _unmemoized_key(first, one_device),
             )
         self.assertEqual(len(first._fast_dispatch_schemas), 1)  # type: ignore[attr-defined]
+        one_device_key = first_of_pair._fast_dispatch_key((_Pair(one_device[0], 1),))
+        assert one_device_key is not None
+        self.assertNotIn(("argument_device", cpu.device), one_device_key)
 
     def test_is_distributed_keys_distinct_memo_entries(self) -> None:
         kernel = _make_extras_kernel()

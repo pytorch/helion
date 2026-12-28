@@ -619,6 +619,119 @@ def test_the_fallback_body_alone_matches_torch_mm(schedule: str) -> None:
     torch.testing.assert_close(out, torch.mm(a, b), atol=2e-2, rtol=2e-2)
 
 
+def _row_bias_args(
+    m: int, n: int, k: int, device: object = "cpu"
+) -> tuple[torch.Tensor, ...]:
+    a, b, out = _rr_args(m, n, k, device=device)
+    # (a bias that dominates the product: a tile that added another tile's
+    # columns is far outside the tolerance)
+    bias = (torch.arange(n, device=device, dtype=torch.float32) / 4.0 - n / 8.0).to(
+        torch.bfloat16
+    )
+    return a, b, bias, out
+
+
+def test_a_row_bias_gemm_takes_the_fallback_cluster() -> None:
+    # The epilogue loads a row bias itself, by its tile's coordinates, which
+    # the two bodies share: the knob, the CLC 2x2 seed's fallback twin and
+    # both bodies are there as for a plain GEMM.  bf16 8192^3 + bias + relu on
+    # GB300, of Quack's dynamic-persistent GEMM, interleaved: the CLC pair a
+    # cold search selected without the knob 0.987 (seven runs), the static
+    # 2x2 with the fallback cluster it selects with the knob 1.009 (seven
+    # runs, 1.003 to 1.022); bf16 4096x4096x512 + bias 1.001 and 1.056.
+    with gb300_target(), forbid_cuda_work():
+        bound = bias_mm_into._bind_isolated(_row_bias_args(4096, 8192, 2048))
+        spec = bound.config_spec
+        assert spec._cute_tcgen05_config.aux_kernel_detected
+        assert surface.fallback_cluster_search_enabled(spec._cute_tcgen05_config)
+        twins = [
+            seed.config
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("tcgen05_fallback_cluster")
+        ]
+        # (among the twins of the static and the M-paired 2x2 seeds:
+        # ``test_the_clc_2x2_seeds_take_the_fallback_on_a_grid_past_the_clusters``)
+        assert any(
+            seed.get("tcgen05_persistence_model") == "clc_persistent"
+            and seed["tcgen05_cluster_n"] == 2
+            and seed["block_sizes"][:2] == [256, 256]
+            for seed in twins
+        )
+        for schedule in _SCHEDULES:
+            code = bound.to_code(_config(schedule, **_FALLBACK))
+            assert (
+                "_helion_bias_mm_into._helion_cute_fallback_cluster_shape = (2, 1, 1)"
+            ) in code
+
+
+def test_a_one_wave_row_bias_gemm_takes_the_knob_without_the_clc_schedule() -> None:
+    # bf16 1024^3 on GB300 has 16 pair tiles, fewer than a quarter of the SMs
+    # (``one_wave_only``): the CLC schedule is not offered to it; the
+    # fallback cluster, which is a property of the launch, is (GPU:
+    # ``test_a_row_bias_gemm_matches_eager_on_both_bodies``).
+    with gb300_target(), forbid_cuda_work():
+        spec = bias_mm_into._bind_isolated(_row_bias_args(1024, 1024, 1024)).config_spec
+        state = spec._cute_tcgen05_config
+        constraints = state.cluster_m2_search_constraints
+        assert constraints is not None and constraints.one_wave_only
+        assert not surface._plain_clc_persistence_search_enabled(state)
+        assert surface.fallback_cluster_search_enabled(state)
+        keys = {key for key, _count, _is_sequence in spec.flat_key_layout()}
+        assert "tcgen05_fallback_cluster" in keys
+        assert "tcgen05_persistence_model" not in keys
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("schedule", ["static", "clc"])
+def test_a_row_bias_gemm_matches_eager_on_both_bodies(schedule: str) -> None:
+    if not _sm100():
+        pytest.skip("tcgen05 needs an SM100-family GPU")
+    # More 2x2 slots than co-resident 4-CTA clusters (pairs run some of them
+    # where the device leaves SMs over), then every cluster on the fallback
+    # body (``test_the_fallback_body_alone_matches_torch_mm``).
+    a, b, bias, out = _row_bias_args(4096, 8192, 256, device=DEVICE)
+    bound = bias_mm_into.bind((a, b, bias, out))
+    bound.set_config(_config(schedule, **_FALLBACK))
+    out.fill_(float("nan"))
+    bound(a, b, bias, out)
+    expected = torch.mm(a.float(), b.float()) + bias.float()
+    torch.testing.assert_close(out.float(), expected, atol=0.5, rtol=2e-2)
+
+    a, b, bias, out = _row_bias_args(2048, 4096, 256, device=DEVICE)
+    code = bias_mm_into._bind_isolated((a, b, bias, out)).to_code(
+        _config(schedule, **_FALLBACK)
+    )
+    preferred = "_helion_bias_mm_into._helion_cute_cluster_shape = (2, 2, 1)\n"
+    assert code.count(preferred) == 1
+    module = PyCodeCache.load(
+        code.replace(preferred, preferred.replace("(2, 2, 1)", "(2, 1, 1)"))
+    )
+    out.fill_(float("nan"))
+    module.bias_mm_into(a, b, bias, out)
+    expected = torch.mm(a.float(), b.float()) + bias.float()
+    torch.testing.assert_close(out.float(), expected, atol=0.5, rtol=2e-2)
+
+    if schedule != "static":
+        return
+    # A kernel of 16 pair tiles (``one_wave_only``: the CLC schedule is not
+    # searched there, the fallback cluster is): the launch as configured,
+    # then every cluster on the fallback body.
+    a, b, bias, out = _row_bias_args(1024, 1024, 256, device=DEVICE)
+    bound = bias_mm_into._bind_isolated((a, b, bias, out))
+    code = bound.to_code(_config(schedule, **_FALLBACK))
+    assert code.count(preferred) == 1
+    expected = torch.mm(a.float(), b.float()) + bias.float()
+    for source in (
+        code,
+        code.replace(preferred, preferred.replace("(2, 2, 1)", "(2, 1, 1)")),
+    ):
+        module = PyCodeCache.load(source)
+        out.fill_(float("nan"))
+        module.bias_mm_into(a, b, bias, out)
+        torch.testing.assert_close(out.float(), expected, atol=0.5, rtol=2e-2)
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(

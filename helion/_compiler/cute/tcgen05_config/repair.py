@@ -2913,7 +2913,8 @@ def _fallback_cluster_refusal(
     with no region split-K and every persistent region on a 256- or 512-row
     pair tile), over an unbatched GEMM without an operand prologue (or an SMEM
     side K-reduction) whose epilogue loads no exact-shape 2-D auxiliary tensor
-    (``cute_mma._fallback_cluster_refusal`` judges the rendered plan)."""
+    (``surface.fallback_cluster_search_enabled``;
+    ``cute_mma._fallback_cluster_refusal`` judges the rendered plan)."""
     if not (
         config.get("tcgen05_cluster_m", 1) == 2
         and config.get("tcgen05_cluster_n", 1) == 2
@@ -8486,9 +8487,11 @@ def _projected_ab_stages(
 
     ``_validate_direct_entry_ab_stage_envelope`` runs after every family
     fixup and clamps a sampled depth above 3 on a DEFAULT-layout tile to
-    the deepest AB-only fit (``max_ab_stages_that_fit``), so the ring
-    gates that run before it judge a sampled ab=12 at the depth codegen
-    will see instead of demoting a knob the clamp was about to rescue.
+    the deepest fit (``smem.config_ab_stage_fit``: the AB-only fit, or the
+    ring the modelled arena holds beside a plain kernel's C ring), so the
+    ring gates that run before it judge a sampled ab=12 at the depth
+    codegen will see instead of demoting a knob the clamp was about to
+    rescue.
     """
     ab_stages = config.get("tcgen05_ab_stages", 2)
     if not isinstance(ab_stages, int) or ab_stages <= 0:
@@ -8496,8 +8499,9 @@ def _projected_ab_stages(
     if ab_stages <= 3:
         return ab_stages
     cluster_n = cast("int", config.get("tcgen05_cluster_n", 1))
-    fit_max = smem.max_ab_stages_that_fit(
+    fit_max = smem.config_ab_stage_fit(
         state,
+        config,
         bm=bm,
         bn=bn,
         bk=bk,
@@ -9144,7 +9148,9 @@ def _validate_direct_entry_ab_stage_envelope(
     # always could, and 16-bit operands fit 4-5 stages at bk=64 (worth
     # ~5-25% on edge shapes where the K-tail already forces bk=64/128).
     # This lets Helion emit the same deeply-pipelined CtaGroup.TWO kernel
-    # CUTLASS uses for compute-bound GEMMs.
+    # CUTLASS uses for compute-bound GEMMs. A plain kernel's ring may be
+    # deeper than the AB-only fit where its own C ring leaves the room
+    # (``smem.config_ab_stage_fit``).
     constraints = state.ab_stages_three_search_constraints
     if constraints is not None:
         config_view = facts._matmul_config_view(state, config)
@@ -9152,8 +9158,9 @@ def _validate_direct_entry_ab_stage_envelope(
         cluster_n = cast("int", config.get("tcgen05_cluster_n", 1))
         if config_view is not None:
             block_sizes, m_index, n_index, k_index = config_view
-            fit_max = smem.max_ab_stages_that_fit(
+            fit_max = smem.config_ab_stage_fit(
                 state,
+                config,
                 bm=cast("int", block_sizes[m_index]),
                 bn=cast("int", block_sizes[n_index]),
                 bk=cast("int", block_sizes[k_index]),

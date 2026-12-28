@@ -380,6 +380,48 @@ class TestCuteTcgen05Tf32Seeds(TestCase):
             ]
         )
 
+    def test_tf32_one_wave_seeds_take_a_half_k_twin(self) -> None:
+        # tf32 1024^3: a 64-deep stage of 4-byte operands is 48 KiB on the
+        # one-CTA 128x64 tile, so its ring holds four of the sixteen k-blocks;
+        # the twin stages the same bytes 32 deep in eight stages (the
+        # deepest ring that fits there)
+        # (``_one_wave_seed_configs``: 8.4 -> 7.9 us on GB300, cuBLAS 8.1),
+        # and so do the 256x64 two-CTA cluster's seeds.
+        bound = _bound(torch.float32, 1024, 1024, 1024)
+        with _gb300():
+            one_wave = [
+                dict(seed.config)
+                for seed in seeds._one_wave_seed_configs(bound.config_spec.tcgen05)
+            ]
+        rings = {
+            (
+                *seed["block_sizes"],
+                seed["tcgen05_cluster_m"],
+                seed["tcgen05_cluster_n"],
+            ): seed["tcgen05_ab_stages"]
+            for seed in one_wave
+        }
+        self.assertEqual(rings[(128, 64, 64, 1, 1)], 4)
+        self.assertEqual(rings[(128, 64, 32, 1, 1)], 8)
+        for cluster_n in (1, 2):
+            deep = rings[(256, 64, 64, 2, cluster_n)]
+            twin = rings[(256, 64, 32, 2, cluster_n)]
+            self.assertGreaterEqual(twin, 2 * deep)
+        # The search gets the twin as seeded: its repair keeps the K step and
+        # the ring.
+        spec = bound.config_spec
+        twin_seed = next(
+            seed for seed in one_wave if seed["block_sizes"] == [128, 64, 32]
+        )
+        with _gb300():
+            fixed = helion.Config.from_dict(dict(twin_seed))
+            spec.normalize(fixed, _fix_invalid=True)
+            code = bound.to_code(fixed)
+        self.assertEqual(fixed.config["block_sizes"], [128, 64, 32])
+        self.assertEqual(fixed.config["tcgen05_ab_stages"], 8)
+        self.assertIn("PipelineTmaUmma.create(num_stages=8", code)
+        self.assertIn("'input_dtype': 'cutlass.TFloat32'", code)
+
     def test_tf32_pair_seeds_stay_within_the_k_block(self) -> None:
         # The pair seeds' K tile stages the 16-bit seeds' 128-deep step in
         # fp32 bytes, 64 elements, within the K block's bounds: a K block

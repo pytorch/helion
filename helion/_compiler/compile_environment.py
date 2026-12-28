@@ -1356,6 +1356,28 @@ class CompileEnvironment:
         # keeps what was generated from those (KNOWN_GAPS.md,
         # aot-export-serves-other-input-classes).
         self.guard_facts_enforced: bool = True
+        # Whether a call in the kernel takes an input that holds a
+        # namedtuple or dataclass whose fields the fast key reads, so that
+        # ``fragment_call.guard_fragment_call_input`` registers no per-call
+        # guard for it.  That guard was a specialization extra, which also
+        # sent the direct calls of the kernel's bindings through its cache;
+        # they keep going there (``Kernel._has_keyed_call_records``,
+        # ``BoundKernel._binding_of_call``, ``_prepare_direct_call``).
+        self.call_input_records_keyed: bool = False
+        # Whether every call that this binding's code serves has the dtypes
+        # of the binding's tensor inputs, so that host code may name what
+        # they fix (``generate_ast._name_promoted_dtypes``).  True for a
+        # bound kernel's own launches: every specialization key holds the
+        # dtypes.  An AOT cache turns it off for good in a dynamic-shape
+        # binding that it takes (``AOTAutotuneCache._hold_to_exported_code``):
+        # without a structural policy the dispatcher of such a binding's
+        # export checks no dtype (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes), and the cache times the
+        # code that it exports.  A static-shape binding that the cache takes
+        # keeps it (the dispatcher of its export keys every variant by
+        # dtype, shape and stride), so it is no case of
+        # ``per_call_facts_released`` below, which the cache sets for both.
+        self.input_dtypes_enforced: bool = True
         # Whether an AOT cache has taken this binding
         # (``AOTAutotuneCache._hold_to_exported_code``): the cache exports
         # its code into a module that is launched without the binding's
@@ -1820,12 +1842,16 @@ class CompileEnvironment:
         rests on the key, or on what the binding asks of a call that it
         launches, holds of their calls.
 
-        One of three switches, each for other facts of a call.
+        One of four switches, each for other facts of a call.
         ``dispatch_guards_enforced`` holds the sizes and strides that the
         key fixes, and is off while Inductor renders the kernel into a
         dynamic-shape graph.  ``guard_facts_enforced`` holds the guard
         facts on input sizes, and an ahead-of-time cache turns it off for
-        good in a binding without static shapes.  This one is off around
+        good in a binding without static shapes.  ``input_dtypes_enforced``
+        holds the dtypes of the tensor inputs, which host code names, and
+        the cache turns it off for good in the same bindings: a static
+        export keys its variants by dtype, so the dtypes outlive this
+        switch there.  This one is off around
         the generation of such a module, and for good in a binding that an
         ahead-of-time cache has taken (``per_call_facts_released``): the
         cache times the code that it exports, so the binding compiles no

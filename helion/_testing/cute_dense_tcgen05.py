@@ -538,6 +538,18 @@ def clustered_edge_config(grouping: int) -> helion.Config:
     )
 
 
+def bind_bf16_mm(kernel: helion.Kernel, shape: tuple[int, int, int]) -> BoundKernel:
+    """An isolated binding of ``plain_mm_into`` or ``bias_mm_into`` over bf16
+    operands of ``shape`` (M, N, K), with b stored [K, N] (N-major)."""
+    a, b, out = bf16_mm_args(*shape, rhs_k_major=False)
+    args = (
+        (a, b, torch.empty((shape[1],), dtype=torch.bfloat16), out)
+        if kernel is bias_mm_into
+        else (a, b, out)
+    )
+    return kernel._bind_isolated(args)
+
+
 def clc_fringe_config(**changes: object) -> helion.Config:
     """The CLC 256x256 CTA pair (hardware multicast CLC delivering responses
     directly to both CTAs' local response slots), the CuTe default of a bf16

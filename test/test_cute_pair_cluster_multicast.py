@@ -429,7 +429,6 @@ def _compile(bound, **values: object):
 
 
 AUTO_AND_TWO = (("auto", 1), ("auto", 2), ("two", 2))
-TWO_ONLY = (("two", 1), ("two", 2))
 GPU_SHAPES = (
     # (m, n, k), pair tile, ring, families: 4x4 128-wide tiles -> 4 clusters.
     ((1024, 512, 512), [256, 128, 64], 8, AUTO_AND_TWO),
@@ -439,9 +438,10 @@ GPU_SHAPES = (
     # the capped persistent grid walks several clusters per CTA.
     ((2048, 2560, 512), [256, 128, 128], 4, AUTO_AND_TWO),
     # The 64-wide pair tile at its deep ring, 3x16 tiles -> 24 clusters:
-    # the paired pipeline's own geometry (the plain family's direct-entry
-    # envelope stops at three stages there).
-    ((768, 1024, 1024), [256, 64, 64], 10, TWO_ONLY),
+    # the paired pipeline's own geometry, and the plain family's tenth
+    # stage beside its two-deep C ring (``smem.config_ab_stage_fit``; the
+    # AB-only fit stopped at nine), with the explicit 2x1 pair as before.
+    ((768, 1024, 1024), [256, 64, 64], 10, (*AUTO_AND_TWO, ("two", 1))),
 )
 
 
