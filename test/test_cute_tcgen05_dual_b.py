@@ -1924,6 +1924,28 @@ def test_dual_b_epi32_rolled_packed_bf16_and_fallback_cluster_codegen() -> None:
         cute_launcher._create_cute_wrapper(kfn, sk, (32, 6, 1))
 
 
+def test_dual_b_seeds_a_tile_that_fills_one_wave() -> None:
+    # 256 x 768 outputs are 12 tiles of 128 x 128 and 24 of 128 x 64. 64 x 32
+    # puts 96 CTAs on the 152 SMs, and 64 x 16 more than there are.
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        for n, width in ((768, 32), (4096, None)):
+            x = torch.empty(256, 2048, dtype=torch.bfloat16)
+            wg, wu = (torch.empty(n, 2048, dtype=x.dtype) for _ in range(2))
+            bound = _glu_silu._bind_isolated((x, wg, wu))
+            narrow = [
+                seed
+                for seed in bound.config_spec.compiler_seed_configs
+                if seed.block_sizes[0] == 64
+            ]
+            assert [seed.block_sizes for seed in narrow] == (
+                [[64, width, 64]] if width else []
+            )
+            for seed in narrow:
+                assert seed.config["pid_type"] == "persistent_interleaved"
+                assert seed.config["tcgen05_ab_stages"] == 12
+                assert "cute.gemm(" in bound.to_triton_code(seed)
+
+
 def test_dual_b_wave_balance_seeds_and_split_k_refusal() -> None:
     """Verify [256, 64, 128] wave-balance seeding on underfilled 2-CTA dual-B
     grids (both M <= 512 and M > 512), absence on full-wave grids, codegen of

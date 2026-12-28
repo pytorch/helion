@@ -507,6 +507,27 @@ def test_small_grid_default_splits_k_without_a_skinny_side() -> None:
     assert tile["tcgen05_split_k"] > 1, tile
 
 
+@pytest.mark.parametrize(
+    ("m", "n", "k"),
+    [
+        (79, 49, 64),  # only 64 rows and 32 columns in the search
+        (128, 55, 64),  # full rows, partial columns
+        (64, 128, 104),  # only the final K block is partial
+    ],
+)
+def test_small_grid_partial_bmm_seeds_flat_default(m: int, n: int, k: int) -> None:
+    bound = bind_bmm((4, m, n, k), torch.bfloat16, b_k_major=True)
+    spec = bound.config_spec
+    with bound.env:
+        default = spec.default_config()
+        candidates = spec.create_config_generation().seed_flat_config_pairs()
+        _, bm, bn, bk = default.block_sizes
+        assert facts.matmul_tile_admitted(spec.tcgen05, (bm, bn, bk))
+    assert default["pid_type"] == "flat"
+    assert any(seed.block_sizes == default.block_sizes for _, seed in candidates)
+    assert "tcgen05_acc_pipeline" in bound.to_code(default)
+
+
 def test_small_grid_default_keeps_batched_gemms() -> None:
     # A batched skinny grid (16 x 64x256x4096) is off the split-K surface and
     # was not measured with the persistent one-CTA tile: it keeps the flat

@@ -20,6 +20,8 @@ from helion._compiler.cute.tcgen05_constants import tcgen05_col_reduction_exchan
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import masked_gemm_columns
+from helion._testing.cute_row_reduction import bounded_tile_amax
+from helion._testing.cute_row_reduction import bounded_tile_sum
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -311,6 +313,39 @@ def test_col_sum_keeps_transcendental_chain_unpacked() -> None:
         assert "_cute_col_sum_unpack" not in code
 
 
+def test_column_exchange_fits_beside_one_store_ring() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((4096, 1024), dtype=torch.bfloat16)
+        b = torch.empty((1024, 4096), dtype=torch.bfloat16)
+        out = torch.empty((4096, 4096), dtype=torch.float32)
+        partials = [torch.empty((32, 4096), dtype=torch.float32) for _ in range(3)]
+        spec = _dense_col_stats._bind_isolated((a, b, out, *partials)).config_spec
+        for bk, depth in ((32, 12), (64, 6), (128, 3)):
+            # Each AB ring is 192 KiB. Two stages of out (32 KiB) fit
+            # without the three sums' 12 KiB exchange, but not beside it.
+            config: dict[str, object] = {
+                "block_sizes": [256, 256, bk],
+                "pid_type": "persistent_interleaved",
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": 2,
+                "tcgen05_cta_group": "auto",
+                "tcgen05_ab_stages": depth,
+                "tcgen05_c_stages": 2,
+            }
+            with pytest.raises(exc.InvalidConfig, match="column exchange"):
+                spec.normalize(dict(config), _fix_invalid=False)
+            repaired = dict(config)
+            spec.normalize(repaired, _fix_invalid=True)
+            assert repaired["tcgen05_ab_stages"] == depth - 1
+            assert repaired["tcgen05_c_stages"] == 2
+            spec.normalize(repaired, _fix_invalid=False)
+
+            # Dropping one C stage instead leaves all AB stages legal.
+            config["tcgen05_c_stages"] = 1
+            spec.normalize(config, _fix_invalid=False)
+            assert config["tcgen05_ab_stages"] == depth
+
+
 def test_col_reduction_edge_guards() -> None:
     with gb300_target(), forbid_cuda_work():
         a = torch.empty((256, 128), dtype=torch.bfloat16)
@@ -389,13 +424,14 @@ def _tunable_m_col_stats(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _pinned_m_col_sum(
-    a: torch.Tensor, b: torch.Tensor, c1: torch.Tensor
+def _bounded_m_col_sum(
+    a: torch.Tensor, b: torch.Tensor, c1: torch.Tensor, limit: hl.constexpr
 ) -> torch.Tensor:
     m, k = a.size()
     _, n = b.size()
+    bm = hl.register_block_size(16, limit)
     d = torch.empty([m, n], dtype=a.dtype, device=a.device)
-    for tile_m, tile_n in hl.tile([m, n], block_size=[128, None]):
+    for tile_m, tile_n in hl.tile([m, n], block_size=[bm, 128]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
@@ -403,6 +439,58 @@ def _pinned_m_col_sum(
         d[tile_m, tile_n] = v
         c1[tile_m.id, tile_n] = torch.sum(v.to(torch.float32), 0)
     return d
+
+
+@pytest.mark.parametrize("limit", [32, 64, 128])
+def test_column_sum_keeps_reduction_outside_lane_loops(limit: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((1000, 256), dtype=torch.float16)
+        b = torch.empty((256, 128), dtype=a.dtype)
+        c1 = torch.empty((helion.cdiv(1000, 16), 128), dtype=torch.float32)
+        bound = _bounded_m_col_sum._bind_isolated((a, b, c1, limit))
+        cfg = bound.config_spec.default_config()
+        assert 16 <= cfg.block_sizes[0] <= limit
+        code = bound.to_code(cfg)
+        if limit < 128:
+            assert "dot_product_0" in code
+        else:
+            assert "cute.gemm(" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _batched_matrix_sums(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    batch, m, k = a.size()
+    n = b.size(2)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    cols = torch.empty(
+        [batch, helion.cdiv(m, bm), n], device=a.device, dtype=torch.float32
+    )
+    rows = torch.empty(
+        [batch, m, helion.cdiv(n, bn)], device=a.device, dtype=torch.float32
+    )
+    for z, i, j in hl.tile([batch, m, n], block_size=[1, bm, bn]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, i, t], b[z.begin, t, j])
+        y = acc.to(a.dtype)
+        out[z.begin, i, j] = y
+        cols[z.begin, i.id, j] = y.float().sum(0)
+        rows[z.begin, i, j.id] = y.float().sum(1)
+    return cols, rows
+
+
+def test_batched_matrix_sums_share_the_thread_budget() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((8, 960, 80), dtype=torch.bfloat16)
+        b = torch.empty((8, 512, 80), dtype=a.dtype).mT
+        out = torch.empty((8, 960, 512), dtype=a.dtype)
+        bound = _batched_matrix_sums._bind_isolated((a, b, out))
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "cols.iterator" in code
+        assert "rows.iterator" in code
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -460,6 +548,48 @@ def _bf16_subscript_broadcast_aux(
             torch.bfloat16
         )
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _batched_column_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # helion.inductor's kernel for torch.bmm(a, b).sum(1).
+    batch, m, k = a.size()
+    n = b.size(2)
+    block_i = hl.register_block_size(m)
+    block_j = hl.register_block_size(n)
+    cols = torch.empty(
+        [batch, helion.cdiv(m, block_i), n], dtype=torch.float32, device=a.device
+    )
+    for z, i, j in hl.tile([batch, m, n], block_size=[1, block_i, block_j]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, i, t], b[z.begin, t, j])
+        cols[z.begin, i.id, j] = torch.sum(acc, 0)
+    return cols
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k"),
+    [
+        (1024, 1024, 200),
+        (1000, 1024, 192),
+        (1000, 96, 1000),
+        (1000, 48, 200),
+        (1000, 512, 40),
+    ],
+)
+def test_partial_tiles_of_a_batched_column_sum_run_flat(m: int, n: int, k: int) -> None:
+    # A K tail, or one in both M and K. No persistent CTA takes these tiles
+    # in a batch. The 128x16x16 default accumulated on scalar threads, and
+    # the search had no seed.
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((8, m, k), dtype=torch.bfloat16)
+        b = torch.empty((8, k, n), dtype=torch.bfloat16)
+        bound = _batched_column_sum._bind_isolated((a, b))
+        config = bound.config_spec.default_config()
+        assert config.config["pid_type"] == "flat"
+        assert "tcgen05" in bound.to_code(config)
+        assert bound.config_spec.compiler_seed_configs
 
 
 def test_two_cta_col_reduction_and_pinned_m_seeds_codegen() -> None:
@@ -650,47 +780,44 @@ def _bmm_rank3_row_sink(
     return out
 
 
-@helion.kernel(backend="cute", static_shapes=True)
-def _tile_amax_2d_sink(
-    x: torch.Tensor, wt: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    m, k = x.size()
-    _, n = wt.size()
-    bm = hl.register_block_size(m)
-    bn = hl.register_block_size(n)
-    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-    pmax = torch.empty(
-        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
-        dtype=torch.float32,
-        device=x.device,
-    )
-    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
-        acc = hl.zeros([tm, tn], dtype=torch.float32)
-        for tk in hl.tile(k):
-            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
-        g = acc.to(x.dtype)
-        out[tm, tn] = g
-        pmax[tm.id, tn.id] = torch.amax(torch.abs(g.to(torch.float32)), [0, 1])
-    return out, pmax
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _standalone_tile_sum_2d_sink(x: torch.Tensor, wt: torch.Tensor) -> torch.Tensor:
-    m, k = x.size()
-    _, n = wt.size()
-    bm = hl.register_block_size(m)
-    bn = hl.register_block_size(n)
-    psum = torch.empty(
-        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
-        dtype=torch.float32,
-        device=x.device,
-    )
-    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
-        acc = hl.zeros([tm, tn], dtype=torch.float32)
-        for tk in hl.tile(k):
-            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
-        psum[tm.id, tn.id] = torch.sum(acc.to(x.dtype).to(torch.float32), [0, 1])
-    return psum
+@pytest.mark.parametrize(("limit", "min_n"), [(32, 1), (64, 1), (64, 128), (128, 1)])
+def test_bounded_tile_reduction_keeps_one_writer(limit: int, min_n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1000, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 128), dtype=x.dtype)
+        for kernel, name in (
+            (bounded_tile_sum, "psum"),
+            (bounded_tile_amax, "pmax"),
+        ):
+            bound = kernel._bind_isolated((x, wt, limit, min_n))
+            config = bound.config_spec.default_config()
+            assert 16 <= config.block_sizes[0] <= limit
+            code = bound.to_code(config)
+            assert f"{name}.iterator" in code
+            if limit < 128:
+                assert "dot_product_0" in code
+                guard = code.split(f"({name}.iterator", 1)[0].rstrip().splitlines()[-1]
+                assert "thread_idx()[0] == 0" in guard
+                assert "thread_idx()[1] == 0" in guard
+                if min_n == 128:
+                    assert config.block_sizes[1] == min_n
+                    assert "lane_acc" in code
+                else:
+                    explicit = bound.to_code(helion.Config(block_sizes=[32, 32, 16]))
+                    assert "lane_acc" in explicit
+                    assert f"{name}.iterator" in explicit
+                    # One column takes no thread axis, so only the row axis has
+                    # threads to choose the writer from.
+                    column = bound.to_code(helion.Config(block_sizes=[32, 1, 16]))
+                    guard = (
+                        column.split(f"({name}.iterator", 1)[0]
+                        .rstrip()
+                        .splitlines()[-1]
+                    )
+                    assert "thread_idx()[0] == 0" in guard
+                    assert "thread_idx()[1]" not in guard
+            else:
+                assert "cute.gemm(" in code
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -844,7 +971,7 @@ def test_multi_sink_dag_riding_rank3_row_sink_and_2d_tile_sink_codegen() -> None
         # DSMEM exchange (zero atomics).
         x = torch.empty((2048, 512), dtype=torch.bfloat16)
         wt = torch.empty((512, 2048), dtype=torch.bfloat16)
-        bound_2d = _tile_amax_2d_sink._bind_isolated((x, wt))
+        bound_2d = bounded_tile_amax._bind_isolated((x, wt, 256, 1))
         assert bound_2d.config_spec.tcgen05.search_enabled
         assert bound_2d.config_spec.tcgen05.has_col_reduction_sink
         cm2_seed = next(
@@ -860,7 +987,7 @@ def test_multi_sink_dag_riding_rank3_row_sink_and_2d_tile_sink_codegen() -> None
         # the standalone walk and 1-CTA _tile_reduce_and_store.
         xr = torch.empty((150, 64), dtype=torch.bfloat16)
         wtr = torch.empty((64, 140), dtype=torch.bfloat16)
-        bound_standalone = _standalone_tile_sum_2d_sink._bind_isolated((xr, wtr))
+        bound_standalone = bounded_tile_sum._bind_isolated((xr, wtr, 150, 1))
         assert bound_standalone.config_spec.tcgen05.has_col_reduction_sink
         code_standalone = bound_standalone.to_code(
             helion.Config(
@@ -1183,7 +1310,6 @@ def _aux_col_sum(
     b: torch.Tensor,
     c: torch.Tensor,
     out: torch.Tensor,
-    heavy: hl.constexpr,
 ) -> torch.Tensor:
     m, k = a.size()
     n = b.size(1)
@@ -1195,8 +1321,7 @@ def _aux_col_sum(
         for tk in hl.tile(k):
             acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
         t = c[tm, tn].float()
-        if heavy:
-            t = torch.exp(t * -0.25) + torch.erf(t)
+        t = torch.exp(t * -0.25) + torch.erf(t)
         y = (acc * t).to(a.dtype)
         out[tm, tn] = y
         parts = tm.block_size // 128
@@ -1206,49 +1331,38 @@ def _aux_col_sum(
     return sums
 
 
-@pytest.mark.parametrize(
-    "m,n,heavy",
-    [
-        (8192, 4608, True),
-        (8192, 4608, False),
-        (8192, 4096, True),
-        (1024, 4608, True),
-        (8192, 576, True),
-    ],
-)
-def test_aligned_n_narrow_store_col_sum_seed(m: int, n: int, heavy: bool) -> None:
+@pytest.mark.parametrize("n", [4608, 576])
+def test_aligned_n_narrow_store_col_sum(n: int) -> None:
     with gb300_target(), forbid_cuda_work():
-        a = torch.empty(m, 1024, dtype=torch.bfloat16)
+        a = torch.empty(8192, 1024, dtype=torch.bfloat16)
         b = torch.empty(1024, n, dtype=a.dtype)
-        c = torch.empty(m, n, dtype=a.dtype)
-        bound = _aux_col_sum._bind_isolated((a, b, c, torch.empty_like(c), heavy))
+        c = torch.empty(a.size(0), n, dtype=a.dtype)
+        bound = _aux_col_sum._bind_isolated((a, b, c, torch.empty_like(c)))
         spec = bound.config_spec
         # N=576 has no 128- or 256-wide two-CTA seed. In particular
         # the 192-wide search candidate must not become the default.
         default = spec.default_config().config
         assert default.get("tcgen05_tile_n") != 192
-        staged = [
+        staged = next(
             seed
             for seed in spec.compiler_seed_configs
-            if seed.config.get("tcgen05_tile_n")
-            and seed.config.get("tcgen05_aux_load_mode") == "epi_tma"
-        ]
-        narrow = [
-            seed
-            for seed in staged
-            if seed.config.get("tcgen05_epi_subtile_n") == 32
-            and seed.config.get("tcgen05_aux_load_placement") == "pre_acc_wait"
-        ]
-        if not heavy or n % 192 or m == 1024:
-            assert not narrow
-            return
-        assert any(s.config["tcgen05_ab_stages"] == 5 for s in staged)
-        (seed,) = narrow
-        spec.normalize(dict(seed.config), _fix_invalid=False)
-        assert seed.config["pid_type"] == "persistent_interleaved"
-        assert seed.config["l2_groupings"] == [4]
-        assert seed.config["tcgen05_ab_stages"] == 6
-        code = bound.to_code(seed)
+            if seed.get("tcgen05_tile_n") == 192
+            and seed.get("tcgen05_aux_load_mode") == "epi_tma"
+            and seed.get("tcgen05_epi_subtile_n") is None
+        )
+        assert staged["tcgen05_ab_stages"] == 5
+        # Narrowing the store and auxiliary rings makes room for a sixth
+        # A/B stage while the auxiliary math runs before consumer_wait().
+        config = dict(
+            staged.config,
+            tcgen05_ab_stages=6,
+            tcgen05_aux_load_placement="pre_acc_wait",
+        )
+        with pytest.raises(exc.InvalidConfig, match="SMEM budget"):
+            spec.normalize(dict(config), _fix_invalid=False)
+        config["tcgen05_epi_subtile_n"] = 32
+        spec.normalize(dict(config), _fix_invalid=False)
+        code = bound.to_code(helion.Config.from_dict(config))
         assert "_BLOCK_SIZE_1 = 192" in code
         assert "make_tma_umma_pipeline(num_stages=6" in code
         assert "tcgen05_col_exchange" in code

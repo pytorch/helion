@@ -16,6 +16,8 @@ folds over the N tiles (``reference_partials`` computes them in torch).
 writes the complete sum to a vector with an optional matrix output.
 ``bmm_xy_partials`` stores the rounded matrix and reduces the same tile
 in both directions, testing a mask shared by the two reductions.
+``bounded_tile_sum`` and ``bounded_tile_amax`` store one sum or maximum per
+tile, where the kernel bounds the rows of a tile by ``limit``.
 """
 
 from __future__ import annotations
@@ -261,6 +263,25 @@ def full_width_store(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def batched_row_partials(
+    a: torch.Tensor, w: torch.Tensor, out: torch.Tensor | None
+) -> torch.Tensor:
+    b, m, k = a.shape
+    n = w.size(2)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    rows = torch.empty((b, m, helion.cdiv(n, bn)), dtype=torch.float32, device=a.device)
+    for z, i, j in hl.tile([b, m, n], block_size=[1, bm, bn]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, i, r], w[z.begin, r, j])
+        if out is not None:
+            out[z.begin, i, j] = acc.to(out.dtype)
+        rows[z.begin, i, j.id] = acc.sum(1)
+    return rows
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def bmm_xy_partials(
     a: torch.Tensor, w: torch.Tensor, post: hl.constexpr
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -286,3 +307,52 @@ def bmm_xy_partials(
             s = v.sum(0)
             y[z.begin, i.id, j] = s.relu() if post == "relu" else s
     return out, x, y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bounded_tile_amax(
+    x: torch.Tensor, wt: torch.Tensor, limit: hl.constexpr, min_n: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    # pyrefly: ignore [bad-argument-type]
+    bm = hl.register_block_size(16, limit)
+    # pyrefly: ignore [bad-argument-type]
+    bn = hl.register_block_size(min_n, n)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    pmax = torch.empty(
+        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
+        dtype=torch.float32,
+        device=x.device,
+    )
+    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        g = acc.to(x.dtype)
+        out[tm, tn] = g
+        pmax[tm.id, tn.id] = torch.amax(torch.abs(g.to(torch.float32)), [0, 1])
+    return out, pmax
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bounded_tile_sum(
+    x: torch.Tensor, wt: torch.Tensor, limit: hl.constexpr, min_n: hl.constexpr
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    # pyrefly: ignore [bad-argument-type]
+    bm = hl.register_block_size(16, limit)
+    # pyrefly: ignore [bad-argument-type]
+    bn = hl.register_block_size(min_n, n)
+    psum = torch.empty(
+        [helion.cdiv(m, bm), helion.cdiv(n, bn)],
+        dtype=torch.float32,
+        device=x.device,
+    )
+    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        psum[tm.id, tn.id] = torch.sum(acc.to(x.dtype).to(torch.float32), [0, 1])
+    return psum

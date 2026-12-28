@@ -350,6 +350,9 @@ class CuteTcgen05Config:
         self.has_col_reduction_sink: bool = False
         self.row_reduction_aux_rides_required: bool = False
         self.staged_epilogue: bool = False
+        self.full_row_simt_search: bool = False
+        self.collective_warp_search: bool = False
+        self.k_lane_search: bool = False
         self.col_reduction_sink_count: int = 0
         # IR-level tile-factor widening descriptor (``tcgen05/tile_factor.py``).
         self.tile_factor: Tcgen05TileFactor | None = None
@@ -590,9 +593,9 @@ class CuteTcgen05Config:
         self.swapped_dense_gemm_facts: DenseGemmFacts | None = None
         self.dense_swap_ab_eligible: bool = False
         self.one_cta_pipeline_facts: Tcgen05OneCtaPipelineFacts | None = None
-        # (K block id, owned max_size revision, exact owning object) of the
-        # native K128 search cap that a proved dense pipeline may widen.
-        self._native_k_search_cap: tuple[int, int, BlockSizeSpec] | None = None
+        # K block id, owned revision, exact owning object and prior ceiling.
+        # Only the analysis that set the native K128 cap can widen it.
+        self._native_k_search_cap: tuple[int, int, BlockSizeSpec, int] | None = None
         # The M128 cap the dense planner placed on a dimension-limited row axis.
         self._native_m_search_cap: tuple[int, BlockSizeSpec, int | None] | None = None
         # True once the worklist heuristic has reopened that cap to the

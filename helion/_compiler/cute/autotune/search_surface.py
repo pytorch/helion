@@ -7571,6 +7571,31 @@ def _fragment_register_fields(config_spec: ConfigSpec) -> dict[str, ConfigSpecFr
     return fields
 
 
+def _collective_warp_fields(
+    fields: dict[str, BlockIdSequence[Any] | ConfigSpecFragment],
+    config_spec: ConfigSpec | None = None,
+) -> None:
+    # The native sampler carries the collective fields for coordinated
+    # warp seeds only. Leave its random draws on the native defaults.
+    def fragment(*choices: object) -> EnumFragment:
+        return EnumFragment(
+            choices, search_choices=choices[:1] if config_spec is None else None
+        )
+
+    fields["cute_collective_stages"] = fragment(1, 2, 3, 4)
+    fields["cute_collective_copy"] = fragment("scalar", "async", "async_cached")
+    recipes = ("scalar", "vector", "vector_unrolled")
+    fields["cute_collective_recipe"] = fragment(*recipes)
+    if config_spec is not None:
+        fields["cute_collective_operand_packets"] = EnumFragment(
+            choices=(False, True),
+            search_choices=(False, True)
+            if any(fact.lhs_dtype == torch.float32 for fact in config_spec.matmul_facts)
+            else (False,),
+        )
+    fields["cute_collective_epilogue"] = fragment(*recipes)
+
+
 def cute_flat_fields(
     config_spec: ConfigSpec, flash_pipeline_family: str | None
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -7817,8 +7842,9 @@ def cute_flat_fields(
             fields["load_eviction_policies"] = EnumFragment(
                 (*batched, empty), search_choices=tuple(batched)
             )
-        if config_spec.tcgen05.grouped_warp_mma_search_supported:
-            # A grouped worklist search also measures flat warp alternatives.
+        collective = config_spec.tcgen05.collective_warp_search
+        if config_spec.tcgen05.grouped_warp_mma_search_supported or collective:
+            # These native searches also measure flat warp alternatives.
             # Preserve their physical thread layout across flatten/unflatten;
             # all-zero thread counts keep legacy configs on the auto layout.
             fields["num_threads"] = config_spec.num_threads
@@ -7829,10 +7855,26 @@ def cute_flat_fields(
                 (False, True), search_choices=(False,)
             )
             fields["cute_collective_static_layouts"] = BooleanFragment()
-        if config_spec.cute_pointwise_region_block_ids:
+        if collective:
+            _collective_warp_fields(fields)
+        full_row_simt = config_spec.tcgen05.full_row_simt_search
+        if (
+            config_spec.cute_pointwise_region_block_ids
+            or full_row_simt
+            or config_spec.tcgen05.k_lane_search
+        ):
             fields["num_threads"] = config_spec.num_threads
             fields["cute_vector_widths"] = config_spec.cute_vector_widths
             fields["cute_lane_layouts"] = config_spec.cute_lane_layouts
+        if full_row_simt:
+            fields.setdefault(
+                "load_eviction_policies", config_spec.load_eviction_policies
+            )
+            fields["cute_store_policy"] = EnumFragment(
+                choices=cute_store_policy_choices(config_spec)
+            )
+            if pdl_searched(config_spec):
+                fields[CUTE_PDL_SPREAD_KEY] = BooleanFragment()
     elif config_spec.cute_flash_search_enabled:
         fields.update(
             _cute_flash_autotune_fragments(
@@ -8356,25 +8398,7 @@ def cute_flat_fields(
                     if native_collective
                     else EnumFragment(choices=(False,))
                 )
-                fields["cute_collective_stages"] = EnumFragment(choices=(1, 2, 3, 4))
-                fields["cute_collective_copy"] = EnumFragment(
-                    choices=("scalar", "async", "async_cached")
-                )
-                fields["cute_collective_recipe"] = EnumFragment(
-                    choices=("scalar", "vector", "vector_unrolled")
-                )
-                fields["cute_collective_operand_packets"] = EnumFragment(
-                    choices=(False, True),
-                    search_choices=(False, True)
-                    if any(
-                        fact.lhs_dtype == torch.float32
-                        for fact in config_spec.matmul_facts
-                    )
-                    else (False,),
-                )
-                fields["cute_collective_epilogue"] = EnumFragment(
-                    choices=("scalar", "vector", "vector_unrolled")
-                )
+                _collective_warp_fields(fields, config_spec)
                 fields["cute_gathered_mma_n"] = EnumFragment(
                     choices=(256, 128, 512),
                     search_choices=(256, 128, 512) if gathered_collective else (256,),
@@ -9075,7 +9099,24 @@ def flatten_missing_field_default(
     return surface.flatten_missing_field_default(config_spec.tcgen05, key, config)
 
 
+def _drop_native_collective_defaults(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    # Native tiles have no collective pipeline. Keep their previous
+    # payload both on the reference and after a flat round trip.
+    if config_spec.tcgen05.collective_warp_search and not config.get(
+        "cute_collective_mma"
+    ):
+        for key in (
+            "cute_collective_stages",
+            "cute_collective_recipe",
+            "cute_collective_epilogue",
+        ):
+            config.pop(key, None)
+
+
 def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
+    _drop_native_collective_defaults(config_spec, config.config)
     # The additive finalizer choice must not change existing seed configs.
     config.config.pop(SPLIT_K_FINALIZER_KEY, None)
     if config.get(RADIX_ALGORITHM_KEY, "legacy") == "legacy":
@@ -9247,6 +9288,7 @@ def prepare_flat_config(
     config_spec: ConfigSpec,
     config: dict[str, object],
 ) -> None:
+    _drop_native_collective_defaults(config_spec, config)
     _prepare_tma_policies(config_spec.tcgen05, config)
     # None is the flat representation of these absent grouped overrides.
     # Preserve that absence before strict validation, which intentionally
@@ -9669,6 +9711,27 @@ class CuteSearchSurface(BackendSearchSurface):
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment] | None:
         return cute_flat_fields(config_spec, flash_pipeline_family)
 
+    def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
+        # An unaligned binding proposes warp MMA alongside tcgen05.
+        # A TMA binding can compile the same named configs without
+        # sampling those extra coordinates on every aligned matmul.
+        state = config_spec.tcgen05
+        if not state.collective_warp_search:
+            return frozenset()
+        fields: dict[str, BlockIdSequence[Any] | ConfigSpecFragment] = {}
+        _collective_warp_fields(fields)
+        keys = set(fields)
+        if not state.grouped_warp_mma_search_supported:
+            keys.update(("cute_collective_mma", "cute_collective_static_layouts"))
+            if (
+                not config_spec.cute_pointwise_region_block_ids
+                and not state.full_row_simt_search
+            ):
+                keys.add("num_threads")
+                if state.k_lane_search:
+                    keys.update(("cute_lane_layouts", "cute_vector_widths"))
+        return frozenset(keys)
+
     def normalize_entry(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
@@ -9937,12 +10000,15 @@ class CuteSearchSurface(BackendSearchSurface):
     def pins_thread_knobs(self, config_spec: ConfigSpec, block_id: int) -> bool:
         # The grouped warp field table carries explicit layouts through
         # transfer. Keep the previous auto-only sampler for axes added solely
-        # for warp seeds; pointwise regions retain their own thread search.
+        # for warp seeds. Pointwise regions and narrow K-threaded dots
+        # search the thread layout directly.
         return (
             config_spec.tcgen05.search_enabled
+            and not config_spec.tcgen05.k_lane_search
             and bool(
                 config_spec.cute_pointwise_region_block_ids
                 or config_spec.tcgen05.grouped_warp_mma_search_supported
+                or config_spec.tcgen05.collective_warp_search
             )
             and block_id not in config_spec.cute_pointwise_region_block_ids
         )

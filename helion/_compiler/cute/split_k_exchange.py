@@ -675,6 +675,18 @@ class Tcgen05SplitKClusterNames:
     runtime: str
 
 
+def _cluster_store_prelude(
+    subtile: str, aux_prelude: str, acc_prelude: str
+) -> list[str]:
+    # For out = acc + bias, index bias by the store's subtile. The TMA
+    # store uses skc_mine + s (using s alone gives every CTA the first
+    # CTA's columns). The direct store splits threads and visits all s.
+    prelude = textwrap.dedent(aux_prelude + acc_prelude)
+    if aux_prelude:
+        prelude = f"_tcgen05_subtile = {subtile}\n{prelude}"
+    return [line for line in prelude.splitlines() if line.strip()]
+
+
 def render_split_k_cluster_exchange(
     names: Tcgen05SplitKClusterNames,
     *,
@@ -687,6 +699,7 @@ def render_split_k_cluster_exchange(
     half_exchange: str | None = None,
     splits: int = 2,
     one_cta: bool = False,
+    aux_prelude: str = "",
 ) -> str:
     """The TMA-store epilogue of a K-split cluster's output tile
     (``tcgen05_cluster_split_k``): a reduce-scatter of the two pairs' fp32
@@ -749,9 +762,9 @@ def render_split_k_cluster_exchange(
         ...convert, R2S into the C ring, TMA store of subtile skc_mine + 0...
 
     ``acc_rhs`` converts the carrier (``names.rounds.trs_racc``) once the
-    partials are summed into it, after ``acc_prelude``: the epilogue chain's
-    steps over the accumulator alone (``torch.relu(acc)``), empty for the
-    identity cast.  ``subtile_count`` is the host's count of the plan's
+    partials are summed into it. The owner loads its auxiliary operands
+    (``aux_prelude``) and runs the pointwise chain (``acc_prelude``) once.
+    ``subtile_count`` is the host's count of the plan's
     subtiles, which the generated code asserts against the layout's
     (``device_subtile_count``, a trace-time constant), so a disagreement
     fails the compile instead of leaving subtiles unwritten.
@@ -905,7 +918,9 @@ def render_split_k_cluster_exchange(
                     f"        {r.ttr_racc}[{per} * skc_j + skc_e] = skc_own[{subtile}][{per} * skc_j + skc_e]"
                     f" + {recv}"
                 ),
-                *(line for line in acc_prelude.splitlines() if line.strip()),
+                *_cluster_store_prelude(
+                    f"skc_mine + cutlass.Int32({subtile})", aux_prelude, acc_prelude
+                ),
                 f"{r.acc_vec} = {acc_rhs}",
                 f"{r.trs_rd}.store({r.acc_vec})",
                 # (the plain loop's barrier ahead of the R2S copy, which
@@ -963,6 +978,7 @@ def render_split_k_cluster_thread_exchange(
     splits: int,
     direct_store_align_bytes: int | None,
     store_copy_lines: str | None = None,
+    aux_prelude: str = "",
 ) -> str:
     """Thread-owned DSMEM reduce-scatter and direct ``CopyR2GOp`` store for a
     one-CTA K-split cluster (``tcgen05_one_cta_cluster_split_k_thread_owned``).
@@ -1026,8 +1042,7 @@ def render_split_k_cluster_thread_exchange(
     )
     prelude_lines = [
         f"        {line}"
-        for line in textwrap.dedent(acc_prelude).splitlines()
-        if line.strip()
+        for line in _cluster_store_prelude("skc_s", aux_prelude, acc_prelude)
     ]
     body = [
         f"assert cutlass.const_expr({device_subtile_count} == {subtile_count})",

@@ -182,6 +182,7 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     # On a clipped aligned-N tile, can the epilogue use one bounded
     # TensorMap store for the interior and the edge?
     epi_tma_can_clip: bool = False
+    epilogue_instructions: int = 0
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -715,6 +716,9 @@ def analyze_pipeline_smem_facts(
             == len(chain_leaf_pairs)
         ),
         rank2_bool_ring_aux_count=rank2_bool_ring_aux_count,
+        epilogue_instructions=max(
+            chain.instructions_per_element for chain in all_chains
+        ),
         epilogue_transcendental_ops=max(
             cur_chain.transcendental_op_count for cur_chain in all_chains
         ),

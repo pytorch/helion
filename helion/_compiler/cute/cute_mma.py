@@ -3270,6 +3270,16 @@ def host_function_matmul_operands_tma_provable(
                 candidate = analyze_cute_mma_node(node, device_ir=device_ir)
                 if candidate is None:
                     continue
+                if (
+                    candidate.operands.lhs.matrix_major == "col"
+                    and not candidate.operands.lhs_tma_major_supported
+                ):
+                    # A batch of w with one x for all of it, stored by columns:
+                    #     acc = torch.addmm(acc, x[y, k], w[z.begin, k, n])
+                    # Its threads load x and w. As the default of 8 x 512 x 512 x
+                    # 256, a pair of CTAs with tiles of 256 x 128 compiled and
+                    # raised at every launch.
+                    return False
                 for side_name, operand in (
                     ("A", candidate.operands.lhs),
                     ("B", candidate.operands.rhs),
@@ -20434,6 +20444,7 @@ class Tcgen05PipelinePlan:
     tcgen05_role_local_m_edge_tma: bool
     tcgen05_role_local_n_edge_tma: bool
     tcgen05_role_local_double_edge_tma: bool
+    padded_n_tiles: int | None
     tcgen05_role_local_uses_k_tail_tma: bool
     tcgen05_use_cluster_deferred_pipelines: bool
     tcgen05_pdl_launch: bool
@@ -20963,8 +20974,15 @@ def _tcgen05_pure_tma_schedule_admitted(
         and (two_cta or cluster_m == 1)
     )
     double_edge_tma = (
-        m_edge
-        and n_edge
+        (
+            (m_edge and n_edge)
+            or (
+                cluster_n == 2
+                and repair.padded_n_cluster_supported(
+                    env.config_spec._cute_tcgen05_config, fn.config.config
+                )
+            )
+        )
         and two_cta
         and cluster_n in (1, 2)
         and (not k_edge or has_k_tail)
@@ -23440,6 +23458,14 @@ def plan_tcgen05_pipeline(
         # accumulator moves to it: it has no int8 form (its FMA takes float
         # types only), so the scalar path sums the products in int32.
         return _unsupported_schedule("int8 operands lower on the warp INT8 MMA only")
+    if n_block_id < 0 and mma_impl != "tcgen05":
+        # Only the tcgen05 pipeline spreads the columns of w[tile_k, :] over
+        # its epilogue. On an 8-row tile, the MMA of one warp would load and
+        # return column zero for every thread:
+        #     sB[0, _k] = w[_gk, 0]
+        #     acc = smem_c_t[thread_idx()[1], 0]
+        # The scalar dot reads w at the column of its own thread.
+        return Declined("a row without an N tile runs on the tcgen05 pipeline only")
     if mma_impl != "universal" and zero_acc_expr:
         acc_expr = None
     if analysis is None and mma_impl != "tcgen05" and _has_non_root_lane_loops(cg):
@@ -23643,8 +23669,17 @@ def plan_tcgen05_pipeline(
     tcgen05_output_n_edge = n_size % tcgen05_output_bn != 0 or any(
         rn % tcgen05_output_bn != 0 for _rm, rn, _rk in tcgen05_merged_shapes
     )
+    # A partially occupied cluster needs the double-edge TMA path,
+    # even for whole tiles. For example, at N=2304 with 256 columns
+    # per tile the tenth peer has no output. It must still issue A.
+    pad_n_cluster = (
+        tcgen05_cluster_n_requested == 2
+        and not tcgen05_merged_shapes
+        and not (analysis is not None and analysis.swapped)
+        and repair.padded_n_cluster_supported(env.config_spec.tcgen05, df.config.config)
+    )
     tcgen05_static_output_tiles = (
-        not tcgen05_output_m_edge and not tcgen05_output_n_edge
+        not tcgen05_output_m_edge and not tcgen05_output_n_edge and not pad_n_cluster
     )
     # Only a merged launch's other roots' edges clear ``static_full_tiles``;
     # a standalone grouped worklist whose physical output tile differs from
@@ -23656,7 +23691,9 @@ def plan_tcgen05_pipeline(
     tcgen05_static_full_tiles = (
         tcgen05_static_output_tiles
         if tcgen05_k_parts is not None
-        else mma_tiles_are_static_full and not tcgen05_merged_has_edge
+        else mma_tiles_are_static_full
+        and not tcgen05_merged_has_edge
+        and not pad_n_cluster
     )
     tcgen05_has_k_tail = k_total_size > bk and k_total_size % bk != 0
     # Single partial K tile (0 < K < block_k) on a persistent CtaGroup.TWO
@@ -23671,7 +23708,9 @@ def plan_tcgen05_pipeline(
     tcgen05_k_tail_only = tcgen05_static_output_tiles and (
         tcgen05_has_k_tail or tcgen05_two_cta_single_k_tile
     )
-    tcgen05_double_edge_output = tcgen05_output_m_edge and tcgen05_output_n_edge
+    tcgen05_double_edge_output = pad_n_cluster or (
+        tcgen05_output_m_edge and tcgen05_output_n_edge
+    )
     tcgen05_double_edge_tma = (
         mma_impl == "tcgen05"
         and tcgen05_use_tma_pipeline
@@ -23925,6 +23964,7 @@ def plan_tcgen05_pipeline(
         and n_size % bn != 0
         and k_total_size % bk == 0
         and not tcgen05_even_n_cluster_edge
+        and not pad_n_cluster
     ):
         return refused(
             exc.BackendUnsupported(
@@ -24157,6 +24197,7 @@ def plan_tcgen05_pipeline(
             else (n_size + bn - 1) // bn
         )
     )
+    padded_n_tiles = None
     # (A K-split cluster covers one N tile: its scheduler counts two virtual
     # N tiles per tile, an even count for any N.)
     if (
@@ -24164,24 +24205,23 @@ def plan_tcgen05_pipeline(
         and tcgen05_cluster_split_k == 1
         and cluster_n_tiles % tcgen05_cluster_n != 0
     ):
-        # The CUTLASS persistent scheduler builds its cluster grid with
-        # ceil_div and reports work validity at CLUSTER granularity, so
-        # when the N tile count is not divisible by cluster_n the padded
-        # trailing cluster hands its second CTA an out-of-range tile_n
-        # marked valid — an unmasked out-of-bounds store on the full-tile
-        # TMA path. (The l2_groupings remap itself is cluster-aware — see
-        # ``L2GroupingProgramIDs.codegen`` — so any grouping is fine on
-        # divisible grids.)
-        return refused(
-            exc.BackendUnsupported(
-                "cute",
-                "tcgen05_cluster_n=2 requires the N tile count (cdiv(N, block_n)) "
-                "to be divisible by cluster_n; the persistent scheduler would "
-                "otherwise pad a partial cluster whose trailing CTA computes an "
-                "out-of-range tile. Use tcgen05_cluster_n=1 or a block_n that "
-                "gives an even N tile count.",
+        if (
+            tcgen05_double_edge_tma
+            and not tcgen05_fallback_cluster
+            and row_profile is None
+            and pad_n_cluster
+        ):
+            padded_n_tiles = cluster_n_tiles + 1
+        else:
+            return refused(
+                exc.BackendUnsupported(
+                    "cute",
+                    "tcgen05_cluster_n=2 requires the N tile count (cdiv(N, block_n)) "
+                    "to be divisible by cluster_n outside the guarded edge pipeline. "
+                    "Use tcgen05_cluster_n=1 or a block_n that "
+                    "gives an even N tile count.",
+                )
             )
-        )
     # Swapped 1-D rowvec bias (``tcgen05_swap_ab=True`` on a single-rowvec-bias
     # GEMM): in the transposed MMA frame the bias vector indexes physical M, so
     # each epilogue thread hoists its 4 scalar elements per 256-row subtile
@@ -27818,6 +27858,7 @@ def plan_tcgen05_pipeline(
         tcgen05_role_local_m_edge_tma=tcgen05_role_local_m_edge_tma,
         tcgen05_role_local_n_edge_tma=tcgen05_role_local_n_edge_tma,
         tcgen05_role_local_double_edge_tma=tcgen05_role_local_double_edge_tma,
+        padded_n_tiles=padded_n_tiles,
         tcgen05_role_local_uses_k_tail_tma=tcgen05_role_local_uses_k_tail_tma,
         tcgen05_use_cluster_deferred_pipelines=tcgen05_use_cluster_deferred_pipelines,
         tcgen05_pdl_launch=tcgen05_pdl_launch,
@@ -31306,7 +31347,19 @@ def _emit_mma_pipeline(
         one_shot_m_slots = ((plan.m_size + plan.bm - 1) // plan.bm) * (
             2 if plan.tcgen05_is_two_cta else 1
         )
-        one_shot_n_slots = (plan.n_size + plan.bn - 1) // plan.bn
+        if plan.padded_n_tiles is not None and not (
+            plan.tcgen05_use_role_local_tma_producer
+            and (tcgen05_partial_output_tma_store or tcgen05_tma_store_full_tiles_only)
+            and plan.tcgen05_m_subtile_count == plan.tcgen05_n_subtile_count == 1
+            and len(plan.tcgen05_traced_output_stores or ()) == 1
+            and plan.tcgen05_prologue is None
+            and plan.tcgen05_side_k_reduction is None
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "A partial N cluster requires a clipped TMA or guarded fringe store",
+            )
+        one_shot_n_slots = plan.padded_n_tiles or (plan.n_size + plan.bn - 1) // plan.bn
         # A leading passthrough (batch) axis is one of the scheduler's
         # dimensions (its position follows the loop order). Its tile size is
         # pinned to 1 by ``_analyze_mma_operands``, so the static extent is its
@@ -32142,6 +32195,7 @@ def _emit_mma_pipeline(
             has_side_k_reduction=(plan.tcgen05_side_k_reduction is not None),
             persistence_model=tcgen05_persistence_model_for_plan,
             cluster_n=plan.tcgen05_cluster_n,
+            padded_n_tiles=plan.padded_n_tiles,
             cluster_split_k=plan.tcgen05_cluster_split_k,
             persistent_split_k=tcgen05_persistent_split_k_value,
             persistent_split_k_names=tcgen05_persistent_split_k_names,
@@ -33986,6 +34040,14 @@ def _emit_mma_pipeline(
             # partial A/B stripes and the SIMT edge epilogue predicates the
             # aux loads and stores.
             return None
+        if plan.padded_n_tiles is not None:
+            # Issue both A multicasts, including the peer whose B box
+            # TMA entirely zero-fills. Auxiliary reads and D keep the
+            # original N bound.
+            return (
+                f"{plan.m_offset_var} < cutlass.Int32({plan.m_size}) "
+                f"and {plan.n_offset_var} < cutlass.Int32({plan.padded_n_tiles * plan.bn}) "
+            )
         if plan.tcgen05_role_local_double_edge_tma:
             # The role-local double-edge path lets TMA handle both partial AB
             # stripes while the SIMT epilogue predicates aux loads and stores.

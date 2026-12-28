@@ -507,24 +507,36 @@ def batched_transposed_pair_tile_gain(
     return min(written, others) / lead
 
 
-def transposed_double_edge_without_pairs(m: int, n: int) -> bool:
-    """Whether the transposed product (out.T = b.T @ a.T, ``n`` x ``m``) of a
-    16-bit ``m`` x ``n`` output is a double edge whose M (``n``) a 64-row
-    one-CTA tile divides: ragged in both against the 256x256 pair tile. Over
-    whole K tiles the search keeps the 256-row pairs on a double edge only
-    where no one-CTA tile height divides its M
-    (``search_plan._double_edge_pair_shape``) and caps any other M at 128
-    rows, leaving it no CTA pair; over a K tail both orientations run the
-    edge + K-tail pairs (unmeasured either way). bf16 2040x20032x512: as
-    written (M = 2040 = 31 x 64 + 56) the pairs; transposed (M = 20032 =
-    313 x 64) no ``cluster_m2_search_constraints``, only one-CTA tiles, where
-    20008 rows (312 x 64 + 40) would keep the pairs."""
+def one_cta_search_min_m(m: int, n: int, num_sms: int, *, batch: int = 1) -> int:
+    """Small grids also search 64-row tiles to occupy more SMs.
+
+    Fixed latency per CTA dominates on a small grid. For example,
+    cuBLAS runs a 256 cubed GEMM as 128 CTAs of 64 x 8 tiles.
+    For hl.tile([320, 1000]), five such tiles of 64 rows cover M exactly. For
+    hl.tile([16320, 1000]), the grid already fills a GB300 and the
+    search starts at 128 rows, leaving a 64-row tail.
+    """
+    block = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    if (
+        m % TCGEN05_ONE_CTA_MIN_BLOCK_M == 0
+        and batch * -(-m // block) * -(-n // block) < num_sms
+    ):
+        return TCGEN05_ONE_CTA_MIN_BLOCK_M
+    return block
+
+
+def transposed_double_edge_without_pairs(m: int, n: int, *, num_sms: int) -> bool:
+    """Can one CTA cover the rows of a transposed double edge exactly?
+
+    Over whole K tiles this leaves the transposed product off the pairs.
+    For example, b.T @ a.T with 2496 rows and 264 columns can use
+    39 tiles of 64 rows. With 20032 rows and 2040 columns the shortest
+    tile has 128 rows, so the pairs can still clip both edges.
+    """
     return (
         m % TCGEN05_TWO_CTA_BLOCK_N != 0
         and n % TCGEN05_TWO_CTA_BLOCK_M != 0
-        # a one-CTA tile height divides it (the opposite of
-        # ``search_plan._one_cta_heights_miss_m``)
-        and n % (TCGEN05_ONE_CTA_MAX_BLOCK_M // 2) == 0
+        and n % one_cta_search_min_m(n, m, num_sms) == 0
     )
 
 
@@ -650,9 +662,9 @@ def transposed_pair_tile_orientation(
         # cuBLAS, 1.04 as written and 0.98 transposed (the full-effort
         # transposed picks 0.97-1.00 over four runs).
         return PairTileOrientation(1.0)
-    if transposed_double_edge_without_pairs(m, n):
+    if transposed_double_edge_without_pairs(m, n, num_sms=2 * sm_pairs):
         # The model prices CTA pairs, which the search does not run on a
-        # transposed double edge whose M 64-row tiles divide
+        # transposed double edge with a searchable tile height dividing M
         # (``transposed_double_edge_without_pairs``): bf16 264x2496x1024,
         # modeled 1.03, runs the pairs as written and only one-CTA tiles
         # transposed (2496 = 39 x 64 rows).

@@ -372,34 +372,52 @@ def test_row_partials_exclude_paired_m_subtiles(n: int, k: int, tile_n: int) -> 
 
 
 @pytest.mark.parametrize(
-    "m,k_major,expect_wide",
-    [(8192, True, True), (8192, False, True), (1024, True, False)],
+    "m,n,k,k_major,l2_mib,group",
+    [
+        (8192, 32768, 4096, True, 128, 16),
+        (8192, 32768, 4096, False, 128, 16),
+        (8192, 32768, 4096, True, 126, 8),
+        (8192, 32768, 4096, True, 32, None),
+        (4096, 128256, 4096, True, 128, 1),
+        (16384, 50008, 768, True, 128, 32),
+        (4096, 4096, 4096, True, 128, None),
+        (1024, 32768, 4096, True, 128, None),
+    ],
 )
 def test_row_partials_deep_clc_groupings(
-    m: int, k_major: bool, expect_wide: bool
+    m: int, n: int, k: int, k_major: bool, l2_mib: int, group: int | None
 ) -> None:
-    x = torch.empty(m, 4096, dtype=torch.bfloat16)
+    x = torch.empty(m, k, dtype=torch.bfloat16)
     w = (
-        torch.empty(32768, 4096, dtype=torch.bfloat16).T
+        torch.empty(n, k, dtype=x.dtype).T
         if k_major
-        else torch.empty(4096, 32768, dtype=torch.bfloat16)
+        else torch.empty(k, n, dtype=x.dtype)
     )
-    bound = mm_rowsum_into_its_own_partials._bind_isolated((x, w))
+    with patch(
+        "helion._compiler.cute.autotune.heuristics.cute._device_l2_bytes",
+        return_value=l2_mib << 20,
+    ):
+        bound = mm_rowsum_into_its_own_partials._bind_isolated((x, w))
+        configs = bound.config_spec.compiler_seed_configs
     seeds = [
         seed
-        for seed in bound.config_spec.compiler_seed_configs
+        for seed in configs
         if seed["block_sizes"] == [256, 256, 64]
         and seed.get("tcgen05_persistence_model") == "clc_persistent"
         and seed.get("tcgen05_cluster_n", 1) == 1
         and seed.get("tcgen05_ab_stages") == 6
     ]
     assert any(seed["l2_groupings"] == [4] for seed in seeds)
-    wide = [seed for seed in seeds if seed["l2_groupings"] == [16]]
-    assert bool(wide) == expect_wide
+    wide = [seed for seed in seeds if seed["l2_groupings"] != [4]]
+    assert [seed["l2_groupings"] for seed in wide] == (
+        [] if group is None else [[group]]
+    )
     for seed in wide:
-        code = bound.to_code(seed)
-        assert "group_size_m = 16" in code
-        assert "tcgen05_red_" in code
+        assert seed.get("cute_compiler_pipeline") == "opt2"
+        if group == 16 and k_major:
+            code = bound.to_code(seed)
+            assert f"num_pid_in_group = {group} * num_pid_n" in code
+            assert "tcgen05_red_" in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

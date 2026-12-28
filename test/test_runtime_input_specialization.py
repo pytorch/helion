@@ -74,6 +74,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.binding_state import with_binding_state
 from helion.autotuner.base_cache import BoundKernelInMemoryCacheKey
 from helion.autotuner.benchmark_provider import _searching_candidates
+from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.render_pool import RenderAhead
 import helion.language as hl
 from helion.language.constexpr import ConstExpr
@@ -257,6 +258,7 @@ class TestCuteRuntimeInputSpecialization(unittest.TestCase):
         block_ids = {str(tile_m): 0, str(tile_n): 1, str(tile_k): 2}
         env = SimpleNamespace(
             backend_name="cute",
+            config_spec=ConfigSpec(backend=get_backend("cute")),
             settings=SimpleNamespace(static_shapes=False),
             shape_env=shape_env,
             specialized_vars=set(),

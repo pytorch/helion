@@ -660,6 +660,9 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
         default=(), compare=False
     )
     allow_c_input_aux: bool = True
+    # Physical N tiles when the last cluster has a peer past the output.
+    # The peer still participates in A multicast and drains the accumulator.
+    padded_n_tiles: int | None = None
 
     def __post_init__(self) -> None:
         if self.row_union is not None:

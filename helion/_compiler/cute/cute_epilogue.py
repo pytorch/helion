@@ -81,6 +81,9 @@ from .math_templates import float_literal
 from .tcgen05.pointwise_epilogue import PointwiseInputSpec
 from .tcgen05.pointwise_epilogue import lower_pointwise_to_tensorssa
 from .tcgen05.pointwise_epilogue import silu_div_step_template
+from .tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_DIVISION_INSTRUCTIONS
+from .tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_LIBRARY_CALL_INSTRUCTIONS
+from .tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_OPERATOR_INSTRUCTIONS
 from .tcgen05_constants import Tcgen05RowvecAuxRow
 
 if TYPE_CHECKING:
@@ -2125,6 +2128,36 @@ class Tcgen05UnaryEpilogueChain:
                 total += 1
             elif isinstance(node, _PointwiseTensorExpr):
                 total += node.transcendental_count
+        return total
+
+    @property
+    def instructions_per_element(self) -> int:
+        """Price the emitted expressions in the same units as program_instructions.
+
+        For example, in y * (1 - y) with y = tanh(x), the epilogue emits
+        the call once and uses its result in two arithmetic expressions.
+        """
+        total = 0
+        for node in _distinct_tensor_expr_nodes([step.expr for step in self.steps]):
+            if isinstance(node, _UnaryTensorExpr):
+                name = node.step.op_name
+                calls = int(node.step.transcendental)
+            elif isinstance(node, _BinaryTensorExpr):
+                name, calls = node.op_name, 0
+            elif isinstance(node, _PointwiseTensorExpr):
+                name, calls = node.op_name, node.transcendental_count
+            elif isinstance(node, _SelectTensorExpr):
+                total += TCGEN05_WORKLIST_PROGRAM_OPERATOR_INSTRUCTIONS
+                continue
+            else:
+                continue
+            count = len(node.program) if isinstance(node, _PointwiseTensorExpr) else 1
+            total += calls * TCGEN05_WORKLIST_PROGRAM_LIBRARY_CALL_INSTRUCTIONS
+            ordinary = max(0, count - calls)
+            if ordinary and name in ("div", "reciprocal"):
+                total += TCGEN05_WORKLIST_PROGRAM_DIVISION_INSTRUCTIONS
+                ordinary -= 1
+            total += ordinary * TCGEN05_WORKLIST_PROGRAM_OPERATOR_INSTRUCTIONS
         return total
 
     @property

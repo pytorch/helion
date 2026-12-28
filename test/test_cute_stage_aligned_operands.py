@@ -10,8 +10,10 @@ rendered host prologue; no GPU is used.
 from __future__ import annotations
 
 import ast
+import copy
 import inspect
 import os
+import re
 import sys
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -42,6 +44,7 @@ from helion._testing.cute_cp_async_a import keyword_addmm_gemm
 from helion._testing.cute_cp_async_a import residual_gemm
 from helion._testing.cute_cp_async_a import two_output_gemm
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -1107,6 +1110,67 @@ def test_cp_async_a_copies_16_and_32_deep_k_blocks() -> None:
         values = {**default, "block_sizes": [1, 128, 64, sampled]}
         bound.config_spec.normalize(values, _fix_invalid=True)
         assert values["block_sizes"][3] == kept
+
+
+@pytest.mark.parametrize("m, k, n", ((84, 288, 2106), (100, 100, 100)))
+def test_every_seed_of_a_transposed_a_launches_the_warps_of_its_mma(
+    m: int, k: int, n: int
+) -> None:
+    # The cp.async producer of a 128-row tcgen05 tile loads the columns of a
+    # [84, 288]. Such a kernel has no warp MMA seeds. Beside a b with rows of 200
+    # bytes the producer is off, and each thread loads one element at a time. A
+    # 32-row warp MMA wins, and the search starts from the one over registers.
+    a = torch.empty((5, k, m), dtype=torch.bfloat16, device=CPU_DEVICE).mT
+    b = torch.empty((5, k, n), dtype=a.dtype, device=CPU_DEVICE)
+    out = torch.empty((5, m, n), dtype=a.dtype, device=CPU_DEVICE)
+    bound = _bind(bmm_into, a, b, out)
+    spec = bound.config_spec
+    assert spec.tcgen05.cp_async_a_provable == (m == 84)
+    leads = [
+        seed.config["cute_collective_recipe"] for seed in spec.autotuner_lead_seeds
+    ]
+    assert leads == ([] if m == 84 else ["vector_unrolled"])
+    seeds = {}
+    for _, seed in ConfigGeneration(spec).seed_flat_config_pairs():
+        threads = tuple(seed.get("num_threads") or ())
+        tile = tuple(seed.block_sizes)
+        seeds[tile, threads, seed.get("cute_collective_copy")] = seed
+    assert any(any(threads) for _, threads, _ in seeds) == (m == 100)
+    for (tile, threads, _), seed in seeds.items():
+        # A tuned config stays valid when it is written into the kernel.
+        spec.normalize(copy.deepcopy(seed.config), _fix_invalid=False)
+        code = bound.to_code(seed)
+        *_, block = re.findall(r"block=\((\d+), (\d+), 1\)", code)
+        if any(threads):
+            assert tile[1] == 32
+            assert "cute.gemm(collective_mma," in code
+            assert int(block[0]) * int(block[1]) == 128
+        else:
+            assert "tcgen05_warp_idx" in code
+            assert block == ("32", "6")
+
+
+def test_warp_mma_keeps_its_rows_beside_cp_async_a() -> None:
+    # The K-threaded search of a product of eight columns can draw a warp MMA
+    # beside the cp.async producer. The repair moved its tile to the 128 rows of
+    # that producer, with num_threads=[4, 32, 1]. The six warps of the tcgen05
+    # pipeline then launched as block=(4, 6, 1), 24 threads, and waited forever.
+    a = torch.empty((288, 84), dtype=torch.bfloat16, device=CPU_DEVICE).T
+    b = torch.empty((288, 8), dtype=a.dtype, device=CPU_DEVICE)
+    bound = _bind(_ordinary_gemm, a, b)
+    spec = bound.config_spec
+    assert spec.tcgen05.cp_async_a_provable
+    assert spec.tcgen05.k_lane_search
+    config = {
+        "block_sizes": [32, 32, 64],
+        "num_threads": [4, 32, 1],
+        "cute_collective_mma": True,
+        "cute_collective_copy": "async_cached",
+    }
+    spec.normalize(config, _fix_invalid=True)
+    assert config["block_sizes"] == [32, 32, 64]
+    code = bound.to_code(helion.Config(**config))
+    assert "tcgen05_warp_idx" not in code
 
 
 def test_batched_a_off_a_16_byte_matrix_stride_is_staged() -> None:

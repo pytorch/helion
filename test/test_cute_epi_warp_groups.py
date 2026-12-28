@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch import Tensor
+from torch._dynamo import device_interface
 
 from test.test_cute_tcgen05_aux_fragment_hoist import HOIST
 from test.test_cute_tcgen05_aux_fragment_hoist import ON
@@ -45,6 +47,7 @@ from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._compiler.cute.split_k_exchange import Tcgen05SplitKClusterNames
 from helion._compiler.cute.split_k_exchange import render_split_k_cluster_exchange
 from helion._compiler.cute.tcgen05_config import repair
+from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import (
@@ -65,11 +68,14 @@ from helion._compiler.cute.tcgen05_epilogue_rounds import Tcgen05EpilogueRoundNa
 from helion._compiler.cute.tcgen05_epilogue_rounds import Tcgen05LastTileStagingNames
 from helion._compiler.cute.tcgen05_epilogue_rounds import render_last_tile_staging
 from helion._compiler.cute.tcgen05_epilogue_rounds import render_round_subtile_loop
+from helion._compiler.inductor_matmul import MatmulRates
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import epilogue_role as _epilogue_role
+from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 import helion.language as hl
 
@@ -92,6 +98,133 @@ def pair(*parts: dict[str, Any], **overrides: Any) -> dict[str, Any]:
 def two_groups(*parts: dict[str, Any], **overrides: Any) -> dict[str, Any]:
     """The 256x256x64 CTA-pair fanout with two epilogue warp groups."""
     return pair({GROUPS: 2}, *parts, **overrides)
+
+
+def _bias_tanh(x: Tensor, w: Tensor, bias: Tensor) -> Tensor:
+    m, k = x.shape
+    n = w.size(0)
+    out = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, x[i, r], w[j, r].T)
+        z = acc.to(x.dtype).float() + bias[j].float()
+        out[i, j] = torch.tanh(z).to(x.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("m", "k", "ratio", "expected"),
+    [
+        (4096, 128, 32, {4}),
+        (4096, 256, 32, {3, 4}),
+        (4096, 512, 32, {2, 3, 4}),
+        (4096, 1024, 32, {2, 4}),
+        (4096, 512, 8, {2, 4}),
+        (512, 1024, 32, {2}),  # Only the narrow pair needs another wave.
+        (4096, 512, None, set()),
+        (128, 128, 32, set()),
+    ],
+)
+def test_transcendental_seeds_follow_epilogue_pressure(
+    m: int, k: int, ratio: int | None, expected: set[int]
+) -> None:
+    kernel = helion.kernel(
+        _bias_tanh, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    rates = MatmulRates(scalar=1, bandwidth=1, mma=ratio) if ratio else None
+    with patch.object(seeds, "matmul_rates", return_value=rates):
+        bound = kernel._bind_isolated(
+            (
+                torch.empty((m, k), dtype=torch.bfloat16),
+                torch.empty((4096, k), dtype=torch.bfloat16),
+                torch.empty(4096, dtype=torch.bfloat16),
+            )
+        )
+        state = state_of(bound)
+        with bound.env:
+            generation = ConfigGeneration(bound.config_spec)
+            candidates = seeds._paired_pipeline_seed_configs(state)
+            assert candidates
+            grouped = [s for s in candidates if s.config.get(GROUPS, 1) != 1]
+            assert sorted(s.config[GROUPS] for s in grouped) == sorted(expected)
+            for seed in grouped:
+                _, canonical = generation.canonicalize_flat(generation.flatten(seed))
+                config = canonical.config
+                assert config[GROUPS] == seed.config[GROUPS]
+                assert config[PLACEMENT] == "post_acc_wait"
+                assert config["tcgen05_ab_stages"] == smem._paired_pipeline_stage_limit(
+                    state, config
+                )
+                assert config["block_sizes"][1] // config[SUBTILE] >= config[GROUPS]
+        if expected == {2, 4}:
+            # With the dot on the critical path, a wider tile keeps
+            # more multiply-adds in flight despite fewer A/B stages.
+            for seed in grouped:
+                assert seed.config["block_sizes"] == [256, 256, 64]
+            assert [s.config["tcgen05_ab_stages"] for s in grouped] == [6, 5]
+        if expected == {4}:
+            (seed,) = grouped
+            # The 128-column pair leaves room for six A/B stages.
+            # The 256-column pair fits only five with four store rings.
+            assert seed.config["block_sizes"] == [256, 128, 64]
+            assert seed.config["tcgen05_ab_stages"] == 6
+            code = bound.to_code(seed)
+            assert "tcgen05_epi_group = tcgen05_warp_idx // cutlass.Int32(4)" in code
+            assert "block=(32, 18, 1)" in code
+
+
+@pytest.mark.cuda
+def test_short_k_seed_matches_one_group_cuda() -> None:
+    if not torch.cuda.is_available() or not get_cute_mma_support().tcgen05_f16bf16:
+        pytest.skip("requires SM100 tcgen05")
+    device = torch.device("cuda", torch.cuda.current_device())
+    if seeds.matmul_rates(torch.bfloat16, device) is None:
+        pytest.skip("requires throughput estimates for the current device")
+    kernel = helion.kernel(
+        _bias_tanh, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    # Small dyadic products keep the reference dot exact regardless of
+    # the order in which the different kernels accumulate its terms.
+    x = torch.randint(-3, 4, (2048, 256), device=DEVICE).bfloat16() / 8
+    w = torch.randint(-3, 4, (4096, 256), device=DEVICE).bfloat16() / 8
+    bias = torch.randn(4096, device=DEVICE, dtype=torch.bfloat16)
+    args = (x, w, bias)
+    bound = kernel._bind_isolated(args)
+    with bound.env:
+        generation = ConfigGeneration(bound.config_spec)
+        (seed,) = [
+            config
+            for _, config in generation.seed_flat_config_pairs()
+            if config.config.get(GROUPS) == 4
+        ]
+    four = bound.compile_config(seed, allow_print=False)
+    _, one = _compile(bound, **(seed.config | {GROUPS: 1}))
+    expected = torch.tanh((x.float() @ w.float().T).bfloat16().float() + bias.float())
+    result = four(*args)
+    torch.testing.assert_close(result, expected.bfloat16())
+    torch.testing.assert_close(result, one(*args), rtol=0, atol=0)
+    torch.testing.assert_close(result, four(*args), rtol=0, atol=0)
+
+
+def test_cpu_target_leaves_cuda_device_properties_alone() -> None:
+    device = torch.device("cuda:0")
+    before = dict(device_interface.caching_worker_device_properties)
+    outside = seeds.matmul_rates
+    with gb300_target():
+        rates = seeds.matmul_rates(torch.bfloat16, device)
+        assert rates is not None
+        # 2500 TFLOPS of bf16 and 80 of fp32.
+        assert rates.mma / rates.scalar == 2500 / 80
+    assert seeds.matmul_rates is outside
+    assert device_interface.caching_worker_device_properties == before
+
+
+def test_plain_store_skips_grouped_epilogue_seeds() -> None:
+    bound = bind(plain_single)
+    with bound.env:
+        candidates = seeds._paired_pipeline_seed_configs(state_of(bound))
+    assert all(seed.config.get(GROUPS, 1) == 1 for seed in candidates)
 
 
 def test_two_group_hoist_renders_the_grouped_epilogue() -> None:

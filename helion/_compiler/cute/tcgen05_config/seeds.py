@@ -12,15 +12,22 @@ normalized like any other config.
 from __future__ import annotations
 
 import heapq
+from itertools import product
 from itertools import starmap
+import math
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
 import torch
 
+from ...._utils import cdiv
+from ...._utils import prev_power_of_2
 from ....exc import InvalidConfig
 from ....runtime.config import Config
+from ...inductor_matmul import matmul_rates
+from ..block_scaled_config import epilogue_teams_fit
+from ..compile_options import CUTE_COMPILER_PIPELINE_KEY
 from ..cute_simt_gemv import simt_gemv_bm_for_m
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
@@ -32,6 +39,7 @@ from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import merged_pair_tile_wave_cost
@@ -93,6 +101,8 @@ from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_SEED_MIN_K_TILES
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUP_CHOICES
+from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
@@ -110,6 +120,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_SEED_MIN_SLICE_K
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
+from ..tcgen05_constants import TCGEN05_ONE_WAVE_BLOCK_KS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
@@ -1890,6 +1901,51 @@ def _region_two_cta_aux_mechanism_seeds(
     return seeds
 
 
+def _epilogue_groups_needed(state: CuteTcgen05Config, k: int) -> int | None:
+    """How many groups could keep the next MMA from waiting for the store?
+
+    A full tile pays M*N*instructions / scalar for its pointwise work
+    and M*N*K / mma for the dot. The tile area cancels. The estimate
+    assumes independent groups, so also try larger teams if they fit.
+    """
+    pipeline = state.pipeline_smem_facts
+    dtype = state.matmul_input_dtype
+    device = state.config_spec.device
+    if (
+        pipeline is None
+        or not pipeline.epilogue_transcendental
+        or pipeline.input_dtype_bytes != 2
+        or pipeline.output_dtype_bytes != 2
+        or state.has_col_reduction_sink
+        or dtype is None
+        or device is None
+    ):
+        return None
+    rates = matmul_rates(dtype, device)
+    if rates is None:
+        return None
+    return math.ceil(pipeline.epilogue_instructions * rates.mma / (k * rates.scalar))
+
+
+def _transcendental_epilogue_seed(
+    state: CuteTcgen05Config, seed: Config, groups: int, *, narrow_store: bool
+) -> Config | None:
+    candidate = dict(seed.config)
+    candidate[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = groups
+    if narrow_store:
+        candidate[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = TCGEN05_PLAIN_NARROW_SUBTILE_N
+    if (
+        repair.epi_warp_groups_refusal(state, candidate) is not None
+        or repair.epi_subtile_refusal(state, candidate) is not None
+    ):
+        return None
+    depth = smem._paired_pipeline_stage_limit(state, candidate)
+    if not depth:
+        return None
+    candidate["tcgen05_ab_stages"] = depth
+    return Config.from_dict(candidate)
+
+
 def _paired_pipeline_seed_configs(
     state: CuteTcgen05Config, *, acc_stages: int = 2
 ) -> list[Config]:
@@ -1911,6 +1967,48 @@ def _paired_pipeline_seed_configs(
     if pid is None:
         return []
     seeds: list[Config] = []
+    needed = _epilogue_groups_needed(state, k)
+    teams: dict[int, tuple[int, Config]] = {}
+
+    def add_grouped(seed: Config, tile: tuple[int, int, int]) -> None:
+        if pipeline_facts.input_dtype_bytes == 1:
+            # FP8 inputs leave room for two groups and five AB stages
+            # (GB300 4096^3, 58.74 -> 46.95 us).
+            if not state.has_col_reduction_sink and tile == (256, 256, 128):
+                grouped = _transcendental_epilogue_seed(
+                    state, seed, 2, narrow_store=False
+                )
+                if grouped is not None:
+                    seeds.append(grouped)
+            return
+        bm, bn, bk = tile
+        if (
+            needed is None
+            or seed.get("tcgen05_cluster_n") != 1
+            or (m // bm) * (n // bn) <= facts._sm_pairs(state)
+        ):
+            return
+        # Each team drains at least one column chunk and keeps its own
+        # accumulator fragment in registers. The extra store rings take
+        # space from the shared A/B pipeline.
+        for groups in TCGEN05_EPI_WARP_GROUP_CHOICES:
+            if groups == 1 or not epilogue_teams_fit(
+                bn, TCGEN05_PLAIN_NARROW_SUBTILE_N, 0, groups
+            ):
+                continue
+            grouped = _transcendental_epilogue_seed(
+                state, seed, groups, narrow_store=True
+            )
+            if grouped is None:
+                continue
+            depth = cast("int", grouped["tcgen05_ab_stages"])
+            # When the dot dominates, keep the tile with the most
+            # multiply-adds in flight for each team count. Otherwise
+            # protect the input pipeline as more store rings compete for it.
+            score = bm * bn * min(k, bk * depth) if needed == 1 else depth
+            if groups not in teams or score > teams[groups][0]:
+                teams[groups] = score, grouped
+
     # A batch of matrices over an M edge, an N edge or a K tail
     # (``search_plan.batched_pair128_matrix``) seeds a matrix's only, partial
     # M tile, the partial last M tile of a taller matrix on the 128-row pairs,
@@ -2149,49 +2247,11 @@ def _paired_pipeline_seed_configs(
                                             )
                                         )
                                 if (
-                                    pipeline_facts.input_dtype_bytes == 1
-                                    and pipeline_facts.epilogue_transcendental_ops > 0
-                                    and not pipeline_facts.exchange_bytes
-                                    and not pipeline_facts.has_col_exchange
-                                    and not state.has_col_reduction_sink
-                                    and (bm, bn, bk) == (256, 256, 128)
-                                    and cluster_n == 1
-                                    and stages == maximum
+                                    stages == maximum
                                     and aux_mode == TCGEN05_AUX_LOAD_MODE_SIMT
+                                    and pipeline_facts.epilogue_transcendental
                                 ):
-                                    # Transcendental-heavy FP8 epilogues (e.g.
-                                    # scaled_mm + bias + GELU) are SFU-bound on
-                                    # one 4-warp epilogue group; two epilogue
-                                    # warp groups double SFU throughput while
-                                    # keeping a 5-stage AB ring (GB300 4096^3:
-                                    # 58.74 -> 46.95 us, 1.25x speedup).
-                                    wg2_stages = max_pipeline_ab_stages(
-                                        pipeline_facts,
-                                        bm=bm,
-                                        bn=bn,
-                                        bk=bk,
-                                        c_stages=c_stages,
-                                        acc_stages=acc_stages,
-                                        max_stages=paired_pipeline_max_ab_stages(
-                                            pipeline_facts
-                                        ),
-                                        aux_load_placement=placement,
-                                        aux_load_mode=aux_mode,
-                                        epi_warp_groups=2,
-                                    )
-                                    if wg2_stages > 0:
-                                        wg2_cand = {
-                                            **seed.config,
-                                            "tcgen05_ab_stages": wg2_stages,
-                                            "tcgen05_epi_warp_groups": 2,
-                                        }
-                                        if (
-                                            repair.epi_warp_groups_refusal(
-                                                state, wg2_cand
-                                            )
-                                            is None
-                                        ):
-                                            seeds.append(Config.from_dict(wg2_cand))
+                                    add_grouped(seed, values)
                                 split_c_stages = (
                                     repair.split_n_cluster_c_stages(state)
                                     if cluster_n == 2
@@ -2298,6 +2358,15 @@ def _paired_pipeline_seed_configs(
                     **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
                 )
             )
+    if teams and needed is not None:
+        if needed == 1:
+            # The estimate assumes perfect overlap. Bracket the tradeoff:
+            # a deeper A/B ring versus draining the accumulator fastest.
+            for groups in sorted({min(teams), max(teams)}):
+                seeds.append(teams[groups][1])
+        else:
+            lower = min(needed, max(teams))
+            seeds.extend(seed for groups, (_, seed) in teams.items() if groups >= lower)
     return seeds
 
 
@@ -3722,6 +3791,35 @@ def batched_unit_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return out
 
 
+def _one_wave_tile(state: CuteTcgen05Config, bk: int) -> tuple[int, int] | None:
+    """The one-CTA tile whose grid puts the most CTAs on the machine in one
+    wave, the larger of two that put as many: 64 x 32 for a 256 x 768 output
+    on 152 SMs, 96 CTAs."""
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if extents is None or fragments is None or not all(extents):
+        return None
+    m, n, _ = cast("tuple[int, int, int]", extents)
+    best: tuple[tuple[int, int], int, int] | None = None
+    for bm in (128, 64):
+        for bn in (128, 64, 32):
+            if (
+                m % bm
+                # (a partial last N tile as in ``_small_grid_seed_configs``)
+                or (n % bn and not _persistent_n_edge_tile(state, bm=bm, bn=bn, bk=bk))
+                or not fragments[0].low <= bm <= fragments[0].high
+                or not fragments[1].low <= bn <= fragments[1].high
+            ):
+                continue
+            ctas = state.matmul_leading_work_multiplier * (m // bm) * -(-n // bn)
+            if ctas > state.device_sm_count:
+                continue
+            key = (ctas, bm * bn)
+            if best is None or key > best[0]:
+                best = (key, bm, bn)
+    return None if best is None else best[1:]
+
+
 def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """One-tile-per-CTA seeds for GEMMs whose 256x256 grid leaves SMs idle.
 
@@ -3750,9 +3848,12 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         or fragments is None
         or dtype is None
         or any(value is None or value <= 0 for value in extents)
-        or (state.aux_kernel_detected and state.exact_shape_aux_kernel_detected)
         or "persistent_interleaved" not in state.allowed_pid_types
     ):
+        return []
+    broadcast_width = surface.broadcast_edge_pair128_width(state)
+    matrix_aux = state.aux_kernel_detected and state.exact_shape_aux_kernel_detected
+    if matrix_aux and broadcast_width is None:
         return []
     m, n, k = cast("tuple[int, int, int]", extents)
     bm_fragment, bn_fragment, bk_fragment = fragments
@@ -3762,7 +3863,9 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         # The 256x256 two-CTA seeds already fill the machine.
         return []
     dtype_bytes = torch.empty((), dtype=dtype).element_size()
-    bk_choices = (64, 128) if dtype_bytes >= 2 else (128, 64)
+    bk_choices = TCGEN05_ONE_WAVE_BLOCK_KS
+    if dtype_bytes < 2:
+        bk_choices = bk_choices[::-1]
     bk = next(
         (
             value
@@ -3784,7 +3887,6 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if dtype_bytes != 2 or not bk_fragment.low <= 64 <= bk_fragment.high:
             return []
         bk = 64
-    k_blocks = -(-k // bk)
     rowvec_aux_only = (
         state.aux_kernel_detected and not state.exact_shape_aux_kernel_detected
     )
@@ -3797,8 +3899,10 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         cluster_n: int,
         cta_group: str = "auto",
         ab_load_warps: int = 1,
+        block_k: int = bk,
+        broadcast_rings: dict[int, list[Config]] | None = None,
     ) -> None:
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=block_k)
         assert block_sizes is not None
         seed_config: dict[str, Any] = {
             "block_sizes": block_sizes,
@@ -3820,20 +3924,33 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             seed_config[TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY] = ab_load_warps
         fit = (
             smem.pair_ab_stage_fit(
-                state, seed_config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+                state, seed_config, bm=bm, bn=bn, bk=block_k, cluster_m=cluster_m
             )
             if cta_group == "two"
             else smem.max_ab_stages_that_fit(
-                state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+                state, bm=bm, bn=bn, bk=block_k, cluster_m=cluster_m
             )
         )
-        stages = max(1, min(k_blocks, fit if fit > 0 else 2))
+        stages = max(1, min(-(-k // block_k), fit if fit > 0 else 2))
         seed_config["tcgen05_ab_stages"] = stages
+        if broadcast_rings is not None:
+            # For a partial N tile, post_acc_wait lets a row bias use
+            # cute.copy(..., pred=coord < n - offset) and a TMA store.
+            # pre_acc_wait reads a stride-(0, 1) view and branches to
+            # a predicated SIMT store on the edge.
+            if fit > 0:
+                seed_config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                    TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+                )
+                broadcast_rings.setdefault(stages * block_k, []).append(
+                    Config(**seed_config)
+                )
+            return
         if rowvec_aux_only and smem.rowvec_aux_stage_fits(
             state,
             bm=bm,
             bn=bn,
-            bk=bk,
+            bk=block_k,
             cluster_m=cluster_m,
             ab_stages=stages,
             c_stages=2,
@@ -3846,26 +3963,30 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     def in_range(fragment: BlockSizeFragment, value: int) -> bool:
         return fragment.low <= value <= fragment.high
 
-    one_cta: tuple[tuple[int, int], int, int] | None = None
-    for bm in (128, 64):
-        for bn in (128, 64, 32):
-            if (
-                k_tail
-                or m % bm
-                # (a partial last N tile as in ``_small_grid_seed_configs``)
-                or (n % bn and not _persistent_n_edge_tile(state, bm=bm, bn=bn, bk=bk))
-                or not in_range(bm_fragment, bm)
-                or not in_range(bn_fragment, bn)
+    if not k_tail and not matrix_aux and (tile := _one_wave_tile(state, bk)):
+        emit(*tile, 1, 1)
+    if broadcast_width is not None:
+        # Keep the most K in flight. Ties trade fewer TMA issues for
+        # finer pipeline steps (e.g. five 128-deep or ten 64-deep stages).
+        rings: dict[int, list[Config]] = {}
+        pair_m = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+        for block_k in bk_choices:
+            if k % block_k == 0 and facts.matmul_tile_admitted(
+                state, (pair_m, broadcast_width, block_k)
             ):
-                continue
-            ctas = batch * (m // bm) * -(-n // bn)
-            if ctas > sm_count:
-                continue
-            key = (ctas, bm * bn)
-            if one_cta is None or key > one_cta[0]:
-                one_cta = (key, bm, bn)
-    if one_cta is not None:
-        emit(one_cta[1], one_cta[2], 1, 1)
+                emit(
+                    pair_m,
+                    broadcast_width,
+                    2,
+                    1,
+                    cta_group="two",
+                    block_k=block_k,
+                    broadcast_rings=rings,
+                )
+        if rings:
+            seeds.extend(rings[max(rings)])
+        if matrix_aux:
+            return seeds
     constraints = state.cluster_m2_search_constraints
     if (
         constraints is not None
@@ -3876,11 +3997,19 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         )
         and repair.cluster_m2_bk_is_valid(bk, constraints)
         and (m % TCGEN05_TWO_CTA_BLOCK_M == 0 or state.output_edge_persistent_admitted)
-        and in_range(bm_fragment, TCGEN05_TWO_CTA_BLOCK_M)
+        # (129 to 255 rows have no 256-row tile)
+        and (
+            in_range(bm_fragment, TCGEN05_TWO_CTA_BLOCK_M) or constraints.one_wave_only
+        )
     ):
         two_cta: tuple[int, int] | None = None
         for bn in TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS:
-            if k_tail or n % bn or not in_range(bn_fragment, bn):
+            if (
+                k_tail
+                or n % bn
+                or not in_range(bm_fragment, TCGEN05_TWO_CTA_BLOCK_M)
+                or not in_range(bn_fragment, bn)
+            ):
                 continue
             ctas = batch * -(-m // TCGEN05_TWO_CTA_BLOCK_M) * (n // bn) * 2
             if ctas > sm_count:
@@ -3907,6 +4036,8 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 pair128 = (ctas, bn)
         if pair128 is not None and (two_cta is None or pair128[0] >= two_cta[0]):
             emit(128, pair128[1], 2, 1, cta_group="two")
+            if k % 128 == 0 and in_range(bk_fragment, 128):
+                emit(128, pair128[1], 2, 1, cta_group="two", block_k=128)
             if surface.shared_ring_producer_search_enabled(state):
                 # and its twin with two A/B-load warps sharing the ring
                 # (``cute_mma._build_shared_ring_producer``): the pair's
@@ -4289,14 +4420,27 @@ def cluster_m2_seed_bk_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
         # operand's 256x256x128 tile at the family's two stages is a 256 KiB
         # ring, which lowers to the SIMT fallback (tf32 3000x3000x1000), and
         # its 64-deep tile is one the family admits.
-        for bk in dict.fromkeys(
-            (
-                seed_block_k(state, TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K),
-                TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
-            )
-        ):
-            if fragment.low <= bk <= fragment.high and repair.cluster_m2_bk_is_valid(
-                bk, constraints
+        edge_choices = [
+            seed_block_k(state, TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K),
+            TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+        ]
+        if repair.edge_pair_output_reachable(state):
+            edge_choices.append(TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K)
+        for bk in dict.fromkeys(edge_choices):
+            if (
+                repair.cluster_m2_bk_is_valid(bk, constraints)
+                and repair._block_admits(state, 2, bk)
+                # The pair can exceed a one-CTA compiler search cap,
+                # but must still fit the kernel's registered output tiles.
+                and all(
+                    repair.registered_block_size(state, i, size) == size
+                    for i, size in zip(
+                        indices[:2],
+                        (TCGEN05_TWO_CTA_BLOCK_M, TCGEN05_TWO_CTA_BLOCK_N),
+                        strict=True,
+                    )
+                    if repair.registered_range_reachable(state, i)
+                )
             ):
                 return (bk,)
         return ()
@@ -4458,8 +4602,10 @@ def full_tile_direct_entry_seed_eligible(state: CuteTcgen05Config) -> bool:
     if state.matmul_has_non_tcgen05_operand or state.prologue_active:
         return False
     # The pair's two CTAs share each tile, where codegen refuses an atomic
-    # (``reject_atomics_beside_warp_roles``).
-    if state.kernel_has_atomics:
+    # (``reject_atomics_beside_warp_roles``). An exact-shape auxiliary
+    # input can add a scheduler and a C-input warp to the pair, but
+    # flat-role coordinates require both warp counts to stay zero.
+    if state.kernel_has_atomics or state.exact_shape_aux_kernel_detected:
         return False
     # The flat-role launch path hard-requires the TMA A/B pipeline and the
     # TMA store epilogue, which codegen disables when an operand's or the
@@ -4711,9 +4857,18 @@ def _plain_clc_seed_config(
     if fragments is None:
         return None
     bm_fragment, bn_fragment, bk_fragment = fragments
+    # A broadcast epilogue needs no C-input warp. Even on an edge with
+    # a 128-row one-CTA cap, the pair can still cover two such tiles.
     if not (
-        bm_fragment.low <= TCGEN05_TWO_CTA_BLOCK_M <= bm_fragment.high
-        and bn_fragment.low <= TCGEN05_TWO_CTA_BLOCK_N <= bn_fragment.high
+        bm_fragment.low <= TCGEN05_TWO_CTA_BLOCK_M
+        and bn_fragment.low <= TCGEN05_TWO_CTA_BLOCK_N
+        and (
+            (constraints.allow_edge_k_tail_family and repair.broadcast_edge_pair(state))
+            or (
+                bm_fragment.high >= TCGEN05_TWO_CTA_BLOCK_M
+                and bn_fragment.high >= TCGEN05_TWO_CTA_BLOCK_N
+            )
+        )
     ):
         return None
     choices = cluster_m2_seed_bk_choices(state)
@@ -4783,7 +4938,12 @@ def _fallback_cluster_seed_configs(
     on GB300), static-persistent 2x2 seeds also receive fallback-cluster twins
     (clearing the inert ``tcgen05_persistent_grid_cap``): over a handful of
     waves, the static schedule avoids CLC's larger cluster launch and scheduler
-    warp (122.69 / 146.53 us vs CLC's 123.68 / 147.01 us)."""
+    warp (122.69 / 146.53 us vs CLC's 123.68 / 147.01 us).
+
+    For a widened N tile, compare the deepest CLC ring the K loop can
+    fill with its next shallower neighbor. Keep the same warps and
+    accumulator fragments. Only the number of staged A/B tiles changes,
+    e.g. six to five 32 KiB stages in shared memory."""
     extents = state.matmul_compile_time_static_extents
     if (
         not surface.fallback_cluster_search_enabled(state)
@@ -4791,9 +4951,12 @@ def _fallback_cluster_seed_configs(
         or extents is None
     ):
         return []
-    m, n, _k = extents
+    m, n, k = extents
     slot_capacity = state.device_sm_count // 4
     twins: list[Config] = []
+    # The shallower ring must still double-buffer the input tiles.
+    deepest = 2
+    alternatives: list[Config] = []
     for seed in seeds:
         pm = (
             seed.config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
@@ -4811,7 +4974,7 @@ def _fallback_cluster_seed_configs(
         view = facts._matmul_config_view(state, config)
         if view is None or repair._fallback_cluster_refusal(state, config) is not None:
             continue
-        blocks, m_index, n_index, _k_index = view
+        blocks, m_index, n_index, k_index = view
         bm, bn = blocks[m_index], blocks[n_index]
         if not (
             type(bm) is int
@@ -4831,6 +4994,31 @@ def _fallback_cluster_seed_configs(
         ):
             continue
         twins.append(Config.from_dict(config))
+        factor = config.get(TCGEN05_TILE_FACTOR_CONFIG_KEY)
+        stages = config.get("tcgen05_ab_stages")
+        bk = blocks[k_index]
+        if (
+            is_clc
+            and state.tile_factor is not None
+            and state.tile_factor.axis == "n"
+            and type(factor) is int
+            and factor > 1
+            and type(stages) is int
+            and stages > deepest
+            and type(bk) is int
+            and k is not None
+            and k >= bk * stages
+        ):
+            deepest = stages
+            shallow = {**config, "tcgen05_ab_stages": stages - 1}
+            alternatives = [Config.from_dict(shallow)]
+            # Group as many tiles as the cluster takes along N. In
+            # (M, N) order they share B, in (N, M) order they share A.
+            # Skip grids with no other row or N cluster to interleave.
+            cn = cast("int", config["tcgen05_cluster_n"])
+            if m > bm and n_tiles > cn and len(state.config_spec.l2_groupings) == 1:
+                alternatives.append(Config.from_dict({**shallow, "l2_groupings": [cn]}))
+    twins.extend(alternatives)
     return twins
 
 
@@ -5985,14 +6173,15 @@ def odd_row_tall_seed_configs(state: CuteTcgen05Config) -> list[Config]:
 
 def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """One-CTA K-split cluster seeds (``tcgen05_split_k_cluster``) for a
-    plain 16-bit GEMM of few output tiles and a long K loop: the S CTAs of a
+    16-bit GEMM with few output tiles and a long K loop. The S CTAs of a
     ``(1, S, 1)`` cluster each run K / S of one tile and reduce-scatter their
     fp32 partials through DSMEM, so a GEMM whose tiles leave most SMs idle
     fills them without a second launch or an L2 round trip.
 
     Per one-CTA tile of whole tiles (64 or 128 rows; 64 or 128 columns, plus
     the widest narrow width in (32, 16, 8) dividing N when 64 does not;
-    64-deep K) whose T tiles fit in one resident wave at the widest split S in
+    each supported K depth that increases the staged K span) whose T
+    tiles fit in one resident wave at the widest split S in
     (16, 8, 4, 2) admitted by either the subtile-owned TMA store
     (``tcgen05_one_cta_cluster_split_k_subtile``) or the thread-owned direct
     store (``tcgen05_one_cta_cluster_split_k_thread_owned``), with K slices of
@@ -6001,21 +6190,16 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
     spills a cluster into a second wave.
     """
     extents = state.matmul_compile_time_static_extents
-    fragments = facts._matmul_block_fragments(state)
     pid = facts._preferred_persistent_pid_type(state)
     pipeline_facts = state.pipeline_smem_facts
     if (
         not state.search_enabled
         or state.device_sm_count <= 0
         or extents is None
-        or fragments is None
         or pid is None
         or pipeline_facts is None
         or any(not isinstance(value, int) or value <= 0 for value in extents)
         or pipeline_facts.input_dtype_bytes != 2
-        or (pipeline_facts.output_column_major and not state.swap_ab)
-        or pipeline_facts.has_auxiliary_loads
-        or state.aux_kernel_detected
         or not state.split_k_plain_body
         or state.matmul_has_leading_passthrough
         or state.matmul_leading_work_multiplier != 1
@@ -6027,17 +6211,18 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
     ):
         return []
     m, n, k = cast("tuple[int, int, int]", extents)
-    bk = 64
     capability = state.config_spec.target_device_capability
     candidate_bns: list[int] = [64, 128]
     if n % 64 != 0:
         narrow_bn = next((width for width in (32, 16, 8) if n % width == 0), None)
-        if narrow_bn is not None:
-            candidate_bns.insert(0, narrow_bn)
+        if narrow_bn is None:
+            return []
+        candidate_bns = [narrow_bn]
     seeds: list[Config] = []
-    for bm in (64, 128):
+    staged_k: dict[tuple[int, int], int] = {}
+    for bk, bm in product(ONE_CTA_ALIGNED_N_BLOCK_KS, ONE_CTA_ALIGNED_N_BLOCK_MS):
         for bn in candidate_bns:
-            if not _tile_in_fragments(fragments, (bm, bn, bk)) or m % bm or n % bn:
+            if m % bm or n % bn or not facts.matmul_tile_admitted(state, (bm, bn, bk)):
                 continue
             tiles = (m // bm) * (n // bn)
             if 2 * tiles > state.device_sm_count:
@@ -6109,6 +6294,14 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
                 stages -= 1
             if stages < 2:
                 continue
+            # The splits stage disjoint slices. Keep a wider K packet
+            # only if their rings together can hold more of the tile's
+            # K loop. For example, 64x16 stages 12 * 64 or 9 * 128
+            # elements per split, while 64x64 stages 12 * 64 or 6 * 128.
+            span = splits * stages * bk
+            if span <= staged_k.get((bm, bn), 0):
+                continue
+            staged_k[bm, bn] = span
             config.config["tcgen05_ab_stages"] = stages
             seeds.append(config)
     return seeds
@@ -6387,52 +6580,27 @@ def _dense_swap_ab_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     return seeds
 
 
-def _narrow_col_reduction_seeds(
-    state: CuteTcgen05Config, m: int, n: int
-) -> list[Config]:
-    """Try narrower TMA stores on tall, unbatched GEMMs with a column sum.
-
-    For BF16 8192x4608x1024 with one auxiliary matrix, a 192-wide tile
-    can store six groups of 32 columns with six A/B stages. The original
-    seed stores three groups of 64 and fits five stages. With exp and erf
-    on the auxiliary matrix before the accumulator wait, the new seed
-    ran in 98.60 us on GB300 vs 222.22 us for the original TMA seed.
-    Keep both in the search. Use the interleaved four-tile L2 grouping
-    only on a grid with at least eight row tiles and multiple column tiles.
-    """
-    pipeline = state.pipeline_smem_facts
-    block_m = TCGEN05_TWO_CTA_BLOCK_M
-    if m < 8 * block_m or pipeline is None or pipeline.epilogue_transcendental_ops < 2:
-        return []
-    found = []
-    for width in ALIGNED_N_CHOICES:
-        if width % 32 or n <= width or n % width:
-            continue
-        for values, plan in facts._dense_aligned_n_proved_plans(
-            state, width, block_m=block_m
-        ):
-            if (
-                values.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
-                != TCGEN05_AUX_LOAD_MODE_EPI_TMA
-            ):
-                continue
-            narrow = values | {
-                TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: 32,
-                TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT,
-                "pid_type": "persistent_interleaved",
-                "l2_groupings": [4],
-            }
-            deep = facts._dense_aligned_n_plan(state, narrow)
-            if deep is not None and deep.max_ab_stages > plan.max_ab_stages:
-                narrow["tcgen05_ab_stages"] = deep.max_ab_stages
-                found.append(Config.from_dict(narrow))
-    return found
+def _batched_matrix_edge(state: CuteTcgen05Config) -> bool:
+    extents = state.matmul_compile_time_static_extents
+    m = extents[0] if extents is not None else None
+    if not state.matmul_has_leading_passthrough or m is None:
+        return False
+    if state.has_reduction_sink:
+        # partial[z, y, x.id] needs a 128-row tile, even for the
+        # last 112 rows of a [2, 1008, 528] product.
+        return m % TCGEN05_ONE_CTA_MAX_BLOCK_M != 0
+    # out[z, y, x] can also use a pair or a full 64-row tile.
+    # At [4, 192, 224] with K=64 the flat 64-row tile took
+    # 2.59 us on GB300 vs 3.16 us with a partial 128-row tile.
+    return (
+        m % TCGEN05_ONE_CTA_MIN_BLOCK_M != 0
+        and state.cluster_m_search_choices == (1,)
+        and state.matmul_output_matches_extents
+    )
 
 
-def _col_reduction_seed_configs(
-    state: CuteTcgen05Config, *, search: bool = False
-) -> list[Config]:
-    """Deep-AB persistent tcgen05 seeds for kernels with column-reduction sinks.
+def _matrix_reduction_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Deep-AB persistent tcgen05 seeds for column sinks and ragged batched matrices.
 
     Column-reduction sinks lower on 128-row-per-CTA tiles with ``cluster_n=1``:
     ``cluster_m=1, bm=128`` or, for whole-pair full-tile shapes when two-CTA
@@ -6445,16 +6613,16 @@ def _col_reduction_seed_configs(
     dtype = state.matmul_input_dtype
     if (
         not state.search_enabled
-        or not state.has_col_reduction_sink
         or state.kernel_has_atomics
         or extents is None
         or fragments is None
         or dtype not in (torch.float16, torch.bfloat16)
         or any(value is None or value <= 0 for value in extents)
-        or "persistent_interleaved" not in state.allowed_pid_types
     ):
         return []
     m, n, k = cast("tuple[int, int, int]", extents)
+    if "persistent_interleaved" not in state.allowed_pid_types:
+        return _flat_column_sum_seed_configs(state, n, k)
     bm_fragment, bn_fragment, bk_fragment = fragments
     seeds: list[Config] = []
 
@@ -6474,6 +6642,32 @@ def _col_reduction_seed_configs(
         l2_group: int = 1,
         l2_swizzle: int = 1,
     ) -> None:
+        if (
+            cluster_m == 1
+            and state.matmul_has_leading_passthrough
+            and state.has_col_reduction_sink
+            and (k % bk or bk > bk_fragment.high)
+        ):
+            from ..tcgen05.search_plan import tcgen05_mma_k
+
+            assert dtype is not None
+            # Keep the output and staged auxiliary tiles when K needs
+            # a smaller whole number of MMA instructions per load.
+            packet = facts._warp_mma_largest_divisor(
+                k,
+                bk,
+                low=max(bk_fragment.low, tcgen05_mma_k(dtype)),
+                high=bk_fragment.high,
+            )
+            if packet is None or not facts.matmul_tile_admitted(
+                state, (bm, bn, packet)
+            ):
+                return
+            # A smaller native packet already seeds this depth. Do
+            # not repeat its K loop with the larger packet's stage cap.
+            if any(packet <= smaller < bk for smaller in ONE_CTA_ALIGNED_N_BLOCK_KS):
+                return
+            bk = packet
         if k < bk or k % bk or not (bk_fragment.low <= bk <= bk_fragment.high):
             return
         if cluster_n == 2 and (
@@ -6746,10 +6940,7 @@ def _col_reduction_seed_configs(
     if prefer_two_cta:
         _emit_family(2, TCGEN05_TWO_CTA_BLOCK_M, (256, 128))
         if state.dense_gemm_facts is not None:
-            aligned = dense_aligned_n_search_seed_configs(state)
-            if search and state.dense_gemm_facts.batch is None:
-                aligned.extend(_narrow_col_reduction_seeds(state, m, n))
-            for aligned_seed in aligned:
+            for aligned_seed in dense_aligned_n_search_seed_configs(state):
                 try:
                     state.config_spec.normalize(
                         dict(aligned_seed.config), _fix_invalid=False
@@ -6763,7 +6954,65 @@ def _col_reduction_seed_configs(
         _emit_family(1, TCGEN05_ONE_CTA_MAX_BLOCK_M, (128, 64))
         if allow_two_cta and n >= 128:
             _emit_family(2, TCGEN05_TWO_CTA_BLOCK_M, (256, 128))
-    return seeds
+    return seeds or _flat_column_sum_seed_configs(state, n, k)
+
+
+def _flat_column_sum_seed_configs(
+    state: CuteTcgen05Config, n: int, k: int
+) -> list[Config]:
+    """The one-tile CTAs of a batched column sum without a persistent seed.
+
+    A kernel that stores only its partial sums has a flat launch,
+        ws[tile_z.begin, tile_y.id, tile_x] = torch.sum(tmp3, -2)
+    and so does a batch whose tiles are partial in K, or in both M and K
+    (``cute_mma._ragged_batched_tcgen05_config``). The 128x16x16 default runs
+    [8, 1000, 1024] with K = 200 on scalar threads.
+    """
+    fragments = facts._matmul_block_fragments(state)
+    if not (
+        fragments is not None
+        and state.matmul_has_leading_passthrough
+        and state.has_col_reduction_sink
+        and state.flat_edge_tma
+        and "flat" in state.allowed_pid_types
+    ):
+        return []
+    bm = TCGEN05_ONE_CTA_MAX_BLOCK_M
+    # [8, 1000, 512] with K = 40 has blocks of at most 32 along K.
+    depths = (64, 128) if k >= 256 else (min(64, fragments[2].high),)
+    out: list[Config] = []
+    for bn in (128, 256, 64) if n >= 64 else (RAGGED_BATCHED_MIN_BLOCK_N,):
+        for bk in depths:
+            block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+            if (
+                block_sizes is None
+                or n <= bn // 2
+                or not facts.matmul_tile_admitted(state, (bm, bn, bk))
+            ):
+                continue
+            config: dict[str, Any] = {
+                "block_sizes": block_sizes,
+                "pid_type": "flat",
+                "tcgen05_cta_group": "auto",
+                "tcgen05_cluster_m": 1,
+                "tcgen05_cluster_n": 1,
+                "tcgen05_ab_stages": min(4, -(-k // bk)),
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+                "l2_groupings": [1],
+                TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
+                TCGEN05_BATCH_RASTER_CONFIG_KEY: TCGEN05_BATCH_RASTER_SLOWEST,
+                "tcgen05_persistence_model": "non_persistent",
+                "tcgen05_strategy": "role_local_monolithic",
+                "tcgen05_layout_strategy": "default",
+                **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+            }
+            try:
+                state.config_spec.normalize(dict(config), _fix_invalid=False)
+            except InvalidConfig:
+                continue
+            out.append(Config.from_dict(config))
+    return out
 
 
 def _batched_epi_tma_seed_configs(state: CuteTcgen05Config) -> list[Config]:
@@ -7374,7 +7623,11 @@ def prologue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 cand = dict(cfg)
                 if swz is not None:
                     cand["tcgen05_l2_swizzle_size"] = swz
+                # y = x @ (a + b); torch.cat([y, y + r], -2), torch.stack([y, y + r])
+                # stores four outputs. Their rings leave room for five stages of
+                # 256 x 128 x 64. Six were refused, and with them the CTA pair.
                 try:
+                    repair._fix_c_ring_search_config(state, cand)
                     state.config_spec.normalize(cand)
                     if cand.get("pid_type") == "flat":
                         continue
@@ -8407,6 +8660,27 @@ def _dual_b_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             if batched
             else ((128, 128, one_cta_bk), (128, 64, one_cta_bk))
         )
+    whole_k = not batched and k_size % one_cta_bk == 0
+    wave = _one_wave_tile(state, one_cta_bk) if whole_k else None
+    if wave is not None and (*wave, one_cta_bk) not in one_cta_tiles:
+        # Wider tiles leave SMs idle. For 256 x 768 outputs over K = 2048,
+        #     silu(x @ w0) * (x @ w1)
+        # took 11.9 us on the 24 CTAs of 128 x 64 and 8.1 on the 96 of 64 x 32.
+        # The 192 of 64 x 16 do not fit one wave: 9.9 us.
+        bm, bn = wave
+        ab = smem.max_ab_stages_that_fit(
+            state, bm=bm, bn=bn, bk=one_cta_bk, cluster_m=1
+        )
+        _add(
+            bm=bm,
+            bn=bn,
+            bk=one_cta_bk,
+            cluster_m=1,
+            cluster_n=1,
+            pid_type="persistent_interleaved",
+            ab_stages=min(ab, -(-k_size // one_cta_bk)),
+            l2_grouping=1,
+        )
     split_k_choices = surface.split_k_search_choices(state)
     split_k_m_limit = 128 if batched else 64
     split_k_values = (2, 4, 8) if batched else (2, 4)
@@ -8873,6 +9147,38 @@ def size_row_stats_seeds(
     return sized
 
 
+def _row_clc_grouping(state: CuteTcgen05Config, bm: int, bn: int) -> int | None:
+    """Reuse each B tile across as many resident A panels as the sweep allows."""
+    dense = state.dense_gemm_facts
+    row_partials = (
+        dense is not None
+        and dense.row_reduction_partials
+        and dense.input_dtype in (torch.float16, torch.bfloat16)
+    )
+    if not (state.staged_epilogue or row_partials):
+        return None
+
+    m, n, k = state.matmul_compile_time_static_extents or (None, None, None)
+    dtype = state.matmul_input_dtype
+    if not m or not n or not k or dtype is None:
+        return None
+    rows = cdiv(m, bm)
+    short = TCGEN05_TWO_CTA_SEED_L2_GROUPING
+    sweep = long_n_sweep_l2_grouping(cdiv(n, bn), short=short)
+    if min(sweep, rows) <= short:
+        return None
+
+    from ..autotune.heuristics.cute import resident_input_l2_budgets
+
+    per_input, _ = resident_input_l2_budgets(state.config_spec)
+    group = prev_power_of_2(per_input // (bm * k * dtype.itemsize), sweep)
+    if group <= short:
+        return None
+    # With all rows in one group, pid_m = pid % rows and pid_n = pid // rows
+    # already give the desired B reuse without a grouped PID decoder.
+    return 1 if group >= rows else group
+
+
 def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     if state.member_count > 1:
         # the other families' tiles are not a members loop's
@@ -8880,7 +9186,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     tf_seeds = _tile_factor_seed_configs(state) if state.tile_factor is not None else []
     staged_seeds = _staged_epilogue_seed_configs(state) if state.staged_epilogue else []
     if state.has_col_reduction_sink:
-        return [*tf_seeds, *_col_reduction_seed_configs(state, search=True)]
+        return [*tf_seeds, *_matrix_reduction_seed_configs(state)]
     if state.prologue_active:
         return [*prologue_seed_configs(state), *_simt_gemv_seed_configs(state)]
     if state.dual_b_count > 1:
@@ -8893,6 +9199,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     seeds: list[Config] = [
         *tf_seeds,
         *staged_seeds,
+        *(_matrix_reduction_seed_configs(state) if _batched_matrix_edge(state) else []),
         *_batched_aux_clc_seed_configs(state),
         *_batched_epi_tma_seed_configs(state),
     ]
@@ -8935,7 +9242,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         # edge seed's 852 TFLOP/s.
         edge_n2_seed_config: dict[str, Any] = dict(plain_edge_seed.config)
         edge_n2_seed_config["tcgen05_cluster_n"] = 2
-        # A cluster pairs N tiles: an odd static N tile count refuses it,
+        # The CLC scheduler needs an even count of N tiles,
         # and a single ragged edge with a K tail runs on one N cluster only.
         if repair._cluster_n2_n_tile_refusal(
             state, edge_n2_seed_config
@@ -8957,16 +9264,19 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if deep_view is not None:
             blocks, m_index, n_index, k_index = deep_view
             deep_block_sizes = list(blocks)
+            deep_bm = cast("int", blocks[m_index])
+            deep_bn = cast("int", blocks[n_index])
             deep_bk = seed_block_k(state, 64)
             deep_block_sizes[k_index] = deep_bk
             constraints = state.cluster_m2_search_constraints
             if (
                 constraints is not None
                 and repair.cluster_m2_bk_is_valid(deep_bk, constraints)
+                and repair._block_admits(state, 2, deep_bk)
                 and smem.ab_stages_three_fits(
                     state,
-                    bm=cast("int", deep_block_sizes[m_index]),
-                    bn=cast("int", deep_block_sizes[n_index]),
+                    bm=deep_bm,
+                    bn=deep_bn,
                     bk=deep_bk,
                     cluster_m=2,
                     ab_stages=6,
@@ -8977,20 +9287,27 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 deep_seed_config["tcgen05_c_stages"] = 2
                 deep_clc_seed = Config(**deep_seed_config)
                 seeds.append(deep_clc_seed)
-                dense = state.dense_gemm_facts
-                if (
-                    dense is not None
-                    and dense.row_reduction_partials
-                    and dense.shape[0]
-                    > TCGEN05_TWO_CTA_SEED_L2_GROUPING * TCGEN05_TWO_CTA_BLOCK_M
-                    and dense.input_dtype in (torch.float16, torch.bfloat16)
-                ):
-                    # Group more M tiles to reuse each B tile. On
-                    # GB300, bf16 8192x32768x4096 with a row maximum and
-                    # its fold takes 1287 us sustained at 16 vs 1360 at 4.
-                    # Keep 4 too: the wider grouping can lose at deep K.
+                # Try the same deep ring with A multicast under a static
+                # scheduler. For example, over an
+                # 11-column grid, schedule 12 tiles and store 11.
+                padded: dict[str, Any] = dict(deep_seed_config)
+                padded["tcgen05_cluster_n"] = 2
+                repair._set_aux_edge_monolithic_prefix(padded)
+                padded[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                    Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+                )
+                if repair.padded_n_cluster_supported(state, padded):
+                    seeds.append(Config(**padded))
+                grouping = _row_clc_grouping(state, deep_bm, deep_bn)
+                if grouping is not None:
                     seeds.append(
-                        Config.from_dict({**deep_seed_config, "l2_groupings": [16]})
+                        Config.from_dict(
+                            {
+                                **deep_seed_config,
+                                "l2_groupings": [grouping],
+                                CUTE_COMPILER_PIPELINE_KEY: "opt2",
+                            }
+                        )
                     )
     plain_cluster_n2_seed = _plain_cluster_n2_seed_config(state)
     if plain_cluster_n2_seed is not None:
@@ -9085,7 +9402,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
                 if clc_aux_tma_narrow_n_seed is not None:
                     seeds.append(clc_aux_tma_narrow_n_seed)
-    # Omit raw tcgen05_cluster_n=2 seeds whose static N-tile count is odd
+    # Omit raw tcgen05_cluster_n=2 seeds without a complete or padded pair
     # before fallback-cluster expansion; even-tile N-edge shapes keep their
     # seeds so ConfigGeneration normalization can lower them to cluster_n=1.
     # Place the compact full-tile CLC / 2x2 / M-pair / fallback-cluster seeds
@@ -9094,16 +9411,32 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     # truncates M-pair / CLC / fallback-cluster or deepest paired-pipeline
     # seeds on shapes with 100+ total compiler seeds.
 
-    def _filter_cn2(group: list[Config]) -> list[Config]:
+    # Check completed seeds: the wide auxiliary template can still give
+    # a legal narrow CLC tile when only the latter fits a registered N.
+    # If the planner has already moved the search outside a registered
+    # range, filtering that axis would discard every seed.
+    registered = [
+        i
+        for i, block in enumerate(state.config_spec.block_sizes)
+        if block.registered_bounds is not None
+        and repair.registered_range_reachable(state, i)
+    ]
+
+    def _filter_seeds(group: list[Config]) -> list[Config]:
         return [
             seed
             for seed in group
             if repair._cluster_n2_n_tile_refusal(state, seed.config) is None
+            and all(
+                repair.registered_block_size(state, i, seed.block_sizes[i])
+                == seed.block_sizes[i]
+                for i in registered
+            )
         ]
 
     ordered: list[Config] = []
     for group in (seeds, paired_pipeline_seeds, deferred_seeds):
-        filtered = _filter_cn2(group)
+        filtered = _filter_seeds(group)
         ordered.extend(filtered)
         ordered.extend(_fallback_cluster_seed_configs(state, filtered))
     seeds = ordered

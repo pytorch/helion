@@ -32,6 +32,7 @@ from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bind_split_k_gemm as _bind
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import sample_search_configs as _samples
 from helion._testing.cute_dense_tcgen05 import sm100_target as _sm100_target
@@ -150,7 +151,7 @@ def test_a_half_machine_of_256_row_pairs_keeps_the_edge_family_on_them() -> None
 
 
 def test_fp8_and_auxiliary_epilogues_keep_the_256_row_pair() -> None:
-    # The 128-row pair is validated for plain 16-bit GEMMs only. fp8 keeps
+    # A K tail keeps the 128-row pair for plain 16-bit GEMMs. fp8 keeps
     # the 256x256 pair count in the planner's work gate too (16 pairs at
     # 1000^3, under a quarter wave: no two-CTA search at all), while an
     # auxiliary epilogue is detected after planning, so the bf16 bias GEMM
@@ -169,6 +170,73 @@ def test_fp8_and_auxiliary_epilogues_keep_the_256_row_pair() -> None:
         assert aux.tcgen05.aux_kernel_detected
         assert not repair.plain_pair128_admitted(aux._cute_tcgen05_config)
         assert 2 in aux._cute_tcgen05_config.cluster_m_search_choices
+
+
+def test_broadcast_edge_keeps_the_deep_clc_pair() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(1000, 1000, 1000)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        gen = ConfigGeneration(bound.config_spec)
+        clc = [
+            cfg
+            for _, cfg in gen.seed_flat_config_pairs()
+            if cfg.get("tcgen05_persistence_model") == "clc_persistent"
+            and cfg["block_sizes"] == [256, 256, 64]
+            and cfg["tcgen05_ab_stages"] == 6
+        ]
+        assert clc
+        seed = clc[0]
+        assert seed["tcgen05_cluster_m"] == 2
+        assert seed["tcgen05_cluster_n"] == 1
+        assert seed["tcgen05_warp_spec_c_input_warps"] == 0
+        assert gen.unflatten(gen.flatten(seed)) == seed
+        code = bound.to_code(seed)
+        assert "CtaGroup.TWO" in code
+        assert "PipelineClcFetchAsync.create" in code
+        assert "make_tma_umma_pipeline(num_stages=6" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bounded_edge_bias_mm(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, limit: int, depth: int
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.size(1)
+    bm = hl.register_block_size(16, limit)
+    bn = hl.register_block_size(16, limit)
+    bk = hl.register_block_size(depth, depth)
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for i, j in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k, block_size=bk):
+            acc = torch.addmm(acc, a[i, r], b[r, j])
+        out[i, j] = (acc + bias[j]).to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("limit", "depth"),
+    [(32, 64), (64, 64), (128, 64), (128, 128), (256, 64), (256, 128)],
+)
+def test_broadcast_edge_respects_registered_tiles(limit: int, depth: int) -> None:
+    # A registered ceiling, unlike a compiler search cap, must hold
+    # even when a CTA pair would otherwise use 256 rows or 256 columns.
+    with gb300_target(), forbid_cuda_work():
+        a, b, _ = bf16_mm_args(1000, 1000, 1000)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = _bounded_edge_bias_mm._bind_isolated((a, b, bias, limit, depth))
+        spec = bound.config_spec
+        gen = ConfigGeneration(spec)
+        tiles = [spec.default_config().block_sizes]
+        tiles.extend(cfg.block_sizes for cfg in spec.compiler_seed_configs)
+        tiles.extend(cfg.block_sizes for _, cfg in gen.seed_flat_config_pairs())
+        tiles.extend(cfg["block_sizes"] for cfg in _samples(gen, 8))
+        assert all(m <= limit and n <= limit and k == depth for m, n, k in tiles)
+        if limit == 64:
+            assert "cute.gemm(" in bound.to_code(spec.default_config())
+        if limit == 256:
+            assert [256, 256, depth] in tiles
 
 
 def test_a_sampled_pair_on_a_wide_tile_is_reset_to_auto() -> None:
@@ -222,13 +290,13 @@ def test_one_wave_family_runs_128_row_pairs_at_its_deepest_ring() -> None:
             seed.config["block_sizes"][:3]
             for seed in seeds.autotune_seed_configs(tcgen05)
             if seed.get("tcgen05_warp_spec_ab_load_warps", 1) == 2
-        ] == [seed.config["block_sizes"][:3] for seed in pair_seeds]
+        ] == [[128, 128, 64]]
         assert [
             (seed.config["block_sizes"][:3], seed.config["tcgen05_ab_stages"])
             for seed in pair_seeds
-        ] == [([128, 128, 64], 13)]
+        ] == [([128, 128, 64], 13), ([128, 128, 128], 6)]
         gen = ConfigGeneration(spec)
-        (seed,) = pair_seeds
+        seed = pair_seeds[0]
         assert seed in spec.compiler_seed_configs
         _flat, normalized = gen.strict_config_pair(seed)
         assert normalized.config["block_sizes"][:3] == [128, 128, 64]
@@ -280,6 +348,247 @@ def test_one_wave_family_runs_128_row_pairs_at_its_deepest_ring() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("m", "n", "k", "width", "depths"),
+    (
+        (1000, 1024, 2048, 128, {64: 13}),
+        (1024, 1000, 640, 128, {64: 10, 128: 5}),
+        (512, 1000, 1280, 64, {64: 16, 128: 8}),
+        (512, 1000, 320, 64, {64: 5}),
+        (128, 1000, 640, 64, {64: 10, 128: 5}),
+    ),
+)
+def test_broadcast_edge_pair_survives_repair(m, n, k, width, depths) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(m, n, k)
+        bias = torch.empty(n, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        spec = bound.config_spec
+        gen = ConfigGeneration(spec)
+        pairs = [
+            seed
+            for _, seed in gen.seed_flat_config_pairs()
+            if seed.get("tcgen05_cta_group") == "two"
+        ]
+        assert {
+            seed["block_sizes"][2]: seed["tcgen05_ab_stages"] for seed in pairs
+        } == depths
+        default = spec.default_config()
+        assert default["block_sizes"] == [128, width, 64]
+        assert default["tcgen05_cluster_m"] == 2
+        for seed in pairs:
+            assert seed["block_sizes"][:2] == [128, width]
+            assert seed["tcgen05_aux_load_placement"] == "post_acc_wait"
+            repaired = gen.unflatten(gen.flatten(seed))
+            assert repaired["block_sizes"] == seed["block_sizes"]
+            assert repaired["tcgen05_cluster_m"] == 2
+            assert repaired["tcgen05_cta_group"] == "two"
+            assert repaired["pid_type"] != "flat"
+            assert repaired["tcgen05_ab_stages"] == seed["tcgen05_ab_stages"]
+            gen.strict_config_pair(repaired)
+
+
+def test_bias_counts_the_clipped_pair_for_persistent_search() -> None:
+    # 36 pairs of 256x64 fall below a quarter of 152 SMs. Clipping the
+    # store at row 529 admits 60 pairs of 128x64 with the same bias load.
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(529, 768, 2048)
+        bias = torch.empty(768, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        gen = ConfigGeneration(bound.config_spec)
+        seed = next(
+            seed
+            for _, seed in gen.seed_flat_config_pairs()
+            if seed["block_sizes"] == [128, 64, 64]
+            and seed.get("tcgen05_cta_group") == "two"
+        )
+        assert gen.unflatten(gen.flatten(seed)) == seed
+        gen.strict_config_pair(seed)
+        assert "CtaGroup.TWO" in bound.to_code(seed)
+        assert bound.config_spec.default_config()["tcgen05_cluster_m"] == 2
+
+        # Fewer rows than a quarter wave of pairs (3 * 12) run them too: only
+        # a pair clips the last 17 of 273 rows.
+        a, b, out = bf16_mm_args(273, 768, 2048)
+        small = bias_mm_into._bind_isolated((a, b, bias, out)).config_spec
+        assert surface.broadcast_edge_pair128_width(small.tcgen05) == 64
+        assert small.default_config()["tcgen05_cluster_m"] == 2
+
+
+def test_broadcast_edge_keeps_one_cta_with_explicit_pdl() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def pdl_bias_mm(
+        a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        hl.pdl_wait()
+        for i, j in hl.tile(out.shape):
+            acc = hl.zeros((i, j), dtype=torch.float32)
+            for k in hl.tile(a.size(1)):
+                acc = torch.addmm(acc, a[i, k], b[k, j])
+            out[i, j] = (acc + bias[j].float()).to(out.dtype)
+
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(1000, 1024, 2048)
+        bias = torch.empty(1024, dtype=a.dtype)
+        bound = pdl_bias_mm._bind_isolated((a, b, bias, out))
+        spec = bound.config_spec
+        assert spec.tcgen05.search_enabled and spec.has_explicit_pdl
+        bound.to_code(spec.default_config())
+        for _, seed in ConfigGeneration(spec).seed_flat_config_pairs():
+            assert seed.get("tcgen05_cluster_m", 1) == 1
+
+
+def test_broadcast_edge_pair_compares_resident_k() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(128, 1000, 640)
+        bias = torch.empty(1000, dtype=a.dtype)
+        state = bias_mm_into._bind_isolated((a, b, bias, out)).config_spec.tcgen05
+        pf = state.pipeline_smem_facts
+        assert pf is not None
+        # At 96 KiB, six 64-deep stages and three 128-deep stages cover
+        # the same K. At 80 KiB, five narrow stages cover more than two
+        # wide ones. A ring that cannot fit even one stage gets no seed.
+        for kib, depths in ((96, {64: 6, 128: 3}), (80, {64: 5}), (16, {})):
+            state.pipeline_smem_facts = pf._replace(capacity_bytes=kib * 1024)
+            assert {
+                cfg["block_sizes"][2]: cfg["tcgen05_ab_stages"]
+                for cfg in seeds._one_wave_seed_configs(state)
+                if cfg.get("tcgen05_cta_group") == "two"
+            } == depths
+
+
+def test_broadcast_edge_preserves_the_sampled_pair_tile() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(512, 1000, 1280)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        spec = bound.config_spec
+        gen = ConfigGeneration(spec)
+        for sampled, expected in (
+            ([256, 128, 128], [256, 128, 128]),
+            ([128, 256, 64], [128, 256, 64]),
+            ([64, 32, 32], [128, 64, 64]),
+            ([256, 128, 256], [256, 128, 256]),
+        ):
+            config = dict(spec.default_config().config)
+            config.update(block_sizes=sampled, tcgen05_ab_stages=2)
+            repair.fix_search_config(spec.tcgen05, config)
+            assert config["block_sizes"] == expected
+            repaired = gen.unflatten(gen.flatten(helion.Config(**config)))
+            assert repaired["block_sizes"] == expected
+            assert repaired["tcgen05_cta_group"] == "two"
+            gen.strict_config_pair(repaired)
+            if sampled[2] == 256:
+                assert "_BLOCK_SIZE_2 = 256" in bound.to_code(repaired)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _bounded_bias_mm(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.shape[1]
+    bm = hl.register_block_size(128, 256)
+    bn = hl.register_block_size(128, 256)
+    bk = hl.register_block_size(64, 128)
+    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    for rows, cols in hl.tile((m, n), block_size=(bm, bn)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k, block_size=bk):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (bias[cols].to(torch.float32) + acc).to(out.dtype)
+    return out
+
+
+def test_broadcast_edge_pair_respects_registered_n_and_k() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, _ = bf16_mm_args(512, 1000, 1280)
+        bound = _bounded_bias_mm._bind_isolated(
+            (a, b, torch.empty(1000, dtype=a.dtype))
+        )
+        spec = bound.config_spec
+        assert surface.broadcast_edge_pair128_width(spec.tcgen05) == 128
+        assert surface.paired_pipeline_search_enabled(spec.tcgen05)
+        gen = ConfigGeneration(spec)
+        for bk in (64, 128, 256):
+            config = dict(spec.default_config().config)
+            config.update(
+                block_sizes=[256, 128, bk],
+                tcgen05_cta_group="two",
+                tcgen05_cluster_m=2,
+                tcgen05_ab_stages=2,
+            )
+            repair.fix_search_config(spec.tcgen05, config)
+            assert config["block_sizes"] == [256, 128, min(bk, 128)]
+            assert config["tcgen05_cta_group"] == "two"
+            _, normalized = gen.strict_config_pair(helion.Config(**config))
+            if bk == 64:
+                assert "CtaGroup.TWO" in bound.to_code(normalized)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _registered_k_bias_mm(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, low: int
+) -> torch.Tensor:
+    m, k = a.shape
+    n = b.shape[1]
+    block_k = hl.register_block_size(low, 256)
+    out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (bias[cols].to(torch.float32) + acc).to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("k", "low", "width"), [(320, 64, 128), (320, 128, None), (1280, 128, 128)]
+)
+def test_broadcast_edge_pair_keeps_a_registered_k_minimum(
+    k: int, low: int, width: int | None
+) -> None:
+    # At K=320 normalizing a 64-deep step up to 128 would break the
+    # whole-K loop. At K=1280 that registered minimum is itself legal.
+    with gb300_target(), forbid_cuda_work():
+        a, b, _ = bf16_mm_args(1024, 1000, k)
+        bias = torch.empty(1000, dtype=a.dtype)
+        bound = _registered_k_bias_mm._bind_isolated((a, b, bias, low))
+        spec = bound.config_spec
+        assert surface.broadcast_edge_pair128_width(spec.tcgen05) == width
+        gen = ConfigGeneration(spec)
+        configs = [spec.default_config().config, *_samples(gen, 40)]
+        for config in configs:
+            k_tile = config["block_sizes"][0]
+            if config.get("tcgen05_cta_group") == "two":
+                assert k_tile >= low
+        gen.strict_config_pair(spec.default_config())
+        if width is not None and low == 128:
+            seed = next(
+                candidate
+                for _, candidate in gen.seed_flat_config_pairs()
+                if candidate.get("tcgen05_cta_group") == "two"
+            )
+            assert seed["block_sizes"][0] == low
+            assert "CtaGroup.TWO" in bound.to_code(seed)
+
+
+def test_broadcast_edge_pair_needs_one_wave_and_tma_operands() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # Two waves, a K tail and a byte stride TMA cannot represent.
+        for m, n, k in ((2000, 2048, 1024), (512, 1000, 1000), (512, 1004, 640)):
+            a, b, out = bf16_mm_args(m, n, k)
+            bias = torch.empty(n, dtype=a.dtype)
+            bound = bias_mm_into._bind_isolated((a, b, bias, out))
+            assert (
+                surface.broadcast_edge_pair128_width(bound.config_spec.tcgen05) is None
+            )
+        a, b, residual = bf16_mm_args(512, 1000, 1280)
+        matrix = rank_two_aux._bind_isolated((a, b, residual))
+        assert matrix.config_spec.tcgen05.non_broadcast_aux_kernel_detected
+        assert surface.broadcast_edge_pair128_width(matrix.config_spec.tcgen05) is None
+
+
 def test_one_wave_family_runs_the_64_wide_pair_on_a_half_empty_grid() -> None:
     # bf16 1500x384x384 (M and N ragged for the 256-row pair, whole K): 36
     # tiles of 256x64 sit under the quarter-wave gate (38 on GB300's 152
@@ -306,18 +615,18 @@ def test_one_wave_family_runs_the_64_wide_pair_on_a_half_empty_grid() -> None:
             seed.config["block_sizes"][:3]
             for seed in seeds.autotune_seed_configs(tcgen05)
             if seed.get("tcgen05_warp_spec_ab_load_warps", 1) == 2
-        ] == [seed.config["block_sizes"][:3] for seed in pair_seeds]
+        ] == [[128, 64, 64]]
         assert [
             (seed.config["block_sizes"][:3], seed.config["tcgen05_ab_stages"])
             for seed in pair_seeds
-        ] == [([128, 64, 64], 6)]
+        ] == [([128, 64, 64], 6), ([128, 64, 128], 3)]
         default = spec.default_config().config
         assert default["tcgen05_cta_group"] == "two"
         assert default["block_sizes"][:3] == [128, 64, 64]
         # A sampled pair keeps a width the family runs, and an N tile it
         # does not run takes the widest one.
         gen = ConfigGeneration(spec)
-        (seed,) = pair_seeds
+        seed = pair_seeds[0]
         normalized = gen.unflatten(gen.flatten(seed)).config
         assert normalized["block_sizes"][:3] == [128, 64, 64]
         sample = {**copy.deepcopy(seed.config), "block_sizes": [128, 32, 64]}
@@ -349,7 +658,7 @@ def test_a_one_tile_grid_keeps_its_ab_ring_within_the_k_loop() -> None:
         bound = plain_mm_into._bind_isolated(bf16_mm_args(1500, 384, 384))
         spec = bound.config_spec
         gen = ConfigGeneration(spec)
-        (seed,) = [
+        seed, _deep_k = [
             seed
             for seed in seeds.autotune_seed_configs(spec._cute_tcgen05_config)
             if seed.get("tcgen05_cta_group") == "two"
@@ -405,7 +714,7 @@ def test_reserved_sms_keep_the_ring_of_a_grid_that_loops() -> None:
         bound = kernel._bind_isolated(bf16_mm_args(1500, 384, 384))
         spec = bound.config_spec
         gen = ConfigGeneration(spec)
-        (seed,) = [
+        seed, _deep_k = [
             seed
             for seed in seeds.autotune_seed_configs(spec._cute_tcgen05_config)
             if seed.get("tcgen05_cta_group") == "two"
@@ -575,8 +884,8 @@ def test_edge_family_runs_the_64_wide_pair_over_a_k_tail_on_a_half_empty_grid() 
         for config in _samples(gen, 200):
             if config.get("tcgen05_cluster_m", 1) == 2:
                 assert config["block_sizes"][:2] == [128, 64]
-        # An auxiliary epilogue (Inductor's addmm bias row) runs no 128-row
-        # pair: it stays under the gate, on one-CTA tiles.
+        # A bias row over a K tail runs no 128-row pair, so the search
+        # stays under the gate, on one-CTA tiles.
         a, b, out = bf16_mm_args(128, 4096, 1000, rhs_k_major=False)
         bias = torch.randn(4096, dtype=torch.bfloat16)
         biased = bias_mm_into._bind_isolated((a, b, bias, out))
@@ -917,8 +1226,8 @@ def test_the_narrow_pair_stays_off_other_shapes(m: int, n: int, k: int) -> None:
 
 
 def test_an_auxiliary_epilogue_keeps_the_narrow_pair_off() -> None:
-    # The 128-row pair is validated for plain 16-bit GEMMs only: the bias
-    # GEMM meets every other condition of the family.
+    # This multi-wave family requires a plain epilogue. The broadcast
+    # pairs below the one-wave limit do not apply here.
     with _sm100_target():
         a, b, out = bf16_mm_args(39200, 176, 192)
         bias = torch.empty(176, dtype=torch.bfloat16)
@@ -929,6 +1238,41 @@ def test_an_auxiliary_epilogue_keeps_the_narrow_pair_off() -> None:
         assert tcgen05.cluster_m2_search_constraints is not None
         assert "persistent_interleaved" in tcgen05.allowed_pid_types
         assert repair.narrow_n_stream_pair128_width(tcgen05) is None
+
+
+def test_double_edge_uses_searchable_one_cta_heights() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # A small grid can still use 64 rows. A full grid starts at
+        # 128, so it needs the pair to cover the last 64 rows.
+        for m, has_pair in ((320, False), (3008, True), (16320, True)):
+            args = bf16_mm_args(m, 1000, 2048, rhs_k_major=False)
+            spec = plain_mm_into._bind_isolated(args).config_spec
+            assert (
+                any(cfg.block_sizes[0] == 256 for cfg in spec.compiler_seed_configs)
+                == has_pair
+            )
+
+
+def test_double_edge_under_device_if_keeps_a_flat_default() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, _ = bf16_mm_args(3008, 1000, 2048)
+        limit = torch.empty((1,), dtype=torch.int32)
+        bound = _device_if_mm._bind_isolated((a, b, limit))
+        spec = bound.config_spec
+        assert spec._cute_tcgen05_config.allowed_pid_types == ("flat",)
+        bound.to_code(spec.default_config())
+
+
+def test_double_edge_without_a_pair_restores_flat_tiles() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # The grid fills the device but the narrow N excludes the pair.
+        args = bf16_mm_args(16320, 200, 2112)
+        state = plain_mm_into._bind_isolated(args).config_spec._cute_tcgen05_config
+        assert state.cluster_m2_search_constraints is None
+        assert state.allowed_pid_types == ("flat",)
+        fragments = facts._matmul_block_fragments(state)
+        assert fragments is not None
+        assert fragments[0].high == fragments[2].high == 128
 
 
 def test_double_edges_whole_in_64_deep_k_default_to_the_pairs() -> None:
@@ -951,3 +1295,96 @@ def test_double_edges_whole_in_64_deep_k_default_to_the_pairs() -> None:
             config = bound.config_spec.default_config().config
             assert config["block_sizes"] == block_sizes, (m, n)
             assert config.get("tcgen05_tile_n", 0) == tile_n, (m, n)
+
+
+def test_padded_n_cluster_masks_the_store_after_l2_grouping() -> None:
+    # 6 x 11 output tiles. Group 4 moves scheduler column 7 to logical
+    # column 11 on some rows, so only the decoded N is a valid store test.
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(1408, 2648, 1000)
+        bias = torch.empty(2648, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        gen = ConfigGeneration(bound.config_spec)
+        config = next(
+            cfg
+            for _, cfg in gen.seed_flat_config_pairs()
+            if cfg.get("tcgen05_cluster_n") == 2
+        )
+        assert gen.unflatten(gen.flatten(config)) == config
+        code = bound.to_code(config)
+    assert " * 2, 12, 1), (2, 2, 1))" in code
+    checks = [line for line in code.splitlines() if "_full_tile = " in line]
+    assert len(checks) == 7  # Six initial AB stages and the next issue.
+    assert all("tile_offset_1 < cutlass.Int32(3072)" in line for line in checks)
+    assert "pred=tcgen05_aux_rowvec" in code
+    lines = code.splitlines()
+    copy = next(
+        i
+        for i, line in enumerate(lines)
+        if line.lstrip().startswith("cute.copy(tcgen05_tma_store_atom,")
+    )
+    guard = lines[copy - 1]
+    assert guard.strip() == "if tile_offset_1 < cutlass.Int32(2648):"
+    indent = guard[: guard.index("if ")]
+    assert lines[copy].startswith(indent + "    cute.copy(")
+    assert lines[copy + 1] == indent + "tcgen05_c_pipeline.producer_commit()"
+
+
+# The last pair holds 11, 22 or 6 of its 128 rows, under one, two or three full
+# ones. The number of rows picks the tile, and the tensors that the epilogue loads
+# pick the stages of its pipelines, so each value of either axis runs once.
+@pytest.mark.parametrize(
+    ("m", "epilogue"), [(139, "plain"), (278, "bias"), (390, "residual")]
+)
+def test_rows_that_no_one_cta_tile_divides_run_pairs(m: int, epilogue: str) -> None:
+    # 278 x 768 is 36 pairs of 128 x 64, under a quarter of 152 SMs, so its
+    # search had flat tiles only and its default was [128, 16, 16]. The TMA
+    # store of a pair clips the last 22 rows.
+    a, b, out = bf16_mm_args(m, 768, 3072)
+    args, kernel = (a, b, out), plain_mm_into
+    if epilogue == "bias":
+        args, kernel = (a, b, torch.empty(768, dtype=a.dtype), out), bias_mm_into
+    elif epilogue == "residual":
+        args, kernel = (a, b, torch.empty_like(out)), rank_two_aux
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        spec = bound.config_spec
+        default = spec.default_config()
+        assert default["block_sizes"] == [128, 64, 64]
+        assert default["tcgen05_cta_group"] == "two"
+        assert "tcgen05_tma_store_atom" in bound.to_code(default)
+        searched = [c for _, c in ConfigGeneration(spec).seed_flat_config_pairs()]
+        pairs = [
+            c["block_sizes"] for c in searched if c.get("tcgen05_cta_group") == "two"
+        ]
+        assert [128, 64, 64] in pairs and [128, 64, 128] in pairs
+
+
+def test_whole_rows_and_rows_of_one_pair_keep_their_tiles() -> None:
+    with gb300_target(), forbid_cuda_work():
+        # Tiles of 64 or 128 rows cover 256 and 192. One row of pairs would
+        # hold 127, which the flat tiles run as fast.
+        for m in (256, 192, 127):
+            spec = plain_mm_into._bind_isolated(bf16_mm_args(m, 768, 768)).config_spec
+            assert spec._cute_tcgen05_config.cluster_m2_search_constraints is None
+        # The rows of a batch are ragged as well.
+        for m, choices in ((256, (1,)), (300, (1, 2))):
+            a = torch.empty((2, m, 128), dtype=torch.bfloat16)
+            b = torch.empty((2, 128, 256), dtype=torch.bfloat16)
+            out = torch.empty((2, m, 256), dtype=torch.bfloat16)
+            spec = plain_bmm_into._bind_isolated((a, b, out)).config_spec
+            assert spec.tcgen05.cluster_m_search_choices == choices
+
+
+def test_a_ragged_m_without_128_row_pairs_defaults_to_256_rows() -> None:
+    # 530 x 1024 has only [256, 64, 64] pairs among its seeds: 48 of them
+    # against 40 of 128 x 128. The default was the flat [128, 16, 16] tile.
+    with gb300_target(), forbid_cuda_work():
+        for m, n, tile in ((530, 1024, 64), (1000, 2048, 128), (3001, 320, 64)):
+            bound = plain_mm_into._bind_isolated(bf16_mm_args(m, n, 1536))
+            default = bound.config_spec.default_config()
+            assert default["block_sizes"] == [256, tile, 64]
+            assert "CtaGroup.TWO" in bound.to_code(default)
+        # Whole rows keep the default they had.
+        spec = plain_mm_into._bind_isolated(bf16_mm_args(512, 2048, 1536)).config_spec
+        assert spec.default_config()["block_sizes"] == [128, 128, 64]

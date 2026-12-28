@@ -476,6 +476,7 @@ def _drop_unproved_n_edge_cluster_n(
         and n % bn != 0
         and k % bk == 0
         and not n_edge_cluster_schedule_config_supported(state, config)
+        and not padded_n_cluster_supported(state, config)
     ):
         config["tcgen05_cluster_n"] = 1
 
@@ -486,9 +487,10 @@ def single_edge_k_tail_cluster_n2(
     """Whether ``config`` runs a persistent CTA pair (``tcgen05_cluster_m=2``)
     on two N clusters over exactly one ragged output edge with a K tail.
 
-    ``cute_mma`` runs a single edge's partial last K tile on one N cluster
-    only (``tcgen05_single_edge_k_tail``); on two, the pair has no
-    role-local TMA producer and the host guard refuses every launch (bf16
+    Outside the padded cluster path, ``cute_mma`` runs a single edge's
+    partial last K tile on one N cluster only
+    (``tcgen05_single_edge_k_tail``). On two, the pair has no role-local
+    TMA producer and the host guard refuses every launch (bf16
     320x2048x1000 on the 256x256x64 pair). Whole tiles and a double edge
     take their K tail on two N clusters as well. Grouped worklists and the
     dense aligned-N plan own their geometry and are not judged here.
@@ -514,7 +516,14 @@ def single_edge_k_tail_cluster_n2(
         cast("tuple[int, int, int]", extents),
         cast("tuple[int, int, int]", tile),
     )
-    return k > 0 and k % bk != 0 and (m % bm != 0) != (n % bn != 0)
+    # An incomplete N cluster takes the double-edge producer even
+    # when one or both matrix dimensions are whole tiles.
+    return (
+        k > 0
+        and k % bk != 0
+        and (m % bm != 0) != (n % bn != 0)
+        and not padded_n_cluster_supported(state, dict(config))
+    )
 
 
 def _drop_single_edge_k_tail_cluster_n(
@@ -1938,7 +1947,22 @@ def _normalize_warp_mma_family(
     # raises a value below ``min_size`` silently, so a pinned
     # ``block_sizes=[16, 16, 32]`` on a tcgen05 kernel keeps running the
     # 64-row tile it always ran).
-    if view is None or not (state.warp_mma_admitted or state.simt_gemv_admitted):
+    if _stages_operands_for_warp_mma(state, config):
+        return
+    if state.k_lane_search:
+        # Only the K-threaded dot may use its own floors. An authored
+        # [16, 4, 32] without K threads still means [64, 8, 32].
+        assert state.matmul_block_ids is not None
+        threads = state.config_spec.num_threads.config_get(
+            flattened_entries(config.get("num_threads")), state.matmul_block_ids[2], 0
+        )
+        if type(threads) is int and threads > 1:
+            return
+    if view is None or not (
+        state.warp_mma_admitted
+        or state.simt_gemv_admitted
+        or state.collective_warp_search
+    ):
         return
     block_sizes, m_index, n_index, _k_index = view
     m_floor = (
@@ -2018,10 +2042,101 @@ def _pair_cluster_n2_is_valid(state: CuteTcgen05Config, bm: object, bn: object) 
     CtaGroup.TWO pair tile with whole N-tile pairs of an unbatched GEMM,
     the geometry the 2x2 cluster was measured on (nvjet's); the config
     layer admits the cluster more widely (``_paired_pipeline_parameters``:
-    every row-major-output pair, batched GEMMs on the plain raster), and
-    refuses an odd N tile count on its own (``_cluster_n2_n_tile_refusal``).
+    every row-major-output pair, batched GEMMs on the plain raster).
+    The static edge path can also supply a missing last N tile
+    (``padded_n_cluster_supported``).
     """
     return bm == TCGEN05_TWO_CTA_BLOCK_M and _one_wave_cluster_n2_is_valid(state, bn)
+
+
+def padded_n_cluster_supported(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """A static role-local cluster can issue an empty second TMA box.
+
+    The double-edge pipeline predicates broadcast reads and clips D. For
+    1408 x 2648 at 256 x 256 the 6 x 11 grid becomes 6 x 12, so both
+    peers multicast A and the last B box contributes zeros.
+    """
+    extents = state.matmul_compile_time_static_extents
+    if (
+        extents is None
+        or config.get("tcgen05_cluster_m") != 2
+        or config.get("tcgen05_cluster_n") != 2
+        or config.get(TILE_N_KEY, 0) != 0
+        or config.get("pid_type")
+        not in ("persistent_interleaved", "persistent_blocked")
+        or config.get(SWAP_AB_KEY)
+        or config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is not None
+        or tcgen05_cluster_split_k(config) != 1
+        or state.matmul_has_leading_passthrough
+        or state.member_count != 1
+        or state.dual_b_count != 1
+        or state.non_broadcast_aux_kernel_detected
+        or state.matmul_input_dtype not in (torch.bfloat16, torch.float16)
+        or not state.split_k_plain_body
+        or state.a_side_k_reduction
+        or not state.matmul_operands_tma_provable
+        or config.get("tcgen05_cp_async_a")
+        or not state.matmul_output_matches_extents
+        or state.prologue_active
+        or state.swap_ab
+        or state.staged_epilogue
+    ):
+        return False
+    # A static scheduler publishes complete pairs. A partial cluster
+    # can also run on a split interior/fringe schedule: the full tile
+    # test classifies both peers as fringe, including a wholly empty one.
+    strategy = config.get(
+        TCGEN05_STRATEGY_CONFIG_KEY, Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+    )
+    if strategy not in (
+        Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value,
+        Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value,
+    ):
+        return False
+    for key, expected in (
+        (
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY,
+            Tcgen05PersistenceModel.STATIC_PERSISTENT.value,
+        ),
+        (TCGEN05_WARP_SPEC_STORE_WARPS_KEY, 0),
+        (TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, TCGEN05_AUX_LOAD_MODE_SIMT),
+        (
+            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
+            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+        ),
+        (TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL),
+        (TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1),
+        (TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL),
+        (TCGEN05_SPLIT_K_CONFIG_KEY, 1),
+        (TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY, 1),
+        (TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY, False),
+    ):
+        if config.get(key, expected) != expected:
+            return False
+    view = facts._matmul_config_view(state, config)
+    if view is None:
+        return False
+    blocks, mi, ni, ki = view
+    tile = (blocks[mi], blocks[ni], blocks[ki])
+    if not all(type(v) is int and v > 0 for v in (*extents, *tile)):
+        return False
+    m, n, k = cast("tuple[int, int, int]", extents)
+    bm, bn, bk = cast("tuple[int, int, int]", tile)
+    # Require a complete pair to share A. With just one N tile the
+    # fringe store can also give its identity-layout N mode stride
+    # zero, mapping the empty peer's column back to column zero.
+    padded = -(-n // bn) + 1
+    return (
+        bm == TCGEN05_TWO_CTA_BLOCK_M
+        and bn <= TCGEN05_TWO_CTA_BLOCK_N
+        and k >= bk
+        and n > bn
+        and padded % 2 == 0
+        and padded * bn < 2**31
+        and -(-m // bm) * 2 * padded < 2**31
+    )
 
 
 def _cluster_n2_n_tile_refusal(
@@ -2029,9 +2144,9 @@ def _cluster_n2_n_tile_refusal(
 ) -> str | None:
     """Why ``tcgen05_cluster_n=2`` cannot pair this GEMM's N tiles.
 
-    Every 2x2 cluster family walks whole clusters of two N tiles
-    (``cute_mma`` refuses an odd ``cdiv(N, block_n)`` at render, after
-    the search has spent a compile on the sample).  Judged on the static
+    The persistent scheduler hands both peers work even on the last
+    cluster. Only a clipped, static pair can supply the missing peer on
+    an odd grid. Judge this before compiling the sample, on the static
     N extent of the single matmul the config tiles; families that own
     their own geometry (grouped worklists, the dense aligned-N plan,
     materialized chains, dynamic shapes) are not judged here.
@@ -2054,7 +2169,7 @@ def _cluster_n2_n_tile_refusal(
     if not isinstance(n, int) or type(bn) is not int or bn <= 0:
         return None
     tiles = -(-n // bn)
-    if tiles % 2 == 0:
+    if tiles % 2 == 0 or padded_n_cluster_supported(state, config):
         return None
     return (
         f"tcgen05_cluster_n=2 pairs N tiles, but cdiv({n}, {bn}) = {tiles} "
@@ -2615,6 +2730,38 @@ def _block_index_admits(state: CuteTcgen05Config, index: int, size: int) -> bool
     return spec.min_size <= size and fragment.low <= size <= fragment.high
 
 
+def registered_range_reachable(state: CuteTcgen05Config, index: int) -> bool:
+    """A planner floor can already exceed a kernel's registered ceiling."""
+    block = state.config_spec.block_sizes[index]
+    bounds = block.registered_bounds
+    return bounds is None or (
+        block.min_size <= bounds[1] and block.max_size >= bounds[0]
+    )
+
+
+def edge_pair_output_reachable(state: CuteTcgen05Config) -> bool:
+    """Keep the existing candidates on a disjoint range without adding new ones."""
+    indices = facts._matmul_block_indices(state)
+    return indices is not None and all(
+        registered_range_reachable(state, i) for i in indices[:2]
+    )
+
+
+def broadcast_edge_pair(state: CuteTcgen05Config) -> bool:
+    """Extend the plain pair to a broadcast only on reachable output ranges."""
+    return (
+        state.aux_kernel_detected
+        and not state.non_broadcast_aux_kernel_detected
+        and edge_pair_output_reachable(state)
+    )
+
+
+def registered_block_size(state: CuteTcgen05Config, index: int, size: int) -> int:
+    """Project a tile onto the kernel's bounds, ignoring compiler search caps."""
+    bounds = state.config_spec.block_sizes[index].registered_bounds
+    return size if bounds is None else max(bounds[0], min(size, bounds[1]))
+
+
 def _k_tile_outside_kernel_bounds(state: CuteTcgen05Config, block_k: int) -> bool:
     """Whether a CTA-pair repair's ``block_k`` lies outside the kernel's K
     bounds: a plain kernel's K block-size range, or the range a user
@@ -2626,8 +2773,7 @@ def _k_tile_outside_kernel_bounds(state: CuteTcgen05Config, block_k: int) -> boo
     indices = facts._matmul_block_indices(state)
     if indices is None:
         return False
-    bounds = state.config_spec.block_sizes[indices[2]].registered_bounds
-    return bounds is not None and not bounds[0] <= block_k <= bounds[1]
+    return registered_block_size(state, indices[2], block_k) != block_k
 
 
 def _pair128_block_ks(
@@ -3408,16 +3554,20 @@ def _cluster_split_k_refusal(
     if not state.split_k_plain_body or state.matmul_has_leading_passthrough:
         # A tile body with another side effect would run it on both pairs.
         return reason + "a plain unbatched GEMM whose only effect is the tile store"
-    if (
-        state.aux_kernel_detected
-        or config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) != 1
-    ):
-        # The exchange sums the partials ahead of an epilogue over the
-        # accumulator alone (``store_epilogue``'s split-K exchange loop).
-        return reason + (
-            "an epilogue over the accumulator alone (no auxiliary tensor) "
-            "storing one subtile per round"
-        )
+    if config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) != 1:
+        return reason + "one epilogue subtile per round"
+    if state.aux_kernel_detected:
+        if not is_one_cta:
+            return reason + "an epilogue over the accumulator alone on a two-CTA tile"
+        # Only the owner adds bias[j] in out[i, j] = acc[i, j] + bias[j].
+        # A full-tile auxiliary pipeline or a pre-wait load would need a
+        # different schedule from the owner's post-exchange loads.
+        if (
+            aux_load_mode_knob(config) != TCGEN05_AUX_LOAD_MODE_SIMT
+            or config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+            == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        ):
+            return reason + "direct auxiliary loads after the partials are summed"
     if view is None or extents is None:
         return reason + "compile-time static extents"
     blocks, m_index, n_index, k_index = view
@@ -3874,11 +4024,49 @@ def _fix_cluster_m2_search_config(
     ) == "two" and surface.paired_pipeline_search_enabled(state):
         # This family uses the sampled MMA geometry rather than the
         # historical automatic 256x256 cluster projection.
-        block_sizes[m_index] = 256 if block_sizes[m_index] == 256 else 128
-        if block_sizes[n_index] not in (64, 128, 256):
-            block_sizes[n_index] = 128
-        if block_sizes[k_index] not in (64, 128, 256):
-            block_sizes[k_index] = 64
+        if surface.broadcast_edge_pair128_width(state) is not None:
+            # The TMA store clips M and N independently. For example, a
+            # 256x128 pair and a 128x64 pair can both store an N tail.
+            # Only the K loop must issue whole operand tiles.
+            extents = state.matmul_compile_time_static_extents
+            assert extents is not None and extents[2] is not None
+            k = extents[2]
+
+            def nearest(index: int, domain: tuple[int, ...]) -> int:
+                sampled = cast("int", block_sizes[index])
+
+                def admitted(size: int) -> bool:
+                    if index == k_index:
+                        # A 256-deep TMA box can run five times at K=1280
+                        # even when the ordinary sampler stops at 128.
+                        return k % size == 0 and not _k_tile_outside_kernel_bounds(
+                            state, size
+                        )
+                    return _block_index_admits(state, index, size)
+
+                return min(
+                    (size for size in domain if admitted(size)),
+                    key=lambda size: abs(size - sampled),
+                )
+
+            block_sizes[m_index] = nearest(
+                m_index, (TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK, TCGEN05_TWO_CTA_BLOCK_M)
+            )
+            block_sizes[n_index] = nearest(n_index, TCGEN05_TWO_CTA_PAIR_BLOCK_NS)
+            block_sizes[k_index] = nearest(
+                k_index,
+                (
+                    TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+                    TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+                    TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_BLOCK_K,
+                ),
+            )
+        else:
+            block_sizes[m_index] = 256 if block_sizes[m_index] == 256 else 128
+            if block_sizes[n_index] not in (64, 128, 256):
+                block_sizes[n_index] = 128
+            if block_sizes[k_index] not in (64, 128, 256):
+                block_sizes[k_index] = 64
         whole_n = batched_pair128_whole_n_tile(state)
         if whole_n is not None and block_sizes[m_index] == 128:
             # A batched matrix's N runs on one pair tile, over k-blocks of
@@ -3898,9 +4086,8 @@ def _fix_cluster_m2_search_config(
                 config["tcgen05_ab_stages"] = ab_stages * sampled_k // block_k
             block_sizes[k_index] = block_k
         # A sampled 2x2 multicast cluster stays where the projected pair
-        # tile pairs whole N tiles (the config layer refuses an odd count;
-        # a batched sample is projected by
-        # ``_fix_batched_cluster_n2_search_config``).
+        # tile pairs whole N tiles in this one-wave family. Batched samples
+        # use ``_fix_batched_cluster_n2_search_config``.
         if (
             config.get("tcgen05_cluster_n", 1) == 2
             and not state.matmul_has_leading_passthrough
@@ -3971,14 +4158,14 @@ def _fix_cluster_m2_search_config(
     edge_k_tail_family = constraints.allow_edge_k_tail_family
     is_narrow_clc_aux_tma = _is_clc_aux_tma_narrow_n_request(state, config)
     if edge_k_tail_family:
-        # Plain (no-aux) kernels may keep a sampled deep-AB bk (the
-        # bk=64/ab=5 family, see _plain_edge_deep_ab_stages); aux kernels
-        # stay projected onto their validated bk=128/256 regimes.
+        # A broadcast reads a vector in the epilogue. Only a full tile
+        # needs the separate producer's validated K geometry.
         sampled_bk = block_sizes[k_index]
         if not (
-            not state.aux_kernel_detected
+            (not state.aux_kernel_detected or broadcast_edge_pair(state))
             and isinstance(sampled_bk, int)
             and not isinstance(sampled_bk, bool)
+            and _block_admits(state, 2, sampled_bk)
             and cluster_m2_bk_is_valid(sampled_bk, constraints)
         ):
             fallback_bk = (
@@ -4164,6 +4351,19 @@ def _fix_cluster_m2_search_config(
             block_sizes[n_index] = member_cap
     else:
         block_sizes[n_index] = _two_cta_block_n_cap(state)
+    if edge_k_tail_family:
+        # The wide and narrow pairs have different N tiles. Judge the
+        # actual projection, keeping one CTA if the pair is out of range.
+        for index in (m_index, n_index):
+            if not registered_range_reachable(state, index):
+                continue
+            size = cast("int", block_sizes[index])
+            allowed = registered_block_size(state, index, size)
+            if allowed != size:
+                block_sizes[index] = allowed
+                config["tcgen05_cluster_m"] = 1
+        if config["tcgen05_cluster_m"] == 1:
+            return
     _fix_batched_cluster_n2_search_config(state, config, block_sizes[n_index])
     # The edge family's pins below are the 256-row pair's. An M-paired
     # tile keeps its sampled rings, tile order (``l2_groupings``, L2
@@ -4175,7 +4375,7 @@ def _fix_cluster_m2_search_config(
     # 48 KiB stages.
     if edge_k_tail_family and not m_paired:
         if (
-            not state.aux_kernel_detected
+            (not state.aux_kernel_detected or broadcast_edge_pair(state))
             and not is_narrow_clc_aux_tma
             and bk == TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
         ):
@@ -4193,7 +4393,7 @@ def _fix_cluster_m2_search_config(
                 if ext_e is not None and type(ext_e[2]) is int and ext_e[2] > 0
                 else 6
             )
-            if not (
+            if not state.aux_kernel_detected and not (
                 surface._tma_shifted_prologue(state)
                 and _is_explicit_epi_tile_128x32(config)
                 and config.get("tcgen05_c_stages", 2) == 2
@@ -5526,6 +5726,23 @@ def _allowed_swap_ab_block_ms(
     return swap_ms
 
 
+def _skinny_swap_ab_placement_supported(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    placement = config.get(
+        TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY, TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+    )
+    # Only the full-tile SIMT store has a choice: the masked edge
+    # already reads its auxiliaries before acc.consumer_wait().
+    return placement == TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT or (
+        placement == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        and config.get("tcgen05_cluster_m", 1) == 1
+        and config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY) == TCGEN05_C_STORE_MODE_DIRECT
+        and pre_acc_wait_admissible(state, config)
+        and not facts._has_any_matmul_fact_edge_tile(state, config)
+    )
+
+
 def dense_swap_ab_refusal(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> str | None:
@@ -5562,14 +5779,11 @@ def dense_swap_ab_refusal(
         TCGEN05_AUX_LOAD_MODE_SIMT
     ):
         return "tcgen05_aux_load_mode='simt'"
-    if (
-        config.get(
-            TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
-            TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT,
+    if not _skinny_swap_ab_placement_supported(state, config):
+        return (
+            "tcgen05_aux_load_placement='post_acc_wait' or 'pre_acc_wait' "
+            "for an eligible full-tile, single-CTA direct store"
         )
-        != TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
-    ):
-        return "tcgen05_aux_load_placement='post_acc_wait'"
     if config.get(TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY) is True:
         return "tcgen05_aux_fragment_hoist=False"
     if config.get(TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY, 0) != 0:
@@ -5714,10 +5928,6 @@ def _normalize_skinny_swap_ab(
             config[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = None
         if TCGEN05_AUX_LOAD_MODE_CONFIG_KEY in config:
             config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_SIMT
-        if TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY in config:
-            config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
-                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
-            )
         if TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY in config:
             config[TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY] = False
         if TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY in config:
@@ -5813,6 +6023,10 @@ def _normalize_skinny_swap_ab(
             and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY) == "non_persistent"
         ):
             config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = "static_persistent"
+        if not _skinny_swap_ab_placement_supported(state, config):
+            config[TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY] = (
+                TCGEN05_AUX_LOAD_PLACEMENT_POST_ACC_WAIT
+            )
     refusal = dense_swap_ab_refusal(state, config)
     if refusal is None:
         return
@@ -8257,16 +8471,71 @@ def _normalize_epilogue_groups(
 def _fix_c_ring_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
-    """Shallow the rings of a sample with several C rings (outputs or
-    epilogue warp groups) to the whole static arena."""
+    """Fit the sampled rings and any column exchange in shared memory."""
     _normalize_c_rings(state, config, fix_invalid=True)
+
+
+def _fills_stages_with_a_transform(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Do warps of their own write one AB stage while the MMAs read another?
+
+        acc = torch.addmm(acc, in1[tile_y, tile_r], in0[tile_r, tile_x] * 0.5)
+
+    ``_normalize_prologue_config`` wants two stages then."""
+    pid_type = config.get("pid_type", state.allowed_pid_types[0])
+    return (
+        state.prologue_active
+        and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+        == MATMUL_FAMILY_TCGEN05
+        and isinstance(pid_type, str)
+        and pid_type.startswith("persistent")
+    )
+
+
+def _prices_c_rings(state: CuteTcgen05Config, config: dict[str, object]) -> bool:
+    """Does the arena hold more than the one C ring that the AB caps charge?"""
+    rowvec_facts = state.rowvec_aux_facts
+    groups = epi_warp_groups_knob(config)
+    if (
+        not state.search_enabled
+        or state.ab_stages_three_search_constraints is None
+        or rowvec_facts is None
+        # Even one output ring can overflow beside a column exchange.
+        # With a 256x256x64 BF16 pair and two column sums, six AB stages,
+        # two FP32 store stages and col_exchange[2048] occupy 192 + 32 +
+        # 8 KiB before barriers, over Blackwell's 227 KiB per CTA.
+        or (
+            rowvec_facts.output_count < 2
+            and groups < 2
+            and not state.has_col_reduction_sink
+        )
+    ):
+        return False
+    return not (
+        config.get(
+            TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY,
+            Tcgen05LayoutStrategy.DEFAULT.value,
+        )
+        != Tcgen05LayoutStrategy.DEFAULT.value
+        or config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        # The aligned-N plan prices a single output's (or shared fanout's
+        # multi-output C rings) groups and subtile at the physical width
+        # (``dense_aligned_n``); the public carrier tile would overcharge it.
+        or (
+            config.get(TILE_N_KEY)
+            and (
+                rowvec_facts.output_count < 2
+                or config.get(FANOUT_CONFIG_KEY) == "shared"
+            )
+        )
+    )
 
 
 def _normalize_c_rings(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    """Judge the rings of a config with several C rings against the whole
-    static arena.
+    """Price multiple C rings and column exchanges in the whole static arena.
 
     The single-output gates above calibrate AB + one C ring; a kernel
     with several output stores allocates one C ring per output when fanout is
@@ -8284,33 +8553,9 @@ def _normalize_c_rings(
     is proved and the config is left alone.
     """
     rowvec_facts = state.rowvec_aux_facts
+    if rowvec_facts is None or not _prices_c_rings(state, config):
+        return
     groups = epi_warp_groups_knob(config)
-    if (
-        not state.search_enabled
-        or state.ab_stages_three_search_constraints is None
-        or rowvec_facts is None
-        or (rowvec_facts.output_count < 2 and groups < 2)
-    ):
-        return
-    if (
-        config.get(
-            TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY,
-            Tcgen05LayoutStrategy.DEFAULT.value,
-        )
-        != Tcgen05LayoutStrategy.DEFAULT.value
-        or config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
-        # The aligned-N plan prices a single output's (or shared fanout's
-        # multi-output C rings) groups and subtile at the physical width
-        # (``dense_aligned_n``); the public carrier tile would overcharge it.
-        or (
-            config.get(TILE_N_KEY)
-            and (
-                rowvec_facts.output_count < 2
-                or config.get(FANOUT_CONFIG_KEY) == "shared"
-            )
-        )
-    ):
-        return
     config_view = facts._matmul_config_view(state, config)
     if config_view is None:
         return
@@ -8351,13 +8596,21 @@ def _normalize_c_rings(
             else f"one per output store and epilogue warp group: "
             f"{rowvec_facts.output_count} x {groups}"
         )
+        detail = (
+            "the C ring and column exchange"
+            if ring_outputs * groups == 1 and state.has_col_reduction_sink
+            else f"{ring_outputs * groups} C rings ({ring_desc})"
+        )
         raise InvalidConfig(
             f"tcgen05_ab_stages={ab_stages} with tcgen05_c_stages={c_stages} "
             f"overflows the per-CTA SMEM budget at a {bm}x{bn}x{bk} tile beside "
-            f"{ring_outputs * groups} C rings ({ring_desc})"
+            f"{detail}"
         )
+    # One stage is no choice for a transformed operand. ``_stage_cap`` narrows
+    # the tile instead.
+    least = 2 if _fills_stages_with_a_transform(state, config) else 1
     for c in dict.fromkeys((cast("int", c_stages), 2)):
-        for ab in range(cast("int", ab_stages), 0, -1):
+        for ab in range(cast("int", ab_stages), least - 1, -1):
             if fits(ab, c):
                 config["tcgen05_ab_stages"] = ab
                 config["tcgen05_c_stages"] = c
@@ -8367,7 +8620,7 @@ def _normalize_c_rings(
     if epi_warp_groups_knob(config) > 1:
         for groups, c in ((epi_warp_groups_knob(config), 1), (1, 2)):
             config[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = groups
-            for ab in range(cast("int", ab_stages), 0, -1):
+            for ab in range(cast("int", ab_stages), least - 1, -1):
                 if fits(ab, c):
                     config["tcgen05_ab_stages"] = ab
                     config["tcgen05_c_stages"] = c
@@ -8688,6 +8941,7 @@ def aux_producer_ring_smem(
     }
     if config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY) == TCGEN05_C_STORE_MODE_DIRECT:
         c_stages = 0
+    stage_rows = smem._store_lowering_stages_rows(modeled)
     arena_bytes = smem.default_layout_smem_bytes(
         state,
         bm=bm,
@@ -8696,12 +8950,15 @@ def aux_producer_ring_smem(
         cluster_m=cluster_m,
         ab_stages=ab_stages,
         c_stages=c_stages,
-        stage_rows=smem._store_lowering_stages_rows(modeled),
+        stage_rows=stage_rows,
         epi_warps=epi_warps_knob(modeled),
         acc_stages=acc_stages_knob(modeled),
         aux_load_mode=TCGEN05_AUX_LOAD_MODE_TMA,
         aux_stages=aux_stages_knob(modeled),
         epi_warp_groups=epi_warp_groups_knob(modeled),
+        extra_stage_bytes=0
+        if stage_rows
+        else smem.producer_row_stage_bytes(state, modeled, bm=bm, bn=bn),
         epilogue_layout=epilogue_layout_knob(modeled),
     )
     if arena_bytes is None:
@@ -9477,7 +9734,8 @@ def _fix_aux_edge_search_config(
         return
 
     if _is_validated_cluster_m2_edge_search_candidate(state, config):
-        _set_aux_edge_cluster_m2_prefix(config)
+        if not broadcast_edge_pair(state):
+            _set_aux_edge_cluster_m2_prefix(config)
         return
 
     _set_aux_edge_monolithic_prefix(
@@ -9567,6 +9825,18 @@ def cp_async_a_config_ok(
     )
 
 
+def _stages_operands_for_warp_mma(
+    state: CuteTcgen05Config, config: Mapping[str, object]
+) -> bool:
+    """Whether the threads of one CTA stage both operands themselves:
+
+        num_threads=[0, 4, 32, 1], block_sizes=[1, 32, 32, 32]
+        cute.gemm(collective_mma, collective_acc, a_smem, b_smem, collective_acc)
+
+    The tiles and producers of the tcgen05 pipeline do not apply to it."""
+    return state.collective_warp_search and bool(config.get("cute_collective_mma"))
+
+
 def validate_cp_async_a_config(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -9577,7 +9847,11 @@ def validate_cp_async_a_config(
     (30522x128x4096 with ``x.T`` as A at [128, 128, 128]: 5.83 ms, 0.32 ms
     on the staged copy). A sample is projected onto the envelope; an
     explicit config outside it is refused."""
-    if not state.cp_async_a_provable or cp_async_a_config_ok(state, config):
+    if (
+        not state.cp_async_a_provable
+        or cp_async_a_config_ok(state, config)
+        or _stages_operands_for_warp_mma(state, config)
+    ):
         return
     if fix_invalid:
         _fix_cp_async_a_search_config(state, config)
@@ -9602,8 +9876,15 @@ def _fix_cp_async_a_search_config(
     """Project a sample of a kernel whose A only the cp.async producer
     loads onto that producer's envelope (``cp_async_a_config_ok``): any
     other config loads both operands with scalar producers (the staging
-    pass left A in place), a kernel ~18x slower."""
-    if not state.cp_async_a_provable or cp_async_a_config_ok(state, config):
+    pass left A in place), a kernel ~18x slower.
+
+    A warp MMA keeps its 32-row tile. On 128 rows the same thread counts
+    would launch the pipeline's six warps as block=(4, 6, 1), 24 threads."""
+    if (
+        not state.cp_async_a_provable
+        or cp_async_a_config_ok(state, config)
+        or _stages_operands_for_warp_mma(state, config)
+    ):
         return
     view = facts._matmul_config_view(state, config, writable=True)
     if view is None:
@@ -9790,8 +10071,34 @@ def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -
         return
     bm = blocks[mi]
     limit = TCGEN05_ONE_CTA_MAX_BLOCK_M
-    if type(bm) is int and bm > limit and _block_index_admits(state, mi, limit):
+    if type(bm) is not int:
+        return
+    # A 64-row CTA falls back to a scalar dot for sum stores, but
+    # out[i, :] = v - v.sum(1)[:, None] still needs native row ownership.
+    if (
+        bm > limit or (state.full_row_simt_search and bm == TCGEN05_ONE_CTA_MIN_BLOCK_M)
+    ) and _block_index_admits(state, mi, limit):
         blocks[mi] = limit
+    if not state.full_row_simt_search:
+        return
+    if blocks[mi] == limit:
+        # cute.gemm assigns threads to roles itself.
+        config.pop("num_threads", None)
+        return
+    # With one thread per K element, every step of the K loop adds the
+    # products of its threads through shared memory, once per column lane:
+    #     acc = acc_copy_0 + _cute_grouped_reduce_shared_two_stage(...)
+    # Give each thread a K loop so dot_acc += dot_product_0 stays in a register.
+    assert state.matmul_block_ids is not None
+    ki = specs[2][0]
+    slots = state.config_spec.num_threads
+    k_id = state.matmul_block_ids[2]
+    if ki is not None and k_id in slots.valid_block_ids():
+        threads = list(cast("list[int]", config.get("num_threads") or [0] * len(slots)))
+        ti = slots.block_id_to_index(k_id)
+        if threads[ti] in (0, blocks[ki]):
+            threads[ti] = 1
+            config["num_threads"] = threads
 
 
 def _fix_cluster_m1_persistent_search_config(
@@ -12084,7 +12391,7 @@ def _normalize_prologue_config(
                 cur_cs: int = cs,
             ) -> int:
                 eff_bk = cur_bk * 2 if state.prologue_paired_k else cur_bk
-                return smem.max_ab_stages_that_fit(
+                cap = smem.max_ab_stages_that_fit(
                     state,
                     bm=cur_bm,
                     bn=cur_bn,
@@ -12099,6 +12406,23 @@ def _normalize_prologue_config(
                     configured_epi_subtile_n=configured_epi_n,
                     epi_layout_override=epi_layout_override,
                 )
+                # Beside the C rings of two outputs, z and torch.relu(z) of
+                # z = x @ (w * 0.5), tiles of 256 x 256 hold one stage of 128
+                # columns of K, or three of 64.
+                if fix_invalid and _prices_c_rings(state, config):
+                    while cap > 0 and not smem._config_arena_fits(
+                        state,
+                        config,
+                        bm=cur_bm,
+                        bn=cur_bn,
+                        bk=eff_bk,
+                        cluster_m=cur_cm,
+                        ab_stages=cap,
+                        c_stages=cur_cs,
+                        epi_subtile_n=epi_subtile_n_knob(config),
+                    ):
+                        cap -= 1
+                return cap
 
             cur_bm = bm
             orig_bn = bn
@@ -13662,10 +13986,9 @@ def normalize_strategy(
         # do not select a different native worklist. Explicit config
         # validation keeps its own thread-layout and collective contracts.
         _fix_grouped_worklist_warp_choices(state, config)
-    # Every 2x2 cluster family walks whole pairs of N tiles; judged here
-    # on the final tile (the search projections above may have moved
-    # block_n), ahead of the fanout so a repaired cluster keeps its
-    # fanout.
+    # Check for whole or padded N pairs on the final tile: the search
+    # projections above may have moved block_n. Check before fanout so
+    # a repaired cluster keeps its fanout.
     _validate_cluster_n_pairs_n_tiles(state, config, fix_invalid=fix_invalid)
     _normalize_epilogue_fanout(
         state, config, fix_invalid=fix_invalid, validate_schedule=True

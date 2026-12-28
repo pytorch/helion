@@ -5,9 +5,10 @@ each A half across the two pairs of a cluster that share an M tile and walk
 adjacent N tiles; B stays split inside each pair.  The render is the pair's
 with the cluster lines changed (cluster layout, empty-barrier arrive count,
 V-leader predicate, scheduler cluster shape, launch grid).  These tests pin
-the admission rules (the 256-row pair tile, whole N-tile pairs, the
-co-resident cluster cap), the seeds, the CPU render facts and, on an SM100
-GPU, the numerics against torch and bitwise against the 2x1 pair.
+the admission rules (the 256-row pair tile, whole or guarded partial
+N-tile pairs, the co-resident cluster cap), the seeds, the CPU render facts
+and, on an SM100 GPU, the numerics against torch and bitwise against the
+2x1 pair.
 """
 
 from __future__ import annotations
@@ -254,11 +255,8 @@ def test_pair_fanout_refuses_the_2x2_cluster_on_an_odd_n_tile_count() -> None:
         bound.config_spec.normalize(dict(repaired))
 
 
-def test_plain_2x2_cluster_refuses_an_odd_n_tile_count_before_render() -> None:
-    """Every 2x2 family walks whole pairs of N tiles.  The plain pair used to
-    pass normalization and fail at render (``cute_mma``'s BackendUnsupported)
-    after the search had spent a compile; now it fails closed with the reason
-    and the search repairs the cluster."""
+def test_plain_2x2_cluster_can_supply_an_empty_last_n_tile() -> None:
+    """The static pair issues a sixth tile but only stores five."""
     with _target(), mock_cuda_unavailable():
         bound = _bind(gemm, 4096, 1280, 1280)
         odd = helion.Config(
@@ -267,11 +265,14 @@ def test_plain_2x2_cluster_refuses_an_odd_n_tile_count_before_render() -> None:
             tcgen05_ab_stages=6,
             **PAIR,
         )
-        with pytest.raises(InvalidConfig, match=r"cdiv\(1280, 256\) = 5 tiles is odd"):
-            bound.config_spec.normalize(dict(odd.config))
+        normalized = bound.config_spec.normalized_config(odd)
+        code = bound.to_code(normalized)
+        _assert_2x2_render(code)
+        assert " * 2, 6, 1), (2, 2, 1))" in code
+        assert "if tile_offset_1 < cutlass.Int32(1280):" in code
         repaired = dict(odd.config)
         bound.config_spec.normalize(repaired, _fix_invalid=True)
-        assert repaired["tcgen05_cluster_n"] == 1
+        assert repaired["tcgen05_cluster_n"] == 2
         assert repaired["tcgen05_cluster_m"] == 2
         assert repaired["block_sizes"] == [256, 256, 64]
         bound.config_spec.normalize(dict(repaired))
@@ -316,12 +317,11 @@ def test_paired_pipeline_admits_the_2x2_cluster_and_renders_the_auto_pair() -> N
 @pytest.mark.parametrize(
     "shape,block_sizes,ab_stages,reason",
     (
-        # 1280 // 256 = 5 N tiles cannot pair (every 2x2 family's rule).  (The
-        # 128-row pair tile is admitted since main validated the fp8 pair's
-        # 2x2 cluster: test_cute_native_schedule_cuda.)
-        ((4096, 1280, 1280), [256, 256, 64], 6, r"cdiv\(1280, 256\) = 5 tiles is odd"),
+        # No full N pair. The fringe identity tensor's single N tile
+        # may also have stride zero, aliasing the second peer to the first.
+        ((16384, 256, 1280), [256, 256, 64], 6, r"cdiv\(256, 256\) = 1 tiles is odd"),
     ),
-    ids=("odd_n_tiles",),
+    ids=("one_n_tile",),
 )
 def test_paired_pipeline_refuses_the_2x2_cluster_outside_its_envelope(
     shape: tuple[int, int, int], block_sizes: list[int], ab_stages: int, reason: str
@@ -396,8 +396,8 @@ def test_paired_seeds_carry_2x2_twins_of_the_deep_rings() -> None:
             assert normalized["tcgen05_cluster_n"] == 2
             assert normalized["tcgen05_cta_group"] == "two"
             assert normalized["tcgen05_persistent_grid_cap"] == "resident_clusters"
-        # Five 256-wide N tiles cannot pair: that twin is withheld, the
-        # 128- and 64-wide ones (10 and 20 tiles) stay.
+        # These twins use whole pairs. The separate static edge seed
+        # can pad five 256-wide tiles. The narrower twins stay here.
         bound = _bind(gemm, 4096, 1280, 1280)
         twins = [
             seed

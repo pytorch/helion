@@ -9,6 +9,8 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_dense_tcgen05 import masked_gemm_columns
+from helion._testing.cute_row_reduction import bounded_tile_amax
+from helion._testing.cute_row_reduction import bounded_tile_sum
 import helion.language as hl
 
 pytestmark = [
@@ -95,6 +97,51 @@ def _rider_and_walker_col_sinks(
         c_ride[tile_m.id, tile_n] = torch.sum(y.to(torch.float32), 0)
         c_walk[tile_m.id, tile_n] = torch.amax(acc, 0)
     return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _batched_column_partials(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # helion.inductor's kernel for the sum and maximum of torch.bmm(a, b)
+    # over dim 1. It stores no matrix, so every CTA computes one tile.
+    batch, m, k = a.size()
+    n = b.size(2)
+    block_i = hl.register_block_size(m)
+    block_j = hl.register_block_size(n)
+    shape = [batch, helion.cdiv(m, block_i), n]
+    sums = torch.empty(shape, dtype=torch.float32, device=a.device)
+    peaks = torch.empty(shape, dtype=torch.float32, device=a.device)
+    for z, i, j in hl.tile([batch, m, n], block_size=[1, block_i, block_j]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, a[z.begin, i, t], b[z.begin, t, j])
+        sums[z.begin, i.id, j] = torch.sum(acc, 0)
+        peaks[z.begin, i.id, j] = torch.amax(acc, 0)
+    return sums, peaks
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k"), [(200, 300, 40), (256, 256, 100), (257, 100, 192), (200, 48, 300)]
+)
+def test_batched_column_partials_of_partial_tiles(m: int, n: int, k: int) -> None:
+    # The product is negative everywhere. A row past M that counted as zero
+    # would become the maximum of its tile.
+    torch.manual_seed(0)
+    a = torch.rand((3, m, k), device=DEVICE).to(torch.bfloat16) + 0.25
+    b = -torch.rand((3, k, n), device=DEVICE).to(torch.bfloat16) - 0.25
+    bound = _batched_column_partials._bind_isolated((a, b))
+    exact = torch.bmm(a.double(), b.double())
+    seeds = bound.config_spec.compiler_seed_configs
+    assert seeds
+    for config in (bound.config_spec.default_config(), *seeds):
+        sums, peaks = bound.compile_config(config, allow_print=False)(a, b)
+        torch.testing.assert_close(
+            sums.sum(1).double(), exact.sum(1), rtol=1e-4, atol=0
+        )
+        torch.testing.assert_close(
+            peaks.amax(1).double(), exact.amax(1), rtol=1e-4, atol=0
+        )
 
 
 def test_head_merge_colsum_numerics() -> None:
@@ -639,6 +686,47 @@ def test_2d_tile_sinks_two_cta_amax_and_standalone_one_cta_sum_numerics() -> Non
         device=DEVICE,
     )
     torch.testing.assert_close(psum, ref_sum, rtol=1e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize(("limit", "min_n"), [(32, 1), (64, 1), (32, 128), (64, 128)])
+def test_bounded_tile_reductions_numerics(limit: int, min_n: int) -> None:
+    # A tile of at most 64 rows cannot use the exchange of the native epilogue,
+    # so two reductions run instead. Small integers keep the sums exact. The
+    # last tile holds 1000 % limit rows.
+    torch.manual_seed(6)
+    x = torch.randint(-2, 3, (1000, 256), device=DEVICE).bfloat16()
+    wt = torch.randint(-2, 3, (256, 128), device=DEVICE).bfloat16()
+    exact = (x.float() @ wt.float()).bfloat16().float()
+    for kernel in (bounded_tile_sum, bounded_tile_amax):
+        bound = kernel._bind_isolated((x, wt, limit, min_n))
+        configs = [bound.config_spec.default_config()]
+        if (limit, min_n) == (32, 1):
+            # A tile side of one element, or of one thread, has no thread axis.
+            configs += [
+                helion.Config(block_sizes=[32, 32, 16]),
+                helion.Config(block_sizes=[32, 1, 16]),
+                helion.Config(block_sizes=[16, 1, 16], num_threads=[1, 1, 1]),
+            ]
+        for config in configs:
+            result = bound.compile_config(config, allow_print=False)(
+                x, wt, limit, min_n
+            )
+            bm, bn = config.config["block_sizes"][:2]
+            rows = exact.split(bm)
+            if kernel is bounded_tile_sum:
+                expected = torch.stack(
+                    [torch.stack([t.sum() for t in r.split(bn, 1)]) for r in rows]
+                )
+            else:
+                out, result = result
+                torch.testing.assert_close(out.float(), exact, rtol=0, atol=0)
+                expected = torch.stack(
+                    [
+                        torch.stack([t.abs().amax() for t in r.split(bn, 1)])
+                        for r in rows
+                    ]
+                )
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 @helion.kernel(backend="cute", static_shapes=True)

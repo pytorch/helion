@@ -740,10 +740,15 @@ def demote_auto_thread_axes(
 
 
 def shrink_auto_thread_counts(
-    block_sizes: Sequence[object], num_threads: list[int], thread_limit: int
+    block_sizes: Sequence[object],
+    num_threads: list[int],
+    thread_limit: int,
+    *,
+    reduction_axes: tuple[int, ...] = (),
 ) -> int:
     """Shrink a tile's automatic thread counts (``num_threads`` entries 0, a
-    thread per element of the block size), the widest first, each to the
+    thread per element of the block size), widest first within the free
+    axes and then within the protected reduction axes, each to the
     next divisor of its block size below, until the axes of static block
     size take at most ``thread_limit`` threads together; returns the threads
     they take."""
@@ -766,7 +771,10 @@ def shrink_auto_thread_counts(
     while static_threads > thread_limit and auto_positions:
         shrink_idx = max(
             (pos for pos in auto_positions if resolved_threads[pos] > 1),
-            key=lambda pos: resolved_threads[pos],
+            key=lambda pos: (
+                int_positions[pos] not in reduction_axes,
+                resolved_threads[pos],
+            ),
             default=None,
         )
         if shrink_idx is None:
@@ -980,6 +988,7 @@ def plan_per_thread_loop_strategy(
             lambda i: not is_device_loop or block_ids[i] not in grid_ids,
         )
         thread_limit = MAX_THREADS_PER_BLOCK
+        reduction_axes: tuple[int, ...] = ()
         if len(block_ids) > 1 and _loop_contains_matmul(fn, block_ids):
             if mma_candidate or backend.per_thread_matmul_loop_has_mma_path(
                 fn, block_ids, config
@@ -992,6 +1001,31 @@ def plan_per_thread_loop_strategy(
                 # cap. Keep those auto-threaded ND tiles within 256
                 # threads and let lane loops cover the rest.
                 thread_limit = min(thread_limit, 256)
+                # For sum(acc, 0), shrinking a 32x128 tile to 16x16
+                # nests the M reduction inside the N lane loop. Shrink
+                # the free axis first: 32x8 keeps one thread per row.
+                fact = env.config_spec.reduction_kernel_fact
+                if fact is not None and not is_device_loop:
+                    reduced = {r.block_id for r in fact.reductions}
+                    protected = reduced.intersection(
+                        block_ids[i] for i in loop_order[:-1]
+                    )
+                    # With both row and column sums, shrinking only N
+                    # gives 128x2 threads for a 128x16 tile. The column
+                    # store then aliases a varying row thread. Protect
+                    # N too if it survives an outer reduction. A single
+                    # sum over both axes leaves no such column output.
+                    inner = block_ids[loop_order[-1]]
+                    if inner in reduced and any(
+                        op.block_id in protected
+                        and op.output_tile is not None
+                        and inner in op.output_tile.dim_block_ids
+                        for op in fact.reduction_operands
+                    ):
+                        protected.add(inner)
+                    reduction_axes = tuple(
+                        i for i in loop_order if block_ids[i] in protected
+                    )
         # Each tile the packed grid axis holds runs on threads of its own,
         # so the auto counts fit the tile into what the pack leaves of a block.
         if packed is not None:
@@ -1033,7 +1067,10 @@ def plan_per_thread_loop_strategy(
             i for i, threads in enumerate(num_threads_config) if threads == 0
         }
         static_threads = shrink_auto_thread_counts(
-            nd_block_size, num_threads_config, thread_limit
+            nd_block_size,
+            num_threads_config,
+            thread_limit,
+            reduction_axes=reduction_axes,
         )
 
         # The tensor-core detectors are the backend's (``mma_mode``: the

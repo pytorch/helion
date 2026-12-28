@@ -10848,10 +10848,9 @@ class TestCuteLowerings(unittest.TestCase):
         SMEM from one TMA load for that tile_m. The plain per-CTA decode
         violates (b) on many grids (empirically wrong at 16x4, 32x24 and
         128x16 M-x-N tile grids, max rel err ~1.4); the box decode holds on
-        every LAUNCHABLE grid — the cute_mma padding gate requires the N
-        tile count to be divisible by cluster_n, and the negative check at
-        the end shows why (odd N tile counts break the bijection, matching
-        the CUTLASS scheduler's own padded-cluster hole).
+        every complete cluster grid. The negative check at the end
+        shows why an odd logical count must include the empty peer in
+        the scheduler grid.
         """
 
         def decode(
@@ -11030,17 +11029,13 @@ class TestCuteLowerings(unittest.TestCase):
         torch.testing.assert_close(out, expected, atol=2e-1, rtol=1e-2)
 
     def test_tcgen05_cluster_n2_odd_n_tile_count_rejected(self) -> None:
-        """cluster_n=2 with an odd N tile count must be rejected.
+        """A swizzled schedule still needs complete N clusters.
 
-        The CUTLASS persistent scheduler ceil-divs the cluster grid and
-        reports validity at cluster granularity, so a padded trailing
-        cluster hands its second CTA an out-of-range tile_n marked valid —
-        an unmasked out-of-bounds store on the full-tile TMA path (this was
-        silently reachable through ``l2_groupings=[1]`` before the gate).
-        Every 2x2 family now fails closed at the config layer, ahead of the
-        render's own ``divisible by cluster_n`` guard, so the search never
-        spends a compile on the sample: strict normalization names the
-        reason and the search repair drops the cluster (cluster_n -> 1).
+        The persistent scheduler reports validity at cluster granularity,
+        so a partial cluster hands its second pair a valid tile past N.
+        Only the unswizzled schedule can take the guarded edge path here.
+        Strict normalization refuses the swizzled config and search drops
+        the cluster (cluster_n -> 1).
         Whether the CTA pair survives the repair is the quarter-wave gate's
         call (``matmul_ops``: the 256x256 two-CTA grid must fill a quarter
         of the SMs), pinned here on both sides of the gate at 148 SMs.
@@ -11070,6 +11065,7 @@ class TestCuteLowerings(unittest.TestCase):
             l2_groupings=[1],
             pid_type="persistent_interleaved",
             tcgen05_cluster_m=2,
+            tcgen05_l2_swizzle_size=2,
             tcgen05_cluster_n=2,
             tcgen05_ab_stages=2,
             tcgen05_acc_stages=2,

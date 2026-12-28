@@ -2,7 +2,7 @@
 
 ``HeuristicSearch`` times the promoted default, then the seeds named in
 ``ConfigSpec.autotuner_lead_seeds``, then the other seeds, each the one that
-differs most from those taken.  Four matmul seed lists keep the seed the
+differs most from those taken.  Five matmul seed lists keep the seed the
 kernel's structure points to out of reach of that order, because it is one
 decision away from a seed that is taken, sits behind a long list or is one
 of a list without a ranking:
@@ -64,6 +64,15 @@ of a list without a ranking:
 * **Split-K SIMT GEMM behind a barrier** (``cute_simt_mma``): the lead
   ``CuteSimtMmaHeuristic`` names among its seeds (appended, where no seed of
   the list has it), which see.
+* **Warp MMA beside scalar copies** (``collective_warp_search``).  Where no
+  TensorMap and no ``cp.async`` producer can load an operand, four tiles of a
+  warp MMA come in 18 combinations of copy, recipe and stages each, and a
+  quick search times 18 of the 72.  On GB300 every bf16 product measured that
+  a warp MMA won ran a 32x32 tile, which stages both operands once with
+  unrolled register vectors: 9x302x290 (6.5 us against 16.7 for the native
+  pipeline), 33x330x258 (6.5 against 18.9), 100x100x100 (3.4 against 9.2) and
+  five of the last (3.4 against 12.4).  For five of 33x330x258 the search
+  never timed that seed and kept one of 26 us.
 
 Marking a seed changes neither the seed list nor the promoted default.
 """
@@ -256,6 +265,20 @@ def _simt_gemm_leads(
     return [lead] if lead is not None and lead in seeds else []
 
 
+def _warp_mma_leads(env: CompileEnvironment, seeds: Sequence[Config]) -> list[Config]:
+    """The 32x32 warp MMA over register vectors, beside scalar copies."""
+    if not env.config_spec.tcgen05.collective_warp_search:
+        return []
+    return [
+        seed
+        for seed in seeds
+        if seed.config.get("cute_collective_mma")
+        and seed.config.get("cute_collective_copy") == "async_cached"
+        and seed.config.get("cute_collective_recipe") == "vector_unrolled"
+        and seed.config.get("cute_collective_stages", 1) == 1
+    ][:1]
+
+
 def mark_matmul_lead_seeds(
     env: CompileEnvironment, device_ir: DeviceIR, seeds: Sequence[Config]
 ) -> None:
@@ -279,6 +302,7 @@ def mark_matmul_lead_seeds(
         *_gathered_matmul_leads(env, device_ir, seeds),
         *_split_k_workspace_leads(seeds),
         *_simt_gemm_leads(env, device_ir, seeds),
+        *_warp_mma_leads(env, seeds),
     )[:2]:
         if seed not in leads:
             leads.append(seed)

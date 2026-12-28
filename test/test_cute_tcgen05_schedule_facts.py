@@ -73,6 +73,7 @@ from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import blackwell_capability
+from helion._testing.cute_dense_tcgen05 import clustered_edge_config
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import extra_store_mm
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -524,9 +525,8 @@ def test_output_edge_admits_two_cta_pairs_and_flattens_one_cta_partial_tiles() -
         ((16, 14336, 4096), torch.bfloat16),
         # Ragged in both M and N with a K tail: the edge + K-tail family.
         ((3000, 3000, 3000), torch.bfloat16),
-        # Ragged in both M and N over an M whole in 64-row one-CTA tiles: the
-        # one-CTA N-edge family's persistent schedules.
-        ((3008, 3000, 3072), torch.bfloat16),
+        # A small grid can cover M with five searchable 64-row tiles.
+        ((320, 3000, 3072), torch.bfloat16),
         # FP8 keeps its exact-tile restoration.
         ((1000, 4096, 2880), torch.float8_e4m3fn),
     ),
@@ -568,10 +568,10 @@ def test_double_edge_without_pairs_keeps_the_one_cta_m_ceiling() -> None:
 
 
 def test_single_m_edge_without_pairs_keeps_256_rows() -> None:
-    """bf16 1000x128x2880 (four pairs, under the quarter-wave gate) keeps the
-    256-row M ceiling: an M-contiguous A that TMA cannot load (cp.async-A,
-    M = 1002) runs a flat 256-row tile as two 128-row MMAs, and the repair
-    projects a TMA kernel's flat 256-row sample to 128 rows."""
+    """bf16 1000x128x2880 keeps the 256-row M ceiling: an M-contiguous A that
+    TMA cannot load (cp.async-A, M = 1002) has no pairs and runs a flat
+    256-row tile as two 128-row MMAs, and the repair projects a TMA kernel's
+    flat 256-row sample to 128 rows."""
     k_major_b = torch.empty((128, 2880), dtype=torch.bfloat16).T
     for lhs, rows in (
         (torch.empty((1000, 2880), dtype=torch.bfloat16), 128),
@@ -580,7 +580,7 @@ def test_single_m_edge_without_pairs_keeps_256_rows() -> None:
         bound = plain_mm._bind_isolated((lhs, k_major_b))
         spec = bound.config_spec
         state = spec._cute_tcgen05_config
-        assert state.cluster_m2_search_constraints is None
+        assert (state.cluster_m2_search_constraints is None) == (rows == 256)
         fragments = facts._matmul_block_fragments(state)
         assert fragments is not None
         assert fragments[0].high == 256
@@ -1164,9 +1164,10 @@ def test_straddled_output_rows_seed_wide_subtile_rounds() -> None:
 
 def test_m_edge_without_a_reachable_pair_keeps_the_flat_search() -> None:
     """An M ragged for every one-CTA tile height runs persistent only
-    through the CtaGroup.TWO pairs: bf16 1000x128x2880 has four pairs, under
-    the quarter-wave gate, so the search stays flat with its 128-deep K
-    tiles (no whole-K cap), and a persistent one-CTA config is repaired to
+    through the CtaGroup.TWO pairs: bf16 1002x128x2880 over an A of
+    contiguous columns has no TMA load for them, so the search stays flat
+    with its 128-deep K tiles (no whole-K cap), and a persistent one-CTA
+    config is repaired to
     the flat pid type. An M of whole 128-row tiles (1152x1792x4096, 35
     pairs) keeps the persistent one-CTA tiles, as do an M of whole 64-row
     tiles (1088x128x2880) and an N edge over whole 64-row tiles
@@ -1175,18 +1176,19 @@ def test_m_edge_without_a_reachable_pair_keeps_the_flat_search() -> None:
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
     ):
-        bound, whole_rows, half_rows, n_edge = (
+        whole_rows, half_rows, n_edge = (
             plain_mm._bind_isolated(
                 (
                     torch.empty((m, k), dtype=torch.bfloat16),
                     torch.empty((k, n), dtype=torch.bfloat16),
                 )
             )
-            for m, n, k in (
-                (1000, 128, 2880),
-                (1152, 1792, 4096),
-                (1088, 128, 2880),
-                (64, 9000, 4096),
+            for m, n, k in ((1152, 1792, 4096), (1088, 128, 2880), (64, 9000, 4096))
+        )
+        bound = plain_mm._bind_isolated(
+            (
+                torch.empty((2880, 1002), dtype=torch.bfloat16).T,
+                torch.empty((128, 2880), dtype=torch.bfloat16).T,
             )
         )
         spec = bound.config_spec
@@ -3454,6 +3456,51 @@ def test_ragged_batched_pair_scheduler_splits_tiles_as_the_consumers_decode(
     assert sorted(decoded) == sorted(list(itertools.product(range(2), repeat=3)) * 2)
 
 
+@pytest.mark.parametrize("grouping", [1, 2])
+@pytest.mark.parametrize("n", [1000, 768])
+def test_scheduler_publishes_multicast_peers_in_the_same_phase(
+    grouping: int, n: int
+) -> None:
+    # Three whole tiles on each axis. Only the first pair of columns
+    # can enter the full-tile phase, on each of the first three rows.
+    # The fourth column is partial at N=1000 and entirely empty at 768.
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = bf16_mm_args(1000, n, 488)
+        bias = torch.empty(n, dtype=a.dtype)
+        bound = bias_mm_into._bind_isolated((a, b, bias, out))
+        code = bound.to_code(clustered_edge_config(grouping))
+    if n == 768:
+        assert " * 2, 4, 1), (2, 2, 1))" in code
+        assert "tile_offset_1 < cutlass.Int32(1024)" in code
+        assert "cute.elem_less(_coord, (1000, 768))" in code
+    predicates = [
+        node.value
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "tcgen05_scheduler_warp_full_tile"
+    ]
+    assert len(predicates) == 2
+    for predicate in predicates:
+        full = compile(ast.Expression(predicate), "<full-tile>", "eval")
+        count = 0
+        for row, col in itertools.product(range(4), range(0, 4, 2)):
+            phases = set()
+            for rank, lane in itertools.product(range(2), repeat=2):
+                work = SimpleNamespace(tile_idx=(2 * row + rank, col + lane, 0, 1))
+                scope = {
+                    "__builtins__": {},
+                    "cutlass": SimpleNamespace(Int32=int),
+                    "min": min,
+                    "_BLOCK_SIZE_0": 256,
+                    "_BLOCK_SIZE_1": 256,
+                    "tcgen05_scheduler_warp_work_tile": work,
+                }
+                phases.add(bool(eval(full, scope)))
+            assert len(phases) == 1, (row, col)
+            count += phases.pop()
+        assert count == 3
+
+
 def test_a_batch_of_unaligned_matrices_keeps_one_cta_tiles() -> None:
     """The pair's seed and cluster_m=2 choice need both operands loaded
     through TMA (``batched_pair_matrix``'s ``ab_tma``): bf16 40 x [200, 32]
@@ -5586,14 +5633,11 @@ def test_plain_pair_prices_the_narrow_store_subtile() -> None:
     assert "(cute.make_layout(128), cute.make_layout(32))" in source
 
 
-def test_one_wave_pair_count_needs_a_ragged_plain_gemm() -> None:
-    """The one-wave gate counts a 16-bit GEMM's work in 128x64 pair tiles
-    only where the family runs those pairs: a plain epilogue over an M that
-    whole 128-row tiles do not cover. 1500x384x384 (36 tiles of 256x64, 72
-    pairs of 128x64) opens the family; a bias row (an auxiliary operand
-    keeps the 256-row tiles) and a whole-tile M (1536 rows: the
-    paired-pipeline search runs the 128-row pairs) keep the 256-row count,
-    under the quarter wave."""
+def test_one_wave_pairs_need_a_ragged_m() -> None:
+    """The one-wave family opens for an M that no one-CTA tile height divides,
+    whose last rows only a pair clips: 1500x384x384 (36 tiles of 256x64,
+    under the quarter wave), with a bias row too. A whole-tile M (1536 rows)
+    keeps the 256-row count, under the quarter wave."""
 
     def constraints(m: int, *, bias: bool = False):
         a = torch.empty((m, 384), dtype=torch.bfloat16)
@@ -5612,10 +5656,10 @@ def test_one_wave_pair_count_needs_a_ragged_plain_gemm() -> None:
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,
     ):
-        plain = constraints(1500)
-        assert plain is not None and plain.one_wave_only
+        for bias in (False, True):
+            ragged = constraints(1500, bias=bias)
+            assert ragged is not None and ragged.one_wave_only
         assert constraints(1536) is None
-        assert constraints(1500, bias=True) is None
 
 
 def test_a_tall_product_over_one_128_wide_n_tile_seeds_the_split_n_cluster() -> None:

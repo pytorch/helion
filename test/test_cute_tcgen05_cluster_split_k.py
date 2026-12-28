@@ -380,8 +380,8 @@ def test_an_epilogue_over_the_accumulator_runs_on_the_sum() -> None:
     wait = code.index("cute.arch.mbarrier_wait(tcgen05_split_k_recv_bar, 0)")
     add = code.index("+ skc_recv_view[0, 0, skc_j, tcgen05_epi_tidx, skc_e]", wait)
     assert "cute.where" in code[add:] or "max(" in code[add:]
-    # An auxiliary tensor (a bias row) has per-subtile loads the exchange
-    # has no place for: no seed, and the config layer refuses the split.
+    # Only one-CTA tiles support auxiliary loads in a split-K cluster.
+    # The two-CTA pair still refuses both the seed and the explicit config.
     a, b, out = _cr_args(1024, 512, 4096)
     bias = torch.empty(512, dtype=torch.bfloat16)
     assert not _split_seeds(
