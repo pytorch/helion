@@ -1844,6 +1844,9 @@ class DeviceIR:
         self.host_function: HostFunction | None = None
         # Root ``for`` statements in source order (captured in ``lower_to_device_ir``).
         self.root_nodes: list[ast.For] = []
+        # Source unrolling can repeat the same declaration with no
+        # enclosing loop left in the AST.
+        self.traced_tiles: set[ast.Call] = set()
         self._has_atomic_ops: bool | None = None
 
     @property
@@ -3870,8 +3873,27 @@ class WalkDeviceAST(NodeVisitor):
         func_type = func_node._type_info
         assert isinstance(func_type, CallableType)
         assert func_type.value in (hl.jagged_tile, hl.tile, hl.grid, builtins.range)
-        if func_type.value is hl.jagged_tile or any(
-            keyword.arg is None for keyword in call_node.keywords
+        # A normal nested tile's size is resolved during type propagation
+        # and can refer to a sibling that is no longer active. Reevaluate
+        # it only on replay, including after source unrolling has removed
+        # the original loop, or for ** expansion as before.
+        replay = False
+        if func_type.value is hl.tile and (
+            len(call_node.args) > 2
+            or call_node.keywords
+            or any(isinstance(arg, ast.Starred) for arg in call_node.args)
+        ):
+            replay = call_node in self.device_ir.traced_tiles or any(
+                isinstance(parent, ast.For)
+                and isinstance(parent.iter, ExtendedAST)
+                and isinstance(parent.iter._type_info, SequenceType)
+                for parent in ExtendedAST.current()
+            )
+            self.device_ir.traced_tiles.add(call_node)
+        if (
+            replay
+            or func_type.value is hl.jagged_tile
+            or any(keyword.arg is None for keyword in call_node.keywords)
         ):
             args, _ = self._visit_call_args(call_node)
             kwargs, _ = self._visit_call_keywords(call_node)
@@ -3942,6 +3964,8 @@ class WalkDeviceAST(NodeVisitor):
                         )
             if isinstance(step, tuple):
                 step = list(step)
+            if callee is hl.tile and last is None:
+                return None, begin_or_end, step
             return (None, args[0], step) if len(args) == 1 else (args[0], args[1], step)
         args = call_node.args
         assert len(args) >= 1
@@ -4611,7 +4635,35 @@ class WalkDeviceAST(NodeVisitor):
         type_info = node._type_info
         if type_info is None:
             raise _not_typed(f"Reading {node.id!r}")
-        if type_info.origin.is_device():
+        if isinstance(type_info, (TileIndexType, SequenceType)):
+            # A sibling loop's block size belongs to its declaration.
+            # A multidimensional target first selects the tile (ij[0]).
+            # Let visit_Subscript resolve the actual index on each replay.
+            active = ExtendedAST.current()
+            parent = active[-2] if len(active) > 1 else None
+            tile = type_info
+            if (
+                isinstance(type_info, SequenceType)
+                and isinstance(parent, ast.Subscript)
+                and parent.value is node
+                and isinstance(parent._type_info, TileIndexType)
+            ):
+                tile = parent._type_info
+                parent = active[-3] if len(active) > 2 else None
+            if isinstance(tile, TileIndexType) and (
+                isinstance(parent, ast.Attribute)
+                and parent.attr == "block_size"
+                or isinstance(parent, ast.Call)
+                and isinstance(parent.func, ExtendedAST)
+                and isinstance(parent.func._type_info, CallableType)
+                and parent.func._type_info.value is hl.tile_block_size
+            ):
+                return type_info.proxy()
+        # The root target was typed at host depth but its coordinates
+        # are only defined in the program that produced them.
+        if type_info.origin.is_device() or type_info.contains_type(
+            (TileIndexType, GridIndexType)
+        ):
             raise exc.CrossRootDeviceValue(node.id)
         try:
             return type_info.proxy()

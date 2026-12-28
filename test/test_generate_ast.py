@@ -24,12 +24,14 @@ from helion._testing import skipIfTileIR
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.triton_codegen import interpret_triton_selection
+from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
 datadir = Path(__file__).parent / "data"
 basic_kernels = import_path(datadir / "basic_kernels.py")
 host_scale = 3
+host_mode = "scale"
 
 
 @helion.kernel
@@ -149,6 +151,58 @@ def _runtime_number_in_a_device_comprehension(
 
 def _no_items() -> tuple[int, ...]:
     return ()
+
+
+def _skipped_local(x, enabled: hl.constexpr, form: hl.constexpr):
+    out = torch.empty_like(x)
+    if enabled:
+        host_scale = 5
+        len = 5  # noqa: A001 - an unbound local shadows the builtin
+    for tile in hl.tile(x.size(0)):
+        if form == "builtin":
+            out[tile] = x[tile] * len((1, 2))
+        else:
+            out[tile] = x[tile] * host_scale
+    return out
+
+
+def _skipped_loop_target(x):
+    out = torch.empty_like(x)
+    for host_scale in ():
+        out.fill_(host_scale)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * host_scale
+    return out
+
+
+def _skipped_in_nested_function(x, enabled: hl.constexpr):
+    def scale(value):
+        if enabled:
+            host_scale = 4
+        return value * host_scale
+
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = scale(x[tile])
+    return out
+
+
+def _local_in_skipped_expressions(x, enabled: hl.constexpr):
+    if enabled:
+        host_scale = 4
+    use_scale = enabled and host_scale > 0
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * (host_scale if use_scale else 2)
+    return out
+
+
+def _comprehension_target_is_private(x):
+    out = torch.empty_like(x)
+    items = [host_scale + 1 for host_scale in (1, 2)]
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * host_scale + len(items)
+    return out
 
 
 def _empty_tuples_in_sums(x: torch.Tensor) -> torch.Tensor:
@@ -1644,6 +1698,160 @@ class TestHostCallsThatReturnNoItems(RefEagerTestDisabled, TestCase):
                         code, (x, items), Path(tmp) / "kernel.py", monkeypatch
                     )
                 torch.testing.assert_close(result, x + expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestLexicalBindings(RefEagerTestDisabled, TestCase):
+    def test_conditional_registrations_keep_saved_block_order(self):
+        @helion.kernel(static_shapes=True)
+        def apply(x, enabled: hl.constexpr):
+            width = (
+                hl.register_block_size(1, 64)
+                if enabled
+                else hl.register_block_size(1, 32)
+            )
+            for t in hl.tile(x.size(0), block_size=width):
+                x[t] = t.begin
+            return x
+
+        x = torch.ones(64)
+        with cpu_target():
+            for enabled, programs in ((True, 16), (False, 2)):
+                bound = cpu_bind(apply, (x, enabled))
+                grids = []
+                host = load_host_function(
+                    bound,
+                    helion.Config(block_sizes=[4, 32]),
+                    lambda kernel, grid, *a, grids=grids, **kw: grids.append(grid),
+                )
+                host(x, enabled)
+                self.assertEqual(grids, [(programs,)])
+
+    def test_host_short_circuit_uses_current_global(self):
+        @helion.kernel(static_shapes=True)
+        def apply(x):
+            factor = 2
+            shift = 4
+            _update = (host_mode == "scale") and (factor := 3)
+            _copy = (host_mode == "copy") and (shift := 5)
+            for t in hl.tile(x.size(0)):
+                x[t] = x[t] * factor + shift
+            return x
+
+        x = torch.ones(8)
+        with cpu_target(), pytest.MonkeyPatch.context() as patch:
+            bound = cpu_bind(apply, (x,))
+            values = []
+            host = load_host_function(
+                bound,
+                bound.config_spec.default_config(),
+                lambda kernel, grid, *args, **kw: values.append(
+                    sorted(v for v in args if type(v) is int)
+                ),
+            )
+            host(x)
+            patch.setitem(globals(), "host_mode", "copy")
+            host(x)
+            self.assertEqual(values, [[3, 4], [2, 5]])
+
+    def test_skipped_writes_join_each_operand_and_enclosing_locals(self):
+        @helion.kernel(static_shapes=True)
+        def apply(x, enabled: hl.constexpr):
+            factor = 2
+            shift = 2
+            if enabled:
+                _nested = (host_mode == "copy") and (factor := 3)
+            _chain = (host_mode == "copy") and (shift := 0) and (shift := 2)
+            for t in hl.tile(x.size(0)):
+                x[t] = x[t] * factor + shift
+            return x
+
+        x = torch.ones(8)
+        with cpu_target(), pytest.MonkeyPatch.context() as patch:
+            bound = cpu_bind(apply, (x, True))
+            values = []
+            host = load_host_function(
+                bound,
+                bound.config_spec.default_config(),
+                lambda kernel, grid, *args, **kw: values.append(
+                    sorted(v for v in args if type(v) is int)
+                ),
+            )
+            host(x, True)
+            patch.setitem(globals(), "host_mode", "copy")
+            host(x, True)
+            self.assertEqual(values, [[2, 2], [0, 3]])
+
+    def test_unbound_local_shadows_global_or_builtin(self):
+        x = torch.ones(8)
+        for fn, args, name in (
+            (_skipped_local, (x, False, "branch"), "host_scale"),
+            (_skipped_loop_target, (x,), "host_scale"),
+            (_skipped_in_nested_function, (x, False), "host_scale"),
+            (_skipped_local, (x, False, "builtin"), "len"),
+        ):
+            with (
+                self.subTest(kernel=fn.__name__, name=name),
+                cpu_target(),
+                self.assertRaisesRegex(exc.UndefinedVariable, name),
+            ):
+                cpu_bind(helion.kernel(fn, static_shapes=True), args)
+
+    def test_unbound_local_in_unreached_expression(self):
+        x = torch.arange(8.0)
+        for enabled in (False, "", ()):
+            with self.subTest(enabled=enabled):
+                _, result = _bind_and_interpret(
+                    _local_in_skipped_expressions, x, enabled
+                )
+                if result is not None:
+                    torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
+
+    def test_short_circuit_cannot_introduce_a_binding(self):
+        @helion.kernel(static_shapes=True)
+        def apply(x, enabled: hl.constexpr, use_and: hl.constexpr):
+            if enabled:
+                missing = 4
+            if use_and:
+                _ignored = enabled and (factor := 3) and missing
+            else:
+                _ignored = not enabled or (factor := 3) or missing
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] * factor
+            return out
+
+        for use_and in (False, True):
+            with (
+                self.subTest(use_and=use_and),
+                cpu_target(),
+                self.assertRaisesRegex(exc.UndefinedVariable, "factor"),
+            ):
+                cpu_bind(apply, (torch.ones(8), False, use_and))
+
+    def test_skipped_assignments_do_not_leak_from_expressions(self):
+        def apply(x, enabled: hl.constexpr):
+            if enabled:
+                missing = 4
+            factor = 2
+            _unused = ((factor := 3) + missing) if enabled else 0
+            _skipped = enabled and ((factor := 5) + missing)
+            out = torch.empty_like(x)
+            for t in hl.tile(x.size(0)):
+                out[t] = x[t] * factor
+            return out
+
+        x = torch.arange(8.0)
+        _, result = _bind_and_interpret(apply, x, False)
+        if result is not None:
+            torch.testing.assert_close(result, x * 2)
+
+    def test_comprehension_target_does_not_shadow_global(self):
+        x = torch.arange(8.0)
+        _, result = _bind_and_interpret(_comprehension_target_is_private, x)
+        if result is not None:
+            torch.testing.assert_close(result, x * 3 + 2, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only
