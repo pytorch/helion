@@ -22,6 +22,7 @@ from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.virtualized import V
 
 from ... import exc
+from ...language._tracing_ops import _get_symnode
 from ...language._tracing_ops import _mask_to
 from ...language._tracing_ops import _new_var
 from ...language.memory_ops import load
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
     from torch.fx.node import Node
 
+    from ..aten_lowering import LoweringContext
     from ..generate_ast import GenerateAST
     from .register_tensor import RegisterTensorMap
     from .scalar_lowering import ScalarLoweringContextCache
@@ -272,7 +274,7 @@ def _preserves_row_columns(node: Node) -> bool:
     )
 
 
-def _row_reduction(node: Node) -> str | None:
+def row_fragment_reduction(node: Node) -> str | None:
     reduction = _REDUCTION_TARGETS.get(node.target)
     inputs = row_fragment_tensor_inputs(node)
     if reduction is None or len(inputs) != 1:
@@ -329,7 +331,7 @@ def supports_row_fragment_node(node: Node) -> bool:
     if node.target in _VIEW_TARGETS:
         return _preserves_row_columns(node)
     if node.target in _REDUCTION_TARGETS:
-        return _row_reduction(node) is not None
+        return row_fragment_reduction(node) is not None
     if node.target in (
         torch.ops.aten.where.self,
         torch.ops.aten.scalar_tensor.default,
@@ -472,7 +474,9 @@ class RowFragmentEmitter:
             with V.set_current_node(node):
                 if isinstance(lowering, PointwiseLowering):
                     if len(input_values) != len(lowering.input_names):
-                        raise self._unsupported(node, "non-tensor pointwise operand")
+                        input_values = self._with_host_scalars(
+                            node, context, lowering, input_values
+                        )
                     kernel_handlers = None
                     if self._scalar_lowering_context is not None:
                         kernel_handlers = self._scalar_lowering_context.install(
@@ -504,6 +508,34 @@ class RowFragmentEmitter:
                 if text != cute_cast_text("{value}", type_name):
                     return expr_from_string(text, value=result)
         return backend.cast_ast(result, output.dtype)
+
+    def _with_host_scalars(
+        self,
+        node: Node,
+        context: LoweringContext,
+        lowering: PointwiseLowering,
+        tensors: list[ast.AST],
+    ) -> list[ast.AST]:
+        """The operands of every slot of ``lowering``: the tensors' values in
+        their order, and each host scalar's (``scale`` in ``x * scale``, an
+        argument of the kernel) in the type in which ``node`` computes with it."""
+        values = iter(tensors)
+        operands: list[ast.AST] = []
+        for source in lowering.input_nodes(node):
+            if _tensor(source) is not None:
+                operand = next(values, None)
+            elif source.target is _get_symnode:
+                operand = source.meta["lowering"].codegen(context, source)
+                if isinstance(operand, ast.AST):
+                    operand = lowering.host_scalar_operand(
+                        context, node, source, operand
+                    )
+            else:
+                operand = None
+            if not isinstance(operand, ast.AST):
+                raise self._unsupported(node, "non-tensor pointwise operand")
+            operands.append(operand)
+        return operands
 
     def _emit_pointwise(self, node: Node) -> RowFragment:
         inputs = row_fragment_tensor_inputs(node)
@@ -779,7 +811,7 @@ class RowFragmentEmitter:
             fragment = self.load(node)
         elif node.target in _VIEW_TARGETS:
             fragment = self._emit_view(node)
-        elif (reduction := _row_reduction(node)) is not None:
+        elif (reduction := row_fragment_reduction(node)) is not None:
             fragment = self._emit_reduction(node, reduction)
         else:
             fragment = self._emit_pointwise(node)

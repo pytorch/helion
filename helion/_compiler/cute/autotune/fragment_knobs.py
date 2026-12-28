@@ -1482,7 +1482,7 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     from ..selection.ordered_selection import is_ordered_selection
     from ..selection.ordered_selection import ordered_selection_args
     from ..selection.ordered_selection import selection_values_only
-    from ..selection.topk import match_topk_root
+    from ..selection.topk import register_topk_owns_root
 
     roots = set()
     cta_roots = set()
@@ -1497,12 +1497,10 @@ def _topk_network_roots(env: CompileEnvironment, ir: DeviceIR) -> RootFacts:
     for region in regions:
         # Preserve the native row owner, including its late layout and alias
         # guards. This coordinate belongs only to fragment roots.
-        if (
-            match_topk_root(
-                region.graphs,
-                noncanonical_block_ids=ir.noncanonical_task_origin_block_ids,
-            )
-            is not None
+        if register_topk_owns_root(
+            env,
+            region.graphs,
+            noncanonical_block_ids=ir.noncanonical_task_origin_block_ids,
         ):
             continue
         # A complete intrinsic owner keeps the existing in-place contract.
