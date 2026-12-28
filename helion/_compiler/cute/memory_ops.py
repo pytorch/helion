@@ -12363,7 +12363,11 @@ def _(state: CodegenState) -> object:
 
         extra_mask_value = state.proxy_arg(2)
         assert isinstance(extra_mask_value, (torch.Tensor, type(None)))
+        statements = state.codegen.statements_stack[-1]
         sortable_load = CuteSortableLoad(
+            node=state.fx_node,
+            statements=statements,
+            ahead=tuple(statements),
             expr=_cute_masked_value_expr(
                 load_expr,
                 site.mask_expr,

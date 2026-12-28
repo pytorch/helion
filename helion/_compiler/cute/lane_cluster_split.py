@@ -19,6 +19,7 @@ heuristics that emit a rolled split only where the backend takes it.
 from __future__ import annotations
 
 import itertools
+import operator
 from typing import TYPE_CHECKING
 
 import torch
@@ -195,18 +196,20 @@ def _rereads_stored_tile(strategy: TileStrategy, block_id: int) -> bool:
 def _overlaps_itself(tensor: torch.Tensor) -> bool:
     """Whether two indices of ``tensor`` may name one element: with its dims
     of more than one element ordered by stride, one's stride does not pass
-    the offsets the smaller-strided dims reach.  Symbolic sizes or strides
-    count as not overlapping, as everywhere else Helion stores."""
-    dims = []
-    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
-        if not isinstance(size, int) or not isinstance(stride, int):
-            return False
-        if size > 1:
-            dims.append((abs(stride), size))
+    the offsets the smaller-strided dims reach.  A symbolic stride, and a
+    dim beyond one of symbolic size, count as not overlapping, as everywhere
+    else Helion stores."""
+    dims = [
+        (abs(stride), size)
+        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        if isinstance(stride, int) and not (isinstance(size, int) and size <= 1)
+    ]
     reach = 0
-    for stride, size in sorted(dims):
+    for stride, size in sorted(dims, key=operator.itemgetter(0)):
         if stride <= reach:
             return True
+        if not isinstance(size, int):
+            return False
         reach += stride * (size - 1)
     return False
 
@@ -640,11 +643,8 @@ def apply_cluster_split(
     if cluster_split_races(strategy, block_id):
         return
     if _rereads_stored_tile(strategy, block_id):
-        # Refused, not declined: without the split every thread walks
-        # ``cl`` times the elements, and an in-place scan that then takes
-        # the serial fallback across a thread's lanes reads what its earlier
-        # lanes stored (KNOWN_GAPS.md,
-        # cute-serial-scan-rereads-stored-source).
+        # Refused, not declined: without the split, too, a gather reads what its kernel
+        # has stored since the load (KNOWN_GAPS.md, cute-gather-rereads-loaded-tiles).
         raise exc.BackendUnsupported(
             "cute",
             "cute_cluster_n > 1 would split a tile that a scan, a sort or a "

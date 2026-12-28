@@ -2,8 +2,8 @@
 
 Role: device-body pass (the root-exit pipeline).  ``GenerateAST`` leaves a root loop with the rendered
 body in ``codegen.device_function.body``; this runs, in order, the resident
-materializations, the pruned-owner resolution, the lane-loop sinking into
-uniform branches, the nested-reduction normalization, the owner validation,
+materializations, the lifting of row copies, the pruned-owner resolution, the
+lane-loop sinking into uniform branches, the nested-reduction normalization, the owner validation,
 the lane / serial-loop interchange, the two-pass lane split, the marker
 restore, the chunk-recurrence hoist and the grid vector-loop sink; a lane
 loop kept whole by the interchange or split, including a loop around a
@@ -44,6 +44,9 @@ from .nest_check import waits_for_threads
 from .owner_guards import _scalar_uniform_names
 from .placement import place_kept_lane_loops
 from .placement import place_register_tile_accesses
+from .row_copies import check_row_copies
+from .row_copies import lift_row_copies
+from .row_copies import with_copies_apart
 from .split import interchange_lane_outside_serial_reductions
 from .split import sink_lane_loops_into_uniform_branches
 from .split import split_lane_loop_reductions
@@ -145,6 +148,11 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     # any unchanged: scan for them once instead of in each.
     lane_markers = has_lane_reduce_markers(codegen.device_function.body)
     if lane_markers:
+        codegen.device_function.body = lift_row_copies(
+            codegen.device_function,
+            _rename_groups(codegen.device_function),
+            proven_disjoint_pairs,
+        )
         resolve_pruned_lane_owners(
             list(codegen.device_function.body),
             codegen.device_function.cute_state.lanes.reshape_lane_fallbacks,
@@ -251,7 +259,11 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             list(codegen.device_function.body),
             rename_groups=_rename_groups(codegen.device_function),
             masks=tile_masks,
-            proven_disjoint_tensor_pairs=proven_disjoint_pairs,
+            proven_disjoint_tensor_pairs=with_copies_apart(
+                list(codegen.device_function.body),
+                _rename_groups(codegen.device_function),
+                proven_disjoint_pairs,
+            ),
         )
         if knobs.get("cute_defer_tile_reduce") is True:
             # Combine a carried tile sum across the threads once, after its
@@ -262,6 +274,7 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
                 constexpr_values=static_constexpr_values(codegen),
                 new_var=codegen.device_function.new_var,
             )
+    check_row_copies(list(fn.body), _rename_groups(fn))
     if slices := fn.cute_state.lanes.full_slice_lanes:
         fn.body = place_register_tile_accesses(
             list(fn.body),

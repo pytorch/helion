@@ -37,6 +37,7 @@ from .execution_plans import VloopSinkLayoutRefused
 from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
+from .lane_loops.row_copies import LanesTurned
 from .lane_loops.split import _indexes_by_a_static_size
 from .packet_scans import PacketScanRefused
 from .register_tile_admission import RegisterTileUnsupported
@@ -455,7 +456,8 @@ class CuteRegeneration(RetryPolicy):
     - A persistent reduction chooses its register-tile lane nesting from the
       device IR; when the generated body then holds a statement the two-pass
       register-tile schedule cannot place (``register_tile_admission.py``,
-      ``RegisterTileUnsupported``), the kernel is generated again without the
+      ``RegisterTileUnsupported``), or the copy of a row that its loop stores to
+      (``scan_ops.cute_reread``), the kernel is generated again without the
       register tile.  The register tile was the only reason normalization kept
       a reduction thread count below the extent persistent, so the retry
       re-normalizes ``config`` with register tiles withheld: the looped
@@ -501,7 +503,11 @@ class CuteRegeneration(RetryPolicy):
       (``CuteEnvState.scalar_whole_tile_roots``).  The names of the abandoned
       pass must not survive it: ties in the reuse and the placement of shared
       buffers go by name.  The config and a caller's graphs stay as they are.
-
+    - A sort, a top-k or a scan of a stored row copies the row unless the lanes of a
+      thread, run upward, still find it in memory; when a later reverse scan runs them
+      downward (``LanesTurned``), the kernel is generated again with these lanes
+      turned from the first one on (``CuteEnvState.turned_lane_loops``), which copies
+      the row if it now has to.  The config and a caller's graphs stay as they are.
     - A config gives a scanned row to its threads in runs of packets
       (``cute/packet_scans.py``); where the lowering refuses the kernel with such a
       row (a lane loop over several elements, where the lanes of the other scans may
@@ -510,8 +516,9 @@ class CuteRegeneration(RetryPolicy):
 
     The retries compose: the register tile is admitted afresh on the knob-off
     pass, and the sink pass runs on the rolled body of a rejected register
-    tile.  Each fires at most once per ``generate_ast`` call (its repair
-    switches off what raised it), that of the whole tiles once per root.
+    tile.  Each fires at most once per generation (its repair switches off what raised
+    it), that of the whole tiles once per root and that of the turned lanes once per loop
+    of a layout.
 
     ``run`` starts all of this over, from the first config, where it ends in a refusal
     and an access got a packet that plain arithmetic does not prove, and may generate
@@ -527,6 +534,7 @@ class CuteRegeneration(RetryPolicy):
         VloopSinkLayoutRefused,
         WholeTileProductsTooLarge,
         PacketScanRefused,
+        LanesTurned,
     )
 
     def _run_without_refused_packets(
@@ -620,7 +628,9 @@ class CuteRegeneration(RetryPolicy):
         layout_disabled = env_state.vloop_sink_reduction_layout_disabled
         # The ids are those of this kernel's roots; a stage's are its own.
         scalar_roots = env_state.scalar_whole_tile_roots
+        turned_loops = env_state.turned_lane_loops
         env_state.scalar_whole_tile_roots = frozenset()
+        env_state.turned_lane_loops = frozenset()
         packet_scans_disabled = env_state.packet_scans_disabled
         try:
             yield
@@ -629,6 +639,7 @@ class CuteRegeneration(RetryPolicy):
             env_state.vloop_sink_reduction_layout_planned = layout_planned
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
             env_state.scalar_whole_tile_roots = scalar_roots
+            env_state.turned_lane_loops = turned_loops
             env_state.packet_scans_disabled = packet_scans_disabled
 
     def repair(
@@ -637,6 +648,13 @@ class CuteRegeneration(RetryPolicy):
         env = CompileEnvironment.current()
         env_state = cute_env_state(env)
         env_state.vloop_sink_reduction_layout_planned = False
+        if isinstance(signal, LanesTurned):
+            if signal.loops <= env_state.turned_lane_loops:
+                return None
+            env_state.turned_lane_loops |= signal.loops
+            return config
+        # Another layout may have other lanes.
+        env_state.turned_lane_loops = frozenset()
         if isinstance(signal, RegisterTileUnsupported):
             if env_state.register_tile_disabled:
                 return None

@@ -47,10 +47,13 @@ if TYPE_CHECKING:
     import torch
     from torch.fx.node import Node
 
+    from ... import exc
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
+    from ..tile_strategy import DeviceGridState
+    from ..tile_strategy import DeviceLoopState
     from .attention_plan import AttentionScorePlan
     from .bf16_kv_attention import Bf16KvAttentionMatch
     from .bf16_kv_attention import Bf16KvAttentionPlan
@@ -277,6 +280,10 @@ class CuteEnvState:
     # ``generate_ast`` while it regenerates a kernel that the lowering refused with
     # such a row in packets (``PacketScanRefused``).
     packet_scans_disabled: bool = False
+    # The loops over a thread's lanes (``scan_ops._around_in_the_lanes``) that a scan
+    # turned behind a reader of a stored row, which had taken them to run upward: set by
+    # ``generate_ast`` while it regenerates such a kernel (``LanesTurned``).
+    turned_lane_loops: frozenset[tuple[int, int]] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -307,6 +314,16 @@ class CuteCodegenState:
     # The storage byte behind a boolean load or dtype view.
     bool_storage_bytes: dict[torch.fx.Node, str] = dataclasses.field(
         default_factory=dict
+    )
+    # The lane loops that a sort, a top-k or a scan of a stored row takes to run upward
+    # (``scan_ops._lanes_find_the_loaded_row``): the owner, the variable and the key.
+    ascending_lanes: list[
+        tuple[DeviceGridState | DeviceLoopState, str, tuple[int, int]]
+    ] = dataclasses.field(default_factory=list)
+    # The errors of row copies that nothing orders with a store to another tensor
+    # (``scan_ops._stores_before_reread``), raised at the end of their root.
+    unordered_row_copies: list[exc.BackendUnsupported] = dataclasses.field(
+        default_factory=list
     )
     # Original offset and bounds of a source read replayed by a pointer-table copy.
     table_load_coordinates: dict[torch.fx.Node, tuple[str, str | None]] = (

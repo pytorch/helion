@@ -32,6 +32,7 @@ from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from .._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
+from .._ast_pass_utils import HELION_ROW_COPY_ATTR
 from .._ast_pass_utils import _is_proven_relocatable_call
 from .._ast_pass_utils import block_uniform_scalar
 from .._ast_pass_utils import call_path_str
@@ -1303,7 +1304,10 @@ def _validated_owner_store(stmt: ast.AST) -> ast.Call | None:
         raise exc.BackendUnsupported(
             "cute", "cannot infer whether a standalone call has side effects"
         )
-    if not _has_observable_memory_write(stmt):
+    if not _has_observable_memory_write(stmt) or getattr(
+        stmt, HELION_ROW_COPY_ATTR, False
+    ):
+        # The copy of a row for a sort fills an array of the thread's own registers.
         return None
     stores = [
         node

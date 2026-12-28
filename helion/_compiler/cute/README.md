@@ -90,8 +90,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    reduction's packet stores take from
    `CuteLoopedReductionEmitter.finish_lane_loop_body`.
 4. **generate_ast** (`generate_ast.py`, core) -- `retry_policy()` wraps every
-   pass (`CuteRegeneration`: seven signals, each at most once per generation,
-   one of them once per root, section 3.3); `kernel_generators()` is tried
+   pass (`CuteRegeneration`: nine signals, each at most once per generation, one of
+   them once per root and one once per loop of a layout, section 3.3);
+   `kernel_generators()` is tried
    first (the `KernelGenerator`s, first match wins); otherwise `pre_codegen`
    runs the planner cascade (section 3.2), `GenerateAST.visit_For` tries
    `root_emitters()` for each root (in the order `test/test_cute_root_emitters.py`
@@ -2025,10 +2026,17 @@ refused the tile-first reduction layout `cute_vloop_sink` planned) with the
 knob still on and the default layout.  After `WholeTileProductsTooLarge` (the
 operand copies of tensor-core products over whole tiles do not fit a computed
 fragment's shared memory) it keeps the config, and those products of the root
-stay in the scalar loop.  All of this can run twice for a kernel that indexes by a
-static size (`CuteRegeneration.run`): first with the helpers of `torch.fmax`,
-`torch.fmin` and the exact GELU as calls of unknown effects, whose refusal stands.  If
-a proof asked for one, a second generation, with pure helpers, gives the code.
+stay in the scalar loop.  After `LanesTurned` (a reverse scan runs lanes
+downward that a sort, a top-k or a scan of a stored row before it took to run upward)
+it keeps the config too, and that first reader turns the lanes and copies the
+row if it has to.  After `PacketScanRefused` (the lowering refused a kernel with a row
+that is scanned in packets) the row has the lanes of the other scans.  If all of this
+ends in a refusal and an access got a packet that only `chunk_lanes` proves,
+`CuteRegeneration.run` starts a second generation without such packets, in which each
+signal can fire again.  And all of it can run twice for a kernel that indexes by a
+static size: first with the helpers of `torch.fmax`, `torch.fmin` and the exact GELU as
+calls of unknown effects, whose refusal stands.  If a proof asked for one, a second
+generation, with pure helpers, gives the code.
 `materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.

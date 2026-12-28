@@ -1770,7 +1770,7 @@ def _emit_cute_rank_sort(
         axis,
         descending,
         out_pos,
-        select_if=None if k is None else f"{out_pos} < {k}",
+        k=k,
     )
     for statement in statements:
         ctx.cg.add_statement(statement_from_string(statement))
@@ -2098,9 +2098,8 @@ def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
     input_node = node.args[0]
     assert isinstance(input_node, Node)
     input_tensor = input_node.meta["val"]
-    load = _env_arg(ctx, input_node)
-    if not isinstance(load, CuteSortableLoad):
-        load = input_node.meta.get("cute_sortable_load")
+    loaded = _env_arg(ctx, input_node)
+    load = input_node.meta.get("cute_sortable_load")
     if not isinstance(load, CuteSortableLoad):
         raise exc.BackendUnsupported("cute", "torch.topk input")
     if not topk_outputs_keep_sort_lanes(node):
@@ -2110,9 +2109,10 @@ def codegen_topk_cute(ctx: LoweringContext, node: Node) -> object:
             "elements are held on the lanes of the sorted input dim",
         )
     if k == 1 and CompileEnvironment.current().known_equal(input_tensor.shape[-1], 1):
-        # A singleton keeps its original masked load and has index zero. Its
-        # size-one axis has no block owner or sorting coordinates to publish.
-        return load.expr, expr_from_string("cutlass.Int64(0)")
+        # A singleton keeps the value that its masked load gave and has index
+        # zero. Its size-one axis has no block owner or sorting coordinates to
+        # publish.
+        return loaded, expr_from_string("cutlass.Int64(0)")
     result = _emit_cute_rank_sort(
         ctx, node, load, input_tensor, descending=largest, k=k
     )
