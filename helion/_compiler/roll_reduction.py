@@ -664,6 +664,66 @@ class ReductionRoller:
             self._merged_values[value] = kept
         return self._merged_values[value]
 
+    def _reduction_arg(self, node: torch.fx.Node) -> torch.fx.Node:
+        """Rebuild a literal stack and its pointwise consumers per chunk.
+
+        The stack axis has no block symbol, so the roller leaves the full
+        stack outside the loop. Only copy the selector and pure arithmetic
+        into the sweep. The selected rows (including any loads or effects)
+        remain outer arguments, as does the full stack for other readers.
+        """
+        size = self.rdim.size
+        if not isinstance(size, int) or node not in self.outer_nodes:
+            return self.get_inner_arg(node)
+
+        def occurrences(arg: torch.fx.Node) -> int:
+            value = arg.meta.get("val")
+            if not isinstance(value, torch.Tensor):
+                return 0
+            return sum(isinstance(dim, int) and dim == size for dim in value.shape)
+
+        # An equal literal on another axis would be sliced by the same
+        # mask. Require a single unambiguous axis throughout the chain.
+        if (
+            occurrences(node) != 1
+            or CompileEnvironment.current().codegen_name != "triton"
+        ):
+            return self.get_inner_arg(node)
+        pending = [node]
+        needed: set[torch.fx.Node] = set()
+        while pending:
+            current = pending.pop()
+            if current in needed:
+                continue
+            needed.add(current)
+            if current.target is torch.ops.aten.stack.default:
+                tensors = current.args[0]
+                assert isinstance(tensors, (list, tuple))
+                if len(tensors) != size:
+                    return self.get_inner_arg(node)
+                continue
+            if current.target is not _tracing_ops._mask_to and not (
+                isinstance(current.target, torch._ops.OpOverload)
+                and torch.Tag.pointwise in current.target.tags
+                and not is_impure_node(current)
+            ):
+                return self.get_inner_arg(node)
+            sources = [arg for arg in current.all_input_nodes if occurrences(arg)]
+            if not sources or any(occurrences(arg) != 1 for arg in sources):
+                return self.get_inner_arg(node)
+            pending.extend(sources)
+
+        copies: dict[torch.fx.Node, torch.fx.Node] = {}
+        for original in sorted(needed):
+            copied = self.inner_graph.node_copy(
+                original,
+                lambda arg: copies[arg] if arg in copies else self.get_inner_arg(arg),
+            )
+            if original.target is torch.ops.aten.stack.default:
+                copied.meta["rolled_stack"] = self.rdim.block_id
+            copies[original] = copied
+        return copies[node]
+
     def get_inner_arg(self, node: torch.fx.Node) -> torch.fx.Node:
         """Get the input node for the inner graph"""
         if node in self.inner_nodes:
@@ -1260,17 +1320,19 @@ class ReductionRoller:
                     for n in node.all_input_nodes
                 ):
                     self.start_new_graph()
+                reduction = self.is_reduction(node)
+                read = self._reduction_arg if reduction else self.get_inner_arg
                 new_node = self.inner_graph.create_node(
                     node.op,
                     node.target,
-                    *map_arg((node.args, node.kwargs), self.get_inner_arg),
+                    *map_arg((node.args, node.kwargs), read),
                     name=node.name,
                 )
                 new_node.meta.update(node.meta)
                 self.inner_nodes[node] = new_node
                 self.inner_count += self.is_nontrivial(node)
                 self._inner_has_effect |= has_effect
-                if not self.is_reduction(node):
+                if not reduction:
                     self.inner_available.add(node)
             else:
                 if (

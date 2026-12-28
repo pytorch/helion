@@ -5010,78 +5010,25 @@ inputs with two seeds, six element layouts and three loop layouts.
   is right.
 - Pinned by: `test/test_triton_loop_starts.py::test_a_snippet_beyond_arithmetic_keeps_the_code_of_its_kernel`.
 
-## triton-tuple-scan-can-lose-a-later-tile-extent
-
-- Area: Triton reverse tuple scans that mix a padded-width operand with a
-  tile-extent operand.
-- What is wrong: in `hl.tile(5, block_size=8)`, scan
-  `(hl.full([5], 2, torch.int32), x[tile] + 2)` in reverse, multiplying
-  the first slot and summing the second. With five input ones, the last
-  live pair can be `(16, 9)` rather than `(2, 3)`. Two distinct tiles
-  over five values likewise produce `(16, 9, 9)` when the two later
-  slots are summed. In contrast, scanning factories declared as `[8]`
-  and `[tile.block_size]` really has eight values. Its position four must
-  give `(16, 12)` for fills two and three and must not be truncated to
-  `(2, 3)`.
-- Since: the known missing bound and the correct full-width control
-  reproduce on GB300 at `cf3ff1757` and with the literal scan
-  correction. The 4,096-row two-tile control has identical results on
-  those revisions.
-- Why deferred: A tile's live extent and its full block size can share one
-  fake symbol. A repair must carry the source distinction through tuple
-  operands and match bounds of separately generated tiles. Borrowing a
-  later symbol's predicate broke the correct eight-value program on GB300.
-- Pinned by: `test/test_associative_scan.py::TestAssociativeScan::test_declared_block_size_in_tuple_scan_keeps_its_full_width`
-  protects the previously correct eight-lane case.
-
 ## triton-scalar-view-rank-in-scan-combines
 
-- Area: rank-changing views in multidimensional Triton scans, callbacks
-  that require a vector trace, and scans and reductions with varying
-  intermediate lanes. The compiler can fold views of uniform values in
-  callbacks traced on scalars, including expanded scalars and constant fills.
-- What is wrong: use this combine in a reverse `hl.associative_scan` over
-  float32 `[2, 3, 4]` with block size 4:
-
-  ```python
-  def combine(a, b):
-      weights = torch.arange(1, 3, device=b.device).view(2, 1)
-      return (a.unsqueeze(0) * b * weights)[0, 0]
-  ```
-
-  Selecting the product with weight 1 should give `[24, 12, 4]`.
-  Binding for the CPU interpreter or B200 raises `InductorLoweringError`
-  because `aten.select.int` returned a `ReinterpretView` where the
-  lowering expects a storage box.
-
-  In a 2-by-2 int32 tile scan along dim 1, even a simple
-  `return (a.unsqueeze(0) * b).squeeze(0)` fails native Triton
-  compilation on B200. The helper treats a scalar as a block.
-
-  The combine is traced on one row, so its arithmetic has the dtypes of
-  one row whatever the tile holds. With `v = a | b`, a scan of int32
-  `[256, 1]` along dim 1 by `(v.byte() | v.squeeze(0)).int()` ends in 1 on
-  Triton. In eager it does so for a tile of one row, where the `squeeze`
-  drops the dim, and ends in 257 for two rows. The arms of a `torch.where`
-  are left to Triton's own promotion instead:
-  `torch.where(v == 0, v.byte(), v.squeeze(0)).int()` ends in 257, which is
-  right for two rows, and wrong for a tile or tail of one, where eager
-  gives 1.
-- Since: reproduced on main `2a0362bc2` and with uniform views folded, the
-  scans of `[256, 1]` at `161507efc` in Triton's CPU interpreter.
-- Why deferred: the combine receives scalar slots. A varying vector like
-  `weights` cannot be represented by one scalar. Handling these graphs
-  takes a lowering that tracks which element each consumer reads through
-  indexing, broadcasting and reshaping, or supports vector temporaries
-  inside Triton's scalar combine region. A multidimensional scan passes
-  slices in reference mode. Their extents depend on the tile and its
-  tail. Treating a whole slice as one element can change whether
-  `squeeze(0)` removes an axis and therefore which dtype wins. In a
-  scan of two rows of `[256, 1]`, folding a squeeze of one arm of a
-  `where` changed both final values from 257 to 1. Correct folding needs
-  the slice shapes for each configuration and tail.
-- Pinned by: none for varying lanes. The uniform case is covered by
-  `test/test_padded_range_reduction.py::test_uniform_views_preserve_scalar_promotion`.
+- Area: dtype promotion after a rank-changing view in a multidimensional
+  Triton scan combine. The varying-lane and scalar indexing failures
+  previously listed here are fixed.
+- What is wrong: scan int32 rows `[256, 1]` along dim 1 with two rows per
+  tile. Set `v = a | b` in the combine. Eager ends in 257 on both rows
+  of a full tile and 1 on a single row or tail, where `v.squeeze(0)`
+  removes the row dimension. Triton ends in 1 for every row with
+  `(v.byte() | v.squeeze(0)).int()` and 257 for every row with
+  `torch.where(v == 0, v.byte(), v.squeeze(0)).int()`.
+- Since: reproduced at `161507efc` and on `main` at `21ea95a4c` in
+  Triton's CPU interpreter, including a three-row input. At the latter
+  revision both results hold with dtype assertions on or off.
+- Why deferred: tracing on a single row fixes arithmetic dtypes too
+  early, while Triton promotes the two arms of `where` itself. A correct
+  lowering must track the live slice rank for each configuration and tail.
+- Pinned by: `test/test_padded_range_reduction.py::test_scalar_combine_inputs_preserve_eager_promotion`
+  checks the full two-row `where` case. No pin for the wrong results.
 
 ## triton-interpreter-bfloat16-custom-comparison-and-constant
 
@@ -5149,20 +5096,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   the live value. Truncating the destination would drop updates.
 - Pinned by: none. The nonzero five-element example was reproduced on
   GB300 and compared with reference execution.
-
-## triton-saved-reduction-chunk-does-not-slice-a-stack-selector
-
-- Area: Triton reduction rolling over a materialized `torch.stack`.
-- What is wrong: In an eight-element tile of fp32 ones, set
-  `v = x[tile]+1` and store `torch.stack((v,v,v)).prod(0)`. With
-  `reduction_loops=[2]`, SM103a reports ShapeMismatch between the two-row
-  rolled operand and the full four-row selector.
-- Since: main as of `1c9e9cbc7`.
-- Why deferred: The fix needs coordinated slicing or root-local
-  persistence across the reduction roller, factories and index
-  expressions. Pinning a whole shared slot can push an independent
-  32768-by-64 row sum past Triton's maximum tensor size.
-- Pinned by: none for this saved chunk on this revision.
 
 ## generated-kernel-name-can-shadow-a-backend-helper
 

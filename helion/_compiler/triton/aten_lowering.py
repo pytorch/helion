@@ -224,12 +224,17 @@ def codegen_stack(ctx: LoweringContext, node: Node) -> object:
     if n == 0:
         raise ValueError("Cannot stack empty tensor list")
 
-    # Round up to power of 2 for efficient masking
-    padded_size = 1 << (n - 1).bit_length()
-
-    # Create index array [0, 1, 2, 3, ...] for tensor selection
-    idx = ctx.cg.device_function.new_var("stack_idx")
-    ctx.cg.add_statement(statement_from_string(f"{idx} = tl.arange(0, {padded_size})"))
+    # A rolled stack selects the rows at roffset + local in this chunk.
+    if (block := node.meta.get("rolled_stack")) is not None:
+        idx = ctx.cg.rolled_reduction_index_var(
+            CompileEnvironment.current().block_sizes[block].var
+        )
+        assert idx is not None
+    else:
+        idx = ctx.cg.device_function.new_var("stack_idx")
+        ctx.cg.add_statement(
+            statement_from_string(f"{idx} = tl.arange(0, {next_power_of_2(n)})")
+        )
 
     # Map the logical stack axis to its position after tile compaction.
     input_node = tensors[0]
