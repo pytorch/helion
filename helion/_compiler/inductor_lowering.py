@@ -73,6 +73,8 @@ from .compile_environment import _symint_sympy_expr
 from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .helper_function import HelperCodegen
+from .helper_function import traced_on_vectors
 from .host_function import HostFunction
 from .host_function import float_rounding
 from .inductor_lowering_extra import check_scalar_operand
@@ -3046,6 +3048,9 @@ class GraphInterpreter(LoweringContext, Interpreter):
             settings.debug_dtype_asserts
             and isinstance(val, torch.Tensor)
             and not delayed_result
+            and not (
+                isinstance(self.cg, HelperCodegen) and traced_on_vectors(node.graph)
+            )
         ):
             # Skip pure view ops; their dtype matches their input, which we've likely asserted already
             if node.op == "call_function" and node.target in (

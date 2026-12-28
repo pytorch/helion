@@ -1426,8 +1426,13 @@ def test_scalar_combine_refusal_does_not_retry_a_vector() -> None:
 @onlyBackends(["triton"])
 @helion._testing.skipIfTileIR("exercises Triton's interpreter")
 @helion._testing.skipIfRefEager("interprets compiled Triton helpers")
-def test_scalar_combine_inputs_preserve_eager_promotion(tmp_path, monkeypatch):
-    @helion.kernel(static_shapes=True, autotune_effort="none")
+@pytest.mark.parametrize("asserts", [False, True])
+def test_scalar_combine_inputs_preserve_eager_promotion(
+    tmp_path, monkeypatch, asserts: bool
+) -> None:
+    @helion.kernel(
+        static_shapes=True, autotune_effort="none", debug_dtype_asserts=asserts
+    )
     def combine(x, y, reduced, scanned, legacy, wide, rows):
         for t in hl.tile(x.size(0), block_size=2):
             reduced[t] = hl.reduce(_where_with_dimensioned_byte, x[t], dim=0, other=0)

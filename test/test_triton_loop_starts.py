@@ -15,6 +15,7 @@ import torch
 import helion
 from helion._compiler.triton.loop_starts import Surroundings
 from helion._compiler.triton.loop_starts import name_loop_starts_apart
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
@@ -424,6 +425,7 @@ tl.store(y, b)
     assert _starts_apart(source) == []
 
 
+@skipIfRefEager("ref eager mode generates no code")
 @pytest.mark.parametrize(
     ("snippet", "starts"),
     [
@@ -468,6 +470,7 @@ def test_a_snippet_beyond_arithmetic_keeps_the_code_of_its_kernel(
     assert ("= tl.where(True, " in code) == starts
 
 
+@skipIfRefEager("ref eager mode generates no code")
 def test_the_result_of_a_snippet_may_be_its_argument() -> None:
     @helion.kernel(static_shapes=True)
     def fn(x: torch.Tensor) -> torch.Tensor:
@@ -485,6 +488,7 @@ def test_the_result_of_a_snippet_may_be_its_argument() -> None:
     assert "= tl.where(True, " in code
 
 
+@skipIfRefEager("ref eager mode generates no code")
 def test_a_loop_that_gives_the_index_of_a_tile_a_value() -> None:
     # The store reads the index's variable as well (KNOWN_GAPS.md,
     # tile-index-written-by-a-loop-or-branch). The kernel is right only because

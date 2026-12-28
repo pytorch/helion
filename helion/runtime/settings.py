@@ -1421,7 +1421,10 @@ class Settings(_Settings):
             "Set HELION_DISABLE_AUTOTUNER_HEURISTICS=1 to disable globally."
         ),
         "allow_warp_specialize": "If True, allow warp specialization for tl.range calls on CUDA devices.",
-        "debug_dtype_asserts": "If True, emit tl.static_assert checks for dtype after each device node.",
+        "debug_dtype_asserts": (
+            "If True, emit tl.static_assert checks for dtype after each device node, "
+            "except in a combine function that is traced on one-element vectors."
+        ),
         "ref_mode": "Reference mode for kernel execution. Can be RefMode.OFF or RefMode.EAGER.",
         "autotuner_fn": (
             "Function to create an autotuner. "

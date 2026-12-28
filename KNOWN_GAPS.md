@@ -8145,7 +8145,18 @@ these labelled lines.
   In a 2-by-2 int32 tile scan along dim 1, even a simple
   `return (a.unsqueeze(0) * b).squeeze(0)` fails native Triton
   compilation on B200. The helper treats a scalar as a block.
-- Since: reproduced on main `2a0362bc2` and with uniform views folded.
+
+  The combine is traced on one row, so its arithmetic has the dtypes of
+  one row whatever the tile holds. With `v = a | b`, a scan of int32
+  `[256, 1]` along dim 1 by `(v.byte() | v.squeeze(0)).int()` ends in 1 on
+  Triton. In eager it does so for a tile of one row, where the `squeeze`
+  drops the dim, and ends in 257 for two rows. The arms of a `torch.where`
+  are left to Triton's own promotion instead:
+  `torch.where(v == 0, v.byte(), v.squeeze(0)).int()` ends in 257, which is
+  right for two rows, and wrong for a tile or tail of one, where eager
+  gives 1.
+- Since: reproduced on main `2a0362bc2` and with uniform views folded, the
+  scans of `[256, 1]` at `161507efc` in Triton's CPU interpreter.
 - Why deferred: the combine receives scalar slots. A varying vector like
   `weights` cannot be represented by one scalar. Handling these graphs
   takes a lowering that tracks which element each consumer reads through
