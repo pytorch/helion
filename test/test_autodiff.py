@@ -2195,23 +2195,11 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 out[tile] = (x[tile].unsqueeze(1) * w[None, :]).sum(1) * scale[()]
             return out
 
-        @helion.kernel(autotune_effort="none")
-        def scaled_whole(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile in hl.tile(x.size(0), block_size=64):
-                out[tile] = x[:] * scale[()]
-            return out
-
         x = torch.randn(64, device=DEVICE)
         w = torch.randn(5, device=DEVICE)
         scale = torch.tensor(2, dtype=torch.int32, device=DEVICE)
-        # The rank-0 input moves the loop onto the broadcast path, and does
-        # not take the loop over from an x that the forward reads whole.
-        for kernel, args in (
-            (weighted_sum, (x, w)),
-            (scaled_sum, (x, w, scale)),
-            (scaled_whole, (x, scale)),
-        ):
+        # The rank-0 input moves the loop onto the broadcast path.
+        for kernel, args in ((weighted_sum, (x, w)), (scaled_sum, (x, w, scale))):
             with self.subTest(kernel=kernel.fn.__name__):
                 kernel(*args)
                 with self.assertRaisesRegex(

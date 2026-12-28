@@ -13,6 +13,7 @@ import helion
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
+from helion.experimental.autodiff import FXToHelionConverter
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -36,6 +37,23 @@ def _backward(
     return grads if isinstance(grads, tuple) else (grads,)
 
 
+def _backward_and_source(
+    kernel: Kernel[object], grad_out: torch.Tensor, *args: torch.Tensor
+) -> tuple[tuple[torch.Tensor, ...], str]:
+    """``_backward`` and the source of the backward kernel it generates."""
+    sources: list[str] = []
+    convert = FXToHelionConverter.convert
+
+    def record(converter: FXToHelionConverter) -> str:
+        sources.append(convert(converter))
+        return sources[-1]
+
+    with patch.object(FXToHelionConverter, "convert", record):
+        grads = _backward(kernel, grad_out, *args)
+    (source,) = sources
+    return grads, source
+
+
 @helion.kernel(autotune_effort="none")
 def _count_added(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -50,6 +68,32 @@ def _reload_doubled(x: torch.Tensor) -> torch.Tensor:
     for tile in hl.tile(x.size(0), block_size=64):
         out[tile, None] = x[tile].unsqueeze(1)
         out[tile, None] = out[:, None] * 2
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_weight(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * w[:]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_weight_scaled(
+    x: torch.Tensor, w: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * w[:] * s[()]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_scaled(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[:] * s[()]
     return out
 
 
@@ -163,3 +207,23 @@ def test_literal_index_does_not_set_the_iteration() -> None:
     grad_out = torch.randn(64)
     _, grad_y = _backward(_literal_index, grad_out, x, y)
     torch.testing.assert_close(grad_y, (grad_out * x).sum().reshape(1))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
+    # Under one forward tile as long as x, a whole read lines up with the
+    # tile, so a backward in smaller tiles reads it by tile as well. The
+    # rank-0 s takes the broadcast path.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    w = torch.randint(0, 5, (64,))
+    s = torch.tensor(3)
+    grad_out = torch.randn(64)
+    for kernel, args, load, grad_x in (
+        (_tile_long_weight, (x, w), "w_tile = w[tile]", grad_out * w),
+        (_tile_long_weight_scaled, (x, w, s), "w_tile = w[tile_0]", grad_out * w * s),
+        (_tile_long_scaled, (x, s), "x_tile = x[tile_0]", grad_out * s),
+    ):
+        grads, source = _backward_and_source(kernel, grad_out, *args)
+        assert load in source
+        torch.testing.assert_close(grads[0], grad_x)

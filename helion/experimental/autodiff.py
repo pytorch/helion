@@ -5995,7 +5995,7 @@ def _load_meeting(
     axes: dict[Node, _WholeAxes | None],
     mismatched: set[Node],
     real: int,
-) -> tuple[int, bool]:
+) -> tuple[int, bool, bool]:
     """Where a whole load's value first meets another tensor.
 
     Values computed from whole loads alone (``_whole_value_axes``) still
@@ -6006,11 +6006,14 @@ def _load_meeting(
     not pad to the forward's shape. With its axes unknown, a value counts as
     misread when it has more axes than the load's ``real`` ones. A squeeze can
     drop an inserted axis before then, as in
-    ``x[tile, :] * w[None, :, None].squeeze(-1)``.
+    ``x[tile, :] * w[None, :, None].squeeze(-1)``. Last, whether every such
+    value is of rank 1 and takes the load's value as its one wide axis, as
+    ``x[tile] * w[:]`` does under a tile as long as ``w``.
     """
     derived = {load}
     combined = 0
     misread = False
+    elementwise = True
     for node in load.graph.nodes:
         reads = [a for a in node.all_input_nodes if a in derived]
         if not reads:
@@ -6020,7 +6023,8 @@ def _load_meeting(
             continue
         ndim = _node_ndim(node)
         read = max(_node_ndim(a) or 0 for a in reads)
-        combined = max(combined, read if ndim is None else ndim)
+        rank = read if ndim is None else ndim
+        combined = max(combined, rank)
         misread = misread or node in mismatched
         for a in reads:
             value_axes = axes[a]
@@ -6029,7 +6033,13 @@ def _load_meeting(
                 if value_axes is None
                 else not _matches_forward(value_axes)
             )
-    return combined, misread
+            elementwise = (
+                elementwise
+                and rank == 1
+                and value_axes is not None
+                and value_axes[0] == (True,)
+            )
+    return combined, misread, elementwise
 
 
 def _extract_forward_whole_inputs(
@@ -6045,7 +6055,8 @@ def _extract_forward_whole_inputs(
     (``_load_meeting``): ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every
     iteration reads all of such a tensor. Unlike
     ``_extract_forward_untiled_inputs``, a scalar index such as an
-    ``hl.grid`` index keeps a tensor out.
+    ``hl.grid`` index keeps a tensor out, and so does a whole load that
+    only meets other tensors elementwise in a value of rank 1.
 
     Also returns the inputs with a ``None`` after a sliced axis where the
     backward, which reads the tensor without it, would read the value
@@ -6075,9 +6086,12 @@ def _extract_forward_whole_inputs(
         whole[name] = whole.get(name, True) and load in whole_loads
         if load not in whole_loads:
             continue
-        combined, misread = _load_meeting(
+        combined, misread, elementwise = _load_meeting(
             load, axes, mismatched, len(whole_loads[load][1])
         )
+        # A read that lines up with the tile, as x[tile] * w[:] under one
+        # tile as long as w, keeps its per-tile load in the backward.
+        whole[name] = whole[name] and not elementwise
         sliced = [i for i, idx in enumerate(sub_list) if idx is not None]
         if misread and sliced and None in sub_list[sliced[0] :]:
             misread_inputs.add(name)
