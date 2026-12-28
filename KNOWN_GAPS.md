@@ -11782,6 +11782,59 @@ inputs with two seeds, six element layouts and three loop layouts.
   about kernel arguments, which is the user's to make.
 - Pinned by: none.
 
+## cute-forced-persistent-refuses-pid-types-its-facts-restore
+
+- Area: the CuTe backend's tcgen05 GEMMs under
+  `autotune_force_persistent=True` whose persistent pid types the search
+  surface first vetoes and a fact that is registered later restores: the
+  exact-tile FP8 GEMMs of `register_full_tile_schedule_facts` below; by
+  reading, `register_n_edge_cluster_schedule_facts` and
+  `register_pipeline_smem_facts` put pid types back the same way.
+- What is wrong: the binding is refused although the finished surface
+  offers a persistent pid type. The setting takes `flat` and `xyz` away
+  when the compile environment is built;
+  `surface.narrow_autotune_to_validated_configs` then vetoes
+  `persistent_blocked` and `persistent_interleaved`
+  (`_TWO_CTA_PERSISTENT_PID_VETO`), the second of which is the kernel's
+  last pid_type, and `ConfigSpec.disallow_pid_type` refuses to take that
+  one away; the facts that restore the two for such a kernel are
+  registered behind it. `vector_scaled_mm` of
+  `helion._testing.cute_dense_tcgen05` at `scaled_args(128, 5120, 2880)`
+  and at `(4096, 2880, 4096)`, bound on the CPU for a modelled sm_100
+  device: without the setting the spec allows `flat`,
+  `persistent_blocked` and `persistent_interleaved`
+  (`full_tile_restored_pid_types` holds the two); with it the bind
+  raises `BackendUnsupported`, "any pid_type for this kernel. Ruled out
+  flat (autotune_force_persistent is set), xyz
+  (autotune_force_persistent is set), persistent_blocked (tcgen05
+  two-CTA launch-grid contract does not allow persistent pid types
+  here), persistent_interleaved (tcgen05 two-CTA launch-grid contract
+  does not allow persistent pid types here)", which is not what the
+  finished surface would say, with assertions on and under `python -O`
+  alike. At `(256, 2048, 4096)`, where nothing is vetoed, the forced
+  bind keeps the two persistent pid types.
+- Since: on `main` when the entry was added. At `57fd9c067` the same two
+  binds fail with assertions on (`IndexError: tuple index out of range`:
+  the assertion in `ConfigSpec.disallow_pid_type`, then the handler of
+  the failed compile) and succeed under `python -O`, with the two
+  persistent pid types; since #5698, which replaced the assertion by a
+  refusal that stands in every mode, they are refused in both.
+- Why deferred: letting these kernels bind is more than taking the
+  refusal away. The veto and its restoration are two steps of a bind,
+  and the forced removal stands ahead of both because the planner reads
+  which grids are allowed, so the spec is without a pid_type in between,
+  where a failure of any other step would read as this one. And the
+  kernels that bind then reach config repairs that, by reading, hand a
+  restored pid type's unsupported tile the `flat` grid without asking
+  whether it is allowed, which under the setting it is not
+  (`_fix_full_tile_schedule_search_config`,
+  `_fix_n_edge_cluster_schedule_search_config` in
+  `tcgen05_config/repair.py`), as they could under `python -O` before
+  #5698. The fix is the order in which a bind narrows and restores its
+  pid types together with those repairs, for every tcgen05 GEMM under
+  the setting, judged with the setting on a device.
+- Pinned by: none.
+
 ## cute-reduction-in-a-serial-loop-inside-the-lanes
 
 - Area: the CuTe backend, a reduction over a dim of a tile in a device loop
