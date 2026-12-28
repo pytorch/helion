@@ -6136,6 +6136,33 @@ def _tile_extents(forward_graph: torch.fx.Graph) -> list[object]:
     return extents
 
 
+def _same_in_every_iteration(forward_graph: torch.fx.Graph) -> bool:
+    """Whether every iteration of the loop reads and writes the same, as in
+    ``for _ in hl.grid(1): out[:] = x[:] * 2``: no subscript of a load or a
+    store narrows a tensor, no inner loop runs, and no tensor is stored and
+    loaded both."""
+    loaded: set[str] = set()
+    stored: set[str] = set()
+    for n in forward_graph.nodes:
+        target = getattr(n.target, "__name__", "")
+        if target in ("_for_loop", "_for_loop_step"):
+            return False
+        if n.op != "call_function" or target not in ("load", "store"):
+            continue
+        host, sub = n.args[0], n.args[1]
+        if not (
+            isinstance(host, Node)
+            and getattr(host.target, "__name__", "") == "_host_tensor"
+            and isinstance(host.args[0], str)
+        ):
+            return False
+        indices = sub if isinstance(sub, (list, tuple)) else [sub]
+        if not all(idx is None or _is_full_slice(idx) for idx in indices):
+            return False
+        (loaded if target == "load" else stored).add(host.args[0])
+    return not loaded & stored
+
+
 def _extract_forward_whole_inputs(
     forward_graph: torch.fx.Graph, input_loads: set[Node]
 ) -> tuple[dict[str, int], dict[str, str]]:
@@ -6233,6 +6260,10 @@ def _extract_forward_whole_inputs(
             misread_inputs.setdefault(
                 name, "lines up with the tile, but the backward cannot read it by tile"
             )
+    if _same_in_every_iteration(forward_graph):
+        # The backward replays one iteration, which reads no input whole
+        # beside another.
+        return {}, misread_inputs
     ranks = {name: max_load_ndim[name] for name, full in whole.items() if full}
     return ranks, misread_inputs
 

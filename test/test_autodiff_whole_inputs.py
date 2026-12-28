@@ -189,6 +189,14 @@ def _summed_rows_and_count(
 
 
 @helion.kernel(autotune_effort="none")
+def _grid_one_doubled(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for _ in hl.grid(1):
+        out[:] = x[:] * 2
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -394,3 +402,14 @@ def test_grid_loop_whole_read_keeps_its_backward() -> None:
     grad_x, grad_mask = _backward(_grid_rows_weighted, grad_out, x, mask)
     torch.testing.assert_close(grad_x, grad_out * mask)
     torch.testing.assert_close(grad_mask, (grad_out * x).sum(0))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_loop_that_indexes_nothing_reads_no_input_whole() -> None:
+    # Every iteration of the loop doubles all of x, so the backward replays
+    # one.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    grad_out = torch.randn(64)
+    (grad_x,) = _backward(_grid_one_doubled, grad_out, x)
+    torch.testing.assert_close(grad_x, 2 * grad_out)
