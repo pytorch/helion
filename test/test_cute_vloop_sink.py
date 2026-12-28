@@ -436,6 +436,67 @@ def test_a_one_block_atomic_flushes_as_a_vector_only_beside_a_sink(
         assert "_cute_red_add_f32_vec(" not in off
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_sum_beside_equal_columns(
+    x: torch.Tensor, weight: torch.Tensor, rows: torch.Tensor, filled: torch.Tensor
+) -> torch.Tensor:
+    """``_column_sum`` that also stores a weight of the row in all of its columns, and
+    a constant for each column."""
+    out = torch.empty([x.size(1)], dtype=torch.float32, device=x.device)
+    for tile_c in hl.tile(x.size(1)):
+        out[tile_c] = torch.sum(x[:, tile_c].float(), 0)
+        rows[:, tile_c] = weight[:, None]
+        filled[tile_c] = 5.0
+    return out
+
+
+def _values_in_each_list(code: str) -> dict[str, int]:
+    """How many values the kernel appends to each packet's list in one pass."""
+    counts: dict[str, int] = {}
+
+    def visit(stmts: list[ast.stmt], times: int) -> None:
+        for stmt in stmts:
+            append = re.fullmatch(r"(\w+)\.append\(.*\)", ast.unparse(stmt))
+            if append is not None:
+                counts[append[1]] = counts.get(append[1], 0) + times
+            lanes = 1
+            if isinstance(stmt, ast.For):
+                width = re.fullmatch(
+                    r"cutlass\.range_constexpr\((\d+)\)", ast.unparse(stmt.iter)
+                )
+                lanes = 1 if width is None else int(width[1])
+            for field in ("body", "orelse"):
+                visit(getattr(stmt, field, []), times * lanes)
+
+    visit(_kernel_def(code).body, 1)
+    return counts
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_a_value_that_all_lanes_share_fills_its_packet(
+    cpu_only: None, dtype: torch.dtype
+) -> None:
+    """Beside a sunk column sum, a store of one value for all lanes gets a loop over
+    the lanes of its own, which reads no lane coordinate.  Dead code elimination
+    took it for a loop that repeats itself and kept one append of the four, so the
+    packet stored one column of four."""
+    x = torch.empty(3000, 520, dtype=dtype)
+    args = (x, torch.empty(3000, dtype=dtype), x.clone(), torch.empty(520, dtype=dtype))
+    code = _cpu_code(
+        _column_sum_beside_equal_columns,
+        args,
+        **{**_ONE_TILE_COLUMN_SUM, "block_sizes": [16]},
+        cute_vloop_sink=True,
+    )
+    assert "_vsink_vec" in code
+    counts = _values_in_each_list(code)
+    for tensor in ("out", "rows", "filled"):
+        packet = re.search(
+            rf"_cute_store_u\d+_vec\({tensor}\.iterator.*, (\w+)\)", code
+        )
+        assert packet is not None and counts.get(packet[1]) == 4, code
+
+
 def test_lane_unroll_one_keeps_the_rolled_lane_loop(cpu_only: None) -> None:
     x = torch.empty(4096, 4096, dtype=torch.bfloat16)
     code = _cpu_code(
@@ -5181,6 +5242,27 @@ class TestCuteVloopSink(TestCase):
             self.assertIn("_cute_red_add_f32_vec(", code)
         torch.testing.assert_close(out, x.sum(0), atol=1e-3, rtol=1e-4)
         torch.testing.assert_close(count, torch.ones_like(count))
+
+    def test_equal_columns_beside_a_sunk_column_sum(self) -> None:
+        """A constant and a weight of the row reach every column, those of the last,
+        partial tile too."""
+        config = {**_ONE_TILE_COLUMN_SUM, "block_sizes": [16]}
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(3000, 520, device=DEVICE, dtype=dtype)
+                weight = torch.randn(3000, device=DEVICE, dtype=dtype)
+                rows = torch.zeros_like(x)
+                filled = torch.zeros(520, device=DEVICE, dtype=dtype)
+                code, out = code_and_output(
+                    _column_sum_beside_equal_columns,
+                    (x, weight, rows, filled),
+                    **config,
+                    cute_vloop_sink=True,
+                )
+                self.assertIn("_vsink_vec", code)
+                torch.testing.assert_close(out, x.float().sum(0), atol=1e-3, rtol=1e-4)
+                self.assertTrue(torch.equal(rows, weight[:, None].expand_as(x)))
+                self.assertTrue(torch.equal(filled, torch.full_like(filled, 5.0)))
 
     def test_split_column_sum_seeds(self) -> None:
         """A chunked seed and a whole-split one over 4700 rows in splits of
