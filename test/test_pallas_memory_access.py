@@ -432,3 +432,138 @@ def test_dynamic_window_reads_updated_start() -> None:
     assert code.count("make_async_copy(table.at[") == 1
     prefix, _, _ = code.partition("make_async_copy(table.at[")
     assert re.search(r"^ +starts\[\w+\] = 1$", prefix, re.MULTILINE)
+
+
+@onlyBackends(["pallas"])
+def test_computed_dma_index_masks_address_and_result() -> None:
+    # Interpret mode has no grouped DMA. Generate the TPU source on the CPU.
+    @helion.kernel(backend="pallas", static_shapes=True, pallas_interpret=False)
+    def gather(table: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros((8, 128), dtype=table.dtype, device=table.device)
+        for _g in hl.grid(1):
+            for tile in hl.tile(idx.size(0)):
+                rows = idx[tile] + 1
+                out[:, :] = out[:, :] + table[rows, :, :].sum(0)
+        return out
+
+    config = Config(
+        pallas_indirect_access_mode="dma",
+        pallas_loop_type="fori_loop",
+        block_sizes=[128],
+    )
+    table = torch.empty(256, 8, 128)
+    for rows in (100, 128):
+        code = gather.bind((table, torch.ones(rows, dtype=torch.int32))).to_code(config)
+        assert "_gather_copy" in code
+        if rows == 100:
+            assert "safe_index" in code
+            assert re.search(r"table\.at\[safe_index\w*\[_dma_member", code)
+            assert re.search(r"jnp.where\(.*mask.*table_gather_buf\[", code)
+        else:
+            assert "safe_index" not in code
+
+
+@onlyBackends(["pallas"])
+def test_computed_dma_mask_precedes_resident_view() -> None:
+    @helion.kernel(backend="pallas", static_shapes=True, pallas_interpret=False)
+    def view(table: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros((8, 128), dtype=table.dtype, device=table.device)
+        for _g in hl.grid(1):
+            for t in hl.tile(idx.size(0)):
+                rows = 256 - idx[t]
+                selected = table[rows, :, :, :]
+                out[:, :] = out[:, :] + selected[:, 0, :, :].sum(0)
+        return out
+
+    code = view.bind(
+        (torch.empty(256, 2, 8, 128), torch.ones(100, dtype=torch.int32))
+    ).to_code(
+        Config(
+            pallas_indirect_access_mode="dma",
+            pallas_loop_type="fori_loop",
+            block_sizes=[128],
+        )
+    )
+    assert "table.at[safe_index" in code
+    assert code.index("table_gather_buf[...] = jnp.where(") < code.index(
+        "table_gather_buf[:, pl.ds("
+    )
+
+
+@onlyBackends(["pallas"])
+def test_branch_only_window_in_a_sibling_loop() -> None:
+    @helion.kernel(backend="pallas", static_shapes=True)
+    def store(out: torch.Tensor, x: torch.Tensor, flag: int) -> torch.Tensor:
+        for i in hl.tile(x.size(0)):
+            for j in hl.tile(x.size(1)):
+                out[i, j] = x[i, j]
+            for k in hl.tile(x.size(1)):
+                if flag > 0:
+                    out[i, k, None] = x[i, k, None] * 2
+        return out
+
+    code = store.bind((torch.empty(128, 256), torch.ones(128, 256), 1)).to_code(
+        Config(block_sizes=[128, 128, 128], pallas_loop_type="fori_loop")
+    )
+    assert "_hbm_arg_indices" not in code
+
+
+@onlyBackends(["pallas"])
+def test_branch_reuses_a_read_modify_write_window() -> None:
+    @helion.kernel(backend="pallas", static_shapes=True)
+    def update(x: torch.Tensor, flag: int) -> torch.Tensor:
+        for i in hl.tile(x.size(0)):
+            for j in hl.tile(x.size(1)):
+                x[i, j] = x[i, j] + 1
+                if flag > 0:
+                    if flag < 10:
+                        x[i, j] = x[i, j] * 2
+        return x
+
+    code = update.bind((torch.empty(128, 256), 1)).to_code(
+        Config(block_sizes=[128, 128], pallas_loop_type="fori_loop")
+    )
+    assert "make_async_copy(x.at[" in code
+    assert "make_async_copy(x_buf, x.at[" in code
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("static", [False, True])
+def test_explicit_full_slice_stays_staged(static: bool) -> None:
+    @helion.kernel(backend="pallas", static_shapes=static)
+    def copy(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        for _g in hl.grid(1):
+            for t in hl.tile(x.size(0)):
+                out[t, 0:] = x[t, 0:]
+        return out
+
+    code = copy.bind((torch.empty(256, 128), torch.empty(256, 128))).to_code(
+        Config(block_sizes=[128], pallas_loop_type="fori_loop")
+    )
+    assert "make_async_copy(x.at[" in code
+    assert "make_async_copy(out_buf, out.at[" in code
+
+
+@onlyBackends(["pallas"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_full_slice_uses_its_logical_extent_beside_padded_loop(explicit: bool) -> None:
+    @helion.kernel(backend="pallas", static_shapes=True)
+    def copy(
+        x: torch.Tensor, bounded: hl.constexpr
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        a, b = torch.empty_like(x), torch.empty_like(x)
+        for _g in hl.grid(1):
+            for t in hl.tile(128):
+                if bounded:
+                    a[:, t] = x[0:384, t]
+                else:
+                    a[:, t] = x[:, t]
+            for r in hl.tile(384):
+                b[r, :] = x[r, :]
+        return a, b
+
+    code = copy.bind((torch.empty(384, 128), explicit)).to_code(
+        Config(block_sizes=[128, 256], pallas_loop_type="fori_loop")
+    )
+    assert "_ds_pad_dims=" in code
+    assert "make_async_copy(x.at[pl.ds(0, 384)," in code

@@ -258,7 +258,7 @@ class LaneGrid:
             if operand is None or args[1] not in _DTYPES:
                 return None
             if val.dtype == torch.bool:
-                return LaneValue(operand.value != 0, operand.dims)
+                return LaneValue(np.not_equal(operand.value, 0), operand.dims)
             converted = LaneValue(operand.value.astype(np.int64), operand.dims)
             return self.held(converted, val.dtype)
         if target is view_ops.subscript or (
@@ -336,7 +336,7 @@ class LaneGrid:
                     return None
                 return LaneValue(~operand.value, operand.dims)
             if target is aten.logical_not.default:
-                return LaneValue(operand.value == 0, operand.dims)
+                return LaneValue(np.equal(operand.value, 0), operand.dims)
             if target is aten.neg.default and _magnitude(operand.value) >= _MAGNITUDE:
                 return None
             negated = -operand.value if target is aten.neg.default else ~operand.value

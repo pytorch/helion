@@ -642,9 +642,8 @@ class LFBOPatternSearch(PatternSearch):
 
         for i in range(n_samples):
             # Vectorized comparison: how many trees have same leaf as sample i
-            same_leaf: np.ndarray = (
-                leaf_indices == leaf_indices[i : i + 1, :]
-            )  # (n_samples, n_trees)
+            # (n_samples, n_trees)
+            same_leaf = np.equal(leaf_indices, leaf_indices[i : i + 1, :])
             similarity_matrix[i, :] = same_leaf.sum(axis=1) / n_trees
 
         return similarity_matrix
@@ -731,8 +730,8 @@ class LFBOPatternSearch(PatternSearch):
                 if len(selected_indices) == n_selected:
                     break
 
-                same_leaf: np.ndarray = (
-                    leaf_indices == leaf_indices[best_global_idx : best_global_idx + 1]
+                same_leaf = np.equal(
+                    leaf_indices, leaf_indices[best_global_idx : best_global_idx + 1]
                 )
                 similarity_sums += same_leaf.sum(axis=1) / n_trees
 
