@@ -14,6 +14,7 @@ from helion._testing import onlyBackends
 from helion._testing.cute_operand_prologue_kernels import k_b_gelu_mn
 from helion._testing.cute_operand_prologue_kernels import k_b_gelu_nk_inplace
 from helion._testing.cute_operand_prologue_kernels import k_batched_kvec_a
+from helion._testing.cute_operand_prologue_kernels import k_chan_kn_b
 from helion._testing.cute_operand_prologue_kernels import k_chan_nk_b
 from helion._testing.cute_operand_prologue_kernels import k_dropout_bwd_a
 from helion._testing.cute_operand_prologue_kernels import k_dual_scaled_2d_ab
@@ -717,6 +718,46 @@ class TestCuteTcgen05OperandPrologueGPU(TestCase):
         )
         out_wc = bk_wc.compile_config(sk8)(x, w)
         torch.testing.assert_close(out_wc, ref_wc, atol=5e-2, rtol=2e-2)
+
+    @onlyBackends(["cute"])
+    def test_two_groups_on_an_odd_number_of_stages_gpu(self) -> None:
+        """Two groups of warps write A to TMEM from a ring of 3 stages, and each group
+        reads every stage. If neither waits for the other, the launch fails: with a
+        scale for each column at the first call, with one for each 64 rows later."""
+        torch.manual_seed(0)
+        n, k, group = 4096, 4096, 64
+        x = torch.randn((16, k), device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randint(-128, 128, (k, n), device=DEVICE, dtype=torch.int8)
+        pairs = torch.randint(0, 256, (n, k // 2), device=DEVICE, dtype=torch.uint8).T
+        nibbles = torch.stack([pairs & 0xF, pairs >> 4], 1).reshape(k, n).int() - 8
+        s = torch.rand((k // group, n), device=DEVICE, dtype=torch.bfloat16)
+        rows = s.float().repeat_interleave(group, 0)
+        for kernel, args, scaled in (
+            (k_chan_kn_b, (x, w, s[0]), w.float() * s[0].float()),
+            (k_grp_kn_b, (x, w, s), w.float() * rows),
+            (k_i4sym_b, (x, pairs, s), nibbles.float() * rows),
+        ):
+            with self.subTest(kernel=kernel.name):
+                bound = kernel.bind(args)
+                seed = next(
+                    seed.config
+                    for seed in bound.config_spec.compiler_seed_configs
+                    if seed.config.get("tcgen05_a_source") == "tmem"
+                    and seed.config.get("tcgen05_split_k") == 8
+                )
+                run = bound.compile_config(
+                    helion.Config.from_dict(
+                        {
+                            **seed,
+                            "tcgen05_ab_stages": 3,
+                            "tcgen05_prologue_xform_warps": 8,
+                        }
+                    )
+                )
+                expected = x @ scaled.to(x.dtype)
+                for _ in range(30):
+                    out = run(*args)
+                    torch.testing.assert_close(out, expected, atol=1.0, rtol=2e-2)
 
     @onlyBackends(["cute"])
     def test_simt_gemv_b_cast_prologue_sm100_gpu_parity(self) -> None:

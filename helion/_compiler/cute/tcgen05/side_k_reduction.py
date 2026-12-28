@@ -65,6 +65,7 @@ from .operand_prologue import _eval_prologue_chunk
 from .operand_prologue import _final_convert_to_mma
 from .operand_prologue import _k_vec_1d_expr
 from .operand_prologue import dtype_str
+from .operand_prologue import wait_for_other_group
 from .operand_prologue import xform_groups
 from .pointwise_epilogue import LoweredFxDag
 from .pointwise_epilogue import PointwiseInputSpec
@@ -1631,11 +1632,9 @@ def build_a_side_k_reduction_role_stmts(
             f"{ind}if ({xform_step_var} % cutlass.Int32({groups})) == {grp_var}:"
         )
         ind = "        "
-        if ab_stages % groups != 0:
-            lines.append(
-                f"{ind}{ab_pipeline}.sync_object_empty.wait("
-                f"{s_var}, {xform_cons_state}.phase ^ cutlass.Int32(1))"
-            )
+        lines.extend(
+            wait_for_other_group(ind, ab_pipeline, xform_cons_state, ab_stages, groups)
+        )
 
     lines.append(
         f"{ind}cute.arch.mbarrier_wait({a_raw_full_mbar} + {s_var}, {xform_cons_state}.phase)"

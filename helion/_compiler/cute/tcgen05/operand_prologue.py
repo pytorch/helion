@@ -165,6 +165,31 @@ def xform_groups(xform_warps: int) -> int:
     return max(1, xform_warps // 4)
 
 
+def wait_for_other_group(
+    indent: str, pipeline: str, state: str, stages: int, groups: int
+) -> list[str]:
+    """Keep a transform group off a stage that the other group has yet to read.
+
+    Two groups take the K tiles in turn. With 3 stages, group 1 reads K tile 3
+    from the stage from which group 0 reads K tile 0:
+
+        if step % 2 == group:
+            pipe.sync_object_empty.wait(state.index, state.phase ^ 1)
+            pipe.consumer_wait(state)
+
+    TMA may deliver tile 1 before tile 0. Then group 1 is here for tile 3 while
+    the barrier of the stage still waits for tile 0. A barrier counts phases
+    modulo 2, so consumer_wait takes "before tile 0" for "tile 3 has arrived".
+    Without the first wait, which ends when tile 0 was read, group 1 converts the
+    old bytes and frees the stage too early, and the launch fails on GB300. An
+    even number of stages gives each stage to one group.
+    """
+    if stages % groups == 0:
+        return []
+    released = f"{state}.index, {state}.phase ^ cutlass.Int32(1)"
+    return [f"{indent}{pipeline}.sync_object_empty.wait({released})"]
+
+
 def prologue_register_budget(
     xform_warps: int, *, is_side_k: bool = False
 ) -> tuple[int, int, int]:
@@ -3963,11 +3988,9 @@ def _emit_operand_mn_major_inplace_role_stmts(
             f"{ind}if ({xform_step_var} % cutlass.Int32({groups})) == {grp_var}:"
         )
         ind = "        "
-        if ab_stages % groups != 0:
-            lines.append(
-                f"{ind}{ab_pipeline}.sync_object_empty.wait("
-                f"{s_var}, {xform_cons_state}.phase ^ cutlass.Int32(1))"
-            )
+        lines.extend(
+            wait_for_other_group(ind, ab_pipeline, xform_cons_state, ab_stages, groups)
+        )
     lines.append(
         f"{ind}cute.arch.mbarrier_wait({raw_full_mbar} + {s_var}, {xform_cons_state}.phase)"
     )
@@ -4187,11 +4210,11 @@ def _emit_operand_mn_major_role_stmts(ctx: _PrologueEmitCtx) -> None:
             f"{ind}if ({ctx.xform_step_var} % cutlass.Int32({ctx.groups})) == {ctx.grp_var}:"
         )
         ind = "        "
-        if ctx.ab_stages % ctx.groups != 0:
-            lines.append(
-                f"{ind}{ctx.ab_pipeline}.sync_object_empty.wait("
-                f"{ctx.s_var}, {ctx.xform_cons_state}.phase ^ cutlass.Int32(1))"
+        lines.extend(
+            wait_for_other_group(
+                ind, ctx.ab_pipeline, ctx.xform_cons_state, ctx.ab_stages, ctx.groups
             )
+        )
 
     grp_slot_vars = _emit_group_vec_preloads(
         df,
@@ -5372,11 +5395,9 @@ def build_operand_prologue_role_stmts(
             f"{ind}if ({xform_step_var} % cutlass.Int32({groups})) == {grp_var}:"
         )
         ind = "        "
-        if ab_stages % groups != 0:
-            lines.append(
-                f"{ind}{ab_pipeline}.sync_object_empty.wait("
-                f"{s_var}, {xform_cons_state}.phase ^ cutlass.Int32(1))"
-            )
+        lines.extend(
+            wait_for_other_group(ind, ab_pipeline, xform_cons_state, ab_stages, groups)
+        )
 
     # Preload per-K vectors and group scales BEFORE waiting on raw_full_mbar.
     k_vec_blk_vars = _emit_k_vec_preloads(
