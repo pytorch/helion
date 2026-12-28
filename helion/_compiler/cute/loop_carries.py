@@ -30,6 +30,7 @@ from .device_range import int32_range_guard
 from .device_range import needs_wide_increment
 from .lane_merged_carries import check_lane_merged_carries
 from .state import cute_codegen_state
+from .store_order import mark_unordered_stores
 
 if TYPE_CHECKING:
     from ..device_ir import ForLoopGraphInfo
@@ -232,9 +233,10 @@ def prepare_gather_range(loop: DeviceLoopState, cg: GenerateAST) -> None:
 def prepare_device_loop(
     graph_info: ForLoopGraphInfo, state: CodegenState, device_loop: DeviceLoopState
 ) -> None:
-    """Check the lane-merged carries and plan the integer-reduction hoist."""
+    """Check the lane-merged carries, plan the integer-reduction hoist and mark the stores that need no order."""
     from .integer_loop_reduction import prepare
 
+    mark_unordered_stores(graph_info, state, device_loop)
     _check_device_range(state, device_loop)
     check_lane_merged_carries(state, graph_info, device_loop)
     device_loop.integer_reduction_hoist = prepare(graph_info, state, device_loop)

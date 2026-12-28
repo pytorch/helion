@@ -856,8 +856,11 @@ def _packets(node: ast.AST) -> dict[int, tuple[str, str]]:
     beside the per-thread base of its lanes, the packet loads hoisted above
     the V-loop and the store flushes after it.  A packet's address indexes
     the vectorized dimension by the base, which the wrapper's body defines
-    and the V-loop's body advances by its variable; a packet reading no such
-    name, or more than one, is left out (its extent unknown).
+    and the V-loop's body advances by its variable.  The body can define the
+    index of another dimension, too, which does not depend on the loop:
+    ``indices_2 = tile_offset_2 + lane_2`` beside ``lane_base_4 =
+    tile_offset_4 + lane_4 * 8`` in the loop of ``lane_4``.  A packet that
+    reads no such base, or more than one, is left out (its extent unknown).
     """
     packets: dict[int, tuple[str, str]] = {}
     for loop in ast.walk(node):
@@ -869,13 +872,18 @@ def _packets(node: ast.AST) -> dict[int, tuple[str, str]]:
         (vloop,) = vloops
         assert isinstance(vloop, ast.For) and isinstance(vloop.target, ast.Name)
         around = [statement for statement in loop.body if statement is not vloop]
-        defined = {
-            target.id
-            for statement in around
-            if isinstance(statement, ast.Assign)
-            for target in statement.targets
-            if isinstance(target, ast.Name)
-        }
+        defined: set[str] = set()
+        moving = _names_mentioned(loop.target, {})
+        for statement in around:
+            if isinstance(statement, ast.Assign):
+                names = {
+                    target.id
+                    for target in statement.targets
+                    if isinstance(target, ast.Name)
+                }
+                defined |= names
+                if _names_mentioned(statement.value, {}) & moving:
+                    moving |= names
         for statement in around:
             for call in ast.walk(statement):
                 if not (isinstance(call, ast.Call) and _is_packet_call(call)):
@@ -884,6 +892,8 @@ def _packets(node: ast.AST) -> dict[int, tuple[str, str]]:
                 if address is None:
                     continue
                 bases = _names_mentioned(address, {}) & defined
+                if len(bases) > 1:
+                    bases &= moving
                 if len(bases) == 1:
                     packets[id(call)] = (vloop.target.id, bases.pop())
     return packets
@@ -1936,30 +1946,37 @@ def _simple_statements(node: ast.AST) -> list[ast.AST]:
     return [statement for statement, _guards in _guarded_statements(node)]
 
 
-def _guarded_statements(
-    node: ast.AST, guards: frozenset[str] = frozenset()
-) -> list[tuple[ast.AST, frozenset[str]]]:
-    """The simple statements of ``node`` (``_simple_statements``), each with the conjuncts of the branches around it inside ``node``, ``guards`` included.
+def _guarded_statements(node: ast.AST) -> list[tuple[ast.AST, frozenset[str]]]:
+    """The simple statements of ``node`` (``_simple_statements``), each with the conjuncts of the branches around it inside ``node``."""
+    return [(statement, guards) for statement, guards, _ in _nested_statements(node)]
+
+
+_Compound = ast.For | ast.While | ast.If
+
+
+def _nested_statements(
+    node: ast.AST,
+    guards: frozenset[str] = frozenset(),
+    around: tuple[_Compound, ...] = (),
+) -> list[tuple[ast.AST, frozenset[str], tuple[_Compound, ...]]]:
+    """The simple statements of ``node``, each with the conjuncts of the branches around it and with the loops and branches themselves, outermost first.
 
     A branch's body runs under the conjuncts of its test (``_conjuncts``);
     its else branch and a loop's body under those around the branch or
-    loop.
+    loop.  ``guards`` and ``around`` are those around ``node``.
     """
-    if isinstance(node, (ast.For, ast.While, ast.If)):
-        inside = guards | _conjuncts(node.test) if isinstance(node, ast.If) else guards
-        return [
-            *(
-                pair
-                for child in node.body
-                for pair in _guarded_statements(child, inside)
-            ),
-            *(
-                pair
-                for child in node.orelse
-                for pair in _guarded_statements(child, guards)
-            ),
-        ]
-    return [(node, guards)]
+    if not isinstance(node, (ast.For, ast.While, ast.If)):
+        return [(node, guards, around)]
+    around = (*around, node)
+    inside = guards | _conjuncts(node.test) if isinstance(node, ast.If) else guards
+    return [
+        *(s for child in node.body for s in _nested_statements(child, inside, around)),
+        *(
+            s
+            for child in node.orelse
+            for s in _nested_statements(child, guards, around)
+        ),
+    ]
 
 
 def _dependent_names(

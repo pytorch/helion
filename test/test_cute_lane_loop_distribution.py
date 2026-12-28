@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import contextlib
 import dataclasses
 import gc
 import itertools
@@ -52,6 +53,7 @@ from helion._compiler.ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from helion._compiler.ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
+from helion._compiler.ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from helion._compiler.ast_read_writes import ReadWrites
 from helion._compiler.cute.address_maps import AddressMaps
 from helion._compiler.cute.address_maps import _tighter
@@ -5087,6 +5089,118 @@ def test_mapped_read_in_a_lane_loop_rejects_the_config(kernel: object) -> None:
         _generate(kernel, _mapped_args(), **_EIGHT_LANES_PER_THREAD_CONFIG)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_through_rows_in_a_loop(
+    x: torch.Tensor, rows: torch.Tensor, v: torch.Tensor
+) -> None:
+    # Where the rows are equal, the last iteration to reach a column stores it.
+    for b in hl.tile(x.size(0) // 8):
+        for i in hl.tile(0, 8, block_size=1):
+            row = 8 * b.index[:, None] + rows[:][None, :]
+            column = 32 * i.index[:, None] + hl.arange(1024)[None, :]
+            x[row, column] = v[i, :].expand(b, 1024)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_at_an_offset_that_the_loop_carries(x: torch.Tensor, v: torch.Tensor) -> None:
+    # The last iteration to reach a column stores it.
+    for b, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        offset = hl.zeros([b, c], dtype=torch.int32)
+        for i in hl.grid(8):
+            x[b.index[:, None], offset + c.index[None, :]] = v[i].expand(b, c)
+            offset = offset + 32
+
+
+def test_a_store_at_a_carried_offset_ends_its_iteration_with_a_barrier() -> None:
+    args = (torch.empty(16, 2048), torch.empty(8))
+    code = _generate(_store_at_an_offset_that_the_loop_carries, args)
+    (loop,) = _loops(_kernel_function(code), "tile_offset_2")
+    assert _barrier_positions(loop.body) == [len(loop.body) - 1], code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_beside_a_gather_near_the_int32_end(
+    x: torch.Tensor,
+    p: torch.Tensor,
+    v: torch.Tensor,
+    one: torch.Tensor,
+    out: torch.Tensor,
+    begin: int,
+    end: int,
+) -> None:
+    # Each tile of ``t`` stores once to ``x``.  The gather gives the loop a wider
+    # counter; each thread stores to an element of its own beside it.
+    for row in hl.grid(2):
+        for t in hl.tile(begin, end):
+            for c in hl.tile(64):
+                x[row, p[t.begin - begin, c]] = v[t.end - begin - 1, c]
+            q = t.index - t.begin
+            out[row, q] = torch.gather(one[:], 0, (q * 0).to(torch.int64))
+
+
+def test_a_store_in_a_loop_with_a_wider_counter_is_ordered() -> None:
+    begin = 2**31 - 9
+    args = (
+        torch.empty(2, 64),
+        torch.empty(8, 64, dtype=torch.int32),
+        torch.empty(8, 64),
+        torch.empty(1, dtype=torch.int32),
+        torch.empty(2, 8, dtype=torch.int32),
+        begin,
+        begin + 8,
+    )
+    code = _generate(
+        _store_beside_a_gather_near_the_int32_end, args, block_sizes=[2, 64]
+    )
+    (loop,) = _loops(_kernel_function(code), "gather_counter")
+    # Of this loop, not of the loop over the columns.
+    assert any(map(is_barrier, loop.body)), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_at_an_offset_that_a_while_loop_carries(
+    x: torch.Tensor, v: torch.Tensor, n: torch.Tensor
+) -> None:
+    # From the second pass of the ``while`` loop on, two iterations of ``i`` meet.
+    for b, c in hl.tile([x.size(0), 64], block_size=[1, 64]):
+        step = n[b.begin] * 0
+        while step < n[b.begin]:
+            for i in hl.grid(2):
+                column = c.index + 32 * step * i
+                x[b.index[:, None], column[None, :]] = v[i, c][None, :]
+            step = step + 1
+
+
+def test_a_store_at_an_offset_of_a_while_loop_rejects_the_config() -> None:
+    # Before the loop the offset is zero.  No barrier can go into the ``while`` loop,
+    # which some threads may leave earlier.
+    args = (
+        torch.empty(16, 128),
+        torch.empty(2, 64),
+        torch.empty(16, dtype=torch.int32),
+    )
+    with pytest.raises(exc.BackendUnsupported, match="inside a branch"):
+        _generate(_store_at_an_offset_that_a_while_loop_carries, args)
+
+
+def test_a_store_through_loaded_rows_ends_its_iteration_with_a_barrier() -> None:
+    args = (
+        torch.empty(16, 2048),
+        torch.empty(1024, dtype=torch.int32),
+        torch.empty(8, 1024),
+    )
+    code = _generate(
+        _store_through_rows_in_a_loop, args, block_sizes=[1], num_threads=[1, 1024]
+    )
+    (loop,) = _loops(_kernel_function(code), "tile_offset_1")
+    assert _barrier_positions(loop.body) == [len(loop.body) - 1], code
+    # The second element of a thread runs all iterations after the first one's.
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        _generate(
+            _store_through_rows_in_a_loop, args, block_sizes=[1], num_threads=[1, 32]
+        )
+
+
 def test_next_column_read_beside_the_store_gets_a_barrier() -> None:
     # The stencil neighbour along the column threads: one barrier between
     # the read and the store, none for the row lanes (the rows are each
@@ -5686,6 +5800,8 @@ def _repeated_loop_nest(
     regions: Sequence[tuple[int, tuple[object, ...]]] = (),
     constants: dict[str, int] | None = None,
     definitions: str = "",
+    *,
+    unordered: bool = False,
 ) -> list[str]:
     """The kinds of the row lane loop's items after the pass, the device loop ``body`` among them.
 
@@ -5694,10 +5810,14 @@ def _repeated_loop_nest(
     ``regions`` are recorded on the first load or store call of the body
     statements at the given positions, ``constants`` are the block-size
     constants' values and ``definitions`` statements around the nest,
-    before the lanes' own.
+    before the lanes' own.  With ``unordered`` no device loop orders the
+    stores to ``out`` (``cute/store_order.py``).
     """
     (loop,) = ast.parse(_REPEATED_LOOP.format(body=textwrap.indent(body, "    "))).body
     assert isinstance(loop, ast.For)
+    for node in ast.walk(loop):
+        if unordered and isinstance(node, ast.For):
+            setattr(node, HELION_UNORDERED_STORES_ATTR, lambda: {"out"})
     for position, recorded in regions:
         call = next(
             node
@@ -6030,38 +6150,125 @@ def test_unknown_values_leave_the_rest_of_the_term_to_the_proof(
     ("column", "update", "accepted"),
     [
         # Eight lanes: ``8 * base + lane`` confines the update to its lane.
-        pytest.param("base * 8 + indices_0", True, True, id="scaled_update"),
+        pytest.param("base * 8 + indices_0", True, (True, True), id="scaled_update"),
         # ``base + lane`` may meet another lane's element (the base is any
         # integer): the load of one lane's pass beside the store of the
         # other's.
-        pytest.param("base + indices_0", True, False, id="unscaled_update"),
-        # A store alone through a loaded base: whether the lanes' map
-        # folds is the program's own knowledge (a jagged tile's rows begin
-        # at a loaded offset), which the pass does not model.
-        pytest.param("base + indices_0", False, True, id="unscaled_store"),
+        pytest.param("base + indices_0", True, (False, False), id="unscaled_update"),
+        pytest.param("base * 8 + indices_0", False, (True, True), id="scaled_store"),
+        # The second lane's first tile stores over the first lane's last one,
+        # which is wrong only if the program orders the two.
+        pytest.param("base + indices_0", False, (False, True), id="unscaled_store"),
     ],
 )
 def test_loaded_base_in_a_repeated_device_loop_keeps_the_lane_term(
-    column: str, update: bool, accepted: bool
+    column: str, update: bool, accepted: tuple[bool, bool]
 ) -> None:
     # The persistent grouped GEMM's worker loop: the tile's column base is
     # computed from loaded group offsets, and the lanes' columns ride on it
     # times the tile width.
     body = (
-        f"base = {_pointer('starts', 'tile_offset_2')}.load()\n"
+        f"base = {_pointer('starts', 'indices_2')}.load()\n"
         f"column = {column}\n"
         + (
             f"w = {_pointer('out', 'tile_offset_0', 'column')}.load()\n"
             if update
             else ""
         )
-        + f"{_pointer('out', 'tile_offset_0', 'column')}.store(v)\n"
+        + f"{_pointer('out', 'tile_offset_0', 'column')}.store(indices_2)\n"
     )
-    if accepted:
-        assert _repeated_loop_nest(body) == ["stmt"]
-    else:
-        with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
-            _repeated_loop_nest(body)
+    for unordered in (False, True):
+        if accepted[unordered]:
+            assert _repeated_loop_nest(body, unordered=unordered) == ["stmt"]
+        else:
+            with pytest.raises(exc.BackendUnsupported, match="passes interleave"):
+                _repeated_loop_nest(body, unordered=unordered)
+
+
+@pytest.mark.parametrize("around", [False, True])
+def test_a_loop_beside_a_store_does_not_order_it(around: bool) -> None:
+    # The program orders the iterations of the inner loop.  Behind that loop there
+    # is one store for a tile of the outer loop.
+    inner = "for tile_offset_3 in range(0, 64, 32):\n    acc = acc + tile_offset_3\n"
+    store = f"{_pointer('out', 'tile_offset_0', 'base + indices_0')}.store(acc)\n"
+    body = (
+        f"base = {_pointer('starts', 'indices_2')}.load()\nacc = 0\n{inner}"
+        + textwrap.indent(store, "    " * around)
+    )
+    (loop,) = ast.parse(_REPEATED_LOOP.format(body=textwrap.indent(body, "    "))).body
+    setattr(loop, HELION_UNORDERED_STORES_ATTR, lambda: {"out"})
+    scope = _threaded_column_scopes()[0]
+    placement = LanePlacement("lane_0", [loop])
+    refused = (
+        pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave")
+        if around
+        else contextlib.nullcontext()
+    )
+    with refused:
+        add_thread_barriers(
+            [placement],
+            [scope],
+            rename_groups={},
+            axis_sizes={0: 64},
+            definitions=scope.setup,
+            masks=frozenset(),
+        )
+        assert _kinds(placement.items) == ["stmt"]
+
+
+@pytest.mark.parametrize(
+    ("load", "store", "value", "closed"),
+    [
+        # The rows of a jagged tile, 64 columns in each iteration.
+        pytest.param("t0", "v + t0 + 64 * i", "t0", True, id="jagged_row"),
+        pytest.param("t0", "v, t0 + 32 * i", "t0", True, id="shifted_columns"),
+        # Two rows that are equal are stored on different threads.
+        pytest.param("t0 + 64 * i", "v", "t0", True, id="scatter"),
+        # The loop carries the value, or the offset, which starts at zero.
+        pytest.param("t0", "v", "total", True, id="carried"),
+        pytest.param("t0", "0, first + t0", "t0", True, id="carried_offset"),
+        # Each thread stores one column.
+        pytest.param("i", "v * 64 + t0", "t0", False, id="own_column"),
+        pytest.param("t0 + 64 * i", "v, t0", "t0", False, id="scattered_rows"),
+        # Two iterations never meet.
+        pytest.param("t0", "v, t0 + 64 * i", "t0", False, id="every_column_once"),
+    ],
+)
+def test_a_store_through_an_unknown_index_ends_its_iteration_with_a_barrier(
+    load: str, store: str, value: str, closed: bool
+) -> None:
+    # Not if the program does not order the stores, nor if the loop runs once.  A
+    # tensor that the kernel makes itself is filled by its lowering, which orders
+    # that.
+    source = (
+        "total = first + 1\n"
+        f"v = {_pointer('rows', load)}.load()\n"
+        f"{_pointer('x', *store.split(', '))}.store({value})\n"
+    )
+    source = re.sub(r"\bi\b", "tile_offset_2", source)
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    for case in ("ordered", "unordered", "once", "made"):
+        items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+        header = _loop_header(
+            f"for tile_offset_2 in range({1 if case == 'once' else 8})"
+        )
+        unordered = {"x"} if case == "unordered" else set()
+        setattr(header, HELION_UNORDERED_STORES_ATTR, lambda u=unordered: u)
+        made = "x = cute.make_tensor(x_ptr, x_layout)\n" if case == "made" else ""
+        add_thread_barriers(
+            items,
+            [],
+            rename_groups={},
+            axis_sizes={0: 64},
+            definitions=ast.parse(f"{made}first = 0").body,
+            masks=frozenset(),
+            loop_variables=frozenset({"tile_offset_2"}),
+            loop_body=items,
+            loop_headers=[header],
+            carries=ast.parse("first = total").body,
+        )
+        expected = ["stmt"] * 3 + ["sync"] * (closed and case == "ordered")
+        assert _kinds(items) == expected, (case, _kinds(items))
 
 
 def test_packets_include_the_hoisted_vector_load() -> None:
@@ -6088,6 +6295,26 @@ def test_packets_include_the_hoisted_vector_load() -> None:
     packets = _packets(wrapper)
     assert set(packets) == {id(call) for call in calls}
     assert set(packets.values()) == {("vec_lane_1", "lane_base_1")}
+
+
+@pytest.mark.parametrize(
+    ("row", "known"),
+    [("lane_0", True), ("2 * lane_1", False), ("lane_base_1", False)],
+)
+def test_a_packet_beside_another_index_of_its_loop(row: str, known: bool) -> None:
+    # The packet's loop defines the index of the row, too.  Of the two names, the
+    # base is the one that moves with the loop.
+    packet = _pointer("x", "indices_0", "lane_base_1")
+    (wrapper,) = ast.parse(
+        "for lane_1 in range(2):\n"
+        "    lane_base_1 = tile_offset_1 + cutlass.Int32(lane_1) * 4\n"
+        f"    indices_0 = tile_offset_0 + cutlass.Int32({row})\n"
+        "    for vec_lane_1 in cutlass.range_constexpr(4):\n"
+        "        pass\n"
+        f"    _cute_store_u32_vec({packet}, packed)\n"
+    ).body
+    expected = [("vec_lane_1", "lane_base_1")] if known else []
+    assert list(_packets(wrapper).values()) == expected
 
 
 _REPEATED_ROWS = sympy.Symbol("_helion_tile_begin_0_0", integer=True)
@@ -9465,6 +9692,40 @@ def test_mapped_read_in_a_lane_loop_rejects_the_config_on_device(
             tuple(_small_integers(shape) for _ in range(3)),
             **_EIGHT_LANES_PER_THREAD_CONFIG,
         )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_store_through_loaded_rows_matches_reference() -> None:
+    # Without the barrier every launch was wrong.
+    v = torch.arange(8.0, device=CUDA_DEVICE)[:, None].expand(8, 1024).contiguous()
+    rows = torch.zeros(1024, dtype=torch.int32, device=CUDA_DEVICE)
+    x = torch.full((512, 2048), -1.0, device=CUDA_DEVICE)
+    expected = x.clone()
+    for i in range(8):
+        expected[::8, 32 * i : 32 * i + 1024] = i
+    run = _compiled(
+        _store_through_rows_in_a_loop,
+        (x, rows, v),
+        block_sizes=[1],
+        num_threads=[1, 1024],
+    )
+    run(x, rows, v)  # pyrefly: ignore [not-callable]
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_store_at_a_carried_offset_matches_reference() -> None:
+    # Without the barrier every launch was wrong.
+    v = torch.arange(8.0, device=CUDA_DEVICE)
+    x = torch.full((512, 2048), -1.0, device=CUDA_DEVICE)
+    expected = x.clone()
+    for i in range(8):
+        expected[:, 32 * i : 32 * i + 1024] = i
+    run = _compiled(_store_at_an_offset_that_the_loop_carries, (x, v))
+    run(x, v)  # pyrefly: ignore [not-callable]
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cuda

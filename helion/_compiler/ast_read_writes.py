@@ -104,6 +104,10 @@ HELION_LANE_ORDERED_ATTR = "_helion_lane_ordered"
 # CTA (``cute/block_uniform.py``), so a block-wide barrier may be placed inside
 # either side.
 HELION_BLOCK_UNIFORM_ATTR = "_helion_block_uniform"
+# On the ``for`` statement of a device loop that the program wrote (CuTe): a
+# function that gives the names of the tensors whose stores the program does not
+# order between the loop's iterations (``cute/store_order.py``).
+HELION_UNORDERED_STORES_ATTR = "_helion_unordered_stores"
 # On the CuTe ``cute.arch.sync_threads()`` a marked read-after-write load puts
 # before itself (``cute/memory_ops.py``): the frozenset of the tensor names
 # whose earlier stores it orders.  The barrier pass
