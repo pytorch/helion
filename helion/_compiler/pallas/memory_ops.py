@@ -65,7 +65,16 @@ def _(state: CodegenState) -> None:
     device_fn.device_store_index += 1
     device_fn.device_memory_op_index += 1
     parts, none_dims = pallas_codegen.index_parts(state, subscript, tensor)
-    idx_str = ", ".join(parts)
+    checks: list[str] = []
+    if state.fx_node is not None and state.fx_node.args[3] is True:
+        # A true mask selects every lane, but a scalar tensor coordinate
+        # outside [0, size) still masks the entire access, as for a load.
+        checks = pallas_codegen.prepare_scalar_access(
+            state, tensor, name, parts, list(subscript), masked=True
+        )
+        idx_str = ", ".join(parts)
+    else:
+        idx_str = pallas_codegen.write_index_str(parts, subscript, tensor, name)
     plan = state.fx_node.meta.get(TENSORCORE_PLAN_META) if state.fx_node else None
     from .ordered_carry import emit_carry_store
 
@@ -82,7 +91,6 @@ def _(state: CodegenState) -> None:
     ):
         if emit_carry_store(state, tensor, name, parts, value):
             return
-    # ``extra_mask=True`` masks nothing: the store writes its block.
     if (
         state.fx_node is not None
         and state.fx_node.args[3] is not None
@@ -116,9 +124,12 @@ def _(state: CodegenState) -> None:
 
     if isinstance(plan, OneHotScatterPlan):
         value = emit_scatter_store(state, plan.plan, name, idx_str, value)
-    state.codegen.add_statement(
-        statement_from_string(f"{name}[{idx_str}] = {{value}}", value=value)
-    )
+    write = statement_from_string(f"{name}[{idx_str}] = {{value}}", value=value)
+    if checks:
+        from .tracing_ops import _pl_when
+
+        write = _pl_when(state, " & ".join(checks), "store_if_in_bounds", [write])
+    state.codegen.add_statement(write)
 
 
 def _apply_extra_mask(

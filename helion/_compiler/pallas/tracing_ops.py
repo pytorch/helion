@@ -769,21 +769,44 @@ def _scalar_address_expr(
         name = captured_exprs.get(captured_tensor_node)
         if name is None:
             name = state.device_function.tensor_arg(tensor).name
-        from .vmem_scalar_load import classify_vmem_scalar_load
-        from .vmem_scalar_load import emit_vmem_scalar_load
+        from .codegen import indexed_load
+        from .codegen import mask_in_block_dims
+        from .codegen import select_by_mask
 
-        scalar_load = classify_vmem_scalar_load(
+        mask = value.args[2]
+        loaded = indexed_load(
             state,
             tensor,
+            name,
             [index],
             list(value.meta.get("indexing_patterns") or ()),
             [subscript[0]],
+            masked=mask is not None,
         )
-        if scalar_load is not None:
-            return ast.unparse(
-                emit_vmem_scalar_load(tensor, name, [index], scalar_load)
+        if mask is not None:
+            predicate = _scalar_address_expr(
+                mask,
+                state=state,
+                captured_exprs=captured_exprs,
+                block_ids=block_ids,
+                begin_exprs=begin_exprs,
+                iter_step_exprs=iter_step_exprs,
+                iteration_indices=iteration_indices,
             )
-        return f"{name}[{index}]"
+            if predicate is None:
+                raise InvalidConfig(
+                    "Pallas cannot stage the extra_mask of a scalar DMA address"
+                )
+            mask_arg = mask.meta.get("val") if isinstance(mask, torch.fx.Node) else mask
+            scalar_mask = mask_in_block_dims(
+                expr_from_string(predicate),
+                mask_arg,
+                tensor,
+                _extract_subscript_vals(subscript),
+                "hl.load",
+            )
+            loaded = select_by_mask(loaded, scalar_mask, tensor.dtype)
+        return ast.unparse(loaded)
 
     binary_operators = {
         operator.add: "+",
@@ -1233,6 +1256,10 @@ def _contiguous_range_base_expr(
         return f"({lhs}) {binary_operators[value.target]} ({rhs})"
 
     if value.target is memory_ops.load:
+        if value.args[2] is not None:
+            # The range prefetcher cannot replay the predicate. Stage
+            # at the load site where the real masked result is available.
+            return None
         tensor_node, subscript = value.args[:2]
         if not isinstance(tensor_node, torch.fx.Node):
             return None
@@ -4564,6 +4591,72 @@ def _emit_pipeline_read_before_write_storages(device_ir: DeviceIR) -> set[int]:
     return rw_storages
 
 
+def _scalar_panel_direct_storages(state: CodegenState, device_ir: DeviceIR) -> set[int]:
+    """Decide which panels need ordinary references across all sibling loops.
+
+    The memory space belongs to the whole kernel, but only writes within
+    the loop can invalidate its prefetched metadata. A write before the
+    loop is already visible when its first transfer starts.
+    """
+    from ...language.memory_ops import load
+    from ..device_ir import ForLoopGraphInfo
+    from .plan_tiling import ContiguousRangeIndexPattern
+
+    def reads_written_storage(index: torch.fx.Node, written: set[int]) -> bool:
+        pending = [index]
+        seen: set[torch.fx.Node] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if node.target is load:
+                source = node.args[0]
+                if isinstance(source, torch.fx.Node):
+                    value = source.meta.get("val")
+                    if (
+                        isinstance(value, torch.Tensor)
+                        and id(value.untyped_storage()) in written
+                    ):
+                        return True
+            pending.extend(node.all_input_nodes)
+        return False
+
+    direct: set[int] = set()
+    pipeline = state.config.get("pallas_loop_type") == "emit_pipeline"
+    for info in device_ir.graphs:
+        if not isinstance(info, ForLoopGraphInfo):
+            continue
+        loop = state.get_graph(info.graph_id)
+        accesses = _own_memory_accesses(loop)
+        written = {
+            id(access.tensor.untyped_storage())
+            for access in (*accesses, *_descendant_memory_accesses(loop, state))
+            if access.kind is not MemoryAccessKind.LOAD
+        }
+        for access in accesses:
+            for index, pattern in zip(access.subscript, access.patterns, strict=True):
+                if isinstance(pattern, ContiguousRangeIndexPattern):
+                    # The window is a vector but its address is scalar.
+                    base = pattern.base
+                    if isinstance(base, torch.fx.Node) and reads_written_storage(
+                        base, written
+                    ):
+                        direct.add(id(access.tensor.untyped_storage()))
+                        break
+                elif isinstance(index, torch.fx.Node):
+                    value = index.meta.get("val")
+                    # An emit_pipeline map cannot read a body-computed scalar.
+                    if (
+                        isinstance(value, torch.Tensor)
+                        and value.ndim == 0
+                        and (pipeline or reads_written_storage(index, written))
+                    ):
+                        direct.add(id(access.tensor.untyped_storage()))
+                        break
+    return direct
+
+
 def _classify_pipelined_tensors(
     loaded_tensors: LoopTensors,
     stored_tensors: LoopTensors,
@@ -4645,6 +4738,7 @@ def _classify_pipelined_tensors(
             if isinstance(val, torch.Tensor):
                 atomic_storages.add(id(val.untyped_storage()))
 
+    direct_storages = atomic_storages | _scalar_panel_direct_storages(state, device_ir)
     emit_pipeline_rw_storages: set[int] = (
         _emit_pipeline_read_before_write_storages(device_ir)
         if state.config.get("pallas_loop_type", "unroll") == "emit_pipeline"
@@ -4703,7 +4797,7 @@ def _classify_pipelined_tensors(
             continue
         if id(fake) in outer_access_tensor_ids:
             continue
-        if id(fake.untyped_storage()) in atomic_storages:
+        if id(fake.untyped_storage()) in direct_storages:
             continue
         if id(fake.untyped_storage()) in emit_pipeline_rw_storages:
             continue
@@ -5143,12 +5237,27 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     loop_window = _build_inner_loop_window(state, graph_info, block_ids, env)
     grid_parts = loop_window.grid_parts
     placeholders = list(graph_info.graph.find_nodes(op="placeholder"))
-    placeholder_exprs = {
-        placeholder: ast.unparse(arg)
-        for placeholder, arg in zip(placeholders, args, strict=True)
-    }
+    # A scalar bounds check may skip a store. Preserve the original
+    # contents of the selected panel in that case, even for a store-only
+    # buffer. Keep the DMA path so writeback still trims the final tile.
+    initial_reads = dict(loop_window.loaded)
+    for access in _own_memory_accesses(graph_info):
+        key = id(access.tensor)
+        if (
+            key in loop_window.stored
+            and access.kind is MemoryAccessKind.STORE
+            and access.node.args[3] is True
+            and any(
+                isinstance(idx, torch.Tensor) and idx.ndim == 0
+                for idx in loop_window.stored[key][2]
+            )
+        ):
+            initial_reads.setdefault(
+                key, (access.tensor, access.node, loop_window.stored[key][2])
+            )
+
     scalar_index_nodes: dict[int, torch.fx.Node] = {}
-    for _fake, load_node, _subscript in loop_window.loaded.values():
+    for _fake, load_node, _subscript in initial_reads.values():
         load_indices = load_node.args[1]
         if not isinstance(load_indices, (list, tuple)):
             continue
@@ -5407,7 +5516,7 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     # store record so that its load and store share one VMEM buffer. Build
     # contiguous immediate loads from the original load sites while indirect
     # loads continue to use their access-specific plans above.
-    for fake, _tensor_node, sub_meta in loop_window.loaded.values():
+    for fake, _tensor_node, sub_meta in initial_reads.values():
         hbm_name = state.device_function.tensor_arg(fake).name
         scheduled = scheduled_by_hbm_name.get(hbm_name)
         if scheduled is None or hbm_name in prefetched_load_tensors:
@@ -5491,6 +5600,26 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
     if resident_prep_lowerings:
         assert len(grid_parts) == 1
         _emit_resident_prep_refill_once(state, block_ids, resident_prep_lowerings)
+
+    # For loop-carried state, remap args to scratch reads inside the body
+    body_args = (
+        _remap_args_to_scratch(args, scratch_names, state)
+        if has_loop_state
+        else [*args]
+    )
+
+    # Immediate DMA addresses read the same current values as the
+    # body. A prefetched address cannot use the next iteration's carry
+    # until the current iteration has computed it.
+    placeholder_exprs = {
+        placeholder: ast.unparse(arg)
+        for placeholder, arg in zip(placeholders, body_args, strict=True)
+    }
+    carried_placeholders = {placeholders[i] for i in carried}
+
+    # A read-modify-write may change the metadata its address uses.
+    # Share the captured coordinate between the two immediate copies.
+    writeback_offsets: dict[tuple[int, int], str] = {}
 
     def _build_dma_slices(
         fake: torch.Tensor,
@@ -5666,6 +5795,18 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                     if isinstance(idx_meta, torch.Tensor):
                         index_node = scalar_index_nodes.get(id(idx_meta))
                         if index_node is not None:
+                            if carried_placeholders and stage_expr is not None:
+                                pending = [index_node]
+                                seen: set[torch.fx.Node] = set()
+                                while pending:
+                                    dependency = pending.pop()
+                                    if dependency in carried_placeholders:
+                                        raise InvalidConfig(
+                                            "Pallas cannot prefetch a loop-carried DMA address"
+                                        )
+                                    if dependency not in seen:
+                                        seen.add(dependency)
+                                        pending.extend(dependency.all_input_nodes)
                             offset_expr = _scalar_address_expr(
                                 index_node,
                                 state=state,
@@ -5676,7 +5817,41 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                                 iteration_indices=iteration_indices,
                             )
                     if offset_expr is None:
+                        if isinstance(idx_meta, torch.Tensor):
+                            # literal_expr would render repr(FakeTensor)
+                            # into the DMA subscript.
+                            raise InvalidConfig(
+                                "Pallas cannot stage this scalar tensor DMA offset"
+                            )
                         offset_expr = state.device_function.literal_expr(idx_meta)
+                    if isinstance(idx_meta, torch.Tensor):
+                        from .codegen import scalar_extent
+                        from .codegen import scalar_tensor_offset
+
+                        extent = scalar_extent(fake, hbm_name, dim_idx)
+                        offset_expr = scalar_tensor_offset(
+                            offset_expr, idx_meta, extent
+                        )
+                        # The consumer checks the original offset. Always
+                        # issue its DMA against a valid panel, including
+                        # when the consumer will select zero.
+                        offset_expr = f"jnp.maximum(0, jnp.minimum({offset_expr}, ({extent}) - 1))"
+                        if (
+                            stage_expr is None
+                            and id(fake.untyped_storage()) in stored_tensor_storages
+                        ):
+                            key = (id(fake), dim_idx)
+                            if key not in writeback_offsets:
+                                coordinate = state.device_function.new_var(
+                                    "_panel_offset"
+                                )
+                                state.codegen.add_statement(
+                                    statement_from_string(
+                                        f"{coordinate} = {offset_expr}"
+                                    )
+                                )
+                                writeback_offsets[key] = coordinate
+                            offset_expr = writeback_offsets[key]
                     hbm_parts.append(
                         offset_expr if resident_source else f"pl.ds({offset_expr}, 1)"
                     )
@@ -5868,13 +6043,6 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                 _dma_transfer_statements(transfer, loop_vars, current_stage, ("wait",))
             )
 
-    # For loop-carried state, remap args to scratch reads inside the body
-    body_args = (
-        _remap_args_to_scratch(args, scratch_names, state)
-        if has_loop_state
-        else [*args]
-    )
-
     # Generate body code within the fori_loop context
     with state.codegen.add_fori_loop(fori_state):
         # Non-DMA tensors keep their outer BlockSpec (whole-shape VMEM ref)
@@ -5908,14 +6076,16 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                 state.codegen, graph_info.graph, body_args
             )
 
-        if has_loop_state:
-            _write_back_loop_carried(state, scratch_names, carried, graph_results)
-
+        # A writeback must see the same carried address as its load.
+        # Advance the scratch values only after the transfers finish.
         for transfer in dma_stores:
             for statement in _dma_transfer_statements(
                 transfer, loop_vars, None, ("start", "wait")
             ):
                 state.codegen.add_statement(statement)
+
+        if has_loop_state:
+            _write_back_loop_carried(state, scratch_names, carried, graph_results)
 
     # Compact-worklist outer tile: it IS the grid (exactly one static compact
     # body per work item), so emit the body
