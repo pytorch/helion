@@ -2844,6 +2844,47 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.compute.clear()
         self.stores.clear()
 
+    def _retained_outputs(self, params: list[HelionParam]) -> list[str]:
+        """Destinations private to this graph with one consuming kernel.
+
+        For (a @ b + c @ d).chunk(2, 1) followed by pointwise work,
+            mm(a, b, buf0)
+            mm(c, d, buf1)
+            pointwise(buf0, buf1, out)
+        both products should keep their stores in L2. Looking only at
+        adjacent launches would give mm two definitions and searches.
+        """
+        if helion_config.backend != "cute" or not (
+            self.half_dot_dtypes or self.has_fp32_dot
+        ):
+            return []
+        scheduler = V.graph.scheduler
+        if scheduler is None or scheduler.current_node is None:
+            return []
+        retained = []
+        for param in params:
+            if len(param.args) != 1 or not param.args[0].output:
+                continue
+            buf = scheduler.name_to_buf.get(param.args[0].operand.get_name())
+            # can_free excludes graph outputs. A weak user orders a
+            # mutation and does not read this buffer.
+            if (
+                buf is None
+                or not buf.can_free()
+                or buf.get_aliases()
+                or buf.get_mutations()
+            ):
+                continue
+            readers = {
+                scheduler.name_to_fused_node.get(user.get_name())
+                for user in buf.users
+                if not user.is_weak
+            }
+            readers.discard(scheduler.current_node)
+            if len(readers) == 1 and None not in readers:
+                retained.append(param.name)
+        return retained
+
     def codegen_kernel(self) -> str:
         # No buffer or kernel names, so identical schedules share one module.
         self.codegen_body()
@@ -2864,14 +2905,23 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # word0 keeps a model's dropout masks the same on every backend.
         if self.uses_rand and helion_config.backend == "cute":
             after_fast_math.append('cute_rng_stream="word0"')
+        kernel_params = self.kernel_params()
+        retained = self._retained_outputs(kernel_params)
+        if retained:
+            self.extra_imports.add(
+                "from helion._compiler.cute.tcgen05.store_epilogue import _retain_tma_outputs"
+            )
         imports, settings = _kernel_header(
             extra_imports=list(self.extra_imports),
             before_fast_math=before_fast_math,
             after_fast_math=after_fast_math,
         )
         code.writelines(imports)
+        if retained:
+            # Both the module cache and the autotune cache key on source,
+            # the latter on the decorated function alone.
+            code.writeline(f"@_retain_tma_outputs({', '.join(map(repr, retained))})")
         code.writeline(f"@helion.kernel({settings})")
-        kernel_params = self.kernel_params()
         # The parameter name of each argument's placeholder.
         names = {arg.ref: param.name for param in kernel_params for arg in param.args}
         params = [param.name for param in kernel_params]

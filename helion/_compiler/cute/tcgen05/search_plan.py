@@ -2629,6 +2629,7 @@ def enable_cute_tcgen05_search(
     dual_b_interleaved_only: bool = False,
     has_col_reduction_sink: bool = False,
     fixed_n_width: int | None = None,
+    staged_paired_columns: bool = False,
     prologue_side: str | None = None,
     prologue_fixed_k: bool = False,
     prologue_fixed_bk: int = 64,
@@ -2811,20 +2812,24 @@ def enable_cute_tcgen05_search(
             max_search_k = min(max_search_k, 128)
     if dual_b_count > 1:
         max_search_n = min(max_search_n, TCGEN05_TWO_CTA_BLOCK_N // dual_b_count)
-        if (
-            static_m is not None
-            and static_m < 128
-            and static_k is not None
-            and static_k >= 128
-            and _n_block_admits(env, lhs.shape[-2], 128)
-        ):
-            # Dual-B decode/small-M kernels (M < 128) run bm=128 CtaGroup.TWO
-            # (64 rows per CTA, 1 B TMA per CTA), matching QuACK/qk 128x{64,128}c2x1.
-            max_search_m = max(max_search_m, 128)
-            with contextlib.suppress(KeyError):
-                m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
-                m_block_spec.allow_overshoot(128)
-                m_block_spec.pads_unit_extent = True
+    if (
+        static_m is not None
+        and static_m < TCGEN05_ONE_CTA_MAX_BLOCK_M
+        and (
+            spec.tcgen05.staged_thread_rows
+            or staged_paired_columns
+            or (dual_b_count > 1 and static_k is not None and static_k >= 128)
+        )
+        and _n_block_admits(env, lhs.shape[-2], TCGEN05_ONE_CTA_MAX_BLOCK_M)
+    ):
+        # Dual-B decode uses 128 rows across a CTA pair.
+        # Subgroups need one thread per row. Interleaved
+        # products need both adjacent columns on the same thread.
+        max_search_m = max(max_search_m, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        with contextlib.suppress(KeyError):
+            m_block_spec = spec.block_sizes.block_id_lookup(m_block_id)
+            m_block_spec.allow_overshoot(TCGEN05_ONE_CTA_MAX_BLOCK_M)
+            m_block_spec.pads_unit_extent = True
     if static_m is not None and static_m < plan.min_search_m:
         # The frontend left the M search ceiling at the extent; the tcgen05
         # tile needs ``min_search_m`` rows (TMA zero-fills the rows past M
@@ -3537,6 +3542,7 @@ def enable_cute_tcgen05_search(
     spec.tcgen05.full_row_simt_search = (
         spec.tcgen05.staged_epilogue
         and fixed_n_width is not None
+        and not staged_paired_columns
         and not spec.cute_pointwise_region_block_ids
         and m_block_id in spec.block_sizes.valid_block_ids()
         # A fixed K block has no thread slot to give each scalar dot a K loop.
@@ -3580,11 +3586,10 @@ def enable_cute_tcgen05_search(
             surface.cap_m_search(
                 spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size
             )
-            # Staged epilogues cannot fold a single CTA's 64-row tile: its
-            # lanes hold two rows each. Keep it out of defaults and search
-            # without silently resizing an explicit block_sizes=[64, ...].
+            # The 64-row load splits adjacent columns across lanes,
+            # ruling out single-thread reductions and interleaved pairs.
             if (
-                spec.tcgen05.staged_epilogue
+                (spec.tcgen05.staged_thread_rows or staged_paired_columns)
                 and not spec.tcgen05.full_row_simt_search
                 and max_size >= TCGEN05_ONE_CTA_MAX_BLOCK_M
             ):

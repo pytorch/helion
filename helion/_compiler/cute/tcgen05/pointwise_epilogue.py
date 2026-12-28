@@ -41,9 +41,11 @@ from ....language._gelu_tanh_approx import _gelu_erf
 from ....language._gelu_tanh_approx import _gelu_tanh_approx
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import _symint_expr
+from ...host_function import HostFunction
 from ...inductor_lowering import FakeGraphLowering
 from ...inductor_lowering import PointwiseLowering
 from ...inductor_lowering import rounds_its_quotient
+from ...rebound_dims import node_may_rebind_block_ids
 from ..gelu_tanh_approx import gelu_erf_cute_template
 from ..gelu_tanh_approx import gelu_tanh_cute_template
 from ..math_templates import SIGMOID_TEMPLATE
@@ -1543,6 +1545,14 @@ def lower_fx_dag_to_tensorssa(
             specs[node] = aliased_spec
             return aliased_spec
         if node in visiting or node.op != "call_function":
+            return None
+        # Views below pass their input through and keep one value per row or
+        # per column. With 128 x 128 tiles,
+        #   acc - torch.sum(acc, 1)[None, :]
+        # subtracts the sum of row c from column c. This would subtract row
+        # r's own sum from every column, as for [:, None]. Facts recorded
+        # at bind come from outside the host function; codegen asks again.
+        if HostFunction.has_current() and node_may_rebind_block_ids(env, node):
             return None
         visiting.add(node)
         try:

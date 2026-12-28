@@ -1726,6 +1726,13 @@ def _fix_one_cta_n_edge_rings_search_config(
         and one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
     ):
         return False
+    # With an epilogue-issued ring, the 64 valid columns in the final
+    # 256-wide tile of a 576-column residual use a clipped TMA store.
+    # _normalize_epi_tma has checked that every load can be staged and
+    # sized the AB ring beside the auxiliary rings. The register-load
+    # check below would flatten this persistent sample.
+    if aux_load_mode_knob(config) == TCGEN05_AUX_LOAD_MODE_EPI_TMA:
+        return False
     if not one_cta_n_edge_tiles(state, config, bm=bm, bn=bn, bk=bk):
         # The final epilogue knobs (the auxiliary fixups turn a sampled
         # ``tma`` load into ``simt``, say) are judged here, where they no

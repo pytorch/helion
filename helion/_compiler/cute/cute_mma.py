@@ -91,6 +91,7 @@ from .cp_async_operand import Tcgen05CpAsyncAPlan
 from .cp_async_operand import tcgen05_cp_async_a_operand_layout
 from .cute_epilogue import _ZERO_ARG_TARGETS
 from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
+from .cute_epilogue import epilogue_chains_prefer_rolled_subtile_loop
 from .cute_epilogue import find_tcgen05_grouped_tail_epilogue_for_mma
 from .cute_reshape import thread_moving_split
 from .cutedsl_compat import CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES
@@ -115,6 +116,8 @@ from .execution_plans import node_matmul_plan
 from .fallback_cluster import enable_fallback_cluster
 from .fallback_cluster import fallback_cluster_select
 from .fallback_cluster import physical_cluster_rank_expr
+from .fragment_epilogue import _TCGEN05_FRAGMENT_SOURCE_BM
+from .fragment_epilogue import _TCGEN05_FRAGMENT_SOURCE_BNS
 from .fragment_epilogue import Tcgen05EpilogueDecline
 from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
 from .fragment_epilogue import Tcgen05WorklistRows
@@ -124,6 +127,7 @@ from .fragment_epilogue import _tcgen05_fragment_source_layout_supported
 from .fragment_epilogue import _UnsupportedFragment
 from .fragment_epilogue import analyze_tcgen05_fragment_epilogue_candidate
 from .fragment_epilogue import analyze_tcgen05_fragment_epilogue_plan
+from .fragment_epilogue import takes_fragment_epilogue
 from .fragment_epilogue import unplanned_load_refusal
 from .fragment_epilogue import worklist_window
 from .grouped_ab_k import physical_grouped_ab_k
@@ -402,6 +406,8 @@ from .tcgen05_constants import tcgen05_swap_ab_block_ks
 from .tcgen05_constants import tcgen05_swap_ab_block_ms
 from .tcgen05_constants import tcgen05_swapped_prologue_padded_n
 from .tcgen05_constants import tcgen05_tma_l2_prefetch_kblocks
+from .tcgen05_constants import tcgen05_tma_store_extent
+from .tcgen05_constants import tcgen05_tma_store_run
 from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 from .tcgen05_lifecycle import Tcgen05LifecycleContext
 from .tcgen05_prologue import floordiv_nonneg_expr
@@ -2860,6 +2866,7 @@ def _tcgen05_tma_destination_is_legal(
     *,
     output_column_major: bool,
     transposed: bool = False,
+    store_tile: tuple[int, int] | None = None,
 ) -> bool:
     """Whether the TMA store may address ``store``'s destination.
 
@@ -3030,7 +3037,96 @@ def _tcgen05_tma_destination_is_legal(
                 or not env.known_equal(tensor.shape[dim1], size1)
             ):
                 return False
+        elif bid_pair is not None:
+            # The TensorMap can clip a 1024 x 256 product to 1023 rows.
+            # It cannot drop a tile: local_tile over a one-tile view can
+            # give tile 1 the same coordinate as tile 0. Bind-time proofs
+            # without the selected store tile cannot assume equal grids.
+            for axis, dim in enumerate((dim0, dim1)):
+                extent = env.block_sizes[bid_pair[axis]].size
+                size = tensor.shape[dim]
+                if type(extent) is not int or extent <= size:
+                    continue
+                if store_tile is None:
+                    return False
+                tile = store_tile[axis]
+                if (size - 1) // tile != (extent - 1) // tile:
+                    return False
+                # A view ending at column 253 inside a full GEMM tile
+                # does not have the direct tail of a partial GEMM tile.
+                if axis == (0 if output_column_major else 1) and (
+                    tcgen05_tma_store_extent(size, tensor.element_size()) != size
+                ):
+                    return False
     return True
+
+
+def _tcgen05_store_can_clip(
+    env: CompileEnvironment, store: Node, plan: Tcgen05PipelinePlan
+) -> bool:
+    """Whether a TensorMap can clip every tile, with a direct tail if needed.
+
+    A TMA store writes whole packets, also where its TensorMap clips a tile. A
+    row of 1004 BF16 columns ends in the middle of one, so
+
+        buf[:, :1004] = x @ w
+
+    would also write zeros to ``buf[:, 1004:1008]``. A symbolic run has to
+    reach the next one, which starts on a packet.
+    """
+    destination = store.args[0] if store.args else None
+    subscripts = store.args[1] if len(store.args) > 1 else None
+    if not isinstance(destination, Node) or not isinstance(subscripts, (list, tuple)):
+        return False
+    tensor = destination.meta["val"]
+    if len(subscripts) != tensor.ndim:
+        return False
+    if proven_radix_store_layout(store) is not None:
+        # _tcgen05_tma_destination_is_legal proved whole store boxes.
+        return True
+    # y[m, i, 0] and y[m, i, 1] use one TensorMap over [M, 2*I].
+    # Checking only the two slots drops tma_clipped_edges and the
+    # static layouts, even when each combined row ends on a packet.
+    dual = plan.tcgen05_dual_b_match
+    if (
+        dual is not None
+        and (pair := dual.interleaved_store) is not None
+        and not pair.chunk
+        and store in (pair.store0, pair.store1)
+    ):
+        width = tensor.shape[-2] * tensor.shape[-1]
+        return (
+            isinstance(width, int)
+            and tcgen05_tma_store_extent(width, tensor.element_size()) == width
+        )
+    run = tcgen05_tma_store_run(tensor)
+    if run is None:
+        return False
+    extent = tensor.shape[run]
+    if (blocks := exact_tile_block_ids(env, [subscripts[run]])) is not None:
+        loop = env.block_sizes[blocks[0]].size
+        if isinstance(loop, int) and isinstance(extent, int):
+            extent = min(loop, extent)
+    if not isinstance(extent, int):
+        return any(
+            env.known_equal(tensor.stride(i), extent)
+            for i in range(tensor.ndim)
+            if i != run
+        )
+    prefix = tcgen05_tma_store_extent(extent, tensor.element_size())
+    if prefix == extent:
+        return True
+    # A zero extent cannot form a TensorMap. The direct tail uses the
+    # dense matrix's tile coordinates. Packed or grouped stores can
+    # remap these coordinates.
+    return (
+        prefix > 0
+        and all(isinstance(size, int) for size in tensor.shape)
+        and exact_tile_block_ids(env, subscripts) is not None
+        and not plan.tcgen05_nm_orientation
+        and plan.tcgen05_grouped_plan is None
+        and plan.knobs.epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL
+    )
 
 
 def _tcgen05_tma_aux_tensor_is_legal(
@@ -6353,6 +6449,41 @@ def _tcgen05_fragment_epilogue_operands_supported(
         and _tcgen05_tma_matrix_major(analysis.lhs.source_fake) == "row"
         and _tcgen05_tma_matrix_major(analysis.rhs.source_fake) in ("row", "col")
     )
+
+
+def takes_thread_local_epilogue(node: Node, graphs: Sequence[GraphInfo]) -> bool:
+    """Whether the thread-local epilogue stores every tile of a batched product.
+
+    Each thread computes the values that it holds, without an epilogue tile
+    shared by the CTA. For ``baddbmm(bias[M, 1], a, b)``:
+
+        for i in range(32):
+            row = tcgen05_tRS_cC_subtile[i][0]
+            out[i] = bias[row].to(cutlass.Float32) + acc[i]
+
+    It takes neither a partial tile, as 1000 rows leave, nor a second result.
+    """
+    from .tcgen05.search_plan import tcgen05_mma_k
+
+    target = _decode_cute_mma_target(node, graphs=graphs)
+    if target is None:
+        return False
+    analysis = _analyze_mma_operands(
+        target.lhs,
+        target.rhs,
+        CompileEnvironment.current(),
+        anchor_addmm=node,
+        mma_node=node,
+        graphs=graphs,
+    )
+    if analysis is None or not _tcgen05_fragment_epilogue_operands_supported(analysis):
+        return False
+    return _mma_tiles_are_static_full(
+        analysis,
+        bm=_TCGEN05_FRAGMENT_SOURCE_BM,
+        bn=min(_TCGEN05_FRAGMENT_SOURCE_BNS),
+        bk=tcgen05_mma_k(analysis.lhs.source_fake.dtype),
+    ) and takes_fragment_epilogue(graphs, node, analysis.output_block_ids)
 
 
 def _tcgen05_fragment_epilogue_source_global_shape(
@@ -10183,17 +10314,10 @@ def analyze_cute_mma_node(
             except NoCurrentFunction:
                 active_config = None
         if full_row_store and active_config is not None:
-            # Keep sums[i] = sum(acc, 1) with the scalar dot when a 64-row
-            # CTA needs lane ownership or either operand needs scalar loads.
-            # Otherwise the staged reduction crosses the scalar lane loop.
-            tiles = facts._matmul_config_tiles(
-                tcgen05, cast("dict[str, object]", active_config)
-            )
-            if (
-                (tiles is not None and tiles[0] == TCGEN05_ONE_CTA_MIN_BLOCK_M)
-                or not _tcgen05_tma_operand_is_aligned(env, operands.lhs)
-                or not _tcgen05_tma_operand_is_aligned(env, operands.rhs)
-            ):
+            # Scalar operand loads leave the reduction across a lane loop.
+            if not _tcgen05_tma_operand_is_aligned(
+                env, operands.lhs
+            ) or not _tcgen05_tma_operand_is_aligned(env, operands.rhs):
                 return None
         elif active_config is not None and active_config.get(SWAP_AB_KEY) is True:
             if not (
@@ -21569,6 +21693,7 @@ def _tcgen05_tmem_a_planned(
                     store,
                     output_column_major=candidate.output_column_major,
                     transposed=False,
+                    store_tile=(bm, bn),
                 )
                 for store in traced_stores
             )
@@ -24839,8 +24964,20 @@ def plan_tcgen05_pipeline(
     # partial-output body, which puts every tile on the TMA store, full tiles
     # or not: the 91-wide bias root on 256x128 pairs,
     # whose merged sibling (364 wide) stores through TMA as well.
+    # The epilogue-issued ring can also cover the whole grid. On a
+    # 1023 x 496 residual with 128 x 128 tiles the final load zero-fills
+    # one row and 16 columns. The output TensorMap clips the same edges.
+    ring_facts = env.config_spec._cute_tcgen05_config.pipeline_smem_facts
     tcgen05_use_output_edge_tma_store_for_full_tiles = (
         (
+            knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            and (tcgen05_flat_edge_tma or tcgen05_use_role_local_epi)
+            and not tcgen05_static_output_tiles
+            and not output_column_major
+            and ring_facts is not None
+            and ring_facts.epi_tma_stages_all_aux
+        )
+        or (
             tcgen05_role_local_m_edge_tma
             and (tcgen05_is_two_cta or tcgen05_one_cta_batched_ragged)
         )
@@ -25189,6 +25326,14 @@ def plan_tcgen05_pipeline(
                 env,
                 store,
                 output_column_major=output_column_major,
+                # Stacked members drain separate logical N tiles. Paired
+                # tiles drain one physical MMA tile at a time.
+                store_tile=(
+                    tcgen05_mma_bm,
+                    tcgen05_source_bn
+                    if tcgen05_member_count > 1 or tcgen05_grouped_dual_b
+                    else tcgen05_mma_bn,
+                ),
                 transposed=(
                     (analysis is not None and analysis.swapped)
                     or (
@@ -25266,6 +25411,13 @@ def plan_tcgen05_pipeline(
         and (
             tcgen05_dual_b
             or tcgen05_static_full_tiles
+            # A flat grid can end with a zero-filled K box while every
+            # output tile is complete. Keep the epilogue's TMA store.
+            or (
+                tcgen05_flat_edge_tma
+                and tcgen05_static_output_tiles
+                and knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            )
             or (row_profile is not None and row_profile.linear_record_clc)
             or tcgen05_grouped_worklist_static_full_tiles
             or tcgen05_role_local_k_tail_tma
@@ -30173,6 +30325,7 @@ def _emit_mma_pipeline(
     tcgen05_effective_scheduler_warps = 0
     tcgen05_hoist_row_union_tma_role = False
     tcgen05_output_stores_value: tuple[Node, ...] | None = None
+    roll_store_subtiles = False
     tcgen05_tmem_barrier_thread_count_value = 0
     tcgen05_acc_consumer_arrive_count_value = 0
     # Layout-override values are read by separate later
@@ -30567,6 +30720,10 @@ def _emit_mma_pipeline(
         if committed_chains := analyze_tcgen05_matmul_store_chains(
             cg.codegen_graphs, fx_node
         ):
+            if len(committed_chains) > 1:
+                roll_store_subtiles = epilogue_chains_prefer_rolled_subtile_loop(
+                    [chain for _, chain in committed_chains]
+                )
             for _sn, ch in committed_chains:
                 for leaf in ch.auxiliary_tensor_loads:
                     if leaf.colvec_row_reduce_node is None:
@@ -30677,16 +30834,18 @@ def _emit_mma_pipeline(
             plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_use_output_edge_tma_store_for_full_tiles
             and not plan.tcgen05_static_output_tiles
+            and all(
+                _tcgen05_store_can_clip(env, store, plan)
+                for store in plan.tcgen05_traced_output_stores or ()
+            )
             and (
                 (
                     plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_TMA
                     and aux_tma_productive_body_gate_open
                 )
-                # The epilogue-issued ring (``epi_tma``) over an aligned-N
-                # width's clipped last N tile, the one partial tile
-                # ``repair.epi_tma_refusal`` admits: the ring's bulk loads
-                # zero-fill past N and the store clips, so every tile renders
-                # the full-tile body. Without this term the store splits,
+                # On clipped tiles the epilogue-issued ring (``epi_tma``)
+                # zero-fills past M and N and the store clips. Every tile
+                # renders the same body. Without this term the store splits,
                 #
                 #     if tcgen05_full_tile:
                 #         ... ring prefetch and reads, TMA store ...
@@ -30696,8 +30855,9 @@ def _emit_mma_pipeline(
                 #
                 # and the clipped tiles run the slow predicated body (bf16
                 # 4096^3 + residual on the 256x224 pair: 82.1 vs 74.3 us).
-                # A row-vector operand beside the ring (a bias row,
-                # ``bias[tile_n]``) stages each N tile through the
+                # Only the aligned-N plan over whole carrier tiles also
+                # supports a row-vector operand beside the ring (a bias row,
+                # ``bias[tile_n]``). It stages each N tile through the
                 # partial-output row copy (``store_epilogue``'s
                 # ``stage_partial_tma_rowvec``), which the aligned-N plan
                 # prices beside the rings over a clipped last N tile
@@ -30811,6 +30971,8 @@ def _emit_mma_pipeline(
         # taken with the stage; a configured tile wins.
         tcgen05_promoted_rowvec_subtile = (
             not tcgen05_explicit_epi_tile_configured
+            # The cluster picks an epilogue tile divisible across its owners.
+            and not plan.tcgen05_cluster_split_k_one_cta
             and plan.tcgen05_member_count <= 1
             and not plan.tcgen05_nm_orientation
             and plan.row_union_plan is None
@@ -33609,11 +33771,11 @@ def _emit_mma_pipeline(
             # of each read). No producer warp, no scheduler, no persistence
             # requirement, so the monolithic strategy and the two-CTA pair
             # take it. The strict normalizer (``epi_tma_refusal``) admits the
-            # mode inside its envelope only: one store reading exact-shape
-            # auxiliary tiles of any dtype, static full tiles (or an aligned-N
-            # width's clipped last N tile, on the partial-output TMA store),
-            # the default layout, no producer warp and the 256-row pair when
-            # clustered. Two facts stay codegen's proof and fail closed here:
+            # mode for exact-shape auxiliary loads, the default layout,
+            # no producer warp and the validated CTA pairs when clustered.
+            # Clipped output tiles need bounded reads and a clipping TMA
+            # store. A partial K box affects only the A/B loads.
+            # Two facts stay codegen's proof and fail closed here:
             # the plan's TMA-store epilogue (``tcgen05_use_tma_store_epilogue``
             # also needs the output's TMA legality; the staging asserts on it)
             # and the descriptors' own TMA legality (the bind-time
@@ -41044,6 +41206,7 @@ def _emit_mma_pipeline(
                 lifecycle_context=tcgen05_lifecycle_context,
                 output_block_ids=output_block_ids,
                 output_stores=tcgen05_output_stores_value,
+                roll_store_subtiles=roll_store_subtiles,
                 bm=plan.tcgen05_mma_bm,
                 bn=plan.tcgen05_mma_bn,
                 bk=plan.bk,

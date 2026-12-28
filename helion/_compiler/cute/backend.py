@@ -2997,8 +2997,10 @@ class CuteBackend(Backend):
         # Local imports: at module level, cute.repeated_block_ids ->
         # completed_matmul_sum -> device_ir -> ``from helion import Config``
         # fails while helion/__init__ is still importing.
+        from ..compile_environment import CompileEnvironment
         from ..inductor_lowering import PointwiseLowering
         from ..rebound_dims import REBOUND_CHECK_TARGETS
+        from ..rebound_dims import renamed_tile_dims
         from .cute_reshape import check_pointwise_rebound_block_ids
         from .repeated_block_ids import check_repeated_block_ids
         from .view_subtile import check_view_coord_consumers
@@ -3008,6 +3010,9 @@ class CuteBackend(Backend):
         if (
             isinstance(node.meta["lowering"], PointwiseLowering)
             or node.target in REBOUND_CHECK_TARGETS
+            or renamed_tile_dims(
+                CompileEnvironment.current(), node, cg.device_function.config
+            )
         ):
             return check_pointwise_rebound_block_ids(cg, node, operand_env=operand_env)
         return {}

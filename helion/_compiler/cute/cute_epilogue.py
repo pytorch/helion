@@ -267,6 +267,10 @@ class _AuxiliaryTensorLoadExpr:
     # Static non-negative leading subscripts before ``tile_m`` for a multi-dim
     # row-indexed colvec slice such as ``stats[0, tile_m]``.
     colvec_leading_indices: tuple[int, ...] = ()
+    # A batched product's ``bias[tile_l, tile_m]`` (a column per matrix) or
+    # ``bias[tile_l]`` (a value per matrix). The view of either starts at the
+    # tile's own matrix.
+    colvec_per_matrix: bool = False
     # Optional trailing-axis reduction over a small contiguous 2-D ``[M, P]``
     # FP32 auxiliary tensor (e.g. ``torch.sum(part[tile_m, :], dim=-1)``),
     # stored as ``(op, extent)`` where ``op`` is one of ``"sum"|"amax"|"amin"``.
@@ -1237,6 +1241,36 @@ def _row_broadcast_operand(
     return load_node, template
 
 
+def _column_base(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The operand ``node`` repeats over the columns of the output tile.
+
+    For bias [B, M, 1] and [B, 1, 1] of a batched product Inductor writes
+
+        tmp3 = tmp2.reshape([tile_z, tile_y, 1])  # tmp2 = in2[tile_z, tile_y]
+        tmp3 = tmp2.reshape([tile_z, 1, 1])       # tmp2 = in2[tile_z]
+
+    and a kernel may write ``[:, :, None]``.
+    """
+    from ...language import view_ops
+
+    base = _mask_base_from_broadcast(node, data_axis=0)
+    if base is not None or node.target not in (
+        view_ops.subscript,
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+    ):
+        return base
+    base = node.args[0]
+    value = base.meta.get("val") if isinstance(base, torch.fx.Node) else None
+    if (
+        isinstance(value, torch.Tensor)
+        and value.ndim < 3
+        and tuple(node.meta["val"].shape) == (*value.shape, *(1,) * (3 - value.ndim))
+    ):
+        return cast("torch.fx.Node", base)
+    return None
+
+
 def _static_nonneg_int(item: object) -> int | None:
     if isinstance(item, bool):
         return None
@@ -1372,36 +1406,56 @@ def _column_vector_leaf_load(
     carrier_tile_shape: tuple[object, ...] | None,
     carrier_tile_index_nodes: tuple[torch.fx.Node, ...] | None,
     carrier_global_shape: tuple[object, ...] | None,
-) -> tuple[torch.fx.Node, str, tuple[int, ...]] | None:
+) -> _AuxiliaryTensorLoadExpr | None:
     """Match a 1-D row-indexed leaf load (bare or fp32-cast) over ``tile_m``:
     ``bias[tile_m]`` (rank 1) or ``stats[0, tile_m]`` (rank >= 2 with static
-    non-negative leading subscripts and stride 1 on the last dim).
+    non-negative leading subscripts and stride 1 on the last dim). A batched
+    product ``out[tile_l, tile_m, tile_n]`` may also read a column per matrix,
+    ``bias[tile_l, tile_m]``, or a value per matrix, ``bias[tile_l]``.
 
     Under a column broadcast (``expr[:, None]`` / ``expr.unsqueeze(-1)``) this
     produces the colvec form (``aux_tensor_load_kind``'s ``("broadcast", 2)``):
     the splice reads one scalar per row through a stride-(1, 0) view of the row
     slice (``tcgen05/store_epilogue``), matching the host-expanded
     ``bias.unsqueeze(1).expand(m, n)`` (used by swap-AB biased GEMMs as well as
-    per-row normalization epilogues).
+    per-row normalization epilogues). A value per matrix is a stride-(0, 0) view.
     """
     load, template, _ = _canonical_aux_load_operand(node)
     if (
         _unmasked_helion_load_args(load) is None
         or carrier_tile_shape is None
-        or len(carrier_tile_shape) != 2
         or carrier_tile_index_nodes is None
-        or len(carrier_tile_index_nodes) != 2
+        or len(carrier_tile_index_nodes) not in (2, 3)
+        or len(carrier_tile_shape) != len(carrier_tile_index_nodes)
     ):
         return None
+    *batch, row, _column = carrier_tile_index_nodes
     source, subscripts = load.args[0], load.args[1]
     tensor = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.ndim < 1
-        or tensor.stride(-1) != 1
         or not isinstance(subscripts, (list, tuple))
         or len(subscripts) != tensor.ndim
-        or subscripts[-1] is not carrier_tile_index_nodes[0]
+    ):
+        return None
+    per_matrix = bool(batch) and tensor.ndim <= 2 and subscripts[0] is batch[0]
+    if per_matrix:
+        if (
+            carrier_global_shape is not None
+            and tensor.shape[0] != carrier_global_shape[0]
+        ):
+            return None
+        subscripts = subscripts[1:]
+    if subscripts and (
+        tensor.stride(-1) != 1
+        or subscripts[-1] is not row
+        # The vector covers every output row: a shorter one whose length the
+        # tile divides would pass the tile check and read past its end.
+        or (
+            carrier_global_shape is not None
+            and tensor.shape[-1] != carrier_global_shape[-2]
+        )
     ):
         return None
     leading: list[int] = []
@@ -1411,13 +1465,13 @@ def _column_vector_leaf_load(
         if idx is None or not isinstance(extent, int) or idx >= extent:
             return None
         leading.append(idx)
-    # The vector covers every output row: a shorter one whose length the
-    # tile divides would pass the tile check and read past its end.
-    if carrier_global_shape is not None and (
-        len(carrier_global_shape) != 2 or tensor.shape[-1] != carrier_global_shape[0]
-    ):
-        return None
-    return load, template, tuple(leading)
+    return _AuxiliaryTensorLoadExpr(
+        load_node=load,
+        broadcast_axis=2,
+        template=template,
+        colvec_leading_indices=tuple(leading),
+        colvec_per_matrix=per_matrix,
+    )
 
 
 def _unwrap_broadcast_aux_subscript(
@@ -1432,7 +1486,8 @@ def _unwrap_broadcast_aux_subscript(
     - Rank-3 subscripts on a rank-2 operand: ``x[None, :, :]`` (insert axis 0:
       batch-broadcast of a 2-D exact mask ``mask[tile_m, tile_n]``) and
       ``x[:, None, :]`` (insert axis 1: row-broadcast of a per-batch row
-      vector ``alibi[tile_l, 0, tile_n]``).
+      vector ``alibi[tile_l, 0, tile_n]`` or ``bias[tile_l, tile_n]``, which
+      Inductor writes as ``x.reshape([tile_l, 1, tile_n])``).
     Every other subscript (non-full slices, gathers, higher-rank inserts) stays
     unstripped so the caller rejects it.
     """
@@ -1459,6 +1514,16 @@ def _unwrap_broadcast_aux_subscript(
                     return inner, 0
                 if sub[0] == full and sub[1] is None and sub[2] == full:
                     return inner, 1
+    if (
+        node.op == "call_function"
+        and node.target in (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
+        and isinstance(node.args[0], torch.fx.Node)
+        and isinstance(inner_val := node.args[0].meta.get("val"), torch.Tensor)
+        and inner_val.ndim == 2
+        and isinstance(value := node.meta.get("val"), torch.Tensor)
+        and tuple(value.shape) == (inner_val.shape[0], 1, inner_val.shape[1])
+    ):
+        return node.args[0], 1
     return node, None
 
 
@@ -2463,31 +2528,29 @@ class Tcgen05UnaryEpilogueChain:
 
 # Single-op polynomial / library transcendentals whose per-element expansion
 # overflows the SM L1 instruction cache when replicated across fully unrolled
-# epilogue subtiles. Chains with >= 2 transcendentals (e.g. softplus, mish,
-# multi-exp2) or >= _ROLLED_SUBTILE_MIN_STEPS steps (e.g. deep FMA chains) are
-# also kept rolled; lighter single-op chains (relu, bias, silu) stay unrolled.
+# epilogue subtiles. Count the transcendentals and steps across separate
+# store loops. For a shared loop, apply the thresholds to each chain.
 _HEAVY_SINGLE_UNARY_OPS = frozenset({"gelu_erf", "gelu_tanh_approx", "erf"})
 _ROLLED_SUBTILE_MIN_STEPS = 8
 _ROWVEC_HOIST_FLOAT_DTYPES = frozenset({torch.float16, torch.bfloat16, torch.float32})
 _COMPARISON_BINARY_OPS = frozenset({"gt", "ge", "lt", "le", "eq", "ne"})
 
 
-def epilogue_chain_prefers_rolled_subtile_loop(
-    chain: Tcgen05UnaryEpilogueChain | None,
+def epilogue_chains_prefer_rolled_subtile_loop(
+    chains: Sequence[Tcgen05UnaryEpilogueChain],
 ) -> bool:
-    """Whether a tcgen05 TMA-store subtile loop should use ``unroll=1`` instead
-    of ``unroll_full=True`` to avoid instruction-cache thrashing on heavy
-    epilogue chains."""
-    if chain is None or not chain.steps:
-        return False
+    """Budget the instructions of the store loops sharing one accumulator."""
+    # With separate loops for exp(x) * acc and exp(x) * y, unroll_full=True
+    # replicates two copies of exp(x) for every subtile in the same kernel.
     if (
-        chain.transcendental_op_count >= 2
-        or len(chain.steps) >= _ROLLED_SUBTILE_MIN_STEPS
+        sum(chain.transcendental_op_count for chain in chains) >= 2
+        or sum(len(chain.steps) for chain in chains) >= _ROLLED_SUBTILE_MIN_STEPS
     ):
         return True
     return any(
         isinstance(node, _UnaryTensorExpr)
         and node.step.op_name in _HEAVY_SINGLE_UNARY_OPS
+        for chain in chains
         for node in _distinct_tensor_expr_nodes([step.expr for step in chain.steps])
     )
 
@@ -3420,13 +3483,7 @@ def _classify_auxiliary_tensor_expr_node(
             carrier_global_shape=carrier_global_shape,
         )
         if leaf is not None:
-            colvec_load, colvec_template, colvec_leading = leaf
-            return _AuxiliaryTensorLoadExpr(
-                load_node=colvec_load,
-                broadcast_axis=2,
-                template=colvec_template,
-                colvec_leading_indices=colvec_leading,
-            )
+            return leaf
         rr_leaf = _column_vector_row_reduce(
             node,
             carrier_tile_shape=carrier_tile_shape,
@@ -3480,7 +3537,7 @@ def _classify_auxiliary_tensor_expr_node(
             return _AuxiliaryTensorLoadExpr(
                 load_node=row_op[0], broadcast_axis=1, template=row_op[1]
             )
-        if (column_base := _mask_base_from_broadcast(node, data_axis=0)) is not None:
+        if (column_base := _column_base(node)) is not None:
             return _classify_auxiliary_tensor_expr_impl(
                 column_base,
                 carrier_tile_shape=carrier_tile_shape,

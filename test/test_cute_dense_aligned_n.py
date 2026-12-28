@@ -60,6 +60,7 @@ from helion._compiler.cute.tcgen05.search_plan import (
 from helion._compiler.cute.tcgen05.search_plan import (
     tcgen05_transposes_wide_tf32_product,
 )
+from helion._compiler.cute.tcgen05.store_epilogue import _retain_tma_outputs
 from helion._compiler.cute.tcgen05_config import facts
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
@@ -86,6 +87,7 @@ from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import bind_bmm
+from helion._testing.cute_dense_tcgen05 import clc_fringe_config
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import output_alias_reading_mm
@@ -226,6 +228,33 @@ def _seeded_widths(bound) -> set[int]:
         for seed in bound.config_spec.compiler_seed_configs
         if seed.config.get("tcgen05_tile_n") and not seed.config.get("tcgen05_swap_ab")
     } - _search_seed_widths(bound)
+
+
+def test_tma_store_keeps_the_private_product_in_l2():
+    @_retain_tma_outputs("out")
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+        m, k = a.shape
+        for rows, cols in hl.tile((m, b.shape[1])):
+            acc = hl.zeros((rows, cols), dtype=torch.float32)
+            for inner in hl.tile(k):
+                acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+            out[rows, cols] = acc.to(out.dtype)
+
+    # Both the ordinary ring and the last tile staged in the drained A
+    # ring must retain the product. They go through separate renderers.
+    bound = mm._bind_isolated(_empty_bf16_mm_args(6272, 1024, 2048))
+    code = bound.to_code(aligned_n_bf16_config(tcgen05_tile_n=176, tcgen05_ab_stages=8))
+    assert "tcgen05_last_sD = " in code
+    stores = [
+        line
+        for line in code.splitlines()
+        if "cute.copy(tcgen05_tma_store_atom," in line
+    ]
+    assert len(stores) >= 2 and all(
+        "cache_policy=_cute_tma_l2_evict_last()" in line for line in stores
+    )
+    assert code.count("cache_policy=") == len(stores)
 
 
 @pytest.mark.parametrize("mode", (0, 1, 2, 3))
@@ -1772,6 +1801,25 @@ def test_sixteen_bit_pair_bias_stores_every_tile_through_tma(m, n):
     assert "make_layout((2, 160), stride=(160, 1))" in source
     assert "row_lookahead" in source
     assert "cute.nvgpu.CopyR2GOp()" not in source
+
+
+@pytest.mark.parametrize("pitch", [259, 264])
+def test_bias_edge_predicates_the_last_column_of_each_vector(pitch: int) -> None:
+    a, b, _ = bf16_mm_args(512, 259, 256)
+    bias = torch.empty(259, dtype=a.dtype)
+    out = torch.empty_strided((512, 259), (pitch, 1), dtype=a.dtype)
+    bound = bias_mm_into._bind_isolated((a, b, bias, out))
+    code = bound.to_code(clc_fringe_config())
+    # The output pitch can be padded, but the bias ends at column 258.
+    assert "cute.max_common_vector(" in code
+    coords = "tRS" if pitch == 264 else "tTR"
+    assert f"_aux_coord = cute.logical_divide(tcgen05_{coords}_cC_subtile" in code
+    assert f"_coord = tcgen05_{coords}_cC_subtile[_edge_i]" in code
+    assert "_last = _aux_coord[_aux_width - 1, _aux_i]" in code
+    assert "if cute.elem_less(_last, (512, 259)):" in code
+    assert "cute.autovec_copy(_aux_src[None, _aux_i]" in code
+    assert "if cute.elem_less(_coord, (512, 259)):" in code
+    assert "_aux_dst[_aux_j, _aux_i] = _aux_src[_aux_j, _aux_i]" in code
 
 
 def test_epi_tma_ring_keeps_its_per_tile_row_copy():
@@ -3927,11 +3975,11 @@ def test_epi_tma_residual_ring_runs_the_clipped_last_n_tile():
     assert "tcgen05_aux_smem_layout_0 = " in code
     assert "tcgen05_full_tile = " not in code
     assert "cute.nvgpu.CopyR2GOp()" not in code
-    # A carrier that leaves a partial tile of its own (4000 = 15 x 256 +
-    # 160) keeps the ring refused.
+    # The ring also zero-fills the tail of the carrier tile itself.
     ragged = _additive_bind("residual", 4096, 4000, 4096)
-    with pytest.raises(InvalidConfig, match="requires static full output tiles"):
-        ragged.to_code(config)
+    clipped = ragged.to_code(config)
+    assert "tcgen05_aux_pipeline.consumer_wait(" in clipped
+    assert "tcgen05_full_tile = " not in clipped
     # A bias row beside the residual stages each N tile through the
     # partial-output row copy, which the aligned plan prices beside the rings
     # (``dense_aligned_n_plan``'s row stage): at the plan's deepest AB ring

@@ -2974,7 +2974,8 @@ def _normalize_split_k(
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
     valid = (
-        split in surface.split_k_search_choices(state)
+        state.split_k_plain_body
+        and split in surface.split_k_search_choices(state)
         # the flat exchange's counters take power-of-two splits
         and not split & (split - 1)
         and view is not None
@@ -3505,8 +3506,9 @@ def _cluster_split_k_refusal(
     judged from the config keys and the bind-time facts ``cute_mma``'s
     envelope reads, or ``None``: the role-local persistent pipeline on the
     static scheduler with one A/B-load warp and one 4-warp epilogue group,
-    over a plain unbatched single-accumulator (non-dual-B) GEMM of whole
-    tiles whose K splits into ``split`` whole slices of ``block_k``."""
+    over an unbatched single-accumulator GEMM of whole tiles whose K splits
+    into ``split`` whole slices of ``block_k``. A staged row sink also needs
+    a thread-owned one-CTA exchange."""
     view = facts._matmul_config_view(state, config)
     extents = state.matmul_compile_time_static_extents
     is_one_cta = tcgen05_cluster_split_k_one_cta(config)
@@ -3551,7 +3553,24 @@ def _cluster_split_k_refusal(
         return reason + "no reserved SMs (persistent_reserved_sms=0)"
     if state.dual_b_count > 1:
         return reason + "a non-dual-B GEMM (dual-B supports flat one-CTA split-K only)"
-    if not state.split_k_plain_body or state.matmul_has_leading_passthrough:
+    if state.staged_epilogue:
+        # The owner executes row shuffles under a warp-uniform guard. With
+        # eight splits only 16 of the 128 threads would enter that guard.
+        if not (
+            state.split_k_row_stores
+            and is_one_cta
+            and split in (2, 4)
+            and not state.matmul_has_leading_passthrough
+            and not state.matmul_rhs_is_grouped
+            and config.get(TCGEN05_WARP_SPEC_EPI_LOAD_WARPS_KEY, 0) == 0
+            and config.get(
+                TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY,
+                TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR,
+            )
+            == TCGEN05_SPLIT_K_EXCHANGE_ACCUMULATOR
+        ):
+            return reason + "one single-pass row epilogue with whole-warp fp32 owners"
+    elif not state.split_k_plain_body or state.matmul_has_leading_passthrough:
         # A tile body with another side effect would run it on both pairs.
         return reason + "a plain unbatched GEMM whose only effect is the tile store"
     if config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) != 1:
@@ -3559,15 +3578,14 @@ def _cluster_split_k_refusal(
     if state.aux_kernel_detected:
         if not is_one_cta:
             return reason + "an epilogue over the accumulator alone on a two-CTA tile"
-        # Only the owner adds bias[j] in out[i, j] = acc[i, j] + bias[j].
-        # A full-tile auxiliary pipeline or a pre-wait load would need a
-        # different schedule from the owner's post-exchange loads.
-        if (
-            aux_load_mode_knob(config) != TCGEN05_AUX_LOAD_MODE_SIMT
-            or config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
-            == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        if aux_load_mode_knob(config) != TCGEN05_AUX_LOAD_MODE_SIMT:
+            return reason + "direct auxiliary loads on the owning CTA"
+        # Load bias[skc_mine] before the wait. A full-tile hoist or a
+        # prefetch ring would also read the other owners' subtiles.
+        if config.get(TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY) or config.get(
+            TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
         ):
-            return reason + "direct auxiliary loads after the partials are summed"
+            return reason + "auxiliary loads scoped to the owned subtile"
     if view is None or extents is None:
         return reason + "compile-time static extents"
     blocks, m_index, n_index, k_index = view
@@ -3588,7 +3606,17 @@ def _cluster_split_k_refusal(
     # stores directly with ``CopyR2GOp`` (``normal`` or ``direct``, TMA inputs
     # only). Diagnostic ``skip_epilogue_store`` drops the exchange and is
     # refused for both.
+    if state.staged_epilogue and not thread_owned:
+        return reason + "thread-owned exchange of complete rows"
     if thread_owned:
+        # The direct store assigns threads after the exchange and
+        # has no first owned subtile to load before the wait.
+        if (
+            state.aux_kernel_detected
+            and config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+            == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+        ):
+            return reason + "direct auxiliary loads after the partials are summed"
         if c_store_mode not in (
             TCGEN05_C_STORE_MODE_NORMAL,
             TCGEN05_C_STORE_MODE_DIRECT,
@@ -10073,15 +10101,11 @@ def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -
     limit = TCGEN05_ONE_CTA_MAX_BLOCK_M
     if type(bm) is not int:
         return
-    # A 64-row CTA falls back to a scalar dot for sum stores, but
-    # out[i, :] = v - v.sum(1)[:, None] still needs native row ownership.
-    if (
-        bm > limit or (state.full_row_simt_search and bm == TCGEN05_ONE_CTA_MIN_BLOCK_M)
-    ) and _block_index_admits(state, mi, limit):
+    if bm > limit and _block_index_admits(state, mi, limit):
         blocks[mi] = limit
     if not state.full_row_simt_search:
         return
-    if blocks[mi] == limit:
+    if blocks[mi] in (TCGEN05_ONE_CTA_MIN_BLOCK_M, limit):
         # cute.gemm assigns threads to roles itself.
         config.pop("num_threads", None)
         return
@@ -10101,6 +10125,20 @@ def _fix_staged_one_cta_m(state: CuteTcgen05Config, config: dict[str, object]) -
             config["num_threads"] = threads
 
 
+def _partial_m_needs_flat(state: CuteTcgen05Config, bm: int) -> bool:
+    """Whether a persistent single-CTA tile of `bm` rows would leave rows of
+    the last M tile, which such a tile cannot clip."""
+    extents = state.matmul_compile_time_static_extents
+    return (
+        extents is not None
+        and type(extents[0]) is int
+        and extents[0] % bm != 0
+        and not state.matmul_has_leading_passthrough
+        and state.grouped_worklist_smem_facts is None
+        and state.member_count <= 1
+    )
+
+
 def _fix_cluster_m1_persistent_search_config(
     state: CuteTcgen05Config, config: dict[str, object]
 ) -> None:
@@ -10116,6 +10154,16 @@ def _fix_cluster_m1_persistent_search_config(
     config_view = facts._matmul_config_view(state, config, writable=True)
     if config_view is None:
         _fix_staged_one_cta_m(state, config)
+        # A fixed N (block_size=[None, 128]) leaves the tile read-only.
+        # Check M after clamping. At M=144 the last 16 rows would hit
+        # "if _helion_tcgen05_persistent_total_tiles > 1: raise ...".
+        if state.staged_epilogue and "flat" in state.allowed_pid_types:
+            tiles = facts._matmul_config_view(state, config)
+            if tiles is not None:
+                blocks, mi, _, _ = tiles
+                bm = blocks[mi]
+                if type(bm) is int and bm > 0 and _partial_m_needs_flat(state, bm):
+                    config["pid_type"] = "flat"
         return
     block_sizes, m_index, n_index, k_index = config_view
     if (
@@ -10163,6 +10211,14 @@ def _fix_cluster_m1_persistent_search_config(
         # Narrowed to 128 columns, the sample runs the TMA K-tail kernel.
         block_sizes[n_index] = k_tail_n
     bn, bk = block_sizes[n_index], block_sizes[k_index]
+    if (
+        type(bm) is not int
+        or type(bn) is not int
+        or type(bk) is not int
+        or min(bm, bn, bk) <= 0
+    ):
+        # Seed transfer can reach this projection before validation.
+        return
     extents = state.matmul_compile_time_static_extents
     batched_one_cta_ragged_ok = (
         state.batched_one_cta_ragged_persistent
@@ -10176,9 +10232,6 @@ def _fix_cluster_m1_persistent_search_config(
         and type(extents[0]) is int
         and type(extents[1]) is int
         and type(extents[2]) is int
-        and type(bm) is int
-        and type(bn) is int
-        and type(bk) is int
         and bm == TCGEN05_ONE_CTA_MAX_BLOCK_M
         and bn >= 64
         and extents[1] % bn == 0
@@ -10192,19 +10245,11 @@ def _fix_cluster_m1_persistent_search_config(
         and extents[1] > 0
         and type(extents[2]) is int
         and extents[2] > 0
-        and type(bm) is int
-        and type(bn) is int
-        and type(bk) is int
         and not batched_one_cta_ragged_ok
         and (
             extents[2] < bk
             or (extents[2] % bk != 0 and (extents[0] % bm != 0 or extents[1] % bn != 0))
-            or (
-                extents[0] % bm != 0
-                and not state.matmul_has_leading_passthrough
-                and state.grouped_worklist_smem_facts is None
-                and state.member_count <= 1
-            )
+            or _partial_m_needs_flat(state, bm)
             or (
                 state.batched_one_cta_ragged_persistent
                 and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
@@ -10229,9 +10274,6 @@ def _fix_cluster_m1_persistent_search_config(
     )
     if (
         (state.output_edge_persistent_admitted or skinny_lt64_swap)
-        and isinstance(bm, int)
-        and isinstance(bn, int)
-        and isinstance(bk, int)
         and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_small_grid_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
@@ -10474,14 +10516,13 @@ def epi_tma_refusal(
 ) -> str | None:
     """Why ``config`` cannot take the epilogue-issued aux ring, or ``None``.
 
-    Mirrors the codegen gate in ``cute_mma`` (which fails closed on the
-    same facts) so a sample is repaired and an explicit config refused
-    before a compile: an exact-shape auxiliary operand, static full tiles
-    of the config's blocks (an aligned-N width's clipped last N tile over
-    whole carrier tiles included), the default-layout normal TMA-store
-    epilogue, no producer warp, the CtaGroup.TWO pair for a clustered
-    config (not its ``bm=128`` tile) and the plain K loop. Column-major
-    outputs require a matching residual on the paired aligned-N tile.
+    The ring needs an exact-shape operand, the default-layout normal
+    TMA store, no producer warp, a supported CTA pair when clustered and
+    the plain K loop. A partial K box leaves output coverage unchanged.
+    On a clipped row-major tile the ring can zero-fill every auxiliary
+    load. The aligned-N plan can also stage a bias over whole carrier
+    tiles. Column-major outputs require a matching residual on the
+    paired aligned-N tile.
     On a materialized chain the ring renders on every GEMM launch with an
     operand it carries (``chain_launches``), each judged as
     ``region_launch_config`` projects it; its AB ring is priced beside
@@ -10533,26 +10574,64 @@ def epi_tma_refusal(
         return "requires integer tcgen05 block sizes"
     bm, bn, bk = cast("int", bm), cast("int", bn), cast("int", bk)
     stored_bn = _stored_block_n(config, bn)
-    clipped = not facts._static_full_tiles(
-        state, bm=bm, bn=stored_bn, bk=bk, region=region
-    )
-    if clipped:
-        # An aligned-N width over whole carrier tiles clips only the last N
-        # tile (4096 = 18 x 224 + 64): every tile takes the clipping TMA
-        # store (``cute_mma``'s ``tcgen05_partial_output_tma_store``) and
-        # the ring's bulk loads zero-fill the columns past N. A carrier that
-        # does not divide the problem leaves edge tiles of the program's own
-        # (masked loads and the output-edge store families), which the ring
-        # does not render.
-        if stored_bn == bn:
-            return "requires static full output tiles"
-        if region is not None or not facts._static_full_tiles(
-            state, bm=bm, bn=bn, bk=bk
-        ):
+    pipeline_facts = facts._launch_pipeline_facts(state, region)
+    clipped = False
+    if not facts._static_full_tiles(state, bm=bm, bn=stored_bn, bk=bk, region=region):
+        extents = state.matmul_compile_time_static_extents
+        if region is not None:
             return (
-                "requires static full output tiles (an aligned-N width "
-                "clips only the last N tile of whole carrier tiles)"
+                "requires static full output tiles and whole K on a materialized chain"
             )
+        if extents is None or None in extents:
+            return "requires static full output tiles or known M, N and K extents"
+        m, n, k = cast("tuple[int, int, int]", extents)
+        # At K=488 and BK=64, A/B zero-fill the eighth box. Epilogue
+        # loads at (tile_m, tile_n) see the same output tiles as K=512.
+        clipped = m % bm != 0 or n % stored_bn != 0
+        if stored_bn != bn and k % bk:
+            return "requires whole K tiles with an aligned-N plan"
+        # ConfigSpec.normalize fills in an omitted pid_type after this
+        # check. A 1023 x 496 grid uses the flat producer by default.
+        pid_type = config.get("pid_type", state.allowed_pid_types[0])
+        if pid_type in ("flat", "xyz"):
+            if not state.flat_edge_tma:
+                return "requires cute_flat_edge_tma=True for a flat edge or K tail"
+        elif config.get("tcgen05_cluster_m", 1) == 1:
+            # A persistent single CTA can clip N over whole M and K.
+            # Its K-tail producer runs 16-bit rank-2 inputs over whole
+            # output tiles (tcgen05_preserve_tma_for_one_cta_k_tail).
+            constraints = state.ab_stages_three_search_constraints
+            if (
+                m % bm
+                or k % bk
+                and (
+                    clipped
+                    or k < bk
+                    or state.matmul_has_leading_passthrough
+                    or constraints is None
+                    or constraints.dtype_bytes != 2
+                )
+            ):
+                return (
+                    "requires whole M and either whole K or a supported one-CTA K tail"
+                )
+        elif k < bk and (
+            config.get("tcgen05_cluster_n", 1) != 1 or (m % bm and n % bn)
+        ):
+            # A pair can issue a single zero-filled K box on one N
+            # cluster with at most one output edge.
+            return "requires one N cluster and at most one edge when K < block_k"
+        # Direct bias loads use the aligned-N plan over whole carrier
+        # tiles. On any other edge the ring must bound every read.
+        if clipped and not (
+            (stored_bn != bn and m % bm == 0 and n % bn == 0)
+            or (
+                pipeline_facts is not None
+                and pipeline_facts.epi_tma_stages_all_aux
+                and not column_major
+            )
+        ):
+            return "requires static full output tiles or bounded auxiliary loads"
     if config.get(
         TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY, Tcgen05LayoutStrategy.DEFAULT.value
     ) != Tcgen05LayoutStrategy.DEFAULT.value or any(
@@ -10599,7 +10678,6 @@ def epi_tma_refusal(
             return "requires the CtaGroup.TWO pair when tcgen05_cluster_m=2"
         if bm not in (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M):
             return "is not validated on the bm=128 CtaGroup.TWO epilogue tile"
-    pipeline_facts = facts._launch_pipeline_facts(state, region)
     if column_major:
         if not (
             cluster_m == 2
@@ -11238,7 +11316,10 @@ def _normalize_member_group(
 def _normalize_col_reduction_sink(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    """Enforce 128-row-per-CTA geometry for column-reduction sinks.
+    """Enforce 128 rows per CTA for column reductions and thread-owned searches.
+
+    A staged subgroup reduction also needs one thread per row.
+    Repair search samples only, preserving explicit configuration validation.
 
     Axis=0 column reductions reduce 128 rows across the 4 epilogue warps of
     each CTA (``_ownership == "thread"``): ``cluster_m=1`` requires ``bm=128``
@@ -11247,7 +11328,9 @@ def _normalize_col_reduction_sink(
     is valid with ``cluster_m=2`` when static ``N`` has an even number of N
     tiles; ``cluster_m=1`` pins ``cluster_n=1``.
     """
-    if not state.has_col_reduction_sink or not state.search_enabled:
+    if not state.search_enabled or not (
+        state.has_col_reduction_sink or (fix_invalid and state.staged_thread_rows)
+    ):
         return
     cluster_m = config.get("tcgen05_cluster_m", 1)
     if cluster_m not in (1, 2):

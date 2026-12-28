@@ -20,6 +20,8 @@ from typing import cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import torch
+
 # Warp MMA tiles that can compete with a native tile on scalar copies.
 COLLECTIVE_M_SIZES = (32, 64, 128)
 
@@ -727,6 +729,28 @@ TCGEN05_L2_LINE_BYTES = 128
 TCGEN05_TMA_ROW_ALIGN_BYTES = 16
 
 
+def tcgen05_tma_store_extent(extent: int, itemsize: int) -> int:
+    """Elements in whole packets along the contiguous mode of a TMA store."""
+    return extent - extent % (TCGEN05_TMA_ROW_ALIGN_BYTES // itemsize)
+
+
+def tcgen05_tma_store_run(tensor: torch.Tensor) -> int | None:
+    """The dim along which a stored matrix is contiguous.
+
+    A dim of one element can have stride 1 as well. A contiguous [M, N, 1]
+    output runs along N and an [M, 1] output along M.
+    """
+    return next(
+        (
+            dim
+            for dim in reversed(range(tensor.ndim))
+            if tensor.stride(dim) == 1
+            and not (isinstance(size := tensor.shape[dim], int) and size == 1)
+        ),
+        None,
+    )
+
+
 def tcgen05_rows_straddle_l2_lines(row_bytes: int) -> bool:
     """Whether output rows of ``row_bytes`` bytes are rows the TMA store
     addresses (a ``TCGEN05_TMA_ROW_ALIGN_BYTES`` multiple) that are not a
@@ -986,11 +1010,12 @@ def tcgen05_staged_store_fits(
     acc_stages: int,
     cluster_m: int,
     staged_bytes: int,
+    aux_ring_bytes: int = 0,
 ) -> bool:
     """Whether the staged store's SMEM tile of ``staged_bytes`` is within
     the staged-tile cap (``TCGEN05_STAGED_STORE_MAX_BYTES``) and fits beside
-    the AB ring and the fixed reservations (the SIMT store allocates no C
-    ring) in one CTA's opt-in shared memory."""
+    the AB ring, the rings of auxiliary inputs and the fixed reservations
+    (the SIMT store allocates no C ring) in one CTA's opt-in shared memory."""
     if staged_bytes > TCGEN05_STAGED_STORE_MAX_BYTES:
         return False
     used = (
@@ -1002,6 +1027,7 @@ def tcgen05_staged_store_fits(
             ab_stages=ab_stages,
             cluster_m=cluster_m,
         )
+        + aux_ring_bytes
         + tcgen05_fixed_smem_overhead_bytes(
             ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
         )

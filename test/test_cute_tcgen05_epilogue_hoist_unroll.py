@@ -239,6 +239,26 @@ def _mm_two_output_sqrt(
     return out0, out1
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _mm_three_stores(
+    x: torch.Tensor, wt: torch.Tensor, use_tanh: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    _, n = wt.size()
+    raw = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    first = torch.empty_like(raw)
+    second = torch.empty_like(raw)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        raw[tm, tn] = acc.to(x.dtype)
+        first[tm, tn] = torch.exp(acc).to(x.dtype)
+        v = torch.tanh(acc) if use_tanh else torch.relu(acc)
+        second[tm, tn] = v.to(x.dtype)
+    return raw, first, second
+
+
 def _cfg_256(placement: str = "pre_acc_wait") -> helion.Config:
     return helion.Config(
         block_sizes=[256, 128, 64],
@@ -300,6 +320,34 @@ def test_heavy_epilogue_rolled_subtile_loop_gating() -> None:
             "for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count, unroll=1):"
             in src_fast
         )
+
+
+@pytest.mark.parametrize(
+    ("bm", "use_tanh", "unroll"),
+    [
+        (256, False, "unroll_full=True"),
+        (256, True, "unroll=1"),
+        (128, True, "unroll_full=True"),
+    ],
+)
+def test_subtile_unroll_across_stores(bm: int, use_tanh: bool, unroll: str) -> None:
+    # The exp and tanh run in separate loops. Together they should roll
+    # all three loops, including the raw store, unless only two subtiles fit.
+    with forbid_cuda_work(), gb300_target(), patch_target_facts(num_sm=152):
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 256), dtype=torch.bfloat16).T
+        cfg = _cfg_256("post_acc_wait")
+        cfg.config["block_sizes"] = [bm, 128, 64]
+        cfg.config["tcgen05_cta_group"] = "auto"
+        cfg.config["tcgen05_ab_stages"] = 3
+        src = _mm_three_stores._bind_isolated((x, wt, use_tanh)).to_code(cfg)
+    loops = [
+        line
+        for line in src.splitlines()
+        if "for _tcgen05_subtile in cutlass.range(tcgen05_subtile_count" in line
+    ]
+    assert len(loops) == 3
+    assert all(line.endswith(f", {unroll}):") for line in loops)
 
 
 def test_hoisted_rowvec_subexpr_codegen_and_smem_accounting() -> None:

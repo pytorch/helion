@@ -326,7 +326,7 @@ CORPUS: list[Refusal] = [
     ),
     # ``epi_tma_refusal``: the reasons of the epilogue-issued auxiliary ring's
     # former chain with a config-layer twin (no exact-shape aux, several
-    # stores, the producer warp, edge tiles, the clustered single-CTA family,
+    # stores, the producer warp, a persistent M edge, the clustered single-CTA family,
     # the bm=128 pair, an aux dtype mismatch).  The chain keeps the plan's
     # TMA-store epilogue (``LIVE``) and the descriptors' TMA legality.
     Refusal(
@@ -350,10 +350,10 @@ CORPUS: list[Refusal] = [
         "replaces the aux producer warp: requires tcgen05_warp_spec_c_input_warps=0",
     ),
     Refusal(
-        "epi_tma_edge_tiles",
+        "epi_tma_persistent_m_edge",
         lambda: bind(residual_single, rows=4096 + 64),
         base_config(EPI_TMA),
-        "epi_tma' requires static full output tiles",
+        "epi_tma' requires whole M",
     ),
     Refusal(
         "epi_tma_clustered_single_cta",

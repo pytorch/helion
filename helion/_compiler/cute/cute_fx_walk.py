@@ -356,25 +356,32 @@ def aux_tensor_load_kind(
             return None
         if broadcast_insert_axis == 1:
             # Explicit ``alibi[tile_l, 0, tile_n][:, None, :]`` per-batch row
-            # vector broadcast across M on a rank-3 batched matmul.
+            # vector broadcast across M on a rank-3 batched matmul, or the
+            # rank-2 ``bias[tile_l, tile_n].reshape([tile_l, 1, tile_n])``
+            # Inductor writes for a bias of shape ``(L, 1, N)``.
             if (
-                len(aux_tensor_shape) == 3
+                len(index_list) == len(aux_tensor_shape)
                 and len(aux_shape) == 2
-                and len(index_list) == 3
+                and (
+                    len(aux_tensor_shape) == 2
+                    or (
+                        len(aux_tensor_shape) == 3
+                        and type(index_list[1]) is int
+                        and index_list[1] == 0
+                        and aux_tensor_shape[1] == 1
+                    )
+                )
                 and index_list[0] is carrier_tile_index_nodes[0]
-                and type(index_list[1]) is int
-                and index_list[1] == 0
-                and aux_tensor_shape[1] == 1
-                and index_list[2] is carrier_tile_index_nodes[2]
+                and index_list[-1] is carrier_tile_index_nodes[2]
                 and aux_shape[0] == carrier_tile_shape[0]
                 and aux_shape[1] == carrier_tile_shape[2]
-                and aux_tensor_val.stride(2) == 1
+                and aux_tensor_val.stride(-1) == 1
                 and (
                     carrier_global_shape is None
                     or (
                         len(carrier_global_shape) == 3
                         and aux_tensor_shape[0] == carrier_global_shape[0]
-                        and aux_tensor_shape[2] == carrier_global_shape[2]
+                        and aux_tensor_shape[-1] == carrier_global_shape[2]
                     )
                 )
             ):

@@ -433,7 +433,14 @@ def test_typed_public_fanout_and_default_source(
     assert plan.output_dtype is dtype
     off, shared = config(bound, "off"), config(bound)
     assert FANOUT_CONFIG_KEY not in off.config
-    assert bound.to_code(off) != bound.to_code(shared)
+    code = bound.to_code(shared)
+    assert bound.to_code(off) != code
+    if fn is paired:
+        # Both stores consume sigmoid(acc) but the shared loop emits it once.
+        (header,) = [
+            line for line in code.splitlines() if "for _tcgen05_subtile in" in line
+        ]
+        assert "unroll_full=True" in header
     off.config[FANOUT_CONFIG_KEY] = "off"
     assert bound.to_code(off) == bound.to_code(config(bound, "off"))
     assert plan.rounded_suffix is (fn is not duplicate)

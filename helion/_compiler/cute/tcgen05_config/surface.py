@@ -942,17 +942,17 @@ def _pdl_searched(state: CuteTcgen05Config) -> bool:
 
 
 def split_k_search_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
-    """The ``tcgen05_split_k`` values the search, the seeds and the defaults
-    offer: ``split_k_admissible_choices``, or none under
-    ``split_k_reduction="none"`` (torch's reduced-precision split-K flag off,
-    through helion.inductor) or for D-less row-scatter sinks
-    (``no_output_ring``), where every K loop runs unsplit."""
+    """Include cluster-only choices in search and seeds. For a D-less sink
+    only a row owner can combine the partials before writing its results.
+    Torch's reduced-precision split-K policy applies to both paths.
+    """
     if state.split_k_reduction == "none" or (
         state.pipeline_smem_facts is not None
         and state.pipeline_smem_facts.no_output_ring
+        and not state.split_k_row_stores
     ):
         return ()
-    return split_k_admissible_choices(state)
+    return split_k_admissible_choices(state, include_cluster_only=True)
 
 
 def region_split_k_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
@@ -1060,20 +1060,27 @@ def fallback_cluster_search_enabled(state: CuteTcgen05Config) -> bool:
     )
 
 
-def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
+def split_k_admissible_choices(
+    state: CuteTcgen05Config, *, include_cluster_only: bool = False
+) -> tuple[int, ...]:
     """The ``tcgen05_split_k`` values the GEMM can take: splits no deeper than
     the K loop of the smallest K tile the search admits, for a static-shape
     unbatched GEMM (or batched dual-B, whose wave count is scaled by the
     leading batch multiplier) whose 128x128 output tiles make less than one
     and a half waves.  The flat one-CTA pipeline takes the powers of two, the
-    persistent role-local pipeline every value (``repair._normalize_split_k``)."""
+    persistent role-local pipeline every value (``repair._normalize_split_k``).
+    Only the cluster search includes staged, whole-row exchanges."""
     extents = state.matmul_compile_time_static_extents
     fragments = facts._matmul_block_fragments(state)
     if (
         not state.search_enabled
-        # A tile body with an atomic, an extra store or a branch would
-        # run that effect once per split.
-        or not state.split_k_plain_body
+        # Effects outside the owner guard would run once per split.
+        # Ordinary defaults emit no cluster exchange and cannot split
+        # a staged row store across independent grid CTAs.
+        or not (
+            state.split_k_plain_body
+            or (include_cluster_only and state.split_k_row_stores)
+        )
         or extents is None
         or fragments is None
         or (state.matmul_leading_work_multiplier != 1 and state.dual_b_count == 1)
@@ -1096,6 +1103,17 @@ def split_k_admissible_choices(state: CuteTcgen05Config) -> tuple[int, ...]:
         # pid type can fill. Without an SM count (hosts without a device)
         # the knob stays searchable and so do its seeds.
         return ()
+    if state.split_k_row_stores:
+        # All larger tiles are multiples of the smallest one. A cluster
+        # exchanges whole tiles and assigns at least one full warp per owner.
+        bm, bn, bk = (frag.low for frag in fragments)
+        if not state.matmul_inputs_tma_provable:
+            return ()
+        return tuple(
+            split
+            for split in (2, 4)
+            if facts._static_full_tiles(state, bm=bm, bn=bn, bk=split * bk)
+        )
     k_tiles = -(-k // fragments[2].low)
     return tuple(
         split for split in TCGEN05_SPLIT_K_SEARCH_CHOICES if 1 < split <= k_tiles
@@ -2151,7 +2169,8 @@ def optional_fragments(
         # cannot fill the machine; otherwise the knob stays off the
         # surface (explicit configs may still set it).
         fragments[TCGEN05_SPLIT_K_CONFIG_KEY] = EnumFragment(
-            TCGEN05_SPLIT_K_SEARCH_CHOICES
+            TCGEN05_SPLIT_K_SEARCH_CHOICES,
+            search_choices=(1, *split_k_choices) if state.split_k_row_stores else None,
         )
         # A one-CTA tile's split on the CTAs of a ``(1, S, 1)`` cluster,
         # reduced through DSMEM, instead of the flat grid's
@@ -2704,9 +2723,8 @@ def epi_tma_search_enabled(state: CuteTcgen05Config) -> bool:
     The epilogue-issued aux ring needs an exact-shape rank-2 or rank-3
     auxiliary operand (including rank-3 boolean masks, staged as 1-byte
     ``Uint8``; sole row-aligned rank-2 boolean masks also stage as ``Uint8``);
-    every per-config condition (static full tiles, the standard TMA-store
-    epilogue, the SMEM budget) is judged by ``_normalize_epi_tma`` on the
-    sample.
+    ``_normalize_epi_tma`` checks each sample for a compatible TMA store,
+    bounded reads on clipped output tiles and room for the rings in SMEM.
     """
     return (
         state.search_enabled

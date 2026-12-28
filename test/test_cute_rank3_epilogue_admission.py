@@ -9,8 +9,11 @@ import torch
 
 import helion
 from helion._compiler.cute.aux_tensor import analyze_tcgen05_matmul_store_chains
+from helion._compiler.cute.materialized_mma import _region_row_operands
 from helion._compiler.cute.tcgen05_config import facts
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.cute_dense_tcgen05 import BATCHED_BIAS_AXES
+from helion._testing.cute_dense_tcgen05 import batched_bias_bmm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
@@ -166,6 +169,48 @@ def _wrong_axis_mask_kernel(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
+def _scaled_operand_kernel(
+    a: torch.Tensor,
+    s: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """``torch.baddbmm(bias, a * s, b)`` for a bias [M, 1]."""
+    for tile_l, tile_m, tile_n in hl.tile(out.shape):
+        acc = hl.zeros([tile_l, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(a.size(2)):
+            scale = s[tile_l, tile_m, tile_k].to(torch.float32)
+            scaled = (a[tile_l, tile_m, tile_k] * scale).to(a.dtype)
+            acc = torch.baddbmm(acc, scaled, b[tile_l, tile_k, tile_n])
+        row = bias[tile_m].to(torch.float32)
+        out[tile_l, tile_m, tile_n] = (row[:, None] + acc).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scaled_rows_kernel(
+    q: torch.Tensor, kt: torch.Tensor, stats: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    batch, m, k = q.size()
+    n = kt.size(2)
+    out = torch.empty([batch, m, n], dtype=q.dtype, device=q.device)
+    for tile_l, tile_m, tile_n in hl.tile([batch, m, n]):
+        acc = hl.zeros([tile_l, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, q[tile_l, tile_m, tile_k], kt[tile_l, tile_k, tile_n]
+            )
+        if form == "third axis":
+            row = stats[tile_l, 1, tile_m]
+        else:
+            row = stats[tile_l, tile_m]
+        scale = torch.rsqrt(row + 1e-5)
+        columns = scale.unsqueeze(-1) if form == "unsqueeze" else scale[:, :, None]
+        out[tile_l, tile_m, tile_n] = (acc * columns).to(q.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
 def _wrong_leading_bias_kernel(
     x: torch.Tensor, w3: torch.Tensor, b3: torch.Tensor, out3: torch.Tensor
 ) -> torch.Tensor:
@@ -211,19 +256,22 @@ def test_rank3_broadcast_aux_subscripts_admitted_and_rendered() -> None:
             assert "stride=(0, 1)" in code
 
 
-def _mma_store_chains_admitted(bound: object) -> bool:
-    hf = bound.host_function  # type: ignore[attr-defined]
-    mma_nodes = [
+def _mma_node(bound: object) -> torch.fx.Node:
+    (node,) = (
         n
-        for info in hf.device_ir.graphs
+        for info in bound.host_function.device_ir.graphs  # type: ignore[attr-defined]
         for n in info.graph.nodes
         if n.op == "call_function"
         and n.target in (torch.ops.aten.addmm.default, torch.ops.aten.baddbmm.default)
-    ]
-    assert len(mma_nodes) == 1
+    )
+    return node
+
+
+def _mma_store_chains_admitted(bound: object) -> bool:
+    hf = bound.host_function  # type: ignore[attr-defined]
     with hf, bound.env:  # type: ignore[attr-defined]
         return (
-            analyze_tcgen05_matmul_store_chains(hf.device_ir.graphs, mma_nodes[0])
+            analyze_tcgen05_matmul_store_chains(hf.device_ir.graphs, _mma_node(bound))
             is not None
         )
 
@@ -231,6 +279,7 @@ def _mma_store_chains_admitted(bound: object) -> bool:
 def test_rank3_broadcast_aux_negatives_rejected() -> None:
     with gb300_target(), forbid_cuda_work():
         # [:, :, None] broadcasts over N (column vector), never rowvec/exact.
+        # Whole tiles leave it to the thread-local epilogue.
         q = torch.empty((8, 512, 64), dtype=torch.bfloat16)
         kt = torch.empty((8, 512, 64), dtype=torch.bfloat16).transpose(1, 2)
         mask_lm = torch.empty((8, 512), dtype=torch.bfloat16)
@@ -253,6 +302,133 @@ def test_rank3_broadcast_aux_negatives_rejected() -> None:
         out3 = torch.empty((8, 512, 64), dtype=torch.bfloat16)
         bk_bad_b3 = _wrong_leading_bias_kernel._bind_isolated((x, w3, b3, out3))
         assert not _mma_store_chains_admitted(bk_bad_b3)
+
+
+def _batched_bias_args(
+    form: str, *, batch: int, m: int, n: int, k: int
+) -> tuple[torch.Tensor, ...]:
+    pitch = -(n // -8) * 8
+    sizes = {"b": batch, "m": m, "n": n}
+    return (
+        torch.empty((batch, m, -(k // -8) * 8), dtype=torch.bfloat16)[:, :, :k],
+        torch.empty((batch, k, pitch), dtype=torch.bfloat16)[:, :, :n],
+        torch.empty([sizes[d] for d in BATCHED_BIAS_AXES[form]], dtype=torch.bfloat16),
+        torch.empty((batch, m, pitch), dtype=torch.bfloat16)[:, :, :n],
+    )
+
+
+@pytest.mark.parametrize(
+    ("form", "view"),
+    (
+        ("[M, 1]", "make_tensor(bias.iterator, {layout}, stride=(1, 0)))"),
+        ("[B, M, 1]", "make_tensor({matrix}, {layout}, stride=(1, 0)))"),
+        ("[B, 1, 1]", "make_tensor({matrix}, {layout}, stride=(0, 0)))"),
+        (
+            "[B, 1, N]",
+            (
+                "make_tensor(bias.iterator + cute.crd2idx("
+                "(cutlass.Int32(tile_offset_0), cutlass.Int32(0)), bias.layout), "
+                "{layout}, stride=(0, 1)))"
+            ),
+        ),
+    ),
+)
+def test_batched_bias_on_partial_tiles(form: str, view: str) -> None:
+    """``baddbmm`` of [4, 1000, 221] keeps the tile of the plain product with any
+    bias. Each bias is a view of the matrix at the tile's own batch."""
+    with gb300_target(), forbid_cuda_work():
+        args = _batched_bias_args(form, batch=4, m=1000, n=221, k=740)
+        bound = batched_bias_bmm._bind_isolated((*args, form))
+        assert _mma_store_chains_admitted(bound)
+        config = bound.config_spec.default_config()
+        a, b, _bias, out = args
+        plain = plain_bmm_into._bind_isolated((a, b, out))
+        assert config.block_sizes == plain.config_spec.default_config().block_sizes
+        code = bound.to_code(config)
+    assert "cutlass.utils.blackwell_helpers" in code
+    expected = view.format(
+        layout="cute.make_layout((1000, 221)",
+        matrix="bias.iterator + cutlass.Int32(tile_offset_0) * bias.stride[0]",
+    )
+    assert expected in code
+
+
+@pytest.mark.parametrize("form", BATCHED_BIAS_AXES)
+def test_batched_bias_on_whole_tiles_stays_with_the_threads(form: str) -> None:
+    # The threads can load the bias for their own values on whole tiles and
+    # whole K steps. K = 1000 leaves a partial step, they store no fp32
+    # result, and TMA loads their A by rows. The epilogue shared by the CTA
+    # takes all three.
+    def fp32_result(a, b, bias, out):
+        return a, b, bias, out.float()
+
+    def k_major(a, b, bias, out):
+        return torch.empty((4, 512, 1024), dtype=a.dtype).mT, b, bias, out
+
+    with gb300_target(), forbid_cuda_work():
+        for k, change, shared in (
+            (512, None, False),
+            (1000, None, True),
+            (512, fp32_result, True),
+            (512, k_major, True),
+        ):
+            args = _batched_bias_args(form, batch=4, m=1024, n=512, k=k)
+            args = args if change is None else change(*args)
+            bound = batched_bias_bmm._bind_isolated((*args, form))
+            assert _mma_store_chains_admitted(bound) == shared
+            code = bound.to_code(bound.config_spec.default_config())
+            assert "cutlass.utils.blackwell_helpers" in code
+            assert ("tcgen05_epi_position" in code) != shared
+
+
+@pytest.mark.parametrize("form", ("subscript", "unsqueeze", "third axis"))
+def test_batched_row_statistics_are_read_once_per_row(form: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        q = torch.empty((8, 1000, 512), dtype=torch.bfloat16)
+        kt = torch.empty((8, 512, 512), dtype=torch.bfloat16)
+        axis = (2,) if form == "third axis" else ()
+        bound = _scaled_rows_kernel._bind_isolated(
+            (q, kt, torch.empty((8, *axis, 1000)), form)
+        )
+        # The view of a tile's own rows starts at its batch alone.
+        assert _mma_store_chains_admitted(bound) == (not axis)
+        code = bound.to_code(bound.config_spec.default_config())
+    view = "stats.iterator + cutlass.Int32(tile_offset_0) * stats.stride[0]"
+    assert (view in code) == (not axis)
+
+
+def test_transformed_operand_and_batched_bias_stay_with_the_threads() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, bias, out = _batched_bias_args("[M, 1]", batch=4, m=1024, n=512, k=512)
+        bound = _scaled_operand_kernel._bind_isolated((a, a, b, bias, out))
+        assert not _mma_store_chains_admitted(bound)
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "cutlass.utils.blackwell_helpers" in code
+    assert "tcgen05_epi_position" in code
+
+
+def test_batched_row_bias_is_staged_for_all_columns() -> None:
+    # The bias [4, 1, 221] is a row of 221 values for each of 4 matrices.
+    with gb300_target(), forbid_cuda_work():
+        args = _batched_bias_args("[B, 1, N]", batch=4, m=1000, n=221, k=740)
+        bound = batched_bias_bmm._bind_isolated((*args, "[B, 1, N]"))
+        with bound.host_function, bound.env:
+            graphs = bound.host_function.device_ir.graphs
+            rows = _region_row_operands(_mma_node(bound), graphs)
+    assert rows == ((torch.bfloat16, 221),)
+
+
+def test_batched_bias_of_another_extent_is_not_read_as_rows() -> None:
+    # Seven matrices do not index a bias of eight. A row count that
+    # differs from M would read past the end of the bias.
+    with gb300_target(), forbid_cuda_work():
+        for form in BATCHED_BIAS_AXES:
+            a, b, bias, out = _batched_bias_args(form, batch=8, m=500, n=512, k=512)
+            for axis in range(bias.ndim):
+                shape = [d + 8 * (i == axis) for i, d in enumerate(bias.shape)]
+                longer = torch.empty(shape, dtype=bias.dtype)
+                bound = batched_bias_bmm._bind_isolated((a, b, longer, out, form))
+                assert not _mma_store_chains_admitted(bound), (form, axis)
 
 
 def test_slice_tiled_nchw_and_head_split_admitted_with_tma_and_seeds() -> None:

@@ -140,8 +140,9 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     sinks, whose chains' ops the count sums) record none.
     ``exchange_bytes`` are the row-reduction sinks' hand-off between the
     warps that share a row (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per
-    sink), which only the bm=128 CTA pair allocates (``"warp_pair"``
-    ownership in ``tcgen05.row_reduction_epilogue``).
+    sink). A staged epilogue shares the scratch between scalar reductions
+    and the 2*k slots for top-k pairs. Only a bm=128 CTA pair allocates
+    this buffer (``"warp_pair"`` ownership).
     """
 
     input_dtype_bytes: int
@@ -183,6 +184,9 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     # TensorMap store for the interior and the edge?
     epi_tma_can_clip: bool = False
     epilogue_instructions: int = 0
+    # Clipping either axis without a separate broadcast load requires
+    # every auxiliary operand to travel through the ring.
+    epi_tma_stages_all_aux: bool = False
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -224,7 +228,7 @@ def row_reduction_exchange_bytes(
     if (staged := analyze_tcgen05_staged_epilogue(graphs, matmul)) is not None:
         if staged.is_subgroup_only:
             return 0
-        return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * max(1, len(staged.reductions))
+        return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * staged.exchange_slots_per_row
     return TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES * sum(
         1 for sink in tcgen05_row_reduction_sinks(graphs, matmul) if sink.axis == 1
     )
@@ -704,8 +708,14 @@ def analyze_pipeline_smem_facts(
         output_column_major=candidate.output_column_major,
         exact_aux_itemsizes=tuple(exact_aux_itemsizes),
         ring_aux_itemsizes=tuple(ring_aux_itemsizes),
-        # Mirror tcgen05_partial_output_tma_store on a single output. A
-        # clipped aligned-N tile covers whole M tiles, so both broadcast
+        # With no direct (e.g. broadcast) loads, every auxiliary read
+        # uses a TensorMap and zero-fills past either output boundary.
+        epi_tma_stages_all_aux=(
+            len(all_chains) == 1
+            and bool(ring_aux_itemsizes)
+            and len(ring_aux_itemsizes) == len(chain_leaf_pairs)
+        ),
+        # A clipped aligned-N tile covers whole M tiles, so both broadcast
         # axes 1 and 2 are safe. A direct mask or an axis-0 load needs a
         # separate edge body and must keep its placement choices.
         epi_tma_can_clip=(
