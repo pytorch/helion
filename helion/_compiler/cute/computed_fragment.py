@@ -1722,18 +1722,17 @@ def computed_fragment_supported(
                 or not computed(source_node)
             ):
                 return False
-            from .selection.topk import match_topk_root
+            from .selection.topk import register_topk_owns_root
 
             # A computed row may lack the scalar sortable-load recipe while
             # still having complete static coordinates. Preserve the existing
             # optimized owner's structural match, including its later alias
-            # and layout checks; only an unmatched root needs this fallback.
-            return (
-                match_topk_root(
-                    graphs,
-                    noncanonical_block_ids=HostFunction.current().device_ir.noncanonical_task_origin_block_ids,
-                )
-                is None
+            # and layout checks; an unmatched root needs this fallback, and so does
+            # a computed ranking or a gather without the storage proof.
+            return not register_topk_owns_root(
+                env,
+                graphs,
+                noncanonical_block_ids=HostFunction.current().device_ir.noncanonical_task_origin_block_ids,
             )
         if node in local_allocations or node in coordinates:
             return True

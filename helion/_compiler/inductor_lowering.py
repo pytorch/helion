@@ -1133,6 +1133,49 @@ class InductorLowering(Lowering):
                 )
         return values
 
+    def host_scalar_operand(
+        self,
+        ctx: LoweringContext,
+        node: torch.fx.Node,
+        source: torch.fx.Node,
+        value: ast.AST,
+    ) -> ast.AST:
+        """``value``, the code of the host scalar ``source``, in the type in which
+        ``node`` computes with it."""
+        backend = CompileEnvironment.current().backend
+        fake_val = source.meta["val"]
+        opmath_dtype = opmath_scalar_dtype(node)
+        if (dtype := float_rounding_dtype(node, source)) is not None:
+            # ``math.floor(s)`` of a float scalar among float tensors:
+            # the float rounding, in the dtype the operator converts an
+            # integer to (float32 for the opmath of 16-bit tensors, as
+            # below).  The rounding of float32 scalars is a float32.
+            text = ctx.cg.device_function.float_rounding_expr(fake_val)
+            assert text is not None
+            if opmath_dtype is not None:
+                dtype = torch.float32
+            return backend.cast_ast(expr_from_string(text), dtype)
+        if isinstance(fake_val, (torch.SymFloat, float)):
+            # Or a float a scalar node holds: a value computed from a
+            # reduction dim's extent (``resolve_reduction_sizes``).
+            # A SymFloat input is a float32 0-d tensor (see ``convert_arg``),
+            # which promotes to float64 alongside a float64 tensor.
+            computes_in_float64 = any(
+                isinstance(val, torch.Tensor) and val.dtype == torch.float64
+                for val in (node.meta["val"], *self.input_fake_tensors(node))
+            )
+            return backend.scalar_float_operand_ast(
+                value, fake_val, computes_in_float64=computes_in_float64
+            )
+        if (
+            isinstance(fake_val, (torch.SymInt, int))
+            and not isinstance(fake_val, bool)
+            and opmath_dtype is not None
+        ):
+            # An integer would take the 16-bit operand's type.
+            return backend.scalar_integer_operand_ast(value)
+        return value
+
     def input_asts(self, ctx: LoweringContext, node: torch.fx.Node) -> list[ast.AST]:
         def visit(n: torch.fx.Node) -> None:
             ast_val = cast("ast.AST", ctx.env[n])
@@ -1173,29 +1216,8 @@ class InductorLowering(Lowering):
                             "{tensor}[" + ", ".join(expand) + "]",
                             tensor=ast_val,
                         )
-            elif (dtype := float_rounding_dtype(node, n)) is not None:
-                # ``math.floor(s)`` of a float scalar among float tensors:
-                # the float rounding, in the dtype the operator converts an
-                # integer to (float32 for the opmath of 16-bit tensors, as
-                # below).  The rounding of float32 scalars is a float32.
-                text = device_function.float_rounding_expr(fake_val)
-                assert text is not None
-                if opmath_dtype is not None:
-                    dtype = torch.float32
-                ast_val = backend.cast_ast(expr_from_string(text), dtype)
-            elif isinstance(fake_val, (torch.SymFloat, float)):
-                # Or a float a scalar node holds: a value computed from a
-                # reduction dim's extent (``resolve_reduction_sizes``).
-                ast_val = backend.scalar_float_operand_ast(
-                    ast_val, fake_val, computes_in_float64=computes_in_float64
-                )
-            elif (
-                isinstance(fake_val, (torch.SymInt, int))
-                and not isinstance(fake_val, bool)
-                and opmath_dtype is not None
-            ):
-                # An integer would take the 16-bit operand's type.
-                ast_val = backend.scalar_integer_operand_ast(ast_val)
+            else:
+                ast_val = self.host_scalar_operand(ctx, node, n, ast_val)
             if (
                 isinstance(ast_val, ast.Name)
                 and ast_val.id in device_function._constexpr_args
@@ -1218,13 +1240,6 @@ class InductorLowering(Lowering):
             map(to_symint, self.buffer.get_size())
         )
         ndim: int = len(output_shape)
-        # A SymFloat input is a float32 0-d tensor (see ``convert_arg``),
-        # which promotes to float64 alongside a float64 tensor.
-        computes_in_float64 = any(
-            isinstance(val, torch.Tensor) and val.dtype == torch.float64
-            for val in (node.meta["val"], *self.input_fake_tensors(node))
-        )
-        opmath_dtype = opmath_scalar_dtype(node)
         input_asts: list[ast.AST] = []
         for source in self.input_nodes(node):
             visit(source)

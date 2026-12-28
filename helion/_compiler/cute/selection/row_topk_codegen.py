@@ -13,12 +13,15 @@ from torch.fx import Node
 from ....language._tracing_ops import _get_symnode
 from ....language.memory_ops import load
 from ...ast_extension import expr_from_string
+from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
+from ..dtypes import cute_unsigned_read
 from ..row_fragment import RowFragment
 from ..row_fragment import RowFragmentEmitter
 from ..row_fragment import RowFragmentLayout
 from ..row_fragment import RowFragmentOrder
 from ..row_fragment import emit_replicated_register_gather
+from ..row_fragment import row_fragment_reduction
 from ..row_fragment import row_fragment_tensor_inputs
 from ..row_fragment_io import RowFragmentIO
 from ..row_value_facts import RowValueRequirement
@@ -59,6 +62,8 @@ def codegen_row_topk(
     graph = plan.fragment_graph
     assert graph is not None
     fn = cg.device_function
+    # (What the lowerings of the operands add below is part of the kernel.)
+    fn.preamble = []
     backend = CompileEnvironment.current().backend
     statements: list[ast.AST] = []
 
@@ -120,6 +125,7 @@ def codegen_row_topk(
     def load_fragment(node: Node) -> RowFragment:
         return io.load(node, emitter.layout)
 
+    input_fragments: dict[Node, RowFragment] = {}
     emitter = RowFragmentEmitter(
         cg,
         load_fragment,
@@ -139,20 +145,57 @@ def codegen_row_topk(
         emitter.bind(node, fragment)
         return fragment
 
-    def scalar_source(node: Node, column: str) -> ast.AST:
+    def shared_result(node: Node) -> RowFragment | None:
+        """The fragment of a value that every column of the row has in common."""
+        fragment = emitter.fragments.get(node) or input_fragments.get(node)
+        return fragment if fragment is not None and fragment.replicated else None
+
+    def prepare_recovery(node: Node, column: str, seen: set[Node]) -> None:
+        """Emit what every column of a value read at the selected ones shares, ahead
+        of the loop that reads: its reductions of the row and the indices of its
+        loads."""
         node = resolve(node)
-        cached = emitter.fragments.get(node)
-        if cached is not None and cached.replicated:
+        if node in seen or shared_result(node) is not None:
+            return
+        seen.add(node)
+        if row_fragment_reduction(node) is not None:
+            emit(node)
+        elif node.target is load:
+            io.expression(node, column)
+        else:
+            for argument in row_fragment_tensor_inputs(node):
+                prepare_recovery(argument, column, seen)
+
+    def scalar_source(
+        node: Node, column: str, made: dict[Node, str] | None = None
+    ) -> ast.AST:
+        """``node`` at ``column``.  With ``made``, a value that several others read
+        is computed once and named there."""
+        node = resolve(node)
+        if (cached := shared_result(node)) is not None:
             # Full-row reductions were evaluated before selection. Their
             # replicated results can be reused at any selected column.
             return cached.element(0)
+        if made is not None and node in made:
+            return expr_from_string(made[node])
         if node.target is load:
-            return expr_from_string(io.expression(node, column))
-        inputs = [
-            scalar_source(argument, column)
-            for argument in row_fragment_tensor_inputs(node)
-        ]
-        return emitter.emit_pointwise_scalar(node, inputs, logical_column=column)
+            tensor = node.meta["val"]
+            value = expr_from_string(
+                cute_unsigned_read(io.expression(node, column), tensor.dtype)
+            )
+        else:
+            inputs = [
+                scalar_source(argument, column, made)
+                for argument in row_fragment_tensor_inputs(node)
+            ]
+            value = emitter.emit_pointwise_scalar(node, inputs, logical_column=column)
+        if made is None or len(node.users) < 2:
+            return value
+        made[node] = fn.new_var("row_recovered")
+        cg.add_statement(
+            statement_from_string(f"{made[node]} = {{value}}", value=value)
+        )
+        return expr_from_string(made[node])
 
     with cg.set_statements(statements):
         generated(f"""
@@ -193,10 +236,17 @@ for topk_i in cutlass.range_constexpr({fragment.num_registers}):
         topk_bits = {bits}
 {textwrap.indent(encode, "        ")}
 """)
+        for node in graph.gathers:
+            value = node.args[0]
+            assert isinstance(value, Node)
+            prepare_recovery(value, "0", set())
         emit_selection(payload_only)
 
         # Give every selected rank exactly one owner, including K < subgroup size.
-        registers = output_layout.num_registers(plan.k)
+        # K = 1: either network leaves the one key in every lane of the row, and it
+        # may fill a wider row.
+        single = plan.k == 1
+        registers = 1 if single else output_layout.num_registers(plan.k)
         selected = fn.new_var("row_selected_keys")
         if plan.selection_layout == "distributed":
             add(
@@ -242,6 +292,8 @@ for topk_i in cutlass.range_constexpr({fragment.num_registers}):
 for {loop} in cutlass.range_constexpr({registers}):
     {selected}[{loop}] = {key}
 """)
+        elif single:
+            generated(f"{selected} = topk_selected")
         else:
             gather = emit_replicated_register_gather(
                 cg,
@@ -259,13 +311,18 @@ for {loop} in cutlass.range_constexpr({registers}):
                 plan.selection_dtype,
                 plan.k,
                 output_layout,
+                replicated=single,
                 order=RowFragmentOrder(plan.largest),
             )
             if value_requirement is not RowValueRequirement.UNUSED
             else None
         )
         indices = RowFragment(
-            fn.new_var("row_selected_indices"), torch.int64, plan.k, output_layout
+            fn.new_var("row_selected_indices"),
+            torch.int64,
+            plan.k,
+            output_layout,
+            replicated=single,
         )
         for fragment in (values, indices):
             if fragment is None:
@@ -276,7 +333,7 @@ for {loop} in cutlass.range_constexpr({registers}):
                 f"{fragment.name}.fill({dtype}(0))"
             )
         loop = fn.new_var("row_selected_register")
-        column = output_layout.column(loop)
+        column = "0" if single else output_layout.column(loop)
         key = f"{selected}[{loop}]"
         if plan.selection_layout != "distributed":
             key = template.render(
@@ -327,11 +384,43 @@ for {loop} in cutlass.range_constexpr({registers}):
             numeric_uses_only=value_uses.numeric_only,
             row_expr=row,
         )
+        for node, fragment in input_fragments.items():
+            # One value for the whole kernel: another layout adds in another order.
+            if fragment.replicated:
+                emitter.bind(node, fragment)
         for node in graph.selection.users:
             if node.target is operator.getitem:
                 fragment = values if node.args[1] == 0 else indices
                 if fragment is not None:
                     emitter.bind(node, fragment)
+
+        for node in graph.gathers:
+            # ``torch.gather(s, 1, at)``: the row's value made again at each
+            # selected column, whose index this thread holds.
+            value = node.args[0]
+            assert isinstance(value, Node)
+            gathered = RowFragment(
+                fn.new_var("row_gathered_values"),
+                node.meta["val"].dtype,
+                plan.k,
+                output_layout,
+                replicated=single,
+            )
+            dtype = backend.dtype_str(gathered.dtype)
+            gather_statements: list[ast.AST] = []
+            with cg.set_statements(gather_statements):
+                read = scalar_source(value, recovered_index, {})
+            made = "\n".join(ast.unparse(s) for s in gather_statements)
+            add(f"""
+{gathered.name} = cute.make_rmem_tensor({registers}, {dtype})
+{gathered.name}.fill({dtype}(0))
+for {loop} in cutlass.range_constexpr({registers}):
+    if {valid_row} & (({column}) < {plan.k}):
+        {recovered_index} = cutlass.Int32({indices.name}[{loop}])
+{textwrap.indent(made, "        ")}
+        {gathered.name}[{loop}] = {dtype}({ast.unparse(read)})
+""")
+            emitter.bind(node, gathered)
 
         # Evaluate all values before any effect; the planner proves disjoint
         # output spans so neither recomputation nor another output can be clobbered.
@@ -345,6 +434,5 @@ for {loop} in cutlass.range_constexpr({registers}):
             outputs.append((effect, fragment))
         for effect, fragment in outputs:
             io.store(effect, fragment)
-    fn.preamble = []
     fn.body = statements
     return True
