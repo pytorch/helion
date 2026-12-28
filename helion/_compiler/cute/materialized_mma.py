@@ -243,7 +243,7 @@ def _region_row_operands(
             host = _step_host_tensor(leaf)[1]
             if leaf.broadcast_axis != 1 or host.dtype == torch.bool:
                 continue
-            extent = host.shape[0]
+            extent = host.shape[-1]
             rows.append((host.dtype, extent if isinstance(extent, int) else None))
     return tuple(rows)
 

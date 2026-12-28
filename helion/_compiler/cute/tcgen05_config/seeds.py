@@ -2032,6 +2032,8 @@ def _paired_pipeline_seed_configs(
     # graphs over cold inputs, in one process).
     one_tile = repair.batched_pair128_one_tile_matrices(state)
     for bm in (128, 256):
+        if state.staged_thread_rows and bm != TCGEN05_TWO_CTA_BLOCK_M:
+            continue
         for bn in (64, 128, 256):
             for bk in (
                 (64, 128, 256) if pipeline_facts.input_dtype_bytes == 1 else (64, 128)
@@ -2627,6 +2629,7 @@ def _split_k_seed_configs(
         or fragments is None
         or any(value is None or value <= 0 for value in extents)
         or "flat" not in state.allowed_pid_types
+        or not state.split_k_plain_body
         or state.matmul_leading_work_multiplier != 1
         or state.grouped_worklist_smem_facts is not None
     ):
@@ -3913,7 +3916,7 @@ def _one_wave_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             "tcgen05_ab_stages": 2,  # set below, from the ring that fits
             "tcgen05_c_stages": 2,
             "tcgen05_acc_stages": 2,
-            "l2_groupings": [1],
+            "l2_groupings": [1] * len(state.config_spec.l2_groupings),
             "tcgen05_l2_swizzle_size": 1,
             "tcgen05_persistence_model": "static_persistent",
             "tcgen05_strategy": "role_local_monolithic",
@@ -6192,6 +6195,7 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
     extents = state.matmul_compile_time_static_extents
     pid = facts._preferred_persistent_pid_type(state)
     pipeline_facts = state.pipeline_smem_facts
+    choices = surface.split_k_search_choices(state)
     if (
         not state.search_enabled
         or state.device_sm_count <= 0
@@ -6200,14 +6204,14 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
         or pipeline_facts is None
         or any(not isinstance(value, int) or value <= 0 for value in extents)
         or pipeline_facts.input_dtype_bytes != 2
-        or not state.split_k_plain_body
+        or not (state.split_k_plain_body or state.split_k_row_stores)
         or state.matmul_has_leading_passthrough
         or state.matmul_leading_work_multiplier != 1
         or state.persistent_reserved_sms > 0
         or not state.matmul_inputs_tma_provable
         or state.split_k_reduction == "none"
         or state.matmul_radix_store
-        or not surface.split_k_search_choices(state)
+        or not choices
     ):
         return []
     m, n, k = cast("tuple[int, int, int]", extents)
@@ -6231,9 +6235,11 @@ def _one_cta_cluster_split_k_seed_configs(state: CuteTcgen05Config) -> list[Conf
                 (
                     split
                     for split in (16, 8, 4, 2)
-                    if (
+                    if split in choices
+                    and (
                         (
-                            state.matmul_operands_tma_provable
+                            not state.split_k_row_stores
+                            and state.matmul_operands_tma_provable
                             and tcgen05_one_cta_cluster_split_k_subtile(
                                 bm=bm, bn=bn, splits=split
                             )
@@ -9016,6 +9022,23 @@ def _staged_epilogue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 cfg["tcgen05_cluster_m"] = 2
                 cfg["tcgen05_cluster_n"] = 1
             seeds.append(Config.from_dict(cfg))
+            if cm == 2 and bk == bk_choices[-1] and state.seed_staged_opt2:
+                # One warp group calls exp once per element of the tile:
+                #
+                #     e = cute.math.exp(acc - row_max)
+                #     out = e * (1 / row_sum)
+                #
+                # With a short K the next tile's product is done before
+                # that, and every cycle of the epilogue shows. The widest
+                # tile then depends on the compiler: a softmax over
+                # columns of 6912 x 3200, K = 1024, takes 46.2 us as
+                # compiled by default and 34.4 with --opt-level 2 (GB300).
+                # A search that times only the former drops the tile. The
+                # quick one tries opt2 on the best seed anyway, and starts
+                # from eight of them: this one would replace another.
+                seeds.append(
+                    Config.from_dict({**cfg, CUTE_COMPILER_PIPELINE_KEY: "opt2"})
+                )
     return seeds
 
 

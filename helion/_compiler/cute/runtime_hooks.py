@@ -169,12 +169,19 @@ def record_host_structural_facts(
     config_spec.tcgen05.aux_kernel_detected = (
         host_function_has_tcgen05_aux_kernel_pattern(host_function)
     )
-    # ``tcgen05_split_k`` guards only the tcgen05 tile store with its
-    # last-arriver check; the knob needs a body whose only side effect is
-    # that store.
-    config_spec.tcgen05.split_k_plain_body = host_function_has_plain_store_body(
-        host_function,
-        allowed_stores=config_spec.tcgen05.dual_b_allowed_stores,
+    # The last-arriver guard surrounds the ordinary tile store. A staged
+    # epilogue writes outside it, even with a single sink. Only a cluster
+    # row owner can guard those writes after combining the K slices.
+    tc = config_spec.tcgen05
+    if tc.split_k_row_stores and not host_function_has_plain_store_body(
+        host_function, allowed_stores=tc.split_k_row_stores
+    ):
+        tc.split_k_row_stores = frozenset()
+    tc.split_k_plain_body = (
+        not tc.staged_epilogue
+        and host_function_has_plain_store_body(
+            host_function, allowed_stores=tc.dual_b_allowed_stores
+        )
     )
     # Split K's partial tiles store through the flat-edge TMA path only
     # (``split_k_tiles_supported``).

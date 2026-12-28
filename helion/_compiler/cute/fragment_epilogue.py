@@ -2854,6 +2854,17 @@ def unplanned_load_refusal() -> exc.BackendUnsupported:
     return exc.BackendUnsupported("cute", _UNPLANNED_LOAD_REFUSAL)
 
 
+def takes_fragment_epilogue(
+    graphs: Sequence[GraphInfo], anchor: Node, output_block_ids: tuple[int, ...]
+) -> bool:
+    """Whether this planner takes the program between ``anchor`` and its store."""
+    try:
+        _extract_region(graphs, anchor, output_block_ids)
+    except _UnsupportedFragment:
+        return False
+    return True
+
+
 def analyze_tcgen05_fragment_epilogue_candidate(
     graphs: Sequence[GraphInfo],
     anchor: Node,

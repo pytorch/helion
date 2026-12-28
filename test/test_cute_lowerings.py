@@ -22315,6 +22315,31 @@ def _cute_tile_plus_transpose(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True)
+def _cute_rows_as_columns(
+    x: torch.Tensor, r: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m, tile_n in hl.tile(x.size()):
+        t = x[tile_m, tile_n]
+        if form == "view":
+            column = r[tile_m].view(1, t.size(1))
+        elif form == "expand":
+            column = r[tile_m][None, :].expand(t.size(0), t.size(1))
+        elif form == "view of unsqueeze":
+            column = r[tile_m].unsqueeze(0).view(t.size(1))
+        elif form == "view of view":
+            column = r[tile_m].view(1, t.size(1)).view(t.size(1))
+        elif form == "index":
+            column = tile_m.index[None, :].expand_as(t)
+        elif form == "rows":
+            column = r[tile_m].expand_as(t)
+        else:
+            column = x[0, 0].expand(t.size(1), 1).expand(t.size(0), t.size(1))
+        out[tile_m, tile_n] = t + column
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
 def _cute_blockwise_transpose_in_branch(
     x: torch.Tensor, flags: torch.Tensor
 ) -> torch.Tensor:
@@ -23091,6 +23116,34 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
                 block = config["block_sizes"][0]
                 torch.testing.assert_close(out, x + _blockwise_transpose(x, block))
                 self.assertIn("rebind_smem", code)
+
+    def test_view_of_a_row_vector_as_a_column_vector(self) -> None:
+        # Column n of a tile takes the value of the tile's row n.
+        torch.manual_seed(0)
+        x = torch.randn(48, 32, device=DEVICE)
+        r = torch.randn(48, device=DEVICE)
+        index = torch.arange(48, device=DEVICE, dtype=x.dtype)
+        for form, rows in (
+            ("view", r),
+            ("expand", r),
+            ("view of unsqueeze", r),
+            ("view of view", r),
+            ("index", index),
+            ("fill", x[0, 0].expand(48)),
+        ):
+            with self.subTest(form=form):
+                code, out = code_and_output(
+                    _cute_rows_as_columns, (x, r, form), block_sizes=[16, 16]
+                )
+                columns = rows.view(3, 16).repeat(1, 2).repeat_interleave(16, 0)
+                torch.testing.assert_close(out, x + columns)
+                self.assertEqual("rebind_smem" in code, form != "fill")
+        # r[tile_m].expand_as(t) goes to the tile_m dim of t, as in t + r[tile_m].
+        code, out = code_and_output(
+            _cute_rows_as_columns, (x, r, "rows"), block_sizes=[16, 16]
+        )
+        torch.testing.assert_close(out, x + r[:, None])
+        self.assertNotIn("rebind_smem", code)
 
     def test_pointwise_rebound_operand_in_branches(self) -> None:
         # The exchange's barriers need every thread: a branch on block-uniform

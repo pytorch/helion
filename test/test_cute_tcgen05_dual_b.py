@@ -25,8 +25,10 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
+from helion.runtime.cute.launch_descriptor import CuteLaunchDescriptor
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -485,6 +487,19 @@ def test_dual_b_preact_codegen_and_smem_cap() -> None:
         src = bound.to_triton_code(s0)
         assert "tcgen05_tma_pre_atom" in src
         assert "'d_interleaved_pair': True" in src
+
+
+def test_dual_b_interleaved_m_edge_bakes_layouts() -> None:
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        x = torch.empty(64, 1024, dtype=torch.bfloat16)
+        w = torch.empty(4096, 1024, dtype=x.dtype)
+        y3 = torch.empty(64, 2048, 2, dtype=x.dtype)
+        out = torch.empty(64, 2048, dtype=x.dtype)
+        bound = _glu_silu_pre._bind_isolated((x, w[0::2], w[1::2], y3, out))
+        src = bound.to_triton_code(bound.config_spec.compiler_seed_configs[0])
+        plans = wrapper_plans(src)
+        assert any(p.get("d_interleaved_pair") for p in plans)
+        assert CuteLaunchDescriptor.of(plans).plans_bake_tensor_shapes
 
 
 def test_dual_b_rejects_unsupported_patterns_and_declines_invalid_knobs() -> None:

@@ -36,6 +36,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import b200_target
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
+from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import stock_inductor_fusion
 from helion.autotuner import local_cache
 from helion.autotuner.base_cache import AutotuneCacheBase
@@ -648,6 +649,33 @@ def test_a_first_call_is_named_behind_the_helion_call_just_before_it() -> None:
         "",
     ]
     assert _after(wrapper) == "helion_k0"
+
+
+@skipUnlessBackends(["cute"])
+def test_only_the_private_matmul_output_gets_store_priority() -> None:
+    def stats(x: torch.Tensor, w: torch.Tensor):
+        return torch.var_mean((x @ w).float(), dim=1, correction=0)
+
+    def returned(x: torch.Tensor, w: torch.Tensor):
+        y = x @ w
+        return y, *torch.var_mean(y.float(), dim=1, correction=0)
+
+    def shared(x: torch.Tensor, w: torch.Tensor, v: torch.Tensor):
+        y = x @ w
+        return (*torch.var_mean(y.float(), dim=1, correction=0), y @ v)
+
+    args = [cuda_tensor(1024, 1024, dtype=torch.bfloat16) for _ in range(2)]
+    v = cuda_tensor(1024, 1024, dtype=torch.bfloat16)
+    with stock_inductor_fusion():
+        dot, rows = helion_sources(stats, *args, autotune_effort="full")
+        public = helion_sources(returned, *args, autotune_effort="full")
+        multiple = helion_sources(shared, *args, v, autotune_effort="full")
+    assert "torch.addmm(" in dot
+    assert "@_retain_tma_outputs('out0')" in dot
+    assert "_retain_tma_outputs" not in rows
+    assert public and all("_retain_tma_outputs" not in code for code in public)
+    assert len(multiple) >= 2 and "torch.addmm(" in multiple[0]
+    assert "_retain_tma_outputs" not in multiple[0]
 
 
 def test_deferred_matrix_inputs_keep_the_predecessor() -> None:

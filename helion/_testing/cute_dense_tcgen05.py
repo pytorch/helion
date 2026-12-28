@@ -176,6 +176,23 @@ def scaled_args(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def group_maximum(
+    x: torch.Tensor, wt: torch.Tensor, sf: torch.Tensor, width: hl.constexpr
+) -> torch.Tensor:
+    m, k = x.size()
+    _, n = wt.size()
+    y = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n], block_size=[None, width]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], wt[tk, tn])
+        peak = torch.amax(acc, 1)
+        sf[tm, tn.id] = peak
+        y[tm, tn] = (acc - peak[:, None]).to(x.dtype)
+    return y
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def scaled_mm(
     a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor
 ) -> torch.Tensor:
@@ -726,6 +743,52 @@ def plain_bmm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         out[tile_b, tile_m, tile_n] = acc.to(out.dtype)
 
 
+# The broadcasts of a baddbmm bias, as helion.inductor writes them, and the
+# axes the bias itself has.
+BATCHED_BIAS_AXES = {
+    "[M, 1]": "m",
+    "[B, M, 1]": "bm",
+    "[B, 1, N]": "bn",
+    "[B, 1, 1]": "b",
+}
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def batched_bias_bmm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+    form: hl.constexpr,
+) -> None:
+    """``torch.baddbmm(bias, a, b)`` into ``out``, rounded once."""
+    batch, m, k = a.shape
+    n = b.shape[2]
+    for tile_b, tile_m, tile_n in hl.tile((batch, m, n)):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        if form == "[M, 1]":
+            row = bias[tile_m].to(torch.float32)
+            # pyrefly: ignore [no-matching-overload]
+            total = row.reshape([tile_m, 1]) + acc
+        elif form == "[B, M, 1]":
+            row = bias[tile_b, tile_m].to(torch.float32)
+            # pyrefly: ignore [no-matching-overload]
+            total = row.reshape([tile_b, tile_m, 1]) + acc
+        elif form == "[B, 1, N]":
+            row = bias[tile_b, tile_n].to(torch.float32)
+            # pyrefly: ignore [no-matching-overload]
+            total = row.reshape([tile_b, 1, tile_n]) + acc
+        else:
+            row = bias[tile_b].to(torch.float32)
+            # pyrefly: ignore [no-matching-overload]
+            total = row.reshape([tile_b, 1, 1]) + acc
+        out[tile_b, tile_m, tile_n] = total.to(out.dtype)
+
+
 def transposed_bmm_args(
     batch: int, m: int, n: int, k: int, *, b_k_major: bool = False
 ) -> tuple[torch.Tensor, ...]:
@@ -994,3 +1057,16 @@ def masked_gemm_columns(
         else:
             part[tm.id, tn] = x.to(a.dtype).float().sum(0)
     return out, part
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def residual_mm_into(
+    a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor, out: torch.Tensor
+) -> None:
+    """A residual of the output's shape, added to the FP32 accumulator."""
+    m, k = a.shape
+    for rows, cols in hl.tile((m, b.shape[1])):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc + residual[rows, cols]).to(out.dtype)

@@ -17,6 +17,8 @@ import helion
 from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_dense_tcgen05 import BATCHED_BIAS_AXES
+from helion._testing.cute_dense_tcgen05 import batched_bias_bmm
 from helion._testing.cute_inductor_epilogues import INDUCTOR_EPILOGUES
 from helion._testing.cute_inductor_epilogues import InductorEpilogue
 from helion._testing.cute_inductor_epilogues import inductor_epilogue_args
@@ -217,6 +219,46 @@ def test_carrier_read_twice_on_a_batched_flat_tile_matches_torch() -> None:
     bound(a, b, out)
     acc = torch.bmm(a.float(), b.float())
     torch.testing.assert_close(out, (acc * acc).to(out.dtype), atol=1e-3, rtol=1.6e-2)
+
+
+# Two axes, both needed: the broadcast of the bias, and the flat pipeline on
+# partial tiles against the persistent CTA pair. K = 200 is no whole number of
+# MMA steps, so the pair does not leave the bias to its threads.
+@pytest.mark.parametrize(
+    ("shape", "block_sizes"),
+    (((3, 200, 136, 200), [1, 64, 64, 64]), ((3, 512, 256, 200), [1, 256, 256, 64])),
+)
+@pytest.mark.parametrize("form", BATCHED_BIAS_AXES)
+def test_batched_bias_matches_torch(
+    form: str, shape: tuple[int, int, int, int], block_sizes: list[int]
+) -> None:
+    batch, m, n, k = shape
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+
+    def integers(high: int, *size: int) -> torch.Tensor:
+        x = torch.randint(-high, high + 1, size, generator=generator, device=DEVICE)
+        return x.to(torch.bfloat16)
+
+    # Each sum is an integer below 256, which BF16 represents exactly.
+    a = integers(1, batch, m, k) * (integers(2, batch, m, k) == 2)
+    b = integers(1, batch, k, n)
+    sizes = {"b": batch, "m": m, "n": n}
+    bias = integers(9, *(sizes[d] for d in BATCHED_BIAS_AXES[form]))
+    out = torch.empty((batch, m, n), dtype=torch.bfloat16, device=DEVICE)
+    bound = batched_bias_bmm.bind((a, b, bias, out, form))
+    persistent = block_sizes[1] == 256
+    config = helion.Config(
+        block_sizes=block_sizes,
+        pid_type="persistent_blocked" if persistent else "flat",
+        tcgen05_cluster_m=2 if persistent else 1,
+    )
+    assert "tcgen05" in bound.to_code(config)
+    bound.set_config(config)
+    bound(a, b, bias, out, form)
+    view = [sizes[d] if d in BATCHED_BIAS_AXES[form] else 1 for d in "bmn"]
+    expected = torch.bmm(a.double(), b.double()) + bias.double().view(view)
+    assert expected.abs().max() < 256
+    assert torch.equal(out, expected.to(out.dtype))
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

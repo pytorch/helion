@@ -42,6 +42,9 @@ from ....language import view_ops
 from ...compile_environment import CompileEnvironment
 from ...compile_environment import FixedBlockSizeSource
 from ...host_function import HostFunction
+from ...rebound_dims import node_may_rebind_block_ids
+from ...rebound_dims import renamed_tile_dims
+from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 from .fixed_n import analyze_fixed_n_rhs
 from .fixed_n import find_interleaved_partner_root_output
 from .fixed_n import is_zero_init_full
@@ -183,6 +186,7 @@ class EpilogueReduction:
     # For ``op == "topk"``: top-k count (``k <= 8``) and optional fused softmax.
     k_top: int | None = None
     softmax_fused: bool = False
+    softmax_reciprocal: bool = False
     # Index into ``Tcgen05StagedEpilogue.online_lse_pairs`` when fused with a
     # softmax (decomposed or direct ``aten._softmax``).
     softmax_lse_pair_index: int | None = None
@@ -291,6 +295,28 @@ class Tcgen05StagedEpilogue:
         return self.subgroup_width is not None
 
     @property
+    def is_single_pass_row_only(self) -> bool:
+        """Can one owner finish each row from a single pass over the accumulator?"""
+        return (
+            bool(self.reductions)
+            and all(r.scope == "row" for r in self.reductions)
+            and not self.needs_second_tmem_pass
+            and not self.has_tile_store
+            and not self.is_subgroup_only
+            and not self.aux_inputs
+            and not self.paired_even_odd
+            and self.head_block_id is None
+            and all(s.kind not in ("partial_row", "sf_plain") for s in self.stores)
+        )
+
+    @property
+    def exchange_slots_per_row(self) -> int:
+        # Scalar reductions and top-k share scratch. Each selected value
+        # travels with its column, one 32-bit slot each.
+        k = max((r.k_top or 0 for r in self.reductions), default=0)
+        return max(1, len(self.reductions), 2 * k)
+
+    @property
     def all_store_nodes(self) -> frozenset[Node]:
         return frozenset(s.store_node for s in self.stores)
 
@@ -304,6 +330,18 @@ class Tcgen05StagedEpilogue:
         if self.stage2_dag is not None:
             total += self.stage2_dag.transcendental_count
         return total
+
+    @property
+    def transcendental_per_element(self) -> bool:
+        """Does the epilogue call a math function on each element?
+
+        ``y = acc - acc.amax(-1)[:, None]; e = exp(y); e / e.sum(-1)[:, None]``
+        does. ``acc * rsqrt(mean(acc * acc, -1))[:, None]`` calls one per row.
+        """
+        return any(
+            dag is not None and dag.transcendental_count
+            for dag in (self.stage1_dag, self.stage2_dag)
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +400,16 @@ def _unwrap_views(node: Node) -> Node:
     ):
         cur = cur.args[0]
     return cur
+
+
+def _view_renames_tile_dim(node: Node) -> bool:
+    env = CompileEnvironment.current()
+    base = _unwrap_views(node)
+    while node is not base:
+        if renamed_tile_dims(env, node):
+            return True
+        node = cast("Node", node.args[0])
+    return False
 
 
 def _node_uses_any(root: Node, targets: set[Node]) -> bool:
@@ -489,8 +537,9 @@ def _classify_aux_leaf(
             )
         return None
 
-    # Tile column index (``tile_n.index``).
-    if _is_tile_index_expr(node, n_block_id):
+    # Tile column index (``tile_n.index``). As a value per row,
+    # tile_n.index[:, None].expand_as(acc), it is no column index.
+    if _is_tile_index_expr(node, n_block_id) and not _view_renames_tile_dim(node):
         val = node.meta.get("val")
         dt = val.dtype if isinstance(val, torch.Tensor) else torch.int32
         if dt in (torch.int32, torch.int64):
@@ -1302,7 +1351,12 @@ def analyze_tcgen05_staged_epilogue(
             and not isinstance(n_src.value, bool)
         ):
             p_scale = 2 if paired_even_odd else 1
-            if n_src.value * p_scale in (16, 32):
+            # The subgroup path reduces whole groups without a column mask.
+            # With 240 columns in groups of 32, the last amax would read 16
+            # columns of zero padding, and sf[row, tile_n.id] has eight
+            # columns where that path stores 240 // 32. The row reduction
+            # masks the tail.
+            if n_src.value * p_scale in (16, 32) and n_size % n_src.value == 0:
                 fixed_n_subgroup = int(n_src.value) * p_scale
 
     reachable: list[Node] = []
@@ -1338,6 +1392,11 @@ def analyze_tcgen05_staged_epilogue(
                 stack.append(u)
 
     if not stores_raw or not reductions_raw:
+        return None
+    # The stores and the match of a softmax also look through views. For
+    # exp(v - m).sum(1)[None, :] they would divide by the row's own sum.
+    env = CompileEnvironment.current()
+    if any(node_may_rebind_block_ids(env, node) for node in reachable):
         return None
 
     # 2. Classify all reductions (``subgroup`` vs ``row``; ``sum/amax/amin/topk``).
@@ -1380,6 +1439,7 @@ def analyze_tcgen05_staged_epilogue(
                 return None
             inp = rnode.args[0]
             softmax_fused = False
+            reciprocal = False
             if (
                 inp.op == "call_function"
                 and inp.target is torch.ops.aten._softmax.default
@@ -1391,17 +1451,28 @@ def analyze_tcgen05_staged_epilogue(
                 inp = cast("Node", inp.args[0])
             elif (
                 inp.op == "call_function"
-                and inp.target is torch.ops.aten.div.Tensor
+                and inp.target in (torch.ops.aten.div.Tensor, torch.ops.aten.mul.Tensor)
                 and len(inp.args) >= 2
                 and isinstance(inp.args[0], Node)
                 and isinstance(inp.args[1], Node)
                 and inp.args[0].op == "call_function"
                 and inp.args[0].target is torch.ops.aten.exp.default
             ):
-                sum_node = _unwrap_views(inp.args[1])
+                # exp(x) * w stays a pointwise input to topk. Only a
+                # reciprocal can supply the denominator in the mul form.
+                rhs = _unwrap_views(inp.args[1])
+                sum_node = rhs if inp.target is torch.ops.aten.div.Tensor else None
+                if (
+                    inp.target is torch.ops.aten.mul.Tensor
+                    and rhs.target is torch.ops.aten.reciprocal.default
+                    and len(rhs.args) == 1
+                    and isinstance(rhs.args[0], Node)
+                ):
+                    sum_node = _unwrap_views(rhs.args[0])
                 exp_arg = _unwrap_views(cast("Node", inp.args[0].args[0]))
                 if (
-                    sum_node in reduction_nodes
+                    sum_node is not None
+                    and sum_node in reduction_nodes
                     and exp_arg.op == "call_function"
                     and exp_arg.target is torch.ops.aten.sub.Tensor
                     and not exp_arg.kwargs
@@ -1412,6 +1483,7 @@ def analyze_tcgen05_staged_epilogue(
                     max_node = _unwrap_views(exp_arg.args[1])
                     if max_node in reduction_nodes:
                         softmax_fused = True
+                        reciprocal = inp.target is torch.ops.aten.mul.Tensor
                         inp = exp_arg.args[0]
                         topk_decomposed_softmax[rnode] = (sum_node, max_node)
             reductions.append(
@@ -1423,6 +1495,7 @@ def analyze_tcgen05_staged_epilogue(
                     input_node=inp,
                     k_top=k_top,
                     softmax_fused=softmax_fused,
+                    softmax_reciprocal=reciprocal,
                 )
             )
             reduction_nodes.add(rnode)
@@ -1878,7 +1951,12 @@ def analyze_tcgen05_staged_epilogue(
                 uses_red
                 and fn_res is not None
                 and n_size >= 16
-                and n_block_id is None
+                # The symbolic extent of b[t, :] can name a reduction
+                # dimension (e.g. 96 columns), not a second writer.
+                and (
+                    n_block_id is None
+                    or CompileEnvironment.current().block_sizes[n_block_id].reduction
+                )
                 and head_block_id is None
                 and subgroup_width is None
                 and not paired_even_odd
@@ -1937,12 +2015,14 @@ def analyze_tcgen05_staged_epilogue(
 
     # b[tile_k, :] also occurs in kernels with only a tile store,
     # e.g. out[i, :] = v + v.sum(1)[:, None]. Keep the existing MMA
-    # lowering there. Selecting the staged path for that output alone
-    # would reject a 64-row CTA, which needs lane ownership.
+    # lowering there so whole-axis kernels such as matmul_layernorm
+    # retain their cluster search in cute_mma_dag.
     if (
         fn_res is not None
         and fn_res[4].rhs_k_stride_dim == 0
-        and not any(store.kind == "row" for store in stores)
+        and not any(
+            store.kind in ("row", "topk_values", "topk_indices") for store in stores
+        )
     ):
         return None
 
@@ -1991,6 +2071,10 @@ def analyze_tcgen05_staged_epilogue(
         and plain_tile_stores[0].kind == "tile_tma"
         and plain_tile_stores[0].stage_index == 2
         and plain_tile_stores[0].tensor.dtype is torch.uint8
+        # TMA writes whole packets and this map spans the whole output. With a
+        # row of 72 bytes or more rows than the product, bytes clip as below.
+        and n_size % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+        and env.known_equal(plain_tile_stores[0].tensor.shape[0], m_size)
     ):
         e2m1_match = _match_paired_e2m1_pack(plain_tile_stores[0].value_node)
         if e2m1_match is not None:
@@ -2355,13 +2439,18 @@ def analyze_tcgen05_staged_epilogue(
         return None
 
     # A full-width dot has no N tile ID for the partial-row emitter.
-    # Leave ordinary tiled single-stage sinks to row_reduction_epilogue.
+    # Leave ordinary tiled single-stage sinks to row_reduction_epilogue,
+    # which reads no bias unless a packed store of the tile loads it.
     needs_staged_epilogue = (
         subgroup_width is not None
         or bool(online_lse_pairs)
         or any(r.op == "topk" for r in reductions)
         or any(s.stage_index == 2 for s in stores)
         or any(s.kind == "row" for s in stores)
+        or (
+            all(s.kind == "partial_row" for s in stores)
+            and any(aux.tensor is not None for aux in aux_by_node.values())
+        )
     )
     if not needs_staged_epilogue:
         return None

@@ -9,11 +9,12 @@ Covers all multi-stage and sub-group regimes lowered through one shared
 - Two-pass full-row normalization with runtime float scalar & col aux (``rmsnorm``)
 - Two-pass with 2-D row-col auxiliary tensor (``qk_norm_rc``)
 - Online softmax + register top-k ``k <= 8`` + renorm (``router_topk``)
-- Clean ``lanes`` ownership refusal on 1-CTA ``bm=64``
+- Row reductions shared across lanes on 1-CTA ``bm=64``
 """
 
 from __future__ import annotations
 
+import re
 from unittest.mock import patch
 
 import pytest
@@ -25,12 +26,19 @@ from helion import exc
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
+from helion._compiler.cute.tcgen05_config import surface
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm
+from helion._testing.cute_dense_tcgen05 import residual_mm_into
+from helion._testing.cute_row_reduction import biased_row_sums
+from helion._testing.cute_row_reduction import full_width_stats
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import packed_signs
+from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
+from helion._testing.cute_row_reduction import staged_row_sum_into
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import L2GroupingSpec
 import helion.language as hl
@@ -193,16 +201,19 @@ def _qknorm_rc_kernel(
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _router_topk_kernel(
-    x: torch.Tensor, w: torch.Tensor
+    x: torch.Tensor, w: torch.Tensor, transposed: hl.constexpr = True
 ) -> tuple[torch.Tensor, torch.Tensor]:
     m, k = x.size()
-    n = w.size(0)
+    n = w.size(0) if transposed else w.size(1)
     out_w = torch.empty([m, 4], dtype=torch.float32, device=x.device)
     out_i = torch.empty([m, 4], dtype=torch.int32, device=x.device)
     for tile_m in hl.tile(m):
         acc = hl.zeros([tile_m, n], dtype=torch.float32)
         for tile_k in hl.tile(k):
-            acc = torch.addmm(acc, x[tile_m, tile_k], w[:, tile_k].T)
+            if transposed:
+                acc = torch.addmm(acc, x[tile_m, tile_k], w[:, tile_k].T)
+            else:
+                acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, :])
         p = torch.softmax(acc, -1)
         v, i = torch.topk(p, 4, -1)
         v = v / torch.sum(v, -1, keepdim=True)
@@ -248,6 +259,99 @@ def test_staged_scalar_store_dtype(n: int, dtype: torch.dtype, cast: str) -> Non
         assert f"] = cutlass.{cast}(tcgen05_st_s1b)" in code
 
 
+@pytest.mark.parametrize("strides", [(128, 1), (101, 1), (1, 1024)])
+def test_staged_store_view(strides: tuple[int, int]) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1000, 64), dtype=torch.bfloat16)
+        w = torch.empty((97, 64), dtype=x.dtype)
+        out = torch.empty_strided((1000, 97), strides, dtype=x.dtype)
+        bk = staged_row_sum_into._bind_isolated((x, w, out))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "out[tcgen05_st_sub_c[" in code
+        if strides == (128, 1):
+            assert "'d_extents': [1000, 97]" in code
+            assert "'d_tma_extents': [1000, 96]" in code
+            assert ">= cutlass.Int32(96)" in code
+        else:
+            assert "'kind': 'tcgen05_d_tma'" not in code
+            assert "_helion_cute_compiled_dtypes = {2: 'cutlass.BFloat16'}" in code
+
+
+@pytest.mark.parametrize("rows, n", [(1023, 128), (640, 97)])
+def test_staged_store_into_fewer_rows(rows: int, n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 64), dtype=torch.bfloat16)
+        w = torch.empty((n, 64), dtype=x.dtype)
+        out = torch.empty((1024, 128), dtype=x.dtype)[:rows, :n]
+        bk = staged_row_sum_into._bind_isolated((x, w, out))
+        code = bk.to_code(bk.config_spec.default_config())
+    # The kernel prefetched the descriptor of a TMA store on entry that the
+    # epilogue had given up, and nothing passed it that descriptor.
+    kernel = code.split("@cute.kernel\ndef ")[1]
+    parameters = kernel.split("):", 1)[0]
+    for atom in re.findall(r"prefetch_descriptor\((\w+)\)", kernel):
+        assert atom in parameters
+    assert "'kind': 'tcgen05_d_tma'" in code
+    # The map stops at the output's rows, and the tiles keep their positions.
+    assert f"'d_extents': [{rows}, {n}]" in code
+    assert f"'d_grid_extents': [1024, {n}]" in code
+
+
+@pytest.mark.parametrize("ab_stages, staged", [(4, True), (5, False)])
+def test_staged_store_leaves_room_for_an_auxiliary_ring(
+    ab_stages: int, staged: bool
+) -> None:
+    # TMA cannot store rows of 1001 BF16 elements, and a warp of its own loads
+    # the FP32 residual. With five AB stages the three asked for 232524 bytes
+    # of shared memory, 76 more than a CTA can have.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((4096, 512), dtype=torch.bfloat16)
+        w = torch.empty((512, 1001), dtype=x.dtype).T.contiguous().T
+        residual = torch.empty((4096, 1001))
+        out = torch.empty((4096, 1002), dtype=x.dtype)[:, :1001]
+        bk = residual_mm_into._bind_isolated((x, w, residual, out))
+        config = helion.Config(
+            block_sizes=[128, 128, 64],
+            pid_type="persistent_blocked",
+            tcgen05_persistence_model="static_persistent",
+            tcgen05_strategy="role_local_with_scheduler",
+            tcgen05_ab_stages=ab_stages,
+            tcgen05_warp_spec_c_input_warps=1,
+            tcgen05_warp_spec_scheduler_warps=1,
+        )
+        code = bk.to_code(config)
+    assert "tcgen05_aux_smem_ptr_0 = " in code
+    assert ("tcgen05_staged_ptr = " in code) == staged
+
+
+def test_packed_store_ends_its_map_on_a_packet() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((256, 144), dtype=x.dtype)
+        out = torch.empty((1024, 128), dtype=torch.uint8)[:1000, :72]
+        bk = packed_signs._bind_isolated((x, w, out, torch.empty(1024, 9)))
+        code = bk.to_code(bk.config_spec.default_config())
+    # TMA writes whole packets, so bytes 64 to 71 of a row are stored directly.
+    assert "'d_extents': [1000, 72], 'd_tma_extents': [1000, 64]" in code
+    assert "'d_grid_extents': [1024, 72]" in code
+    assert ">= cutlass.Int32(64):" in code
+
+
+@pytest.mark.parametrize("shape", [(1590,), (4301,), (4301, 1590)])
+def test_biased_row_sums(shape: tuple[int, ...]) -> None:
+    # No store of the tile is left to load the bias, as in
+    # torch.addmm(bias, a, b).float().sum(-1) in Inductor.
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((4301, 52), dtype=torch.bfloat16)
+        b = torch.empty((52, 1590), dtype=a.dtype)
+        bk = biased_row_sums._bind_isolated((a, b, torch.empty(shape, dtype=a.dtype)))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert code.count("cute.gemm(") == 1
+        assert "sums[tcgen05_st_row, tile_offset_" in code
+        # The padding of the last tile past N adds nothing.
+        assert "< cutlass.Int32(1590) else cutlass.Float32(0.0)" in code
+
+
 def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((16384, 512), dtype=torch.bfloat16)
@@ -263,7 +367,16 @@ def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:
 
 @pytest.mark.parametrize(
     "n, side",
-    [(16, False), (32, True), (64, False), (128, True), (256, False), (256, True)],
+    # Keep the boundary cases and one symbolic full slice with a matrix store.
+    [
+        (16, False),
+        (32, True),
+        (64, False),
+        (112, True),
+        (128, True),
+        (256, False),
+        (256, True),
+    ],
 )
 def test_full_width_store_default(n: int, side: bool) -> None:
     with gb300_target(), forbid_cuda_work():
@@ -275,6 +388,8 @@ def test_full_width_store_default(n: int, side: bool) -> None:
         assert "_cute_bf16_roundtrip_f32x2(tcgen05_st_" in code
         assert "'stride_dims': [1, 0]" in code
         assert ("'kind': 'tcgen05_d_tma'" in code) is side
+        if n == 112:
+            assert "cute.flat_divide(tcgen05_st_tAcc, (64, 16))" in code
 
 
 @pytest.mark.parametrize("side", [False, True])
@@ -299,19 +414,39 @@ def test_full_width_store_requires_tma_rhs(strides: tuple[int, int]) -> None:
         assert _staged_plan(bk) is None
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _full_width_stats(
-    a: torch.Tensor, b: torch.Tensor, y: torch.Tensor, sums: torch.Tensor
-) -> None:
-    m, k = a.size()
-    n = b.size(1)
-    for i in hl.tile(m):
-        acc = hl.zeros([i, n], dtype=torch.float32)
-        for t in hl.tile(k):
-            acc = torch.addmm(acc, a[i, t], b[t, :])
-        v = acc.to(a.dtype)
-        y[i, :] = v
-        sums[i] = torch.sum(v.float(), -1)
+@pytest.mark.parametrize(
+    "n,strides",
+    # A short pitch, a partial last vector with aligned pitch, and a
+    # column-major view with no unit-stride axis along the row.
+    [(17, (17, 1)), (17, (24, 1)), (63, (63, 1)), (112, (1, 1024))],
+)
+def test_full_width_store_layout(n: int, strides: tuple[int, int]) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((n, 256), dtype=x.dtype)
+        out = torch.empty_strided((1024, n), strides, dtype=x.dtype)
+        sums = torch.empty((1024,), dtype=torch.float32)
+        bk = full_width_stats._bind_isolated((x, w.T, out, sums, False))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "cute.gemm(" in code
+        assert "sums[tcgen05_st_row]" in code
+        assert "y[tcgen05_st_sub_c[" in code
+        if strides == (24, 1):
+            assert "'d_tma_extents': [1024, 16]" in code
+        else:
+            assert "'kind': 'tcgen05_d_tma'" not in code
+
+
+def test_full_width_mean_tail_divisor() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((144, 768), dtype=torch.bfloat16)
+        w = torch.empty((29, 768), dtype=x.dtype)
+        out = torch.empty((144, 29), dtype=x.dtype)
+        means = torch.empty((144,), dtype=torch.float32)
+        bk = full_width_stats._bind_isolated((x, w.T, out, means, True))
+        code = bk.to_code(bk.config_spec.default_config())
+        assert "tcgen05_st_mean_w = cutlass.Int32(cutlass.select_(" in code
+        assert "/ cutlass.Float32(tcgen05_st_mean_w)" in code
 
 
 def test_full_width_stats_has_no_grouping() -> None:
@@ -320,7 +455,7 @@ def test_full_width_stats_has_no_grouping() -> None:
         wt = torch.empty((256, 1024), dtype=torch.bfloat16).T
         out = torch.empty((16384, 256), dtype=x.dtype)
         sums = torch.empty((16384,), dtype=torch.float32)
-        bk = _full_width_stats._bind_isolated((x, wt, out, sums))
+        bk = full_width_stats._bind_isolated((x, wt, out, sums, False))
         spec = bk.config_spec
         assert not spec.l2_groupings
         assert not seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05)
@@ -371,7 +506,7 @@ def test_full_width_store_one_cta_search(pid_type: str) -> None:
 
 @pytest.mark.parametrize("side", [False, True])
 @pytest.mark.parametrize("block_k", [16, 64, None])
-def test_full_width_store_scalar_fallback(side: bool, block_k: int | None) -> None:
+def test_full_width_store_shared_row(side: bool, block_k: int | None) -> None:
     with gb300_target(), forbid_cuda_work():
         m = 64 if block_k is None else 16384
         x = torch.empty((m, 512), dtype=torch.bfloat16)
@@ -384,9 +519,9 @@ def test_full_width_store_scalar_fallback(side: bool, block_k: int | None) -> No
         )
         code = bk.to_code(config)
         assert "_BLOCK_SIZE_0 = 64" in code
-        assert "dot_product_0 = " in code
-        assert "_lane_acc = " in code
-        assert "tcgen05_st_row" not in code
+        assert "cute.gemm(" in code
+        assert "shuffle_sync_bfly(" in code
+        assert "tcgen05_st_row" in code
 
 
 @pytest.mark.parametrize("side", [False, True])
@@ -441,6 +576,78 @@ def test_tiled_whole_tile_sum_is_not_a_row_sum(expand: bool) -> None:
         assert _staged_plan(bk) is None
 
 
+@pytest.mark.parametrize(
+    "form, staged",
+    [
+        ("row", True),
+        ("none", False),
+        ("view", False),
+        ("expand", False),
+        ("softmax", False),
+        ("mask columns", True),
+        ("mask rows", False),
+    ],
+)
+def test_staged_values_keep_their_tile_axis(form: str, staged: bool) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def top(x: torch.Tensor, b: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+        m, k = x.size()
+        n = b.size(1)
+        out = torch.empty((m, 4), device=x.device, dtype=torch.float32)
+        for i, j in hl.tile([m, n], block_size=[128, 128]):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for t in hl.tile(k):
+                acc = torch.addmm(acc, x[i, t], b[t, j])
+            v = torch.exp(acc - acc.amax(1)[:, None])
+            total = v.sum(1)
+            if form == "none":
+                p = v / total[None, :]
+            elif form == "view":
+                p = v / total.view(1, acc.size(1))
+            elif form == "expand":
+                p = v / total[None, :].expand(acc.size(0), acc.size(1))
+            elif form == "softmax":
+                p = torch.exp(acc - acc.amax(1)[None, :]) / total[:, None]
+            elif form == "mask columns":
+                p = torch.where(j.index[None, :].expand_as(acc) < 64, acc, 0.0)
+            elif form == "mask rows":
+                p = torch.where(j.index[:, None].expand_as(acc) < 64, acc, 0.0)
+            else:
+                p = v / total[:, None]
+            out[i, :] = torch.topk(p, 4, -1).values
+        return out
+
+    # The tiles are square, so total[None, :] broadcasts like a column
+    # vector. A staged plan would divide by the row's own sum. For
+    # j.index[:, None] it would mask columns, where eager masks rows.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 512), dtype=torch.bfloat16)
+        b = torch.empty((512, 128), dtype=x.dtype)
+        assert (_staged_plan(top._bind_isolated((x, b, form))) is not None) == staged
+
+
+def test_row_sums_read_as_column_sums_are_not_folded_in_place() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def center(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+        for i, j in hl.tile([x.size(0), w.size(1)], block_size=[128, 128]):
+            acc = hl.zeros([i, j], dtype=torch.float32)
+            for k in hl.tile(x.size(1)):
+                acc = torch.addmm(acc, x[i, k], w[k, j])
+            total = torch.sum(acc, 1)
+            out[i, j] = acc - total[None, :]
+
+    # Eager subtracts row c's sum from column c. The epilogue has the sum
+    # of its own row in a register and generated acc[r, c] - total[r].
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((256, 256), dtype=torch.bfloat16)
+        bk = center._bind_isolated((x, x.clone(), torch.empty((256, 256))))
+        try:
+            code = bk.to_code(bk.config_spec.default_config())
+        except exc.BackendUnsupported:
+            return
+    assert "cute.gemm(" not in code
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _reapply_sum(x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = x.size()
@@ -491,7 +698,7 @@ def test_full_width_fixed_k_search() -> None:
         assert "tcgen05_st_row" in bk.to_code(bk.config_spec.default_config())
 
 
-@pytest.mark.parametrize("n, k", [(64, 32), (64, 16)])
+@pytest.mark.parametrize("n, k", [(63, 32), (64, 16)])
 def test_full_width_single_k_tile_search(n: int, k: int) -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((4096, k), dtype=torch.bfloat16)
@@ -508,7 +715,7 @@ def test_full_width_single_k_tile_search(n: int, k: int) -> None:
             assert "dot_product_0 = " in bk.to_code(sample)
         cfg = helion.Config(block_sizes=[64, k], num_threads=[4, 2, 4])
         sample = gen.unflatten(gen.flatten(cfg))
-        assert sample["block_sizes"] == [128, k]
+        assert sample["block_sizes"] == [64, k]
         assert sample.get("num_threads") is None
         assert "tcgen05_st_row" in bk.to_code(sample)
 
@@ -571,7 +778,39 @@ def test_exact_aux_in_row_reduction_skips_flat_roles(staged: bool) -> None:
         assert "cute.gemm(" in bound.to_code(spec.default_config())
 
 
-def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
+def test_staged_epilogue_requires_one_accumulator() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((8192, 1024), dtype=torch.bfloat16)
+        wt = torch.empty((32768, 1024), dtype=torch.bfloat16).T
+        tgt = torch.empty((8192,), dtype=torch.int64)
+        partials = tuple(torch.empty((8192, 128)) for _ in range(3))
+        bound = _lse_ce_kernel._bind_isolated((x, wt, tgt, *partials))
+        spec = bound.config_spec
+        seed_configs = spec.compiler_seed_configs
+        assert all(seed["block_sizes"][0] != 512 for seed in seed_configs)
+        config = next(
+            dict(seed)
+            for seed in seed_configs
+            if seed["block_sizes"] == [256, 256, 64]
+            and seed.get("tcgen05_cluster_m") == 2
+            and seed.get("tcgen05_persistence_model") == "clc_persistent"
+        )
+        config.update(
+            block_sizes=[512, 256, 64], tcgen05_acc_stages=2, tcgen05_ab_stages=2
+        )
+        for blocks in ([512, 256, 64], [256, 512, 64]):
+            with pytest.raises(exc.BackendUnsupported, match="one accumulator"):
+                bound.to_code(helion.Config(**{**config, "block_sizes": blocks}))
+        spec.normalize(config, _fix_invalid=True)
+        assert config["block_sizes"] == [256, 256, 64]
+        code = bound.to_code(helion.Config(**config))
+        assert "tcgen05_st_lse_nm" in code
+        assert code.count("tcgen05_acc_pipeline.producer_commit(") == 1
+        assert code.count("tcgen05_acc_pipeline.consumer_release(") == 1
+
+
+@pytest.mark.parametrize("block_m", [64, 128])
+def test_lse_ce_online_single_pass_and_tail_n_codegen(block_m: int) -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((512, 256), dtype=torch.bfloat16)
         wt = torch.empty((256, 504), dtype=torch.bfloat16)
@@ -583,7 +822,7 @@ def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
         assert not plan.needs_second_tmem_pass
         assert len(plan.online_lse_pairs) == 1
         cfg = helion.Config(
-            block_sizes=[128, 128, 64],
+            block_sizes=[block_m, 128, 64],
             pid_type="flat",
             tcgen05_persistence_model="non_persistent",
             tcgen05_strategy="role_local_monolithic",
@@ -592,6 +831,9 @@ def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
         )
         code = bk.to_code(cfg)
         assert "tcgen05_st_lse_nm" in code
+        if block_m == 64:
+            assert "Ld16x64bOp(" in code
+            assert "shuffle_sync_bfly(" in code and "offset=2)" in code
         assert "cute.where(" in code
         assert "if tcgen05_warp_idx == cutlass.Int32(0):" in code
         assert "for _st_s2 in" not in code
@@ -684,7 +926,7 @@ def test_staged_epilogue_respects_registered_m(limit: int) -> None:
         default = spec.default_config()
         assert 16 <= default.block_sizes[0] <= limit
         code = bound.to_code(default)
-        if limit < 128:
+        if limit < 64:
             assert "dot_product_0" in code
         else:
             assert "cute.gemm(" in code
@@ -694,7 +936,8 @@ def test_staged_epilogue_respects_registered_m(limit: int) -> None:
             assert 16 <= gen.unflatten(gen.random_flat()).block_sizes[0] <= limit
 
 
-def test_rmsnorm_qknorm_2pass_and_lanes_refusal_codegen() -> None:
+@pytest.mark.parametrize("block_m", [64, 128])
+def test_rmsnorm_qknorm_2pass_codegen(block_m: int) -> None:
     with gb300_target(), forbid_cuda_work():
         x = torch.empty((512, 256), dtype=torch.bfloat16)
         wt = torch.empty((256, 128), dtype=torch.bfloat16)
@@ -705,7 +948,7 @@ def test_rmsnorm_qknorm_2pass_and_lanes_refusal_codegen() -> None:
         assert plan_rms is not None
         assert plan_rms.needs_second_tmem_pass
         cfg = helion.Config(
-            block_sizes=[128, 64],
+            block_sizes=[block_m, 64],
             pid_type="persistent_blocked",
             tcgen05_persistence_model="static_persistent",
             tcgen05_strategy="role_local_monolithic",
@@ -720,18 +963,6 @@ def test_rmsnorm_qknorm_2pass_and_lanes_refusal_codegen() -> None:
         s2_idx = code_rms.index("for _st_s2 in")
         assert "tcgen05_st_caux_r" not in code_rms[s1_idx:s2_idx]
         assert "tcgen05_st_caux_r" in code_rms[s2_idx:]
-
-        # 1-CTA bm=64 uses 2-row ``lanes`` ownership and must refuse cleanly.
-        cfg_lanes = helion.Config(
-            block_sizes=[64, 64],
-            pid_type="persistent_blocked",
-            tcgen05_persistence_model="static_persistent",
-            tcgen05_strategy="role_local_monolithic",
-            tcgen05_layout_strategy="default",
-            tcgen05_c_stages=2,
-        )
-        with pytest.raises((exc.BackendUnsupported, exc.InductorLoweringError)):
-            bk_rms.to_code(cfg_lanes)
 
         bk_rc = _qknorm_rc_kernel._bind_isolated((x, wt, nw, cos, 1e-6))
         code_rc = bk_rc.to_code(cfg)
@@ -751,6 +982,180 @@ def test_staged_epilogue_keeps_single_group_default() -> None:
         assert default.block_sizes == [256, 64]
         assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
         bound.to_code(default)
+
+
+@pytest.mark.parametrize("m, rows, ctas", [(64, 64, 1), (512, 128, 2)])
+def test_topk_full_row_search(m: int, rows: int, ctas: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((m, 256), dtype=torch.bfloat16)
+        w = torch.empty((64, 256), dtype=torch.bfloat16)
+        bound = _router_topk_kernel._bind_isolated((x, w.T, False))
+        spec = bound.config_spec
+        assert spec.tcgen05.search_enabled
+        # Check all seeds, but render only the default for each ownership.
+        layouts = set()
+        for seed in spec.autotune_seed_configs():
+            group = seed.config.get("tcgen05_cluster_m", 1)
+            assert (seed.config.get("tcgen05_cta_group") == "two") == (group == 2)
+            layouts.add((seed.block_sizes[0], group))
+        assert (rows, ctas) in layouts
+        assert layouts <= {(64, 1), (128, 1), (128, 2), (256, 2)}
+        default = spec.default_config()
+        assert default.block_sizes[0] == rows
+        assert default.config["tcgen05_cluster_m"] == ctas
+        source = bound.to_code(default)
+        assert "cute.gemm(" in source
+        assert "tcgen05_st_tk_rsum" in source
+        assert ("tcgen05_st_exch" in source) == (ctas == 2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _topk_full_slice(
+    x: torch.Tensor,
+    wt: torch.Tensor,
+    values: torch.Tensor,
+    side: torch.Tensor,
+    other: torch.Tensor,
+    op: hl.constexpr,
+) -> None:
+    m, k = x.size()
+    for i in hl.tile(m):
+        acc = hl.zeros([i, wt.size(1)], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], wt[t, :])
+        values[i, :] = torch.topk(acc, 4, -1).values
+        if op == "sum":
+            other[i, 0] = side[i, :].sum(-1)
+        elif op == "store":
+            other[i, :] = side[i, :] + 1
+
+
+@pytest.mark.parametrize("op", ["none", "sum", "store"])
+def test_topk_full_slice_ownership(op: str) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((64, 256), dtype=x.dtype).T
+        outputs = tuple(torch.empty((512, 4)) for _ in range(3))
+        bound = _topk_full_slice._bind_isolated((x, wt, *outputs, op))
+        spec = bound.config_spec
+        assert spec.tcgen05.staged_epilogue
+        # The four-column slice has an ID even without a reduction over it.
+        # Neither a sum nor a store beside top-k belongs to the epilogue.
+        assert spec.reduction_block_ids
+        facts = spec.tcgen05.pipeline_smem_facts
+        if op != "none":
+            assert not spec.tcgen05.split_k_row_stores
+            assert facts is None
+            return
+        assert facts is not None and facts.exchange_bytes == 64 * 4 * 2 * 4
+        single = bound.to_code(helion.Config(block_sizes=[64, 64], pid_type="flat"))
+        assert "shuffle_sync_bfly(tcgen05_st_tkv_" in single
+        assert "shuffle_sync_bfly(tcgen05_st_tki_" in single
+        pair = bound.to_code(staged_pair_config())
+        assert (
+            "tcgen05_st_exch = cute.arch.alloc_smem(cutlass.Float32, cutlass.Int32(512))"
+            in pair
+        )
+        assert " = tcgen05_st_tki_0_3.bitcast(cutlass.Float32)" in pair
+
+
+def test_row_cluster_split_search() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((4096, 4096), dtype=torch.bfloat16)
+        w = torch.empty((16, 4096), dtype=x.dtype)
+        for bound in (
+            full_width_store._bind_isolated((x, w.T, False)),
+            _router_topk_kernel._bind_isolated((x, w[:8])),
+        ):
+            spec = bound.config_spec
+            assert not spec.tcgen05.split_k_plain_body
+            assert spec.tcgen05.split_k_row_stores
+            assert not surface.split_k_admissible_choices(spec.tcgen05)
+            # Full slices pin N. Only M and K belong in block_sizes.
+            splits = set()
+            for seed in spec.autotune_seed_configs():
+                if seed.get("tcgen05_split_k", 1) > 1:
+                    assert seed.get("tcgen05_split_k_cluster")
+                    assert len(seed.block_sizes) == 2
+                    spec.normalize(dict(seed.config))
+                    splits.add(seed.get("tcgen05_split_k"))
+            assert splits == {2, 4}
+
+
+def test_row_cluster_split_owners() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 2048), dtype=torch.bfloat16)
+        w = torch.empty((16, 2048), dtype=x.dtype)
+        bound = _router_topk_kernel._bind_isolated((x, w))
+        spec = bound.config_spec
+        config = {
+            "block_sizes": [64, 128],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_split_k_cluster": True,
+            "tcgen05_split_k": 4,
+            "tcgen05_ab_stages": 4,
+        }
+        code = bound.to_code(helion.Config(**config))
+        scatter = code.index("st_async_f32x4")
+        owner = code.index("if skc_owner == tcgen05_split_k_idx:", scatter)
+        assert code.index("tcgen05_st_tkv_") > owner
+        assert "shuffle_sync_bfly(tcgen05_st_tki_2_0, offset=2)" in code
+        for split in (2, 4):
+            spec.normalize(config | {"tcgen05_split_k": split})
+        for override in (
+            {"tcgen05_split_k": 8},
+            {"tcgen05_split_k_cluster": False},
+            {"pid_type": "flat"},
+            {"tcgen05_split_k_exchange": "output"},
+            {"tcgen05_warp_spec_ab_load_warps": 2},
+        ):
+            with pytest.raises(exc.InvalidConfig):
+                spec.normalize(config | override)
+            fixed = config | override
+            spec.normalize(fixed, _fix_invalid=True)
+            assert fixed.get("tcgen05_split_k", 1) == 1
+            spec.normalize(fixed)
+        # A subtile owner only sees some columns. It cannot reduce a row.
+        wide = torch.empty((64, 2048), dtype=x.dtype)
+        wide_spec = _router_topk_kernel._bind_isolated((x, wide)).config_spec
+        with pytest.raises(exc.InvalidConfig, match="thread-owned"):
+            wide_spec.normalize(dict(config))
+        wide_spec.normalize(config | {"tcgen05_c_store_mode": "direct"})
+
+        # An incomplete M tile cannot exchange all of its rows. A matrix
+        # store beside the sum needs a separate owner for each column.
+        edge = _router_topk_kernel._bind_isolated((x[:-1], w))
+        matrix = full_width_store._bind_isolated((x, w.T, True))
+        for bound in (edge, matrix):
+            with pytest.raises(exc.InvalidConfig):
+                bound.config_spec.normalize(dict(config))
+
+
+def test_staged_single_store_needs_the_complete_accumulator() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 2048), dtype=torch.bfloat16)
+        w = torch.empty((128, 2048), dtype=x.dtype)
+        out = torch.empty((1024, 128), dtype=x.dtype)
+        spec = scale_by_row_sum._bind_isolated((x, w, out)).config_spec
+        # A single matrix store can still require two TMEM passes.
+        # For all ones, writing y * y.sum(1) from half the K loop gives
+        # 1024 * (128 * 1024) instead of 2048 * (128 * 2048).
+        for pid, cluster in (
+            ("flat", 1),
+            ("persistent_blocked", 1),
+            ("persistent_blocked", 2),
+        ):
+            config = {
+                "pid_type": pid,
+                "block_sizes": [128 * cluster, 64],
+                "tcgen05_cluster_m": cluster,
+                "tcgen05_cluster_n": cluster,
+                "tcgen05_ab_stages": 3,
+            }
+            if cluster == 1:
+                spec.normalize(dict(config))
+            with pytest.raises(exc.InvalidConfig, match="tcgen05_split_k"):
+                spec.normalize(config | {"tcgen05_split_k": 2})
 
 
 def test_router_topk_softmax_analysis() -> None:
@@ -1439,6 +1844,20 @@ def test_subgroup_sum_rounds_before_widening() -> None:
         bk = _subgroup_sum_to_float._bind_isolated((x, w))
         code = bk.to_code(helion.Config(block_sizes=[128, 128, 64], pid_type="flat"))
         assert "cutlass.Float32(cutlass.BFloat16(tcgen05_st_gred))" in code
+        with pytest.raises(exc.BackendUnsupported, match="sub-group"):
+            bk.to_code(helion.Config(block_sizes=[64, 128, 64], pid_type="flat"))
+
+
+@pytest.mark.parametrize("block_m", [64, 128])
+def test_staged_epilogue_divides_physical_width(block_m: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((80, 256), dtype=x.dtype)
+        out = torch.empty((1024, 80), dtype=x.dtype)
+        bk = scale_by_row_sum._bind_isolated((x, w, out))
+        code = bk.to_code(helion.Config(block_sizes=[block_m, 64], pid_type="flat"))
+        assert f"cute.flat_divide(tcgen05_st_tAcc, ({block_m}, 16))" in code
+        assert "'epi_tile_n': 16" in code
 
 
 @pytest.mark.parametrize(
@@ -1489,3 +1908,55 @@ def test_staged_epilogue_searches_resident_clc(l2_bytes: int, group: int) -> Non
                 assert "PipelineClcFetchAsync" in code
                 assert "tcgen05_st_lse_nm" in code
                 assert "num_pid_in_group" not in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_group_softmax(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for g, i in hl.tile([w.size(0), x.size(0)], block_size=[1, None]):
+        acc = hl.zeros([i, w.size(1)], dtype=torch.float32)
+        for t in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[i, t], w[g.begin, :, t].T)
+        e = torch.exp(acc - acc.amax(-1, keepdim=True))
+        out[i, g.begin, :] = (e / e.sum(-1, keepdim=True)).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _column_group_rms(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    for g, i in hl.tile([w.size(0), x.size(0)], block_size=[1, None]):
+        acc = hl.zeros([i, w.size(1)], dtype=torch.float32)
+        for t in hl.tile(x.size(1)):
+            acc = torch.addmm(acc, x[i, t], w[g.begin, :, t].T)
+        scale = torch.rsqrt((acc * acc).mean(-1, keepdim=True) + 1e-6)
+        out[i, g.begin, :] = (acc * scale).to(out.dtype)
+
+
+@pytest.mark.parametrize(
+    "kernel, effort, tiles",
+    [
+        (_column_group_softmax, "full", [[256, 128]]),
+        # HeuristicSearch starts from eight seeds and then tries opt2.
+        (_column_group_softmax, "quick", []),
+        (_column_group_rms, "full", []),
+    ],
+    ids=["exp per element", "quick search", "rsqrt per row"],
+)
+def test_opt2_seed_of_a_staged_epilogue(
+    kernel: helion.Kernel[None], effort: str, tiles: list[list[int]]
+) -> None:
+    # On 6912 x 3200 with K = 1024, the softmax on the widest tile takes
+    # 46.2 us as compiled by default and 34.4 with --opt-level 2 (GB300).
+    # Every seed asked for the default, so a search dropped the tile.
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((6912, 1024), dtype=torch.bfloat16)
+        w = torch.empty((25, 128, 1024), dtype=x.dtype)
+        out = torch.empty((6912, 25, 128), dtype=x.dtype)
+        tuned = helion.kernel(
+            kernel.fn, backend="cute", static_shapes=True, autotune_effort=effort
+        )
+        seeds = tuned._bind_isolated((x, w, out)).config_spec.compiler_seed_configs
+    opt2 = [
+        seed.config["block_sizes"]
+        for seed in seeds
+        if seed.config.get("cute_compiler_pipeline") == "opt2"
+    ]
+    assert opt2 == tiles

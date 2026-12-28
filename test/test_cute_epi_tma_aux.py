@@ -213,6 +213,91 @@ def _epilogue(code: str) -> str:
     return code[start:]
 
 
+def _flat() -> dict[str, object]:
+    return _one_cta(pid_type="flat", tcgen05_persistence_model="non_persistent")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "config", (_flat(), _one_cta()), ids=("flat", "persistent_interleaved")
+)
+def test_k_tail_keeps_epilogue_ring(config: dict[str, object]) -> None:
+    code = _render(_gated_gemm, _gated_args(k=488), config)
+    assert "tcgen05_aux_pipeline = cutlass.pipeline.PipelineTmaAsync.create(" in code
+    assert "cute.gemm(" in code
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("m", "n", "k"), ((1023, 512, 512), (1024, 496, 512), (1023, 496, 488))
+)
+@pytest.mark.parametrize("config", (_flat(), _pair()))
+def test_clipped_matrix_uses_one_ring(
+    m: int, n: int, k: int, config: dict[str, object]
+) -> None:
+    code = _render(_gated_gemm, _gated_args(m, n, k), config)
+    assert "tcgen05_aux_pipeline.consumer_wait(" in code
+    assert "tcgen05_tma_store_atom" in code
+    assert "tcgen05_full_tile = " not in code
+
+
+@pytest.mark.cpu_only
+def test_clipped_ring_requires_static_extents() -> None:
+    with cpu_codegen():
+        bound = _gated_gemm._bind_isolated(_gated_args(1023, 496, 488))
+        # DeviceIR can have a runtime hint even when M is unknown at bind.
+        bound.config_spec._cute_tcgen05_config.matmul_compile_time_static_extents = (
+            None,
+            496,
+            488,
+        )
+        with (
+            bound.env,
+            pytest.raises(exc.InvalidConfig, match="static full output tiles"),
+        ):
+            bound.config_spec.normalize(_flat())
+
+
+@pytest.mark.cpu_only
+def test_clipped_ring_uses_default_grid() -> None:
+    config = {"block_sizes": [128, 128, 64], MODE: EPI_TMA}
+    code = _render(_gated_gemm, _gated_args(1023, 496, 488), config)
+    assert "tcgen05_aux_pipeline.consumer_wait(" in code
+    assert "tcgen05_full_tile = " not in code
+
+
+@pytest.mark.cpu_only
+def test_flat_tail_needs_a_tma_producer() -> None:
+    with cpu_codegen():
+        bound = _gated_gemm._bind_isolated(_gated_args(1023, 496, 488))
+        bound.config_spec._cute_tcgen05_config.flat_edge_tma = False
+        with bound.env:
+            with pytest.raises(exc.InvalidConfig, match="cute_flat_edge_tma"):
+                bound.config_spec.normalize(
+                    {"block_sizes": [128, 128, 64], MODE: EPI_TMA}
+                )
+            sampled = _flat()
+            bound.config_spec.normalize(sampled, _fix_invalid=True)
+            assert sampled[MODE] == TCGEN05_AUX_LOAD_MODE_SIMT
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("config", "n", "k", "reason"),
+    (
+        (_one_cta(), 496, 488, "requires whole M"),
+        (_pair(tcgen05_cluster_n=2), 512, 48, "requires one N cluster"),
+    ),
+)
+def test_persistent_ring_needs_a_tma_producer(
+    config: dict[str, object], n: int, k: int, reason: str
+) -> None:
+    with cpu_codegen():
+        bound = _gated_gemm._bind_isolated(_gated_args(1024, n, k))
+        with bound.env, pytest.raises(exc.InvalidConfig, match=reason):
+            bound.config_spec.normalize(config)
+
+
 def test_one_cta_render_prefetches_before_the_accumulator_wait() -> None:
     code = _render(_gated_gemm, _gated_args(), _one_cta())
     # The ring and its TMA pipeline, sized by the epilogue tile, two rings.
@@ -597,20 +682,69 @@ def test_shared_fanout_takes_the_ring() -> None:
     reason="tcgen05 requires an sm_100 GPU",
 )
 @pytest.mark.parametrize(
-    "config",
+    ("config", "m", "k"),
     (
+        (_flat(), 1023, 488),
+        (_pair(), 1023, 488),
+        (_one_cta(), 1024, 512),
+        (
+            _pair(
+                block_sizes=[256, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_persistence_model="clc_persistent",
+                tcgen05_cta_group="auto",
+                tcgen05_strategy="role_local_with_scheduler",
+                tcgen05_warp_spec_scheduler_warps=1,
+                tcgen05_sched_stage_count=4,
+                tcgen05_ab_stages=3,
+            ),
+            1023,
+            488,
+        ),
+    ),
+    ids=("flat", "pair", "persistent", "clc"),
+)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_gpu_clipped_residual_store(
+    config: dict[str, object], m: int, k: int, dtype: torch.dtype
+) -> None:
+    n = 496
+    a = torch.ones((m, k), dtype=dtype, device=DEVICE)
+    b = torch.ones((n, k), dtype=dtype, device=DEVICE).T
+    r = torch.randint(-8, 8, (m, n), dtype=dtype, device=DEVICE)
+    storage = torch.full((m + 1, n + 16), -1.0, dtype=torch.float32, device=DEVICE)
+    args = (a, b, r, storage[:m, :n])
+    bound = _residual_into._bind_isolated(args)
+    bound.set_config(helion.Config.from_dict(config))
+    bound(*args)
+    expected = torch.full_like(storage, -1.0)
+    expected[:m, :n] = a.float() @ b.float() + r.float()
+    torch.testing.assert_close(storage, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="tcgen05 requires an sm_100 GPU",
+)
+@pytest.mark.parametrize(
+    "config",
+    # Exercise both whole and zero-filled K boxes on the flat store
+    # and on each persistent ring (one CTA or a pair, either wait order).
+    (
+        _flat(),
         _one_cta(),
         _one_cta(tcgen05_aux_load_placement="pre_acc_wait"),
         _pair(),
         _pair(tcgen05_aux_load_placement="pre_acc_wait", tcgen05_aux_stages=3),
     ),
-    ids=("one_cta", "one_cta_pre", "pair", "pair_pre_s3"),
+    ids=("flat", "one_cta", "one_cta_pre", "pair", "pair_pre_s3"),
 )
-def test_gpu_numerics(config: dict[str, object]) -> None:
+@pytest.mark.parametrize("k", (256, 488))
+def test_gpu_numerics(config: dict[str, object], k: int) -> None:
     torch.manual_seed(0)
     # Several output tiles per CTA (and per CTA pair) on 148 SMs, so the ring
     # state is carried across tiles.
-    m, n, k = 4096, 2048, 256
+    m, n = 4096, 2048
     a = torch.randn(m, k, device=DEVICE, dtype=torch.float16)
     b = torch.randn(n, k, device=DEVICE, dtype=torch.float16)
     g = torch.randn(m, n, device=DEVICE, dtype=torch.float16)

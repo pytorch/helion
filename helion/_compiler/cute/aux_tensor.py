@@ -24,9 +24,12 @@ matmul are supported (chains with several aux ops, e.g.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+from itertools import starmap
 import operator
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch._dynamo.source import LocalSource
@@ -449,6 +452,7 @@ def analyze_tcgen05_matmul_store_chains(
     *,
     adopt_aux_only: bool = True,
     prove_aux_only_reorder: bool = True,
+    host_function: HostFunction | None = None,
 ) -> tuple[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain], ...] | None:
     """Analyze every store of ``matmul_fx_node``'s epilogue: each store that
     transitively consumes it, then (``adopt_aux_only``) the stores of
@@ -459,6 +463,7 @@ def analyze_tcgen05_matmul_store_chains(
     runs inside the host function; without ``prove_aux_only_reorder`` the
     stores that structurally qualify join ahead of that proof, which the
     structural facts recorded outside it use to price their C rings.
+    ``host_function`` is the one that such a caller asks about.
 
     Returns ``None`` when there is no consuming store or any reachable store is
     outside the tcgen05 epilogue whitelist. Each successful entry pairs the
@@ -466,6 +471,7 @@ def analyze_tcgen05_matmul_store_chains(
     Only the tcgen05 store epilogue lowers an adopted store; the other
     lowerings decline it, and a family priced for one output sees a second.
     """
+    from .cute_mma import takes_thread_local_epilogue
     from .tcgen05.side_k_reduction import matched_side_k_reduction_post_terminals
 
     inner_outputs = build_inner_outputs_index_from_graphs(graphs)
@@ -512,6 +518,10 @@ def analyze_tcgen05_matmul_store_chains(
             analyzed_stores.append((store_node, chain))
     if not analyzed_stores:
         return None
+    if any(starmap(_loads_batched_vector, analyzed_stores)):
+        with contextlib.nullcontext() if host_function is None else host_function:
+            if takes_thread_local_epilogue(matmul_fx_node, graphs):
+                return None
     result: tuple[tuple[torch.fx.Node, Tcgen05UnaryEpilogueChain], ...] = (
         tuple(analyzed_stores)
         if not adopt_aux_only
@@ -528,6 +538,27 @@ def analyze_tcgen05_matmul_store_chains(
     if not _colvec_row_reduce_stores_valid(graphs, matmul_fx_node, result):
         return None
     return result
+
+
+def _loads_batched_vector(
+    store: torch.fx.Node, chain: Tcgen05UnaryEpilogueChain
+) -> bool:
+    """Whether a batched epilogue loads one value per row or per matrix, or
+    ``bias[tile_l, tile_n]`` for a bias [B, 1, N].
+
+    The epilogue shared by the CTA has always read ``bias[tile_n]``.
+    """
+    output = _output_tensor_from_store_node(store)
+    if output is None or output.ndim != 3:
+        return False
+    return any(
+        leaf.broadcast_axis == 2
+        or (
+            leaf.broadcast_axis == 1
+            and cast("torch.fx.Node", leaf.load_node.args[0]).meta["val"].ndim == 2
+        )
+        for leaf in chain.auxiliary_tensor_loads
+    )
 
 
 def tcgen05_aux_only_epilogue_stores(
@@ -952,7 +983,10 @@ def host_function_has_tcgen05_aux_kernel_pattern(
         # operand through the same guarded per-subtile loads (ahead of the
         # alias proof the structural facts cannot run).
         analyzed_stores = analyze_tcgen05_matmul_store_chains(
-            graphs, mma_node, prove_aux_only_reorder=False
+            graphs,
+            mma_node,
+            prove_aux_only_reorder=False,
+            host_function=host_function,
         )
         if analyzed_stores is not None and any(
             chain.auxiliary_tensor_loads for _, chain in analyzed_stores
@@ -979,7 +1013,10 @@ def host_function_tcgen05_exact_shape_aux_tensors(
         # (ahead of their alias proof): a superset of the operands the codegen
         # descriptors (``discover_tcgen05_aux_tensor_descriptors``) stage.
         analyzed_stores = analyze_tcgen05_matmul_store_chains(
-            graphs, mma_node, prove_aux_only_reorder=False
+            graphs,
+            mma_node,
+            prove_aux_only_reorder=False,
+            host_function=host_function,
         )
         if analyzed_stores is None:
             continue
@@ -1080,7 +1117,10 @@ def host_function_tcgen05_rowvec_aux_facts(
         # host function their alias proof reads, and pricing every candidate's
         # ring only overestimates.
         analyzed_stores = analyze_tcgen05_matmul_store_chains(
-            graphs, mma_node, prove_aux_only_reorder=False
+            graphs,
+            mma_node,
+            prove_aux_only_reorder=False,
+            host_function=host_function,
         )
         if analyzed_stores is None:
             continue
@@ -1222,7 +1262,10 @@ def host_function_has_tcgen05_non_broadcast_aux_load(
         return False
     for mma_node in _tcgen05_aux_detector_mma_nodes(graphs):
         analyzed_stores = analyze_tcgen05_matmul_store_chains(
-            graphs, mma_node, prove_aux_only_reorder=False
+            graphs,
+            mma_node,
+            prove_aux_only_reorder=False,
+            host_function=host_function,
         )
         if analyzed_stores is None:
             continue
@@ -1258,7 +1301,7 @@ def host_function_tcgen05_aux_loads_on_every_store(
     for mma_node in _tcgen05_aux_detector_mma_nodes(graphs):
         # An adopted store of epilogue inputs always loads one.
         analyzed_stores = analyze_tcgen05_matmul_store_chains(
-            graphs, mma_node, adopt_aux_only=False
+            graphs, mma_node, adopt_aux_only=False, host_function=host_function
         )
         if analyzed_stores is None:
             continue

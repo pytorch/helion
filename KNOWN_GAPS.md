@@ -4219,7 +4219,7 @@ these labelled lines.
   (`TileStrategyDispatch.broadcast_expand_dims` in
   `helion/_compiler/tile_dispatch.py`, and the code that states the same
   rule: `rebound_dims.operand_positions`,
-  `cute/cute_reshape.py::rebound_block_dims`, Metal's
+  `rebound_dims.rebound_block_dims`, Metal's
   `free_arange._broadcast_positions` and
   `positional_rebind._operand_positions`). Measured on Triton's CPU
   interpreter and under pallas-interpret.
@@ -4863,66 +4863,6 @@ these labelled lines.
   pins the refusal of `_loaded_row_beside_a_view` above a block of one
   element. The first kernel, the loop-carried one and the block of 1
   are pinned by none.
-
-## cute-shape-op-moves-a-tile-dim-to-another-tile
-
-- Area: CuTe backend: the lowering of `expand`
-  (`aten_lowering.codegen_expand_cute`, which returns its operand's
-  per-thread value) and of `reshape` and `view`
-  (`cute_reshape.codegen_cute_reshape`) in a root of two tiles of the
-  same literal block size, and whatever reads their result: a store, a
-  pointwise op, a gather from the registers of a warp
-  (`warp_gather.can_gather_warp_registers` checks through
-  `lane_functions.LaneGrid` that each dim of its index follows its own
-  tile, and so of the subscript of a store at a row or column that the
-  lane chooses, but not the dims of its source or of the stored value).
-- What is wrong: with both block sizes literal, tracing accepts a shape
-  op that puts a dim of one tile where the other tile's dim stands
-  (`[u0, 1]` expanded to `[u1, u0]`, `[u0]` reshaped to `[u1, 1]`). The
-  CuTe code keeps the operand's per-thread value, which follows the
-  first tile's thread coordinate, and the result's dim is read as the
-  second tile's:
-
-  ```python
-  for lane, row in hl.tile([32, x.size(0)], block_size=[32, 32]):
-      t = x[row, lane]
-      out[row, lane] = lane.index[:, None].expand_as(t) + t * 0
-  ```
-
-  Eager stores `lane.index[r]` at `[r, c]`; the CuTe code stores the
-  lane's coordinate `indices_0` there, so only the diagonal is right.
-  Rendered on CPU on origin/main (c6ac8d2f4) with a [32, 32] Int32
-  input: the same `indices_0` for
-  `torch.broadcast_to(lane.index[:, None], (row.block_size,
-  lane.block_size))`, `lane.index.reshape(row.block_size, 1)` and
-  `lane.index.view(row.block_size, 1)`, and the row's coordinate
-  `indices_1` for the row's index moved to the lane's dim,
-  `row.index[None, :].expand_as(t)`. Triton renders the first kernel and
-  the reshape with the lane's index along dim 0 (`indices_0[:, None]`
-  broadcast to `[_BLOCK_SIZE_1, _BLOCK_SIZE_0]`, `tl.reshape(indices_0,
-  [_BLOCK_SIZE_1, 1])`), which is right. With the row block size taken
-  from the config, tracing refuses the first kernel ("expand: attempting
-  to expand a dimension of length u0 -> u1!"). Nothing ran on a GPU.
-
-  A gather from the registers of a warp reads such a value as a store
-  does: `torch.gather(lane.index[:, None].expand_as(t) + t * 0, 1, ix)`,
-  `ix` the lane index xor 13, renders a shuffle of `indices_0` where
-  eager gathers the row's value. Before that gather the scalar lowering
-  refused every computed source ("torch.gather input").
-- Since: on `main` when this entry was added.
-- Why deferred: these lowerings do not know which tile each dim of
-  their result stands for: `expand` passes its operand through, and the
-  reshape keeps the coordinate of the operand's tile. A fix compares the
-  tile of every dim of more than one element before and after each
-  shape op, and moves the value between threads, as the exchange of a
-  pointwise operand at another block's position does
-  (`cute_reshape.codegen_cute_rebound_exchange`), or refuses; or tracing
-  refuses the shape, which Triton lowers right today. Either changes
-  kernels that compile today in lowerings of their own, among them right
-  ones whose value does not vary along the moved dim (a fill expanded
-  across both tiles), so it needs these shape ops compared over the
-  suite before and after, with device runs.
-- Pinned by: none.
 
 ## one-tiles-index-tensor-at-two-dims-indexes-by-block
 

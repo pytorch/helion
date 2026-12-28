@@ -30,6 +30,7 @@ from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
+from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into_output
@@ -87,7 +88,7 @@ def _pointwise_mm(
         out[i, j] = torch.relu(value + residual[i, j].float()).to(out.dtype)
 
 
-def test_split_k_owner_loads_pointwise_operands_after_the_sum() -> None:
+def test_split_k_owner_loads_each_pointwise_operand_once() -> None:
     with gb300_target(), forbid_cuda_work():
         a, b, out = _decode_args(128, 768, 3072)
         row, col = torch.empty_like(out[0]), torch.empty_like(out[:, 0])
@@ -99,11 +100,29 @@ def test_split_k_owner_loads_pointwise_operands_after_the_sum() -> None:
             for seed in bound.config_spec.autotune_seed_configs()
         )
         with pytest.raises(InvalidConfig, match="direct auxiliary loads"):
-            bound.to_code(
-                _config(64, 128, 2, tcgen05_aux_load_placement="pre_acc_wait")
+            bound.to_code(_config(64, 64, 8, tcgen05_aux_load_placement="pre_acc_wait"))
+        for request in (
+            {"tcgen05_aux_fragment_hoist": True},
+            {"tcgen05_aux_prefetch_subtiles": 1},
+        ):
+            cfg = _config(
+                64, 128, 2, tcgen05_aux_load_placement="pre_acc_wait", **request
             )
+            with pytest.raises(InvalidConfig, match="owned subtile"):
+                bound.config_spec.normalized_config(cfg)
         direct = bound.to_code(_config(64, 64, 8))
         tma = bound.to_code(_config(64, 128, 2))
+        early = bound.to_code(
+            _config(64, 128, 2, tcgen05_aux_load_placement="pre_acc_wait")
+        )
+    assert early.count("_tcgen05_subtile = skc_mine") == 2
+    assert "tcgen05_aux_rmem_full" not in early
+    owned = early.index("_tcgen05_subtile = skc_mine")
+    wait = early.index("tcgen05_acc_pipeline.consumer_wait(", owned)
+    summed = early.index("+ skc_recv_view[", wait)
+    assert owned < early.index("tcgen05_aux_loaded_", owned) < wait
+    assert summed < early.index("tcgen05_chain_step")
+    assert early.index("_tcgen05_subtile = skc_mine + cutlass.Int32(1)") > summed
     for code in (direct, tma):
         wait = code.index("cute.arch.mbarrier_wait(tcgen05_split_k_recv_bar, 0)")
         summed = code.index("+ skc_recv_view[", wait)
@@ -119,11 +138,16 @@ def test_split_k_owner_loads_pointwise_operands_after_the_sum() -> None:
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    ("dtype", "bn", "split"),
-    [(torch.float16, 64, 8), (torch.bfloat16, 128, 2)],
+    ("dtype", "bn", "split", "placement"),
+    [
+        (torch.float16, 64, 8, "post_acc_wait"),
+        (torch.bfloat16, 128, 2, "post_acc_wait"),
+        (torch.bfloat16, 128, 2, "pre_acc_wait"),
+        (torch.float16, 64, 4, "pre_acc_wait"),
+    ],
 )
 def test_pointwise_split_k_uses_each_bias_once(
-    dtype: torch.dtype, bn: int, split: int
+    dtype: torch.dtype, bn: int, split: int, placement: str
 ) -> None:
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("tcgen05 needs an SM100-family GPU")
@@ -137,9 +161,45 @@ def test_pointwise_split_k_uses_each_bias_once(
     out = torch.full_like(residual, float("nan"))
     args = (a, b, row, col, residual, out)
     bound = _pointwise_mm.bind(args)
-    bound.compile_config(_config(64, bn, split))(*args)
+    bound.compile_config(_config(64, bn, split, tcgen05_aux_load_placement=placement))(
+        *args
+    )
     expected = torch.relu(a.float() @ b.float() + row + col[:, None] + residual)
     torch.testing.assert_close(out, expected.to(dtype), rtol=0, atol=0)
+
+
+def test_cluster_owns_the_subtile_of_a_promoted_bias() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a, b, out = _decode_args(128, 256, 4096)
+        args = (a, b, torch.empty_like(out[0]), out)
+        code = bias_mm_into._bind_isolated(args).to_code(
+            _config(128, 64, 4, tcgen05_aux_load_placement="pre_acc_wait")
+        )
+    # A promoted row ordinarily selects (128, 32). Four owners divide
+    # these 64 columns into four (128, 16) subtiles.
+    assert (
+        "tcgen05_store_epi_tile = (cute.make_layout(128), cute.make_layout(16))" in code
+    )
+    assert code.index("tcgen05_aux_rowvec_smem_part_0_f32") < code.index(
+        "tcgen05_acc_pipeline.consumer_wait("
+    )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cluster_prefetches_promoted_bias() -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("tcgen05 needs an SM100-family GPU")
+    a, b, out = bf16_mm_args(128, 256, 4096, device=DEVICE)
+    a.random_(-2, 3)
+    b.random_(-2, 3)
+    bias = torch.empty_like(out[0]).random_(-2, 3)
+    args = (a, b, bias, out)
+    bias_mm_into.bind(args).compile_config(
+        _config(128, 64, 4, tcgen05_aux_load_placement="pre_acc_wait")
+    )(*args)
+    expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def test_the_knob_names_the_one_cta_cluster_split() -> None:

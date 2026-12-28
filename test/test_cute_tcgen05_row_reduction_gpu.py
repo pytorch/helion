@@ -17,6 +17,7 @@ from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_row_reduction import batched_row_partials
+from helion._testing.cute_row_reduction import biased_row_sums
 from helion._testing.cute_row_reduction import bmm_xy_partials
 from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
@@ -164,6 +165,23 @@ def test_row_sums_alone_match_torch() -> None:
         atol=1e-3,
         rtol=1e-4,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("shape", [(1590,), (4301,), (4301, 1590)])
+def test_biased_row_sums_match_torch(
+    shape: tuple[int, ...], dtype: torch.dtype
+) -> None:
+    a = torch.randint(-2, 3, (4301, 52), device=DEVICE, dtype=torch.int32).to(dtype)
+    b = torch.randint(-2, 3, (52, 1590), device=DEVICE, dtype=torch.int32).to(dtype)
+    bias = torch.randint(-2, 3, shape, device=DEVICE, dtype=torch.int32).to(dtype)
+    bound = biased_row_sums.bind((a, b, bias))
+    block_n = bound.config_spec.default_config().config["block_sizes"][0]
+    r = bias[:, None] if shape == (4301,) else bias
+    # Small integers, so each product and sum below is exact.
+    y = a.float() @ b.float() + r.float()
+    expected = reference_partials(y, block_n, "sum")
+    torch.testing.assert_close(bound(a, b, bias), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("case", sorted(_STATS_CASES))

@@ -323,6 +323,7 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     lifecycle_context: Tcgen05LifecycleContext
     output_block_ids: tuple[int, ...]
     output_stores: tuple[Node, ...] | None = None
+    roll_store_subtiles: bool = False
     bm: int = 0
     bn: int = 0
     bk: int = 0

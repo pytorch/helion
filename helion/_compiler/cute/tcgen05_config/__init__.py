@@ -276,6 +276,9 @@ class CuteTcgen05Config:
         # guards that store alone. Set at bind; a spec that never went
         # through bind keeps the knob off.
         self.split_k_plain_body: bool = False
+        # A cluster can also guard all the outputs of a row reduction with
+        # the warp that owns its row. No last-arriver schedule can do so.
+        self.split_k_row_stores: frozenset[object] = frozenset()
         # Split-K runs whole tiles or the flat-edge TMA path: the
         # ``cute_flat_edge_tma`` setting, recorded at bind.
         self.split_k_flat_edge_tma: bool = True
@@ -350,6 +353,10 @@ class CuteTcgen05Config:
         self.has_col_reduction_sink: bool = False
         self.row_reduction_aux_rides_required: bool = False
         self.staged_epilogue: bool = False
+        # Seed the widest tile of a staged epilogue with opt2 too?
+        # (``seeds._staged_epilogue_seed_configs``)
+        self.seed_staged_opt2: bool = False
+        self.staged_thread_rows: bool = False
         self.full_row_simt_search: bool = False
         self.collective_warp_search: bool = False
         self.k_lane_search: bool = False
