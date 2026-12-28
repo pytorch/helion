@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 from .. import exc
 from .ast_read_writes import HELION_PRIVATE_GLOBALS_ATTR
 from .ast_read_writes import ReadWrites
+from .ast_read_writes import binding_names
+from .ast_read_writes import binding_targets
 
 if TYPE_CHECKING:
     from types import FunctionType
@@ -66,7 +68,134 @@ def get_needed_import_lines(root: ast.AST) -> list[str]:
     """
     imports = _active_library_imports()
     rw = ReadWrites.from_ast(root)
-    return [imports[name] for name in imports if name in rw.reads]
+    names = [name for name in imports if name in rw.reads]
+    # A parameter or a variable of a function may have the name of a library
+    # import (a kernel's tensor named like a helper of the backend): the
+    # function's reads of it are of its own variable, not of the module's
+    # name.  Only a module that binds such a name somewhere is asked which
+    # reads are which.
+    bound = binding_names(root)
+    bound.update(node.arg for node in ast.walk(root) if isinstance(node, ast.arg))
+    if not bound.isdisjoint(names):
+        module_reads = _module_reads(root)
+        names = [name for name in names if name not in bound or name in module_reads]
+    return [imports[name] for name in names]
+
+
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_SCOPES = (
+    *_DEFS,
+    ast.Lambda,
+    ast.ClassDef,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def _module_reads(root: ast.AST) -> set[str]:
+    """The names that the code of ``root`` may read from the module's
+    namespace: every name read, but for the reads shown to be of a function's
+    own variable.
+
+    A read is shown to be a function's own when it stands in the body of a
+    ``def`` that has the name as a parameter or as a target of one of its own
+    statements (``_own_bindings``), with no class body between the two, and
+    no ``global`` statement of the module names it.  The functions, lambdas
+    and comprehensions inside such a body read its variable too, or one of
+    their own.  Every other read counts as the module's and keeps its import,
+    as every read did: what stands outside a function's body (its defaults,
+    decorators and type parameters), an annotation wherever it stands (the
+    module postpones them, and whoever evaluates one reads its names from
+    the module), a class body, the variable of a lambda or of a
+    comprehension, and a name that a function binds in
+    another way (an import, a definition, an ``except`` clause, a ``match``
+    pattern, a ``:=`` inside a comprehension).
+
+    Read from the tree and not from compiled code: ``root`` is an unfinished
+    module here, with statements that have no source location yet and, in an
+    Inductor fusion, placeholders that are no identifiers
+    (``<STORE_OUTPUT_0>``).
+    """
+    declared_global = {
+        name
+        for node in ast.walk(root)
+        if isinstance(node, ast.Global)
+        for name in node.names
+    }
+    reads: set[str] = set()
+    nothing: frozenset[str] = frozenset()
+
+    def visit(node: ast.AST, own: frozenset[str]) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in own:
+                reads.add(node.id)
+            return
+        if isinstance(node, ast.arg):
+            if node.annotation is not None:
+                visit(node.annotation, nothing)
+            return
+        if isinstance(node, ast.AnnAssign):
+            visit(node.annotation, nothing)
+            visit(node.target, own)
+            if node.value is not None:
+                visit(node.value, own)
+            return
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id not in own
+        ):
+            reads.add(node.target.id)
+        if isinstance(node, _DEFS):
+            inside = (own | _own_bindings(node)) - declared_global
+        elif isinstance(node, ast.ClassDef):
+            inside = nothing
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child, own)
+            return
+        body = {id(part) for part in node.body}
+        returns = node.returns if isinstance(node, _DEFS) else None
+        for child in ast.iter_child_nodes(node):
+            if id(child) in body:
+                visit(child, inside)
+            else:
+                visit(child, nothing if child is returns else own)
+
+    visit(root, nothing)
+    return reads
+
+
+def _own_bindings(function: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    """The names that ``function`` binds for itself, as far as
+    ``_module_reads`` asks: its parameters and the targets of its own
+    statements (``binding_targets``), not those of the scopes inside it."""
+    arguments = function.args
+    names = {
+        argument.arg
+        for argument in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            arguments.vararg,
+            *arguments.kwonlyargs,
+            arguments.kwarg,
+        )
+        if argument is not None
+    }
+    stack: list[ast.AST] = [*function.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _SCOPES):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        names.update(
+            leaf.id for leaf in binding_targets(node) if isinstance(leaf, ast.Name)
+        )
+        stack.extend(ast.iter_child_nodes(node))
+    return frozenset(names)
 
 
 def get_needed_imports(root: ast.AST) -> str:
