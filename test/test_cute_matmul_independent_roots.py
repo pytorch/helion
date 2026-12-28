@@ -12,12 +12,12 @@ import helion
 from helion._compiler.cute.autotune.heuristics.cute import CuteCollectiveMatmulHeuristic
 from helion._compiler.cute.autotune.heuristics.cute import _seq_config_list
 from helion._compiler.cute.local_atomic import _allocation_origin_resolver
-from helion._compiler.cute.local_atomic import _reachable_graphs
 from helion._compiler.device_ir import GraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import control_flow_child_graph_ids
 from helion._compiler.device_ir import control_flow_parent_entries
 from helion._compiler.device_ir import control_flow_parent_ids
+from helion._compiler.device_ir import reachable_graphs
 from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
@@ -404,7 +404,7 @@ def test_local_allocation_reachability_includes_while_else() -> None:
     graphs = [RootGraphInfo(0, graph)] + [
         GraphInfo(graph_id, torch.fx.Graph()) for graph_id in (1, 2, 3)
     ]
-    assert {info.graph_id for info in _reachable_graphs(graphs)} == {0, 1, 2, 3}
+    assert {info.graph_id for info in reachable_graphs(graphs)} == {0, 1, 2, 3}
 
 
 # The second root's 8 x 2 universal tile runs in the launch block of the

@@ -6585,14 +6585,14 @@ def _cute_flat_row_packet_meets_no_write(
     An access whose tensor cannot be named (a stack tensor, a tensor made
     on the device) counts as one of ``tensor``.  Two loads never pair.
     """
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
     from .register_loads import _host_memory_effects
 
     node = state.fx_node
     # ``_cute_vector_load_ctx`` has declined an access without a node.
     assert node is not None
     storage = tensor.untyped_storage()
-    graphs = _reachable_graphs(list(state.codegen.codegen_graphs))
+    graphs = reachable_graphs(list(state.codegen.codegen_graphs))
     for effect, target in _host_memory_effects(graphs, loads=True):
         if effect is node or (
             target is not None and target.untyped_storage() is not storage

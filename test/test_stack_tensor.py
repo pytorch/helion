@@ -1718,9 +1718,9 @@ class TestStackTensorOwnershipCPU(TestCase):
 
         from test.cute_population_contracts import _target
 
-        from helion._compiler.cute.local_atomic import _reachable_graphs
         from helion._compiler.cute.register_loads import host_load_is_readonly
         from helion._compiler.cute.register_loads import lane_private_load
+        from helion._compiler.device_ir import reachable_graphs
         from helion._testing.cute_codegen import cpu_bind
         from helion._testing.cute_codegen import forbid_native_compile
         from helion._testing.cute_codegen import mock_cuda_unavailable
@@ -1743,7 +1743,7 @@ class TestStackTensorOwnershipCPU(TestCase):
                         code = bound.to_code(bound.config_spec.default_config())
                         self.assertTrue(code)
                         host = bound.host_function
-                        graphs = _reachable_graphs(host.device_ir.graphs)
+                        graphs = reachable_graphs(host.device_ir.graphs)
                         loads = [
                             node
                             for graph in graphs

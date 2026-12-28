@@ -56,6 +56,7 @@ from .._ast_pass_utils import cutlass_scalar_type
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import is_name_assign
+from .._ast_pass_utils import is_reduction_chunk_loop
 from .._ast_pass_utils import names_written
 from .._ast_pass_utils import resolve_alias
 from .._ast_pass_utils import tensor_roots_may_alias
@@ -4139,7 +4140,13 @@ def _carries_a_name(loop: ast.AST, names: set[str]) -> bool:
     of the loop's body and rewrites the value under the loop-output name,
     which only the final rename pass folds back into ``X``: a copy of a name
     inside the loop is the loop accumulating that name.
+
+    A loop over the chunks of a reduction (``roffset_2``) carries its
+    accumulators under their own names.  There the copy is of a value that the
+    loop only reads, as ``t`` in ``t[:, None].expand(-1, 12).argmax(-1)``.
     """
+    if is_reduction_chunk_loop(loop):
+        return False
     return any(
         isinstance(node, ast.Assign)
         and len(node.targets) == 1

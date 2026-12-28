@@ -110,7 +110,7 @@ def host_load_is_readonly(
     not an address or cross-lane ordering proof. Local shared atomics cannot
     alias a host storage; their normal initialization/update barriers remain.
     """
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
 
     source_node = node.args[0]
     if not isinstance(source_node, Node):
@@ -120,7 +120,7 @@ def host_load_is_readonly(
         return False
     # Analysis IR can retain inactive rolled alternatives. Use the same
     # root/control-flow projection as the complete-fragment ownership proof.
-    graphs = _reachable_graphs(list(graphs))
+    graphs = reachable_graphs(list(graphs))
     if not any(node.graph is graph.graph for graph in graphs):
         return False
     return all(
@@ -209,7 +209,7 @@ def host_storage_is_exclusive(
     ``tensor``'s storage: the destination-side companion of
     :func:`host_load_is_readonly`, over the same reachable graphs and atomic
     targets."""
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
 
     return all(
         effect in exempt
@@ -220,7 +220,7 @@ def host_storage_is_exclusive(
             )
         )
         for effect, target in _host_memory_effects(
-            _reachable_graphs(list(graphs)), loads=True
+            reachable_graphs(list(graphs)), loads=True
         )
     )
 

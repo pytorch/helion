@@ -20,9 +20,8 @@ from ..device_ir import ElseGraphInfo
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import IfGraphInfo
 from ..device_ir import RootGraphInfo
-from ..device_ir import control_flow_calls
-from ..device_ir import control_flow_child_graph_ids
 from ..device_ir import control_flow_parent_entries
+from ..device_ir import reachable_graphs
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import ReductionLowering
 
@@ -30,24 +29,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ..device_ir import GraphInfo
-
-
-def _reachable_graphs(graphs: list[GraphInfo]) -> list[GraphInfo]:
-    by_id = {info.graph_id: info for info in graphs}
-    pending: list[GraphInfo] = [
-        info for info in graphs if isinstance(info, RootGraphInfo)
-    ]
-    result = {}
-    while pending:
-        info = pending.pop()
-        if info.graph_id in result:
-            continue
-        result[info.graph_id] = info
-        for node in control_flow_calls(info.graph):
-            pending.extend(
-                by_id[graph_id] for graph_id in control_flow_child_graph_ids(node)
-            )
-    return list(result.values())
 
 
 def _allocation_origin_resolver(graphs: list[GraphInfo]) -> Callable[[Node], Node]:
@@ -89,7 +70,7 @@ def _allocation_origin_resolver(graphs: list[GraphInfo]) -> Callable[[Node], Nod
 
 def atomic_target_origins(graphs: list[GraphInfo]) -> dict[Node, Node]:
     """Resolve atomic target identities through uniform loop captures."""
-    graphs = _reachable_graphs(graphs)
+    graphs = reachable_graphs(graphs)
     origin = _allocation_origin_resolver(graphs)
     return {
         node: origin(cast("Node", node.args[0]))
@@ -157,7 +138,7 @@ def terminal_finalizer_inputs(
             "CTA-local atomics require a terminal uniform scalar-ticket finalizer"
         )
 
-    graphs = _reachable_graphs(graphs)
+    graphs = reachable_graphs(graphs)
     by_id = {info.graph_id: info for info in graphs}
     root = next(info for info in graphs if info.graph is node.graph)
     following = list(node.graph.nodes)
@@ -281,7 +262,7 @@ def _local_buffer_conditional_inputs(
     predicate into one shared slot before any branch code can reuse its storage.
     """
     allocations = local_atomic_allocations(graphs)
-    reachable = _reachable_graphs(graphs)
+    reachable = reachable_graphs(graphs)
     targets = atomic_target_origins(graphs)
     by_id = {info.graph_id: info for info in reachable}
 
@@ -613,7 +594,7 @@ def prove_local_atomics(graphs: list[GraphInfo]) -> frozenset[Node]:
         if node.target is _tracing_ops._while_loop
         and (plan := resident_while_plan(node, graphs)).local_allocations
     }
-    graphs = _reachable_graphs(graphs)
+    graphs = reachable_graphs(graphs)
     allocations = local_atomic_allocations(graphs)
     if not allocations:
         return allocations

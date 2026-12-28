@@ -3209,8 +3209,8 @@ class TestFragmentRegisterEffectsCPU(unittest.TestCase):
 
         from test.cute_population_contracts import _target
 
-        from helion._compiler.cute.local_atomic import _reachable_graphs
         from helion._compiler.cute.register_loads import host_load_is_readonly
+        from helion._compiler.device_ir import reachable_graphs
         from helion.language import memory_ops
 
         kernel = helion.kernel(
@@ -3242,7 +3242,7 @@ class TestFragmentRegisterEffectsCPU(unittest.TestCase):
                     self.assertIs(kernel.bind((x, y, z, "dependent_store")), disjoint)
                     for bound, expected in ((disjoint, True), (overlapping, False)):
                         host = bound.host_function
-                        graphs = _reachable_graphs(host.device_ir.graphs)
+                        graphs = reachable_graphs(host.device_ir.graphs)
                         loads = [
                             n
                             for graph in graphs
@@ -3259,7 +3259,7 @@ class TestFragmentRegisterEffectsCPU(unittest.TestCase):
                     # Even a previously safe plan cannot consume missing or
                     # contradictory alias facts during later code generation.
                     host = disjoint.host_function
-                    graphs = _reachable_graphs(host.device_ir.graphs)
+                    graphs = reachable_graphs(host.device_ir.graphs)
                     load = next(
                         n
                         for g in graphs

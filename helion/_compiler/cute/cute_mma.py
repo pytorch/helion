@@ -17650,8 +17650,8 @@ def write_beside_collective_matmul(
     from ...language import reduce_ops
     from ...language import scan_ops
     from ..device_ir import RootGraphInfo
+    from ..device_ir import reachable_graphs
     from ..fx_side_effects import is_impure_node
-    from .local_atomic import _reachable_graphs
 
     structure = (
         _tracing_ops._for_loop,
@@ -17666,7 +17666,7 @@ def write_beside_collective_matmul(
     for root in graphs:
         if not isinstance(root, RootGraphInfo):
             continue
-        read = {info.graph_id: info for info in _reachable_graphs([root, *nested])}
+        read = {info.graph_id: info for info in reachable_graphs([root, *nested])}
         # The combine functions follow the statements' graphs, each once.
         pending = list(read.values())
         while pending:
