@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from helion.runtime.kernel import Kernel
 
 # Metal codegen only: other backends' CPU lanes skip the module.
-pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
+pytestmark = [pytest.mark.cpu_only, pytest.mark.m5, skipUnlessBackends(["metal"])]
 
 H = torch.float16
 BARRIER = "threadgroup_barrier(mem_flags::mem_threadgroup);"

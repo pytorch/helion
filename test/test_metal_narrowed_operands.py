@@ -199,6 +199,7 @@ class TestNarrowedOperands(TestCase):
                 masked = r"_helion_masked\(x\[" if k % 32 else r"x\["
                 self.assertRegex(msl, read + masked)
 
+    @pytest.mark.m5
     def test_vector_reads(self) -> None:
         """On the 16x16 atom a lane reads four adjacent K positions of x as
         one float4 and rounds them together to the fragments' type, a
@@ -216,6 +217,7 @@ class TestNarrowedOperands(TestCase):
                     f"{read}*reinterpret_cast<device const packed_float4*>(x + ", msl
                 )
 
+    @pytest.mark.m5
     def test_staged(self) -> None:
         """With ``metal_fragment_stage`` the threads copy x into a tile of
         the operand's type, four float32 elements at a time, each rounded,
@@ -376,6 +378,7 @@ class TestNarrowedOperands(TestCase):
         self.assertFalse(fragment_transposed(msl))
         self.assertNotIn("static_cast<half>(x[", msl)
 
+    @pytest.mark.m5
     def test_tiles_over_budget_plan_computed(self) -> None:
         """A staged config whose tiles, x's beside w's, would not fit the
         threadgroup memory is generated again with x computed, which stages

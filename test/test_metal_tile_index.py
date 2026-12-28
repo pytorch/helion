@@ -261,6 +261,7 @@ class TestMetalTileIndex(unittest.TestCase):
             rtol=2e-2,
         )
 
+    @pytest.mark.m5
     def test_causal_mm_attention_default(self) -> None:
         """At its default config the ``torch.mm`` form keeps S's rows in
         registers where the op's layout allows, as the M5 Max's does

@@ -184,6 +184,7 @@ def test_leaves_other_terms() -> None:
     assert _split(source, mixed, 0, 1) == _same(source)
 
 
+@pytest.mark.m5
 def test_int4_gemm() -> None:
     # 16x16-atom runs at 2 rows: rows 8 to 15 of each A fragment read 0, 8
     # elements a step over the tile's 2 steps; at 16 rows every element

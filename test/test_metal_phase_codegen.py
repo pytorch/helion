@@ -488,6 +488,7 @@ class TestMetalPhaseCodegen(unittest.TestCase):
                 ):
                     render_msl(kernel, args, config, run_args=run_args)
 
+    @pytest.mark.m5
     def test_coherent_fragment_view_reads_through_its_alias(self) -> None:
         """On the 16x16 atom a fragment run reads a view four elements at a
         time, but not a buffer that phases hand on, which the body reads

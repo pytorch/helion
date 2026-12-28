@@ -66,6 +66,7 @@ from typing_extensions import Self
 import torch
 from torch.utils._pytree import tree_flatten
 
+from ..thermal import wait_for_nominal
 from .system import memory_free_pct as memory_free_pct
 from .trace import TRACE
 from .trace import Trace as Trace  # re-exported for the workers
@@ -529,13 +530,8 @@ def deadline() -> float | None:
 
 def cool_down(cap_s: float) -> dict[str, Any]:
     """Idle until the thermal state is nominal, up to ``cap_s``."""
-    t0 = time.perf_counter()
-    while TRACE.thermal() != "nominal" and time.perf_counter() - t0 < cap_s:
-        time.sleep(PROTOCOL["cool_step_s"])
-    return {
-        "waited_s": time.perf_counter() - t0,
-        "nominal": TRACE.thermal() == "nominal",
-    }
+    waited, nominal = wait_for_nominal(TRACE.thermal, cap_s, PROTOCOL["cool_step_s"])
+    return {"waited_s": waited, "nominal": nominal}
 
 
 def time_providers(
