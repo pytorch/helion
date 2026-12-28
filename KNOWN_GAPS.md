@@ -5617,9 +5617,7 @@ inputs with two seeds, six element layouts and three loop layouts.
   reaches the rows that do not select it. Finite values are exact as
   numbers; a `-0.0` loses its sign: gathered or stored, it comes out
   `+0.0`, the sum of its product and the `+0.0` products of the other
-  rows. (A store whose target an inner loop stages can compute a value
-  that is not finite from finite tensors in a padding lane of its
-  block: `pallas-index-tensor-store-writes-its-padding-lanes`.)
+  rows.
 
   Measured on upstream main at a2f18c2d0 under `pallas-interpret` (JAX's
   interpret mode on the CPU) against eager PyTorch, fp32, default config.
@@ -5726,162 +5724,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   The check that remembers the carry's window, the table's last column,
   fixes the first form and breaks two kernels that are right today.
   Fixing out-of-order groups is a redesign of the carry.
-- Pinned by: none.
-
-## pallas-inner-loop-staging-misses-branch-accesses
-
-- Area: Pallas inner loops lowered by `fori_loop` or `emit_pipeline`
-  with an `if` in the body (`tracing_ops._classify_loop_tensors`).
-- What is wrong: a wrong result without an error.
-
-  ```python
-  # out, x, y: float32, 128 x 256; block_sizes=[128, 128]; flag = 1
-  for tm in hl.tile(out.size(0)):
-      for tn in hl.tile(out.size(1)):
-          if flag > 0:
-              y[tm, tn] = out[tm, tn] * 2.0
-          out[tm, tn] = x[tm, tn]
-  ```
-
-  Under `fori_loop` every element of `y` differs from eager's `out * 2`
-  (32,768 of 32,768, half of them NaN), with static and with dynamic
-  shapes. So does the kernel with its store written
-  `hl.store(out, [tm, tn], x[tm, tn], extra_mask=True)` (static shapes),
-  which upstream main at 9252655f2 refuses and the commit that adds this
-  entry compiles as the plain store. And with the body
-
-  ```python
-          y[tm, tn] = out[tm, tn] + x[tm, tn]
-          if flag > 0:
-              out[tm, tn] = y[tm, tn] + 1.0
-  ```
-
-  the branch's store does not reach `out`: every element differs from
-  eager's `out + x + 1` under `fori_loop`, where `out` comes back as it
-  was passed in, and on upstream main at 9f249f95a under `emit_pipeline`
-  with static shapes as well.
-
-  `_classify_loop_tensors` files a tensor as loaded or stored by the
-  load and store nodes of the loop's own graph. The arms of an `if` are
-  graphs of their own, which it does not read. A tensor that the loop's
-  statements only store gets a scratch that is copied out after the body
-  and never filled, so the branch's load reads what the scratch held
-  (NaN in the first block under the interpreter, the previous block's
-  store in the second). A tensor that they only load is staged as an
-  input, and the branch's store into it is never copied out. With
-  `flag = 0` both kernels are right, and so is a branch that stores a
-  tensor which the loop's statements leave alone
-  (`y[tm, tn] = x[tm, tn] * 2.0` in the branch of the first kernel).
-  Under `emit_pipeline` the first kernel raises under the interpreter
-  (`ValueError: Did not ask for inval to be discharged but it was`).
-  On upstream main at ecab55893 a tensor that the loop's statements
-  or an arm load before they store it stays on the outer BlockSpec under
-  `emit_pipeline`
-  (`tracing_ops._emit_pipeline_read_before_write_storages` reads the
-  arms): with static shapes both kernels raise that error there, with
-  either `flag`, and with dynamic shapes the first kernel is right.
-
-  A branch that loads or stores the loop's own window or the tile's rows
-  whole, 40 cells (four such bodies and one without a branch; `flag` 0
-  and 1; the two loop types; static and dynamic shapes): on upstream
-  main at 9f249f95a 10 are wrong, each with `flag = 1`; 14 are right and
-  16 raise. On upstream main at ecab55893 and at the commit that adds
-  this entry 8 are wrong, each under `fori_loop` with `flag = 1`; 18 are
-  right and 14 raise.
-
-  A store with a `None` in its subscript in such a loop, among the
-  loop's statements or in the branch, is declined by name
-  (`BackendUnsupported`,
-  `tracing_ops._decline_new_axis_write_beside_a_branch`: an inner loop
-  whose own statements hold an `if` while a graph below them, the
-  branch's arms or a loop nested in it, holds a load, a store or an
-  atomic) rather than added to the kernels that reach the defect. On
-  upstream main at 9f249f95a such a store raises JAX's
-  ``Invalid shape for `swap` ``, because the value kept the new axis.
-  The form is declined as a whole: with `flag = 0`, and where the branch
-  touches no tensor of the loop's statements, such a kernel would be
-  right.
-
-  A store of a scalar of another dtype is not declined. With an int
-  argument `n` and a float32 `out`, the first kernel with
-  `out[tm, tn] = n` for its store raises JAX's
-  ``Invalid dtype for `swap` `` on upstream main at 9f249f95a; the store
-  converts the scalar now, the kernel compiles, and under `fori_loop`
-  with `flag = 1` `y` is wrong in every element (with `flag = 0` it is
-  right).
-- Since: on `main` when this entry was added.
-- Why deferred: The fix is new staging rules. The classification must
-  compare each arm's access with the window the loop stages, and a trial
-  without that compare broke a kernel that is right today with a
-  broadcasting shape error. The added `fori_loop` DMA transfers must be
-  judged on a TPU.
-- Pinned by: `test_new_axis_store_in_an_inner_loop_with_a_branch` of
-  test/test_pallas_subscript_stores.py holds the refusal of the store
-  through a new axis. No test holds the wrong result.
-
-## pallas-index-tensor-store-writes-its-padding-lanes
-
-- Area: Pallas one-hot store through an index tensor
-  (`emit_scatter_store` in `helion/_compiler/pallas/gather.py`) in an
-  inner loop that `fori_loop` or `emit_pipeline` lowers and that stages
-  the target.
-- What is wrong: The tile's block has 128 lanes for 127 index elements,
-  and the padded lane loads 0 for index and value. For a staged target
-  the one-hot has no mask for that lane, so it writes 0 to row 0 as the
-  row's last writer.
-
-  ```python
-  # out: float32, 128 x 4, every element 7; idx = arange(1, 128) (int32);
-  # values: float32, 127 x 4; block_sizes=[128, 128],
-  # pallas_loop_type="fori_loop"
-  for tile in hl.tile(idx.size(0)):
-      for tile_n in hl.tile(out.size(1)):
-          out[idx[tile], tile_n] = values[tile, tile_n]
-  ```
-
-  Eager leaves row 0 at 7. The kernel returns 0 there (4 of 512 elements)
-  with static and dynamic shapes, and under `emit_pipeline` with static
-  shapes as well. A value computed as `1.0 / values[tile, tile_n]` is
-  infinite in the padded lane and makes the named rows NaN. Unstaged
-  targets mask the lane. Measured under `pallas-interpret`, and nothing
-  ran on a TPU.
-- Since: on `main` when this entry was added.
-- Why deferred: Masking the lane exposes the unfilled scratch or buffer
-  (`pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows`). In
-  a trial the same kernel with a target of zeros, right today, got NaN
-  in row 0. The mask must land with that entry's staging fix, which
-  takes a TPU to judge.
-- Pinned by: `test_store_through_an_index_tensor_in_an_inner_loop` of
-  test/test_pallas_mask_select.py holds the kernel above with a target
-  of zeros, and that its lanes are not masked.
-
-## pallas-index-tensor-store-in-an-inner-loop-loses-unnamed-rows
-
-- Area: Pallas one-hot store through an index tensor
-  (`gather.emit_scatter_store`) in an inner loop lowered by `fori_loop`
-  or `emit_pipeline`. Measured under `pallas-interpret`, no TPU run.
-- What is wrong: Silent wrong result. Rows of the target that no index
-  names lose their value.
-
-  ```python
-  # out: float32, 256 x 4, every element 7; idx: int32, the 128 even
-  # rows; values: float32, 128 x 4; block_sizes=[128, 128],
-  # pallas_loop_type="fori_loop"
-  for tile in hl.tile(idx.size(0)):
-      for tile_n in hl.tile(out.size(1)):
-          out[idx[tile], tile_n] = values[tile, tile_n]
-  ```
-
-  The 128 named rows hold `values` and the other 128 come back NaN (512
-  of 1,024 elements), with static and dynamic shapes. The same kernel
-  under `emit_pipeline` with static shapes is also wrong in 512
-  elements. `_classify_loop_tensors` files the target as stored only, so
-  the scratch or output buffer is never filled. `unroll` is right.
-- Since: on `main` when this entry was added.
-- Why deferred: The fix is in inner-loop staging, not the scatter. A
-  `fori_loop` needs one more transfer per iteration and an
-  `emit_pipeline` target must leave the pipeline, which needs a TPU to
-  judge. A refusal would reject kernels whose index names every row.
 - Pinned by: none.
 
 ## pallas-tile-loop-over-part-of-a-dim
@@ -6095,36 +5937,6 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test_a_clipped_slice_keeps_its_traced_length` of
   test/test_pallas_gather_tile_mask.py, which holds the kernel's 0 in row
   1 under the three loop types.
-
-## pallas-dma-gather-not-masked-by-its-tiles
-
-- Area: Pallas backend on a TPU, an indirect load in the DMA lowering
-  (`pallas_indirect_access_mode="dma"`, `DmaGatherPlan`) with a
-  computed index.
-- What is wrong: Found by code reading only. Nothing was run, because
-  interpret mode admits no DMA access. `codegen.load_expr` returns the
-  scratch buffer without the mask of the load's tiles, and a computed
-  index skips the block-size divisibility check in
-  `dma_access_admission`.
-
-  ```python
-  # table3: float32, 256 x 8 x 128; idx: int32, 100 entries
-  # static_shapes=True, block_sizes=[32],
-  # pallas_indirect_access_mode="dma"
-  for tile_m in hl.tile(idx.size(0)):
-      rows = idx[tile_m] + 1
-      out[:, :] = out[:, :] + table3[rows, :, :].sum(0)
-  ```
-
-  The last tile holds 4 indices and 28 lanes past them. Where `idx` is
-  padded with zeros, `rows` is 1 there and the sum would take table row
-  1 28 times more than eager does. Whether this kernel is planned in
-  DMA mode is not known.
-- Since: on `main` when this entry was added.
-- Why deferred: It takes a TPU to see whether the kernel reaches the
-  DMA gather, and then to judge a select behind the scratch read
-  without changing kernels that are right today.
-- Pinned by: none.
 
 ## pallas-int-argument-arithmetic-wraps-at-32-bits
 
@@ -10017,28 +9829,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   autotuner's kernel timer, and judging it takes repeated GPU runs under
   load.
 - Pinned by: none; the test above fails when a trace comes back short.
-
-## pallas-nested-dma-scratch-binds-outer
-
-- Area: Pallas `_find_dma_scratch_loop`
-  (`helion/_compiler/pallas/codegen.py`), nested `fori_loop` or load-only
-  and store-only `emit_pipeline` loops that DMA-route one tensor.
-- What is wrong: the first active loop that routes the tensor is chosen.
-  An outer loop stores `out[tile_m, :] = x[tile_m, :] + 1.0` and an inner
-  loop stores `out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0`. The inner
-  accesses bind to the outer scratch while the inner DMA moves its own
-  scratch, so the kernel silently returns `x + 5`, not `x + 3`. Stores
-  with a `None` subscript into such a tensor are declined with
-  `BackendUnsupported`.
-- Since: on `main` at `300037a6d` (already documented in
-  `_find_dma_scratch_loop`'s TODO and `@unittest.expectedFailure`).
-- Why deferred: choosing the innermost loop reads HBM before the outer
-  scratch is flushed and gives `x + 1`. A fix needs loop-scope-aware
-  `_tile_pattern_code` and `_classify_loop_tensors` that scans nested
-  loops, changing indexing across pipelined kernels.
-- Pinned by: `test/test_pallas.py`,
-  `TestPallas.test_fori_loop_nested_same_tensor_scratch_miscompiles`
-  (`@unittest.expectedFailure`).
 
 ## inductor-var-mean-nonfinite-mean
 

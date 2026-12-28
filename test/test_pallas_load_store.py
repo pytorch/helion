@@ -254,7 +254,7 @@ class TestPallasJaggedCarrySimple(TestCase):
         torch.testing.assert_close(o2, jagged + 2.0)
 
     @parametrize("dtype", [torch.float32, torch.bfloat16])
-    @parametrize("loop_type", _LOOP_TYPES_XFAIL_INTERPRET)
+    @parametrize("loop_type", _LOOP_TYPES)
     def test_carry_scalar_branch_store(
         self, dtype: torch.dtype, loop_type: str
     ) -> None:
