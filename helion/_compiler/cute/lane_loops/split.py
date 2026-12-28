@@ -77,6 +77,7 @@ from .markers import HELION_FINALIZED
 from .markers import HELION_LANE_CARRY_ATTR
 from .markers import HELION_LANE_KEPT_ATTR
 from .markers import HELION_LANE_SPLIT_ATTR
+from .markers import HELION_REDUCTION_VLOOP_ATTR
 from .markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .markers import NESTED_OWNER_REFUSAL
 from .markers import LaneSplitRecord
@@ -287,6 +288,16 @@ def _split_stmt_lane_reductions(
     """
     if scalar_names is None:
         scalar_names = uniform_names
+    lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+    wraps_reduction = (
+        isinstance(stmt, ast.For)
+        and (
+            lane_var is not None
+            or getattr(stmt, HELION_VEC_LANE_OF_ATTR, None) is not None
+            or getattr(stmt, HELION_REDUCTION_VLOOP_ATTR, False)
+        )
+        and _find_lane_reduce_call(stmt) is not None
+    )
     # Recurse into any statement-list-bearing fields first so nested lane
     # loops are rewritten before the enclosing one.
     body_definitions = _loop_body_scalar_definitions(
@@ -326,7 +337,12 @@ def _split_stmt_lane_reductions(
                     ),
                 ),
             )
-    lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+    if wraps_reduction and _find_lane_reduce_call(stmt) is None:
+        # The children lowered every marker. This loop still repeats the
+        # whole body, but owns none of the reductions. Check it after the
+        # split, including both loops of a vectorized tile.
+        setattr(stmt, HELION_LANE_KEPT_ATTR, frozenset())
+        return [stmt]
     if (
         lane_var is None
         or not isinstance(stmt, ast.For)
@@ -2015,7 +2031,13 @@ def _split_one_lane_loop(
     result.extend(finalize)
     result.extend(lane_invariant_tail)
     if lane_varying_tail:
-        result.append(_clone_lane_loop_with_body(loop, lane_varying_tail))
+        consume = _clone_lane_loop_with_body(loop, lane_varying_tail)
+        # Two reductions over the same axis can reuse their local index
+        # names. The whole-loop closure above then puts both in the
+        # consume pass even if only one depends on this lane.
+        if sum(isinstance(s, ast.For) for s in lane_varying_tail) > 1:
+            setattr(consume, HELION_LANE_KEPT_ATTR, frozenset())
+        result.append(consume)
     result.extend(lane_invariant_after_consume)
     _validate_owned_lane_carry_schedule(
         body,

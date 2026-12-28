@@ -10104,6 +10104,53 @@ inputs with two seeds, six element layouts and three loop layouts.
   unknown value in both indices counts as two.
 - Pinned by: none.
 
+## cute-enclosing-lane-loop-repeats-accesses
+
+- Area: CuTe, a tile or slice lane loop around a reduction lowered in an
+  inner lane loop. Where neither placement in one pass nor the two passes
+  of `lane_loops/placement.py` can schedule the body, the enclosing loop
+  keeps its original order. This includes a readback across a barrier
+  with more inputs to save than the two passes can unroll.
+- What is wrong: the enclosing loop can repeat a per-tile access after
+  a per-lane update of the same element. For example, at
+  `block_sizes=[n]`, `num_threads=[1, 1]`, with scalar lanes,
+
+  ```python
+  @helion.kernel(backend="cute", static_shapes=True)
+  def readback(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+      for tile in hl.tile(x.size(0)):
+          out[tile.begin] = y[tile.begin, :].sum(-1)
+          out[tile] = x[tile] + out[tile.begin]
+      return out
+
+  n = 128
+  buf = torch.arange(1.0, 2 * n + 1)
+  x, out = buf[:n], buf[n:]
+  y = torch.ones(n, 16)
+  ```
+
+  On the CPU thread model (`execute_thread_program`), at both 128 and
+  1024, the first lane stores 17 and each subsequent lane stores the
+  sum, 16, back over it. Only the first element differs from eager.
+  With `x[0] = 0` the repeated store leaves the correct value.
+- Since: reproduced on `origin/main` at c6a76869d with the same inputs
+  and first-element errors. There the enclosing loop ran unchecked.
+- Why deferred: the two arguments share storage. The compiler cannot
+  move the barrier and readback across the load of x on the assumption
+  that their elements are apart. For overlapping views the final stores
+  can change later lanes' inputs, so even moving just the initial store
+  out of the loop is insufficient. The two-pass schedule keeps the
+  inputs in trace-time lists for up to 64 lanes per thread
+  (`_MAX_UNROLLED_LANES`). Splitting that list into chunks would let the
+  first chunk overwrite a later chunk's inputs. A general solution needs
+  storage for live values across the entire tile, with a plan for their
+  types, lifetimes and scratch space when they exceed the thread's
+  register budget. Unrolling an arbitrarily wide tile can exhaust the
+  compiler, and rejecting the shape would break working calls.
+- Pinned by: `test_wide_readback_keeps_a_working_config` in
+  test/test_cute_lane_loop_distribution.py checks that the zero case
+  still works. No test requires a wrong value.
+
 ## cute-lane-loop-runs-accesses-lane-by-lane
 
 - Area: CuTe lane loops of several scalar lanes per thread

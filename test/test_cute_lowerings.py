@@ -15830,6 +15830,7 @@ class TestCuteLowerings(unittest.TestCase):
         env = SimpleNamespace(
             backend=CuteBackend(),
             index_dtype=torch.int32,
+            canonical_block_id=lambda block_id: block_id,
         )
         loop_state = SimpleNamespace(block_thread_axes={1: 1})
 

@@ -616,6 +616,7 @@ def add_thread_barriers(
     packets_before: Sequence[ast.AST] = (),
     packets_after: Sequence[ast.AST] = (),
     packet_calls: Mapping[int, tuple[str, str]] | None = None,
+    scalar_loads: Collection[int] = (),
     chunk_shifts: _Shifts | None = None,
     carries: Sequence[ast.AST] = (),
 ) -> None:
@@ -638,7 +639,9 @@ def add_thread_barriers(
     variables across iterations, and of the loops around them (the
     enclosing device loops and lane loops: their variables are one value
     each throughout the body, within the bounds of their headers,
-    ``AddressMaps``).  Two statements accessing one tensor, at least one
+    ``AddressMaps``). ``scalar_loads`` gives the call ids of hinted loads
+    known to access one element in a scalar register tile.
+    Two statements accessing one tensor, at least one
     writing it, whose threads may differ along an axis shared by several
     threads (the address mappings of the two accesses do not force the
     coordinate equal, ``AddressMaps.same_thread``, the indices the tile
@@ -859,7 +862,11 @@ def add_thread_barriers(
         packets = packets or {}
         key = (id(node), id(packets) if packets else 0)
         if key not in addresses:
-            addresses[key] = (node, packets, _access_addresses(node, packets))
+            addresses[key] = (
+                node,
+                packets,
+                _access_addresses(node, packets, scalar_loads=scalar_loads),
+            )
         return addresses[key][2]
 
     # Per statement and tensor, the names read by each term of each address,
