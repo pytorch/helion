@@ -276,7 +276,9 @@ single-pass final verification; under `HELION_AUTOTUNE_BUDGET_SECONDS` the
 search stops early enough for the phase (its estimate plus one generation
 of overrun, together at most a quarter of the budget but never less than
 the phase's smallest plan) and the phase is sized to the time left (see
-[Settings](api/settings.md)).
+[Settings](api/settings.md)). Without a precompile pool a budget whose
+quarter does not cover that plan, about a minute or less, goes to the
+search alone.
 
 The L2 flush before a timed call writes ordinary lines, so lines that a
 candidate loaded or stored with an evict-last hint survive it, and from its
@@ -737,9 +739,9 @@ further batch included, and times each of them. Backends without
 a precompile pool (CuTe) compile and time one config at a time (CuTe
 generates and compiles each candidate in forked workers and times it once
 its worker is done, so only the module load and the timing are serial),
-and their initial population may take at most half of the search phase
-(the budget minus the time kept for the final selection), counted from
-the start of each of its batches: once a few configs have been timed
+and each batch of their initial population may take at most half of
+what its first config leaves of the search phase (the budget minus the
+time kept for the final selection): once a few configs have been timed
 and one has succeeded, the measured cost per config decides how many
 more are attempted and the rest are skipped, which keeps time for the
 search generations on kernels whose code generation is slow. Where
