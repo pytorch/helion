@@ -1634,6 +1634,7 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
         *,
         graph_ids: tuple[int, ...] | None = None,
         collapsed_block_ids: Collection[int] = (),
+        count_grid_steps: bool = False,
     ) -> int:
         """Candidate launch grid for selected roots using only proven grid axes."""
         block_of = cls._full_block_map(env, block_sizes)
@@ -1655,6 +1656,14 @@ class TritonH100MatmulHeuristic(AutotunerHeuristic):
             for block_id in group:
                 if block_id in collapsed:
                     continue
+                if count_grid_steps:
+                    step = env.config_spec.literal_root_grid_steps.get(block_id)
+                    span = env.block_sizes[block_id].size
+                    if step and step != 1 and isinstance(span, int):
+                        # hl.grid launches one program per iteration. The
+                        # raw span retains the sign of a descending range.
+                        group_grid *= max(1, -(-span // step))
+                        continue
                 extent = cls._axis_extent(env, block_id)
                 if extent is None:
                     # TODO(calebmkim): Propagate unknown grid cardinality to callers
@@ -4843,7 +4852,13 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
             slab_bytes * max(1, fact.gather_stride) if tuned_arch else slab_bytes
         )
         budget_target = max(1, cls.tile_bytes_for(env) // fetch_bytes)
-        reg_cap = max(1, cls.REGISTER_BYTES // reg_bytes)
+        # Whole slices can materialize a full row and intermediates
+        # simultaneously. Keep the prior effective 32 KiB register budget
+        # for rollable kernels independently of their traffic estimate.
+        register_budget = cls.REGISTER_BYTES
+        if device_ir.rolled_reductions:
+            register_budget //= 2
+        reg_cap = max(1, register_budget // reg_bytes)
         # size_hint-aware: cap the tile so the grid keeps the SMs busy on small problems.
         occ_cap = max(1, fact.total_numel // (num_sm * cls.min_waves_for(env)))
         target = max(1, min(budget_target, reg_cap, occ_cap))
@@ -4895,7 +4910,13 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         # stays block_sizes-only (no dead knob).
         if tuned_arch:
             num_warps = cls._warps_for_sm100(
-                fact, tile_numel, num_sm, cls.warp_slots_per_sm(env)
+                fact,
+                tile_numel,
+                num_sm,
+                cls.warp_slots_per_sm(env),
+                programs=TritonH100MatmulHeuristic._launch_grid(
+                    env, block_sizes, count_grid_steps=True
+                ),
             )
         else:
             num_warps = cls._warps_for(fact.sfu_ops, tile_numel)
@@ -4917,10 +4938,8 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         ``[1]`` for 65536 rows of 256 bf16 measured 4.2x the time of the
         floor's ``[16]`` on a B200. A root ``hl.grid`` has ``end - begin`` for
         its extent whatever its step, so ``hl.grid(63, -1, -1)`` counts as one
-        program where it launches 64. A fixed block size that is symbolic
-        (``block_size=rows // 2``, an int argument) is no count either, and
-        ``_launch_grid`` cannot resolve it where the seeds are ranked
-        (KNOWN_GAPS.md, compiler-seeds-ranked-outside-the-host-function).
+        program where it launches 64. A symbolic fixed block size can
+        likewise change between calls.
         """
         spec = env.config_spec
         return (
@@ -5007,6 +5026,8 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         tile_numel: int,
         num_sm: int,
         warp_slots: int,
+        *,
+        programs: int,
     ) -> int:
         """num_warps from tile lanes and grid residency.
 
@@ -5042,7 +5063,8 @@ class TritonPointwiseSeedHeuristic(AutotunerHeuristic):
         # Tile lanes do not pay for a row lookup's warps (see the docstring).
         if fact.row_gather:
             work = min(work, cls.DEFAULT_WARPS)
-        programs = max(1, fact.total_numel // max(1, tile_numel))
+        # A partial last tile still launches a program. Only root axes
+        # contribute to residency, including fixed grids and scalar axes.
         wave_slots = (
             warp_slots * cls.WAVE_TARGET_NUMERATOR // cls.WAVE_TARGET_DENOMINATOR
         )

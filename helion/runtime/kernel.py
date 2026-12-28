@@ -6788,7 +6788,12 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """Rank this binding's compiler seeds, the user's autotune seeds after
         them (``compiler_seed_configs``)."""
         seeds = self.env.config_spec.seeds
-        seeds.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
+        # Fixed blocks derived from registered widths and host arguments
+        # need the same symbol origins as code generation. This also runs
+        # on a deferred first read, outside the original binding context.
+        assert self.host_function is not None
+        with self.host_function:
+            seeds.compiler_seed_configs = compiler_seed_configs(self.env, device_ir)
         if not self.env.settings.disable_autotuner_heuristics:
             for seed_config in self.env.config_spec.autotune_seed_configs():
                 if seed_config not in seeds.compiler_seed_configs:
