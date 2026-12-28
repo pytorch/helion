@@ -218,7 +218,7 @@ jobs:
     uses: ./.github/workflows/compute-benchmark-matrix.yml
     if: ${{ github.event.inputs.run_xpu == 'true' }}
     with:
-      max-runners: 1
+      max-runners: 8
       kernels: ${{ github.event.inputs.kernels }}
 
   run-xpu-b70:
