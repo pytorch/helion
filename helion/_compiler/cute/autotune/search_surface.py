@@ -205,6 +205,8 @@ from ..row_lookahead_config import row_lookahead_config_refusal
 from ..scalar_store_policy import DESCRIPTOR_POLICIES as SCALAR_DESCRIPTOR_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICIES
 from ..scalar_store_policy import SCALAR_STORE_POLICY_KEY
+from ..selection.ordered_selection import FULL_PRECISION_DTYPES
+from ..selection.ordered_selection import INTEGER_SELECTION_DTYPES
 from ..selection.radix_selection_config import ALGORITHM_KEY as RADIX_ALGORITHM_KEY
 from ..selection.radix_selection_config import ALGORITHMS as RADIX_ALGORITHMS
 from ..selection.radix_selection_config import BOOLEAN_KEYS as RADIX_BOOLEAN_KEYS
@@ -1022,8 +1024,8 @@ def enable_cute_topk_search(
 ) -> None:
     """Expose the independent row, lane, and vector geometry of top-k."""
     config_spec.cute_topk_search_enabled = True
-    if selection_dtype == torch.float32:
-        # A full FP32 value plus an index cannot fit any 32-bit key.
+    if selection_dtype in FULL_PRECISION_DTYPES:
+        # A full 32-bit value plus an index cannot fit any 32-bit key.
         # The 16-bit packed encoders are not legal for this representation.
         config_spec.cute_topk_choices = {
             **CUTE_TOPK_CHOICES,
@@ -1031,6 +1033,11 @@ def enable_cute_topk_search(
             "cute_topk_key_encoder": ("dsl",),
             "cute_topk_defer_value_gathers": (False,),
         }
+    if selection_dtype in INTEGER_SELECTION_DTYPES:
+        # The key is the value itself: no rank orders it, and nothing is read again.
+        config_spec.cute_topk_choices.update(
+            cute_topk_value_mode=("decode",), cute_topk_rank_mode=("signed",)
+        )
     # The root emitter supplies its own tiling. Ordinary block sizes do
     # not change its code; retain valid defaults for shared compiler
     # bookkeeping without searching duplicate generated kernels.

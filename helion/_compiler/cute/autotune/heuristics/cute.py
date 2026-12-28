@@ -131,6 +131,9 @@ from ...reduction_lanes import slice_packet_rounds
 from ...reduction_lanes import takes_slice_packets
 from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
+from ...selection.ordered_selection import FULL_PRECISION_DTYPES
+from ...selection.ordered_selection import INTEGER_SELECTION_DTYPES
+from ...selection.ordered_selection import integer_selection_fits
 from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
 from ...state import cute_env_state
@@ -283,6 +286,7 @@ if TYPE_CHECKING:
     from ...cute_mma import Tcgen05GroupedWorklistAnalysis
     from ...gdn_recurrence import GdnRecurrenceGeometry
     from ...grouped_worklist_policy import GroupedWorklistTargetPolicy
+    from ...selection.topk import CuteTopKPlan
 
 
 def _seq_config_list(
@@ -15140,6 +15144,12 @@ class CuteTopKHeuristic(AutotunerHeuristic):
         # finite Float32 values, leaving zero below every real key for padding.
         return 0x40000000 + min_key >= 0x00800000 and 0x40000000 + max_key <= 0x7F7FFFFF
 
+    @staticmethod
+    def _is_of_integers(plan: CuteTopKPlan) -> bool:
+        """Whether ``integer_selection_fits`` bounded the match."""
+        dtypes = {plan.selection_dtype, plan.x.dtype}
+        return not dtypes.isdisjoint(INTEGER_SELECTION_DTYPES)
+
     @classmethod
     def register_facts(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -15165,6 +15175,20 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 register_tensor_alias_specializations(env)
                 if topk_tensors_are_proven_disjoint(plan, env, allow_unbound=True):
                     enable_cute_topk_search(env.config_spec, plan.selection_dtype)
+                    if cls._is_of_integers(plan):
+                        # The bound of the match, which is for the default count.
+                        choices = env.config_spec.cute_topk_choices
+                        lanes = tuple(
+                            count
+                            for count in choices["cute_topk_lanes_per_row"]
+                            if integer_selection_fits(
+                                plan.n, plan.k, cast("int", count)
+                            )
+                        )
+                        env.config_spec.cute_topk_choices = {
+                            **choices,
+                            "cute_topk_lanes_per_row": lanes,
+                        }
                     env.config_spec.cute_topk_coarse_keys_available = (
                         plan.selection_dtype == torch.float32
                         and 1 < plan.n <= (1 << 23)
@@ -15193,11 +15217,33 @@ class CuteTopKHeuristic(AutotunerHeuristic):
             )
             # A structural candidate can still fail the final runtime alias
             # proof. Do not seed its specialized schedule without that proof.
-            if plan is None or not topk_tensors_are_proven_disjoint(plan, env):
+            # (The seeds are made before the facts of the arguments are bound.  For
+            # the rows whose counts of lanes are limited, the live storage says the
+            # same, as in ``register_facts``.)
+            if plan is None or not topk_tensors_are_proven_disjoint(
+                plan, env, allow_unbound=cls._is_of_integers(plan)
+            ):
                 return None
-        full_precision = plan.selection_dtype == torch.float32
+        full_precision = plan.selection_dtype in FULL_PRECISION_DTYPES
         integer_key = "int64" if full_precision else "int32"
         padded_k = 1 << (plan.k - 1).bit_length()
+        lane_choices = [
+            cast("int", count)
+            for count in env.config_spec.cute_topk_choices["cute_topk_lanes_per_row"]
+        ]
+
+        def offered(configs: list[Config]) -> list[Config]:
+            """``configs`` with the next count of lanes that the search has."""
+            for config in configs:
+                lanes = cast("int", config.config["cute_topk_lanes_per_row"])
+                fitted = min(count for count in lane_choices if count >= lanes)
+                rows = cast("int", config.config["cute_topk_rows_per_block"])
+                config.config.update(
+                    cute_topk_lanes_per_row=fitted,
+                    cute_topk_rows_per_block=max(1, rows * lanes // fitted),
+                )
+            return configs
+
         seeds = []
         small_row_seed = None
         per_warp_lane = (plan.n + 31) // 32
@@ -15314,7 +15360,15 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                     seeds.append(config)
             if small_row_seed is not None:
                 seeds.append(small_row_seed)
-            return dedupe_configs(seeds)
+            if plan.selection_dtype in INTEGER_SELECTION_DTYPES:
+                for config in seeds:
+                    # One form of the choices that a rank decides.
+                    config.config.update(
+                        (key, values[0])
+                        for key, values in env.config_spec.cute_topk_choices.items()
+                        if len(values) == 1
+                    )
+            return dedupe_configs(offered(seeds))
         # Replicated ordinal decoding can avoid irregular value gathers. Add
         # all encoder implementations at two bounded register-fragment sizes;
         # these remain unpromoted search hints with the ordinary merge default.
@@ -15472,7 +15526,7 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 seeds.append(config)
         if small_row_seed is not None:
             seeds.append(small_row_seed)
-        return dedupe_configs(seeds)
+        return dedupe_configs(offered(seeds))
 
     @classmethod
     def get_seed_config(

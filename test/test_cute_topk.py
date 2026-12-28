@@ -4646,7 +4646,8 @@ def test_topk_float_bit_seeds_retain_strided_encoder_fallback() -> None:
         (torch.bfloat16, 2, True),
         (torch.float32, 1, True),
         (torch.float64, 1, False),
-        (torch.int32, 1, False),
+        (torch.int32, 1, True),
+        (torch.int16, 1, False),
     ],
 )
 def test_topk_seeds_follow_root_capabilities(
@@ -4668,7 +4669,7 @@ def test_topk_seeds_follow_root_capabilities(
         seed for seed in seeds if seed["cute_topk_key_dtype"] == "float32_bits"
     ]
     assert bool(float_bit_seeds) == (dtype in (torch.float16, torch.bfloat16))
-    if dtype == torch.float32:
+    if dtype in (torch.float32, torch.int32):
         assert all(seed["cute_topk_key_dtype"] == "int64" for seed in seeds)
     if supported:
         for seed in seeds:

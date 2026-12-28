@@ -21,8 +21,12 @@ from ...device_ir import ReductionLoopGraphInfo
 from ...device_ir import RootGraphInfo
 from ..row_fragment import row_fragment_logical_extent
 from ..row_fragment import supports_row_fragment_node
+from .ordered_selection import FULL_PRECISION_DTYPES
+from .ordered_selection import INTEGER_SELECTION_DTYPES
+from .ordered_selection import integer_selection_fits
 from .ordered_selection import is_ordered_selection
 from .ordered_selection import selection_args
+from .ordered_selection import selection_values_only
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -256,7 +260,10 @@ def match_row_topk(
     if (
         source_tensor is None
         or source_tensor.ndim != 2
-        or source_tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or source_tensor.dtype
+        not in (torch.float16, torch.bfloat16, *FULL_PRECISION_DTYPES)
+        # (An int64 value leaves its key no bits for a column.)
+        or (source_tensor.dtype == torch.int64 and not selection_values_only(selection))
     ):
         return None
     n = _extent(source_tensor.size(1))
@@ -307,7 +314,7 @@ def match_row_topk(
             return 0, divisor - 1
         return None
 
-    anchor: torch.Tensor | None = None
+    anchors: list[tuple[Node, torch.Tensor]] = []
     for node in loads:
         if len(node.args) != 4 or node.args[2:] != (None, None) or node.kwargs:
             return None
@@ -334,9 +341,9 @@ def match_row_topk(
             if tensor.size(1) == n and tensor.dtype in (
                 torch.float16,
                 torch.bfloat16,
-                torch.float32,
+                *FULL_PRECISION_DTYPES,
             ):
-                anchor = tensor if anchor is None else anchor
+                anchors.append((node, tensor))
         elif tensor.ndim == 1:
             column_load = (
                 subscript == [slice(None)]
@@ -357,7 +364,20 @@ def match_row_topk(
                 return None
         else:
             return None
-    if anchor is None:
+    if not anchors:
+        return None
+    # The row selected itself, or the first row of numbers of the selection's kind.
+    anchor = min(
+        anchors,
+        key=lambda item: (
+            item[0] is not source,
+            item[1].is_floating_point() != source_tensor.is_floating_point(),
+        ),
+    )[1]
+    if (
+        anchor.dtype in INTEGER_SELECTION_DTYPES
+        or source_tensor.dtype in INTEGER_SELECTION_DTYPES
+    ) and not integer_selection_fits(n, k):
         return None
 
     for node in stores:
