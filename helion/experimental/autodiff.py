@@ -6181,14 +6181,15 @@ def _extract_forward_whole_inputs(
         if isinstance(host := load.args[0], Node)
     }
     for name, full in whole.items():
-        if not (full and along_tile[name]):
+        # Without a tiled index, as in a loop of hl.grid alone, no read lines
+        # up with a tile.
+        if not (full and along_tile[name] and extents):
             continue
         wide = [size for size in shapes[name] if _is_wide(size)]
         if (
             only_along_tile[name]
             and len(wide) == 1
             and isinstance(wide[0], int)
-            and extents
             and all(extent == wide[0] for extent in extents)
         ):
             whole[name] = False

@@ -143,6 +143,14 @@ def _count_against_inserted_sum(x: torch.Tensor, t: torch.Tensor) -> torch.Tenso
 
 
 @helion.kernel(autotune_effort="none")
+def _grid_rows_weighted(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i in hl.grid(x.size(0)):
+        out[i, :] = x[i, :] * mask[:]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -319,3 +327,15 @@ def test_whole_read_the_backward_cannot_replay_is_rejected(case: str) -> None:
     }[case]
     with pytest.raises(helion.exc.AutodiffNotSupported, match=error):
         _backward(kernel, torch.ones_like(args[0]), *args)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_grid_loop_whole_read_keeps_its_backward() -> None:
+    # An hl.grid loop indexes no tile, so mask[:] lines up with none.
+    torch.manual_seed(0)
+    x = torch.randn(16, 32)
+    mask = torch.randn(32)
+    grad_out = torch.randn(16, 32)
+    grad_x, grad_mask = _backward(_grid_rows_weighted, grad_out, x, mask)
+    torch.testing.assert_close(grad_x, grad_out * mask)
+    torch.testing.assert_close(grad_mask, (grad_out * x).sum(0))
