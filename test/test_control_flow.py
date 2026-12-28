@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
@@ -22,6 +24,20 @@ from helion._testing.constant_membership import filtered_collection_predicate
 from helion._testing.constant_membership import filtered_collection_reduction
 from helion.autotuner import BooleanFragment
 import helion.language as hl
+
+
+def _same(value: torch.Tensor) -> torch.Tensor:
+    return value
+
+
+def _add_one(value: torch.Tensor, really: bool = True) -> torch.Tensor:
+    if really:
+        value += 1
+    return value
+
+
+def _one_if_same(value: torch.Tensor, other: torch.Tensor) -> int:
+    return 1 if value is other else 2
 
 
 @onlyBackends(["triton", "pallas", "cute"])
@@ -910,25 +926,60 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
         # ``v, w = t, t`` binds both names to one value: the branch carries
         # each out in a variable of its own (``_collect_outputs``), or the
         # merges after the if share one name and the other branch's two
-        # values overwrite each other.
+        # values overwrite each other. ``t.clone()`` is a second value in the
+        # variable of ``t`` (``_results_apart``).
         @helion.kernel(static_shapes=False)
         def fn(x: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
             for tile in hl.tile(x.size(0)):
                 if flag[0] > 0:
                     t = x[tile] + 1
                     v, w = t, t
+                    y, z = t, t.clone()
                 else:
                     v = x[tile] + 2
                     w = x[tile] + 3
-                out[tile] = v + w
+                    y = x[tile] + 4
+                    z = x[tile] + 5
+                out[0, tile] = v + w
+                out[1, tile] = y + 10 * z
             return out
 
-        x = torch.randn(1000, device=DEVICE)
-        for flag, expected in ((1, 2 * (x + 1)), (0, 2 * x + 5)):
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag, rows in (
+            (1, [2 * x + 2, 11 * x + 11]),
+            (0, [2 * x + 5, 11 * x + 54]),
+        ):
             flags = torch.tensor([flag], device=DEVICE, dtype=torch.int32)
             _, result = code_and_output(fn, (x, flags))
-            torch.testing.assert_close(result, expected)
+            torch.testing.assert_close(result, torch.stack(rows))
+
+    def test_a_loop_unpacks_one_value_into_two_names(self):
+        # As in a branch: the merges behind the loop gave ``v`` and ``w`` one
+        # variable, and so what they hold ahead of it. A float is one object
+        # for both names.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, scale: float) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                w = x[tile] * 2
+                for _i in range(2):
+                    t = v + w
+                    v, w = t.clone(), t.clone()
+                out[0, tile] = v + 10 * w
+                low = scale * 2
+                high = scale + 3
+                for _i in range(2):
+                    both = low + high
+                    (low, high) = (both, both)
+                out[1, tile] = x[tile] * (low + 10 * high)
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x, 0.5))
+        expected = torch.stack([66 * x, 11 * 9 * x])
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
     def test_a_loop_hands_one_name_the_value_of_another(self):
         # Two names start from one value, and the loop gives one of them what
@@ -1018,6 +1069,521 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
         x = torch.arange(300, dtype=torch.float32, device=DEVICE)
         _, result = code_and_output(fn, (x,))
         torch.testing.assert_close(result, x + 3, rtol=0, atol=0)
+
+    def test_a_carried_value_starts_from_another_names_value(self):
+        # ``a.clone()`` generates no statement, and ``a.float()`` of an fp32
+        # ``a`` is ``a`` itself. The merge behind the loop, the ``while`` or the
+        # branch gave the carried value the variable of ``a``, and the store
+        # read the updated value for ``a``.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.shape):
+                a = x[tile_m, tile_n]
+                looped = a.clone()
+                joined = a.clone()
+                same = a.float()
+                (listed,) = (a,)
+                for _i in range(3):
+                    # The body reads both names of one value.
+                    looped = looped + 1
+                    same = same + a
+                if flag > 0:
+                    joined = joined + 4
+                    listed = listed * 2
+                # Two carried values swap, and both start from ``a``.
+                older, newer = a, a.clone()
+                for _i in range(3):
+                    older, newer = newer, older + newer
+                out[tile_m, tile_n] = (
+                    a + 10 * looped + joined - same + 7 * listed + 1000 * older
+                )
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE).view(5, 60)
+        for flag in (0, 1):
+            _, result = code_and_output(fn, (x, flag))
+            expected = x + 10 * (x + 3) + (x + 4 * flag) - 4 * x
+            expected += 7 * x * (1 + flag) + 3000 * x
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @xfailIfPallas(
+        "Pallas lowers only statically counted while loops (StaticLoopUnroller)"
+    )
+    def test_a_value_that_a_while_loop_carries_starts_from_another_names_value(self):
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, scale: float, mode: hl.constexpr) -> torch.Tensor:
+            out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile]
+                cloned = a.clone()
+                # ``torch.zeros`` as the counter would unroll the loops.
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    cloned = cloned + a
+                    step = step + 1
+                out[0, tile] = a + 10 * cloned
+                # The copies are made in the body, which a second pass reads.
+                total = a * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    inner = a.float()
+                    for _i in range(2):
+                        inner = inner + 1
+                    total = total + inner + 10 * a
+                    step = step + 1
+                out[1, tile] = total
+                # The body ends with one value under two names.
+                older, newer = x[tile], x[tile] * 2
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    value = older + newer
+                    older, newer = value.clone(), value.clone()
+                    step = step + 1
+                out[2, tile] = older + 10 * newer
+                # Two names of one tensor, and of one float.
+                first = scale * 2
+                (same,) = (a,)
+                (factor,) = (first,)
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 3:
+                    same = same + 1
+                    factor = factor + 1
+                    step = step + 1
+                out[3, tile] = a + 100 * same
+                out[4, tile] = a * (first + 100 * factor)
+                # Two names of one tensor that the loop only writes, or reads by
+                # one of them.
+                (left,) = (a,)
+                (right,) = (a,)
+                (other,) = (a,)
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 2:
+                    if mode > 1:
+                        a = x[tile] * 2
+                    right = right + 1
+                    left = x[tile] * 2
+                    other = x[tile] * 3
+                    step = step + 1
+                out[5, tile] = left + 10 * other + 100 * right + 1000 * a
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        code, result = code_and_output(fn, (x, 1.5, 0))
+        if not in_ref_eager_mode():
+            self.assertEqual(len(re.findall(r"^ +while ", code, re.MULTILINE)), 5)
+        rows = [31 * x, 33 * x + 6, 66 * x, 101 * x + 300, 603 * x, 1132 * x + 200]
+        torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_later_pass_of_an_unrolled_loop_reads_the_value(self):
+        # Behind the inner loop only the next pass reads ``a``. An unrolled loop
+        # copies nothing into a pass, unlike a loop on the device.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile]
+                b = a.float()
+                for i in hl.static_range(2):
+                    out[i, tile] = a
+                    for _j in range(3):
+                        b = b + 1
+                a = b
+                out[2, tile] = a
+                # Both passes hold the same statements.
+                for i in (3, 4):
+                    c = x[tile] * 2
+                    (d,) = (c,)
+                    for _j in range(3):
+                        d = d + 1
+                    out[i, tile] = d
+                out[5, tile] = c
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        rows = [x, x, x + 6, 2 * x + 3, 2 * x + 3, 2 * x]
+        torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_later_pass_reads_the_value_out_of_a_sequence(self):
+        # No name of the inner loop holds what a later pass of the outer one
+        # reads: the sequence does, or only the loop over a comprehension.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile]
+                b = a.float()
+                pair, total = (a, a), a * 0
+                for item in pair:
+                    total = total + item
+                    for _j in range(3):
+                        b = b + 1
+                out[0, tile] = 100 * total + b
+                b, total = x[tile] * 2, a * 0
+                for item in [value.float() for value in (a, b)]:
+                    total = total + item
+                    for _j in range(3):
+                        b = b + 1
+                out[1, tile] = 100 * total + b
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        rows = [201 * x + 6, 302 * x + 6]
+        torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_function_of_the_kernel_changes_its_argument(self):
+        # The caller and the function hold one value under two names.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            def steps(value: torch.Tensor) -> torch.Tensor:
+                for _i in range(3):
+                    value = value + 1
+                return value
+
+            def taken(value: torch.Tensor) -> torch.Tensor:
+                (kept,) = (value,)
+                if flag > 0:
+                    value = value + 1
+                return kept * 10 + value
+
+            def held() -> torch.Tensor:
+                return a * 100
+
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile]
+                out[0, tile] = steps(a) + a * 100
+                out[1, tile] = taken(a) + a * 100
+                # Only the function reads ``a`` behind the loop.
+                b = a.float()
+                for _i in range(3):
+                    b = b + 1
+                out[2, tile] = b + held()
+                a = b
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag in (0, 1):
+            _, result = code_and_output(fn, (x, flag))
+            rows = [101 * x + 3, 111 * x + flag, 101 * x + 3]
+            torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_branch_reads_a_value_out_of_a_tuple(self):
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile]
+                pair = (a * 3, a)
+                if flag > 0:
+                    a = a + pair[1]
+                    b = pair[0] + 1
+                else:
+                    b = a + pair[0]
+                out[0, tile] = a
+                out[1, tile] = b
+                out[2, tile] = pair[1]
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag, rows in ((1, [2 * x, 3 * x + 1, x]), (0, [x, 4 * x, x])):
+            _, result = code_and_output(fn, (x, flag))
+            torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_carried_value_starts_from_a_value_in_a_tuple_or_from_a_float(self):
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, scale: float, flag: int) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                value = x[tile]
+                pair, items = (value, value + 1), [value + 2, value]
+                for _i in range(3):
+                    value = value + 1
+                out[0, tile] = pair[0] + 100 * items[1] + 10000 * value
+                first = scale * 2
+                (factor,) = (first,)
+                for _i in range(3):
+                    factor = factor + 1
+                out[1, tile] = x[tile] * (first + 100 * factor)
+                (factor,) = (first,)
+                if flag > 0:
+                    factor = factor + 1
+                out[2, tile] = x[tile] * (first + 100 * factor)
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag in (0, 1):
+            _, result = code_and_output(fn, (x, 1.5, flag))
+            rows = [101 * x + 10000 * (x + 3), 603 * x, (303 + 100 * flag) * x]
+            torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    def test_a_saved_value_outlives_the_loop_that_updates_it(self):
+        # The copy is the name that stays: ``saved`` had the variable of ``acc``,
+        # and the second loop overwrote both.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+            for tile_m in hl.tile(x.size(0)):
+                acc = hl.zeros([tile_m], dtype=x.dtype)
+                for _i in range(2):
+                    acc = acc + x[tile_m, 0]
+                saved = acc.clone()
+                for _i in range(3):
+                    acc = acc + x[tile_m, 1]
+                out[tile_m] = saved * 100 + acc
+            return out
+
+        x = torch.arange(20, dtype=torch.float32, device=DEVICE).view(10, 2)
+        _, result = code_and_output(fn, (x,))
+        saved = 2 * x[:, 0]
+        torch.testing.assert_close(result, saved * 100 + saved + 3 * x[:, 1])
+
+    @onlyBackends(["triton", "cute"])
+    def test_a_rolled_reduction_reads_a_row_from_ahead_of_the_loop(self):
+        # The source loads ``x[row, :]`` ahead of the statement that changes
+        # ``row``. A rolled sum loads it in its own loop, behind that statement,
+        # where it read the new ``row``.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor, rows: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty([2, rows.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(rows.size(0)):
+                row = rows[tile]
+                values = x[row, :]
+                for _i in range(3):
+                    row = (row + 1) % 4
+                out[0, tile] = (values + row[:, None]).sum(-1)
+                row = rows[tile]
+                values = x[row, :]
+                if flag > 0:
+                    row = row + 1
+                out[1, tile] = (values * row[:, None]).sum(-1)
+            return out
+
+        x = torch.arange(4 * 256, dtype=torch.float32, device=DEVICE).view(4, 256)
+        rows = torch.tensor([2, 0, 3, 1, 1], device=DEVICE)
+        for flag in (0, 1):
+            _, result = code_and_output(
+                fn, (x, rows, flag), block_sizes=[1], reduction_loops=[64]
+            )
+            sums = x[rows].sum(-1)
+            looped = sums + 256 * ((rows + 3) % 4)
+            expected = torch.stack([looped, sums * (rows + flag)])
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @onlyBackends(["triton", "cute"])
+    def test_a_rolled_reduction_leaves_the_index_of_a_tile_alone(self):
+        # The loop changes the variable of the tile's index, which the store of
+        # ``out[tile]`` and the rolled load both read (KNOWN_GAPS.md,
+        # tile-index-written-by-a-loop-or-branch): each row is right, stored
+        # from the other end. A copy for the load alone would mix two rows.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([8], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(8):
+                row = tile.index.clone()
+                values = x[row, :]
+                for _i in range(3):
+                    row = 7 - row
+                out[tile] = (values + (row * (7 - row))[:, None]).sum(-1)
+            return out
+
+        x = torch.arange(8 * 256, dtype=torch.float32, device=DEVICE).view(8, 256)
+        _, result = code_and_output(fn, (x,), block_sizes=[8], reduction_loops=[64])
+        rows = torch.arange(8, device=DEVICE)
+        expected = x.sum(-1) + 256 * rows * (7 - rows)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @skipIfRefEager("the generated code")
+    def test_an_update_in_place_leaves_shared_variables_alone(self):
+        # In eager mode ``b`` shares the storage of ``a``, which sees ``b += 1``,
+        # so the two keep one variable. The kernel without the update copies the
+        # value; ``step += one`` of a number is no update, nor is a call with
+        # ``inplace=False`` or of a function outside the kernel that updates
+        # nothing.
+        def rebound(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                a = torch.nn.functional.relu(_same(x[tile]), inplace=False)
+                b = a.detach()
+                step, one = 0, 1
+                for _i in range(3):
+                    b = b + 1
+                step += one
+                out[tile] = a * 100 + b + step
+            return out
+
+        def in_place(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0.0
+                b: torch.Tensor = a.detach()
+                for _i in range(3):
+                    b += 1
+                out[tile] = a
+            return out
+
+        def in_a_function(x: torch.Tensor) -> torch.Tensor:
+            # Only the last pass of the unrolled loop updates ``b``.
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0.0
+                b = a.detach()
+                really = (False, False, True)
+                for i in hl.static_range(3):
+                    for _i in range(3):
+                        b = _add_one(b, really[i])
+                out[tile] = a
+            return out
+
+        def in_a_while_loop(x: torch.Tensor) -> torch.Tensor:
+            # The first pass reads the update of ``b`` through ``a``.
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0.0
+                (b,) = (a,)
+                total = a * 0
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 1:
+                    b.add_(1.0)
+                    total = total + a
+                    step = step + 1
+                out[tile] = total
+            return out
+
+        def seen_by_a_function(x: torch.Tensor) -> torch.Tensor:
+            # So is the question of a function outside the kernel.
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile] + 0.0
+                (b,) = (a,)
+                step = hl.full([], 0, dtype=torch.int32)
+                while step < 1:
+                    b = b + _one_if_same(a, b)
+                    step = step + 1
+                out[tile] = b + a * 0
+            return out
+
+        x = torch.arange(64, dtype=torch.float32, device=DEVICE)
+        for fn, copies, expected in (
+            (rebound, 1, x * 101 + 4),
+            (in_place, 0, x + 3),
+            (in_a_function, 0, x + 3),
+            (in_a_while_loop, 0, x + 1),
+            (seen_by_a_function, 0, x + 1),
+        ):
+            code, out = code_and_output(helion.kernel(fn, static_shapes=True), (x,))
+            self.assertEqual(len(re.findall(r"\bb = \w+\n", code)), copies)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @skipIfRefEager("reads the config's option")
+    def test_an_update_in_place_reaches_a_rolled_reduction(self):
+        # ``values`` is a view of ``a``. The rolled sum reads it in its loop.
+        @helion.kernel(static_shapes=True)
+        def fn(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                a = x[tile][:, None] + 0.0
+                matrix = y[tile, :]
+                values = a.expand_as(matrix)
+                for _i in range(3):
+                    a += 1
+                out[tile] = (values + matrix + a).sum(-1)
+            return out
+
+        x = torch.arange(8, dtype=torch.float32, device=DEVICE)
+        y = torch.zeros(8, 256, device=DEVICE)
+        _, result = code_and_output(fn, (x, y), block_sizes=[8], reduction_loops=[64])
+        torch.testing.assert_close(result, 512 * (x + 3), rtol=0, atol=0)
+
+    def test_an_update_in_place_reaches_both_results_of_a_loop(self):
+        # ``v`` and ``w`` are one tensor out of the loop and the branch, and keep
+        # one variable, also if that tensor is a clone (``both``). The copy that
+        # ``clone`` makes of a tensor has its own.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v, w, copy = x[tile] * 2, x[tile] * 3, x[tile] * 4
+                for _i in range(2):
+                    value = x[tile] + 1
+                    v, w, copy = value, value.detach(), value.clone()
+                for _i in range(3):
+                    v += 1
+                out[0, tile] = v + 100 * w + 10000 * copy
+                if flag > 0:
+                    value = x[tile] + 5
+                    v, w, copy = value, value.detach(), value.clone()
+                for _i in range(3):
+                    v += 1
+                out[1, tile] = v + 100 * w + 10000 * copy
+            return out
+
+        @helion.kernel(static_shapes=False)
+        def both(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                v, w = x[tile] * 2, x[tile] * 3
+                for _i in range(2):
+                    v = (x[tile] + 1).clone()
+                    w = v.detach()
+                    if flag > 0:
+                        w = w.detach()
+                for _i in range(3):
+                    v += 1
+                out[tile] = v + 100 * w
+            return out
+
+        # ``saved`` has a variable of its own, so the clone gets one as well.
+        @helion.kernel(static_shapes=False)
+        def saved_clone(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                v, w, saved = x[tile], x[tile] * 2, x[tile] * 3
+                other = x[tile] + 0.0
+                other += 1
+                for _i in range(2):
+                    total = v + w + saved
+                    v, w = total, total.clone()
+                    saved = w
+                out[tile] = v + w + saved + other
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(saved_clone, (x,))
+        torch.testing.assert_close(result, 55 * x + 1, rtol=0, atol=0)
+        _, result = code_and_output(fn, (x, 1))
+        rows = [101 * (x + 4) + 10000 * (x + 1), 101 * (x + 8) + 10000 * (x + 5)]
+        torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+        for flag in (0, 1):
+            _, result = code_and_output(both, (x, flag))
+            torch.testing.assert_close(result, 101 * (x + 4), rtol=0, atol=0)
+
+    @onlyBackends(["triton"])
+    def test_an_update_in_place_reaches_both_results_of_a_branch_in_a_loop(self):
+        # CuTe gives ``w`` a variable of its own in each arm.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                v, w = x[tile] * 2, x[tile] * 3
+                for _i in range(2):
+                    if flag > 0:
+                        value = x[tile] + 1
+                        v, w = value, value.detach()
+                    else:
+                        other = x[tile] + 2
+                        v, w = other, other.detach()
+                for _i in range(3):
+                    v += 1
+                out[tile] = v + 100 * w
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag, expected in ((1, 101 * (x + 4)), (0, 101 * (x + 5))):
+            _, result = code_and_output(fn, (x, flag))
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

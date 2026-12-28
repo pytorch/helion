@@ -313,9 +313,10 @@ class Liveness:
                 start = start - target_names(loop.target)
             else:
                 start = start | self.reads(loop, live)
-            if start <= next_pass:
+            found = self.passed_on(loop, start)
+            if found <= next_pass:
                 break
-            next_pass |= start
+            next_pass |= found
         if isinstance(loop, ast.For):
             start = start | self.reads(loop, live)
         return start if self.runs(loop) else start | live
@@ -329,6 +330,10 @@ class Liveness:
         elif isinstance(statement, (ast.If, ast.While)):
             node = statement.test
         return {*ReadWrites.from_ast(node).reads}
+
+    def passed_on(self, loop: ast.For | ast.While, names: set[str]) -> set[str]:
+        """Those of ``names`` whose value a pass takes from the one before."""
+        return names
 
     def runs(self, loop: ast.For | ast.While) -> bool:
         """Whether ``loop`` has at least one pass."""
