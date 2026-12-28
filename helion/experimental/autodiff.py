@@ -3498,22 +3498,21 @@ class FXToHelionConverter:
 
         A 1-D input the forward reads whole does not span the iteration
         shape, so it gives way to a 1-D input read per tile; only the 1-D
-        loops load such an input whole. An input without a tiled load, such
-        as ``y[0]``, does not span it either. Preserve input order when
+        loops load such an input whole. A 1-D input without a tiled load,
+        such as ``y[0]``, does not span it either. Preserve input order when
         shapes tie or neither covers the other. A matmul's iteration tensor
         is still the left operand.
         """
         names = [
             name
             for name in self.grad_input_order
-            if name not in self.forward_whole_inputs
-            or len(self.tensor_shapes[name]) != 1
+            if len(self.tensor_shapes[name]) != 1
+            or (
+                name not in self.forward_whole_inputs
+                and name not in self.forward_untiled_inputs
+            )
         ]
-        if not any(
-            len(self.tensor_shapes[name]) == 1
-            and name not in self.forward_untiled_inputs
-            for name in names
-        ):
+        if not any(len(self.tensor_shapes[name]) == 1 for name in names):
             names = self.grad_input_order
         best = max(names, key=lambda name: len(self.tensor_shapes[name]))
         if self._has_root_matmul:

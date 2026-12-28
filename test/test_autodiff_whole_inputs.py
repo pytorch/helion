@@ -197,6 +197,27 @@ def _grid_one_doubled(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _count_and_indexed_bias(
+    x: torch.Tensor, t: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        v = t[None, :]
+        b = bias[0].sum()
+        out[tile] = (v < x[tile].unsqueeze(1)).sum(1) + x[tile] + b
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _indexed_bias(x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        b = bias[0].sum()
+        out[tile] = x[tile] + b
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -307,6 +328,21 @@ def test_reload_of_a_stored_value_is_not_a_whole_input() -> None:
     grad_out = torch.randn(64)
     (grad_x,) = _backward(_reload_doubled, grad_out, x)
     torch.testing.assert_close(grad_x, 2 * grad_out)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_input_loaded_first_by_literal_index_does_not_set_the_loop() -> None:
+    # bias[0] is loaded before x[tile], first among the 1-D inputs once t,
+    # which the forward reads whole, gives way; the loop still spans x.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    bias = torch.randint(0, 5, (5,))
+    grad_out = torch.randn(64)
+    for kernel, args in (
+        (_count_and_indexed_bias, (x, torch.randn(64), bias)),
+        (_indexed_bias, (x, bias)),
+    ):
+        torch.testing.assert_close(_backward(kernel, grad_out, *args)[0], grad_out)
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
