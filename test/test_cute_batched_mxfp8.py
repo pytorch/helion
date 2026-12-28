@@ -2767,6 +2767,7 @@ def test_per_tile_loads_without_output_multipliers_need_a_warp_route() -> None:
 @pytest.mark.slow
 def test_warp_route_loads_can_precede_the_accumulator_wait(tmp_path: Path) -> None:
     route = (("cute_scaled_warp_route", True),)
+    counts = set()
     for early in (False, True):
         options = (*route, ("cute_scaled_reuse_row_scale", "tile")) if early else route
         directory = tmp_path / ("early" if early else "late")
@@ -2774,18 +2775,22 @@ def test_warp_route_loads_can_precede_the_accumulator_wait(tmp_path: Path) -> No
         ptx = _entry_ir(_plan("placed", options), "placed", (), ptx=directory)
         # The epilogue's persistent tile loop ends its setup at the first
         # TMEM read. Ignore the producer and MMA warps' loads and barriers.
+        # (CuTe DSL 4.9.0 leaves the pragma off this loop. The text then starts
+        # at an earlier one, with three waits of other warps.)
         prefix = ptx[: ptx.index("tcgen05.ld.sync.aligned")]
         epilogue = prefix[prefix.rindex('.pragma "nounroll";') :]
         route_load, owner_load = [
             m.start() for m in re.finditer(r"\bld\.global\.(?:b|s|u)32\s", epilogue)
         ]
-        (wait,) = [
+        *others, wait = [
             m.start() for m in re.finditer(r"mbarrier\.try_wait\.parity", epilogue)
         ]
+        counts.add(len(others))
         if early:
             assert route_load < owner_load < wait
         else:
             assert wait < route_load < owner_load
+    assert counts in ({0}, {3})
 
 
 def test_search_starts_of_placed_rows() -> None:
