@@ -232,7 +232,7 @@ class CuteStridedLaunchBoundHeuristic(AutotunerHeuristic):
         )
         packet_bytes = packet * source.dtype.itemsize
         if (
-            cast("int", config["cute_lane_unroll"]) < cls.UNROLL
+            cast("int", config.get("cute_lane_unroll", 1)) < cls.UNROLL
             or packet_bytes < cls.PACKET_BYTES
         ):
             return None

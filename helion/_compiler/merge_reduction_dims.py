@@ -8,8 +8,9 @@ requires static_shapes so a later input cannot change the view's strides.
 input to read ``x.flatten(1, 2)`` instead of ``x`` and replaces the chain
 with a single reduction. Chains it cannot rewrite stay chains of single-dim
 reductions, except on a backend whose ``requires_merged_reduction_dims`` is
-set (CuTe). Such a backend must either select a required complete-coordinate
-owner for that chain or refuse it with ``BackendUnsupported``.
+set (CuTe). Such a backend must either lower the chain itself
+(``Backend.defer_unmerged_reduction_chain``) or refuse it with
+``BackendUnsupported``.
 """
 
 from __future__ import annotations

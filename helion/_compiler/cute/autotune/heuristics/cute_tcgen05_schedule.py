@@ -50,6 +50,7 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
         facts.register_swapped_dense_gemm_facts(state, gemm, device_ir.graphs)
         surface.widen_swapped_m_pair_n_search(state)
         surface.widen_swapped_n_pair_m_search(state)
+        surface.restore_broadcast_edge_pair(state)
         surface.widen_paired_pipeline_k_search(state, env)
         one_cta = prove_one_cta_pipeline_facts(env, gemm)
         if state.one_cta_pipeline_facts is not None:

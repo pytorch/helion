@@ -341,7 +341,13 @@ def test_sampled_splits_render() -> None:
         for config in samples:
             if config.get("tcgen05_split_k", 1) > 1:
                 code = bound.to_code(helion.Config(**config))
-                assert "tcgen05_sk_slab" in code
+                # A cluster exchanges partials directly between CTAs.
+                # Only a grid split writes them to a global workspace.
+                if tcgen05_cluster_split_k(dict(config)) > 1:
+                    assert "tcgen05_split_k_idx" in code
+                    assert "_helion_skc.peer_smem_address(" in code
+                else:
+                    assert "tcgen05_sk_slab" in code
                 rendered += 1
                 if rendered == 4:
                     break

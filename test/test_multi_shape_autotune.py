@@ -49,6 +49,7 @@ from helion.autotuner.llm_seeded_lfbo import LLMSeededSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
+from helion.autotuner.search_surface import BackendSearchSurface
 import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.kernel import BoundKernel
@@ -221,6 +222,8 @@ def _cache_kernel_source(value: object) -> object:
 
 
 class _RuntimeConfigSpec:
+    search_surface = BackendSearchSurface()
+
     def structural_fingerprint(
         self, *, advanced_controls_files: list[str] | None
     ) -> tuple[tuple[str, int]]:

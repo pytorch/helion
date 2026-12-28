@@ -5903,12 +5903,19 @@ class Kernel(Generic[_R]):
         def effective_fingerprint(
             bound_kernel: BoundKernel[_R],
         ) -> tuple[tuple[str | int, ...], ...]:
+            # Only the anchor samples flat coordinates. Each child receives
+            # a named Config and normalizes it against its own binding.
+            spec = bound_kernel.config_spec
+            ignored = (
+                scalar_overridden_config_keys
+                | spec.search_surface.multi_shape_optional_fields(spec)
+            )
             return tuple(
                 field
-                for field in bound_kernel.config_spec.structural_fingerprint(
+                for field in spec.structural_fingerprint(
                     advanced_controls_files=advanced_controls_files
                 )
-                if field[0] not in scalar_overridden_config_keys
+                if field[0] not in ignored
             )
 
         anchor_fingerprint = effective_fingerprint(anchor)

@@ -2670,11 +2670,13 @@ def test_strided_reduction_heuristic_seeds_every_kernel_of_a_batchnorm_chain(
     found from these seeds ran the chain in 25.3 us, against 32.3 us for
     those found without them (B200).  The two kernels over bf16 rows (1408
     channels, on line boundaries) each add one line-per-warp twin, and the
-    49-row spatial mean a second one with a single reduction thread."""
+    49-row spatial mean a second one with a single reduction thread.  The
+    partials read their rows twice, for the mean and for the squares, and add
+    two tiles that registers hold."""
     partials = torch.empty(49, 1408, dtype=torch.float32)
     channels = torch.empty(1408, dtype=torch.float32)
     for kernel, args, count in (
-        (_bn_welford_partials, (torch.empty(49, 128, 1408, dtype=torch.bfloat16),), 5),
+        (_bn_welford_partials, (torch.empty(49, 128, 1408, dtype=torch.bfloat16),), 7),
         (_bn_welford_combine, (partials, partials, partials), 4),
         (
             _bn_relu_spatial_mean,
@@ -2688,6 +2690,63 @@ def test_strided_reduction_heuristic_seeds_every_kernel_of_a_batchnorm_chain(
         fields = spec._flat_fields()
         assert set(fields["cute_vloop_sink"].search_choices) == {False, True}
         assert set(fields["cute_lane_unroll"].search_choices) == {1, 2, 4, 8, 16}
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "tiles"),
+    [
+        # Rows of 1344 16-bit columns start on L2 lines of 64: a line, or half.
+        ((32, 256, 1344), torch.float16, [(32, [1, 16, 8]), (64, [1, 32, 8])]),
+        # Rows of 928 do not, and a tile of 64 columns would touch two lines.
+        ((64, 256, 928), torch.bfloat16, [(32, [1, 16, 8])]),
+        # A line has 32 fp32 columns.
+        ((32, 256, 1344), torch.float32, [(32, [1, 16, 8])]),
+        # Every thread keeps 32 rows of its two columns.
+        ((64, 128, 928), torch.bfloat16, [(32, [1, 16, 4])]),
+        # One wave holds this grid. CuteStridedLaunchBoundHeuristic reads
+        # the lane unroll of every seed, which these normalize away.
+        ((16, 64, 32), torch.float16, [(32, [1, 16, 2])]),
+        # The register tile takes no partial tile of rows.
+        ((32, 200, 928), torch.bfloat16, []),
+        # Fewer columns than a tile has.
+        ((64, 128, 8), torch.bfloat16, []),
+    ],
+)
+def test_two_passes_over_strided_rows_seed_tiles_in_registers(
+    cpu_only: None,
+    shape: tuple[int, int, int],
+    dtype: torch.dtype,
+    tiles: list[tuple[int, list[int]]],
+) -> None:
+    """The squares of a variance wait for the mean. A rolled seed loads the
+    rows again for them, and these seeds keep the rows in registers."""
+    bound = cpu_bind(_bn_welford_partials, (torch.empty(shape, dtype=dtype),))
+    spec = bound.config_spec
+    rolled, held = [], []
+    for seed in spec.compiler_seed_configs:
+        if seed.config.get("cute_vloop_sink"):
+            (held if seed.reduction_loops == [None] else rolled).append(seed)
+    assert rolled
+    assert [(s.block_sizes, s.num_threads) for s in held] == [
+        ([1, columns], threads) for columns, threads in tiles
+    ]
+    # Launched late, the half line beats the whole one, which wins launched early.
+    assert all(s.config["cute_pdl"] and s.config["cute_pdl_spread"] for s in held)
+
+    def loads(seed: helion.Config) -> int:
+        code = bound.to_code(spec.normalized_config(seed))
+        return len(re.findall(r"= (?:cute\.arch\.load|_cute_load_v\w+)\(", code))
+
+    assert all(loads(seed) == 1 for seed in held)
+    unroll = rolled[0].config["cute_lane_unroll"]
+    assert loads(rolled[0]) == 2 * unroll
+
+
+def test_one_pass_over_strided_rows_seeds_no_tile_in_registers(cpu_only: None) -> None:
+    x = torch.empty(32, 256, 1344, dtype=torch.bfloat16)
+    seeds = cpu_bind(_spatial_mean, (x,)).config_spec.compiler_seed_configs
+    assert seeds
+    assert all(seed.reduction_loops != [None] for seed in seeds)
 
 
 @pytest.mark.parametrize(

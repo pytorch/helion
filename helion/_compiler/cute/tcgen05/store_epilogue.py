@@ -6509,11 +6509,12 @@ def _codegen_cute_store_tcgen05_tile(
             else ""
         ) + "cutlass.Int32(_tcgen05_local)"
     elif tcgen05_value.role_local_tile_counter:
-        if tcgen05_subtile_count > 1:
-            # The role-local tile counter advances once per WORK tile; fold
-            # the paired-subtile index in so the C-ring parity stays
-            # continuous across the two drained subtiles regardless of
-            # subtile_count parity.
+        # An all-TMA store counts work tiles, so include the paired subtile.
+        # A hybrid store increments the counter inside the _tcgen05_msub
+        # loop on each TMA path and skips the SIMT path. Counting msub again
+        # starts the second half at 3 * subtiles instead of 1 * subtiles,
+        # reusing a C stage before producer_acquire has drained its store.
+        if tcgen05_subtile_count > 1 and not tcgen05_value.tma_store_full_tiles_only:
             tma_c_buffer_expr = (
                 f"{tcgen05_value.role_local_tile_counter} * "
                 f"cutlass.Int32({tcgen05_subtile_count}) * "
@@ -6640,7 +6641,6 @@ def _codegen_cute_store_tcgen05_tile(
         if (
             not tcgen05_value.split_k_cluster_one_cta
             or not (direct_full_tile_store or simt_edge_only)
-            or simt_early_aux
             or fragment_epilogue is not None
             or staged_store
             or row_riders is not None
@@ -6654,8 +6654,7 @@ def _codegen_cute_store_tcgen05_tile(
             raise exc.InvalidConfig(
                 f"tcgen05_split_k={tcgen05_value.split_k_cluster_splits} on a "
                 "one-CTA K-split cluster thread-owned direct store needs a "
-                "plain single-output epilogue over the accumulator "
-                "alone with four epilogue warps"
+                "single-output pointwise epilogue with four epilogue warps"
             )
         epi_tile_m, epi_tile_n = tcgen05_grouped_worklist_epilogue_shape(
             bm=tcgen05_value.bm,
@@ -6709,6 +6708,7 @@ def _codegen_cute_store_tcgen05_tile(
             ),
             acc_rhs=simt_acc_vec_rhs,
             acc_prelude=simt_late_prelude,
+            aux_prelude=simt_early_aux,
             subtile_count=(tcgen05_value.bm // epi_tile_m)
             * (tcgen05_value.bn // epi_tile_n),
             device_subtile_count=subtile_count,
@@ -8062,6 +8062,14 @@ def _codegen_cute_store_tcgen05_tile(
                 "            else:\n"
                 f"    {tma_copy_line}"
             )
+        elif matmul_plan is not None and matmul_plan.padded_n_tiles is not None:
+            # A multicast peer past N still drains every accumulator and
+            # commits an empty store group to keep the C ring in step.
+            # Test the tile after L2 grouping, which permutes whole clusters.
+            tma_copy_line = (
+                f"            if ({n_index}) < cutlass.Int32({n_size}):\n"
+                f"    {tma_copy_line}"
+            )
         # Deliberately departs from CUTLASS's fence-before-barrier sequence: on
         # SM10x, ``ptxas`` lowers ``fence.proxy.async.shared::cta`` after
         # ``stmatrix`` to ``MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S``, so fencing
@@ -8343,7 +8351,9 @@ def _codegen_cute_store_tcgen05_tile(
             f"{tma_store_module_tail_helper_call()}"
         )
 
-    def _plain_round_store(*, allow_n_pair: bool = False) -> bool:
+    def _plain_round_store(
+        *, allow_n_pair: bool = False, allow_aux: bool = False
+    ) -> bool:
         """Whether the store is the plain single-output, role-local TMA store
         with a tile counter and no diagnostic placement (its TMA store clips
         a partial last tile), the one store the rounds renderer and the
@@ -8361,7 +8371,7 @@ def _codegen_cute_store_tcgen05_tile(
             or has_store_warp
             or paired_row_protocol is not None
             or fanout_plan is not None
-            or bool(aux_steps_in_chain)
+            or (aux_steps_in_chain and not allow_aux)
             or tcgen05_m_subtile_count > 1
             or (tcgen05_n_subtile_count > 1 and not allow_n_pair)
             or grouped_dynamic_d_tensormap_edge_only
@@ -8485,11 +8495,6 @@ def _codegen_cute_store_tcgen05_tile(
         ``tcgen05_cluster_split_k``): the pairs' partial exchange, then each
         pair's half of the subtiles
         (``split_k_exchange.render_split_k_cluster_exchange``)."""
-        # The partials are summed in registers ahead of the epilogue's math,
-        # so any chain over the accumulator alone applies after the sum
-        # (``out = torch.relu(acc).to(torch.bfloat16)``: its prelude runs on
-        # the summed fragment); an auxiliary tensor's per-subtile loads have
-        # no place in the exchange.
         early_aux_prelude, chain_prelude, acc_rhs = _splice_acc_vec(
             trs_racc,
             "",
@@ -8497,18 +8502,17 @@ def _codegen_cute_store_tcgen05_tile(
             coord_layout="trs",
         )
         if (
-            not _plain_round_store()
-            or early_aux_prelude
+            not _plain_round_store(allow_aux=tcgen05_value.split_k_cluster_one_cta)
             or fragment_epilogue is not None
             or tcgen05_epi_round_subtiles > 1
             or tcgen05_value.last_tile_next_work
         ):
             raise exc.InvalidConfig(
                 f"tcgen05_split_k={tcgen05_value.split_k_cluster_splits} on a "
-                "K-split cluster needs the plain "
-                "single-output role-local TMA-store epilogue over the accumulator "
-                "alone: no fan-out, auxiliary tensor, fragment epilogue, store warp, "
-                "epilogue rounds or diagnostic placement"
+                "K-split cluster needs a single-output role-local TMA store "
+                "with a pointwise epilogue: no fan-out, fragment epilogue, "
+                "store warp, epilogue rounds or diagnostic placement. "
+                "Auxiliary loads require a one-CTA tile"
             )
         # The plan's subtile: the explicit tile, the 128-row pair's per-CTA
         # (64, bn) rule or the 256-row pair's (``tcgen05_epi_tile``).
@@ -8543,6 +8547,7 @@ def _codegen_cute_store_tcgen05_tile(
             ),
             acc_rhs=acc_rhs,
             acc_prelude=chain_prelude,
+            aux_prelude=early_aux_prelude,
             subtile_count=(rows // epi_tile_m) * (tcgen05_value.bn // epi_tile_n),
             device_subtile_count=subtile_count,
             c_stage_count=tcgen05_c_stage_count,

@@ -1058,13 +1058,12 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             #         // _BLOCK_SIZE_1, (1) * 3), (1, 1, 1))
             assert len(dims) == 3
             dims[2] = f"({dims[2]}) * {split}"
-        # cluster_n>1 leaves the scheduler N dim equal to the logical N
-        # tile count; the cluster_shape ``(cluster_m, cluster_n, 1)``
-        # passed to ``PersistentTileSchedulerParams`` allocates one
-        # cluster per ``cluster_n`` consecutive N tiles. Each CTA in the
-        # cluster's N axis sees a distinct ``tile_idx[1]`` so the
-        # virtual_pid mapping uses the raw scheduler tile_idx[1] as the
-        # logical N coordinate.
+        # A partial N cluster still schedules both pairs. The rank-two
+        # grouped decode already rounds the N count up to whole clusters;
+        # only the scheduler takes the padded count (11 -> 12 at cluster_n=2).
+        plan = self._tcgen05_plan()
+        if plan is not None and plan.padded_n_tiles is not None:
+            dims[1] = str(plan.padded_n_tiles)
         return dims
 
     def _tcgen05_num_tiles_expr(
@@ -1651,12 +1650,21 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         else:
             m_coord, n_coord = grouped_pair_coords(virtual_pid, m_pid, n_pid)
 
-        m_extent = pid_numel_expr(m_pid)
-        n_extent = pid_numel_expr(n_pid)
-        return (
-            f"({m_coord}) < (({m_extent}) // ({m_pid.block_size_var})) and "
-            f"({n_coord}) < (({n_extent}) // ({n_pid.block_size_var}))"
-        )
+        m_full = f"(({pid_numel_expr(m_pid)}) // ({m_pid.block_size_var}))"
+        n_full = f"(({pid_numel_expr(n_pid)}) // ({n_pid.block_size_var}))"
+        # The decode width is 1 on an (N, M) grid with an odd M tile count.
+        # The scheduler still pairs the N tiles there.
+        width = self._tcgen05_cluster_n() // self._tcgen05_cluster_split_k()
+        if width > 1:
+            # The peers multicast A, so both must publish the same M tile
+            # in the same phase. At N=1000, BN=256, columns 2 and 3 would
+            # split at n < 3. Send both through the guarded fringe pass
+            # with n < (3 // 2 * 2) as the interior test.
+            if self._tcgen05_scheduler_axes()[1] == 0:
+                m_full = f"({m_full} // {width} * {width})"
+            else:
+                n_full = f"({n_full} // {width} * {width})"
+        return f"({m_coord}) < {m_full} and ({n_coord}) < {n_full}"
 
     def _require_tcgen05_plan(self) -> CuteTcgen05MatmulPlan:
         # ``Tcgen05PersistentProgramIDs`` is only instantiated when the kernel

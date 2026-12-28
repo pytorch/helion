@@ -14018,11 +14018,12 @@ class TestCuteBackend(TestCase):
         # and these operands sit under the staging floor: there the pairs would
         # be the shared scalar-copy kernel, whose host guard refuses every
         # launch (the double edge does not even compile), so the config keeps
-        # the generic lowering. The search offers the one-CTA tiles alone:
+        # the generic lowering. The search then offers the one-CTA tiles alone:
         # batched_pair_matrix needs both operands TMA-loadable, which the
-        # 600- and 200-byte rows are not, and over 300 x 256 matrices, whose
-        # pairs it admits, two matrices make too few pair tiles to fill a
-        # quarter of the SMs (enable_cute_tcgen05_search's quarter-wave gate).
+        # 600- and 200-byte rows are not. Over 300 x 256 matrices it offers the
+        # pairs, though 24 of them do not fill a quarter of the SMs: no one-CTA
+        # tile divides 300 rows (untuned on a GB300: 3.05 us on one-CTA tiles,
+        # 2.02 on pairs).
         # Outputs start as NaN: a tile left unwritten fails.
         support = get_cute_mma_support()
         if not support.tcgen05_f16bf16:
@@ -14049,7 +14050,8 @@ class TestCuteBackend(TestCase):
                 bound = cute_batched_baddbmm_into_tcgen05.bind((x, y, out))
                 self.assertTrue(bound.config_spec.tcgen05.search_enabled)
                 self.assertEqual(
-                    bound.config_spec.tcgen05.cluster_m_search_choices, (1,)
+                    bound.config_spec.tcgen05.cluster_m_search_choices,
+                    (1, 2) if pairs else (1,),
                 )
                 code = bound.to_code(config)
                 self.assertEqual("CtaGroup.TWO" in code, pairs, label)
@@ -14109,7 +14111,7 @@ class TestCuteBackend(TestCase):
             self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
 
         # One N tile: no whole N-tile pair for the cluster_n=2 A multicast.
-        # Every 2x2 family refuses an odd N tile count at the config layer,
+        # Batched grids refuse an odd N tile count at the config layer,
         # ahead of the render's batched refusal, with the reason, so the
         # search never spends a compile on the sample.
         args = (

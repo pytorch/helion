@@ -20,6 +20,9 @@ from .cute_population_contracts import _cpu_target
 import helion
 from helion._compiler import compile_environment
 from helion._compiler.cute import target_facts
+from helion._compiler.cute.autotune.heuristics import cute as cute_heuristics
+from helion._compiler.cute.tcgen05_config import seeds as tcgen05_seeds
+from helion._compiler.inductor_matmul import MatmulRates
 from helion._hardware import HardwareInfo
 import helion.language as hl
 
@@ -43,6 +46,17 @@ _GB300_PROPERTIES = SimpleNamespace(
     shared_memory_per_block=49152,
     shared_memory_per_block_optin=232448,
 )
+
+
+def _gb300_matmul_rates(dtype: torch.dtype, device: torch.device) -> MatmulRates:
+    """``matmul_rates`` from the datasheet of a GB300: 80 TFLOPS of fp32, 1250 of
+    TF32, 2500 of bf16 and fp16, and 8 TB/s."""
+    if dtype == torch.float32:
+        tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+        flops = 1250e12 if tf32 else 80e12
+    else:
+        flops = 2500e12
+    return MatmulRates(scalar=40e12, bandwidth=7.1e12, mma=flops / 2)
 
 
 @contextmanager
@@ -114,6 +128,12 @@ def gb300_target() -> Generator[None, None, None]:
         patch.object(target_facts, "per_cta_smem_budget_bytes", _REAL_BUDGET),
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.get_device_properties", return_value=_GB300_PROPERTIES),
+        # Inductor remembers the first rates that it reads of cuda:0, and
+        # _cuda_l2_bytes the first size. A test after this one would price its
+        # own GPU as a GB300, and the seeds in here would follow the GPU of a
+        # test before it.
+        patch.object(tcgen05_seeds, "matmul_rates", _gb300_matmul_rates),
+        patch.object(cute_heuristics, "_cuda_l2_bytes", lambda index: 135528448),
     ):
         device = torch.device("cuda:0")
         assert target_facts.per_cta_smem_capacity_bytes(device) == 232448
@@ -504,6 +524,23 @@ def bf16_mm_args(
     return a, b, torch.empty((m, n), dtype=torch.bfloat16, device=device)
 
 
+def clustered_edge_config(grouping: int) -> helion.Config:
+    """A static scheduler publishing full tiles before fringe tiles in 2x2 clusters."""
+    return helion.Config(
+        block_sizes=[256, 256, 128],
+        l2_groupings=[grouping],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cluster_n=2,
+        tcgen05_ab_stages=2,
+        tcgen05_acc_stages=1,
+        tcgen05_strategy="role_local_with_scheduler",
+        tcgen05_warp_spec_scheduler_warps=1,
+        tcgen05_warp_spec_c_input_warps=1,
+    )
+
+
 def clc_fringe_config(**changes: object) -> helion.Config:
     """The CLC 256x256 CTA pair (hardware multicast CLC delivering responses
     directly to both CTAs' local response slots), the CuTe default of a bf16
@@ -538,6 +575,20 @@ def aligned_n_bf16_config(**changes: object) -> helion.Config:
             "tcgen05_c_stages": 2,
         }
         | changes
+    )
+
+
+def paired_m_hybrid_store_config() -> helion.Config:
+    """Two 256-row TMA stores per work tile, SIMT stores on the N fringe."""
+    return aligned_n_bf16_config(
+        block_sizes=[512, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_tile_n=96,
+        l2_groupings=[32],
+        tcgen05_ab_stages=4,
+        tcgen05_c_stages=4,
+        tcgen05_aux_load_mode="simt",
+        tcgen05_aux_load_placement="pre_acc_wait",
     )
 
 

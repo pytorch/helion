@@ -1676,11 +1676,13 @@ class L2GroupingProgramIDs(ProgramIDs):
         ``BackendUnsupported`` on the tcgen05 cluster_n demotion paths,
         and a late non-tcgen05 fallback never registers a matmul plan,
         which the tcgen05 persistent layout asserts on before any launch.
-        The padding gate in cute_mma (N tile count divisible by
-        cluster_n) keeps the box decode a bijection over in-range tiles
-        of an (M, N) grid. The boxes of an (N, M) grid pair the M tiles:
-        ``Tcgen05PersistentProgramIDs.decode_cluster_n`` keeps them where
-        that count is known to be even, and groups single tiles otherwise.
+        The box decode is a bijection over the tiles of an (M, N) grid
+        with an even N count. cute_mma refuses an odd count or pads it
+        to the next even one (``padded_n_tiles``), and the CTA of the
+        padding tile stores nothing. The boxes of an (N, M) grid pair the
+        M tiles: ``Tcgen05PersistentProgramIDs.decode_cluster_n`` keeps
+        them where that count is known to be even, and groups single tiles
+        otherwise.
         """
         assert self.parent_strategy is not None
         return self.parent_strategy.decode_cluster_n()

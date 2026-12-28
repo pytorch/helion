@@ -144,12 +144,14 @@ from ...strategies import Tcgen05Strategy
 from ...sweep_values import _TRANSCENDENTAL_COST
 from ...sweep_values import MIN_SAVED_COST
 from ...sweep_values import _pure_asm_instructions
+from ...tcgen05.search_plan import tcgen05_min_n
 from ...tcgen05_config import TCGEN05_GROUPED_DYNAMIC_AB4_STAGE
 from ...tcgen05_config import CuteTcgen05Config
 from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import COLLECTIVE_M_SIZES
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
@@ -4092,7 +4094,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         # These families own their seed policies. The grouped worklist may
         # add flat warp seeds for its own proved contraction; the generic
         # collective recipes below need not survive its search surface.
-        if spec.tcgen05.search_enabled or spec.cute_flash_search_enabled:
+        if spec.cute_flash_search_enabled or (
+            spec.tcgen05.search_enabled and not spec.tcgen05.collective_warp_search
+        ):
             return []
         axes, sites = cls._placements(env, device_ir)
         if not axes:
@@ -4162,6 +4166,33 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         non_matmul_defaults = {
             block_id: fragments[block_id].default() for block_id in non_matmul_axes
         }
+        if spec.tcgen05.k_lane_search:
+            # A K lane reads a vector of A and the corresponding elements
+            # of B. Assign one row to a CTA, with separate reductions
+            # for its columns, e.g. [1, 8, 1024] on 8 x 128 threads.
+            m, n, k, _ = axes[0]
+            bn = fragments[n].high
+            vec = _cute_tile_seed_vec_width_for_dtype(spec.tcgen05.matmul_input_dtype)
+            widths = (vec, vec * 2) if _loads_32_byte_packets(spec) else (vec,)
+            for width in widths:
+                bk = min(fragments[k].high, MAX_THREADS_PER_BLOCK // bn * width)
+                if bk // width < WARP_THREADS:
+                    continue
+                result.append(
+                    Config.from_dict(
+                        {
+                            "block_sizes": _seq_config_list(
+                                spec.block_sizes, {m: 1, n: bn, k: bk}
+                            ),
+                            "num_threads": _seq_config_list(
+                                spec.num_threads, {k: bk // width}
+                            ),
+                            "cute_vector_widths": _seq_config_list(
+                                spec.cute_vector_widths, {k: width}
+                            ),
+                        }
+                    )
+                )
         for bm, bn, bk in (
             (64, 32, 64),
             (64, 64, 64),
@@ -4174,6 +4205,12 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
             (32, 64, 32),
             (32, 64, 64),
         ):
+            if spec.tcgen05.collective_warp_search:
+                # Native tiles keep their pipeline even when the
+                # collective flag is set. Seed the smaller warp tiles.
+                if bm >= spec.tcgen05.tcgen05_min_search_m:
+                    continue
+                bk = min(bk, fragments[axes[0][2]].high)
             if any(bk % factor for _, _, _, factor in axes):
                 continue
             values = {
@@ -4232,7 +4269,8 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
                     )
                 result.append(seed)
             if (
-                bm in (64, 128)
+                not spec.tcgen05.collective_warp_search
+                and bm in (64, 128)
                 and spec.target_device_capability is not None
                 and spec.target_device_capability[0] == 10
             ):
@@ -7492,6 +7530,9 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     tile at the packet that makes it read one line of a row
     (``_line_warp_shapes``).  The input is the matched load's
     (``strided_reduction``): the first one, where a kernel reduces several.
+    A reduction that waits for another one, as the squares of a variance wait
+    for the mean, also gets tiles whose rows stay in registers between the two
+    (``_register_tile_seeds``).
 
     Disjoint from ``CuteColumnReductionHeuristic`` (a serial device-loop
     reduction, no reduction loops) and from ``CuteRegisterTileHeuristic``:
@@ -7739,6 +7780,110 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 (WARP_THREADS, 1, whole, 1, line_vec, cls.SINGLE_THREAD_ROW_LANES)
             )
         return shapes
+
+    @classmethod
+    def _register_tile_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        tile_block_id: int,
+        tile_extent: int,
+        reduction_block_id: int,
+        source: torch.Tensor,
+    ) -> list[Config]:
+        """Tiles of a chained reduction that registers hold, read once.
+
+        The squares of a variance wait for the mean. The rolled seeds load
+        every row again for them::
+
+            for r in range(0, 256, 128):
+                total += cute.arch.load(x + (r + t) * S + c, 2)
+            for r in range(0, 256, 128):
+                squares += (cute.arch.load(x + (r + t) * S + c, 2) - mean) ** 2
+
+        Without a loop over the rows, every thread keeps its share of them::
+
+            rows = [cute.arch.load(x + (t + 8 * i) * S + c, 2) for i in range(32)]
+            squares = sum((row - mean) ** 2 for row in rows)
+
+        A thread loads two columns of a row at a time, and takes as many rows
+        as fill ``CUTE_REGISTER_TILE_MAX_ELEMENTS`` registers. Sixteen of them
+        cover 32 columns: a whole L2 line of an fp32 row, and half of one of a
+        16-bit row. The whole line of a 16-bit row is a seed as well where
+        every row starts on a line. Elsewhere it would touch two.
+
+        us on GB300 with the L2 cold, 256 rows of 16-bit columns:
+
+            [blocks, columns]    first seed   a line   half a line
+            [32, 1024]                 8.9      5.2           5.6
+            [32, 1344]                13.3      6.2           6.0
+            [64, 928]                 14.1     11.0           7.5
+            [64, 2016]                24.2     18.8          14.4
+
+        Behind another kernel the whole line gains the most from an early
+        launch, and is the slower one without it. A search that started from
+        late launches stayed at the half line. us for a matmul and the
+        [32, 1344] kernel behind it, in turn:
+
+                              a line   half a line
+            launched late       17.9          17.4
+            launched early      16.4          17.1
+
+        Empty for a reduction without a second pass, for fewer columns than a
+        tile has, and for a body or a row count that the register tile does
+        not take.
+        """
+        spec = env.config_spec
+        rows = cast("ReductionLoopSpec", spec.reduction_loops[0]).size_hint
+        reduction_threads = 2 * rows // CUTE_REGISTER_TILE_MAX_ELEMENTS
+        if not (
+            reduction_threads >= 2
+            and rows <= (spec.max_reduction_threads or 0)
+            and reduction_block_id in spec.cute_register_tile_reduction_blocks
+            and register_tile_reduction_levels(device_ir.graphs) > 1
+            and not _register_tile_lane_split_orders_memory(
+                env, device_ir, reduction_block_id
+            )
+        ):
+            return []
+        tiles = [WARP_THREADS]
+        line = cls.STREAM_LINE_BYTES // source.dtype.itemsize
+        if line > WARP_THREADS and cls._strides_multiple_of(env, source, line):
+            tiles.append(line)
+        tiles = [
+            columns
+            for columns in tiles
+            if columns <= tile_extent
+            and columns // 2 * reduction_threads <= MAX_THREADS_PER_BLOCK
+        ]
+        others = {
+            item.block_id: 1
+            for item in spec.block_sizes
+            if item.block_id != tile_block_id
+        }
+        seeds = []
+        for columns in tiles:
+            threads = {
+                **others,
+                tile_block_id: columns // 2,
+                reduction_block_id: reduction_threads,
+            }
+            seed = {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes, {**others, tile_block_id: columns}
+                ),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {tile_block_id: 2}
+                ),
+                "reduction_loops": [None],
+                # The threads of a warp then read neighbouring columns.
+                "cute_vloop_sink": True,
+                **CuteRegisterTileHeuristic.SCHEDULE_KNOBS,
+                **_dependent_launch(spec),
+            }
+            seeds.append(Config.from_dict(seed))
+        return seeds
 
     @classmethod
     def _match(
@@ -8234,6 +8379,16 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 if any(policies):
                     values["load_eviction_policies"] = policies
             seeds.append(Config.from_dict(values))
+        seeds.extend(
+            cls._register_tile_seeds(
+                env,
+                device_ir,
+                tile_block_id,
+                tile_extent,
+                reduction_block_id,
+                source,
+            )
+        )
         return dedupe_configs(seeds)
 
 
@@ -15798,7 +15953,7 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
 _FALLBACK_L2_BYTES = 64 << 20
 
 
-def _device_l2_bytes(env: CompileEnvironment) -> int:
+def _device_l2_bytes(env: CompileEnvironment | ConfigSpec) -> int:
     device = env.device
     if device is not None and device.type == "cuda" and torch.cuda.is_available():
         return _cuda_l2_bytes(device.index if device.index is not None else -1)
@@ -15816,6 +15971,12 @@ def _cuda_l2_bytes(index: int) -> int:
             ).L2_cache_size
         )
     return _FALLBACK_L2_BYTES
+
+
+def resident_input_l2_budgets(env: CompileEnvironment | ConfigSpec) -> tuple[int, int]:
+    """L2 bytes available to one retained input and to all retained inputs."""
+    l2_bytes = _device_l2_bytes(env)
+    return l2_bytes // 4, l2_bytes // 2
 
 
 def _resident_input_eviction_policies(env: CompileEnvironment) -> list[str] | None:
@@ -15838,7 +15999,7 @@ def _resident_input_eviction_policies(env: CompileEnvironment) -> list[str] | No
     length = spec.load_eviction_policies.length
     if length <= 0:
         return None
-    l2_bytes = _device_l2_bytes(env)
+    per_input, budget = resident_input_l2_budgets(env)
     by_tensor: dict[str, tuple[int, list[int]]] = {}
     for fact in spec.memory_op_facts:
         if (
@@ -15855,9 +16016,8 @@ def _resident_input_eviction_policies(env: CompileEnvironment) -> list[str] | No
         )
         slots.append(fact.eviction_index)
     resident: list[int] = []
-    budget = l2_bytes // 2
     for size, slots in sorted(by_tensor.values(), key=operator.itemgetter(0)):
-        if size > l2_bytes // 4 or size > budget:
+        if size > per_input or size > budget:
             break
         budget -= size
         resident.extend(slots)
@@ -18315,6 +18475,112 @@ class CuteFp8GemmSkinnyMHeuristic(AutotunerHeuristic):
             return None
 
 
+def _admit_warp_collective(
+    env: CompileEnvironment, device_ir: DeviceIR, *, cp_async_a: bool
+) -> None:
+    from ...collective_matmul import fact_admits_collective_site
+
+    spec = env.config_spec
+    state = spec.tcgen05
+    if (
+        state.matmul_inputs_tma_provable
+        or not spec.cute_collective_knobs_enabled
+        or state.matmul_block_ids is None
+        # _axes below checks that an FP32 dot may round its inputs to TF32.
+        or state.matmul_input_dtype
+        not in (torch.float16, torch.bfloat16, torch.float32)
+        or state.staged_epilogue
+        or state.prologue_active
+        or state.swap_ab
+        or state.member_count != 1
+        or state.dual_b_count != 1
+        or state.has_reduction_sink
+        or state.tile_factor is not None
+        or not set(state.matmul_block_ids).issubset(spec.num_threads.valid_block_ids())
+        or not set(state.matmul_block_ids).issubset(spec.block_sizes.valid_block_ids())
+    ):
+        return
+    # Equal-width pieces of addmm(cat([l, r]), a, b) can share the
+    # same three block ids across both root loops. Each loop needs
+    # its own collective, with the same thread layout in both.
+    grid = spec.kernel_grid_fact
+    dots = spec.kernel_matmul_fact
+    if grid is None or dots is None or not dots.attribution_complete:
+        return
+    if len(dots.matmuls) != len(device_ir.root_ids) or {
+        grid.root_id_for_graph(dot.site.graph_id) for dot in dots.matmuls
+    } != set(device_ir.root_ids):
+        return
+    if CuteCollectiveMatmulHeuristic._axes(env, device_ir) != (
+        (*state.matmul_block_ids, 1),
+    ):
+        return
+    # A 2-D dot under a group index has its own worklist policy.
+    for dot in dots.matmuls:
+        root = grid.group_for_graph(dot.site.graph_id)
+        if len(root) != dot.fact.lhs_ndim or not fact_admits_collective_site(
+            env,
+            device_ir,
+            dot.fact,
+            root=root,
+            k_block_id=state.matmul_block_ids[2],
+            k_factor=1,
+            graph_id=dot.site.graph_id,
+        ):
+            return
+    # tcgen05 stages an unaligned input one element at a time. A
+    # collective can stage it across a warp and run e.g.
+    # cute.gemm(collective_mma, acc, a, b, acc) on a 32-row tile.
+    # No tcgen05 pipeline stages TF32 rows of 154 values at all: every
+    # config but a collective runs acc = acc + a[y, r] * b[r, x].
+    m = spec.block_sizes.block_id_lookup(state.matmul_block_ids[0])
+    warp_m = min(COLLECTIVE_M_SIZES)
+    if m.structural_pin is not None or (
+        m.registered_bounds is not None
+        and not m.registered_bounds[0] <= warp_m <= m.registered_bounds[1]
+    ):
+        return
+    state.collective_warp_search = True
+
+    # At or below the narrowest MMA, an unaligned weight can leave
+    # just one CTA per 64 rows, copying individual elements and
+    # synchronizing on each K step. Also search K-threaded dot products
+    # while keeping the native tile as the default.
+    n, k = (spec.block_sizes.block_id_lookup(i) for i in state.matmul_block_ids[1:])
+    assert state.matmul_input_dtype is not None
+    if (
+        len(dots.matmuls) == 1
+        and not state.matmul_has_leading_passthrough
+        and n.size_hint <= tcgen05_min_n(state.matmul_input_dtype)
+        and all(
+            block.structural_pin is None
+            and block.registered_bounds is None
+            and block.bounded_by_block_id is None
+            for block in (m, n, k)
+        )
+    ):
+        state.k_lane_search = True
+        for block in (m, n):
+            block.default_size = block._fragment(spec).default()
+            block.min_size = block.autotuner_min = 1
+        cap = state._native_k_search_cap
+        if cap is not None and cap[2] is k and cap[1] == k.max_size_revision:
+            k.default_size = k._fragment(spec).default()
+            k.max_size = cap[3]
+        return
+    if cp_async_a:
+        # In x.T @ w the epilogue warps copy the columns of x with cp.async,
+        # and TMA loads w. No warp MMA is faster than that pipeline.
+        state.collective_warp_search = False
+        return
+    if m.min_size <= warp_m:
+        return
+    if m.default_size is None:
+        m.default_size = m._fragment(spec).default()
+    m.min_size = warp_m
+    m.autotuner_min = min(m.autotuner_min, warp_m)
+
+
 class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
     """Generalized TVM-FFI seed for full-tile CtaGroup.TWO 16-bit GEMMs.
 
@@ -18403,6 +18669,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         tcgen05_state = env.config_spec.tcgen05
         tcgen05_state.matmul_operands_tma_provable = provable
         tcgen05_state.matmul_inputs_tma_provable = inputs_provable
+        _admit_warp_collective(env, device_ir, cp_async_a=cp_async_a)
         if tcgen05_state.prologue_active:
             tcgen05_state.prologue_tma_store_available = prologue_tma_store
         if tcgen05_state.unbatched_pair128_m_edge and not provable:

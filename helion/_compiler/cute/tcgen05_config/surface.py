@@ -18,6 +18,7 @@ from typing import cast
 
 import torch
 
+from ...._utils import cdiv
 from ....autotuner.config_fragment import BooleanFragment
 from ....autotuner.config_fragment import ConfigSpecFragment
 from ....autotuner.config_fragment import EnumFragment
@@ -159,6 +160,7 @@ from ..tcgen05_constants import TCGEN05_MEMBER_MAJOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_WAVE_BLOCK_KS
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -175,7 +177,9 @@ from ..tcgen05_constants import TCGEN05_TILE_FACTOR_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
+from ..tcgen05_constants import TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
 from ..tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
+from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_WORKLIST_PROGRAM_SUBTILES_CHOICES
@@ -336,6 +340,7 @@ def cap_k_search(state: CuteTcgen05Config, block: BlockSizeInfo, maximum: int) -
             block.block_id,
             spec.max_size_revision,
             spec,
+            previous_max,
         )
 
 
@@ -549,6 +554,81 @@ def unbatched_pair128_m_edge_admitted(state: CuteTcgen05Config) -> bool:
     )
 
 
+def broadcast_edge_pair128_width(state: CuteTcgen05Config) -> int | None:
+    """The narrowest broadcast pair width for persistent interleaved search."""
+    if "persistent_interleaved" not in state.allowed_pid_types:
+        return None
+    pair = _broadcast_edge_pair128(state)
+    return pair[0] if pair is not None else None
+
+
+def _broadcast_edge_pair128(state: CuteTcgen05Config) -> tuple[int, int] | None:
+    """Return the narrowest broadcast pair's width and grid size in pairs.
+
+    On a partial M tile the pair's TMA store clips the last rows. A partial
+    N tile also predicates the vector load, e.g. for a BF16 row of length
+    1000, ``cute.copy(..., pred=coord < 1000 - tile_offset)``. A matrix of
+    the output's shape is read by element on the last rows of a partial M,
+    ``if cute.elem_less(coord, (278, 768))``.
+    """
+    pf = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    if (
+        not state.output_edge_persistent_admitted
+        or state.config_spec.has_explicit_pdl
+        or state.matmul_has_leading_passthrough
+        or state.matmul_radix_store
+        or not state.matmul_operands_tma_provable
+        or not state.aux_kernel_detected
+        or state.has_reduction_sink
+        or pf is None
+        or pf.input_dtype_bytes != 2
+        or pf.output_count != 1
+        or pf.output_column_major
+        or extents is None
+        or any(v is None or v <= 0 for v in extents)
+    ):
+        return None
+    m, n, k = cast("tuple[int, int, int]", extents)
+    if state.non_broadcast_aux_kernel_detected and not (
+        state.exact_shape_aux_kernel_detected
+        and not state.prologue_active
+        and m % TCGEN05_ONE_CTA_MIN_BLOCK_M != 0
+        and n % min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS) == 0
+    ):
+        return None
+    bm = TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+    for bn in reversed(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS):
+        pairs = cdiv(m, bm) * cdiv(n, bn)
+        if pairs <= state.device_sm_count // 2 and any(
+            k % bk == 0 and facts.matmul_tile_admitted(state, (bm, bn, bk))
+            for bk in TCGEN05_ONE_WAVE_BLOCK_KS
+        ):
+            return bn, pairs
+    return None
+
+
+def restore_broadcast_edge_pair(state: CuteTcgen05Config) -> None:
+    """Recheck the pair grid after proving the bias load and clipped TMA store."""
+    # Keep device branches flat. In a shared loop a single store per
+    # member does not describe the pair's full set of outputs.
+    if (
+        state.contraction_under_device_if
+        or state.member_count > 1
+        or state.dual_b_count > 1
+    ):
+        return
+    # For acc + bias[j] the early estimate counts 256-row pairs. Only
+    # after proving the operand layouts do we know which 128-row pairs
+    # the search can launch.
+    restored = facts._two_cta_restorable_persistent_pids(state)
+    if "persistent_interleaved" not in restored:
+        return
+    pair = _broadcast_edge_pair128(state)
+    if pair is not None and pair[1] >= state.device_sm_count // 4:
+        facts._apply_restored_pid_types(state, restored)
+
+
 def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
     pipeline_facts = state.pipeline_smem_facts
     extents = state.matmul_compile_time_static_extents
@@ -561,12 +641,23 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
         or any(value is None or value <= 0 for value in extents)
     ):
         return False
+    if state.has_col_reduction_sink and not _tile_in_fragments(
+        fragments[:1], (TCGEN05_TWO_CTA_BLOCK_M,)
+    ):
+        # A per-column partial reduces 128 rows in each CTA. Projecting
+        #     ws_y[z, tile_y.id, tile_x] = acc.sum(0)
+        # onto a 128-row pair gives each CTA only 64 rows.
+        return False
     if pipeline_facts.input_dtype_bytes == 1:
         return (
             "persistent_blocked" in state.allowed_pid_types
             and facts._fp8_paired_pipeline_tile_supported(state, 128, 128, 64)
             and _tile_in_fragments(fragments, (128, 128, 64))
         )
+    # The broadcast edge already proved a tile. For example, an N block
+    # registered at 128..256 can issue a 128x128 pair but no 128x64 pair.
+    if broadcast_edge_pair128_width(state) is not None:
+        return True
     m, n, k = cast("tuple[int, int, int]", extents)
 
     def _tile_ok() -> bool:
@@ -602,7 +693,7 @@ def paired_pipeline_search_enabled(state: CuteTcgen05Config) -> bool:
         # batched pair's TMA loads zero-fill and its 3-D TMA store clips
         # (``search_plan.batched_pair128_matrix``), or an unbatched plain
         # 16-bit GEMM whose M ends in a partial 128-row tile with a TMA-valid
-        # output (``unbatched_pair128_m_edge``)
+        # output (``unbatched_pair128_m_edge``).
         (
             state.batched_pair128_matrix
             or unbatched_pair128_m_edge_admitted(state)
@@ -1227,8 +1318,8 @@ def prepare_normalization(
         state, config, fix_invalid=fix_invalid, sampled=fix_invalid
     )
     repair._normalize_grouped_panel_adaptation(state, config, fix_invalid=fix_invalid)
-    # A 2x2 cluster on an odd N tile count is repaired to the pair before
-    # the fanout is judged, so the sample keeps its fanout and its pair
+    # Repair an incomplete 2x2 cluster without a padding plan before
+    # judging the fanout, so the sample keeps its fanout and its pair
     # (judged again on the final tile in ``normalize_strategy``).
     repair._validate_cluster_n_pairs_n_tiles(state, config, fix_invalid=fix_invalid)
     repair._normalize_epilogue_fanout(state, config, fix_invalid=fix_invalid)
@@ -1519,10 +1610,8 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     probe pairs) and on the deep-AB edge family (bf16 5000^3: 883 vs 859),
     matching quack's is_dynamic_persistent=True default. Rank-2 aux kernels
     without dedicated C-input producer warps (``epi_tma`` or SIMT/rowvec aux)
-    outside the edge + K-tail family (``not constraints.allow_edge_k_tail_family``)
-    also take plain CLC persistence so 2x2 fallback clusters and 512-row
-    M-paired tiles can run dynamic CLC; dedicated C-input-warp and edge-K-tail
-    aux regimes keep their own aux-TMA/CLC path.
+    also use plain CLC persistence. Over a K tail this extends to
+    broadcast epilogues, while a matrix input has its own aux-TMA/CLC path.
 
     Batched GEMMs (a leading batch axis that only offsets each tile's TMA
     source) over whole 256x256 pair tiles take it too — both plain and
@@ -1542,7 +1631,10 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
         not state.matmul_has_leading_passthrough
         and not state.materialized_matmul_block_ids
         and constraints is not None
-        and not constraints.allow_edge_k_tail_family
+        and (
+            not constraints.allow_edge_k_tail_family
+            or repair.broadcast_edge_pair(state)
+        )
     )
     batched_aux_clc = (
         state.matmul_has_leading_passthrough

@@ -62,6 +62,12 @@ import helion.language as hl
 pytestmark = pytest.mark.cpu_only
 
 
+def _untuned(kernel):
+    return helion.kernel(
+        kernel.fn, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+
+
 class TestCuteTcgen05OperandPrologueCPU(TestCase):
     @onlyBackends(["cute"])
     def test_side_a_prologues_codegen(self) -> None:
@@ -136,6 +142,163 @@ class TestCuteTcgen05OperandPrologueCPU(TestCase):
                     ast.parse(code)
                     for marker in markers:
                         self.assertIn(marker, code)
+
+    @onlyBackends(["cute"])
+    def test_prologue_on_small_grid_with_partial_rows(self) -> None:
+        x = torch.empty(307, 384, dtype=torch.bfloat16)
+        w = torch.empty(512, 384, dtype=torch.float32)
+        cases = (
+            (k_weight_cast_nk, (x, w)),
+            (k_weight_cast_kn, (x, w.T.contiguous())),
+            (
+                k_int8_a,
+                (
+                    torch.empty_like(x, dtype=torch.int8),
+                    torch.empty(x.size(0)),
+                    w.T.contiguous().to(x.dtype),
+                ),
+            ),
+        )
+        with gb300_target(), forbid_cuda_work():
+            for fn, args in cases:
+                with self.subTest(fn=fn):
+                    bound = cpu_bind(fn, args)
+                    code = bound.to_code(bound.config_spec.default_config())
+                    self.assertIn("tcgen05_ab_tma", code)
+                    self.assertIn("cute.gemm(", code)
+                    self.assertNotIn("dot_acc = dot_acc +", code)
+
+    @onlyBackends(["cute"])
+    def test_prologue_on_partial_rows_keeps_the_256_row_pairs(self) -> None:
+        # A plain product of 278 rows takes 128-row pairs. Those do not convert
+        # w. As the default here, they ran one scalar product per thread.
+        for m, n, k in ((784, 192, 768), (278, 320, 1280)):
+            args = torch.empty(m, k, dtype=torch.bfloat16), torch.empty(n, k)
+            with self.subTest(m=m, n=n, k=k), gb300_target(), forbid_cuda_work():
+                bound = cpu_bind(k_weight_cast_nk, args)
+                default = bound.config_spec.default_config()
+                self.assertEqual(default["block_sizes"][0], 256)
+                self.assertEqual(default["tcgen05_cluster_m"], 2)
+                code = bound.to_code(default)
+                self.assertIn("cute.gemm(", code)
+                self.assertNotIn("dot_acc = dot_acc +", code)
+
+    @onlyBackends(["cute"])
+    def test_transform_beside_two_output_rings(self) -> None:
+        @helion.kernel(static_shapes=True, backend="cute")
+        def outputs(x: torch.Tensor, w: torch.Tensor) -> tuple:
+            m, k = x.size()
+            n = w.size(1)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            positive = torch.empty_like(out)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    b = (w[tk, tn].to(torch.float32) * 0.5).to(x.dtype)
+                    acc = torch.addmm(acc, x[tm, tk], b)
+                out[tm, tn] = acc.to(x.dtype)
+                positive[tm, tn] = torch.relu(acc).to(x.dtype)
+            return out, positive
+
+        # The rings of both outputs leave room for one stage of 256 x 256 x 128,
+        # and the warps that scale w need two. Tiles of 64 columns of K have
+        # three.
+        x = torch.empty(24576, 512, dtype=torch.float16)
+        w = torch.empty(512, 512, dtype=torch.float16)
+        with gb300_target(), forbid_cuda_work():
+            bound = cpu_bind(_untuned(outputs), (x, w))
+            config = bound.config_spec.default_config()
+            self.assertIn("cute.gemm(", bound.to_code(config))
+        self.assertEqual(config.config["block_sizes"], [256, 256, 64])
+        self.assertEqual(config.config["tcgen05_ab_stages"], 3)
+
+    @onlyBackends(["cute"])
+    def test_transform_beside_two_output_rings_keeps_two_stages(self) -> None:
+        @helion.kernel(static_shapes=True, backend="cute")
+        def residual(x: torch.Tensor, w: torch.Tensor, r: torch.Tensor) -> tuple:
+            m, k = x.size()
+            n = w.size(1)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            shifted = torch.empty_like(out)
+            for tm, tn in hl.tile([m, n]):
+                acc = hl.zeros([tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    b = w[tk, tn].to(torch.float32)
+                    acc = torch.addmm(acc, x[tm, tk], (b * b).to(x.dtype))
+                out[tm, tn] = acc.to(x.dtype)
+                row = r[tm].to(torch.float32).reshape([tm, 1])
+                shifted[tm, tn] = (acc + row).to(x.dtype)
+            return out, shifted
+
+        # The rings of both outputs left the default one stage of 128 x 256 x 64:
+        #     operand prologues require tcgen05_ab_stages >= 2 (got 1)
+        shapes = (328, 960), (960, 2328), (328,)
+        args = tuple(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes)
+        with gb300_target(), forbid_cuda_work():
+            bound = cpu_bind(_untuned(residual), args)
+            config = bound.config_spec.default_config()
+            self.assertGreaterEqual(config.config["tcgen05_ab_stages"], 2)
+            bound.to_code(config)
+
+    @onlyBackends(["cute"])
+    def test_transform_beside_four_output_rings_keeps_the_pair(self) -> None:
+        @helion.kernel(static_shapes=True, backend="cute")
+        def outputs(
+            x: torch.Tensor, a: torch.Tensor, b: torch.Tensor, r: torch.Tensor
+        ) -> tuple:
+            batch, m, k = x.size()
+            n = a.size(2)
+            shape = [batch, m, n]
+            y0 = torch.empty(shape, dtype=x.dtype, device=x.device)
+            y1 = torch.empty_like(y0)
+            z0 = torch.empty_like(y0)
+            z1 = torch.empty_like(y0)
+            for tz, tm, tn in hl.tile(shape):
+                acc = hl.zeros([tz, tm, tn], dtype=torch.float32)
+                for tk in hl.tile(k):
+                    w = a[tz, tk, tn].to(torch.float32) + b[tz, tk, tn]
+                    acc = torch.baddbmm(acc, x[tz, tm, tk], w.to(x.dtype))
+                shifted = acc + r[tz, tm, tn].to(torch.float32)
+                y0[tz, tm, tn] = acc.to(x.dtype)
+                y1[tz, tm, tn] = acc.to(x.dtype)
+                z0[tz, tm, tn] = shifted.to(x.dtype)
+                z1[tz, tm, tn] = shifted.to(x.dtype)
+            return y0, y1, z0, z1
+
+        # No one-CTA tile fills 3670 rows with a transformed operand. The pair
+        # clips them. Its seeds held more stages than the four rings leave room
+        # for, and the default ran one scalar product per thread.
+        shapes = (4, 3670, 256), (4, 256, 256), (4, 256, 256), (4, 3670, 256)
+        args = tuple(torch.empty(shape, dtype=torch.float16) for shape in shapes)
+        with gb300_target(), forbid_cuda_work():
+            bound = cpu_bind(_untuned(outputs), args)
+            config = bound.config_spec.default_config()
+            self.assertEqual(config.config["tcgen05_cluster_m"], 2)
+            self.assertIn("cute.gemm(", bound.to_code(config))
+
+    @onlyBackends(["cute"])
+    def test_transformed_operand_under_device_if(self) -> None:
+        @helion.kernel(static_shapes=True, backend="cute")
+        def guarded(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            m, k = x.size()
+            n = w.size(0)
+            out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+            for tm, tn in hl.tile([m, n]):
+                if tm.begin < m - 1:
+                    acc = hl.zeros([tm, tn], dtype=torch.float32)
+                    for tk in hl.tile(k):
+                        b = w[tn, tk].to(x.dtype).t()
+                        acc = torch.addmm(acc, x[tm, tk], b)
+                    out[tm, tn] = acc.to(x.dtype)
+            return out
+
+        with gb300_target(), forbid_cuda_work():
+            x = torch.empty(307, 384, dtype=torch.bfloat16)
+            w = torch.empty(512, 384, dtype=torch.float32)
+            bound = cpu_bind(guarded, (x, w))
+            self.assertTrue(bound.config_spec.tcgen05.contraction_under_device_if)
+            # The persistent schedule refuses a K loop inside a branch.
+            bound.to_code(bound.config_spec.default_config())
 
     @onlyBackends(["cute"])
     def test_side_b_prologues_codegen(self) -> None:

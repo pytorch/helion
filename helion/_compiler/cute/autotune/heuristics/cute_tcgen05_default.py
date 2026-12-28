@@ -38,6 +38,7 @@ and the persistent CTAs' warp roles.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import NamedTuple
@@ -63,6 +64,7 @@ from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
 from ...tcgen05_config import surface
 from ...tcgen05_config.knobs import long_n_sweep_l2_grouping
+from ...tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ...tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ...tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -95,6 +97,7 @@ from ...tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ...tcgen05_constants import TCGEN05_TWO_CTA_NARROW_BLOCK_N
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ...tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
+from .cute import CuteTcgen05ClusterM2Heuristic
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -518,9 +521,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         picked = cls._pick(env, device_ir)
         if picked is None:
             return None
-        return seeds.size_row_stats_seeds(
-            env.config_spec._cute_tcgen05_config, [picked]
-        )[0]
+        state = env.config_spec._cute_tcgen05_config
+        return seeds.size_row_stats_seeds(state, [picked])[0]
 
     @staticmethod
     def _direct_entry_staged_row(state: CuteTcgen05Config) -> Config | None:
@@ -768,7 +770,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
 
     @staticmethod
     def _small_grid_pair_default(
-        env: CompileEnvironment, m: int, n: int, k: int, batch: int
+        env: CompileEnvironment, m: int, n: int, k: int, batch: int, rows: int = 128
     ) -> Config | None:
         """The 128-row CtaGroup.TWO pair seed (64 rows per CTA, persistent)
         that runs in the fewest waves and, among those, fills the most SMs,
@@ -803,17 +805,17 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             blocks, m_index, n_index, k_index = view
             bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
             if (
-                bm != 128
+                bm != rows
                 or bk != 64
                 or not isinstance(bn, int)
                 # the CtaGroup.TWO pair, not the clustered one-CTA family
-                or not facts._config_is_two_cta_mma(state, values, bm=bm, cluster_m=2)
+                or not facts._config_is_two_cta_mma(state, values, bm=rows, cluster_m=2)
                 # the persistent pair's validated K-tile envelope (the
                 # runtime counts a K tail's tile)
                 or cdiv(k, bk) > TCGEN05_TWO_CTA_MAX_K_TILES
             ):
                 continue
-            ctas = 2 * batch * cdiv(m, 128) * cdiv(n, bn)
+            ctas = 2 * batch * cdiv(m, rows) * cdiv(n, bn)
             key = (
                 -cdiv(ctas, state.device_sm_count),
                 ctas,
@@ -1092,6 +1094,7 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         *,
         rows: tuple[int, ...] = (128, 64),
         flat_only: bool = False,
+        fit_search: bool = False,
     ) -> Config | None:
         """The one-CTA tile of a batched GEMM whose per-batch matrices are
         narrower than 128 rows or columns (attention's ``[B * H, S, 64]``
@@ -1108,6 +1111,11 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         two AB stages (one over a single k-block), the persistent loop with
         four from eight k-blocks on over whole tiles, walking the batches
         slowest (``_batch_slowest``).
+
+        With fit_search, cap each tile dimension at the search ceiling
+        and require at least the flat batched edge producer's N width.
+        GB300, bf16 [3, 67, 64] @ [3, 57, 64].mT, the default went
+        from 20.28 us on the scalar tile to 1.82 us on [64, 32, 64].
 
         The base default ran a 64x16 tile; B200, Inductor corpus, of the ATen
         GEMM (many batches of one or two tiles each): 1024 x 256x64x256
@@ -1152,6 +1160,18 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if tile is None:
             return None
         bm, bn = tile
+        if fit_search:
+            fragments = facts._matmul_block_fragments(state)
+            if fragments is None:
+                return None
+            bm, bn, bk = (
+                min(size, fragment.high)
+                for size, fragment in zip((bm, bn, bk), fragments, strict=True)
+            )
+            if bn < RAGGED_BATCHED_MIN_BLOCK_N or not facts.matmul_tile_admitted(
+                state, (bm, bn, bk)
+            ):
+                return None
         persistent = (
             not flat_only
             and k // bk >= _NARROW_BATCHED_PERSISTENT_MIN_K_TILES
@@ -1451,13 +1471,111 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def _pick(cls, env: CompileEnvironment, device_ir: DeviceIR) -> Config | None:
+        state = env.config_spec._cute_tcgen05_config
+        if not state.search_enabled or state.device_sm_count <= 0:
+            return None
+        picked = cls._pick_tile(env, device_ir)
+        if (
+            state.matmul_leading_work_multiplier <= 1
+            or state.has_col_reduction_sink
+            or state.kernel_has_atomics
+            or state.prologue_active
+            or not state.matmul_inputs_tma_provable
+        ):
+            return picked
+        if (
+            state.row_reduction_aux_rides_required
+            and state.matmul_operands_tma_provable
+            and (
+                picked is None
+                or picked.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+                != TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            )
+        ):
+            # The returned tile and its rows share the same auxiliary
+            # loads. Prefer a staged tile so both can use one TMA:
+            #     out[z, y, x] = acc * aux
+            #     partial[z, y, x.id] = sum(acc * aux, dim=1)
+            for candidate in seeds.autotune_seed_configs(state):
+                if (
+                    candidate.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+                    == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                ):
+                    return Config(**_promoted_values(candidate))
+        if picked is not None:
+            return picked
+        if seeds._batched_matrix_edge(state):
+            edge = seeds._matrix_reduction_seed_configs(state)
+            if edge:
+                return edge[0]
+        if not state.has_reduction_sink:
+            # The base 16-column tile uses a scalar loop on a partial
+            # batch matrix. Keep the two-CTA seeds on M edges. With
+            # no earlier pick, fit the flat tile to the search bounds.
+            extents = state.matmul_compile_time_static_extents
+            fragments = facts._matmul_block_fragments(state)
+            if (
+                state.matmul_has_leading_passthrough
+                and state.matmul_output_matches_extents
+                and state.flat_edge_tma
+                and state.matmul_input_dtype in (torch.float16, torch.bfloat16)
+                and extents is not None
+                and all(isinstance(v, int) and v > 0 for v in extents)
+                and fragments is not None
+                and fragments[1].default() < RAGGED_BATCHED_MIN_BLOCK_N
+                and not facts._static_full_tiles(
+                    state,
+                    bm=fragments[0].default(),
+                    bn=fragments[1].default(),
+                    bk=fragments[2].default(),
+                )
+            ):
+                m, n, k = cast("tuple[int, int, int]", extents)
+                if (
+                    m % TCGEN05_ONE_CTA_MIN_BLOCK_M
+                    and not seeds._batched_matrix_edge(state)
+                    # No pair has a seed beside a residual:
+                    #     out[z, y, x] = acc + residual[z, y, x]
+                    and (
+                        not state.exact_shape_aux_kernel_detected
+                        or state.matmul_rhs_is_grouped
+                        or state.grouped_worklist_smem_facts is not None
+                    )
+                ):
+                    return None
+                return cls._narrow_batched_default(
+                    env, m, n, k, flat_only=True, fit_search=True
+                )
+            return None
+        if (
+            state.matmul_output_matches_extents
+            or state.aux_kernel_detected
+            or state.matmul_input_dtype not in (torch.bfloat16, torch.float16)
+        ):
+            return None
+        # The narrow base tile would write a partial every 16 columns.
+        # If no store is as large as the matrix, use the widest seed
+        # for partial[z, y, x.id] = sum(acc, dim=1).
+        if CuteTcgen05ClusterM2Heuristic.is_eligible(env, device_ir):
+            picked = CuteTcgen05ClusterM2Heuristic.get_seed_config(env, device_ir)
+        if picked is None:
+            # register_block_size(n) can precede register_block_size(m)
+            # even for a loop ordered [batch, m, n].
+            widest = 0
+            for candidate in seeds.autotune_seed_configs(state):
+                tiles = facts._matmul_config_tiles(state, candidate.config)
+                bn = tiles and tiles[1]
+                if isinstance(bn, int) and bn > widest:
+                    picked, widest = candidate, bn
+        return Config(**_promoted_values(picked)) if picked is not None else None
+
+    @classmethod
+    def _pick_tile(cls, env: CompileEnvironment, device_ir: DeviceIR) -> Config | None:
         spec = env.config_spec
         state = spec._cute_tcgen05_config
         # Only kernels whose pipeline the compiler proved: TMA operands, and
         # the paired-pipeline allocation facts or, for the edge + K-tail
         # family, a plain dense GEMM body (``_edge_k_tail_default``).
-        if not spec.tcgen05.search_enabled or state.device_sm_count <= 0:
-            return None
         if not spec.tcgen05.matmul_operands_tma_provable:
             if state.prologue_active and state.swap_ab and not state.kernel_has_atomics:
                 decode_pro = seeds.swapped_decode_prologue_seed_configs(state)
@@ -1487,7 +1605,20 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # (``full_tile_direct_entry_seed_eligible``).
             return None
         if state.has_col_reduction_sink:
-            col_seeds = seeds._col_reduction_seed_configs(state)
+            col_seeds = seeds._matrix_reduction_seed_configs(state)
+            if state.matmul_has_leading_passthrough and col_seeds:
+                # Keep the first GEMM tile. The widest fitting epilogue on
+                # it needs the fewest auxiliary waits and TMA stores.
+                return min(
+                    (
+                        seed
+                        for seed in col_seeds
+                        if seed.block_sizes == col_seeds[0].block_sizes
+                    ),
+                    key=lambda seed: (
+                        smem.epilogue_subtile_count(state, seed.config) or math.inf
+                    ),
+                )
             return col_seeds[0] if col_seeds else None
         extents = state.matmul_compile_time_static_extents
         if extents is None or not all(isinstance(v, int) and v > 0 for v in extents):
@@ -1598,7 +1729,12 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             one_cta_tile = cls._small_grid_one_cta_default(env, m, n, k)
             if one_cta_tile is not None:
                 return one_cta_tile
-            return cls._split_k_default(env, m, n, k)
+            split_k = cls._split_k_default(env, m, n, k)
+            if split_k is not None or state.has_reduction_sink:
+                return split_k
+            # Of 530 rows no one-CTA tile is whole. Without a pair the default
+            # is the flat [128, 16, 16] tile.
+            return cls._small_grid_pair_default(env, m, n, k, batch, rows=256)
         batched_aligned_n = cls._batched_aligned_n_default(state)
         if batched_aligned_n is not None:
             return batched_aligned_n

@@ -22,8 +22,14 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.tcgen05_config import CuteTcgen05Config
 from helion._compiler.cute.tcgen05_config import Tcgen05AbStagesThreeSearchConstraints
 from helion._compiler.cute.tcgen05_config import smem
+from helion._compiler.cute.tcgen05_config.repair import aux_producer_ring_smem
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES,
+)
+from helion._compiler.cute.tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
+from helion._compiler.cute.tcgen05_constants import TCGEN05_AUX_LOAD_MODE_TMA
+from helion._compiler.cute.tcgen05_constants import (
+    TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY,
 )
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES,
@@ -42,10 +48,16 @@ from helion._testing.cute_dense_tcgen05 import plain_mm_into
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 from helion._testing import skipUnlessCuteAvailable
+from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import plain_mm
+from helion._testing.cute_epilogue import gb300_render_target
+from helion._testing.cute_offline import cubin_shared_bytes
+from helion._testing.cute_offline import offline_cubins
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
 
@@ -465,6 +477,113 @@ def test_partial_output_row_stages_are_charged_in_their_dtype() -> None:
         for itemsize in (2, 4)
     }
     assert fits == {2: True, 4: False}
+
+
+def test_partial_output_row_lookahead_prices_the_operand_prologue() -> None:
+    state = _config(2, F32_ROW)
+    tile = {"bm": 256, "bn": 256, "bk": 64, "cluster_m": 2, "c_stages": 2}
+    assert smem.partial_output_row_stage_fits(state, {}, ab_stages=6, slots=2, **tile)
+
+    # The transform aligns B to 1 KiB. With two FP32 rows the aligned
+    # barriers, AB ring and output ring leave no space for the TMEM cells.
+    state.prologue_active = True
+    state.prologue_side = "B"
+    state.prologue_raw_mode = "ldg"
+    state.prologue_raw_itemsize = 4
+    assert not smem.partial_output_row_stage_fits(
+        state, {}, ab_stages=6, slots=2, **tile
+    )
+    assert smem.partial_output_row_stage_fits(state, {}, ab_stages=6, slots=1, **tile)
+    assert smem.partial_output_row_stage_fits(state, {}, ab_stages=5, slots=2, **tile)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _biased_product_and_scaled(
+    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    (m, k), n = x.size(), w.size(1)
+    y = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    z = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        biased = acc + bias[tile_n].to(torch.float32)
+        y[tile_m, tile_n] = biased.to(x.dtype)
+        z[tile_m, tile_n] = (biased * scale[tile_m, tile_n]).to(x.dtype)
+    return y, z
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+@pytest.mark.parametrize(
+    ("rows", "placement"), [(1031, "post_acc_wait"), (1024, "pre_acc_wait")]
+)
+def test_two_stores_beside_an_aux_producer_assemble(
+    tmp_path: Path, rows: int, placement: str
+) -> None:
+    """Each of two stores copies its tile of the bias into shared memory behind
+    its own C ring: on clipped tiles (1031 rows of 256) in the bias's dtype,
+    on whole tiles in FP32 when it is loaded ahead of the accumulator wait.
+    Four AB stages of a 256x256x64 pair and the ring that holds ``scale``
+    leave no room for both rows. ptxas used to refuse the seeds: "uses too
+    much shared data (0x38c4c bytes, 0x38c00 max)"."""
+    args = tuple(
+        torch.empty(shape, dtype=torch.bfloat16)
+        for shape in ((rows, 768), (768, 3072), (3072,), (rows, 3072))
+    )
+    configs = []
+    with gb300_render_target():
+        bound = cpu_bind(_biased_product_and_scaled, args, num_sm=152)
+        spec = bound.config_spec
+        generation = ConfigGeneration(spec)
+        for seed in spec.compiler_seed_configs:
+            pair = generation.transfer_seed(
+                helion.Config.from_dict(
+                    {
+                        **seed.config,
+                        TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_TMA,
+                        TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY: placement,
+                    }
+                ),
+                log_func=None,
+                label="seed",
+            )
+            if (
+                pair is not None
+                and pair[1].config[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY]
+                == TCGEN05_AUX_LOAD_MODE_TMA
+                and pair[1] not in configs
+            ):
+                configs.append(pair[1])
+        assert configs
+        sources = [bound.to_code(config) for config in configs]
+    for index, (config, source) in enumerate(zip(configs, sources, strict=True)):
+        assert source.count("tcgen05_aux_rowvec_smem_ptr_1 = ") == 1
+        path = tmp_path / f"seed{index}.py"
+        path.write_text(source)
+        (cubin,) = offline_cubins(
+            path,
+            _biased_product_and_scaled.name,
+            args,
+            target=gb300_render_target,
+            arch="sm_103a",
+            num_sm=152,
+        )
+        (shared,) = cubin_shared_bytes(cubin).values()
+        bm, bn, bk = config.config["block_sizes"]
+        modelled = aux_producer_ring_smem(
+            spec._cute_tcgen05_config,
+            config.config,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=2,
+            ab_stages=config.config["tcgen05_ab_stages"],
+            c_stages=config.config["tcgen05_c_stages"],
+        )
+        assert modelled is not None
+        arena, capacity = modelled
+        assert shared - RESERVED_PER_CTA_BYTES <= arena <= capacity
 
 
 # Compile checks for the fp32-row geometries the SMEM model admits (sm_100 GPU).

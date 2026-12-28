@@ -423,3 +423,14 @@ def test_full_width_sum_of_bf16_exp() -> None:
     got = _narrow_exp_sum(x, w.T)
     # The exponential rounds to BF16 before the FP32 sum.
     torch.testing.assert_close(got, torch.full_like(got, 31.3671875), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("m, n", [(2, 16), (8, 48)])
+def test_full_width_small_tile(m: int, n: int) -> None:
+    _requires_sm100()
+    x = torch.randint(-1, 2, (m, 64), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (n, 64), device=DEVICE).bfloat16().T
+    out, sums = full_width_store(x, w, True)
+    y = x.float() @ w.float()
+    torch.testing.assert_close(out, torch.relu(y).bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(sums, y.sum(1).bfloat16(), atol=0, rtol=0)

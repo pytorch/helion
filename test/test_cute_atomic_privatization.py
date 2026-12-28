@@ -88,6 +88,32 @@ def _row_sum_scatter(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_row_scatter(
+    values: torch.Tensor, buckets: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """Every row less its sum, ``out[buckets[r, c]] += values[r, c] - sum``:
+    the adds loop over the reduced columns."""
+    for tile_r in hl.tile(values.size(0)):
+        row = values[tile_r, :]
+        row = row - row.sum(-1).unsqueeze(1)
+        hl.atomic_add(out, [buckets[tile_r, :]], row)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _centered_head_scatter(
+    values: torch.Tensor, bias: torch.Tensor, buckets: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``_centered_row_scatter`` of ``[heads, queries, keys]`` values and a
+    ``[queries, keys, heads]`` bias."""
+    for tile_h, tile_q in hl.tile(values.shape[:2]):
+        row = values[tile_h, tile_q, :] + bias[tile_q, :, tile_h].permute(2, 0, 1)
+        row = row - row.sum(-1).unsqueeze(2)
+        hl.atomic_add(out, [buckets[tile_q, :].unsqueeze(0)], row)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _bucket_sums_then_read(
     values: torch.Tensor, buckets: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
@@ -374,13 +400,33 @@ def _codes(
             [1, 32, 64],
             [1, 2, 64, 1],
         ),
+        # A row adds 512 times: 256 rows of a thread each would leave 16 CTAs.
+        # The default threads split the rows.
+        (
+            _centered_row_scatter,
+            (torch.randn(4096, 512), torch.zeros(4096, 512).int(), torch.zeros(32)),
+            [4],
+            None,
+        ),
+        # The bias is contiguous across the heads, which share its packets.
+        (
+            _centered_head_scatter,
+            (
+                torch.randn(12, 256, 512),
+                torch.randn(256, 512, 12),
+                torch.zeros(256, 512).int(),
+                torch.zeros(32),
+            ),
+            [4, 1],
+            None,
+        ),
     ],
 )
 def test_the_seed_fills_each_loop_nest_from_the_inside(
     kernel: helion.Kernel,
     args: tuple[torch.Tensor, ...],
     block_sizes: list[int],
-    num_threads: list[int],
+    num_threads: list[int] | None,
 ) -> None:
     with cpu_render_target():
         spec = cpu_bind(kernel, args).config_spec
@@ -393,7 +439,7 @@ def test_the_seed_fills_each_loop_nest_from_the_inside(
         and not seed.config.get("cute_grid_lane_jam")
     ]
     assert seed["block_sizes"] == block_sizes
-    assert seed["num_threads"] == num_threads
+    assert seed.get("num_threads") == num_threads
 
 
 def _scatter_bound(batch: int) -> BoundKernel:

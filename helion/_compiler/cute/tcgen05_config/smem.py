@@ -973,9 +973,10 @@ def default_layout_smem_bytes(
     ``partial_output_row_stage_fits``) to the leading stage chunk.
     ``sched_stage_count`` charges the scheduler warp's work-tile mailbox
     stages past the ones the small-allocation allowance covers
-    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``). When ``a_source_tmem`` is True
-    on a prologue kernel, ``ab_bytes`` includes the TMEM-A raw-A stage delta,
-    alignment slack, and prologue mbarriers.
+    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``). An operand prologue aligns
+    the AB rings to 1 KiB and adds barriers even if a register transform
+    writes directly into the operand ring. Omitting them can admit
+    make_layout((2, 256), ...) for two FP32 bias rows when only one fits.
     """
     bn = stacked_bn(state, bn)
     constraints = state.ab_stages_three_search_constraints
@@ -997,7 +998,7 @@ def default_layout_smem_bytes(
         ab_stages=ab_stages,
         cluster_m=cluster_m,
     )
-    if state.prologue_active and a_source_tmem:
+    if state.prologue_active:
         p_stage_bytes, p_align_slack = prologue_stage_and_align_smem_bytes(
             prologue_active=True,
             prologue_side=state.prologue_side or "A",
@@ -1012,13 +1013,13 @@ def default_layout_smem_bytes(
             bn=bn,
             bk=bk,
             cluster_m=cluster_m,
-            a_source_tmem=True,
+            a_source_tmem=a_source_tmem,
             a_prologue_k_vec_count=state.a_prologue_k_vec_count,
         )
         ab_bytes += (
             p_stage_bytes * ab_stages
             + p_align_slack
-            + prologue_mbar_smem_bytes(ab_stages, a_source_tmem=True)
+            + prologue_mbar_smem_bytes(ab_stages, a_source_tmem=a_source_tmem)
         )
     if facts is None:
         output_itemsize = 4
@@ -1816,6 +1817,54 @@ def partial_output_row_stage_fits(
         extra_stage_bytes=tcgen05_partial_output_row_stage_smem_bytes(
             rows=rowvec_facts.rows, bn=bn, slots=slots, promote_f32=promote_f32
         ),
+    )
+
+
+def producer_row_stage_bytes(
+    state: CuteTcgen05Config, config: Mapping[str, object], *, bm: int, bn: int
+) -> int:
+    """Bias rows staged beside the rings of an aux producer warp.
+
+    Each output store copies its tile of a bias into shared memory behind its
+    own C ring, and the next ring starts on a whole KiB:
+
+        tcgen05_sD_ptr = cute.arch.alloc_smem(cutlass.BFloat16, ..., alignment=1024)
+        tcgen05_aux_rowvec_smem_ptr_0 = cute.arch.alloc_smem(cutlass.BFloat16, 256)
+        tcgen05_sD_ptr_1 = cute.arch.alloc_smem(cutlass.BFloat16, ..., alignment=1024)
+        tcgen05_aux_rowvec_smem_ptr_1 = cute.arch.alloc_smem(cutlass.BFloat16, 256)
+
+    Leaving out these 2 KiB admits a 256x256x64 pair with four AB stages, one
+    BF16 matrix and two outputs. ptxas then refuses it: "uses too much shared
+    data (0x38c4c bytes, 0x38c00 max)". Whole output tiles stage the row, in
+    FP32, only ahead of the accumulator wait (``pre_acc_wait``).
+    """
+    rowvec_facts = state.rowvec_aux_facts
+    if rowvec_facts is None:
+        return 0
+    extents = state.matmul_compile_time_static_extents
+    whole = extents is not None and all(
+        isinstance(extent, int) and extent % block == 0
+        for extent, block in zip(extents[:2], (bm, bn), strict=True)
+    )
+    if not whole:
+        rows = [bn * row.itemsize for row in rowvec_facts.rows]
+    elif (
+        config.get(TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY)
+        == TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
+    ):
+        rows = [
+            tcgen05_rowvec_stage_smem_bytes(
+                rows=(row,), bn=bn, epi_warps=epi_warps_knob(config)
+            )
+            for row in rowvec_facts.rows
+        ]
+    else:
+        return 0
+    if rowvec_facts.output_count < 2:
+        return sum(rows)
+    return sum(
+        tcgen05_round_up_smem_bytes(row, TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES)
+        for row in rows
     )
 
 

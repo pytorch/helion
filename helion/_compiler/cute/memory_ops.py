@@ -5505,6 +5505,21 @@ def _store_access_site(
     mask_expr = _cute_combined_mask(
         state, mask_subscript, extra_mask, tensor=tensor, for_store=True
     )
+    from .tcgen05.row_reduction import TILE_REDUCTION_STORE_KEY
+
+    if state.fx_node is not None and state.fx_node.meta.get(TILE_REDUCTION_STORE_KEY):
+        from .atomic_ops import _cute_leader_predicate
+        from .atomic_ops import _cute_leader_thread_axes
+
+        # psum[tm.id, tn.id] has one output per tile. Both reductions
+        # broadcast their result. The lane splitter moves the store
+        # past the final reduction. Elect one writer across the axes of the
+        # tile that have threads: [32, 1] has none for its one column.
+        leader = _cute_leader_predicate(
+            _cute_leader_thread_axes(state, list(subscript))
+        )
+        if leader is not None:
+            mask_expr = f"({mask_expr}) and ({leader})" if mask_expr else leader
     mask_expr = _compressed_split_bounds(state, tensor, index_exprs, mask_expr)
     site = AccessSite(tensor_name, index_exprs, regions, mask_expr)
     return site, value_readdressed, topk

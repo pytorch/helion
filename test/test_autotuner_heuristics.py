@@ -13669,7 +13669,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         k_fragment = MagicMock()
         k_fragment.low = 16
         k_fragment.high = TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K
-        state = CuteTcgen05Config(MagicMock())
+        axis = MagicMock(registered_bounds=None)
+        state = CuteTcgen05Config(MagicMock(block_sizes=[axis, axis, axis]))
         state.cluster_m2_search_constraints = Tcgen05ClusterM2SearchConstraints(
             static_k=128,
             max_k_tiles=TCGEN05_TWO_CTA_MAX_K_TILES,
@@ -14612,7 +14613,15 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
         self.assertFalse(spec.tcgen05.exact_shape_aux_kernel_detected)
         flat_keys = {key for key, _count, _is_sequence in spec.flat_key_layout()}
         self.assertNotIn(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, flat_keys)
-        self.assertNotIn(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, flat_keys)
+        self.assertIn(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, flat_keys)
+        self.assertTrue(
+            any(
+                config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+                == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+                and config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) == 0
+                for config in spec.compiler_seed_configs
+            )
+        )
         self.assertFalse(
             any(
                 config.config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
@@ -14624,6 +14633,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             any(
                 config.config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
                 == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+                and config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0)
                 for config in spec.compiler_seed_configs
             )
         )

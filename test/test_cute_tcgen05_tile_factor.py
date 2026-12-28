@@ -804,6 +804,40 @@ def _batched_per_strip_128_clc_cpu(
     return out, pmax
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_widened_n_clc_groups_and_ring_depth(dtype: torch.dtype) -> None:
+    with gb300_target(), forbid_cuda_work():
+        d = 128
+        for m, h, k, expand in (
+            (8192, 32, 2048, True),
+            (8192, 32, 384, True),
+            (8192, 32, 320, False),
+            (768, 160, 2048, True),
+            (256, 160, 2048, True),
+        ):
+            x = torch.empty(m, k, dtype=dtype)
+            w = torch.empty(h, d, k + 8, dtype=dtype)[..., :k]
+            scale = torch.empty(d, dtype=dtype)
+            out = torch.empty(m, h, d, dtype=dtype)
+            bound = _q_proj_qknorm_mhd_cpu._bind_isolated((x, w, scale, out, 1e-6))
+            gen = bound.config_spec.create_config_generation()
+            options = {
+                (tuple(c["block_sizes"]), c["l2_groupings"][0], c["tcgen05_ab_stages"])
+                for _, seed in gen.seed_flat_config_pairs()
+                if (c := seed.config).get("tcgen05_tile_factor") == 2
+                and c["tcgen05_persistence_model"] == "clc_persistent"
+                and c.get("tcgen05_fallback_cluster")
+            }
+            expected = {((256, 64), 1, 6)}
+            if k % 128 == 0:
+                expected.add(((256, 128), 1, 3))
+            if expand:
+                expected.add(((256, 64), 1, 5))
+                if m > 256:
+                    expected.add(((256, 64), 2, 5))
+            assert options == expected
+
+
 def test_batched_per_strip_128_clc_seed_and_repair_codegen() -> None:
     """Batched 32-bit per_strip_128 tile-factor kernels emit and preserve a
     clc_persistent + role_local_with_scheduler + epi_subtile_n=16 2-CTA seed

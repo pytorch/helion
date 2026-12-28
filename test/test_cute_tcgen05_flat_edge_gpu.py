@@ -41,7 +41,9 @@ from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
 from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
+from helion._testing.cute_dense_tcgen05 import clustered_edge_config
 from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
+from helion._testing.cute_dense_tcgen05 import paired_m_hybrid_store_config
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import promoted_bias_mm_into
@@ -72,6 +74,19 @@ def _promotes_b200_defaults() -> bool:
     ) in CuteTcgen05DefaultTileHeuristic.PROMOTE_TARGETS and (
         torch.cuda.get_device_properties(device).multi_processor_count >= 148
     )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_column(
+    a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor, out: torch.Tensor
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        out[rows, cols] = (acc + bias[rows].to(torch.float32)[:, None]).to(out.dtype)
 
 
 @helion.kernel(static_shapes=True)
@@ -131,6 +146,19 @@ def _gemm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Ten
 # The direct (register-to-global) store of
 # ``test_batched_256_row_pairs_run_aligned_widths``.
 _DIRECT: dict[str, object] = {"tcgen05_c_store_mode": "direct"}
+
+
+def _check_bias_mm(m: int, n: int, k: int, config: helion.Config) -> None:
+    def sample(*size: int) -> torch.Tensor:
+        return torch.randint(-2, 3, size, device=DEVICE, dtype=torch.bfloat16)
+
+    a, b, bias = sample(m, k), sample(n, k).T, sample(n)
+    out = torch.full((m, n), torch.nan, dtype=a.dtype, device=DEVICE)
+    bound = bias_mm_into.bind((a, b, bias, out))
+    bound.set_config(config)
+    bound(a, b, bias, out)
+    expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 def _flat_config(block_sizes: list[int], stages: int = 4) -> helion.Config:
@@ -442,6 +470,33 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             torch.testing.assert_close(
                 out, torch.bmm(a.float(), b.float()), rtol=1e-2, atol=1e-1
             )
+
+    def test_multicast_pair_straddling_an_n_edge(self) -> None:
+        # More clusters than resident slots. Publishing the last pair of
+        # columns in different phases can multicast A from a different row.
+        _check_bias_mm(3904, 3928, 488, clustered_edge_config(2))
+        # Fifteen whole columns. Pair the last with an empty column.
+        _check_bias_mm(3904, 3840, 488, clustered_edge_config(2))
+
+    def test_padded_n_cluster_across_waves(self) -> None:
+        # 17 x 11 tiles, spanning multiple waves. The last pair in each row
+        # skips D and can receive a live tile on the next iteration.
+        _check_bias_mm(
+            4224,
+            2648,
+            488,
+            helion.Config(
+                block_sizes=[256, 256, 64],
+                l2_groupings=[4],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_cluster_n=2,
+                tcgen05_ab_stages=6,
+                tcgen05_acc_stages=2,
+                tcgen05_c_stages=2,
+                tcgen05_strategy="role_local_monolithic",
+            ),
+        )
 
     def test_ragged_batched_pairs_split_full_and_fringe_tiles(self) -> None:
         # Attention scores over 300-row matrices on the pairs, with the
@@ -1199,6 +1254,49 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         torch.testing.assert_close(
             out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
         )
+
+    def test_rows_that_no_one_cta_tile_divides_match_torch(self) -> None:
+        # NaN lies past the last row and column of every input, so a read
+        # past an edge spoils an output. The default runs, and one seed for
+        # every other tile of a CTA pair. The pairs clip the last rows.
+        g = torch.Generator(device=DEVICE).manual_seed(0)
+
+        def inner(*shape: int) -> torch.Tensor:
+            t = torch.full([s + 8 for s in shape], float("nan"), device=DEVICE)
+            box = tuple(slice(s) for s in shape)
+            t[box] = torch.randint(-1, 2, shape, generator=g, device=DEVICE).float()
+            return t.to(torch.bfloat16)[box]
+
+        for m, n, k, kernel in (
+            (139, 512, 1536, plain_mm_into),
+            (278, 768, 768, bias_mm_into),
+            (390, 320, 256, rank_two_aux),
+        ):
+            a, b = inner(m, k), inner(n, k).T
+            expected = a.float() @ b.float()
+            out = torch.empty(m, n, device=DEVICE, dtype=a.dtype)
+            args: tuple[torch.Tensor, ...] = (a, b, out)
+            if kernel is bias_mm_into:
+                row = inner(n)
+                args, expected = (a, b, row, out), expected + row.float()
+            elif kernel is rank_two_aux:
+                matrix = inner(m, n)
+                args, expected = (a, b, matrix), expected + matrix.float()
+            bound = kernel.bind(args)
+            spec = bound.config_spec
+            configs = {
+                tuple(config.config["block_sizes"]): config
+                for config in reversed(spec.compiler_seed_configs)
+                if config.config.get("tcgen05_cluster_m") == 2
+            }
+            self.assertTrue(configs)
+            default = spec.default_config()
+            configs[tuple(default.config["block_sizes"])] = default
+            for config in configs.values():
+                out.fill_(float("nan"))
+                result = bound.compile_config(config)(*args)
+                result = out if result is None else result
+                self.assertTrue(torch.equal(result, expected.to(a.dtype)), (m, config))
 
     @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
     def test_single_edge_k_tail_defaults_run_the_128_row_pair(self) -> None:
@@ -2300,11 +2398,67 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
             bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
         )
 
+    @unittest.skipUnless(_promotes_b200_defaults(), "seeds a B200-sized grid")
+    def test_bias_pair_seeds_clip_partial_rows_and_columns(self) -> None:
+        # Both grids fill 64 CTA pairs. The N edge also clips the bias
+        # vector load to the last 40 columns of its 64-column tile.
+        def integers(*shape: int) -> torch.Tensor:
+            return torch.randint(-2, 3, shape, device=DEVICE, dtype=torch.bfloat16)
+
+        for kernel, m, n, k, width in (
+            (bias_mm_into, 1000, 1024, 2048, 128),
+            (_add_column, 1000, 1024, 2048, 128),
+            (bias_mm_into, 512, 1000, 1280, 64),
+        ):
+            length = m if kernel is _add_column else n
+            x = integers(m + 128, k)
+            w = integers(n + 128, k)
+            bias = integers(length + 128)
+            x[m:].zero_()
+            w[n:].zero_()
+            bias[length:].fill_(float("nan"))
+            padded = torch.empty(m + 128, n + 128, device=DEVICE, dtype=x.dtype)
+            out = padded[:m, :n]
+            args = (x[:m], w[:n].T, bias[:length], out)
+            bound = kernel._bind_isolated(args)
+            config = next(
+                seed
+                for seed in bound.config_spec.compiler_seed_configs
+                if seed.get("tcgen05_cta_group") == "two"
+                and seed.get("block_sizes") == [128, width, 64]
+            )
+            code = bound.to_code(config)
+            self.assertIn(f"CtaGroup.TWO, (128, {width})", code)
+            if n % width:
+                self.assertIn("pred=tcgen05_aux_rowvec", code)
+            fn = bound.compile_config(config, allow_print=False)
+            for zero_edge in (False, True):
+                if zero_edge:
+                    # A skipped final tile must not leave the NaN sentinel
+                    # in place of the expected zeros.
+                    bias[:length].zero_()
+                    if m % 128:
+                        x[m // 128 * 128 :].zero_()
+                    if n % width:
+                        w[n // width * width :].zero_()
+                padded.fill_(float("nan"))
+                fn(*args)
+                # Small integers make the FP32 accumulation exact.
+                addend = bias[:m, None] if kernel is _add_column else bias[:n]
+                expected = (x[:m].float() @ w[:n].float().T + addend.float()).to(
+                    out.dtype
+                )
+                torch.testing.assert_close(
+                    out.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
+                )
+                self.assertTrue(padded[m:].isnan().all())
+                self.assertTrue(padded[:m, n:].isnan().all())
+
     def test_bias_epilogue_runs_the_256_row_pair_family(self) -> None:
         # Auxiliary epilogues are detected after planning, so a bf16 bias GEMM
         # at 1000^3 is admitted to the edge family on the 128x128 tile count
-        # but runs the family's 256x256 pairs (the 128-row pair excludes aux
-        # kernels): its cluster_m=2 seeds compile and match torch.
+        # but runs the family's 256x256 pairs (the 128-row broadcast pair
+        # needs whole K tiles): its cluster_m=2 seeds compile and match torch.
         a = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(1000, 1000, device=DEVICE, dtype=torch.bfloat16)
         bias = torch.randn(1000, device=DEVICE, dtype=torch.bfloat16)
@@ -2549,6 +2703,24 @@ def _fp8_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
     """helion.inductor's transposed skinny products: out.T = b.T @ a.T, an
     N-contiguous output, the operands as views of a and b."""
+
+    def test_k_threaded_dots_with_unaligned_weights(self) -> None:
+        for n, dtype in ((2, torch.bfloat16), (8, torch.float16)):
+            a = torch.randint(-2, 3, (67, 1024), device=DEVICE).to(dtype)
+            b = torch.randint(-2, 3, (1024, 2 * n), device=DEVICE).to(dtype)[:, ::2]
+            bias = torch.arange(n, device=DEVICE, dtype=dtype)
+            out = torch.empty((67, n), device=DEVICE, dtype=dtype)
+            args = (a, b, bias, out)
+            spec = bias_mm_into._bind_isolated(args).config_spec
+            seeds = [c for c in spec.compiler_seed_configs if c.get("num_threads")]
+            self.assertTrue(seeds)
+            expected = (a.float() @ b.float() + bias.float()).to(dtype)
+            for seed in seeds:
+                bound = bias_mm_into._bind_isolated(args)
+                bound.set_config(seed)
+                out.fill_(float("nan"))
+                bound(*args)
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     def test_small_n_runs_one_zero_filled_tile(self) -> None:
         # A transposed GEMV (N = 4): the default's 8-column tcgen05 tile,
@@ -3069,6 +3241,11 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
 
 @skipIfNotCUDA()
 class TestCuteTcgen05AlignedExtendedEpilogue(RefEagerTestDisabled, TestCase):
+    def test_paired_m_hybrid_store_preserves_both_rows_of_tiles(self) -> None:
+        # Four stages and an odd number of epilogue subtiles expose premature
+        # reuse of the first half's SMEM while its TMA stores are in flight.
+        _check_bias_mm(3072, 3328, 968, paired_m_hybrid_store_config())
+
     def test_elementwise_epilogues_run_aligned_width_pairs(self) -> None:
         # A ReLU of the accumulator on the 256x224 pair, over N = 4096: 18
         # whole tiles and a clipped one (64 wide).

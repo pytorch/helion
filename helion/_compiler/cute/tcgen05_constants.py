@@ -20,6 +20,9 @@ from typing import cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+# Warp MMA tiles that can compete with a native tile on scalar copies.
+COLLECTIVE_M_SIZES = (32, 64, 128)
+
 # Validated CtaGroup.TWO autotune/runtime envelope for the B200 CuTe path.
 # Re-verify the K-cap runtime and guard-boundary tests before raising the
 # K-tile threshold or broadening the tile shape.
@@ -120,6 +123,11 @@ TCGEN05_TWO_CTA_DEEP_AB_STAGES = 6
 # in 2x2 clusters with a 64x10 K ring for fp16 1024^3).  Admitted by the
 # search projection and seeded when the 256x256 grid is below the SM count.
 TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS = (128, 64)
+# Whole K steps shared by the one-wave seed builder and the tile check.
+TCGEN05_ONE_WAVE_BLOCK_KS = (
+    TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K,
+    TCGEN05_TWO_CTA_EDGE_K_TAIL_BLOCK_K,
+)
 # N tiles of the one-wave family's 128-row CTA pair (each CTA owns 64 rows),
 # widest first (``tcgen05_config.repair.plain_pair128_widths``). The 64-wide
 # pair is cuBLAS's tile for the grids the 128-wide one leaves half empty
@@ -1374,8 +1382,9 @@ def tcgen05_aux_prefetch_bytes_per_thread(
 # per-CTA grid leaves fully exposed shortens (the 256x256 CTA-pair two-output
 # epilogue: 16.9 -> 14.5 us with two groups at the (128, 32) subtile). More
 # groups add SMEM and barrier traffic without more pipe throughput (warps
-# ``w``, ``w + 4``, ``w + 8`` share one SMSP), so 3 and 4 are admitted but
-# unseeded. The block grows to ``4G + 2`` warps with no ``setmaxnreg`` split
+# ``w``, ``w + 4``, ``w + 8`` share one SMSP). The 16-bit transcendental
+# seeds can use further groups to cover stalls in the epilogue.
+# The block grows to ``4G + 2`` warps with no ``setmaxnreg`` split
 # (every split of the 10-warp block hung: the CTA register pool is the launch
 # allocation ptxas picks after seeing the split) and ``min_blocks_per_mp=1``
 # so ptxas caps the per-thread allocation at ``65536 / threads``.

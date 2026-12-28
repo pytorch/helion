@@ -99,6 +99,7 @@ def _run_swap_ab(
     pid_type: str = "persistent_interleaved",
     ab_stages: int = 4,
     cluster_m: int = 1,
+    direct_aux_placement: str | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     bound = kernel._bind_isolated(args)
     cfg = dict(bound.config_spec.default_config().config) | {
@@ -113,6 +114,9 @@ def _run_swap_ab(
     }
     if "tcgen05_split_k" in cfg:
         cfg["tcgen05_split_k"] = 1
+    if direct_aux_placement is not None:
+        cfg["tcgen05_c_store_mode"] = "direct"
+        cfg["tcgen05_aux_load_placement"] = direct_aux_placement
     bound.config_spec.normalize(cfg, _fix_invalid=False)
     fn = bound.compile_config(helion.Config(**cfg), allow_print=False)
     return fn(*args)
@@ -176,6 +180,26 @@ def test_swap_ab_partial_and_full_m_epilogues() -> None:
     torch.testing.assert_close(
         got32, (x32.float() @ b32.float()).to(x32.dtype), rtol=1e-2, atol=2e-2
     )
+
+
+def test_swap_ab_direct_aux_wait_placement() -> None:
+    torch.manual_seed(3)
+    x = torch.randn((16, 256), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    b = torch.randn((256, 256), device=DEVICE, dtype=torch.bfloat16).T * 0.1
+    res = torch.randn_like(x) * 0.1
+    ref = (x.float() @ b.float() + res.float()).to(x.dtype)
+    results = []
+    for placement in ("post_acc_wait", "pre_acc_wait"):
+        got = _run_swap_ab(
+            _residual_mm,
+            (x, b, res),
+            block_sizes=[8, 64, 128],
+            direct_aux_placement=placement,
+        )
+        assert isinstance(got, torch.Tensor)
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=2e-2)
+        results.append(got)
+    torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
 
 
 def test_swap_ab_col_major_and_multi_output() -> None:

@@ -713,17 +713,18 @@ class Backend(abc.ABC):
         """Whether a multi-dim reduction chain ``merge_reduction_dims`` cannot
         flatten is a refusal (``BackendUnsupported``) rather than lowered as
         its chain of single-dim reductions, unless
-        ``defer_unmerged_reduction_chain`` requires a complete backend owner."""
+        ``defer_unmerged_reduction_chain`` says that the backend lowers it."""
         return False
 
     def defer_unmerged_reduction_chain(
         self, result: torch.fx.Node, source: torch.fx.Node, dims: tuple[int, ...]
     ) -> bool:
-        """Require a complete backend owner for an otherwise unsupported chain.
+        """Whether this backend lowers a chain that cannot be merged itself.
 
-        Returning True retains the original producer coordinates. The backend
-        must reject code generation if that complete owner cannot lower it;
-        this is not permission to use an unsupported scalar reduction chain.
+        Returning True retains the original producer coordinates and the chain
+        of single-dim reductions. The backend then lowers the chain as one
+        reduction or as its single-dim reductions. Where it can do neither, it
+        must reject code generation.
         """
         return False
 

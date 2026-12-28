@@ -275,3 +275,12 @@ def test_shrink_wide_automatic_axis_has_bounded_work(size: int, expected: int) -
     assert shrink_auto_thread_counts([CountedSize(size)], threads, expected) == expected
     assert probes > 0
     assert threads == [expected]
+
+
+@pytest.mark.cpu_only
+def test_shrink_free_axis_before_reduction_axis() -> None:
+    """For sum(acc, 0), keep one thread per row and loop over columns."""
+    threads = [0, 0]
+    used = shrink_auto_thread_counts([32, 128], threads, 256, reduction_axes=(0,))
+    assert used == 256
+    assert threads == [0, 8]  # Zero keeps all 32 rows on threads.

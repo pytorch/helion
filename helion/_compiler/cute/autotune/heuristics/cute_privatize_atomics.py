@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import sympy
@@ -20,6 +21,8 @@ from .cute import _seq_config_list
 from .cute import _stride_one_loads
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
@@ -39,7 +42,8 @@ class CutePrivatizeAtomicsHeuristic(AutotunerHeuristic):
     ``SEED_INNER_ELEMENTS`` elements and one thread per element up to the
     thread budget, every axis outward takes what is left of both, and each
     thread runs its reductions serially, so the tile's threads are all of
-    the CTA's.
+    the CTA's.  Adds that loop over a reduction dim themselves get a tile of
+    whole rows instead (``_row_blocks``).
 
     Between those two, ``_jam_seed`` turns on ``cute_grid_lane_jam`` for one
     grid tile whose innermost axis is the stride-1 dimension of a tensor the
@@ -97,10 +101,10 @@ class CutePrivatizeAtomicsHeuristic(AutotunerHeuristic):
         spec = env.config_spec
         seeds = [Config(cute_privatize_atomics=True)]
         tiled = set(spec.block_sizes.valid_block_ids())
-        blocks: dict[int, int] = {}
+        blocks = cls._row_blocks(env, device_ir, tiled)
         threads: dict[int, int] = {}
         paths = tile_loop_paths(device_ir, device_ir.graphs)
-        for path in paths:
+        for path in () if blocks else paths:
             elements = cls.SEED_TILE_ELEMENTS
             budget = cls.SEED_THREADS
             axes = list(
@@ -143,10 +147,41 @@ class CutePrivatizeAtomicsHeuristic(AutotunerHeuristic):
             for block_id, count in threads.items()
             if block_id in threaded
         )
-        if counts:
+        # The default threads split the rows of ``_row_blocks``.
+        if counts and threads:
             values["num_threads"] = _seq_config_list(spec.num_threads, counts)
         seeds.append(Config.from_dict(values))
         return seeds
+
+    @classmethod
+    def _row_blocks(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, tiled: set[int]
+    ) -> dict[int, int]:
+        """The tile of a kernel that adds whole rows, ``{}`` for another one.
+
+        T5 adds the gradient of its position bias beside a sum over the keys:
+
+            for tile_h, tile_q in hl.tile([12, 512]):
+                row = grad[tile_h, tile_q, :] * p
+                row = row - p * row.sum(-1).reshape([tile_h, tile_q, 1])
+                hl.atomic_add(out, [bucket], row)
+
+        Every element of the tile adds 512 times, so a tile of [8, 256] left
+        four CTAs, 580 us. The rows of one CTA are neighbors along the axis that
+        most of the loaded elements are contiguous on. Here that is the bias
+        [queries, keys, heads]. The heads of a query share its packets, and
+        four queries of a head took 86 us against 47 us for four heads.
+        """
+        keys = _scattered_rdims(env, device_ir)
+        if not keys or not tiled:
+            return {}
+        row = math.prod(env.block_sizes[key].size_hint() for key in keys)
+        elements = _contiguous_elements(env, device_ir)
+        axis = max(sorted(tiled, reverse=True), key=elements.__getitem__)
+        spec = env.config_spec.block_sizes
+        fragment = spec.block_id_lookup(axis)._fragment(env.config_spec)
+        rows = max(fragment.low, min(fragment.high, cls.SEED_TILE_ELEMENTS // row))
+        return {**dict.fromkeys(tiled, 1), axis: 1 << (rows.bit_length() - 1)}
 
     @classmethod
     def _jam_seed(
@@ -239,6 +274,56 @@ class CutePrivatizeAtomicsHeuristic(AutotunerHeuristic):
         return Config.from_dict(config)
 
 
+def _scattered_rdims(env: CompileEnvironment, device_ir: DeviceIR) -> set[int]:
+    """The reduction dims whose elements privatized atomics add one by one."""
+    host = device_ir.host_function
+    if host is None:
+        return set()
+    with host:
+        targets = privatizable_atomic_targets(env, device_ir, allow_unbound=True)
+        return {
+            block_id
+            for node in _privatized_adds(device_ir, targets)
+            if isinstance(node.args[2], torch.fx.Node)
+            for dim in node.args[2].meta["val"].shape
+            if (block_id := env.resolve_block_id(dim)) is not None
+            and env.block_sizes[block_id].reduction
+        }
+
+
+def _contiguous_elements(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> dict[int, int]:
+    """The elements of the loaded tensors whose stride-1 dim each block walks."""
+    elements = {block.block_id: 0 for block in env.block_sizes}
+    symbols = {
+        _symint_sympy_expr(block.var): block.block_id for block in env.block_sizes
+    }
+    for info in device_ir.graphs:
+        for tensor, sizes, unit in _stride_one_loads(info.graph):
+            size = sizes[unit]
+            if size is not None and size in symbols:
+                elements[symbols[size]] += tensor.numel()
+    return elements
+
+
+def _privatized_adds(
+    device_ir: DeviceIR, targets: frozenset[int]
+) -> Iterator[torch.fx.Node]:
+    """The atomic adds into ``targets`` (storages,
+    ``privatizable_atomic_targets``)."""
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            if (
+                node.op == "call_function"
+                and node.target is atomic_add
+                and isinstance(target := node.args[0], torch.fx.Node)
+                and isinstance(tensor := target.meta.get("val"), torch.Tensor)
+                and id(tensor.untyped_storage()) in targets
+            ):
+                yield node
+
+
 def _atomic_value_loads(
     device_ir: DeviceIR, targets: frozenset[int]
 ) -> set[torch.fx.Node]:
@@ -248,25 +333,16 @@ def _atomic_value_loads(
     not those of their indices (``buckets`` in ``hl.atomic_add(out,
     [buckets[tile]], total)``)."""
     loads: set[torch.fx.Node] = set()
-    for info in device_ir.graphs:
-        for node in info.graph.nodes:
-            if not (
-                node.op == "call_function"
-                and node.target is atomic_add
-                and isinstance(target := node.args[0], torch.fx.Node)
-                and isinstance(tensor := target.meta.get("val"), torch.Tensor)
-                and id(tensor.untyped_storage()) in targets
-            ):
+    for node in _privatized_adds(device_ir, targets):
+        todo = [node.args[2]]
+        seen: set[torch.fx.Node] = set()
+        while todo:
+            arg = todo.pop()
+            if not isinstance(arg, torch.fx.Node) or arg in seen:
                 continue
-            todo = [node.args[2]]
-            seen: set[torch.fx.Node] = set()
-            while todo:
-                arg = todo.pop()
-                if not isinstance(arg, torch.fx.Node) or arg in seen:
-                    continue
-                seen.add(arg)
-                if arg.target is language_load:
-                    loads.add(arg)
-                else:
-                    todo.extend(arg.all_input_nodes)
+            seen.add(arg)
+            if arg.target is language_load:
+                loads.add(arg)
+            else:
+                todo.extend(arg.all_input_nodes)
     return loads

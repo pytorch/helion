@@ -70,7 +70,8 @@ def n_edge_cluster_geometry_supported(
     """Prove real tile origins for every peer in a partial-N 2x2 cluster.
 
     K-major B is required by the existing role-local partial-N TMA proof.
-    Padded, entirely invalid peers need a different participation protocol.
+    Padded peers instead use the double-edge protocol admitted by
+    ``repair.padded_n_cluster_supported``.
     """
     if facts.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
         return False

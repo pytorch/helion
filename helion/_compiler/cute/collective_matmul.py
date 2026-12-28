@@ -73,6 +73,7 @@ from .scalar_recipe import build_recipe
 from .scalar_recipe_cache import plan_scalar_recipe_cache
 from .scalar_recipe_rounding import preserve_fp32_multiply_rounding
 from .state import cute_codegen_state
+from .tcgen05_constants import COLLECTIVE_M_SIZES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -561,6 +562,7 @@ def fact_admits_collective_site(
     root: Sequence[int],
     k_block_id: int,
     k_factor: int,
+    graph_id: int | None = None,
 ) -> bool:
     """Whether a contraction attributed to ``fact`` passes the structural proofs.
 
@@ -587,6 +589,10 @@ def fact_admits_collective_site(
     m_block_id = fact.m_block_id
     assert m_block_id is not None
     for graph in graphs:
+        # Two independent loops over the same registered blocks have
+        # equal facts. Check the contraction in the requested loop.
+        if graph_id is not None and graph.graph_id != graph_id:
+            continue
         for node in graph.graph.nodes:
             if node.meta.get(matmul_ops.MATMUL_FACT_ID_META) not in fact_ids:
                 continue
@@ -1134,7 +1140,7 @@ def _mark_collective(
     bk *= k_factor
     if static_k_extent is not None:
         bk = max(16, bk)
-    m_choices = (16, 32, 64, 128) if register_chain else (32, 64, 128)
+    m_choices = (16, *COLLECTIVE_M_SIZES) if register_chain else COLLECTIVE_M_SIZES
     n_choices = (16, 32, 64) if register_chain else (32, 64)
     if bm not in m_choices or bn not in n_choices or bk not in (16, 32, 64, 128):
         return None

@@ -88,6 +88,7 @@ _ROW_REDUCTIONS: dict[object, tuple[str, float]] = {
 }
 _SINK_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 TCGEN05_2D_SINK_OWNER_KEY = "helion_cute_tcgen05_2d_sink_owner"
+TILE_REDUCTION_STORE_KEY = "helion_cute_tile_reduction_store"
 
 
 def sink_uses_col_exchange(sink: Tcgen05RowReductionSink) -> bool:
@@ -422,9 +423,9 @@ def defer_2d_tile_reduction_sink(
     defers when ``result`` (non-``keepdim``) feeds a ``[[leading,] tile_m.id,
     tile_n.id]`` store that :func:`analyze_tcgen05_row_reduction_store` and
     :func:`_reorderable` prove as a 2-D sink of a tcgen05 matmul in the current
-    ``DeviceIR``, and tags ``result.meta[TCGEN05_2D_SINK_OWNER_KEY]`` so
-    codegen refuses the node if the tcgen05 sink does not claim it (e.g. on a
-    non-tcgen05 MMA fallback config).
+    ``DeviceIR``. Tag the reduction for the native epilogue, or its store
+    for the two ordinary reductions when no registered tile can run the
+    native epilogue. Codegen checks the selected owner.
     """
     from ...device_ir import DeviceIR
     from ..aux_tensor import _tcgen05_aux_detector_mma_nodes
@@ -471,7 +472,16 @@ def defer_2d_tile_reduction_sink(
     )
     if sink is None or sink.axis != 2 or not _reorderable(ir.graphs, sink):
         return False
-    result.meta[TCGEN05_2D_SINK_OWNER_KEY] = user
+    from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+    from .search_plan import _registered_m_ceiling
+
+    ceiling = _registered_m_ceiling(CompileEnvironment.current(), sink.tile_shape[0])
+    if ceiling is not None and ceiling < TCGEN05_ONE_CTA_MAX_BLOCK_M:
+        # The registered tile cannot use the column exchange. Keep the two
+        # ordinary reductions and check their physical owner at the store.
+        user.meta[TILE_REDUCTION_STORE_KEY] = True
+    else:
+        result.meta[TCGEN05_2D_SINK_OWNER_KEY] = user
     return True
 
 
