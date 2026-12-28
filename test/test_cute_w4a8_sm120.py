@@ -791,6 +791,7 @@ def _poisoned_workspace(nbytes: int) -> Iterator[None]:
         yield
 
 
+@pytest.mark.sm120
 @pytest.mark.cuda
 @onlyBackends(["cute"])
 @skipIfFn(not_sm120, "needs SM120 hardware")
