@@ -194,6 +194,7 @@ from .cute_fragment_resources import fragment_resource_carrier
 from .cute_fragment_threads import CuteFragmentThreadsHeuristic
 from .cute_fragment_threads import register_fragment_threads_coverage
 from .cute_fragment_warp_scan import register_gather_warp_scan_coverage
+from .cute_fragment_wide_cta import CuteFragmentWideCtaHeuristic
 from .cute_full_chunk_row import CuteFullChunkRowHeuristic
 from .cute_gathered_bf16_mma import CuteGatheredBf16MmaSeed
 from .cute_gemv_fragment_mma import CuteGemvFragmentMmaHeuristic
@@ -405,6 +406,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRaggedKGemmHeuristic,
     CuteCompanionPipelineHeuristic,
     CuteCoalescedTransposeCopyHeuristic,
+    CuteFragmentWideCtaHeuristic,
 )
 
 
