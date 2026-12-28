@@ -1222,6 +1222,7 @@ def _unroll_lane_loads(s: _DeviceBodyState) -> None:
         s.ctx.new_var,
         forced_full=s.folded_lanes,
         constexpr_values=s.ctx.constexpr_values,
+        rename_groups=s.ctx.rename_groups,
     )
     # With sinking the knob belongs to the sunk nest's lane loops
     # (``_normalize_cute_lane_knobs``); a nest that offers none
