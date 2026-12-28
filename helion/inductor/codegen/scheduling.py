@@ -59,6 +59,7 @@ from .overrides import HelionOverrides
 from .sequence import module_key
 from .sequence import note_definition
 from .sequence import predecessor
+from .sequence import predecessor_repeats
 from .tiling import UNROLLED_RDIM_MAX
 from .tiling import natural_tiling
 
@@ -388,6 +389,7 @@ class HelionScheduling(SIMDScheduling):
         after_key: str = "",
         *,
         followed: bool = False,
+        after_repeats: int = 0,
     ) -> str:
         escaped = source.replace("\\", "\\\\").replace('"""', '\\"""')
         # A kernel tuned behind another loads its module under that kernel's
@@ -401,13 +403,12 @@ class HelionScheduling(SIMDScheduling):
         )
         definition = f'{name}_source = """\\\n{escaped}"""\n{name} = {load}.kernel'
         if helion_config.tune_in_sequence:
-            # The kernel's first call is tuned behind the first call of
-            # kernel ``after``, the Helion kernel call just before it, or
-            # alone (helion.inductor.codegen.sequence).
+            # Only an initial run with a successor needs repeat tracking.
+            repeats_arg = f", after_repeats={after_repeats}" if after_repeats else ""
             followed_arg = ", followed=True" if followed else ""
             definition += (
                 f'\n{name} = helion_in_sequence({name}, globals(), "{name}", '
-                f"after={after!r}{followed_arg})"
+                f"after={after!r}{repeats_arg}{followed_arg})"
             )
         return definition
 
@@ -1221,11 +1222,14 @@ class HelionScheduling(SIMDScheduling):
                 after_source,
                 cast("HelionKernel", kernel).call_args(),
             )
+        after_repeats = predecessor_repeats(wrapper) if after is not None else 0
         # gpu=False keeps it out of the compile-time autotune block, which has
         # no PyCodeCache import.
         wrapper.define_kernel(
             name,
-            self.format_kernel_definition(name, src_code, after, after_key or ""),
+            self.format_kernel_definition(
+                name, src_code, after, after_key or "", after_repeats=after_repeats
+            ),
             gpu=False,
             standalone=True,
         )
@@ -1235,7 +1239,12 @@ class HelionScheduling(SIMDScheduling):
                 name,
                 wrapper.lines[-1],
                 self.format_kernel_definition(
-                    name, src_code, after, after_key or "", followed=True
+                    name,
+                    src_code,
+                    after,
+                    after_key or "",
+                    followed=True,
+                    after_repeats=after_repeats,
                 ),
             )
         return name

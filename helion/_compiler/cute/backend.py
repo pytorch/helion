@@ -84,6 +84,7 @@ from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import argreduce_candidate_expr
 from .math_templates import nan_extremum_expr
 from .packet_flush_names import streaming_store_rendered
+from .pdl_release import CUTE_PDL_CAPTURE_OVERLAP_KEY
 from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from .pdl_release import CUTE_PDL_SPREAD_KEY
 from .pdl_release import generic_release_rendered
@@ -1847,6 +1848,37 @@ class CuteBackend(Backend):
         device timer's grid in that window, so the default can be cut there
         and never be compared with the config the search returns."""
         return True
+
+    @classmethod
+    def sequence_configs(
+        cls, config: Config, config_spec: ConfigSpec
+    ) -> dict[str, Config]:
+        """Hold the searched tile and release point fixed while varying PDL."""
+        if not cls.names_releasing_twins(config_spec):
+            return {}
+        source = dict(config.config)
+        if not source.get("cute_pdl"):
+            # A disabled release site can carry an inert "none".
+            source.pop("cute_pdl_release", None)
+        source.pop(CUTE_PDL_SPREAD_KEY, None)
+        out = {
+            mode: type(config).from_dict({**source, "cute_pdl": on})
+            for mode, on in (("off", False), ("on", True))
+        }
+        # Normalization drops the default release when PDL is off.
+        # Emit that spelling so a tile-preserving comparison admits it.
+        if source.get("cute_pdl_release") == CUTE_PDL_RELEASE_DEFAULT:
+            out["off"].config.pop("cute_pdl_release")
+        if config_spec.supports_config_key(CUTE_PDL_SPREAD_KEY):
+            out["spread"] = type(config).from_dict(
+                {**source, "cute_pdl": True, CUTE_PDL_SPREAD_KEY: True}
+            )
+        # Off and spread cannot overlap inputs with the previous call.
+        # Normalization drops the now-inactive capture flag in both.
+        for mode in ("off", "spread"):
+            if mode in out:
+                out[mode].config.pop(CUTE_PDL_CAPTURE_OVERLAP_KEY, None)
+        return out
 
     @classmethod
     def names_releasing_twins(cls, config_spec: ConfigSpec) -> bool:
@@ -3740,6 +3772,7 @@ class CuteBackend(Backend):
         from .autotune.heuristics import CuteCollectiveMatmulHeuristic
         from .autotune.heuristics import postprocess_seed_configs
         from .autotune.heuristics.cute_matmul_lead_seeds import mark_matmul_lead_seeds
+        from .autotune.heuristics.cute_untuned_pointwise import promote_pointwise_seed
         from .pdl_ops import config_conflicts_with_required_owner
         from .scalar_fragment_assertion import requires_assertion_owner
 
@@ -3780,6 +3813,7 @@ class CuteBackend(Backend):
         # appends it, the two-group GELU seed, was named ahead of the
         # filters.)
         mark_matmul_lead_seeds(env, device_ir, configs)
+        promote_pointwise_seed(env, device_ir, configs)
         return configs
 
     def register_coverage_groups(
@@ -4351,10 +4385,10 @@ class CuteBackend(Backend):
           verification (``final_rebenchmark_best``) times the releasing twin
           of such a kernel's fastest finalist and prefers a releasing config
           within a wider band, because the kernel's own timing cannot see
-          what its release saves the kernel launched behind it. (A search
-          keeps ``cute_pdl`` off for a threaded resident or reload
-          reduction sequence, so a finalist that is one has no twin to
-          time.)
+          what its release saves the kernel launched behind it. For a threaded
+          resident or reload reduction the search can time a twin only
+          in back-to-back cycles with a benchmark prelude. Otherwise it
+          keeps ``cute_pdl`` off for that reduction.
           HeuristicSearch reads the mark nowhere, and no kernel of the
           measurement behind this default carried it. A helion.inductor
           kernel without the mark, the last or only kernel of its graph

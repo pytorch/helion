@@ -135,10 +135,10 @@ plain launches leave no gap, and the dependent launch gains nothing there.
 A search that is timed behind those kernels in such replays
 (``autotune_prelude_regime="cycle"``) does not try them either.
 
-Neither this move nor the burst move is a trial for an incumbent that is a
-threaded resident or reload reduction sequence: a search keeps ``cute_pdl``
-off for one (``_repair_reduction_sequence``), so the candidate comes back as
-the incumbent and the search goes on to its next move.
+For a threaded resident or reload reduction, this move returns the
+incumbent without a trial. The burst move can try ``cute_pdl`` on such a
+reduction only when it measures cycles behind an active prelude. Otherwise
+``_repair_reduction_sequence`` keeps it off.
 """
 
 from __future__ import annotations

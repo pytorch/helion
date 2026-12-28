@@ -3476,28 +3476,36 @@ def _hold_unsearched_options(
     return returned
 
 
-def _hold_proposed_launch_release(
+def _hold_proposed_dependent_launch(
     config_spec: ConfigSpec,
     config: dict[str, object],
     overrides: Mapping[str, object],
 ) -> tuple[str, ...]:
-    """Give ``config``, a normalized proposal that reaches a search under
-    ``overrides`` from outside its flat fields
-    (``ConfigSpec.search_proposal``), the release placement that search
-    keeps, in place, and name the option if this changed it.
+    """Apply the flat search's dependent launch policy to a proposal.
 
-    A candidate decoded from a flat config reads ``launch`` as ``auto`` in
-    a search that cannot rank it (``launch_release_measured``,
-    ``CuteConfigGenerationExtension.repair_flat_config``).  A proposal, the
-    configs of an LLM's reply, is decoded from no flat config, so the same
-    step is applied here.  An override of ``cute_pdl_release`` is left to
-    the search, which layers it over the proposal afterwards, as over every
-    candidate."""
+    External proposals skip flat repair. Return the options held back
+    here so a search can explain what changed. Leave fixed overrides
+    for the search to layer over the proposal.
+    """
+    if launch_release_measured(config_spec):
+        return ()
     if (
-        config.get("cute_pdl_release") != "launch"
-        or "cute_pdl_release" in overrides
-        or launch_release_measured(config_spec)
+        config.get("cute_pdl") is True
+        and "cute_pdl" not in overrides
+        and overrides.get(
+            "cute_reduction_sequence", config.get("cute_reduction_sequence")
+        )
+        in THREADED_SEQUENCES
+        and _cute_sequence_tile_holds_warp_lanes(config_spec, {**config, **overrides})
     ):
+        config["cute_pdl"] = False
+        returned = ["cute_pdl"]
+        for key in ("cute_pdl_release", CUTE_PDL_SPREAD_KEY):
+            if key in config and key not in overrides:
+                del config[key]
+                returned.append(key)
+        return tuple(returned)
+    if config.get("cute_pdl_release") != "launch" or "cute_pdl_release" in overrides:
         return ()
     config["cute_pdl_release"] = CUTE_PDL_RELEASE_DEFAULT
     return ("cute_pdl_release",)
@@ -9847,7 +9855,7 @@ class CuteSearchSurface(BackendSearchSurface):
                 config_spec.tcgen05, config, repair_worklist=True
             )
             + _hold_proposed_capture_policy(config_spec, config, overrides)
-            + _hold_proposed_launch_release(config_spec, config, overrides)
+            + _hold_proposed_dependent_launch(config_spec, config, overrides)
             + _hold_unsearched_options(config, overrides)
         )
 

@@ -17,6 +17,7 @@ import json
 import logging
 import math
 from math import inf
+import operator
 import os
 import pickle
 import sys
@@ -43,6 +44,11 @@ from torch.utils._pytree import tree_map_only
 
 from .. import exc
 from .._compat import is_hip
+from ..language._tracing_ops import is_for_loop_target
+from ..language.atomic_ops import ATOMIC_OPS
+from ..language.matmul_ops import dot
+from ..language.memory_ops import load
+from ..language.memory_ops import store
 from ..runtime.config import Config
 from ..runtime.config import _config_key
 from ..runtime.config import _ConfigObjectIdentity
@@ -235,6 +241,190 @@ _MAX_SAMPLED_BASELINE_DRAWS = 64
 # lowerings differ in accumulation order and bf16 roundings (1e-3 or so), a
 # lowering that lost or misread a term by about 1.
 BASELINE_CONSISTENCY_MAX_RELATIVE_L2 = 0.05
+_RANKING_OPS = (torch.ops.aten.topk.default, torch.ops.aten.sort.default)
+_MATMULS = (
+    dot,
+    torch.ops.aten.mm.default,
+    torch.ops.aten.bmm.default,
+    torch.ops.aten.addmm.default,
+    torch.ops.aten.baddbmm.default,
+)
+# Functions of floats to floats that jump.
+_STEPS = frozenset(
+    {
+        torch.ops.aten.ceil,
+        torch.ops.aten.floor,
+        torch.ops.aten.floor_divide,
+        torch.ops.aten.fmod,
+        torch.ops.aten.frac,
+        torch.ops.aten.remainder,
+        torch.ops.aten.round,
+        torch.ops.aten.sgn,
+        torch.ops.aten.sign,
+        torch.ops.aten.trunc,
+    }
+)
+_COMPARISONS = frozenset(
+    getattr(torch.ops.aten, n) for n in ("eq", "ge", "gt", "le", "lt", "ne")
+)
+_CASTS = frozenset(
+    {torch.ops.aten._to_copy, torch.ops.prims.convert_element_type},
+)
+_VIEWS = frozenset(
+    getattr(torch.ops.aten, name)
+    for name in ("expand", "permute", "reshape", "unsqueeze", "view")
+)
+# These keep a value on its side of zero when an ulp of an input moves it, but
+# for a cast that rounds it to zero (``_decides``).
+_KEEP_SIGN = (
+    frozenset(
+        getattr(torch.ops.aten, name) for name in ("abs", "div", "mul", "neg", "relu")
+    )
+    | _CASTS
+    | _VIEWS
+)
+# One ulp of these is what another order of additions changes.  A bf16 input
+# would move by 2^-8 of itself (``_nudged_baseline``).
+_NUDGED_DTYPES = (torch.float32, torch.float64)
+
+
+def _nudge(arg: torch.Tensor) -> None:
+    """Move half of the values one ulp toward zero, at random: a gradient of
+    ones that all move alike still sums to ``n`` times one of them."""
+    draw = torch.Generator(arg.device).manual_seed(0)
+    half = torch.empty_like(arg).bernoulli_(generator=draw)
+    arg.mul_(1 - torch.finfo(arg.dtype).eps * half)
+
+
+def _graphs(kernel: _AutotunableKernel) -> Sequence[torch.fx.Graph]:
+    host_function = getattr(kernel, "host_function", None)
+    return (
+        ()
+        if host_function is None
+        else [i.graph for i in host_function.device_ir.graphs]
+    )
+
+
+def _ranks_of_own_sums(kernel: _AutotunableKernel) -> dict[int, int]:
+    """The columns a row that a top-k or sort of the kernel returns, and the
+    number of scores it takes them from, where these are the result of a loop,
+    a matmul or a reduction of the same kernel (``accuracy.MAX_RANK_SWAPS``)::
+
+        columns = torch.topk(hl.dot(x[i, :], w), 4).indices  # {4: 64}
+        out[i, :] = columns
+
+    None where the kernel stores another integer as well, such as a count, and
+    none of a width that two of them return from rows of other lengths."""
+    ranks: dict[int, set[int]] = {}
+
+    def last_size(node: torch.fx.Node, at: int = 0) -> int:
+        env = cast("BoundKernel[Any]", kernel).env
+        value = tree_flatten(node.meta["val"])[0][at]
+        size = value.shape[-1] if value.ndim else 1
+        for block in env.block_sizes:
+            # The size symbol of a tile. That of x[i, :] stands for a whole row.
+            if (
+                isinstance(size, torch.SymInt)
+                and isinstance(block.var, torch.SymInt)
+                and size._sympy_() == block.var._sympy_()
+            ):
+                size = cast("int", block.size)
+        return env.size_hint(size)
+
+    for graph in _graphs(kernel):
+        sums: set[torch.fx.Node] = set()
+        ranked: set[torch.fx.Node] = set()
+        for node in graph.nodes:
+            source = node.args[0] if node.args else None
+            if source in ranked and (
+                node.args[1] == 1
+                if node.target is operator.getitem
+                else getattr(node.target, "overloadpacket", None) in _CASTS
+            ):
+                ranked.add(node)
+            elif node.target is store or node.target in ATOMIC_OPS:
+                assert isinstance(source, torch.fx.Node)
+                if (
+                    not source.meta["val"].is_floating_point()
+                    and node.args[2] not in ranked
+                ):
+                    return {}
+            if (
+                node.target in _MATMULS
+                or is_for_loop_target(node.target)
+                or torch.Tag.reduction in getattr(node.target, "tags", ())
+                or not sums.isdisjoint(node.all_input_nodes)
+            ):
+                sums.add(node)
+                if node.target in _RANKING_OPS and _ranks_last_dim(node):
+                    ranked.add(node)
+                    assert isinstance(source, torch.fx.Node)
+                    ranks.setdefault(last_size(node, 1), set()).add(last_size(source))
+    return {k: min(rows) for k, rows in ranks.items() if len(rows) == 1}
+
+
+def _ranks_last_dim(node: torch.fx.Node) -> bool:
+    """``torch.topk(x, k, dim)`` and ``torch.sort(x, dim)`` over the last dim."""
+    at = 2 if node.target is torch.ops.aten.topk.default else 1
+    dim = node.args[at] if len(node.args) > at else node.kwargs.get("dim", -1)
+    return dim in (-1, node.meta["val"][1].ndim - 1)
+
+
+def _decides(kernel: _AutotunableKernel) -> bool:
+    """Whether one ulp of an input can change an output of the kernel by any
+    amount: some op compares, rounds, ranks or counts floats, as in
+    ``(x >= 1).float()``.  The sign of an input is no such decision, nor is
+    that of a product of inputs. ``x > 0`` in the backward of a ReLU reads
+    one."""
+
+    def tensors(node: object) -> list[torch.Tensor]:
+        val = node.meta.get("val") if isinstance(node, torch.fx.Node) else None
+        return [t for t in tree_flatten(val)[0] if isinstance(t, torch.Tensor)]
+
+    def underflows(cast: torch.fx.Node) -> bool:
+        """Whether a cast can round a positive number to zero:
+        ``x.to(torch.float16) > 0`` turns at ``x = 2**-25``."""
+        source, result = (tensors(n)[0].dtype for n in (*cast.all_input_nodes, cast))
+        if not source.is_floating_point:
+            return False
+        a, b = torch.finfo(source), torch.finfo(result)
+        return a.tiny * a.eps < b.tiny * b.eps
+
+    def keeps_sign(value: object) -> bool:
+        if not isinstance(value, torch.fx.Node) or value.target is load:
+            return True
+        op = getattr(value.target, "overloadpacket", None)
+        return (
+            op in _KEEP_SIGN
+            and all(map(keeps_sign, value.all_input_nodes))
+            and not (op in _CASTS and underflows(value))
+        )
+
+    for graph in _graphs(kernel):
+        for node in graph.nodes:
+            op = getattr(node.target, "overloadpacket", None)
+            # x // 0.5 is a torch.div(x, 0.5, rounding_mode="floor") here.
+            if op in _STEPS or (
+                node.kwargs.get("rounding_mode") is not None
+                and any(t.is_floating_point() for t in tensors(node))
+            ):
+                return True
+            if (
+                op is None
+                or op in (torch.ops.aten.isinf, torch.ops.aten.isnan)
+                or all(t.is_floating_point() for t in tensors(node))
+                or not any(
+                    t.is_floating_point()
+                    for n in node.all_input_nodes
+                    for t in tensors(n)
+                )
+            ):
+                continue
+            if not (
+                op in _COMPARISONS and node.args[1] == 0 and keeps_sign(node.args[0])
+            ):
+                return True
+    return False
 
 
 def _benchmark_status_succeeded(status: str) -> bool:
@@ -1260,6 +1450,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # such a block) and its file for the benchmark worker (``setup``).
     _benchmark_prelude: BenchmarkPrelude | None = None
     _prelude_path: str | None = None
+    # The columns a row of its rank outputs, and the scores that they are
+    # taken from (``_ranks_of_own_sums``).
+    _ranks: Mapping[int, int] = MappingProxyType({})
     _private_argument_copies_disabled: bool = False
     _benchmark_worker: BenchmarkWorker | None = None
     _phase_cache_id: str | None = None
@@ -1367,6 +1560,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self.args = args
         self.log = log
         self._autotune_metrics = autotune_metrics
+        self._ranks = _ranks_of_own_sums(kernel)
         self._input_bank_count = settings.autotune_benchmark_input_banks
         if settings.autotune_benchmark_input_banks > 1:
             if (
@@ -2345,11 +2539,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         if not skip_consistency:
             conservative = None
             failed = None
+            attempted: list[Config] = []
             try:
                 conservative = self._run_baseline_config(
                     consistency_ref,
                     "Autotuning reference config",
                     shrink=consistency_shrink,
+                    attempted=attempted,
                 )
             except Exception as e:
                 if (
@@ -2366,9 +2562,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 _free_failed_attempt(failed)
                 self._last_baseline_config = execution
                 return promoted
-            reason = relative_l2_disagreement(
-                promoted, conservative, BASELINE_CONSISTENCY_MAX_RELATIVE_L2
+            compare = functools.partial(
+                relative_l2_disagreement,
+                promoted,
+                conservative,
+                BASELINE_CONSISTENCY_MAX_RELATIVE_L2,
+                ranks=self._ranks,
             )
+            reason = compare()
+            if not (reason is None or dist.is_initialized() or _decides(self.kernel)):
+                reason = compare(nudged=self._nudged_baseline(attempted[-1]))
             if reason is not None:
                 self.kernel.maybe_log_repro(self.log.error, self.args, execution)
                 raise exc.AutotuneError(
@@ -2386,10 +2589,24 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
             # Only the promoted result is used by the accuracy check.
             if self._baseline_args_may_cycle:
-                del conservative
+                del conservative, compare
                 gc.collect()
         self._last_baseline_config = execution
         return promoted
+
+    def _nudged_baseline(self, config: Config) -> object:
+        """Run ``config`` with half of its FP32 and FP64 inputs one ulp smaller
+        (None: the run failed).  Where no decision of the kernel can turn
+        (``_decides``), an output that this moves as far as another lowering
+        does holds rounding errors alone (``relative_l2_disagreement``)."""
+        try:
+            return self._run_baseline_config(
+                config, "Autotuning reference config", shrink=False, nudge=True
+            )
+        except Exception as e:
+            if _baseline_failure_is_unrecoverable(e):
+                raise
+            return None
 
     def _run_reference_or_sampled_baseline(
         self, reference: Config, tried: Sequence[Config] = ()
@@ -2637,6 +2854,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         failures: list[Exception] | None = None,
         refused: list[Exception] | None = None,
         attempted: list[Config] | None = None,
+        nudge: bool = False,
     ) -> tuple[object, Sequence[object]]:
         """Compile and run ``config`` on cloned arguments for the accuracy
         baseline: ``(output, args)``, the arguments as the run left them.
@@ -2655,7 +2873,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         that of each attempt this process's code generation refused
         (``_compile_baseline_config``), ``attempted`` every config that was
         tried (``config`` and its smaller block sizes), and ``_kernel_errors``
-        those that are the kernel's own."""
+        those that are the kernel's own.  ``nudge`` moves half of the inputs
+        one ulp toward zero (``_nudged_baseline``)."""
         if failures is None:
             failures = []
         failure: tuple[Exception, Config, str] | None = None
@@ -2675,6 +2894,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             try:
                 if isinstance(compiled, Exception):
                     raise compiled
+                for arg in tree_flatten(new_args)[0] if nudge else ():
+                    if isinstance(arg, torch.Tensor) and arg.dtype in _NUDGED_DTYPES:
+                        _nudge(arg.detach())
                 # The baseline's fresh outputs must not inherit a previous
                 # run's values either (see poison_cached_device_memory).
                 if self.settings.autotune_accuracy_check:
@@ -4091,6 +4313,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     scale_atol_by_expected_rms=self._scale_atol,
                     roundoff=self._roundoff.outputs,
                     fp8_accuracy=self._fp8_accuracy,
+                    ranks=self._ranks,
                 )
                 if os.getenv("CHECK_INPUT_ACCURACY", "1") == "1":
                     if len(self.mutated_arg_indices) > 0:
@@ -4115,6 +4338,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                             scale_atol_by_expected_rms=self._scale_atol,
                             roundoff=self._roundoff.args,
                             fp8_accuracy=self._fp8_accuracy,
+                            ranks=self._ranks,
                         )
         except AssertionError as e:
             if not self.settings.autotune_ignore_errors:
@@ -5959,6 +6183,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             rtol=self._effective_rtol,
             scale_atol=self._scale_atol,
             fp8_accuracy=self._fp8_accuracy,
+            ranks=dict(self._ranks),
             mutated_arg_indices=tuple(self.mutated_arg_indices),
             baseline_post_args_path=baseline_post_args_path,
             check_input_accuracy=os.getenv("CHECK_INPUT_ACCURACY", "1") == "1",

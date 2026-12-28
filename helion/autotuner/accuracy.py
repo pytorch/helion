@@ -18,6 +18,7 @@ from .kernel_args import PortableFunction
 from .kernel_args import _input_tree_leaves
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from typing import Callable
     from typing import Iterator
     from typing import TypeGuard
@@ -289,8 +290,72 @@ _assert_close_equal_nan = functools.partial(torch.testing.assert_close, equal_na
 _allclose_equal_nan = functools.partial(torch.allclose, equal_nan=True)
 
 
+# How far two lowerings may differ, in units of the change that one ulp of the
+# inputs makes.  Two orders of 8 to 8,192 additions differ by 1 to 200 of these,
+# a sum that lost one term in 1,000 by 10,000.
+_ROUNDING_MARGIN = 256
+
+
+# The share of the numbers a top-k returns whose rows may rank other columns
+# under another config of a kernel that computes the scores itself.  A dot
+# whose K loop is split among CTAs adds its products in another order, and two
+# scores that round to neighbouring bf16 values trade places: 2 to 5 of the
+# 4,096 to 65,536 columns that a mixture-of-experts router returns.
+MAX_RANK_SWAPS = 1e-3
+
+
+def _one_score_moved(a: list[int], b: list[int], columns: int) -> bool:
+    """Whether two rows of a top-k over ``columns`` scores differ by one that
+    rounds to another value: it passes the ones beside it, or trades the last
+    rank with a score that the row leaves out::
+
+        [7, 5, 33, 2]  ->  [7, 33, 5, 2]
+        [7, 5, 33, 2]  ->  [7, 33, 2, 40]
+    """
+    last = len(a) - 1
+    if len(set(a)) <= last or len(set(b)) <= last:
+        return False
+    if not all(0 <= column < columns for column in (*a, *b)):
+        return False
+    ranks = [rank for rank, (x, y) in enumerate(zip(a, b, strict=True)) if x != y]
+    first, end = ranks[0], ranks[-1]
+    return any(
+        x[first + 1 : end + 1] == y[first:end] and (x[first] == y[end] or end == last)
+        for x, y in ((a, b), (b, a))
+    )
+
+
+def _swaps_few_ranks(
+    a: torch.Tensor, b: torch.Tensor, ranks: Mapping[int, int] | None
+) -> bool:
+    """Whether two runs of a top-k differ in few rows, each by one score
+    (``_one_score_moved``). ``ranks`` has the number of scores that a row of
+    this many ranks is taken from."""
+    columns = ranks.get(a.shape[-1]) if ranks and a.ndim else None
+    if (
+        columns is None
+        or a.shape != b.shape
+        or a.dtype != b.dtype
+        or a.dtype == torch.bool
+        or a.is_floating_point()
+        or a.is_complex()
+    ):
+        return False
+    b = b.to(a.device)
+    rows = (a != b).any(-1)
+    return int(rows.sum()) <= max(1, MAX_RANK_SWAPS * a.numel()) and all(
+        _one_score_moved(x, y, columns)
+        for x, y in zip(a[rows].tolist(), b[rows].tolist(), strict=True)
+    )
+
+
 def relative_l2_disagreement(
-    actual: object, expected: object, max_relative_l2: float
+    actual: object,
+    expected: object,
+    max_relative_l2: float,
+    *,
+    nudged: object = None,
+    ranks: Mapping[int, int] | None = None,
 ) -> str | None:
     """Why two runs of one kernel under different lowerings disagree (None:
     they agree): a tensor leaf whose non-finite elements differ, whose
@@ -299,14 +364,27 @@ def relative_l2_disagreement(
     differs.  Relative L2 is indifferent to the accumulation order and the
     bf16 roundings two correct lowerings differ in (an MMA against SIMT
     code: 1e-3 or so) and names a lowering that lost or misread a term
-    (near 1).  Integer and boolean leaves must be equal: an index output
+    (near 1).  ``nudged`` is another run of the lowering of ``expected``, with
+    half of its inputs one ulp smaller.  Float leaves that differ by no more
+    than ``_ROUNDING_MARGIN`` times what this moves hold rounding errors alone
+    and agree: the gradient of ``(v / v.sum()).sum()`` is
+    ``1 / s - (v / s**2).sum() = 0``, and each order of the additions leaves
+    another 1e-7.  This holds for a kernel without a decision that one ulp can
+    turn: ``(x >= 1).float()`` moves by 1 at ``x = 1``.  No element may differ
+    by more than ``DEFAULT_TOL``, as in a candidate: ``1 / (x - 1)`` moves by
+    ``2**22`` at ``x = 1 + 2**-22``, and 0 is no rounding error of that.
+    Integer and boolean leaves must be equal: an index output
     whose ties two correct lowerings break differently (an argmax over equal
-    values) counts as a disagreement.  This is stricter than the accuracy
+    values) counts as a disagreement, but for few rows of an output with as
+    many columns a row as a key of ``ranks`` (``_swaps_few_ranks``).  This is
+    stricter than the accuracy
     check of every candidate, which applies its tolerances to integer leaves
     too (``|a - b| <= atol + rtol * |b|``: the default ``rtol=1e-2`` admits
     an index of 101 against 100).  Leaves that are not tensors are not
     compared."""
-    return _relative_l2_disagreement(actual, expected, max_relative_l2, {})
+    return _relative_l2_disagreement(
+        actual, expected, max_relative_l2, {}, nudged=nudged, ranks=ranks
+    )
 
 
 def _relative_l2_disagreement(
@@ -314,19 +392,29 @@ def _relative_l2_disagreement(
     expected: object,
     max_relative_l2: float,
     compared_records: dict[tuple[int, int], tuple[object, object]],
+    *,
+    nudged: object = None,
+    ranks: Mapping[int, int] | None = None,
 ) -> str | None:
     actual_leaves, actual_spec = tree_flatten(actual)
     expected_leaves, expected_spec = tree_flatten(expected)
+    nudged_leaves = tree_flatten(nudged)[0]
     if actual_spec != expected_spec or len(actual_leaves) != len(expected_leaves):
         return "the outputs differ in structure"
     for index, (a, b) in enumerate(zip(actual_leaves, expected_leaves, strict=True)):
+        n = None if nudged is None else nudged_leaves[index]
         a_operands = _callback_tensor_values(a)
         b_operands = _callback_tensor_values(b)
         if a_operands is not None or b_operands is not None:
             if a_operands is None or b_operands is None:
                 return f"leaf {index} has a different callback type"
             reason = _relative_l2_disagreement(
-                a_operands, b_operands, max_relative_l2, compared_records
+                a_operands,
+                b_operands,
+                max_relative_l2,
+                compared_records,
+                nudged=_callback_tensor_values(n),
+                ranks=ranks,
             )
             if reason is not None:
                 return f"leaf {index} callback operands: {reason}"
@@ -343,7 +431,12 @@ def _relative_l2_disagreement(
             # so a later sibling cannot reuse a visited pair of object IDs.
             compared_records[pair] = (a, b)
             reason = _relative_l2_disagreement(
-                a_fields, b_fields, max_relative_l2, compared_records
+                a_fields,
+                b_fields,
+                max_relative_l2,
+                compared_records,
+                nudged=_record_field_values(n),
+                ranks=ranks,
             )
             if reason is not None:
                 return f"leaf {index}: {reason}"
@@ -366,7 +459,7 @@ def _relative_l2_disagreement(
                 return f"leaf {index} ({a.dtype}) differs"
             continue
         if not (a.is_floating_point() or a.is_complex()):
-            if not torch.equal(a, b):
+            if not torch.equal(a, b) and not _swaps_few_ranks(a, b, ranks):
                 return f"leaf {index} ({a.dtype}) differs"
             continue
         # A complex leaf's real and imaginary parts count as elements of their
@@ -405,8 +498,20 @@ def _relative_l2_disagreement(
         scale = max(
             torch.linalg.vector_norm(af).item(), torch.linalg.vector_norm(bf).item()
         )
-        relative_l2 = torch.linalg.vector_norm(af - bf).item() / scale
+        difference = torch.linalg.vector_norm(af - bf).item()
+        relative_l2 = difference / scale
         if not relative_l2 <= max_relative_l2:
+            if isinstance(n, torch.Tensor) and a.is_floating_point():
+                nf = n.detach().to(peak.dtype) / peak
+                moved = torch.where(finite, nf.to(torch.float32) - bf, 0.0)
+                noise = torch.linalg.vector_norm(moved).item()
+                largest = ((af - bf).abs().amax() * peak).item()
+                if (
+                    largest <= DEFAULT_TOL
+                    and math.isfinite(noise)
+                    and difference <= _ROUNDING_MARGIN * noise
+                ):
+                    continue
             return (
                 f"leaf {index}: relative L2 difference {relative_l2:.3e} exceeds "
                 f"{max_relative_l2:.0e}"
@@ -539,6 +644,7 @@ def assert_close(
     atol_scale: AtolScale | None = None,
     fp8_accuracy: str = "bitwise",
     roundoff: TensorLimits | None = None,
+    ranks: Mapping[int, int] | None = None,
 ) -> None:
     """Like torch.testing.assert_close, with packed floats and large tensor handling.
 
@@ -575,6 +681,9 @@ def assert_close(
     them as bytes and applies ``atol``/``rtol`` to the byte values (exact when
     both are 0); ``"ulp"`` compares dequantized values within one fp8 ulp plus
     the tolerances (see ``_assert_close_fp8_ulp``).
+
+    An integer leaf with as many columns a row as a key of ``ranks`` holds the
+    columns of a top-k, which may differ in few rows (``_swaps_few_ranks``).
     """
     if scale_atol_by_expected_rms:
         if atol_scale not in (None, "rms"):
@@ -591,6 +700,7 @@ def assert_close(
         fp8_accuracy=fp8_accuracy,
         compared_records={},
         roundoff=roundoff,
+        ranks=ranks,
     )
 
 
@@ -604,6 +714,7 @@ def _assert_close_records(
     fp8_accuracy: str,
     roundoff: TensorLimits | None = None,
     compared_records: dict[tuple[int, int], tuple[object, object]],
+    ranks: Mapping[int, int] | None,
 ) -> None:
     if fp8_accuracy not in FP8_ACCURACY_MODES:
         raise ValueError(
@@ -639,6 +750,7 @@ def _assert_close_records(
                 atol_scale=atol_scale,
                 fp8_accuracy=fp8_accuracy,
                 compared_records=compared_records,
+                ranks=ranks,
             )
             continue
         actual_fields = _record_field_values(actual_leaf)
@@ -666,6 +778,7 @@ def _assert_close_records(
                 atol_scale=atol_scale,
                 fp8_accuracy=fp8_accuracy,
                 compared_records=compared_records,
+                ranks=ranks,
             )
             continue
         actual_kind = _leaf_kind(actual_leaf)
@@ -718,6 +831,8 @@ def _assert_close_records(
                 _assert_complex_nan_parts_close(
                     actual_leaf, expected_leaf, atol=atol, rtol=rtol
                 )
+            if _swaps_few_ranks(actual_leaf, expected_leaf, ranks):
+                continue
             _chunked_assert_close(
                 actual_leaf,
                 expected_leaf,

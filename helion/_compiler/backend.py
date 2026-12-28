@@ -2052,6 +2052,13 @@ class Backend(abc.ABC):
         return False
 
     @classmethod
+    def sequence_configs(
+        cls, config: Config, config_spec: ConfigSpec
+    ) -> dict[str, Config]:
+        """Launch-only alternatives to time with the calls on either side."""
+        return {}
+
+    @classmethod
     def names_releasing_twins(cls, config_spec: ConfigSpec) -> bool:
         """Whether ``releasing_twin`` can name a twin for a config of
         ``config_spec`` (the default: never): the autotuner's final-selection
