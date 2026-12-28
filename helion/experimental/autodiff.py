@@ -3311,18 +3311,21 @@ class FXToHelionConverter:
         self.primal_to_name = {
             i + 1: m.tensor_name for i, m in enumerate(input_mappings)
         }
+        # The inputs whose values the backward reads.
+        self._read_inputs = frozenset(
+            self.primal_to_name.get(int(node.name.split("_")[1]))
+            for node in backward_graph.find_nodes(op="placeholder")
+            if node.users and node.name.startswith("primals_")
+        )
         # The backward reads such an input without the axis its load inserts
         # (_extract_forward_whole_inputs); a backward that reads none of its
         # values does not replay the misread value.
-        for node in backward_graph.find_nodes(op="placeholder"):
-            if not (node.users and node.name.startswith("primals_")):
-                continue
-            name = self.primal_to_name.get(int(node.name.split("_")[1]))
-            if name in forward_misread_inputs:
-                raise exc.AutodiffNotSupported(
-                    f"{name!r}, which the forward loads whole, has an axis "
-                    "inserted after a sliced one"
-                )
+        misread = sorted(forward_misread_inputs & self._read_inputs)
+        if misread:
+            raise exc.AutodiffNotSupported(
+                f"{misread[0]!r}, which the forward loads whole, has an axis "
+                "inserted after a sliced one"
+            )
 
         self.tensor_shapes: dict[str, tuple[int, ...]] = {
             m.tensor_name: tuple(input_tensors[i].shape)
@@ -5027,11 +5030,16 @@ class FXToHelionConverter:
                     # A shared mask or weight has its own axes. Any
                     # gradient accumulates across the tile loop.
                     load_expr = f"{p}[{', '.join([':'] * tensor_ndim)}]"
-                elif n_tiled and self._is_extra_axis_whole_input(p, iter_ndim):
+                elif (
+                    n_tiled
+                    and p in self._read_inputs
+                    and self._is_extra_axis_whole_input(p, iter_ndim)
+                ):
                     # A whole-loaded input introducing an extra axis beyond the
                     # loop's rank (e.g. ``t[None, None, :]`` or ``t[None, :, :]``)
                     # cannot be mapped onto loop dims without silently slicing it.
-                    # Without a tiled dim every input is loaded whole.
+                    # Without a tiled dim every input is loaded whole, and a
+                    # load whose value the backward does not read is dead.
                     raise exc.AutodiffNotSupported(
                         f"{p!r}, which the forward loads whole, would be "
                         "tile-indexed along a tiled dimension here"

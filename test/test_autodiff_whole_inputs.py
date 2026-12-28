@@ -98,6 +98,18 @@ def _tile_long_scaled(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _weighted_rows_with_count(
+    x: torch.Tensor, w: torch.Tensor, t: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        out[row, :] = x[row, :] * w[:] + (
+            x[row, :].unsqueeze(2) > t[None, None, :]
+        ).sum(2)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -227,3 +239,17 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         grads, source = _backward_and_source(kernel, grad_out, *args)
         assert load in source
         torch.testing.assert_close(grads[0], grad_x)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_extra_axis_without_a_read_in_the_backward() -> None:
+    # The count carries no gradient, so the backward reads no value of t
+    # and the gradient of w, a reduction over rows, does not slice it.
+    torch.manual_seed(0)
+    x = torch.randn(4, 32)
+    w = torch.randn(32)
+    t = torch.randint(0, 5, (32,))
+    grad_out = torch.randn(4, 32)
+    grad_x, grad_w, _ = _backward(_weighted_rows_with_count, grad_out, x, w, t)
+    torch.testing.assert_close(grad_x, grad_out * w)
+    torch.testing.assert_close(grad_w, (grad_out * x).sum(0))
