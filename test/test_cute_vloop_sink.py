@@ -1429,6 +1429,58 @@ def _load_a_row_beside_a_store(x, u, y, z, rows, out) -> None:
         out[tile_m, tile_n] = acc + z[row, tile_n]
 
 
+def _load_a_row_behind_a_second_name(x, u, y, z, rows, out) -> None:
+    other = y if _limits.which else x.new_zeros(x.shape)
+    for tile_m, tile_n in hl.tile([64, 16]):
+        other[tile_m, tile_n] = x[tile_m, tile_n] + 1
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        y[tile_m, tile_n] = y[tile_m, tile_n] + tile_n.index
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + row[:, None] * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _update_at_a_loaded_mask(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        old = hl.load(y, [tile_m, tile_n], extra_mask=(row < 32)[:, None])
+        y[tile_m, tile_n] = old + tile_n.index
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + row[:, None] * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _store_at_a_loaded_mask(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        new = y[tile_m, tile_n] + tile_n.index
+        hl.store(y, [tile_m, tile_n], new, extra_mask=(row < 32)[:, None])
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + row[:, None] * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
+def _load_a_row_beside_an_add(x, u, y, z, rows, out) -> None:
+    for tile_m, tile_n in hl.tile([64, 16]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + u[tile_k, tile_n]
+        row = rows[tile_m]
+        hl.atomic_add(y, [tile_m, tile_n], acc)
+        for tile_k in hl.tile(4, block_size=1):
+            acc = acc + row[:, None] * u[tile_k, tile_n]
+        out[tile_m, tile_n] = acc + z[row, tile_n]
+
+
 def _flip_a_row_in_a_branch(x, u, y, z, rows, out) -> None:
     for tile_m, tile_n in hl.tile([64, 16]):
         row = rows[tile_m]
@@ -1549,8 +1601,40 @@ def _memory_order(loop: ast.For, bases: dict[str, str]) -> list[str]:
         (
             _load_a_row_beside_a_store,
             False,
+            "packet y",
+            "packet u, load rows, flush y, packet u, masked_packet z, flush out",
+        ),
+        # The lanes load and store ``y`` one by one: the wrapper can make ``other`` a
+        # second name of it.
+        (
+            _load_a_row_behind_a_second_name,
+            False,
+            "packet x",
+            (
+                "flush other, packet u, load rows, load y, store y, packet u, "
+                "masked_packet z, flush out"
+            ),
+        ),
+        # The lanes load ``y`` behind the row number that their mask needs, and the
+        # packet store follows them all.
+        (
+            _update_at_a_loaded_mask,
+            False,
             "",
-            "packet u, load rows, load y, store y, packet u, masked_packet z, flush out",
+            "packet u, load rows, load y, flush y, packet u, masked_packet z, flush out",
+        ),
+        # And the packet of ``y`` goes ahead of stores that stay in their lanes.
+        (
+            _store_at_a_loaded_mask,
+            False,
+            "packet y",
+            "packet u, load rows, store y, packet u, masked_packet z, flush out",
+        ),
+        (
+            _load_a_row_beside_an_add,
+            False,
+            "",
+            "packet u, load rows, packet_add y, packet u, masked_packet z, flush out",
         ),
         (
             _flip_a_row_in_a_branch,
@@ -2081,10 +2165,19 @@ _OUT_POINTER = (
 )
 
 
-def _packs_the_store(segment: list[str], *, disjoint: bool = True) -> bool:
+def _packs_the_store(
+    segment: list[str],
+    *,
+    disjoint: bool = True,
+    varying: str = "indices_1",
+    traced_tensors: bool = True,
+    behind: tuple[str, ...] = (),
+) -> bool:
     """Whether the sink flushes the per-lane store into ``out`` that ends a
     V-loop segment (one statement per string) as one packet; ``x`` is proven
-    disjoint from ``out`` or not."""
+    disjoint from ``out`` or not, ``varying`` differs from lane to lane, every
+    launch has both as in the trace (``traced_tensors``) or not, and the
+    statements ``behind`` follow the store."""
     sinker = sink_vector_loops._Sinker(
         cast("ast.For", ast.parse("for vec_lane_1 in range(4):\n    pass").body[0]),
         device_state.CuteVloopWrapperFact(
@@ -2108,9 +2201,10 @@ def _packs_the_store(segment: list[str], *, disjoint: bool = True) -> bool:
                 "vec_lane_1", "out", 4, torch.float32
             )
         },
+        traced_tensors=traced_tensors,
     )
     sinker.analysis = sink_vector_loops._Analysis(
-        varying=set(),
+        varying={varying},
         expanded={},
         fragment_dtypes={},
         rematerialized={},
@@ -2118,9 +2212,187 @@ def _packs_the_store(segment: list[str], *, disjoint: bool = True) -> bool:
     )
     statements = [
         ast.parse(text).body[0]
-        for text in [*segment, f"({_OUT_POINTER}).store(cutlass.Float32(v))"]
+        for text in [
+            *segment,
+            f"({_OUT_POINTER}).store(cutlass.Float32(v))",
+            *behind,
+        ]
     ]
     return bool(sinker._packable_store_statements(statements, frozenset({"out"}), True))
+
+
+def test_an_update_in_place_packs() -> None:
+    load = f"v = ({_OUT_POINTER}).load()"
+    assert _packs_the_store([load])
+    assert _packs_the_store([load, load])
+    # Another element, another index, or an address that holds another name that
+    # differs from lane to lane (here its own ``out``).
+    assert not _packs_the_store([load, "v = v + out[indices_1 - 1]"])
+    assert not _packs_the_store([load.replace("indices_1", "indices_1 + 1")])
+    assert not _packs_the_store([load, "indices_1 = indices_1 + 1"])
+    assert not _packs_the_store([load], varying="out")
+    # The value that the store of this lane has just put there.
+    assert not _packs_the_store([load], behind=(load,))
+    # A tensor that may overlap ``out``, and one that another launch may have.
+    beside = "v = v + x[indices_1]"
+    assert _packs_the_store([load, beside])
+    assert not _packs_the_store([load, beside], disjoint=False)
+    assert not _packs_the_store([load, beside], traced_tensors=False)
+    assert not _packs_the_store([load], traced_tensors=False)
+
+
+@helion.kernel(static_shapes=True)
+def _update_and_sum_into(
+    delta: torch.Tensor, out: torch.Tensor, x: torch.Tensor
+) -> None:
+    for n, c in hl.tile([delta.size(0), delta.size(2)]):
+        v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+        x[n, :, c] = v
+        out[n, c] = torch.sum(v.float(), dim=1)
+
+
+def test_an_update_beside_its_sum_packs(cpu_only: None) -> None:
+    x = torch.empty(4, 129, 128, dtype=torch.bfloat16)
+    args = (torch.empty_like(x), torch.empty(4, 128), x)
+    bound = cpu_bind(_update_and_sum_into, args)
+    code = bound.to_code(_strided_reduction_config(bound, sink=True))
+    assert "_cute_store_u16_vec(x.iterator" in code, code
+    assert "x.layout.stride[2])).load()" not in code, code
+    # A bundle without versions runs this code for an x at any address, too.
+    bound = cpu_bind(_update_and_sum_into, args)
+    bound.config_spec.unversioned_aot_owner = True
+    code = bound.to_code(_strided_reduction_config(bound, sink=True))
+    assert "_cute_store_u16_vec(x.iterator" not in code, code
+    assert re.search(r"\(x\.iterator [^=]*\)\.load\(\)", code), code
+    assert re.search(r"\(x\.iterator [^=]*\)\.store\(", code), code
+
+
+@pytest.mark.parametrize("kind", ["view", "clone", "moved"])
+def test_an_update_of_a_tensor_that_the_wrapper_places(
+    cpu_only: None, kind: str
+) -> None:
+    # The trace has a stand-in for the input: it does not tell where a view that
+    # the wrapper makes of it begins.
+    @helion.kernel(
+        static_shapes=True,
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    def update(
+        flat: torch.Tensor, delta: torch.Tensor, kind: hl.constexpr
+    ) -> torch.Tensor:
+        strides = (16512, 128, 1)
+        if kind == "moved":
+            flat.as_strided_(flat.size(), flat.stride(), flat.storage_offset() // 4)
+            x = flat
+        elif kind == "clone":
+            x = flat.clone().as_strided((4, 129, 128), strides, flat.storage_offset())
+        else:
+            x = flat.as_strided((4, 129, 128), strides, 5)
+        result = torch.empty((4, 128), device=x.device, dtype=torch.float32)
+        for n, c in hl.tile([4, 128]):
+            v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+            x[n, :, c] = v
+            result[n, c] = torch.sum(v.float(), dim=1)
+        return result
+
+    delta = torch.empty(4, 129, 128, dtype=torch.bfloat16)
+    storage = torch.empty(delta.numel() + 8, dtype=delta.dtype)
+    flat = storage[8:].view_as(delta) if kind == "moved" else storage[3:]
+    bound = cpu_bind(update, (flat, delta, kind))
+    code = bound.to_code(_strided_reduction_config(bound, sink=True))
+    assert "_cute_store_u16_vec(" not in code, code
+    name = "flat" if kind == "moved" else "x"
+    assert re.search(rf"\({name}\w*\.iterator [^=]*\)\.load\(\)", code), code
+    assert re.search(rf"\({name}\w*\.iterator [^=]*\)\.store\(", code), code
+
+
+# The wrappers below read these at each call. The trace has what it read as literals, and
+# the key of the binding does not hold it.
+_limits: Any = ModuleType("limits")
+_limits.dtype = torch.int32
+_limits.which = 0
+_ROW = torch.zeros(768)
+
+
+@helion.kernel(static_shapes=True)
+def _update_wide_rows(
+    delta: torch.Tensor, out: torch.Tensor, width: int
+) -> torch.Tensor:
+    batch, rows, channels = delta.shape
+    x = delta.new_ones((batch, rows, max(width, channels)))
+    for n, c in hl.tile([batch, channels]):
+        v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+        x[n, :, c] = v
+        out[n, c] = torch.sum(v.float(), dim=1)
+    return x
+
+
+@helion.kernel(static_shapes=True)
+def _update_in_a_type(delta: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    x = torch.ones(delta.shape, dtype=_limits.dtype, device=delta.device)
+    for n, c in hl.tile([delta.size(0), delta.size(2)]):
+        v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+        x[n, :, c] = v
+        out[n, c] = torch.sum(v.float(), dim=1)
+    return x
+
+
+@helion.kernel(static_shapes=True)
+def _update_one_of(
+    delta: torch.Tensor, out: torch.Tensor, pair: tuple[torch.Tensor, torch.Tensor]
+) -> torch.Tensor:
+    x = pair[_limits.which]
+    for n, c in hl.tile([delta.size(0), delta.size(2)]):
+        v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+        x[n, :, c] = v
+        out[n, c] = torch.sum(v.float(), dim=1)
+    return x
+
+
+@helion.kernel(static_shapes=True)
+def _update_behind_a_second_name(
+    delta: torch.Tensor, out: torch.Tensor, x: torch.Tensor
+) -> None:
+    other = x if _limits.which else delta.new_ones(delta.shape)
+    for n, c in hl.tile([delta.size(0), delta.size(2)]):
+        other[n, :, c] = delta[n, :, c]
+        v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+        x[n, :, c] = v
+        out[n, c] = torch.sum(v.float(), dim=1)
+
+
+@helion.kernel(static_shapes=True)
+def _update_a_new_one(delta: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    x = torch.ones_like(delta)
+    for n, c in hl.tile([delta.size(0), delta.size(2)]):
+        v = (x[n, :, c].float() + delta[n, :, c].float()).to(x.dtype)
+        x[n, :, c] = v
+        out[n, c] = torch.sum(v.float(), dim=1)
+    return x
+
+
+def test_an_update_of_a_tensor_that_is_no_argument(cpu_only: None) -> None:
+    # Of these the wrapper makes one with the layout of ``delta``, which the key of the
+    # binding holds.  A packet of the next ones stops the GPU where a call makes the rows
+    # longer or picks a tensor at another address, and has wrong values where it makes
+    # another type.  ``other`` can be a second name of ``x`` at a later call.
+    delta = torch.empty(4, 129, 128, dtype=torch.bfloat16)
+    x, out = torch.empty_like(delta), torch.empty(4, 128)
+    with patch.multiple(_limits, dtype=delta.dtype):
+        for kernel, more, packs in (
+            (_update_and_sum_into, (x,), True),
+            (_update_a_new_one, (), True),
+            (_update_wide_rows, (2,), False),
+            (_update_in_a_type, (), False),
+            (_update_one_of, ((x, x.clone()),), False),
+            (_update_behind_a_second_name, (x,), False),
+        ):
+            bound = cpu_bind(kernel, (delta, out, *more))
+            code = bound.to_code(_strided_reduction_config(bound, sink=True))
+            assert ("_cute_store_u16_vec(x.iterator" in code) == packs, code
+            for access in ("load", "store"):
+                by_element = re.search(rf"\(x\.iterator [^=]*\)\.{access}\(", code)
+                assert (by_element is None) == packs, code
 
 
 def test_a_store_read_back_through_a_gather_stays_per_lane() -> None:
@@ -3531,14 +3803,6 @@ def test_strided_reduction_heuristic_keeps_the_seeds_beside_a_gather(
 def _column_sum_into(x: torch.Tensor, out: torch.Tensor) -> None:
     for tile_c in hl.tile(x.size(1)):
         out[tile_c] = torch.sum(x[:, tile_c].to(out.dtype), 0)
-
-
-# The wrappers below read these at each call. The trace has what it read as literals, and
-# the key of the binding does not hold it.
-_limits: Any = ModuleType("limits")
-_limits.dtype = torch.int32
-_limits.which = 0
-_ROW = torch.zeros(768)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -5743,6 +6007,62 @@ def _col_max(t: torch.Tensor) -> torch.Tensor:
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
 class TestCuteVloopSink(TestCase):
+    def test_an_update_beside_its_sum(self) -> None:
+        x = torch.randn(4, 129, 128, dtype=torch.bfloat16, device=DEVICE)
+        delta = torch.randn_like(x)
+        out = torch.empty(4, 128, device=DEVICE)
+        expected = x + delta
+        bound = _update_and_sum_into.bind((delta, out, x))
+        bound.set_config(_strided_reduction_config(bound, sink=True))
+        bound(delta, out, x)
+        torch.testing.assert_close(x, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out, expected.float().sum(1))
+
+    def test_an_update_of_a_tensor_that_the_wrapper_makes(self) -> None:
+        delta = torch.randn(4, 129, 128, dtype=torch.bfloat16, device=DEVICE)
+        out = torch.empty(4, 128, device=DEVICE)
+        bound = _update_a_new_one.bind((delta, out))
+        config = _strided_reduction_config(bound, sink=True)
+        self.assertIn("_cute_store_u16_vec(x.iterator", bound.to_code(config))
+        bound.set_config(config)
+        x = bound(delta, out)
+        torch.testing.assert_close(x, delta + 1, rtol=0, atol=0)
+        torch.testing.assert_close(out, x.float().sum(1))
+
+    def test_an_update_at_a_call_with_another_tensor(self) -> None:
+        # One binding serves both calls. Packets of ``x`` would have the rows, the type
+        # and the alignment of the first one at the second.
+        # (With a last chunk of rows that is not full, main compiles no other type.)
+        delta = torch.randint(0, 9, (4, 128, 128), device=DEVICE).to(torch.bfloat16)
+        out = torch.empty(4, 128, device=DEVICE)
+        wide = torch.ones(4, 128, 129, dtype=delta.dtype, device=DEVICE)[..., :128]
+        pair = (torch.ones_like(delta), wide)
+        first = {"dtype": delta.dtype, "which": 0}
+        for kernel, more, changed in (
+            (_update_wide_rows, ((2,), (129,)), {}),
+            (_update_in_a_type, ((), ()), {"dtype": torch.float32}),
+            (_update_one_of, ((pair,), (pair,)), {"which": 1}),
+        ):
+            with patch.multiple(_limits, **first):
+                bound = kernel.bind((delta, out, *more[0]))
+            bound.set_config(_strided_reduction_config(bound, sink=True))
+            for args, values in ((more[0], first), (more[1], {**first, **changed})):
+                with (
+                    self.subTest(kernel=kernel.name, values=values),
+                    patch.multiple(_limits, **values),
+                ):
+                    self.assertIs(kernel.bind((delta, out, *args)), bound)
+                    out.zero_()
+                    x = bound(delta, out, *args)
+                    self.assertIs(x.dtype, values["dtype"])
+                    if kernel is _update_one_of:
+                        self.assertIs(x, pair[values["which"]])
+                    elif kernel is _update_wide_rows:
+                        self.assertEqual(x.size(-1), max(args[0], 128))
+                    expected = delta.float() + 1
+                    self.assertTrue(torch.equal(x[..., :128].float(), expected))
+                    self.assertTrue(torch.equal(out, expected.sum(1)))
+
     def _check(
         self,
         kernel: helion.Kernel,
@@ -5805,6 +6125,27 @@ class TestCuteVloopSink(TestCase):
                 False,
                 {"y": y + columns, "out": total * (1 + rows[:, None]) + z[rows]},
             ),
+            (
+                _update_at_a_loaded_mask,
+                False,
+                {
+                    "y": torch.where(rows[:, None] < 32, y, 0) + columns,
+                    "out": total * (1 + rows[:, None]) + z[rows],
+                },
+            ),
+            (
+                _store_at_a_loaded_mask,
+                False,
+                {
+                    "y": torch.where(rows[:, None] < 32, y + columns, y),
+                    "out": total * (1 + rows[:, None]) + z[rows],
+                },
+            ),
+            (
+                _load_a_row_beside_an_add,
+                False,
+                {"y": y + total, "out": total * (1 + rows[:, None]) + z[rows]},
+            ),
             (_flip_a_row_in_a_branch, False, {"out": total * (x + 1) + z[63 - rows]}),
             (_add_ahead_of_a_load, False, {"y": y + 1, "out": summed + z}),
             (_add_ahead_of_a_load, True, {"y": y + 1, "out": summed + y + 1}),
@@ -5821,6 +6162,21 @@ class TestCuteVloopSink(TestCase):
                 )
                 got = {name: named[name] for name in want}
                 torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    def test_an_update_behind_a_store_into_a_second_name(self) -> None:
+        # At the second call of one binding ``other`` is the updated tensor ``y``.
+        args = _two_rows_args(DEVICE)
+        x, _, y, *_ = args
+        columns = torch.arange(16, device=DEVICE).float()
+        bound = helion.kernel(static_shapes=True, autotune_effort="none")(
+            _load_a_row_behind_a_second_name
+        ).bind(args)
+        bound.set_config(helion.Config.from_dict(_TWO_ROWS))
+        for which, expected in enumerate((y + columns, x + 1 + columns)):
+            with self.subTest(which=which), patch.object(_limits, "which", which):
+                launched = [arg.clone() for arg in args]
+                bound(*launched)
+                torch.testing.assert_close(launched[2], expected, rtol=0, atol=0)
 
     def test_a_vector_atomic_beside_a_sunk_column_sum(self) -> None:
         """Each column's counter is bumped once per call, from sm_90 on by the

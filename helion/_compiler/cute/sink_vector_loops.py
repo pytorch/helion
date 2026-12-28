@@ -59,7 +59,9 @@ consuming each one at once.  A load may move above a segment's stores into
 tensors proven disjoint from the loaded one, and the per-lane stores of such
 a segment (a flat gather's ``out[row + lane]``, a tile store inside a sunk
 reduction) flush as one packet after the V-loop when no other store of the
-segment may write their tensor.  A scalar folded across the lanes (``acc =
+segment may write their tensor.  In ``x[i] = x[i] + d`` each lane loads the
+element that it then stores, so that all load ahead of the first store.  A
+scalar folded across the lanes (``acc =
 acc + e``, through its loop-carry aliases) stays scalar and accumulates in
 lane order inside its segment's V-loop.  A chunk straddling a jagged tile's
 extent loads under the extent mask evaluated at the chunk base when the load
@@ -103,6 +105,7 @@ from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import rename_names
 from ._ast_pass_utils import replace_call
 from ._ast_pass_utils import replace_node
+from ._ast_pass_utils import same_expr
 from ._ast_pass_utils import statement_lists
 from .cache_policy_loads import hint_wide_packets
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_CARRIER
@@ -266,6 +269,7 @@ class _Sinker:
         stores: Mapping[str, CuteVloopStoreFact] | None = None,
         wide_packets: bool = False,
         trace_lists: frozenset[str] = frozenset(),
+        traced_tensors: bool = False,
     ) -> None:
         self.vec_var = fact.vec_lane_var
         # Trace-time Python lists (a packet flush collects its lane values in
@@ -285,6 +289,9 @@ class _Sinker:
         # (``DeviceFunction.proven_disjoint_tensor_pairs``): a vector load
         # may move above a segment's stores into such a tensor.
         self.proven_disjoint_tensor_pairs = frozenset(proven_disjoint_tensor_pairs)
+        # Whether every launch has the tensors with the alignment and the storages of
+        # the trace (``promote_output_axis.launches_traced_tensors``).
+        self.traced_tensors = traced_tensors
         self.new_var = new_var
         self.lane_unroll = lane_unroll
         self.fragment_allocs: list[ast.stmt] = []
@@ -1258,6 +1265,9 @@ class _Sinker:
         packable_stores = self._packable_store_statements(
             segment, stored_tensors, has_effects
         )
+        # No lane reads what another lane stores in these tensors, so a load of
+        # them packs ahead of the lanes: ``v = x[i]; x[i] = v + d``.
+        updated = {fact.tensor_name for _, _, fact, _ in packable_stores.values()}
         for stmt in segment:
             reads = _names_read(stmt)
             writes = _names_written(stmt)
@@ -1304,6 +1314,7 @@ class _Sinker:
                     has_effects,
                     stored_tensors,
                     single_definitions,
+                    updated,
                 )
                 _ExpandNames(analysis.expanded, vec_var).visit(rewritten)
             inside.append(rewritten)
@@ -1333,8 +1344,15 @@ class _Sinker:
         which overwrites it), and every load of the segment addresses tensors
         proven disjoint from it (the vector loads this pass hoists and a
         gather's bare ``t[i]`` included; a load form whose tensor is not
-        resolved here packs nothing).  The guard of a masked store must be
-        V-lane-invariant: the flush is predicated by it.
+        resolved here packs nothing), or the lane's own element ahead of the
+        store (``_updates_in_place``).  The latter only with ``traced_tensors``:
+        else the wrapper may make or pick another tensor at the next call, whose
+        rows are longer, or that is a second name of ``x`` here::
+
+            rows = x if limits.n else x.new_empty((8, 64 + limits.padding))
+
+        The guard of a masked store must be V-lane-invariant: the flush is
+        predicated by it.
         """
         from ._ast_pass_utils import _is_proven_relocatable_call
         from .fuse_two_pass_loads import _is_store_call
@@ -1373,16 +1391,16 @@ class _Sinker:
         # Tensors the segment's loads address, and how many store sites of
         # the segment may write each tensor (an unresolved address packs
         # nothing).
-        loaded: set[str] = set()
+        loaded: dict[str, list[tuple[int, ast.expr | None]]] = {}
         store_sites: dict[str, int] = {}
-        for stmt in segment:
+        for position, stmt in enumerate(segment):
             for node in ast.walk(stmt):
                 if (
                     isinstance(node, ast.Subscript)
                     and isinstance(node.value, ast.Name)
                     and node.value.id in tensor_names
                 ):
-                    loaded.add(node.value.id)
+                    loaded.setdefault(node.value.id, []).append((position, None))
                     continue
                 if not isinstance(node, ast.Call):
                     continue
@@ -1405,10 +1423,17 @@ class _Sinker:
                 )
                 if roots is None:
                     return result
-                loaded |= roots
+                for root in roots:
+                    loaded.setdefault(root, []).append((position, pointer))
         for stmt, call, pointer, fact, guard in candidates:
             tensor = fact.tensor_name
-            others = (stored_tensors - {tensor}) | loaded
+            others = (stored_tensors - {tensor}) | loaded.keys()
+            if (
+                self.traced_tensors
+                and tensor in loaded
+                and self._updates_in_place(segment, stmt, pointer, loaded[tensor])
+            ):
+                others -= {tensor}
             if store_sites.get(tensor) != 1 or any(
                 frozenset((tensor, other)) not in self.proven_disjoint_tensor_pairs
                 for other in others
@@ -1416,6 +1441,35 @@ class _Sinker:
                 continue
             result[stmt] = (call, pointer, fact, guard)
         return result
+
+    def _updates_in_place(
+        self,
+        segment: list[ast.stmt],
+        store: ast.stmt,
+        pointer: ast.expr,
+        loads: list[tuple[int, ast.expr | None]],
+    ) -> bool:
+        """Whether each of ``loads`` (its statement's place in ``segment`` and its
+        address) reads the element that its lane then stores at ``pointer``.  In ::
+
+            v = (x.iterator + i).load()
+            (x.iterator + i).store(v + d)
+
+        no lane reads what another one stores, so that all may load, then store.
+        Not where ``i`` changes in between."""
+        place = segment.index(store)
+        if not all(
+            at < place and address is not None and same_expr(address, pointer)
+            for at, address in loads
+        ):
+            return False
+        reads = _names_read(pointer)
+        if not reads & self.analysis.varying <= {self.fact.index_var}:
+            return False
+        counts = self._definition_counts(segment)
+        moving = {name for name, count in counts.items() if count > 1}
+        moving |= self._exposed_reads(segment, set()) & counts.keys()
+        return not reads & moving
 
     def _pack_store(
         self,
@@ -1430,18 +1484,11 @@ class _Sinker:
         Inside the V-loop the lane's value is appended to a trace-time list;
         after the loop one ``_cute_store_u32_vec`` / ``_cute_store_u16_vec``
         writes the V lanes at the chunk base, under the store's own
-        V-invariant guard.  None when the address needs a per-lane value.
+        V-invariant guard.  None when the address or the guard needs a value
+        that the lanes compute or load.
         """
         call, pointer, fact, guard = match
-        vector_pointer = _clone(pointer)
-        rename_names(
-            vector_pointer,
-            {self.fact.index_var: self.fact.base_index_var},
-            loads_only=True,
-        )
-        needed = _names_read(vector_pointer)
-        if guard is not None:
-            needed = needed | _names_read(guard)
+        vector_pointer, needed = self._packet_address(pointer, guard)
         if (
             self.vec_var in needed
             or needed & self.analysis.varying
@@ -1531,6 +1578,7 @@ class _Sinker:
         has_effects: bool,
         stored_tensors: frozenset[str] | None = frozenset(),
         single_definitions: frozenset[str] = frozenset(),
+        updated: Collection[str] = (),
     ) -> None:
         """Replace sinkable scalar loads in ``stmt`` by vector-lane extracts.
 
@@ -1545,8 +1593,11 @@ class _Sinker:
         says whether the segment has any memory effect, and
         ``stored_tensors`` which tensors those effects write (None when an
         effect is not a plain store): a load of a tensor proven disjoint from
-        every one of them may still move above them, any other load of an
-        effectful segment keeps its scalar form in lane order.
+        every one of them may still move above them, and so may a load of one
+        of the tensors ``updated`` in place, above the store of what it loads
+        (``_updates_in_place``), where its address and its guard are known ahead
+        of ``stmt``.  Any other load of an effectful segment keeps its scalar
+        form in lane order.
         """
         sinker = self
         varying = self.analysis.varying
@@ -1668,9 +1719,17 @@ class _Sinker:
                 load_fact = sinker._sinkable_load(node)
                 if load_fact is None:
                     return self.generic_visit(node)
-                if has_effects and not sinker._load_crosses_stores(
-                    load_fact.tensor_name, stored_tensors
-                ):
+                if load_fact.tensor_name in updated:
+                    # (Its store was proven disjoint from the segment's others.)
+                    pointer = _scalar_load_pointer(node)
+                    assert pointer is not None
+                    _, needed = sinker._packet_address(pointer, self.guard)
+                    moves = needed.isdisjoint(unavailable)
+                else:
+                    moves = not has_effects or sinker._load_crosses_stores(
+                        load_fact.tensor_name, stored_tensors
+                    )
+                if not moves:
                     # The transaction would move across an effect of this
                     # segment; the per-lane scalar load keeps its order.
                     return node
@@ -1692,7 +1751,8 @@ class _Sinker:
 
         Only when every effect is a plain store into a tensor proven disjoint
         from the loaded one: the hoisted transaction then reads bytes no
-        store of the segment can change, in any order.
+        store of the segment can change, in any order.  (``_vectorize_loads``
+        does not ask about a tensor updated in place, ``x[i] = x[i] + d``.)
         """
         return stored_tensors is not None and all(
             frozenset((tensor_name, stored)) in self.proven_disjoint_tensor_pairs
@@ -1757,6 +1817,20 @@ class _Sinker:
             return None
         return frozenset(stored)
 
+    def _packet_address(
+        self, pointer: ast.expr, guard: ast.expr | None
+    ) -> tuple[ast.expr, set[str]]:
+        """Where the packet begins that a lane at ``pointer`` is part of, and the
+        names that it needs ahead of the lanes, those of its ``guard`` included."""
+        address = _clone(pointer)
+        rename_names(
+            address,
+            {self.fact.index_var: self.fact.base_index_var},
+            loads_only=True,
+        )
+        needed = set(_names_read(address))
+        return address, needed if guard is None else needed | _names_read(guard)
+
     def _emit_vector_load(
         self,
         call: ast.Call,
@@ -1768,15 +1842,7 @@ class _Sinker:
     ) -> ast.expr:
         pointer = _scalar_load_pointer(call)
         assert pointer is not None
-        vector_pointer = _clone(pointer)
-        rename_names(
-            vector_pointer,
-            {self.fact.index_var: self.fact.base_index_var},
-            loads_only=True,
-        )
-        needed = _names_read(vector_pointer)
-        if mask is not None:
-            needed = needed | _names_read(mask)
+        vector_pointer, needed = self._packet_address(pointer, mask)
         if (
             self.vec_var in needed
             or needed & self.analysis.varying
@@ -2591,6 +2657,7 @@ def sink_grid_vector_loops(
     stores: Mapping[str, CuteVloopStoreFact] | None = None,
     wide_packet_hints: bool = False,
     constexpr_values: Mapping[str, int] | None = None,
+    traced_tensors: bool = False,
 ) -> tuple[list[ast.AST], bool, bool]:
     """Sink every recorded grid V-loop that encloses a vectorizable serial
     reduction nest; bodies outside the proven forms are left untouched.
@@ -2611,7 +2678,8 @@ def sink_grid_vector_loops(
     cannot overlap; a vector load may move above a segment's stores into
     such a tensor.  ``wide_packet_hints`` is the ``cute_wide_packet_hints``
     config knob: hinted 32-byte packets take their ``_32b`` helpers
-    (``cache_policy_loads.hint_wide_packets``).
+    (``cache_policy_loads.hint_wide_packets``).  An update in place packs only
+    with ``traced_tensors`` (``_packable_store_statements``).
 
     Returns the body, whether any V-loop was sunk and whether this pass
     unrolled a lane loop itself (``lane_unroll``; a sunk nest whose loads are
@@ -2683,6 +2751,7 @@ def sink_grid_vector_loops(
                         stores,
                         wide_packets,
                         trace_lists,
+                        traced_tensors,
                     )
                     try:
                         replacement = sinker.run()
