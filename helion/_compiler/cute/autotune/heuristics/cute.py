@@ -66,6 +66,7 @@ from ....loop_dependency_checker import intra_loop_raw_reread_block_ids
 from ....loop_dependency_checker import memory_write_target
 from ....loop_dependency_checker import opaque_access_target
 from ....loop_dependency_checker import reaches_through_pointers
+from ....per_thread_planning import fit_reduction_threads
 from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ....utils import compute_slice_size
 from ....utils import normalize_slice
@@ -126,7 +127,6 @@ from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...reduction_lanes import MAX_VECTOR_ROW_LANES
 from ...reduction_lanes import THREADED_SEQUENCES
 from ...reduction_lanes import WARP_THREADS
-from ...reduction_lanes import fit_reduction_threads
 from ...reduction_lanes import slice_packet_rounds
 from ...reduction_lanes import takes_slice_packets
 from ...reduction_lanes import walks_live_lanes

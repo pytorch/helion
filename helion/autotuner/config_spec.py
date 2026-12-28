@@ -2514,6 +2514,14 @@ class ConfigSpec:
             if spec.persistent_reason is None
         }
 
+    def reduced_block_ids(self) -> frozenset[int]:
+        """The blocks that some reduction of the kernel reduces, as
+        ``TileStrategyDispatch.reduced_block_ids`` finds them for the code.  A
+        full slice that is only copied is in ``reduction_block_ids`` and not
+        here."""
+        fact = self.reduction_kernel_fact
+        return frozenset(r.block_id for r in fact.reductions) if fact else frozenset()
+
     @property
     def cute_tile_loop_paths(self) -> tuple[TileLoopPath, ...]:
         """The CuTe tile loop paths: the keys of

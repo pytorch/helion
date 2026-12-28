@@ -54,6 +54,7 @@ from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
 from ..backend import ldexp_product
 from ..backend import log
+from ..per_thread_planning import fit_reduction_threads
 from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
 from .analysis.attention_match import _attention_flash_supported
@@ -93,7 +94,6 @@ from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
 from .reduction_lanes import MAX_VECTOR_ROW_LANES
-from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
