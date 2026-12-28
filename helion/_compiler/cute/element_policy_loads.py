@@ -33,6 +33,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from .cache_hint_forms import L1_PRIORITY_QUALIFIERS
 from .cache_hint_forms import L2_POLICY_FORMS
+from .l2_policy import in_two_words
 
 if TYPE_CHECKING:
     from cutlass._mlir import ir
@@ -74,28 +75,43 @@ _ELEMENT_TYPES = (
 )
 
 
-def _assembly(policy: str, bits: int, *, predicated: bool, fill: int = 0) -> str:
+def _assembly(
+    policy: str, bits: int, *, predicated: bool, fill: int = 0, halves: bool = False
+) -> str:
     """One ``ld.global`` of a ``bits``-wide element with the cache hint of
     ``policy`` (``_POLICY_FORMS``; none for the empty string); an L2 family
     creates its policy descriptor first.  ``predicated`` sets the result to
     the bits ``fill`` (zero unless given) and loads under ``@p``
     (``$2 != 0``), the form of ``masked_packet_load``: one predicated
     instruction, where a load inside a conditional would compile to a branch
-    around it."""
+    around it.  ``halves`` loads an 8-byte element as two words
+    (``l2_policy.in_two_words``)."""
     qualifier, l2_policy = _POLICY_FORMS[policy] if policy else ("", "")
-    load = f"ld.global{qualifier}.b{bits} $0, [$1]"
-    setup = ""
+    guard, last = ("@p " if predicated else ""), (", pol" if l2_policy else "")
+    width = 32 if halves else bits
+    words = (("lo", "$1", fill & 0xFFFFFFFF), ("hi", "$1+4", fill >> 32))
+    targets = words if halves else (("$0", "$1", fill),)
+    lines = [".reg .b32 lo, hi"] if halves else []
+    if predicated:
+        lines.insert(0, ".reg .pred p")
     if l2_policy:
-        setup = f".reg .b64 pol; createpolicy.fractional.L2::{l2_policy}.b64 pol, 1.0; "
-        load += ", pol"
-    if not predicated:
-        return f"{{ {setup}{load}; }}"
-    # A zero fill is spelled as before the fill existed.
-    masked_off = f"{fill:#x}" if fill else "0"
-    return (
-        f"{{ .reg .pred p; {setup}setp.ne.b32 p, $2, 0; "
-        f"mov.b{max(bits, 32)} $0, {masked_off}; @p {load}; }}"
-    )
+        lines.append(
+            f".reg .b64 pol; createpolicy.fractional.L2::{l2_policy}.b64 pol, 1.0"
+        )
+    if predicated:
+        lines.append("setp.ne.b32 p, $2, 0")
+        # A zero fill is spelled as before the fill existed.
+        lines += [
+            f"mov.b{max(width, 32)} {target}, {f'{value:#x}' if value else '0'}"
+            for target, _, value in targets
+        ]
+    lines += [
+        f"{guard}ld.global{qualifier}.b{width} {target}, [{address}]{last}"
+        for target, address, _ in targets
+    ]
+    if halves:
+        lines.append("mov.b64 $0, {lo, hi}")
+    return f"{{ {'; '.join(lines)}; }}"
 
 
 def _load_bits(
@@ -126,7 +142,13 @@ def _load_bits(
     bits = llvm.inline_asm(
         carrier.mlir_type,
         operands,
-        _assembly(policy, dtype.width, predicated=predicate is not None, fill=fill),
+        _assembly(
+            policy,
+            dtype.width,
+            predicated=predicate is not None,
+            fill=fill,
+            halves=in_two_words(ptr, dtype),
+        ),
         f"{constraints},~{{memory}}",
         has_side_effects=True,
         is_align_stack=False,

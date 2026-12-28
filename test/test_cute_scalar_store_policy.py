@@ -825,6 +825,7 @@ def _helper_assembly(
     class Pointer:
         dtype = element
         memspace = space
+        alignment = 8
 
         def toint(self, **kwargs: object) -> object:
             return cutlass.Int64(0x10000)
