@@ -2277,7 +2277,7 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: host scalar expressions in device code, every backend that
   compiles them. A sum of float constants with the quotient of two `int`
-  kernel arguments.
+  kernel arguments, or with the index of a grid loop.
 - What is wrong: SymPy adds the constants of a sum, so `(q + c) - c` is
   `q`, where IEEE arithmetic rounds the sum first.
 
@@ -2293,6 +2293,17 @@ inputs with two seeds, six element layouts and three loop layouts.
   multiplier is 1.5 where Python has 2.0, in Triton's CPU interpreter,
   CuTe's thread simulator and `pallas-interpret`. Metal's code was read,
   not run. A float argument in place of `n / m` keeps Python's number.
+
+  A sum with a grid index folds the same way, alone or with a tunable:
+
+  ```python
+  for i in hl.grid(8):
+      h = hl.register_tunable("h", EnumFragment(choices=(-0.3, 0.1)))
+      out[i] = i + ((h + 9007199254740992.0) - 9007199254740988.0)
+  ```
+
+  With `h = -0.3` and an fp64 `out`, Python has 4.0 in row 0. On a B200,
+  CuTe and Triton store 3.700000047683716.
 - Since: on `main` when this entry was added.
 - Why deferred: the fold is SymPy's, on PyTorch's symbolic float, so
   Helion has no local correction. Keeping Python's rounding needs a value
@@ -10547,6 +10558,38 @@ inputs with two seeds, six element layouts and three loop layouts.
   today, and only timings can judge that.
 - Pinned by: none.
 
+## cute-overlapping-views-left-unordered
+
+- Area: CuTe backend, two accesses, one of them a store, through two names
+  of one storage: two views that the host code makes, a device pointer
+  (`hl.stacktensor_like`), or one tensor whose rows overlap
+  (`x.as_strided((3, 64), (32, 1))`). A load behind a store inside an `if`
+  or `while`, and a store behind a load or another store anywhere.
+- What is wrong: `mark_intra_loop_raw_barriers` places no barrier in a
+  branch and none ahead of a store, and the thread-barrier pass compares
+  subscripts alone. It takes `a[i, c]` and `ahead[i, c]` for one element, so
+  the config gets neither a barrier nor a refusal, and a thread can load
+  its neighbour's element before that one stores it.
+
+  ```python
+  ahead = a[:, 1:]
+  for i in hl.grid(8):
+      for c in hl.tile(7):
+          if x[i, c] > 3:
+              a[i, c] = x[i, c]
+              out[i, c] = ahead[i, c]
+  ```
+
+  CPU render at `block_sizes=[8]`, with and without `static_shapes`; not
+  run on a GPU. Without the branch the walk places a barrier, but not where
+  the two statements stand the other way round, nor between two stores.
+- Since: on `main` when the entry was added.
+- Why deferred: a barrier hangs where threads take the branch differently,
+  and a refusal takes kernels that are right, such as one that uses
+  `a[:, :4]` and `a[:, 4:]`. The walk, the thread barriers and the lane
+  loops would have to compare where two views lie in the storage.
+- Pinned by: none.
+
 ## cute-static-shapes-leave-overlapping-arguments-unordered
 
 - Area: CuTe barrier walk for tensor arguments that share storage, with
@@ -10965,8 +11008,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## cute-cross-thread-reduction-under-a-per-thread-branch
 
 - Area: CuTe backend, a cross-thread reduction (warp shuffles or the
-  shared-memory two-stage combine) inside an `if` on a per-element tensor
-  value, at every pid type.
+  shared-memory two-stage combine), a scan over several warps or an
+  exchange through shared memory (`hl.split`) inside an `if` or `while`
+  that threads take differently, at every pid type. The warp shuffles also
+  inside a `for` loop that threads run a different number of times.
 - What is wrong: the `if` becomes a per-thread branch with the combine
   inside, so only threads whose element takes the branch reach it. The
   shuffles name lanes that skip them, and the barriers wait for threads
@@ -10985,6 +11030,25 @@ inputs with two seeds, six element layouts and three loop layouts.
   `_cute_grouped_reduce_shared_two_stage`, and at `num_threads=[2, 16]`
   it is `_cute_grouped_reduce_warp`. A uniform `if row.begin == 0:` guard
   around the store renders the same way. Not run on a GPU.
+
+  The condition can also be one number that differs by thread, as `n > 0`
+  behind `if c.index == 1: n = n + 2`. Where a `for` loop has a different
+  length on each thread, or a condition differs between the tiles that
+  `cute_tiles_per_block` puts side by side, a barrier refuses the config
+  (`cute/loop_lengths.py`), but the shuffles stay:
+
+  ```python
+  for i in hl.grid(8):
+      for c in hl.tile(8):
+          total = w[i, 0] * 0
+          for _ in hl.grid(ids[c]):
+              total = total + w[i, :].sum(-1)
+          out[i, c] = total
+  ```
+
+  For fp32 `w` of 8 x 4 at `block_sizes=[8]`, the loop holds
+  `cute.arch.warp_reduction_sum` over the one warp of the block, and lanes
+  with a zero in `ids` skip it. CPU render, not run on a GPU.
 - Since: on `main` when the entry was added.
 - Why deferred: no pass proves that every thread of a warp or block
   reaches a combine, and `_every_thread_names_within` does not follow

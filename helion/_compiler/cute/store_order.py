@@ -36,7 +36,6 @@ from typing import cast
 import torch
 
 from ...language import _tracing_ops
-from ...language import creation_ops
 from ...language import memory_ops
 from ...language import tile_ops
 from ...language import view_ops
@@ -45,7 +44,6 @@ from ..ast_read_writes import HELION_UNORDERED_STORES_ATTR
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import LoopSpecBlockSizeSource
 from ..device_function import TensorArg
-from ..device_ir import IfGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import control_flow_child_graph_ids
 from ..device_ir import control_flow_parent_entries
@@ -55,6 +53,10 @@ from ..literal_dims import MATMUL_TARGETS
 from ..rebound_dims import VIEW_TARGETS
 from ..tile_dependency import loop_carried
 from ..variable_origin import BlockSizeOrigin
+from .dependence import FULL
+from .dependence import SAME_VALUE
+from .dependence import Dependence
+from .dependence import is_elementwise
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -72,37 +74,12 @@ _ELEMENT = frozenset({"element"})
 _TILE = frozenset({"tile"})
 _NONE: frozenset[str] = frozenset()
 
-# Operations whose first argument gives the value; the others are sizes or dims.
-_SAME_VALUE = frozenset(
-    {
-        _tracing_ops._new_var,
-        _tracing_ops._mask_to,
-        torch.ops.aten.expand.default,
-        torch.ops.aten.permute.default,
-        torch.ops.aten.transpose.int,
-        torch.ops.aten.unsqueeze.default,
-    }
-)
 # The same values in other dims, in the same order.
 _RESHAPES = VIEW_TARGETS | {
     torch.ops.aten.squeeze.default,
     torch.ops.aten.squeeze.dim,
     torch.ops.aten.squeeze.dims,
 }
-# Operations whose second argument is one number for all elements.
-_FULL = frozenset({creation_ops.full, torch.ops.aten.full.default})
-# Operations on the elements that lie at one position.  ``operator.add`` gives the
-# index of an epilogue's piece of a tile.
-_ELEMENTWISE = frozenset(
-    {
-        operator.add,
-        _tracing_ops._and,
-        _tracing_ops._or,
-        _tracing_ops._not,
-        _tracing_ops._phi,
-        torch.ops.prims.convert_element_type.default,
-    }
-)
 
 
 def mark_unordered_stores(
@@ -202,12 +179,12 @@ def _number(store: torch.fx.Node) -> tuple[str, object] | None:
     """The number that ``store`` writes everywhere, as text, and its type; None for any other value."""
     value = store.args[2]
     while isinstance(value, torch.fx.Node) and (
-        value.target in (_SAME_VALUE | _RESHAPES) - {_tracing_ops._mask_to}
+        value.target in (SAME_VALUE | _RESHAPES) - {_tracing_ops._mask_to}
         or value.target is view_ops.subscript
     ):
         value = value.args[0]
     dtype: object = None
-    if isinstance(value, torch.fx.Node) and value.target in _FULL:
+    if isinstance(value, torch.fx.Node) and value.target in FULL:
         dtype = value.meta["val"].dtype
         value = value.args[1]
     return (repr(value), dtype) if isinstance(value, (bool, int, float)) else None
@@ -224,7 +201,7 @@ def _shared_size(product: torch.fx.Node) -> object:
     return first.meta["val"].size(-1)
 
 
-class _Body:
+class _Body(Dependence[str]):
     """The graphs that an iteration of ``loop`` runs, and what each value in them depends on in the loop over ``blocks``."""
 
     def __init__(
@@ -233,44 +210,21 @@ class _Body:
         graphs: Sequence[GraphInfo],
         blocks: Collection[int],
     ) -> None:
+        super().__init__(graphs, [loop.graph_id])
         self._env = CompileEnvironment.current()
         self._blocks = set(map(self._env.canonical_block_id, blocks))
-        self._graphs = {info.graph_id: info for info in reversed(graphs)}
         self._root = self._graphs[loop.graph_id].graph
         self._carried = loop_carried(graphs)
-        entry = control_flow_parent_entries(graphs).get(loop.graph_id)
-        # The call that runs each graph, and the graphs by it.
-        self._calls: dict[torch.fx.Graph, torch.fx.Node] = {}
-        if entry is not None:
-            self._calls[self._root] = entry[0]
-        self._ids = {self._root: loop.graph_id}
-        nodes: list[torch.fx.Node] = []
-        pending = [loop.graph_id]
-        while pending:
-            graph = self._graphs[pending.pop()].graph
-            nodes.extend(graph.nodes)
-            for node in graph.nodes:
-                for child in control_flow_child_graph_ids(node):
-                    inner = self._graphs[child].graph
-                    if inner not in self._ids:
-                        self._calls[inner] = node
-                        self._ids[inner] = child
-                        pending.append(child)
-        self.stores = [node for node in nodes if node.target is memory_ops.store]
+        # The calls of the body's own graphs are in ``_calls``.
+        if (
+            entry := control_flow_parent_entries(graphs).get(loop.graph_id)
+        ) is not None:
+            self._calls[self._root] = [entry[0]]
+        self.stores = [n for n in self._nodes if n.target is memory_ops.store]
         # The storages of the atomics, and of all writes; None for an unknown one.
-        self.updated = {_target(node) for node in nodes if node.target in ATOMIC_OPS}
+        self.updated = {_target(n) for n in self._nodes if n.target in ATOMIC_OPS}
         self._written = self.updated | set(map(_target, self.stores))
-        # The least solution: the value of an inner loop's variable depends on
-        # what its iterations make of it.
-        self._known = dict.fromkeys(nodes, _NONE)
-        changed = True
-        while changed:
-            changed = False
-            for node in nodes:
-                found = self._known[node] | self._node(node)
-                if found != self._known[node]:
-                    self._known[node] = found
-                    changed = True
+        self._solve()
 
     def store(self, node: torch.fx.Node) -> frozenset[str]:
         """What the address, the value and the presence of the store ``node`` depend on."""
@@ -282,7 +236,7 @@ class _Body:
         """The calls of the branches and loops around ``node`` in the body, innermost first."""
         calls: list[torch.fx.Node] = []
         while node.graph is not self._root:
-            node = self._calls[node.graph]
+            node = self._calls[node.graph][0]
             calls.append(node)
         return calls
 
@@ -301,48 +255,6 @@ class _Body:
             if loops and seen.setdefault(loops[-1], piece) != piece:
                 return True
         return False
-
-    def _control(self, call: torch.fx.Node) -> frozenset[str]:
-        """The dependence of a branch's test, or of the bounds or condition of a loop."""
-        if call.target is _tracing_ops._if:
-            return self._of(call.args[0])
-        if call.target is _tracing_ops._while_loop:
-            return self._outputs(cast("int", call.args[0]))
-        return self._of((*call.args[1:3], *call.args[4:]))
-
-    def _outputs(self, graph_id: int, index: int | None = None) -> frozenset[str]:
-        """The dependence of output ``index`` of a graph, or of all of them."""
-        (output,) = self._graphs[graph_id].graph.find_nodes(op="output")
-        values = cast("Sequence[object]", output.args[0])
-        return self._of(values if index is None else values[index])
-
-    def _result(self, call: torch.fx.Node, index: int) -> frozenset[str]:
-        """The dependence of result ``index`` of a branch or loop: what a side or the last iteration leaves, and which one that is."""
-        found = self._control(call)
-        if call.target is not _tracing_ops._if:
-            body = 1 if call.target is _tracing_ops._while_loop else 0
-            return found | self._outputs(cast("int", call.args[body]), index)
-        info = self._graphs[cast("int", call.args[1])]
-        assert isinstance(info, IfGraphInfo)
-        source = info.result_source(call, index)
-        if isinstance(source, tuple):
-            return found | self._outputs(*source)
-        return found | self._of(source)
-
-    def _updates(self, call: torch.fx.Node, initial: object) -> frozenset[str]:
-        """The dependence of what the iterations of the loop ``call`` make of ``initial``, a value from ahead of it."""
-        body = 1 if call.target is _tracing_ops._while_loop else 0
-        return _NONE.union(
-            *(
-                self._outputs(cast("int", call.args[body]), cast("int", user.args[1]))
-                for user in call.users
-                if user.target is operator.getitem
-                and any(
-                    phi.target is _tracing_ops._phi and phi.args[0] is initial
-                    for phi in user.users
-                )
-            )
-        )
 
     def _own(self, value: object) -> bool:
         """Whether ``value`` is the size, the begin, the end or the number of a tile of the loop."""
@@ -365,18 +277,11 @@ class _Body:
         ]
         return [size for size in sizes if size != 1]
 
-    def _of(self, value: object) -> frozenset[str]:
-        """What ``value``, an argument of a node, depends on."""
-        if isinstance(value, torch.fx.Node):
-            return self._known[value]
-        if isinstance(value, slice):
-            return self._of((value.start, value.stop, value.step))
-        if isinstance(value, (list, tuple)):
-            return _NONE.union(*map(self._of, value))
-        if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
-            symbols = _tracing_ops._val_to_sympy(value).free_symbols
-            return _TILE if any(map(self._own, symbols)) else _NONE
-        return _NONE
+    def _number(
+        self, value: torch.SymInt | torch.SymFloat | torch.SymBool
+    ) -> frozenset[str]:
+        symbols = _tracing_ops._val_to_sympy(value).free_symbols
+        return _TILE if any(map(self._own, symbols)) else _NONE
 
     def _index(self, index: object) -> frozenset[str]:
         """The dependence of a subscript, in which a tile's size stands for the elements of the tile."""
@@ -395,7 +300,7 @@ class _Body:
         if node.op == "output":
             return _NONE
         if node.op == "placeholder":
-            return self._placeholder(node)
+            return self._input(node)
         target, value = node.target, node.meta.get("val")
         if target is torch.ops.aten.sym_size.int:
             return self._of(value)
@@ -407,9 +312,9 @@ class _Body:
             tile = node.args[0]
             assert isinstance(tile, torch.fx.Node)
             return _ELEMENT if self._own(tile.meta["val"]) else _NONE
-        if target in _FULL:
+        if target in FULL:
             return self._of(node.args[1])
-        if target in _SAME_VALUE:
+        if target in SAME_VALUE:
             return self._of(node.args[0])
         if target is view_ops.subscript or target in _RESHAPES:
             # A dim with the elements of the tile that is cut or merged gives a
@@ -434,10 +339,7 @@ class _Body:
                 return self._result(source, cast("int", node.args[1]))
             return self._of(source)
         operands = self._of((*node.args, *node.kwargs.values()))
-        if target in _ELEMENTWISE or (
-            isinstance(target, torch._ops.OpOverload)
-            and torch.Tag.pointwise in target.tags
-        ):
+        if is_elementwise(target):
             return operands
         inputs = [argument.meta.get("val") for argument in node.all_input_nodes]
         if target in MATMUL_TARGETS or isinstance(
@@ -458,22 +360,11 @@ class _Body:
         elements = any(map(self._own_dims, (value, *inputs)))
         return _NONE if known and not operands and not elements else _TILE
 
-    def _placeholder(self, node: torch.fx.Node) -> frozenset[str]:
-        """The dependence of an input of a graph: of what the call hands over, and of what the iterations of an inner loop make of it."""
-        call = self._calls.get(node.graph)
-        if call is None:
+    def _input(self, node: torch.fx.Node) -> frozenset[str]:
+        if node.graph is not self._root:
+            return super()._input(node)
+        if not (calls := self._calls[self._root]):
             return _TILE
-        position = list(node.graph.find_nodes(op="placeholder")).index(node)
-        graph_id = self._ids[node.graph]
-        if call.target is _tracing_ops._while_loop:
-            slot = 2
-        else:
-            other = call.target is _tracing_ops._if and graph_id == call.args[2]
-            slot = 4 if other else 3
-        outer = cast("Sequence[object]", call.args[slot])[position]
-        if node.graph is self._root:
-            # The value from ahead of the loop, unless an iteration leaves another.
-            return _TILE if outer in self._carried.get(graph_id, ()) else _NONE
-        if call.target is _tracing_ops._if:
-            return self._of(outer)
-        return self._of(outer) | self._updates(call, outer)
+        # The value from ahead of the loop, unless an iteration leaves another.
+        carried = self._carried.get(self._ids[self._root], ())
+        return _TILE if self._outer(calls[0], node) in carried else _NONE

@@ -26,6 +26,7 @@ from .utils import is_full_slice
 
 if TYPE_CHECKING:
     import ast
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
     import contextlib
@@ -3641,6 +3642,12 @@ class Backend(abc.ABC):
     def nd_device_loop_args(self, state: CodegenState) -> list[object]:
         """Operands used for both the native range and its tile masks."""
         return state.ast_args
+
+    def divergent_loops(self, codegen: GenerateAST) -> Collection[torch.fx.Node]:
+        """The calls of the device loops that the threads of a block run a different
+        number of times, where a block-wide barrier hangs.  None by default: a program
+        runs its loops as a whole."""
+        return ()
 
     def prepare_device_loop(
         self,

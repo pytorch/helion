@@ -2,10 +2,11 @@
 
 Cutlass scalars are Python numbers and ``cutlass.range_constexpr`` runs as
 Python ``range``. Every launched CTA and thread runs in turn, and nothing
-is compiled.  ``cute.arch.sync_threads()`` is a barrier
-(every thread of a CTA runs up to it before one passes it), the CTAs can
-run in reverse launch order, and the values stored per element are
-returned: a program that is free of races between CTAs has one result in
+is compiled.  ``cute.arch.sync_threads()`` is a barrier:
+every thread of a CTA runs up to it before one passes it.  The model asserts
+that none waits at another barrier or has ended, which can hang the device.
+The CTAs can run in reverse launch order, and the values stored per element
+are returned: a program that is free of races between CTAs has one result in
 both orders, and a pointwise one stores every element once.
 
 A grouped reduce of the backend (``_cute_grouped_reduce_warp``,
@@ -331,6 +332,13 @@ def execute_thread_program(
                         continue
                     waiting.append((thread, generator))
                     requests.append((thread, request))
+                places = {generator.gi_frame.f_lineno for _thread, generator in waiting}
+                assert not waiting or (
+                    len(waiting) == len(threads) and len(places) == 1
+                ), (
+                    f"{len(waiting)} of {len(threads)} threads wait, at lines "
+                    f"{sorted(places)}: the others never reach that barrier"
+                )
                 results = _grouped_results(requests, block)
                 running = waiting
 
@@ -345,6 +353,7 @@ def execute_thread_program(
         "torch": torch,
         "operator": operator,
         "_cute_python_mod": operator.mod,
+        "_cute_join_cast": lambda value, like, exact=False: type(like)(value),
         "cutlass": SimpleNamespace(
             Int32=int, Int64=int, Float32=float, Boolean=bool, range_constexpr=range
         ),

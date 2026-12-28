@@ -1462,7 +1462,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
             # kernel's atomic may change (it aliases ``count``) is refused.
             aliased = torch.zeros(1, device=DEVICE, dtype=torch.int32)
             with self.assertRaisesRegex(
-                helion.exc.BackendUnsupported, "inside a branch or while loop"
+                helion.exc.BackendUnsupported, "that some threads may skip"
             ):
                 code_and_output(
                     release_in_branch,

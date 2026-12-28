@@ -349,6 +349,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             self.codegen_graphs,
             self.host_function.device_ir.root_ids,
             CompileEnvironment.current().backend,
+            divergent_loops=backend.divergent_loops(self),
         )
 
     def allow_dead_assignments_owned_by_nodes(self, nodes: tuple[Node, ...]) -> None:
@@ -904,7 +905,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
 
     @contextlib.contextmanager
     def divergent_control_flow(self) -> Iterator[None]:
-        """Generate statements of a branch or while loop whose condition a
+        """Generate statements of a branch or loop whose condition or length a
         CuTe SIMT thread may evaluate differently from its neighbours; a
         block-wide barrier must not be placed inside
         (``divergent_control_flow_depth``)."""

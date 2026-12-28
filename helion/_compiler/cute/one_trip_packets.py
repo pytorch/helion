@@ -425,7 +425,7 @@ def _hoist_tile_scalars(
     A load moves when one of its places sits in a runtime loop that can run
     more than one trip (a runtime lane loop, a multi-trip tile loop; not a
     ``cutlass.range_constexpr`` loop), or a statement that synchronizes the
-    CTA (a block or cluster reduction, a barrier: ``_synchronizes_cta``)
+    CTA (a block or cluster reduction, a barrier: ``synchronizes_cta``)
     runs between those definitions and its first place; when every
     statement assigning its name is that load, it runs whenever the kernel
     does (``_always_running``), and no write before its last place, nor any
@@ -487,7 +487,7 @@ def _hoist_tile_scalars(
             (
                 order[id(s)]
                 for s in iter_statements(body[prefix_end:])
-                if _synchronizes_cta(s)
+                if synchronizes_cta(s)
             ),
             default=None,
         )
@@ -610,7 +610,7 @@ _CTA_REDUCTION_CALL_PREFIXES = (
 )
 
 
-def _synchronizes_cta(statement: ast.stmt) -> bool:
+def synchronizes_cta(statement: ast.stmt) -> bool:
     """Whether ``statement`` itself (not a statement nested in it) calls a
     barrier or a block or cluster reduction."""
     for node in own_nodes(statement):

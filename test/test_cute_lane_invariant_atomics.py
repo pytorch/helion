@@ -810,7 +810,7 @@ def test_per_element_fence_in_a_divergent_branch_rejects_the_config() -> None:
     # The branch reads the tensor the atomic writes, so threads may disagree
     # on it and some would skip the barrier its release needs.
     args = (torch.empty((8, 256)), torch.zeros((8, 256), dtype=torch.int32))
-    with pytest.raises(exc.BackendUnsupported, match="inside a branch or while loop"):
+    with pytest.raises(exc.BackendUnsupported, match="that some threads may skip"):
         _generate(_copy_then_flagged_release_elements, args, **_NESTED_SCALAR)
 
 
