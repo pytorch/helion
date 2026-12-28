@@ -516,7 +516,7 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
     ),
     "cute_fragment_producer_cache": _FragmentOption(
         lambda spec, config: spec.cute_fragment_producer_cache_root_ids,
-        "repeated pure fragment producers",
+        "a costly pure value that several consumers or many elements read",
     ),
     "cute_parallel_split_merge": _FragmentOption(
         split_merge_admitted,

@@ -88,6 +88,8 @@ from .local_atomic import prove_local_atomics
 from .matmul_utils import SHAPE_QUERY_TARGETS
 from .matmul_utils import cute_static_k_invariant_extent
 from .native_s2f6_contract import native_s2f6_asm_matches
+from .producer_cache import producer_cache_candidates
+from .producer_cache import shares_row_values
 from .pure_producer_regions import pure_producer_plan
 from .reduction_coordinates import captured_reduction_coordinates
 from .reduction_coordinates import free_iota_reductions
@@ -717,8 +719,6 @@ class FragmentCompiler(
         private_loop_outputs: dict[int, tuple[Node, Fragment]] | None = None,
         allow_direct_store: bool = True,
     ) -> object:
-        from .producer_cache import producer_cache_candidates
-
         if (
             allow_direct_store
             and output_indices == frozenset()
@@ -739,9 +739,13 @@ class FragmentCompiler(
             private_loop_outputs.clear()
 
         cache_nodes = (
-            producer_cache_candidates(graph, self.shape)
+            producer_cache_candidates(
+                graph,
+                self.shape,
+                several=not self.scopes,
+                row_values=self.row_values,
+            )
             if self.df.config.get("cute_fragment_producer_cache", False)
-            and not self.scopes
             else frozenset()
         )
         previous_opaque = self.lazy_opaque_producers
@@ -2762,6 +2766,7 @@ def codegen_computed_fragment_root(cg: GenerateAST) -> bool:
         and not requires_assertion_owner()
         else None
     ) or FragmentCompiler(cg, graphs)
+    compiler.row_values = shares_row_values(region_graphs)
     compiler.whole_tile_products = (
         root.graph_id not in cute_env_state(env).scalar_whole_tile_roots
     )

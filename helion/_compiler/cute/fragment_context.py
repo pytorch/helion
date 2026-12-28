@@ -718,6 +718,8 @@ class FragmentContext:
         # nodes: a dot inside either keeps its staged result.
         self.active_region: AtomicConsumerRegion | None = None
         self.cache_nodes: frozenset[Node] = frozenset()
+        # Whether that takes the values many elements read (``shares_row_values``).
+        self.row_values = False
         self.sym_indices: dict[sympy.Symbol, str] = {}
         self.expression: FragmentExpression | None = None
         self.lazy_opaque_producers: frozenset[Node] = frozenset()
