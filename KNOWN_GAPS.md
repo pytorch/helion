@@ -8304,7 +8304,8 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe packet base-pointer proofs in `memory_ops.py`
   (`cute_tensor_base_is_aligned`, `tensor_proven_base_alignment`,
-  `tensor_has_specialized_base_alignment`), static-shape wrappers that
+  `tensor_has_specialized_base_alignment`) and `resident_reductions.py`
+  (`proven_resident_tensor_alignments`), static-shape wrappers that
   place a tensor by a run-time input value.
 - What is wrong: the wrapper computes with each call's tensors while the
   trace reads stand-ins at storage offset 0.

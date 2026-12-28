@@ -49,10 +49,15 @@ def add_host_sum_seeds(env: CompileEnvironment, seeds: list[Config]) -> list[Con
     """Place the independent tail choices early in the real initial population.
 
     Keep every existing seed in its original relative order, the promoted
-    default unchanged, and the population budget unchanged. Only the primary
+    default unchanged, and the population budget unchanged. The primary
     producer receives siblings; copying all seeds would crowd out other classes.
     The sum the kernel computes itself (``"epilogue"``) comes first: it takes
     a launch off the host path where the helper layouts shorten one.
+
+    Where the primary producer is of the resident family (``cute_reduction_schedule``
+    ``"resident"`` or ``"pipelined"``), the first seed of another one receives siblings
+    too, behind ``seeds``, or the default config where there is none: which of the two is
+    faster depends on the rows, and each needs the sum that suits it.
     """
     from ...host_partial_sums import EPILOGUE
     from ...host_sums import PAIRED_SUM_CHOICES
@@ -65,10 +70,21 @@ def add_host_sum_seeds(env: CompileEnvironment, seeds: list[Config]) -> list[Con
         layouts.extend(PAIRED_SUM_CHOICES[1:])
     if not layouts:
         return seeds
-    primary = seeds[0] if seeds else env.config_spec.default_config()
-    choices = [
-        Config.from_dict(deepcopy(primary.config) | {PAIRED_SUM_KEY: layout})
-        for layout in layouts
-    ]
-    env.config_spec.autotuner_heuristics.append(CuteHostPairedSumHeuristic.name)
-    return [*seeds[:1], *choices, *seeds[1:]]
+
+    def siblings(seed: Config) -> list[Config]:
+        return [
+            Config.from_dict(deepcopy(seed.config) | {PAIRED_SUM_KEY: layout})
+            for layout in layouts
+        ]
+
+    def is_resident(seed: Config) -> bool:
+        return seed.config.get("cute_reduction_schedule") in ("resident", "pipelined")
+
+    spec = env.config_spec
+    spec.autotuner_heuristics.append(CuteHostPairedSumHeuristic.name)
+    primary = seeds[0] if seeds else spec.default_config()
+    ranked = [*seeds[:1], *siblings(primary), *seeds[1:]]
+    if is_resident(primary):
+        other = next((seed for seed in seeds if not is_resident(seed)), None)
+        ranked += siblings(other or spec.default_config())
+    return ranked
