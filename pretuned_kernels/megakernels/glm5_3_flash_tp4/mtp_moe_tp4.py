@@ -166,6 +166,7 @@ def glmf_mtp_moe_tp4(
     norm_input,  # [T, 4096] fp32
     output,  # [T, 4096] bf16 out: the draft hidden state (shared_head.norm output)
     group_name: hl.ProcessGroupName,
+    swiglu_clamp: hl.constexpr = True,  # False: no SwiGLU limit (GLM-5.4's draft)
 ) -> None:
     tokens, router_chunks, router_k = xr.shape
     experts = router_weight.size(0)
@@ -176,7 +177,7 @@ def glmf_mtp_moe_tp4(
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     lanes = 512
     top_k = 8
-    w2_parts = 8
+    w2_parts = routed_output_a.size(0)  # eighths of the hidden at 4096
     eps = 1e-5
     assert (
         tokens == 1
@@ -204,8 +205,7 @@ def glmf_mtp_moe_tp4(
     # The code toward L2 first: the previous launch's weight stream evicted it.
     hl.prefetch_code()
 
-    # 1. router partials: 128 experts x one K chunk (the last expert tile
-    # masked)
+    # 1. router partials: 128 experts x one K chunk (last expert tile masked)
     for rt_e, rt_c, rt_t in hl.tile(
         [experts, router_chunks, tokens], block_size=[128, 1, 16]
     ):
@@ -241,8 +241,7 @@ def glmf_mtp_moe_tp4(
         topk_ids[rk_t, :] = rk_id[None, :]
         topk_weights[rk_t, :] = rk_w[None, :]
 
-    # 3. shared W13 per (128-row tile, K chunk): FP32 partials (its weights
-    # stream while the routing runs)
+    # 3. shared W13 per (128-row tile, K chunk): FP32 partials (under the routing)
     for sp_n, sp_c, sp_t in hl.tile(
         [twice_intermediate, w13_chunks, tokens], block_size=[128, 1, 16]
     ):
@@ -253,9 +252,8 @@ def glmf_mtp_moe_tp4(
             )
         s_parts[sp_c.begin, sp_t, sp_n] = sp_acc.T
 
-    # 4. shared activation per 128 intermediates: gate / up chunk sums (BF16:
-    # the GEMM's output), clamped, bf16(silu(gate) * up) (SGLang's
-    # silu_and_mul_clamp)
+    # 4. shared activation per 128 intermediates: gate / up chunk sums (BF16: the
+    # GEMM's output), clamped, bf16(silu(gate) * up) (SGLang's silu_and_mul_clamp)
     for sa_t, sa_j in hl.tile([tokens, intermediate], block_size=[1, 128]):
         sa_tok = sa_t.begin
         sa_gate = s_parts[0, sa_tok, sa_j]
@@ -263,29 +261,30 @@ def glmf_mtp_moe_tp4(
         for sa_c in hl.static_range(1, w13_chunks):
             sa_gate = sa_gate + s_parts[sa_c, sa_tok, sa_j]
             sa_up = sa_up + s_parts[sa_c, sa_tok, sa_j.index + intermediate]
-        sa_g = torch.clamp(sa_gate.to(torch.bfloat16).to(torch.float32), max=10.0)
-        sa_u = torch.clamp(
-            sa_up.to(torch.bfloat16).to(torch.float32), min=-10.0, max=10.0
-        )
+        if swiglu_clamp:
+            sa_g = torch.clamp(sa_gate.to(torch.bfloat16).to(torch.float32), max=10.0)
+            sa_u = torch.clamp(
+                sa_up.to(torch.bfloat16).to(torch.float32), min=-10.0, max=10.0
+            )
+        else:
+            sa_g = sa_gate.to(torch.bfloat16).to(torch.float32)
+            sa_u = sa_up.to(torch.bfloat16).to(torch.float32)
         shared_act[sa_tok, sa_j] = (sa_g * torch.sigmoid(sa_g) * sa_u).to(
             torch.bfloat16
         )
 
-    # 5. shared W2 per 128-row tile, K = 512 -> BF16 (the shared expert runs
-    # while the routing does)
+    # 5. shared W2 per 128-row tile, K = 512 -> BF16 (runs while the routing does)
     for sd_n, sd_t in hl.tile([hidden, tokens], block_size=[128, 16]):
         sd_acc = hl.zeros([sd_n, sd_t], dtype=torch.float32)
         for sd_k in hl.tile(intermediate, block_size=64):
             sd_acc = hl.dot(sw2[sd_n, sd_k], shared_act[sd_t, sd_k].T, acc=sd_acc)
         shared_output[sd_t, sd_n] = sd_acc.T.to(torch.bfloat16)
 
-    # The routed experts in two halves of the slots (a: picks 0-3, b: picks 4-7;
-    # their own scratch, so no false dependency orders them), so the claim order
-    # interleaves them: half a's SwiGLU is claimed behind its W13 tasks and half
-    # a's W2 behind half b's W13 (ready work for the workers the last W13 wave
-    # leaves idle); only half b's SwiGLU and W2 trail the stream. 6 / 8. routed
-    # W13 per (slot, 128-row tile, K chunk): the slot's expert, FP32 partials of
-    # the physical rows
+    # The routed experts in two halves of the slots (a: picks 0-3, b: 4-7; own
+    # scratch, no false dependency): half a's SwiGLU is claimed behind its W13 and
+    # half a's W2 behind half b's W13 (ready work for the workers the last W13 wave
+    # leaves idle); only half b's SwiGLU and W2 trail the stream. 6 / 8. routed W13
+    # per (slot, 128-row tile, K chunk): the slot's expert, physical rows' partials
     for pa_j, pa_tile, pa_c, pa_t in hl.tile(
         [split, w13_tiles, w13_chunks, tokens], block_size=[1, 1, 1, 16]
     ):
@@ -304,17 +303,17 @@ def glmf_mtp_moe_tp4(
                 acc=pa_acc,
             )
         w13_parts_a[pa_j.begin, pa_tile.begin, pa_t, pa_c.begin, :] = pa_acc.T
-    # 7 / 10. routed SwiGLU per (slot, tile): the chunk sums in order,
-    # SiLU(gate) * up in FP32 (gate <= 10, |up| <= 10), BF16, at the tile's 64
-    # intermediates
+    # 7 / 10. routed SwiGLU per (slot, tile): the chunk sums in order, SiLU(gate)
+    # * up in FP32 (gate <= 10, |up| <= 10), BF16, at the tile's 64 intermediates
     for ga_j, ga_tile in hl.tile([split, w13_tiles], block_size=[1, 1]):
         ga_pre = w13_parts_a[ga_j.begin, ga_tile.begin, 0, 0, :]
         for ga_c in hl.static_range(1, w13_chunks):
             ga_pre = ga_pre + w13_parts_a[ga_j.begin, ga_tile.begin, 0, ga_c, :]
         # [block 4, half 2, up/gate 2, m 8] -> [block, m, half, up/gate]
         ga_up, ga_gate = hl.split(ga_pre.reshape(4, 2, 2, 8).permute(0, 3, 1, 2))
-        ga_gate = torch.clamp(ga_gate, max=10.0)
-        ga_up = torch.clamp(ga_up, min=-10.0, max=10.0)
+        if swiglu_clamp:
+            ga_gate = torch.clamp(ga_gate, max=10.0)
+            ga_up = torch.clamp(ga_up, min=-10.0, max=10.0)
         ga_act = (ga_gate * torch.sigmoid(ga_gate) * ga_up).reshape(64)
         routed_act_a[ga_j.begin, 0, ga_tile.begin * 64 + hl.arange(64)] = ga_act.to(
             torch.bfloat16
@@ -363,8 +362,9 @@ def glmf_mtp_moe_tp4(
             gb_pre = gb_pre + w13_parts_b[gb_j.begin, gb_tile.begin, 0, gb_c, :]
         # [block 4, half 2, up/gate 2, m 8] -> [block, m, half, up/gate]
         gb_up, gb_gate = hl.split(gb_pre.reshape(4, 2, 2, 8).permute(0, 3, 1, 2))
-        gb_gate = torch.clamp(gb_gate, max=10.0)
-        gb_up = torch.clamp(gb_up, min=-10.0, max=10.0)
+        if swiglu_clamp:
+            gb_gate = torch.clamp(gb_gate, max=10.0)
+            gb_up = torch.clamp(gb_up, min=-10.0, max=10.0)
         gb_act = (gb_gate * torch.sigmoid(gb_gate) * gb_up).reshape(64)
         routed_act_b[gb_j.begin, 0, gb_tile.begin * 64 + hl.arange(64)] = gb_act.to(
             torch.bfloat16
@@ -471,6 +471,7 @@ def glmf_mtp_moe_rows_tp4(
     norm_input,  # [T, 4096] fp32
     output,  # [T, 4096] bf16 out: the draft hidden state (shared_head.norm output)
     group_name: hl.ProcessGroupName,
+    swiglu_clamp: hl.constexpr = True,  # False: no SwiGLU limit (GLM-5.4's draft)
 ) -> None:
     tokens, router_chunks, router_k = xr.shape
     experts = router_weight.size(0)
@@ -481,7 +482,7 @@ def glmf_mtp_moe_rows_tp4(
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     lanes = 512
     top_k = 8
-    w2_parts = 8
+    w2_parts = routed_output.size(0)  # eighths of the hidden at 4096
     eps = 1e-5
     slots = w13_parts.size(0)  # top_k * tokens: at most that many distinct experts
     assert (
@@ -504,8 +505,7 @@ def glmf_mtp_moe_rows_tp4(
     # The code toward L2 first: the previous launch's weight stream evicted it.
     hl.prefetch_code()
 
-    # 1. router partials: 128 experts x one K chunk (the last expert tile
-    # masked), every row in one task
+    # 1. router partials: 128 experts x one K chunk (last tile masked), all rows
     for rt_e, rt_c, rt_t in hl.tile(
         [experts, router_chunks, tokens], block_size=[128, 1, 16]
     ):
@@ -542,8 +542,7 @@ def glmf_mtp_moe_rows_tp4(
         topk_weights[rk_t, :] = rk_w[None, :]
         token_experts[rk_t, :] = rk_u[None, :]
 
-    # 3. shared W13 per (128-row tile, K chunk): FP32 partials (its weights
-    # stream while the routing runs)
+    # 3. shared W13 per (128-row tile, K chunk): FP32 partials (under the routing)
     for sp_n, sp_c, sp_t in hl.tile(
         [twice_intermediate, w13_chunks, tokens], block_size=[128, 1, 16]
     ):
@@ -554,9 +553,8 @@ def glmf_mtp_moe_rows_tp4(
             )
         s_parts[sp_c.begin, sp_t, sp_n] = sp_acc.T
 
-    # 4. shared activation per (row, 128 intermediates): gate / up chunk sums
-    # (BF16: the GEMM's output), clamped, bf16(silu(gate) * up) (SGLang's
-    # silu_and_mul_clamp)
+    # 4. shared activation per (row, 128 intermediates): gate / up chunk sums (BF16:
+    # the GEMM's output), clamped, bf16(silu(gate) * up) (SGLang's silu_and_mul_clamp)
     for sa_t, sa_j in hl.tile([tokens, intermediate], block_size=[1, 128]):
         sa_tok = sa_t.begin
         sa_gate = s_parts[0, sa_tok, sa_j]
@@ -564,10 +562,14 @@ def glmf_mtp_moe_rows_tp4(
         for sa_c in hl.static_range(1, w13_chunks):
             sa_gate = sa_gate + s_parts[sa_c, sa_tok, sa_j]
             sa_up = sa_up + s_parts[sa_c, sa_tok, sa_j.index + intermediate]
-        sa_g = torch.clamp(sa_gate.to(torch.bfloat16).to(torch.float32), max=10.0)
-        sa_u = torch.clamp(
-            sa_up.to(torch.bfloat16).to(torch.float32), min=-10.0, max=10.0
-        )
+        if swiglu_clamp:
+            sa_g = torch.clamp(sa_gate.to(torch.bfloat16).to(torch.float32), max=10.0)
+            sa_u = torch.clamp(
+                sa_up.to(torch.bfloat16).to(torch.float32), min=-10.0, max=10.0
+            )
+        else:
+            sa_g = sa_gate.to(torch.bfloat16).to(torch.float32)
+            sa_u = sa_up.to(torch.bfloat16).to(torch.float32)
         shared_act[sa_tok, sa_j] = (sa_g * torch.sigmoid(sa_g) * sa_u).to(
             torch.bfloat16
         )
@@ -581,12 +583,10 @@ def glmf_mtp_moe_rows_tp4(
 
     # 6. routed W13 per (128-row tile, distinct-expert slot j, K chunk): the rows'
     # j-th distinct expert (ascending ids), FP32 partials of the physical rows for
-    # every row (a row that did not pick the expert is never read); slots past the
-    # distinct count find none. The slot between the tile and the chunk: a
-    # worker's tasks (every SM count-th) step through the slots, so the tasks of
-    # slots past the distinct count (each a bitmap read) interleave with live ones
-    # in every worker's sequence instead of trailing it (live slots first, tiles and
-    # chunks fastest: -1.0..-3.1 us a launch at 16-48 of 32-64 slots, world 1).
+    # every row (a row that did not pick it is never read); slots past the distinct
+    # count find none. The slot between the tile and the chunk: a worker's tasks
+    # (every SM count-th) step through the slots, so dead slots (a bitmap read each)
+    # interleave with live ones (vs live first: -1.0..-3.1 us at 16-48 of 32-64).
     for pa_tile, pa_j, pa_c, pa_t in hl.tile(
         [w13_tiles, slots, w13_chunks, tokens], block_size=[1, 1, 1, 16]
     ):
@@ -609,8 +609,7 @@ def glmf_mtp_moe_rows_tp4(
                     acc=pa_acc,
                 )
             w13_parts[pa_j.begin, pa_tile.begin, pa_t, pa_c.begin, :] = pa_acc.T
-    # 7. routed SwiGLU per (tile, slot): the chunk sums in order, SiLU(gate) * up
-    # in FP32 (gate <= 10, |up| <= 10), BF16, at the tile's 64 intermediates
+    # 7. routed SwiGLU per (tile, slot): chunk sums in order, SiLU(gate) * up, BF16
     for ga_tile, ga_j, ga_t in hl.tile(
         [w13_tiles, slots, tokens], block_size=[1, 1, 16]
     ):
@@ -620,8 +619,9 @@ def glmf_mtp_moe_rows_tp4(
             for ga_c in hl.static_range(1, w13_chunks):
                 ga_pre = ga_pre + w13_parts[ga_j.begin, ga_tile.begin, ga_t, ga_c, :]
             ga_up, ga_gate = up_gate(ga_pre.T)
-            ga_gate = torch.clamp(ga_gate, max=10.0)
-            ga_up = torch.clamp(ga_up, min=-10.0, max=10.0)
+            if swiglu_clamp:
+                ga_gate = torch.clamp(ga_gate, max=10.0)
+                ga_up = torch.clamp(ga_up, min=-10.0, max=10.0)
             ga_act = (ga_gate * torch.sigmoid(ga_gate) * ga_up).reshape(
                 ga_pre.size(0), 64
             )

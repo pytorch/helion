@@ -111,6 +111,21 @@ def _cold_replay_us(graph: torch.cuda.CUDAGraph, cache_scrub: torch.Tensor) -> f
     return _max_rank_elapsed_us(graph, 1)
 
 
+def cold_l2_us(launch: Callable[[], object], replays: int = 21) -> float:
+    """Median over ``replays`` of a CUDA graph of ``launch`` after a 512 MB L2 scrub,
+    the slowest rank's (``_cold_replay_us``): as a served layer's
+    kernel starts, its weights and cache rows evicted by the layers between."""
+    for _ in range(2):
+        launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    scrub = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
+    times = sorted(_cold_replay_us(graph, scrub) for _ in range(replays))
+    return times[len(times) // 2]
+
+
 def benchmark(
     launches: dict[str, Callable[[], _T]],
     *,

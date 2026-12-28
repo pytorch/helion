@@ -23,9 +23,10 @@ Per rank: 16 heads. The roots:
   streams by the RMS of the q_a tasks' sums of squares (BF16: the q norm's
   values, q_lora from the first task), BF16 q.
 - absorb: per (head, 128 latent rows), W_UK over the head's 192 nope dims of
-  q (the q_b partials summed, or the BF16 q), BF16, then E4M3.
+  q (the q_b partials summed, or the BF16 q), BF16, then E4M3 (``q_split``:
+  three E4M3 parts of the BF16 values).
 - q rope: per token, the 64 pe dims of each head's q (BF16), interleaved RoPE,
-  E4M3.
+  E4M3 (``q_split``: three parts of the BF16 values).
 - kv: per token, the kv_a rows (BF16) through the kv_a RMSNorm (BF16) and the
   RoPE'd k_pe, E4M3 into the window's MLA cache slot.
 - key (a layer with its own DSA indexer, whose wk rows the kv_a weight carries
@@ -36,6 +37,15 @@ Per rank: 16 heads. The roots:
   the indexer rows: one empty task. (wk's 128 rows keep the replicated first
   wave at the 152 workers: q_a 128 + kv 11 x 2 + the 2 empty roots; the
   indexer's weights_proj stays in ``glm5_3_indexer_tp4``.)
+
+- warm (with ``warm_o_proj``, the next kernel's o_proj: the attention output
+  MK's): the workers no later root uses (past the absorb's and q rope's, from
+  the q_b tasks' last worker on: the first wave's kv tasks' workers, idle from
+  the end of kv_a) warm o_proj's first two K chunks in L2, which the output
+  MK's first o_proj tasks fill their rings and tensor-memory tails from as its
+  split tasks end (their fill then waits on L2, not HBM, and the splits'
+  hand-off to W_UV no longer waits behind it); each q_b task warms its share of
+  W_UK (the absorb's weights). Without it, one empty task.
 
 It serves the target's verify window and the MTP draft's attention (one row a
 decode step, the window in the draft extend). The split-K partials are summed
@@ -53,6 +63,7 @@ with cold weights::
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 from typing import Any
@@ -66,6 +77,8 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import lamport_transports
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
+from pretuned_kernels.megakernels._sparse_mla import e4m3_parts
+from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 import torch
 import torch.distributed as dist
@@ -127,7 +140,8 @@ def mk_config(bound) -> helion.Config:
     derived from ``bound``, and Lamport words where in band (a 1-rank q_a group
     has no in-band transport)."""
     transport = lamport_transports(bound)
-    if dist.distributed_c10d._resolve_process_group(bound.fake_args[-1]).size() == 1:
+    group = bound.fake_args[GROUP_ARG]
+    if dist.distributed_c10d._resolve_process_group(group).size() == 1:
         return helion.Config(
             **REPLICATED_CONFIG,
             **ring_config_fields(bound, REPLICATED_RING_LOADS),
@@ -163,6 +177,37 @@ def rope_interleaved(x, cos, sin, sin_first=False):
     even = x0 * cos - x1 * sin
     odd = x0 * sin + x1 * cos if sin_first else x1 * cos + x0 * sin
     return hl.join(even, odd).reshape(n, 64)
+
+
+# SGLang's rotate_activation on a 128-dim index key or query (GLM-5.4: kept for
+# MRoPE models): x H * 128^-0.5 with Sylvester's +-1 H. H = [[A, A], [A, -A]] for
+# the 64-point A, so on the halves (lo, hi) of x: (lo A + hi A, lo A - hi A).
+HADAMARD_SCALE = 128**-0.5
+
+
+def hadamard_64():
+    """The 64-point Sylvester matrix A [64, 64] FP32 (A[i, j] = (-1)^popcount(i &
+    j)), built in registers."""
+    i = hl.arange(64)
+    return (1 - 2 * (popcount(i[:, None] & i[None, :]) & 1)).to(torch.float32)
+
+
+def hadamard_vector(lo, hi):
+    """The 128-point transform (times 128^-0.5) of one row's halves [64] FP32, by
+    sums over A (a row: no MMA)."""
+    a = hadamard_64()
+    lo_a = torch.sum(lo[:, None] * a, dim=0)
+    hi_a = torch.sum(hi[:, None] * a, dim=0)
+    return (lo_a + hi_a) * HADAMARD_SCALE, (lo_a - hi_a) * HADAMARD_SCALE
+
+
+def hadamard_rows(lo, hi):
+    """The 128-point transform (times 128^-0.5) of rows' halves [n >= 16, 64]
+    FP32 holding BF16 values: two MMAs against A (exact products)."""
+    a = hadamard_64().to(torch.bfloat16)
+    lo_a = hl.dot(lo.to(torch.bfloat16), a, out_dtype=torch.float32)
+    hi_a = hl.dot(hi.to(torch.bfloat16), a, out_dtype=torch.float32)
+    return (lo_a + hi_a) * HADAMARD_SCALE, (lo_a - hi_a) * HADAMARD_SCALE
 
 
 # The front's task bodies, shared by ``glm5_3_attn_front_tp4`` and by kernels
@@ -211,8 +256,15 @@ def front_absorb_q(qb_parts, b_chunks, ab_h, ab_t, ab_k):
 
 
 def front_absorb_store(q8, ab_h, ab_l, ab_t, ab_acc):
-    """An absorb task's 128 latent rows of a head's q: BF16, then E4M3."""
-    q8[ab_t, ab_h.begin, ab_l] = ab_acc.T.to(torch.bfloat16).to(torch.float8_e4m3fn)
+    """An absorb task's 128 latent rows of a head's q: BF16, then E4M3 (``q_split``,
+    a 4-D ``q8``: the BF16 values' three E4M3 parts, ``_sparse_mla.e4m3_parts``)."""
+    if q8.dim() == 4:
+        ab_p0, ab_p1, ab_p2 = e4m3_parts(ab_acc.T.to(torch.bfloat16).to(torch.float32))
+        q8[0, ab_t, ab_h.begin, ab_l] = ab_p0
+        q8[1, ab_t, ab_h.begin, ab_l] = ab_p1
+        q8[2, ab_t, ab_h.begin, ab_l] = ab_p2
+    else:
+        q8[ab_t, ab_h.begin, ab_l] = ab_acc.T.to(torch.bfloat16).to(torch.float8_e4m3fn)
 
 
 def front_q_rope(qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8, qr_t):
@@ -232,11 +284,22 @@ def front_q_rope(qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8
     # in the dependency analysis, so this root would wait for every absorb
     # task (a false write-after-write barrier on q8).
     qr_q = rope_interleaved(qr_pe, qr_cos[None, :], qr_sin[None, :])
-    hl.store(
-        q8,
-        [qr_token, slice(None), kv_lora + hl.arange(rope)],
-        qr_q.to(torch.float8_e4m3fn),
-    )
+    front_q_rope_store(q8, qr_token, kv_lora, rope, qr_q)
+
+
+def front_q_rope_store(q8, qr_token, kv_lora, rope, qr_q):
+    """A token's RoPE'd q pe dims (FP32) into ``q8``: E4M3, or with ``q_split`` (a
+    4-D ``q8``) the BF16 values' three E4M3 parts."""
+    if q8.dim() == 4:
+        qr_p0, qr_p1, qr_p2 = e4m3_parts(qr_q.to(torch.bfloat16).to(torch.float32))
+        for qr_i, qr_p in enumerate((qr_p0, qr_p1, qr_p2)):
+            hl.store(q8, [qr_i, qr_token, slice(None), kv_lora + hl.arange(rope)], qr_p)
+    else:
+        hl.store(
+            q8,
+            [qr_token, slice(None), kv_lora + hl.arange(rope)],
+            qr_q.to(torch.bfloat16).to(torch.float8_e4m3fn),
+        )
 
 
 def front_q_rope_bf(q_bf, nope, rope, kv_lora, positions, cos_sin, q8, qr_t):
@@ -247,11 +310,7 @@ def front_q_rope_bf(q_bf, nope, rope, kv_lora, positions, cos_sin, q8, qr_t):
     qr_sin = hl.load(cos_sin, [qr_pos, slice(rope // 2, None)])
     qr_pe = hl.load(q_bf, [qr_token, slice(None), slice(nope, None)]).to(torch.float32)
     qr_q = rope_interleaved(qr_pe, qr_cos[None, :], qr_sin[None, :])
-    hl.store(
-        q8,
-        [qr_token, slice(None), kv_lora + hl.arange(rope)],
-        qr_q.to(torch.float8_e4m3fn),
-    )
+    front_q_rope_store(q8, qr_token, kv_lora, rope, qr_q)
 
 
 def front_kv_cache(
@@ -268,7 +327,7 @@ def front_kv_cache(
     kc_t,
 ):
     """A token's cache row: the kv_a rows (BF16) through the kv_a RMSNorm (BF16)
-    and the RoPE'd k_pe, E4M3 into its slot."""
+    and the RoPE'd k_pe (BF16, as stock's rotary writes it), E4M3 into its slot."""
     kc_token = kc_t.begin
     kc_w = hl.load(kv_a_norm, [slice(None)]).to(torch.float32)
     kc_pos = hl.load(positions, [kc_token])
@@ -295,6 +354,7 @@ def front_kv_cache(
         [kc_slot, slice(kv_lora, None)],
         rope_interleaved(kc_pe[None, :], kc_cos[None, :], kc_sin[None, :])
         .reshape(rope)
+        .to(torch.bfloat16)
         .to(torch.float8_e4m3fn),
     )
 
@@ -325,6 +385,15 @@ def glm5_3_attn_front_tp4(
     idx_scales,  # [pages, 2112] f32: the same cache's key scales (2048 + j)
     symmetric_q_a,  # [T, q_a rows] bf16 (symmetric memory when split): this rank's q_a
     group_name: hl.ProcessGroupName,
+    hadamard: hl.constexpr = False,  # GLM-5.4: the index key's Hadamard after RoPE
+    # GLM-5.4 at <= 16 rows: the queries' BF16 values as three E4M3 parts
+    # [3, T, heads, 576] (stock's sparse MLA there reads BF16 queries)
+    q_split: hl.constexpr = False,
+    # The attention output MK's o_proj ([hidden, heads * v_head] bf16, this
+    # layer's) with ``warm_workers`` (the launch's workers: the SM count; 0, no
+    # warm): the warm root's L2 warm of its first two K chunks (and W_UK's).
+    warm_o_proj=None,
+    warm_workers: hl.constexpr = 0,
 ):
     hl.specialize(hidden_states.size())
     hl.specialize(hidden_states.stride())
@@ -348,6 +417,9 @@ def glm5_3_attn_front_tp4(
     hl.specialize(idx_cos_sin.stride())
     hl.specialize(idx_keys.stride())
     hl.specialize(idx_scales.stride())
+    if warm_workers:
+        hl.specialize(warm_o_proj.size())
+        hl.specialize(warm_o_proj.stride())
 
     rows, hidden = hidden_states.shape
     q_lora_n = q_a_norm.size(0)
@@ -417,8 +489,42 @@ def glm5_3_attn_front_tp4(
     # Replicated: q in BF16 (q_b's whole-K rows).
     q_bf = torch.empty((rows, heads, qk_head), dtype=torch.bfloat16, device=dev)
     q8 = torch.empty(
-        (rows, heads, kv_lora + rope), dtype=torch.float8_e4m3fn, device=dev
+        (3, rows, heads, kv_lora + rope) if q_split else (rows, heads, kv_lora + rope),
+        dtype=torch.float8_e4m3fn,
+        device=dev,
     )
+
+    # The warm's tasks: one a worker past the absorb's and q rope's (the static
+    # placement's last wave: q_b's tasks from the first worker, then the
+    # absorb's and q rope's, then this root's); those past q_b's workers (the
+    # first wave's kv tasks' workers, idle from the end of kv_a) take o_proj's
+    # first two K chunks (the output MK's o0 / o1 tasks fill from them as its
+    # split tasks end; o0's own warm of the later chunks lands after o1's
+    # fill) in rows of 32, the rest none. GLM-5.4 TP4 layer, GB300 12-27: T=6 -1.7 (1K) / -1.5 (256K) us,
+    # window bank -0.6 / -0.65; T=12 -0.2..-1.0; T=48 -1.9..-2.4 (1K), -0.2 /
+    # 0 (256K); served C=1 -0.11 ms/step. (All of o_proj and W_UV: its 54 MB
+    # contend with q_b's stream, +1.5 us on the front.)
+    if warm_workers:
+        warm_cols = 2 * (heads // 3) * (warm_o_proj.size(1) // heads)
+        warm_rows_view = warm_o_proj[:, :warm_cols]
+        warm_rows = warm_rows_view.size(0)
+        warm_qb_tasks = b_chunks * (heads * qk_head // b_tile)
+        warm_after = heads * (kv_lora // 128) + rows
+        warm_root_tasks = warm_workers - warm_after
+        warm_skip = warm_qb_tasks - warm_after
+        warm_per = (warm_rows + warm_workers - warm_qb_tasks - 1) // (
+            warm_workers - warm_qb_tasks
+        )
+        warm_per = (warm_per + 31) // 32 * 32
+        # W_UK's rows (one head's nope dims a latent row) over the q_b tasks
+        warm_uk = w_uk.view(-1, nope)
+        warm_uk_per = (
+            1
+            << ((warm_uk.size(0) + warm_qb_tasks - 1) // warm_qb_tasks - 1).bit_length()
+        )
+    else:
+        warm_root_tasks = 1
+        warm_skip = 1
 
     # q_a's and kv_a's weights toward L2 before the grid wait (pre-wait loops:
     # they stream under the previous kernel's combine and all-reduce, which
@@ -500,6 +606,84 @@ def glm5_3_attn_front_tp4(
                     * q_a_norm[ql_cols].to(torch.float32)
                 ).to(torch.bfloat16)
 
+    # kv per token: the normed latent and the RoPE'd k_pe into the cache slot.
+    # This root and the key's come before q_b. They need only kv_a, so they
+    # run while q_b waits for q_lora. After the absorb they were placed on the
+    # absorb's workers and waited behind its tasks (the end of the front at 48
+    # rows).
+    for kc_t in hl.tile(rows, block_size=1):
+        front_kv_cache(
+            kv_parts,
+            a_chunks,
+            kv_lora,
+            rope,
+            eps,
+            kv_a_norm,
+            positions,
+            cache_loc,
+            cos_sin,
+            kv_cache,
+            kc_t,
+        )
+
+    # The indexer's key per token (one empty task without the indexer rows).
+    for kp_t in hl.tile(rows, block_size=kp_block):
+        if has_indexer:
+            kp_token = kp_t.begin
+            kp_pos = positions[kp_token]
+            kp_slot = cache_loc[kp_token]
+            kp_page = kp_slot // 64
+            kp_row = kp_slot % 64
+            kp_cos = idx_cos_sin[kp_pos, :32]
+            kp_sin = idx_cos_sin[kp_pos, 32:]
+            # The K chunks' partials in chunk order (the GEMM output: BF16).
+            kp_lo = hl.load(kv_parts, [0, kp_token, slice(kw0, kw0 + 64)])
+            kp_hi = hl.load(kv_parts, [0, kp_token, slice(kw0 + 64, kw0 + 128)])
+            for kp_c in hl.static_range(1, a_chunks):
+                kp_lo = kp_lo + hl.load(
+                    kv_parts, [kp_c, kp_token, slice(kw0, kw0 + 64)]
+                )
+                kp_hi = kp_hi + hl.load(
+                    kv_parts, [kp_c, kp_token, slice(kw0 + 64, kw0 + 128)]
+                )
+            kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
+            kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
+            kp_mean = (torch.sum(kp_lo) + torch.sum(kp_hi)) / idx_dim
+            kp_dlo = kp_lo - kp_mean
+            kp_dhi = kp_hi - kp_mean
+            kp_inv = torch.rsqrt(
+                (torch.sum(kp_dlo * kp_dlo) + torch.sum(kp_dhi * kp_dhi)) / idx_dim
+                + 1e-6
+            )
+            kp_lo = kp_dlo * kp_inv * k_norm_weight[:64] + k_norm_bias[:64]
+            kp_hi = kp_dhi * kp_inv * k_norm_weight[64:] + k_norm_bias[64:]
+            if hadamard:
+                # SGLang's BF16 LayerNorm output (GLM-5.3's image keeps FP32)
+                kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
+                kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
+            kp_lo = rope_interleaved(
+                kp_lo[None, :], kp_cos[None, :], kp_sin[None, :], sin_first=True
+            ).reshape(64)
+            kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
+            kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
+            if hadamard:
+                # rotate_activation: BF16 in, BF16 out
+                kp_lo, kp_hi = hadamard_vector(kp_lo, kp_hi)
+                kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
+                kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
+            kp_max = torch.maximum(
+                torch.amax(torch.abs(kp_lo)), torch.amax(torch.abs(kp_hi))
+            )
+            kp_scale = torch.clamp(kp_max, min=1e-4) / 448.0
+            kp_inv_scale = 1.0 / kp_scale
+            idx_keys[kp_page, kp_row, :64] = torch.clamp(
+                kp_lo * kp_inv_scale, -448.0, 448.0
+            ).to(torch.float8_e4m3fn)
+            idx_keys[kp_page, kp_row, 64:] = torch.clamp(
+                kp_hi * kp_inv_scale, -448.0, 448.0
+            ).to(torch.float8_e4m3fn)
+            idx_scales[kp_page, 2048 + kp_row] = kp_scale
+
     # q_b. Replicated: whole K a 16-row task over the q_a rows, the q norm
     # folded in (each task normalizes the rows it streams by the RMS of the q_a
     # tasks' sums of squares, in BF16: the MMA's operand). Else FP32 partials
@@ -511,6 +695,14 @@ def glm5_3_attn_front_tp4(
         # The task's weight slab toward L2 ahead of its activation (the ring
         # holds only its first steps): it streams under the q_a work.
         hl.prefetch(qb_w, [qb_n, qb_c.begin, slice(None)])
+        if warm_workers:
+            # Its share of W_UK toward L2 (the absorb's weights).
+            warm_uk_row = torch.clamp(
+                (qb_c.begin + b_chunks * qb_n.id) * warm_uk_per
+                + hl.arange(warm_uk_per),
+                max=warm_uk.size(0) - 1,
+            )
+            hl.prefetch(warm_uk, [warm_uk_row, slice(None)])
         qb_acc = hl.zeros([qb_n, qb_t], dtype=torch.float32)
         if is_replicated:
             # The q norm's RMS per token: the q_a tasks' sums of squares in
@@ -560,71 +752,25 @@ def glm5_3_attn_front_tp4(
                 qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8, qr_t
             )
 
-    # kv per token: the normed latent and the RoPE'd k_pe into the cache slot.
-    for kc_t in hl.tile(rows, block_size=1):
-        front_kv_cache(
-            kv_parts,
-            a_chunks,
-            kv_lora,
-            rope,
-            eps,
-            kv_a_norm,
-            positions,
-            cache_loc,
-            cos_sin,
-            kv_cache,
-            kc_t,
-        )
+    # The warm (one empty task without it: a grid loop stays a root).
+    for wr_t in hl.tile(warm_root_tasks, block_size=1):
+        if warm_workers:
+            wr_task = wr_t.begin - warm_skip
+            if wr_task >= 0 and wr_task * warm_per < warm_rows:
+                for wr_k in hl.tile(warm_per, block_size=32):
+                    wr_row = torch.clamp(
+                        wr_task * warm_per + wr_k.index, max=warm_rows - 1
+                    )
+                    hl.prefetch(warm_rows_view, [wr_row, slice(None)])
 
-    # The indexer's key per token (one empty task without the indexer rows).
-    for kp_t in hl.tile(rows, block_size=kp_block):
-        if has_indexer:
-            kp_token = kp_t.begin
-            kp_pos = positions[kp_token]
-            kp_slot = cache_loc[kp_token]
-            kp_page = kp_slot // 64
-            kp_row = kp_slot % 64
-            kp_cos = idx_cos_sin[kp_pos, :32]
-            kp_sin = idx_cos_sin[kp_pos, 32:]
-            # The K chunks' partials in chunk order (the GEMM output: BF16).
-            kp_lo = hl.load(kv_parts, [0, kp_token, slice(kw0, kw0 + 64)])
-            kp_hi = hl.load(kv_parts, [0, kp_token, slice(kw0 + 64, kw0 + 128)])
-            for kp_c in hl.static_range(1, a_chunks):
-                kp_lo = kp_lo + hl.load(
-                    kv_parts, [kp_c, kp_token, slice(kw0, kw0 + 64)]
-                )
-                kp_hi = kp_hi + hl.load(
-                    kv_parts, [kp_c, kp_token, slice(kw0 + 64, kw0 + 128)]
-                )
-            kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
-            kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
-            kp_mean = (torch.sum(kp_lo) + torch.sum(kp_hi)) / idx_dim
-            kp_dlo = kp_lo - kp_mean
-            kp_dhi = kp_hi - kp_mean
-            kp_inv = torch.rsqrt(
-                (torch.sum(kp_dlo * kp_dlo) + torch.sum(kp_dhi * kp_dhi)) / idx_dim
-                + 1e-6
-            )
-            kp_lo = kp_dlo * kp_inv * k_norm_weight[:64] + k_norm_bias[:64]
-            kp_hi = kp_dhi * kp_inv * k_norm_weight[64:] + k_norm_bias[64:]
-            kp_lo = rope_interleaved(
-                kp_lo[None, :], kp_cos[None, :], kp_sin[None, :], sin_first=True
-            ).reshape(64)
-            kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
-            kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
-            kp_max = torch.maximum(
-                torch.amax(torch.abs(kp_lo)), torch.amax(torch.abs(kp_hi))
-            )
-            kp_scale = torch.clamp(kp_max, min=1e-4) / 448.0
-            kp_inv_scale = 1.0 / kp_scale
-            idx_keys[kp_page, kp_row, :64] = torch.clamp(
-                kp_lo * kp_inv_scale, -448.0, 448.0
-            ).to(torch.float8_e4m3fn)
-            idx_keys[kp_page, kp_row, 64:] = torch.clamp(
-                kp_hi * kp_inv_scale, -448.0, 448.0
-            ).to(torch.float8_e4m3fn)
-            idx_scales[kp_page, 2048 + kp_row] = kp_scale
     return q_lora, q8
+
+
+# ``group_name``'s place in the kernel's arguments (``hadamard`` and ``q_split``
+# may follow it).
+GROUP_ARG = list(inspect.signature(glm5_3_attn_front_tp4.fn).parameters).index(
+    "group_name"
+)
 
 
 def compile_kernel(args: tuple):

@@ -221,13 +221,20 @@ def mk_config(bound) -> helion.Config:
         entries = bound.config_spec.cross_loop_transport_entries
         transport[[e.name for e in entries].index("remote/shard")] = "counter"
     # [G's K block, then the token tiles]: the window padded to 16 rows (BF16
-    # MMA N >= 16).
+    # MMA N >= 16); a verify window past 16 rows (GLM-5.4: 6 a request) in one
+    # tile of 32 or 64 rows, so the weights stream once (64 rows: K blocks of 128
+    # at 6 stages fit the shared memory; GLM-5.4 TP4 greedy-only, warm: 84-86 us
+    # at 18-24 rows, 97-98 at 36-48, against 151-224 in 16-row tiles).
+    tokens = bound.fake_args[0].size(0)
+    rows, k_block, stages = (
+        (16, 256, 4) if tokens <= 16 else (32, 256, 4) if tokens <= 32 else (64, 128, 6)
+    )
     return helion.Config(
-        block_sizes=[256] + [16] * (len(default["block_sizes"]) - 1),
+        block_sizes=[k_block] + [rows] * (len(default["block_sizes"]) - 1),
         cross_loop_pipeline="dynamic",
         indexing=fields["indexing"],
         range_warp_specializes=fields["range_warp_specializes"],
-        num_stages=4,
+        num_stages=stages,
         num_warps=4,
         cross_loop_transport=transport,
     )

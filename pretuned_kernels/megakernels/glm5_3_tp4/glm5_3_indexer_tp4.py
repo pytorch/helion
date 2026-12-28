@@ -61,6 +61,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
+from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_front_tp4 import hadamard_rows
 from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_front_tp4 import (
     rope_interleaved,
 )
@@ -132,6 +133,7 @@ def glm5_3_indexer_tp4(
     # per-row table, e.g. its [::window] view)
     lengths,  # [T] int32: row i's key count (its context + its window up to row i)
     weight_scale: float,  # softmax_scale * heads ** -0.5
+    hadamard: hl.constexpr = False,  # GLM-5.4: the queries' Hadamard after RoPE
 ):
     hl.specialize(x.size())
     hl.specialize(x.stride())
@@ -201,11 +203,13 @@ def glm5_3_indexer_tp4(
     # The query tasks, (token, task_heads heads): the fewest heads (whole scale
     # groups) whose tasks fit one wave of a B200's 148 workers (at 6-row windows: 8
     # heads up to 6 requests, 16 up to 12, then 32).
+    # (``hadamard``: at least 16 heads, its MMAs' rows)
+    min_heads = 2 * scale_heads if hadamard else scale_heads
     task_heads = (
-        scale_heads
-        if rows * (heads // scale_heads) <= 148
-        else 2 * scale_heads
-        if rows * (heads // (2 * scale_heads)) <= 148
+        min_heads
+        if rows * (heads // min_heads) <= 148
+        else 2 * min_heads
+        if rows * (heads // (2 * min_heads)) <= 148
         else heads
     )
     task_groups = task_heads // scale_heads
@@ -291,6 +295,13 @@ def glm5_3_indexer_tp4(
             sin_first=True,
         )
         qp_hi = qp_hi.to(torch.bfloat16).to(torch.float32)
+        if hadamard:
+            # rotate_activation on the BF16 RoPE output: BF16 out
+            qp_lo, qp_hi = hadamard_rows(
+                qp_lo.to(torch.bfloat16).to(torch.float32), qp_hi
+            )
+            qp_lo = qp_lo.to(torch.bfloat16).to(torch.float32)
+            qp_hi = qp_hi.to(torch.bfloat16).to(torch.float32)
         qp_lo = qp_lo * torch.abs(qp_w)[:, None]
         qp_hi = qp_hi * torch.abs(qp_w)[:, None]
         qp_hmax = torch.maximum(

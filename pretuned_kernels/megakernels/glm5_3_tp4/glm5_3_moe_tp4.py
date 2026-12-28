@@ -26,11 +26,27 @@ The structure is ``qwen3_5_moe_tp4``'s; what differs is the model:
 - The shared expert is BF16 (gate rows [0, 512), up rows [512, 1024) of
   ``shared_w13``) with no gate: K-split gate / up, SiLU in BF16, BF16 down.
 - W2's K (512) is one MMA step: 32 KB tiles (``scale_tiles``), two per task.
+- Every weight streams once a launch (the shared expert's, and W13's, W2's
+  and their scales for each distinct expert): their loads are evict_first
+  (``qwen3_5_moe_tp4``'s), so the stream leaves L2 to the activations, the
+  routed rows and the tail's buffers (4 ranks, captured routing: 6 / 12 / 24 /
+  48 rows -0.8 / -1.9 / -3.9 / -6.5 us a launch).
 
 The roots: shared gate / up, shared activation, routed W13 (128-row tile x
 distinct-expert slot, full K, SwiGLU, NVFP4 activation), shared down, routed
 W2 (64 KB part x slot), combine into this rank's symmetric partial, the
 all-reduce with the residual and the norm.
+
+GLM-5.4 (GlmLoop): before a loop region's first slot the kernel also takes
+SGLang's region entry (``glm_loop_region_entry``) on the residual stream it
+writes. ``blend``: the residual blended with the cycle's input, ``c + beta (x -
+c)`` (each op rounded to BF16, as SGLang's kernel); ``gate``: the result also
+written as the next cycle's input (``cycle_output``) and the next blend's
+coefficient ``beta_out = sigmoid(gate_w . rms_norm(x) + gate_b)`` (the
+parameter-free RMSNorm at FP32's epsilon; the dot in FP32 over the unrounded
+normed values, one rounding fewer than SGLang's). The norm (the next slot's
+input RMSNorm) then reads the blended residual. Off (the defaults: GLM-5.3 and
+every other slot), the code is the plain tail's.
 
 Every row of the step rides one token tile (``lanes``: the rows' next power of
 two, at least 16) as the MMAs' columns, so each weight tile streams once for all
@@ -56,11 +72,13 @@ times the kernel alone with cold weights; ``--check`` runs only the check::
 
 from __future__ import annotations
 
+import inspect
 import operator
 import os
 import sys
 from typing import Any
 
+from pretuned_kernels.megakernels._distributed import cold_l2_us
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce_norm
 from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
@@ -110,9 +128,24 @@ POINTER_ACCESSES = frozenset(
         "store output",
     }
 )
+# With the region entry (``blend`` / ``gate``), its memory ops too.
+REGION_ACCESSES = frozenset(
+    {
+        "load cycle_input",
+        "load beta_in",
+        "store cycle_output",
+        "load gate_w",
+        "store gate_partial",
+        "load gate_partial",
+        "load gate_b",
+        "store beta_out",
+    }
+)
 # Over DSMEM: a token's norm input and row partial sums (six of them, in
 # clusters of six).
-DSMEM_TENSORS = frozenset({"norm_partial", "norm_input"})
+DSMEM_TENSORS = frozenset({"norm_partial", "norm_input", "gate_partial"})
+# torch.nn.functional.rms_norm's default epsilon for FP32 (the damp gate's norm).
+GATE_EPS = 1.1920928955078125e-07
 
 
 def _route(logits, bias, live, experts, routed_scale):
@@ -120,18 +153,18 @@ def _route(logits, bias, live, experts, routed_scale):
     group): the sigmoid scores, the picks the largest score + bias in full FP32
     (``stable_key``'s order: ties to the lower expert), the top-8 of the
     order-preserving value bits (one sort network, largest first, ties to the
-    lower index); the picks' scores over their sum (one reduction) times
+    lower index); the picks' scores (a register gather) over their sum times
     ``routed_scale``. Its ids in pick order (``experts`` where ``live`` fails),
-    weights and the picks as a bitmap of the experts."""
+    weights and the picks as a bitmap of the experts. (The gather, not one-hot
+    sums over the experts: one 8-warp token task 1.66 -> 1.22 us, GB300 12-26;
+    GLM-5.4 layer T=6 -0.36..-0.5 us, T=12 -0.43..-0.6, picks bitwise equal.)"""
     scores = torch.sigmoid(logits)
     bits = (scores + bias).view(torch.int32)
     values = torch.where(bits < 0, -2147483648 - bits, bits)
-    indices = hl.arange(experts).to(torch.int32)
-    ids = torch.topk(values, 8).indices.to(torch.int32)
-    # Every pick's score in one reduction (one-hot sums: exact).
-    weights = torch.sum(
-        torch.where(indices[None, :] == ids[:, None], scores[None, :], 0.0), dim=1
-    )
+    picks = torch.topk(values, 8).indices
+    ids = picks.to(torch.int32)
+    # Every pick's score (a register gather: exact).
+    weights = torch.gather(scores, 0, picks)
     total = torch.sum(weights)
     ids = torch.where(live, ids, experts)
     return ids, weights / total * routed_scale, pick_bits(ids, live, experts // 32)
@@ -210,7 +243,7 @@ def mk_config(bound) -> helion.Config:
         **config,
         indexing=[
             "pointer"
-            if accesses.get(op, "load None") in POINTER_ACCESSES
+            if accesses.get(op, "load None") in POINTER_ACCESSES | REGION_ACCESSES
             else "tensor_descriptor"
             for op in range(count)
         ],
@@ -253,6 +286,14 @@ def glm5_3_moe_tp4(
     norm_weight,  # [6144] bf16, the next layer's
     symmetric_partial,  # [T, 6144] bf16 symmetric memory
     group_name: hl.ProcessGroupName,
+    cycle_input,  # [T, 6144] bf16: the region's cycle input (``blend``)
+    beta_in,  # [T] bf16: its blend coefficient (``blend``)
+    gate_w,  # [6144] bf16: the damp gate's weight (``gate``)
+    gate_b,  # [1] bf16: its bias (``gate``)
+    cycle_output,  # [T, 6144] bf16 out: the next cycle's input (``gate``)
+    beta_out,  # [T] bf16 out: the next blend's coefficient (``gate``)
+    blend: hl.constexpr = False,  # a region entry's blend (``launch_args``)
+    gate: hl.constexpr = False,  # a region entry's damp gate
 ):
     hl.specialize(hidden_input.size())
     hl.specialize(hidden_input.stride())
@@ -290,6 +331,14 @@ def glm5_3_moe_tp4(
     hl.specialize(norm_weight.stride())
     hl.specialize(symmetric_partial.size())
     hl.specialize(symmetric_partial.stride())
+    hl.specialize(cycle_input.size())
+    hl.specialize(cycle_input.stride())
+    hl.specialize(beta_in.size())
+    hl.specialize(gate_w.size())
+    hl.specialize(gate_b.size())
+    hl.specialize(cycle_output.size())
+    hl.specialize(cycle_output.stride())
+    hl.specialize(beta_out.size())
     top_k = hl.specialize(top_k)
 
     rows, hidden = hidden_input.shape
@@ -391,6 +440,10 @@ def glm5_3_moe_tp4(
         (rows, norm_tasks), dtype=torch.float32, device=w2.device
     )
     norm_input = torch.empty((rows, hidden), dtype=torch.float32, device=w2.device)
+    # The damp gate's dot per (row, task) (``gate``).
+    gate_partial = torch.empty(
+        (rows, norm_tasks if gate else 1), dtype=torch.float32, device=w2.device
+    )
 
     # Programmatic dependent launch: wait for the previous kernel at entry.
     hl.pdl_wait()
@@ -404,7 +457,11 @@ def glm5_3_moe_tp4(
         sp_acc = hl.zeros([sp_tile_n, sp_tile_t], dtype=torch.float32)
         for sp_tile_k in hl.tile(shared_chunk_k):
             sp_acc = hl.dot(
-                shared_w13_chunked[sp_tile_n, sp_tile_c.begin, sp_tile_k],
+                hl.load(
+                    shared_w13_chunked,
+                    [sp_tile_n, sp_tile_c.begin, sp_tile_k],
+                    eviction_policy="evict_first",
+                ),
                 hidden_chunked[sp_tile_t, sp_tile_c.begin, sp_tile_k].T,
                 acc=sp_acc,
             )
@@ -442,9 +499,27 @@ def glm5_3_moe_tp4(
                 p_acc = hl.zeros([128, p_t], dtype=torch.float32)
                 for p_s in hl.tile(w13_steps, block_size=1):
                     p_acc = hl.dot_scaled(
-                        w13_view[p_expert, p_tile * 128 + hl.arange(128), p_s.begin, :],
+                        hl.load(
+                            w13_view,
+                            [
+                                p_expert,
+                                p_tile * 128 + hl.arange(128),
+                                p_s.begin,
+                                slice(None),
+                            ],
+                            eviction_policy="evict_first",
+                        ),
                         scale_tile(
-                            w13_scale[p_expert, p_tile * w13_steps + p_s.begin, :, :]
+                            hl.load(
+                                w13_scale,
+                                [
+                                    p_expert,
+                                    p_tile * w13_steps + p_s.begin,
+                                    slice(None),
+                                    slice(None),
+                                ],
+                                eviction_policy="evict_first",
+                            )
                         ),
                         "e2m1",
                         input_q_steps[p_t, p_s.begin, :].T,
@@ -484,7 +559,9 @@ def glm5_3_moe_tp4(
         sd_acc = hl.zeros([sd_tile_n, sd_tile_t], dtype=torch.float32)
         for sd_tile_k in hl.tile(shared_intermediate):
             sd_acc = hl.dot(
-                shared_w2[sd_tile_n, sd_tile_k],
+                hl.load(
+                    shared_w2, [sd_tile_n, sd_tile_k], eviction_policy="evict_first"
+                ),
                 shared_act[sd_tile_t, sd_tile_k].T,
                 acc=sd_acc,
             )
@@ -513,9 +590,17 @@ def glm5_3_moe_tp4(
                 q_acc = hl.zeros([w2_tile_rows, q_t], dtype=torch.float32)
                 for _q_k in hl.tile(1, block_size=1):
                     q_acc = hl.dot_scaled(
-                        w2_rows[q_expert, q_row_tile, :, :],
+                        hl.load(
+                            w2_rows,
+                            [q_expert, q_row_tile, slice(None), slice(None)],
+                            eviction_policy="evict_first",
+                        ),
                         scale_tiles(
-                            w2_scale_rows[q_expert, q_row_tile, :, :],
+                            hl.load(
+                                w2_scale_rows,
+                                [q_expert, q_row_tile, slice(None), slice(None)],
+                                eviction_policy="evict_first",
+                            ),
                             w2_tile_rows // 128,
                             w2_scale_groups,
                         ),
@@ -569,8 +654,24 @@ def glm5_3_moe_tp4(
                 torch.float32
             )
         comm_sum = comm_total + comm_residual
+        if blend:
+            # The region entry's blend, c + beta (x - c), each op in BF16.
+            rb_c = cycle_input[comm_token, comm_tile_n].to(torch.float32)
+            rb_d = (comm_sum.to(torch.bfloat16).to(torch.float32) - rb_c).to(
+                torch.bfloat16
+            )
+            rb_p = (beta_in[comm_token].to(torch.float32) * rb_d.to(torch.float32)).to(
+                torch.bfloat16
+            )
+            comm_sum = rb_c + rb_p.to(torch.float32)
         residual_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
         comm_sum = comm_sum.to(torch.bfloat16).to(torch.float32)
+        if gate:
+            # The next cycle's input, and the damp gate's dot over the task's columns.
+            cycle_output[comm_token, comm_tile_n] = comm_sum.to(torch.bfloat16)
+            gate_partial[comm_token, comm_tile_n.id] = torch.sum(
+                comm_sum * gate_w[comm_tile_n].to(torch.float32)
+            )
         norm_partial[comm_token, comm_tile_n.id] = torch.sum(comm_sum * comm_sum)
         norm_input[comm_token, comm_tile_n] = comm_sum
     for norm_tile_t, norm_tile_n in hl.tile(
@@ -579,12 +680,23 @@ def glm5_3_moe_tp4(
         norm_token = norm_tile_t.begin
         # The weights first: they do not wait for the all-reduce.
         norm_weights = norm_weight[norm_tile_n].to(torch.float32)
-        norm_scale = torch.rsqrt(
-            torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
-        )
+        norm_ms = torch.sum(norm_partial[norm_token, :]) / hidden
+        norm_scale = torch.rsqrt(norm_ms + NORM_EPS)
         output[norm_token, norm_tile_n] = (
             norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights
         ).to(torch.bfloat16)
+        if gate:
+            # The damp gate: sigmoid(gate_w . rms_norm(x) + gate_b), its logit in
+            # BF16 (SGLang's), from the row's first task.
+            ng_rms = torch.rsqrt(norm_ms + GATE_EPS)
+            ng_logit = (
+                ng_rms * torch.sum(gate_partial[norm_token, :])
+                + gate_b[0].to(torch.float32)
+            ).to(torch.bfloat16)
+            if norm_tile_n.begin == 0:
+                beta_out[norm_tile_t] = torch.sigmoid(ng_logit.to(torch.float32)).to(
+                    torch.bfloat16
+                )
     return (
         output,
         residual_output,
@@ -599,10 +711,43 @@ def glm5_3_moe_tp4(
     )
 
 
+_PARAMS = list(inspect.signature(glm5_3_moe_tp4.fn).parameters)
+GROUP_ARG = _PARAMS.index("group_name")
+_NO_REGION: dict = {}
+
+
+def no_region(rows: int, hidden: int, device) -> tuple:
+    """The region-entry tensors of a slot that opens no loop region (cached
+    per shape: never read or written with ``blend`` and ``gate`` off)."""
+    key = (rows, hidden, str(device))
+    if key not in _NO_REGION:
+        bf16 = torch.bfloat16
+        _NO_REGION[key] = (
+            torch.zeros((rows, hidden), dtype=bf16, device=device),
+            torch.zeros((rows,), dtype=bf16, device=device),
+            torch.zeros((hidden,), dtype=bf16, device=device),
+            torch.zeros((1,), dtype=bf16, device=device),
+            torch.zeros((rows, hidden), dtype=bf16, device=device),
+            torch.zeros((rows,), dtype=bf16, device=device),
+        )
+    return _NO_REGION[key]
+
+
+def launch_args(args: tuple) -> tuple:
+    """``args`` through ``group_name`` with the region-entry tensors
+    (``no_region``) and ``blend`` / ``gate`` (off) filled in when not given."""
+    if len(args) > GROUP_ARG + 1:
+        return tuple(args)
+    hidden_input = args[0]
+    region = no_region(hidden_input.size(0), hidden_input.size(1), hidden_input.device)
+    return (*args, *region, False, False)
+
+
 def compile_kernel(args: tuple):
-    """``glm5_3_moe_tp4`` compiled for ``args`` with ``mk_config`` (once per
-    binding)."""
-    return compiled(glm5_3_moe_tp4, mk_config, args)
+    """``glm5_3_moe_tp4`` compiled for ``args`` (``launch_args``) with
+    ``mk_config`` (once per binding); the callable takes ``args`` as given."""
+    kernel = compiled(glm5_3_moe_tp4, mk_config, launch_args(args))
+    return lambda *call: kernel(*launch_args(call))
 
 
 # Served steps' rows: 1, 2, 4 and 8 requests' verify windows (6 rows each:
@@ -611,6 +756,30 @@ TOKENS = (6, 12, 24, 48)
 # A served step's distinct experts by its rows (GSM8K text, mean; random-token
 # prompts route to fewer).
 DISTINCT = {6: 30, 12: 53, 18: 73, 24: 86, 30: 99, 36: 110, 42: 118, 48: 127}
+
+
+def region_reference(
+    pre, cycle_input, beta_in, gate_w, gate_b, norm_weight, blend, gate
+):
+    """SGLang's region entry on the BF16 residual ``pre`` (``glm_loop_region_entry``:
+    the blend op by op in BF16, the damp gate over the BF16-rounded normed values),
+    then the slot's input RMSNorm: (normed output, residual, beta or None)."""
+    x = pre
+    if blend:
+        c = cycle_input.float()
+        d = (x.float() - c).to(torch.bfloat16).float()
+        p = (beta_in.float()[:, None] * d).to(torch.bfloat16).float()
+        x = (c + p).to(torch.bfloat16)
+    beta = None
+    xf = x.float()
+    if gate:
+        normed = (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + GATE_EPS)).to(
+            torch.bfloat16
+        )
+        logit = (normed.float() @ gate_w.float() + gate_b.float()).to(torch.bfloat16)
+        beta = torch.sigmoid(logit.float()).to(torch.bfloat16)
+    out = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + NORM_EPS)
+    return (out * norm_weight.float()).to(torch.bfloat16), x, beta
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -711,6 +880,71 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 f"{'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
             )
             ok &= deterministic
+            if name.startswith("served"):
+                # GLM-5.4's region entries on this step: the damp gate alone (the
+                # first cycle's), the blend and the gate, the blend alone (the coda's).
+                gr = torch.Generator(device=device)
+                gr.manual_seed(11 + window)
+                cycle_input = (
+                    residual_output.float()
+                    + 0.5
+                    * torch.randn(residual_output.shape, generator=gr, device=device)
+                ).to(torch.bfloat16)
+                beta_in = torch.rand(tokens, generator=gr, device=device).to(
+                    torch.bfloat16
+                )
+                gate_w = (
+                    0.02 * torch.randn(shape.hidden, generator=gr, device=device)
+                ).to(torch.bfloat16)
+                gate_b = torch.full((1,), 0.25, device=device).to(torch.bfloat16)
+                for i, (blend, gate) in enumerate(
+                    ((False, True), (True, True), (True, False))
+                ):
+                    cycle_output = torch.full_like(cycle_input, float("nan"))
+                    beta_out = torch.full_like(beta_in, float("nan"))
+                    args = (
+                        x,
+                        *x_q,
+                        *picks,
+                        *weight_args,
+                        res,
+                        norm_weight,
+                        partials[tokens][i % 2],
+                        group.group_name,
+                        cycle_input,
+                        beta_in,
+                        gate_w,
+                        gate_b,
+                        cycle_output,
+                        beta_out,
+                        blend,
+                        gate,
+                    )
+                    got = compile_kernel(args)(*args)
+                    torch.cuda.synchronize()
+                    ref_out, ref_x, ref_beta = region_reference(
+                        residual_output,
+                        cycle_input,
+                        beta_in,
+                        gate_w,
+                        gate_b,
+                        norm_weight,
+                        blend,
+                        gate,
+                    )
+                    tag = f"region {'blend+' if blend else ''}{'gate' if gate else ''}"
+                    ok &= report(rows, f"{tag} residual", got[1], ref_x, 2e-2)
+                    ok &= report(rows, f"{tag} output", got[0], ref_out, 2e-2)
+                    if gate:
+                        ok &= report(
+                            rows,
+                            f"{tag} cycle_out",
+                            cycle_output,
+                            got[1],
+                            0.0,
+                            bitwise=True,
+                        )
+                        ok &= report(rows, f"{tag} beta", beta_out, ref_beta, 1e-2)
             if verbose or not ok:
                 say(f"rank{rank} {name}\n" + "\n".join(rows))
     verdict(ok, group, "glm5_3_moe_tp4")
@@ -725,7 +959,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     ``LAYERS`` distinct weight copies (default 8, about 1.4 GB each; even) back
     to back, ``REPS`` times (default 4) in one CUDA graph. Each copy's router
     routes the step to the served mean of distinct experts (``DISTINCT``; the
-    env variable of that name sets one count for every step)."""
+    env variable of that name sets one count for every step), or with
+    ``ROUTES=DIR`` (a served capture: GLM-5.4's plugin GLM54_ROUTE_CAPTURE) a
+    step of that many rows takes the captured routing tables, a different
+    (step, layer) one per copy, spread over the capture."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     layers = int(os.environ.get("LAYERS", "8"))
@@ -738,6 +975,15 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     torch.cuda.empty_cache()
     norm_weight = torch.ones(shape.hidden, device=device, dtype=torch.bfloat16)
     results = {}
+    captured = {}
+    if os.environ.get("ROUTES"):
+        import glob
+
+        for f in sorted(glob.glob(os.path.join(os.environ["ROUTES"], "route_T*.pt"))):
+            d = torch.load(f)
+            captured.setdefault(int(d["rows"]), []).extend(
+                zip(d["ids"], d["wts"], d["bits"], strict=True)
+            )
     for tokens in BENCHMARK_TOKENS:
         distinct = int(os.environ.get("DISTINCT", DISTINCT[tokens]))
         g = torch.Generator(device=device)
@@ -750,6 +996,10 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             router = _setup.window_router(x, distinct, shape, seed=i)
             logits = x.float() @ router.float().T
             picks = _setup.moe_picks(logits, w["bias"], shape, lanes(tokens))
+            if tokens in captured:
+                table = captured[tokens][i * len(captured[tokens]) // layers]
+                assert table[0].size(0) == lanes(tokens), table[0].shape
+                picks = tuple(t.to(device) for t in table)
             x_q = _setup.moe_input_nvfp4(x, w["input_global"].item())
             args.append((*x_q, *picks, *_setup.moe_kernel_weight_args(w, shape)))
         residual = torch.randn(tokens, shape.hidden, generator=g, device=device).to(
@@ -775,9 +1025,13 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
                 launch(i)
 
         median, minimum = graph_time(step, layers, reps)
+        # (two launches, the partials' two buffers, as the layers alternate them)
+        cold = cold_l2_us(lambda launch=launch: (launch(0), launch(1))) / 2
         routed = [
             len(set(args[i][2][:tokens].flatten().tolist())) for i in range(layers)
         ]
+        if tokens in captured:
+            distinct = sum(routed) / layers
         # Bytes a launch streams: the shared expert, and W13, W2 and their scales
         # for each distinct expert.
         H, N = shape.hidden, shape.intermediate
@@ -787,10 +1041,14 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         if verbose:
             say(
                 f"rank{rank} T={tokens} distinct={'/'.join(map(str, routed))} "
-                f"us/launch med {median:.2f} min {minimum:.2f} "
+                f"us/launch med {median:.2f} min {minimum:.2f} cold-L2 {cold:.2f} "
                 f"(~{megabytes:.0f} MB -> {megabytes / median:.2f} TB/s)",
             )
-        results[tokens] = {"latency_us": median, "min_latency_us": minimum}
+        results[tokens] = {
+            "latency_us": median,
+            "min_latency_us": minimum,
+            "cold_l2_us": cold,
+        }
     return results
 
 
