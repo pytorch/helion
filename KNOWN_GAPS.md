@@ -4584,9 +4584,10 @@ these labelled lines.
      sums the `None` axis in the forward and all of `t` in the backward,
      so with ones for `x` and five zero thresholds the gradient of `x` is
      1 where autograd gives 5 (in eager reference mode on CPU, on `main`
-     at 44d8a87be and with #4494). A whole load with an axis after a
-     sliced one is refused where the backward reads the input's values,
-     and goes through where it reads none of them:
+     at 44d8a87be). A whole load that a reduction over its `None` axis
+     reads, or with an axis after a sliced one, is refused where the
+     backward reads the input's values, and goes through where it reads
+     none of them:
 
      ```python
      for tile in hl.tile(x.size(0)):

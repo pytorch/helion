@@ -110,6 +110,39 @@ def _weighted_rows_with_count(
 
 
 @helion.kernel(autotune_effort="none")
+def _tile_long_centered(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * (w[:] - w[:].mean())
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_and_counted(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        counts = (x[tile].unsqueeze(1) > t[None, :]).sum(1)
+        out[tile] = x[tile] * t[:] + counts * x[tile]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_stored(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = w[:] * 2.0
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _count_against_inserted_sum(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = (x[tile].unsqueeze(1) > t[None, :].sum(0)).sum(1) * x[tile]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -253,3 +286,36 @@ def test_extra_axis_without_a_read_in_the_backward() -> None:
     grad_x, grad_w, _ = _backward(_weighted_rows_with_count, grad_out, x, w, t)
     torch.testing.assert_close(grad_x, grad_out * w)
     torch.testing.assert_close(grad_w, (grad_out * x).sum(0))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+@pytest.mark.parametrize(
+    "case", ["centered", "counted", "shorter_than_loop", "inserted_axis_sum"]
+)
+def test_whole_read_the_backward_cannot_replay_is_rejected(case: str) -> None:
+    # A backward in smaller tiles than the forward's one tile reads w by
+    # tile only where the forward's w[:] passes no reduction (a mean), has
+    # no other whole use (a count over all of t) and is as long as the
+    # loop (64 of 128 elements). A sum over the None axis of t[None, :]
+    # sums all of t in the backward.
+    x = torch.randn(64)
+    kernel, args, error = {
+        "centered": (_tile_long_centered, (x, torch.randn(64)), "lines up"),
+        "counted": (
+            _tile_long_and_counted,
+            (x, torch.randint(0, 5, (64,))),
+            "lines up",
+        ),
+        "shorter_than_loop": (
+            _tile_long_stored,
+            (torch.randn(128), torch.randn(64)),
+            "sum across tiles",
+        ),
+        "inserted_axis_sum": (
+            _count_against_inserted_sum,
+            (x, torch.tensor([0, 2, 2, 2, 2])),
+            "computed over an inserted axis",
+        ),
+    }[case]
+    with pytest.raises(helion.exc.AutodiffNotSupported, match=error):
+        _backward(kernel, torch.ones_like(args[0]), *args)

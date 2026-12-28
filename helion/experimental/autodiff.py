@@ -3293,7 +3293,7 @@ class FXToHelionConverter:
         forward_full_slice_dims: tuple[int, ...] = (),
         forward_untiled_inputs: frozenset[str] = frozenset(),
         forward_whole_inputs: Mapping[str, int] | None = None,
-        forward_misread_inputs: frozenset[str] = frozenset(),
+        forward_misread_inputs: Mapping[str, str] | None = None,
         has_root_matmul: bool = False,
         bw_module: torch.fx.GraphModule | None = None,
         init_specs: list | None = None,
@@ -3317,14 +3317,14 @@ class FXToHelionConverter:
             for node in backward_graph.find_nodes(op="placeholder")
             if node.users and node.name.startswith("primals_")
         )
-        # The backward reads such an input without the axis its load inserts
+        # The backward would read such an input otherwise than the forward
         # (_extract_forward_whole_inputs); a backward that reads none of its
         # values does not replay the misread value.
-        misread = sorted(forward_misread_inputs & self._read_inputs)
-        if misread:
+        misread = forward_misread_inputs or {}
+        refused = sorted(misread.keys() & self._read_inputs)
+        if refused:
             raise exc.AutodiffNotSupported(
-                f"{misread[0]!r}, which the forward loads whole, has an axis "
-                "inserted after a sliced one"
+                f"{refused[0]!r}, which the forward loads whole, {misread[refused[0]]}"
             )
 
         self.tensor_shapes: dict[str, tuple[int, ...]] = {
@@ -5770,6 +5770,15 @@ def _forward_input_loads(
         yield host.args[0], list(sub) if isinstance(sub, (list, tuple)) else [sub], n
 
 
+def _is_tiled_index(idx: object) -> bool:
+    return (
+        isinstance(idx, Node)
+        and getattr(idx.target, "__name__", "") == "_get_symnode"
+        and isinstance(idx.args[0], str)
+        and idx.args[0].startswith("block_size_")
+    )
+
+
 def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[str]:
     """Input tensors that the forward loads *fully* — i.e. with no tiled
     (``block_size``) index in any of their load subscripts.
@@ -5780,14 +5789,6 @@ def _extract_forward_untiled_inputs(forward_graph: torch.fx.Graph) -> frozenset[
     per-tile. A tensor that is ever indexed by a ``block_size`` symnode (e.g.
     ``x[tile_m, :]``) is tiled and its gradient is per-tile.
     """
-
-    def _is_tiled_index(idx: object) -> bool:
-        return (
-            isinstance(idx, Node)
-            and getattr(idx.target, "__name__", "") == "_get_symnode"
-            and isinstance(idx.args[0], str)
-            and idx.args[0].startswith("block_size_")
-        )
 
     has_tiled: dict[str, bool] = {}
     for name, sub_list, _ in _forward_input_loads(forward_graph):
@@ -5998,42 +5999,62 @@ def _whole_value_axes(
     return axes, mismatched
 
 
+@dataclass(frozen=True)
+class _Meeting:
+    """How the value of a whole load meets other tensors (``_load_meeting``)."""
+
+    # The highest rank of a value that combines it with another tensor.
+    rank: int
+    # The replay reads such a value otherwise than the forward.
+    misread: bool
+    # The replay computes such a value otherwise, as a sum over an inserted
+    # axis.
+    computed_otherwise: bool
+    # Some such value is of rank 1 with the load's value as its one wide
+    # axis, as in ``x[tile] * w[:]``: it lines up with a 1-D tile.
+    along_tile: bool
+    # Every such value lines up so, through pointwise ops on the load alone.
+    only_along_tile: bool
+
+
 def _load_meeting(
     load: Node,
     axes: dict[Node, _WholeAxes | None],
     mismatched: set[Node],
     real: int,
-) -> tuple[int, bool, bool]:
+) -> _Meeting:
     """Where a whole load's value first meets another tensor.
 
     Values computed from whole loads alone (``_whole_value_axes``) still
     count as the load's value; walking the graph in order sees every path to
-    a node before the node. Returns the highest rank of a value that combines
-    it with another tensor, and whether the replay reads such a value
-    otherwise than the forward: values that it computes otherwise, or does
-    not pad to the forward's shape. With its axes unknown, a value counts as
-    misread when it has more axes than the load's ``real`` ones. A squeeze can
-    drop an inserted axis before then, as in
-    ``x[tile, :] * w[None, :, None].squeeze(-1)``. Last, whether every such
-    value is of rank 1 and takes the load's value as its one wide axis, as
-    ``x[tile] * w[:]`` does under a tile as long as ``w``.
+    a node before the node. The replay reads such a value otherwise than the
+    forward where it computes it otherwise or does not pad it to the
+    forward's shape. With its axes unknown, a value counts as misread when it
+    has more axes than the load's ``real`` ones. A squeeze can drop an
+    inserted axis before then, as in
+    ``x[tile, :] * w[None, :, None].squeeze(-1)``.
     """
     derived = {load}
+    pointwise = {load}
     combined = 0
     misread = False
-    elementwise = True
+    computed_otherwise = False
+    along_tile = False
+    only_along_tile = True
     for node in load.graph.nodes:
         reads = [a for a in node.all_input_nodes if a in derived]
         if not reads:
             continue
         if node in axes:
             derived.add(node)
+            if _keeps_axes(node.target) and all(a in pointwise for a in reads):
+                pointwise.add(node)
             continue
         ndim = _node_ndim(node)
         read = max(_node_ndim(a) or 0 for a in reads)
         rank = read if ndim is None else ndim
         combined = max(combined, rank)
-        misread = misread or node in mismatched
+        computed_otherwise = computed_otherwise or node in mismatched
         for a in reads:
             value_axes = axes[a]
             misread = misread or (
@@ -6041,18 +6062,47 @@ def _load_meeting(
                 if value_axes is None
                 else not _matches_forward(value_axes)
             )
-            elementwise = (
-                elementwise
-                and rank == 1
-                and value_axes is not None
-                and value_axes[0] == (True,)
-            )
-    return combined, misread, elementwise
+            lines_up = rank == 1 and value_axes is not None and value_axes[0] == (True,)
+            along_tile = along_tile or lines_up
+            only_along_tile = only_along_tile and lines_up and a in pointwise
+    return _Meeting(
+        rank=combined,
+        misread=misread or computed_otherwise,
+        computed_otherwise=computed_otherwise,
+        along_tile=along_tile,
+        only_along_tile=along_tile and only_along_tile,
+    )
+
+
+def _tile_extents(forward_graph: torch.fx.Graph) -> list[object]:
+    """The sizes of the host dims that a tile indexes, in loads and stores."""
+    extents: list[object] = []
+    for n in forward_graph.nodes:
+        if n.op != "call_function" or getattr(n.target, "__name__", "") not in (
+            "load",
+            "store",
+        ):
+            continue
+        host = n.args[0]
+        if not (
+            isinstance(host, Node)
+            and getattr(host.target, "__name__", "") == "_host_tensor"
+        ):
+            continue
+        sub = n.args[1]
+        sizes = iter(host.meta["val"].shape)
+        for idx in sub if isinstance(sub, (list, tuple)) else [sub]:
+            if idx is None:
+                continue
+            size = next(sizes, None)
+            if _is_tiled_index(idx):
+                extents.append(size)
+    return extents
 
 
 def _extract_forward_whole_inputs(
     forward_graph: torch.fx.Graph, input_loads: set[Node]
-) -> tuple[dict[str, int], frozenset[str]]:
+) -> tuple[dict[str, int], dict[str, str]]:
     """Input tensors whose every load subscript is only ``:`` and ``None``.
 
     Only ``input_loads`` count, the loads that read an input placeholder
@@ -6063,13 +6113,20 @@ def _extract_forward_whole_inputs(
     (``_load_meeting``): ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every
     iteration reads all of such a tensor. Unlike
     ``_extract_forward_untiled_inputs``, a scalar index such as an
-    ``hl.grid`` index keeps a tensor out, and so does a whole load that
-    only meets other tensors elementwise in a value of rank 1.
+    ``hl.grid`` index keeps a tensor out.
 
-    Also returns the inputs with a ``None`` after a sliced axis where the
-    backward, which reads the tensor without it, would read the value
-    otherwise, as for ``t[:, None]`` compared with ``x[tile]``.
-    ``FXToHelionConverter`` refuses them if the backward reads their values.
+    An input stays out as well when every whole load of it lines up with a
+    1-D tile through pointwise ops alone, and its length is that of every
+    axis a tile indexes: under one tile as long as ``w``, ``x[tile] * w[:]``
+    reads ``w`` by tile.
+
+    Also returns why the backward would read an input otherwise than the
+    forward, for ``FXToHelionConverter`` to refuse it where the backward
+    reads its values: a ``None`` after a sliced axis, which the backward
+    reads the tensor without, as ``t[:, None]`` beside ``x[tile]``; a value
+    computed over an inserted axis, as ``t[None, :].sum(0)``; or a whole
+    read that lines up with the tile but stays whole, which the backward
+    can read neither by tile nor whole.
     """
     loads = [
         (name, sub_list, load)
@@ -6087,29 +6144,60 @@ def _extract_forward_whole_inputs(
             fwd = tuple(False if idx is None else next(rest) for idx in sub_list)
             whole_loads[load] = (fwd + tuple(rest), host_kinds)
     axes, mismatched = _whole_value_axes(forward_graph, whole_loads)
+    extents = _tile_extents(forward_graph)
     whole: dict[str, bool] = {}
+    along_tile: dict[str, bool] = {}
+    only_along_tile: dict[str, bool] = {}
     max_load_ndim: dict[str, int] = {}
-    misread_inputs: set[str] = set()
+    misread_inputs: dict[str, str] = {}
     for name, sub_list, load in loads:
         whole[name] = whole.get(name, True) and load in whole_loads
         if load not in whole_loads:
             continue
-        combined, misread, elementwise = _load_meeting(
-            load, axes, mismatched, len(whole_loads[load][1])
+        meeting = _load_meeting(load, axes, mismatched, len(whole_loads[load][1]))
+        # A rank-0 load has no axis to line up with the tile.
+        has_axis = any(whole_loads[load][0])
+        along_tile[name] = along_tile.get(name, False) or (
+            has_axis and meeting.along_tile
         )
-        # A read that lines up with the tile, as x[tile] * w[:] under one
-        # tile as long as w, keeps its per-tile load in the backward.
-        whole[name] = whole[name] and not elementwise
+        only_along_tile[name] = (
+            only_along_tile.get(name, True) and has_axis and meeting.only_along_tile
+        )
         sliced = [i for i, idx in enumerate(sub_list) if idx is not None]
-        if misread and sliced and None in sub_list[sliced[0] :]:
-            misread_inputs.add(name)
+        if meeting.misread and sliced and None in sub_list[sliced[0] :]:
+            misread_inputs[name] = "has an axis inserted after a sliced one"
+        elif meeting.computed_otherwise:
+            misread_inputs.setdefault(
+                name, "is computed over an inserted axis that the backward drops"
+            )
         # A load that meets no other tensor gives rank 0: none of its axes
         # lies outside the loop.
         max_load_ndim[name] = max(
-            max_load_ndim.get(name, 0), min(len(sub_list), combined)
+            max_load_ndim.get(name, 0), min(len(sub_list), meeting.rank)
         )
+    shapes = {
+        name: host.meta["val"].shape
+        for name, _, load in loads
+        if isinstance(host := load.args[0], Node)
+    }
+    for name, full in whole.items():
+        if not (full and along_tile[name]):
+            continue
+        wide = [size for size in shapes[name] if _is_wide(size)]
+        if (
+            only_along_tile[name]
+            and len(wide) == 1
+            and isinstance(wide[0], int)
+            and extents
+            and all(extent == wide[0] for extent in extents)
+        ):
+            whole[name] = False
+        else:
+            misread_inputs.setdefault(
+                name, "lines up with the tile, but the backward cannot read it by tile"
+            )
     ranks = {name: max_load_ndim[name] for name, full in whole.items() if full}
-    return ranks, frozenset(misread_inputs)
+    return ranks, misread_inputs
 
 
 def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
