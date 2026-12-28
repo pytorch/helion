@@ -23,6 +23,28 @@ import operator
 import torch
 from torch.fx import Node
 
+# The element types whose keys are 64 bits wide: a value of 32 bits with its column, or
+# an int64 value alone.
+INTEGER_SELECTION_DTYPES = (torch.int32, torch.int64)
+FULL_PRECISION_DTYPES = (torch.float32, *INTEGER_SELECTION_DTYPES)
+
+
+def integer_selection_fits(n: int, k: int, lanes: int = 16) -> bool:
+    """Whether ``lanes`` threads select the ``k`` first of ``n`` integers in registers.
+
+    The network is unrolled: a lane (of the default 16 of a row) sorts its keys in
+    chunks of ``k`` and merges the chunks.  By the count below a compile takes, on a
+    GB300's host, 5 seconds for 16 of 4,096 (3,840), 17 for 128 of 1,024 (4,608), 11 for
+    16 of 8,192 (7,680), 71 for 16 of 32,768 (30,720), 126 for 128 of 8,192 (18,432) and
+    six minutes for a sort of 256 (11,520).  The count is rough: 1 of 32,768 (2,048)
+    takes 36, for the loads of a lane's 2,048 keys.  A search gives a candidate 60.
+    """
+    padded_k = 1 << (k - 1).bit_length()
+    per_lane = max((n + lanes - 1) // lanes, padded_k)
+    keys = 1 << (per_lane - 1).bit_length()
+    depth = padded_k.bit_length() - 1
+    return keys * (depth + 1) * (depth + 2) // 2 <= 7680
+
 
 def is_ordered_selection(node: Node) -> bool:
     return node.target in (

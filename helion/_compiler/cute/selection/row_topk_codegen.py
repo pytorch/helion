@@ -26,6 +26,7 @@ from ..row_fragment import row_fragment_tensor_inputs
 from ..row_fragment_io import RowFragmentIO
 from ..row_value_facts import RowValueRequirement
 from ..row_value_facts import RowValueUses
+from .ordered_selection import INTEGER_SELECTION_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -214,6 +215,7 @@ topk_keys.fill({key_padding})
             source.target is load
             and isinstance(source_tensor_node, Node)
             and source_tensor_node.meta["val"] is plan.x
+            and plan.selection_dtype not in INTEGER_SELECTION_DTYPES
         ):
             generated(f"""
 topk_input_bits = cute.make_tensor(
@@ -224,7 +226,9 @@ topk_input_bits = cute.make_tensor(
         else:
             fragment = emit(source)
             bits = f"{fragment.name}[topk_i].bitcast({selection_word_type})"
-            if plan.selection_dtype == torch.float32:
+            if plan.selection_dtype in INTEGER_SELECTION_DTYPES:
+                bits = f"{fragment.name}[topk_i]"
+            elif plan.selection_dtype == torch.float32:
                 bits = f"({bits}).bitcast(cutlass.Int32)"
             elif not use_asm_encoder:
                 bits = f"cutlass.Int32(({bits}).bitcast(cutlass.Int16))"
