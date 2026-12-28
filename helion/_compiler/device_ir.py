@@ -1655,6 +1655,49 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             "cond_graph_id": self.cond_graph_id,
         }
 
+    @staticmethod
+    def _move_results(
+        state: CodegenState,
+        results: list[object],
+        copies: Mapping[str, str],
+        initials: Mapping[int, str],
+    ) -> None:
+        """Move each of the ``results`` that the body leaves in its copy of another
+        input to a new variable.
+
+        The body starts with a copy of each input. A branch or a loop in it merges
+        what it assigns with these copies, and with ``a, b = b, a`` behind that, the
+        next ``a`` is in the copy of ``b``. The merge behind the ``while`` would name
+        that copy ``a``, and the copy of ``a`` would be ``b``:
+
+            while while_cond:             while while_cond:
+                b = a                         a_copy = a
+                a = b                         b_copy = b
+                if flag > 0:                  if flag > 0:
+                    b = b + 1                     a_copy = a_copy + 1
+                    a = a + 1                     b_copy = b_copy + 1
+                                              a = b_copy
+                                              b = a_copy
+
+        Not in a kernel that updates a tensor in place, where the swap stays wrong
+        (KNOWN_GAPS.md, second-holder-reads-the-rebound-value): with ``a = b.detach()``
+        in its place, ``b += 1`` behind the loop has to change both.
+
+        A ``for`` loop needs none of this: its graph copies the inputs once more."""
+        if HostFunction.current().compiler_state.updates_in_place:
+            return
+        for index, name in initials.items():
+            if not isinstance(result := results[index], ast.Name):
+                continue
+            aliases = state.device_function.variable_aliases(result.id)
+            inputs = {copies[alias] for alias in aliases if alias in copies}
+            if inputs and name not in inputs:
+                moved = state.device_function.new_var(f"{name}_moved")
+                state.codegen.add_statement(
+                    statement_from_string(f"{moved} = {result.id}")
+                )
+                results[index] = expr_from_string(moved)
+
     def codegen(self, state: CodegenState) -> list[object]:
         cond_info = state.get_graph(self.cond_graph_id)
 
@@ -1715,10 +1758,14 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             # the merges after the loop give an input's name to its updated
             # value, which the body may compute before its last read of the
             # input.
-            outputs = [*codegen_call_with_graph(state.codegen, self.graph, args)]
+            copies: dict[str, str] = {}
+            outputs = [
+                *codegen_call_with_graph(state.codegen, self.graph, args, copies=copies)
+            ]
             CompileEnvironment.current().backend.finish_while_loop_body(
                 state, outputs, initials
             )
+            self._move_results(state, outputs, copies, initials)
             _results_apart(state, outputs, _output_nodes(self.graph), initials)
             loop_condition_update: list[ast.AST] = []
             cond_expr_loop = emit_condition(loop_condition_update)
