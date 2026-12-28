@@ -106,6 +106,7 @@ from .cute_mma_dag import swar_byte_ops
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import _TC
 from .cute_mma_dag_emitter_base import _TMA_SWIZZLE
+from .cute_mma_dag_emitter_base import PAIR_PACKS
 from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import Coords
 from .cute_mma_dag_emitter_base import MmaDagEmitterBase
@@ -2197,7 +2198,6 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         layout = self.slot_layouts[slot]
         es = store.access.dtype.itemsize
         base = tile.base(parity)
-        pack = "pack_f16x2" if store.access.dtype == torch.float16 else "pack_bf16x2"
         # A TMA-stored tile wider than one 128-byte atom is laid out as the
         # box layout of its slabs side by side: a slab's rows at a 128-byte
         # pitch, the atom's swizzle within (``plan_tma_stores``).
@@ -2221,8 +2221,9 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     if store.access.dtype == torch.float32:
                         self.emit(f"{_RUNTIME}.sts_v2_f32({address}, {lo}, {hi})")
                     else:
+                        move = "sts_b16" if es == 1 else "sts_b32"
                         self.emit(
-                            f"{_RUNTIME}.sts_b32({address}, {_RUNTIME}.{pack}({lo}, {hi}))"
+                            f"{_RUNTIME}.{move}({address}, {_RUNTIME}.{PAIR_PACKS[store.access.dtype]}({lo}, {hi}))"
                         )
 
     def emit_stage_out(self, store: Store, parity: str) -> None:
@@ -2416,12 +2417,16 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     if es == 4:
                         self.emit(f"{_RUNTIME}.sts_v2_f32({address}, {lo}, {hi})")
                     else:
+                        move = "sts_b16" if es == 1 else "sts_b32"
                         self.emit(
-                            f"{_RUNTIME}.sts_b32({address}, "
+                            f"{_RUNTIME}.{move}({address}, "
                             f"{self.pack(lo, hi, access.dtype)})"
                         )
         self.evaluator.leave_frag()
         self.emit(self.sync)
+        if es == 1:
+            self.emit_packet_copy(store)
+            return
         elements = tile.rows * tile.cols
         threads = self.plan.threads
         copy = "copy_s2g_b32" if es == 4 else "copy_s2g_b16"
@@ -2447,6 +2452,33 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                     self.bounds(access, tuple(coords)),
                     f"{_RUNTIME}.{copy}({self.address(access, tuple(coords))}, {source})",
                 )
+
+    def emit_packet_copy(self, store: Store) -> None:
+        """The staging tile of an fp8 ``element_store`` to global memory as
+        16-byte packets, every thread its round-robin share (``packet_store``)."""
+        access = store.access
+        tile = self.staging[access.node]
+        base = tile.base("0")
+        per_packet = 16 // access.dtype.itemsize
+        rows, cols = access.tile_positions
+
+        def body(pk: _Packet) -> None:
+            words = [self.df.new_var("md_w") for _ in range(4)]
+            self.emit(
+                f"{', '.join(words)} = {_RUNTIME}.lds_v4_b32("
+                f"{base} + {pk.prow} * {tile.row_bytes} + {pk.swz} * 16)"
+            )
+            # (A packet is wholly inside the row or wholly past it: its first
+            # element speaks for it.)
+            coords = ["0"] * len(access.dims)
+            coords[rows], coords[cols] = pk.prow, f"{pk.pch} * {per_packet}"
+            self.emit_guarded(
+                self.bounds(access, tuple(coords)),
+                f"{_RUNTIME}.stg_v4_b32({self.address(access, tuple(coords))}, "
+                f"{', '.join(words)})",
+            )
+
+        self.own_packets(tile, body)
 
     def emit_carry_init(self, loop: Loop) -> None:
         for carry in loop.carries:
@@ -2978,6 +3010,11 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         cprs = {tile.cpr for tile in self.tiles.values()}
         cprs |= {tile.raw.cpr for tile in self.tiles.values() if tile.raw is not None}
         cprs |= {tile.cpr for tile in self.derived_tiles.values()}
+        cprs |= {
+            self.staging[store.access.node].cpr
+            for store in self.plan.element_stores
+            if store.access.dtype.itemsize == 1
+        }
         # The derived passes walk eight-element groups of their source rows.
         cprs |= {
             self.pass_grid(operand)[1] // 8

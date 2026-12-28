@@ -112,7 +112,6 @@ from .cute_mma_dag import _is_call
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import cluster_split_axis
 from .cute_mma_dag import padded_folded_rows
-from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import SCALAR_STORES
@@ -156,11 +155,12 @@ from .cute_mma_dag_tcgen05 import _PassEvaluator
 from .cute_mma_dag_tcgen05 import _tma_dims
 from .cute_mma_dag_tcgen05 import derived_frag_axes
 from .cute_mma_dag_tcgen05 import derived_items
-from .cute_mma_dag_tcgen05 import epilogue_staged_reason
 from .cute_mma_dag_tcgen05 import produced_nodes
 from .cute_mma_dag_tcgen05 import resident_slots
 from .cute_mma_dag_tcgen05 import tcgen05_atom_bytes
+from .cute_mma_dag_tcgen05 import tcgen05_thread_cols
 from .cute_mma_dag_tcgen05 import tcgen05_tmem_cols
+from .cute_mma_dag_tcgen05 import tensor_memory_staged_reason
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .math_templates import float_literal
 
@@ -3200,10 +3200,9 @@ def plan_tcgen05_regions(
             continue
         store = cast("Store", payload)
         slot = slots[program.frag_slots[store.frag]]
-        if store.region == "loop" and store.source == "carry_in":
-            reason = staged_store_reason(env, store, slot.cols)
-        else:
-            reason = epilogue_staged_reason(env, store, slot.cols)
+        reason = tensor_memory_staged_reason(
+            env, store, slot.cols, tcgen05_thread_cols(slot.rows, slot.cols, split)
+        )
         if reason is not None:
             continue
         staged.append(store)
