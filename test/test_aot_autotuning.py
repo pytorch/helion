@@ -3544,6 +3544,42 @@ def test_static_miss_does_not_normalize_other_shapes(tmp_path: Path) -> None:
 
 @skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
+def test_static_export_of_a_binding_from_another_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its key holds the default dtype, and the key of a call that may export does not.
+    path = tmp_path / "table.py"
+    path.write_text("def autotune_demo(x): return {'block_sizes': [16]}\n")
+    kernel = helion.kernel(
+        _target_kernel(tmp_path).fn,
+        static_shapes=True,
+        autotune_cache="AOTAutotuneCache",
+        autotune_effort="quick",
+    )
+    args = (torch.empty(64, dtype=torch.float32),)
+    monkeypatch.setenv("HELION_AOT_MODE", "evaluate")
+    default_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        with (
+            cpu_render_target(),
+            patch(
+                "helion.autotuner.aot_cache.get_hardware_info",
+                return_value=HardwareInfo("cuda", "CPU proof", "13.0", "sm100"),
+            ),
+        ):
+            bound = cpu_bind(kernel, args)
+            monkeypatch.setenv("HELION_AOT_MODE", "compile")
+            cache = AOTAutotuneCache(BaseSearch(bound, args))
+            with patch.object(cache, "_find_heuristic_file", return_value=path):
+                assert cache.get() == Config(block_sizes=[16])
+    finally:
+        torch.set_default_dtype(default_dtype)
+    assert (tmp_path / "source_demo_standalone.py").exists()
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
 def test_static_export_drops_unused_descriptor_guards(tmp_path: Path) -> None:
     # The TileIR lane also selects Triton tests. Only Triton accepts the
     # prefetch_indexing option whose normalization we are testing here.

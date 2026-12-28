@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 import weakref
 
 import pytest
@@ -357,6 +359,17 @@ def test_a_search_that_fails_behind_the_prelude_is_tuned_alone(
 def _add_one(x: torch.Tensor, out: torch.Tensor) -> None:
     for i in hl.tile(x.size(0)):
         out[i] = x[i] + 1
+
+
+def test_a_tuner_process_searches_under_the_default_dtype_of_its_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # It serves the searches of a whole process, whose default dtype may change.
+    monkeypatch.setattr(tuner, "_search", lambda search: torch.get_default_dtype())
+    for dtype in (torch.float64, torch.float32):
+        search = Mock(environ=dict(os.environ), default_dtype=dtype)
+        assert tuner._reply(search) is dtype
+        assert torch.get_default_dtype() is torch.float32
 
 
 def _search_elsewhere(

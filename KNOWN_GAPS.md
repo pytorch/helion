@@ -7997,8 +7997,9 @@ inputs with two seeds, six element layouts and three loop layouts.
 ## aot-export-serves-other-input-classes
 
 - Area: AOT standalone export in compile mode (`HELION_AOT_MODE=compile`),
-  Triton and CuTe, dynamic exports and the static export's base pointer
-  residue.
+  Triton and CuTe, dynamic exports and, of the static export, the base
+  pointer residue and the default dtype. In that mode also the calls in
+  process under another default dtype, on every backend.
 - What is wrong: a dynamic export without a structural policy holds the
   code of one binding, the one whose compile-mode call exported last, and
   sends every call to it. Its dispatcher checks the index width and the
@@ -8081,6 +8082,15 @@ inputs with two seeds, six element layouts and three loop layouts.
   generated source; no device ran them. The static export keys a variant
   by dtype, shape and stride, so it launches the packet kernel for the
   `[64, 64]` view two bytes into its storage as well.
+
+  The default dtype, any export. `out[i] = (x[i] * 0.1).to(torch.float64)`
+  for an int32 `x`, exported under float32 and called under
+  `torch.set_default_dtype(torch.float64)`, differs from eager in 2,554 of
+  3,000 elements with Triton and in 2,574 with CuTe (B200), with static
+  dispatch keys and without. In process the call has a binding of its own,
+  except in compile mode where the config comes from the AOT cache or a
+  custom `autotuner_fn`: such a call may write a file, and runs the program
+  of the first call (`Kernel._default_dtype_key`).
 
   Under a structural policy the export keeps a variant for each class of
   the runtime input specializations and raises `ValueError` ("No standalone

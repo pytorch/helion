@@ -445,6 +445,7 @@ def test_native_source_handoff(backend: str, multi_shape: bool, tmp_path: Path) 
     assert manifest["cases"][0]["timing"] == expected_timing
     assert len(manifest["cases"]) == (2 if multi_shape else 1)
     assert manifest["cases"][0]["reference_kind"] == "confirmed_original"
+    assert manifest["cases"][0]["default_dtype"] == "float32"
     assert manifest["cases"][0]["input_metadata"][0]["storage_offset"] == 1
     assert manifest["autotune"]["measurements"]
     assert (

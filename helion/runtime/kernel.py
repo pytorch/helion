@@ -252,6 +252,23 @@ _FRESH_SELECTION_CACHE_SIZE = 16
 _DISPATCH_CACHE_SIZE = 1024
 
 
+@dataclasses.dataclass(frozen=True)
+class _DefaultDtype:
+    """The default dtype of a call, in its key where it is not float32.
+
+    ``torch.ones(n)`` in the wrapper and an integer times 0.5 in the loop have that
+    dtype, and a trace holds the one of its time: a call under another one is
+    another program."""
+
+    dtype: torch.dtype
+
+
+def _without_default_dtype(key: tuple[Hashable, ...]) -> tuple[Hashable, ...]:
+    """``key``, a base key, as what outlives the process holds it: a config is one
+    of the kernel, whatever the default dtype that it was tuned under."""
+    return tuple(entry for entry in key if type(entry) is not _DefaultDtype)
+
+
 def _dispatch_cache_is_bounded(backend: str) -> bool:
     """Whether a Kernel of ``backend`` drops keys from its dispatch cache
     past ``_DISPATCH_CACHE_SIZE``.  Not where ``torch.compile`` traces its
@@ -1980,8 +1997,11 @@ def _make_prepared_arg_guard(
     kernel: Kernel,
     args: tuple[object, ...],
 ) -> Callable[[tuple[object, ...]], bool]:
-    namespace: dict[str, object] = {}
-    checks = [f"len(args) == {len(args)}"]
+    namespace: dict[str, object] = {
+        "get_default_dtype": torch.get_default_dtype,
+        "default_dtype": torch.get_default_dtype(),
+    }
+    checks = [f"len(args) == {len(args)}", "get_default_dtype() is default_dtype"]
     counter = itertools.count()
     tensor_paths: list[tuple[str, weakref.ReferenceType[torch.Tensor]]] = []
     # Each tensor's identity relation to each earlier one, and whether the
@@ -3634,6 +3654,24 @@ class Kernel(Generic[_R]):
         """The explicitly selected policy, or None for the unchanged legacy API."""
         return self._cute_structural_policy
 
+    def _default_dtype_key(self) -> tuple[_DefaultDtype, ...]:
+        """What the key of a call holds of the default dtype: nothing where the call may
+        write a standalone file (``AOTAutotuneCache`` in compile mode), which has one
+        program for all of them, the one of the first call."""
+        dtype = torch.get_default_dtype()
+        if dtype is torch.float32 or (
+            os.environ.get("HELION_AOT_MODE", "").lower() == "compile"
+            and self._fixed_config_kind() is None
+            and not self._selects_given_config()
+            # An ``autotuner_fn`` of the application may be a search with that cache.
+            and (
+                self.settings.autotune_cache == "AOTAutotuneCache"
+                or not runs_default_search(self.settings.autotuner_fn)
+            )
+        ):
+            return ()
+        return (_DefaultDtype(dtype),)
+
     def _get_bound_kernel_cache_key(
         self,
         args: tuple[object, ...],
@@ -3653,7 +3691,7 @@ class Kernel(Generic[_R]):
         if extra_results is None or compiler_seed_results is None:
             return None
         return BoundKernelInMemoryCacheKey(
-            signature,
+            _without_default_dtype(signature) if persistent else signature,
             extra_results,
             compiler_seed_results=compiler_seed_results,
         )
@@ -3907,11 +3945,12 @@ class Kernel(Generic[_R]):
         # What the binding itself publishes or, retired, keys: ``extra_fns``
         # becomes the published list below.
         own_extra_fns = extra_fns
+        key = _without_default_dtype(signature) if persistent else signature
         if not bound_kernel._cache_managed:
             extra_results = tuple(s(args) for s in extra_fns)
             compiler_seed_results = tuple(s(args) for s in compiler_seed_fns)
             return BoundKernelInMemoryCacheKey(
-                signature,
+                key,
                 extra_results,
                 compiler_seed_results=compiler_seed_results,
             )
@@ -3989,7 +4028,7 @@ class Kernel(Generic[_R]):
                 s(compiler_seed_values) for s in active_compiler_seed_fns
             )
             cache_key = BoundKernelInMemoryCacheKey(
-                signature,
+                key,
                 extra_results if namer is None else namer(extra_results),
                 compiler_seed_results=compiler_seed_results,
             )
@@ -4794,6 +4833,7 @@ class Kernel(Generic[_R]):
                 if has_container
                 else _tensor_aliases(tensors, by_storage=by_storage)
             )
+            key.extend(self._default_dtype_key())
             if tensor_aliases is not None:
                 key.append(("input_tensor_aliases", tensor_aliases))
             if has_fragment:
@@ -5371,6 +5411,7 @@ class Kernel(Generic[_R]):
             ) from error
         finally:
             _function_walk.base_depth = outer_depth
+        result.extend(self._default_dtype_key())
         if (
             tensor_aliases := _input_tensor_aliases(
                 args, by_storage=self._keys_storage_aliases
@@ -5428,7 +5469,9 @@ class Kernel(Generic[_R]):
         """
         Generate the full specialization key for the given arguments, including
         any additional specialization constraints discovered during compilation
-        (e.g. from hl.specialize() calls).
+        (e.g. from hl.specialize() calls).  It leaves out the default dtype
+        (``torch.set_default_dtype``): calls under two of them can have two bindings,
+        and have one key here where the rest of it is the same.
 
         Before the first compilation, these extras are not yet known and the
         key may be incomplete.
@@ -5511,7 +5554,11 @@ class Kernel(Generic[_R]):
             if compiler_seed_results is None or not compiler_seed_results
             else (("compiler_seed_results", compiler_seed_results),)
         )
-        return (*base, *compiler_seed_key, *(extra_results or ()))
+        return (
+            *_without_default_dtype(base),
+            *compiler_seed_key,
+            *(extra_results or ()),
+        )
 
     def _specialization_key(self, obj: object) -> Hashable:
         """
@@ -6446,6 +6493,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # also retain and invoke a BoundKernel directly (benchmark harnesses do
         # this deliberately). Keep the latest validated direct-call guard here.
         self._direct_prepared_call: _PreparedCall | None = None
+        # What the trace takes ``torch.ones(n)`` for, also where the key does not
+        # hold it (``Kernel._default_dtype_key``).
+        self._default_dtype = torch.get_default_dtype()
         self._cache_managed = cache_managed
         self._pending_runtime_specialization_keys: set[str] = set()
         # The construction reads ``args`` in three places ahead of the
@@ -9106,6 +9156,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             "import torch",
             "from torch._dynamo.testing import rand_strided",
             "",
+            *(
+                [f"torch.set_default_dtype({self._default_dtype})", ""]
+                if self._default_dtype is not torch.float32
+                else []
+            ),
             decorator,
             kernel_body,
         ]

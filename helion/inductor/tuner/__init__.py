@@ -239,7 +239,8 @@ class _Search:
     PyCodeCache loaded under ``key`` from ``path``, on the arguments and
     behind the prelude of ``behind`` kernel calls in file ``job``, on CUDA
     device ``device``, the GPU at PCI location ``pci``, in the parent's
-    environment ``environ``, with the data fields ``settings`` of the parent's
+    environment ``environ`` and under its default dtype ``default_dtype``, with
+    the data fields ``settings`` of the parent's
     kernel's Settings, and marked ``followed`` where a kernel of its sequence
     runs right behind it (``followed_in_sequence``). In the parent the bound
     kernel's config space has the persistent caches' fingerprint
@@ -254,6 +255,7 @@ class _Search:
     device: int
     pci: str
     environ: dict[str, str]
+    default_dtype: torch.dtype
     settings: dict[str, object]
     config_space: str
     cache_key: str | None
@@ -410,6 +412,7 @@ class _TunerProcess:
                 # around this call), not as it was when the tuner process
                 # started.
                 environ=dict(os.environ),
+                default_dtype=torch.get_default_dtype(),
                 # As the search here would read them: the kernel object's,
                 # which code may have changed since the module was loaded, in
                 # the backend's autotune, which may set defaults (CuTe's
@@ -577,10 +580,12 @@ def serve(fd: int) -> None:
 
 
 def _reply(search: _Search) -> _Found | _Declined | _Failed:
-    """The reply to ``search``, which runs in the parent's environment."""
-    saved = dict(os.environ)
+    """The reply to ``search``, which runs in the parent's environment and under
+    its default dtype."""
+    saved, default_dtype = dict(os.environ), torch.get_default_dtype()
     os.environ.clear()
     os.environ.update(search.environ)
+    torch.set_default_dtype(search.default_dtype)
     try:
         try:
             return _search(search)
@@ -598,6 +603,7 @@ def _reply(search: _Search) -> _Found | _Declined | _Failed:
     except Exception as error:
         return _Failed.capture(error)
     finally:
+        torch.set_default_dtype(default_dtype)
         os.environ.clear()
         os.environ.update(saved)
 

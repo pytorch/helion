@@ -252,6 +252,11 @@ bound_static = shape_specialized_kernel.bind((torch.randn(100, 50),))
 result = bound_static(torch.randn(100, 50))  # Must be exactly [100, 50]
 ```
 
+A `BoundKernel` can keep the default dtype that it was bound under. Call the kernel,
+or bind again, after `torch.set_default_dtype`. A kernel that may write a standalone
+file (see [Caching and Specialization](#caching-and-specialization)) keeps the one of
+its first call.
+
 ```{warning}
 Helion shape-specializes kernels by default (`static_shapes=True`) for the best performance. Bound kernels and caches require tensors with the exact same shapes and strides as the examples you compile against. Set `static_shapes=False` if you need the same compiled kernel to serve many shapes.
 With dynamic shapes (`static_shapes=False`), Helion also specializes on whether a dimension is 0 or 1 and whether a tensor needs 64-bit indexing.
@@ -447,6 +452,12 @@ Kernels are automatically cached based on:
 
 - **Argument types** (dtype, device)
 - **Tensor shapes** (default: `static_shapes=True`)
+- **The default dtype** (`torch.set_default_dtype`), in process: saved autotune
+  results leave it out, so a config is found under another default dtype where the
+  rest of the key is the same, the config space included. With
+  `HELION_AOT_MODE=compile`, a kernel whose config comes from `AOTAutotuneCache` or
+  a custom `autotuner_fn` may write a standalone file, which has one program for all
+  default dtypes, and its calls share a binding
 
 When a compile-time `is` or `is not` comparison depends on a container returned
 by an ordinary Python helper, Helion conservatively creates a fresh binding for
