@@ -20,7 +20,6 @@ from .compile_environment import CompileEnvironment
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from collections.abc import Sequence
 
 # Dispatch modes Helion pushes around host code (fake tensors and peer-view
 # capture while binding, its CPU codegen harness's CUDA guard), each with the
@@ -281,21 +280,7 @@ def exact_tensor_factories() -> Iterator[None]:
         _EXACT_SIZES.reset(token)
 
 
-def sizes_tell_dims_apart(sizes: Sequence[object]) -> bool:
-    """Whether no literal size above one stands at two dims of a shape.
-
-    The block of a literal dim is found by the dim's size, a power of two
-    or not.  Two dims of one size are therefore one block's, and an operand
-    of lower rank that broadcasting aligns with the last of them is placed
-    at the first (KNOWN_GAPS.md,
-    ``lower-rank-operand-placed-at-the-first-dim-of-its-size``): a value of
-    such a shape may not be what its sizes say."""
-    literal = [size for size in sizes if isinstance(size, int) and size > 1]
-    return len(literal) == len(set(literal))
-
-
 __all__ = [
     "exact_tensor_factories",
     "patch_tensor_factories",
-    "sizes_tell_dims_apart",
 ]

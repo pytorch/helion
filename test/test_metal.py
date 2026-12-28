@@ -25,7 +25,6 @@ from helion import exc
 from helion._compiler import runtime_tensor_guards
 from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.metal import buffer_overlap
-from helion._compiler.metal import free_arange
 from helion._compiler.metal import lane_alias
 from helion._compiler.metal import lane_reduction
 from helion._compiler.metal import row_reduction_heuristic
@@ -12795,16 +12794,6 @@ class TestMetalFreeArange(unittest.TestCase):
         torch.testing.assert_close(out, x + cols[None, :, None] * 100.0)
         out, _ = self._run(lowrank_static_ok, (x, y))
         torch.testing.assert_close(out, x + y[:, None, :])
-
-    def test_broadcast_positions(self) -> None:
-        """A non-block dim takes the first non-block result dim of its size,
-        and an unmatched dim the last unused one."""
-        bound = free1d.bind((torch.randn(64, device=DEVICE),))
-        with bound.env:
-            self.assertEqual(
-                free_arange._broadcast_positions([8, 4], [8, 2, 4]), [0, 2]
-            )
-            self.assertEqual(free_arange._broadcast_positions([3], [8, 2]), [1])
 
     def test_broadcast_index_tensors_by_block(self) -> None:
         x = torch.randn(16, 8, device=DEVICE)

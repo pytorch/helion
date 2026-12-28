@@ -50,6 +50,7 @@ from ...language.memory_ops import store
 from ..ast_extension import expr_from_string
 from ..aten_lowering import arange_default_lowering
 from ..aten_lowering import iota_lowering
+from ..broadcast_placement import broadcast_positions
 from ..compile_environment import CompileEnvironment
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADS_PER_THREADGROUP
@@ -313,51 +314,6 @@ def _check_aligned(
         _check_dim(free, value_size, consumer_size, what)
 
 
-def _broadcast_positions(
-    value_shape: Sequence[int | torch.SymInt],
-    result_shape: Sequence[int | torch.SymInt],
-) -> list[int]:
-    """The result dim that each dim of a lower-rank pointwise operand meets.
-
-    A port of the placement ``TileStrategyDispatch.broadcast_expand_dims`` gives
-    Triton: a block dim takes the first unused result dim of the same
-    canonical block, a non-block dim the first unused non-block result dim of
-    an equal size, and a dim that matched neither the last unused dim.  The
-    expansion only inserts ``None``, so the operand's dims take the matched
-    positions in their own order.
-
-    It skips the compaction of a flattened loop's blocks into one dim: a free
-    block has no strategy to be merged by, and Helion keeps a loop flattened
-    only when every tensor holds all of its blocks, adjacent and in order, or
-    none of them (``FlattenedTileStrategy.update_allow_flattened``).
-    """
-    env = CompileEnvironment.current()
-
-    def canonical(size: int | torch.SymInt) -> int | None:
-        block_id = env.resolve_block_id(size)
-        return None if block_id is None else env.canonical_block_id(block_id)
-
-    result_blocks = [canonical(size) for size in result_shape]
-    matched: list[int] = []
-    for size in value_shape:
-        block_id = canonical(size)
-        unused = [p for p in range(len(result_shape)) if p not in matched]
-        if block_id is not None:
-            match = next((p for p in unused if result_blocks[p] == block_id), None)
-        else:
-            match = next(
-                (
-                    p
-                    for p in unused
-                    if result_blocks[p] is None
-                    and env.known_equal(size, result_shape[p])
-                ),
-                None,
-            )
-        matched.append(max(unused) if match is None else match)
-    return sorted(matched)
-
-
 def _check_indexers(free: set[int], subscript: list[object], what: str) -> None:
     """Check index tensors that one subscript broadcasts together.
 
@@ -437,7 +393,9 @@ def _check_positional_merges(live: list[GraphInfo], free: set[int]) -> None:
                 if operand.ndim >= val.ndim:
                     _check_aligned(free, operand.shape, val.shape, what)
                     continue
-                positions = _broadcast_positions(operand.shape, val.shape)
+                positions = broadcast_positions(
+                    CompileEnvironment.current(), operand.shape, val.shape
+                )
                 for size, position in zip(operand.shape, positions, strict=True):
                     _check_dim(
                         free,

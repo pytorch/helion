@@ -44,7 +44,6 @@ from ..reduction_strategy import ReductionStrategy
 from .cute_reshape import CUTE_DIM_LOCAL_COORD_META
 from .cute_reshape import _resolve_dim_block_id
 from .cute_reshape import _resolve_tile_extent
-from .cute_reshape import tensor_dim_block_ids
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -1170,7 +1169,6 @@ def _combination_conflict(cg: CodegenInterface, node: torch.fx.Node) -> str | No
         return "split-view operands it cannot align"
     sizes, pointwise_placement = consumer
     env = CompileEnvironment.current()
-    block_ids = tensor_dim_block_ids(env, sizes)
     entries: list[list[tuple[torch.fx.Node, torch.Tensor, int]]] = [[] for _ in sizes]
     view_positions: set[int] = set()
     for operand in rebound_operands(node):
@@ -1178,7 +1176,7 @@ def _combination_conflict(cg: CodegenInterface, node: torch.fx.Node) -> str | No
         if not isinstance(value, torch.Tensor):
             continue
         positions = operand_positions(
-            env, value, sizes, block_ids, pointwise_placement=pointwise_placement
+            env, value.shape, sizes, pointwise_placement=pointwise_placement
         )
         for dim, position in enumerate(positions):
             if position >= 0:

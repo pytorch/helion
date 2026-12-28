@@ -23,6 +23,7 @@ from ..language.matmul_ops import dot as hl_dot
 from ..language.reduce_ops import _reduce
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join
+from .broadcast_placement import broadcast_positions
 from .inductor_lowering import size1_reduction_positions
 
 if TYPE_CHECKING:
@@ -43,67 +44,28 @@ VIEW_TARGETS = frozenset(
 
 def operand_positions(
     env: CompileEnvironment,
-    value: torch.Tensor,
+    shape: Sequence[int | torch.SymInt],
     consumer_sizes: Sequence[int | torch.SymInt],
-    consumer_block_ids: Sequence[int | None],
     *,
     pointwise_placement: bool,
 ) -> list[int]:
-    """The consumer dim each dim of ``value`` meets (see ``rebound_block_dims``).
+    """The consumer dim each dim of ``shape`` meets (see ``rebound_block_dims``).
 
     Right-aligned, so a negative position is a dim the consumer does not have;
-    a lower-rank pointwise operand is placed as
+    a lower-rank pointwise operand is placed by ``broadcast_positions``, as
     ``TileDispatch.broadcast_expand_dims`` places it, and a higher-rank one
     (the input of a reduction over extent-1 dims) as
     ``size1_reduction_positions`` places it.  A higher-rank operand that is
     no such input stays right-aligned.
     """
-    if pointwise_placement and value.ndim > len(consumer_block_ids):
-        positions = size1_reduction_positions(value.shape, consumer_sizes)
+    if pointwise_placement and len(shape) > len(consumer_sizes):
+        positions = size1_reduction_positions(shape, consumer_sizes)
         if positions is not None:
             return positions
-    offset = len(consumer_block_ids) - value.ndim
-    if not (pointwise_placement and 0 < value.ndim < len(consumer_block_ids)):
-        return [dim + offset for dim in range(value.ndim)]
-    consumer_canonical = [
-        None if block_id is None else env.canonical_block_id(block_id)
-        for block_id in consumer_block_ids
-    ]
-    matched: list[int] = []
-    used: set[int] = set()
-    for size in value.shape:
-        block_id = env.get_block_id(size)
-        canonical = None if block_id is None else env.canonical_block_id(block_id)
-        match = None
-        if canonical is not None:
-            match = next(
-                (
-                    position
-                    for position, candidate in enumerate(consumer_canonical)
-                    if position not in used and candidate == canonical
-                ),
-                None,
-            )
-        else:
-            match = next(
-                (
-                    position
-                    for position, candidate in enumerate(consumer_canonical)
-                    if position not in used
-                    and candidate is None
-                    and env.known_equal(size, consumer_sizes[position])
-                ),
-                None,
-            )
-        if match is None:
-            match = max(
-                position
-                for position in range(len(consumer_block_ids))
-                if position not in used
-            )
-        matched.append(match)
-        used.add(match)
-    return sorted(matched)
+    if not (pointwise_placement and 0 < len(shape) < len(consumer_sizes)):
+        offset = len(consumer_sizes) - len(shape)
+        return [dim + offset for dim in range(len(shape))]
+    return broadcast_positions(env, shape, consumer_sizes)
 
 
 def block_extent(env: CompileEnvironment, config: Config, block_id: int) -> int | None:
@@ -166,8 +128,8 @@ def rebound_consumer_dims(
     operands are placed as a PointwiseLowering places them
     (``operand_positions``).
 
-    Only a PointwiseLowering expands a lower-rank operand by block id
-    (``TileDispatch.broadcast_expand_dims``) and reads a higher-rank one, the
+    Only a PointwiseLowering places a lower-rank operand by
+    ``broadcast_positions`` (``TileDispatch.broadcast_expand_dims``) and reads a higher-rank one, the
     input of a reduction over extent-1 dims, without the reduced dims
     (``size1_reduction_positions``).  ``tl.where``, the inline asm,
     ``hl.join``, the combine functions of a tuple reduce / scan and the

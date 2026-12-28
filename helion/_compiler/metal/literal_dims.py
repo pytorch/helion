@@ -233,10 +233,6 @@ class _MetalLiteralDims(LiteralDimAnalysis):
         if consumer is None or node.target is torch.ops.aten.gather.default:
             return self.default(value), None
         sizes, pointwise_placement = consumer
-        block_ids = [
-            self.env.get_block_id(size) if isinstance(size, torch.SymInt) else None
-            for size in sizes
-        ]
         # Per position, the (kind, holder) of each dim that meets there.
         at: list[list[tuple[str, Holder]]] = [
             []
@@ -259,9 +255,8 @@ class _MetalLiteralDims(LiteralDimAnalysis):
         for operand, operand_val in operands:
             positions = operand_positions(
                 self.env,
-                operand_val,
+                operand_val.shape,
                 sizes,
-                block_ids,
                 pointwise_placement=pointwise_placement,
             )
             for dim, position in enumerate(positions):
