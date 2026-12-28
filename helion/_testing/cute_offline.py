@@ -321,6 +321,7 @@ def offline_cubins(
     target: Callable[..., AbstractContextManager[None]],
     arch: str,
     num_sm: int,
+    ptx_dir: Path | None = None,
 ) -> list[bytes]:
     """The cubins of every kernel ``entry(*args)`` of the module ``source``
     launches, compiled for ``arch`` without a JIT engine or a CUDA context.
@@ -328,7 +329,8 @@ def offline_cubins(
     ``target(forbid_native=...)`` is the CPU render target the source was
     generated under (``cpu_render_target`` and its facts); it must not be
     active already, since an enclosing one forbids the compile.  ``args`` are
-    the CPU operands the kernel was bound with.
+    the CPU operands the kernel was bound with.  ``ptx_dir``, where given,
+    receives the PTX each compile hands the assembler (``*.ptx`` files).
     """
     module = load_generated_module(source)
     launches: list[
@@ -347,6 +349,8 @@ def offline_cubins(
     with target():
         getattr(module, entry)(*args, _launcher=record)
 
+    if ptx_dir is not None:
+        ptx_dir.mkdir(parents=True, exist_ok=True)
     cubins: list[bytes] = []
     for kernel, grid, tensors, block, options in launches:
         grid3 = cast("tuple[int, int, int]", (*grid, *(1,) * (3 - len(grid))))
@@ -365,7 +369,7 @@ def offline_cubins(
             wrapper = launcher._create_cute_wrapper(
                 kernel, pack.schema, block3, num_sm=num_sm
             )
-            with forbid_cuda_work(forbid_native=False), offline_compile():
+            with forbid_cuda_work(forbid_native=False), offline_compile(ptx_dir):
                 executable = compile_with_options(
                     wrapper,
                     (*pack.launch_args, cuda.CUstream(0)),

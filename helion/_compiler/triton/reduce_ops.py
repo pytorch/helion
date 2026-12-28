@@ -135,7 +135,12 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     else:
         input_tensor = state.ast_arg(1)
     input_tensor = _mask_padded_range_lanes(state, input_tensor, reduced_dim)
+    from .scan_ops import _register_interpreted_arithmetic
+
     helper_func_name = _register_helper_function(state, cast("int", combine_graph_id))
+    helper_func_name = _register_interpreted_arithmetic(
+        state, cast("int", combine_graph_id), helper_func_name
+    )
     reduce_expr = _create_reduce_expression(
         input_tensor, dim, helper_func_name, bool(keep_dims)
     )

@@ -556,6 +556,145 @@ def test_vector_atomic_declines_an_atomic_uniform_along_a_lane_loop() -> None:
     assert "lane_0 == 0" in code, code
 
 
+def _add_to_a_row_that_changes(
+    x: torch.Tensor, out: torch.Tensor, rows: torch.Tensor, ahead: hl.constexpr
+) -> None:
+    for tile_e, tile_f in hl.tile(x.shape):
+        row = tile_e.index + 0
+        value = x[tile_e, tile_f]
+        if not ahead:
+            hl.atomic_add(out, [row, tile_f], value)
+        for _step in range(3):
+            row = row + 1
+            value = value + 1  # one per lane, and ``row`` is not
+        if ahead:
+            hl.atomic_add(out, [row, tile_f], value)
+        rows[tile_e, tile_f] = row[:, None].to(rows.dtype)
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_a_vector_atomic_adds_to_the_row_of_its_own_place(ahead: bool) -> None:
+    # The flush follows the lanes, where the row is the one of the last step.
+    out = torch.zeros(67, 128)
+    code = _codegen(
+        _add_to_a_row_that_changes,
+        (torch.randn(64, 128), out, torch.zeros(64, 128), ahead),
+        block_sizes=[16, 128],
+        num_threads=[1, 32],
+        cute_vector_widths=[1, 4],
+    )
+    assert SCALAR_ATOMIC not in code, code
+    (flush,) = [line for line in code.splitlines() if f"{VECTOR_ATOMIC}(" in line]
+    assert ("_first" in flush) == (not ahead), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("ahead", [True, False])
+def test_adds_to_a_row_that_changes_match_eager(ahead: bool) -> None:
+    x = torch.arange(64 * 128, dtype=torch.float32, device=DEVICE).view(64, 128)
+    args, expected = (
+        (x, x.new_zeros(67, 128), x.new_zeros(64, 128), ahead) for _ in range(2)
+    )
+    eager = helion.RefMode.EAGER
+    helion.kernel(_add_to_a_row_that_changes, ref_mode=eager)(*expected)
+    config = helion.Config(
+        block_sizes=[16, 128], num_threads=[1, 32], cute_vector_widths=[1, 4]
+    )
+    bound = _bind(_add_to_a_row_that_changes, args)
+    bound.compile_config(config)(*args)
+    assert torch.equal(args[1], expected[1])
+    assert torch.equal(args[2], expected[2])
+
+
+def _scatter_where_a_later_predicate_says(
+    indices: torch.Tensor, x: torch.Tensor, num_nodes: int, loop: hl.constexpr
+) -> torch.Tensor:
+    """``keep`` is one value for a row at first, and one per element behind the
+    loop or the branch."""
+    out = torch.zeros((num_nodes, x.size(1)), dtype=x.dtype, device=x.device)
+    for tile_e, tile_f in hl.tile(x.shape):
+        idxs = indices[tile_e]
+        vals = x[tile_e, tile_f]
+        keep = (idxs[:, None] >= 0).expand_as(vals)
+        if loop:
+            for _step in range(3):
+                keep = vals > 0
+        elif num_nodes > 1:
+            keep = vals > 0
+        hl.atomic_add(out, [idxs, tile_f], torch.where(keep, vals, 0.0))
+    return out
+
+
+@pytest.mark.parametrize("loop", [True, False])
+def test_vector_atomic_declines_a_predicate_that_varies_later(loop: bool) -> None:
+    # ``if v_1:`` around the flush of a packet would test the last lane's
+    # ``keep`` for all of its lanes.
+    code = _codegen(
+        _scatter_where_a_later_predicate_says,
+        (*_segment_args(64, 128, 5), loop),
+        fast_math=True,
+        **STRIP,
+    )
+    assert VECTOR_ATOMIC not in code, code
+    assert re.search(r"if v_\d+:\n\s+" + re.escape(SCALAR_ATOMIC), code), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("loop", [True, False])
+def test_adds_under_a_predicate_that_varies_later_match_eager(loop: bool) -> None:
+    x = (torch.arange(64 * 128, device=DEVICE).view(64, 128) % 7 - 3).float()
+    args = (torch.arange(64, device=DEVICE) % 5, x, 5, loop)
+    eager = helion.RefMode.EAGER
+    expected = helion.kernel(_scatter_where_a_later_predicate_says, ref_mode=eager)(
+        *args
+    )
+    bound = _bind(_scatter_where_a_later_predicate_says, args, fast_math=True)
+    out = bound.compile_config(helion.Config(**STRIP))(*args)
+    assert torch.equal(out, expected)
+
+
+def _scatter_ahead_of_a_later_predicate(
+    indices: torch.Tensor, x: torch.Tensor, num_nodes: int, positive: torch.Tensor
+) -> torch.Tensor:
+    """``keep`` is one value for a row at the atomic, and one per element behind
+    it."""
+    out = torch.zeros((num_nodes, x.size(1)), dtype=x.dtype, device=x.device)
+    for tile_e, tile_f in hl.tile(x.shape):
+        idxs = indices[tile_e]
+        vals = x[tile_e, tile_f]
+        keep = (idxs[:, None] >= 2).expand_as(vals)
+        hl.atomic_add(out, [idxs, tile_f], torch.where(keep, vals, 0.0))
+        for _step in range(3):
+            keep = vals > 0
+        positive[tile_e, tile_f] = keep
+    return out
+
+
+def test_a_vector_atomic_keeps_the_predicate_of_its_own_place() -> None:
+    # The flush follows the lanes, where ``v_1`` is the last lane's ``vals > 0``.
+    args = (*_segment_args(64, 128, 5), torch.zeros(64, 128, dtype=torch.bool))
+    code = _codegen(_scatter_ahead_of_a_later_predicate, args, fast_math=True, **STRIP)
+    assert re.search(r"if v_\d+_first:\n\s+" + re.escape(VECTOR_ATOMIC), code), code
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_adds_ahead_of_a_predicate_that_varies_later_match_eager() -> None:
+    x = (torch.arange(64 * 128, device=DEVICE).view(64, 128) % 7 - 3).float()
+    indices = torch.arange(64, device=DEVICE) % 5
+    seen, expected_seen = (torch.zeros_like(x, dtype=torch.bool) for _ in range(2))
+    eager = helion.RefMode.EAGER
+    expected = helion.kernel(_scatter_ahead_of_a_later_predicate, ref_mode=eager)(
+        indices, x, 5, expected_seen
+    )
+    args = (indices, x, 5, seen)
+    bound = _bind(_scatter_ahead_of_a_later_predicate, args, fast_math=True)
+    assert torch.equal(bound.compile_config(helion.Config(**STRIP))(*args), expected)
+    assert torch.equal(seen, expected_seen)
+
+
 def test_vector_atomic_needs_an_sm90_target() -> None:
     """``red.global.add.v4.f32`` is sm_90+: below that (or unknown) the site
     keeps the scalar atomic."""

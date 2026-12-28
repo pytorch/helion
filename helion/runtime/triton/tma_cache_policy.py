@@ -1,4 +1,4 @@
-"""L2 eviction policies on TMA loads (interim: Triton < 3.9).
+"""L2 eviction policies on TMA loads from Gluon kernels with policy markers.
 
 A load's ``eviction_policy`` (``hl.load(..., eviction_policy=...)``, else its
 ``load_eviction_policies`` config slot) reaches pointer loads as Triton's
@@ -21,8 +21,9 @@ A descriptor whose sites resolve to different policies, a form the rewrite does
 not know, or a marker that does not match the PTX's parameters leaves the copies
 unhinted with a warning; the marker itself is removed.  Unmarked kernels are
 unchanged; the hook adds this module's source hash to the cache key of the
-kernels compiled after it in the process.  Triton >= 3.9 takes a cache policy on
-Gluon's ``tma.async_load`` natively: this hook goes then.
+kernels compiled after it in the process.  Triton 3.9 accepts a native policy
+on Gluon's ``tma.async_load``. Kernels still emitting the marker use this hook
+on both versions.
 """
 
 from __future__ import annotations
@@ -155,7 +156,7 @@ def _entry(ptx: str) -> tuple[list[str], int, int] | None:
     if definition is None:
         return None
     depth = 0
-    for token in re.finditer(r"//[^\n]*|[{}]", ptx[definition.end() - 1 :]):
+    for token in re.finditer(r"[{}]", ptx[definition.end() - 1 :]):
         depth += {"{": 1, "}": -1}.get(token.group(0), 0)
         if depth == 0:
             params = re.findall(
@@ -175,17 +176,26 @@ _WRITES = re.compile(
 
 def _map_registers(ptx: str, params: set[str]) -> dict[str, str]:
     """Registers holding a tensor-map parameter's address: ``mov.b64 r, param``
-    (or ``.u64``) and ``cvta.param.u64 s, r`` of such a register, each written
-    by that instruction alone."""
+    (or ``.u64``), or a 32-bit move widened with ``cvt.u64.u32``, and
+    ``cvta.param.u64 s, r`` of such a register. Each register in the chain
+    must have a single writer."""
     writes = collections.Counter(
         register
         for m in _WRITES.finditer(ptx)
         for register in re.findall(r"%[\w$]+", m.group(1))
     )
+    # Triton 3.9 can materialize the parameter address in a 32-bit
+    # register. Only the zero-extended address can feed a tensor copy.
+    narrow: dict[str, str] = {}
     holds: dict[str, str] = {}
-    for m in re.finditer(r"\bmov\.[bu]64\s+(%[\w$]+),\s*([\w$]+);", ptx):
-        if m.group(2) in params and writes[m.group(1)] == 1:
-            holds[m.group(1)] = m.group(2)
+    for m in re.finditer(r"\bmov\.[bu](32|64)\s+(%[\w$]+),\s*([\w$]+);", ptx):
+        width, reg, param = m.groups()
+        if param in params and writes[reg] == 1:
+            (narrow if width == "32" else holds)[reg] = param
+    for m in re.finditer(r"\bcvt\.u64\.u32\s+(%[\w$]+),\s*(%[\w$]+);", ptx):
+        dest, src = m.groups()
+        if src in narrow and writes[dest] == 1:
+            holds[dest] = narrow[src]
     for m in re.finditer(r"\bcvta\.param\.u64\s+(%[\w$]+),\s*(%[\w$]+);", ptx):
         if m.group(2) in holds and writes[m.group(1)] == 1:
             holds[m.group(1)] = holds[m.group(2)]
@@ -227,11 +237,19 @@ def tma_cache_policy_ptx(ptx: str) -> str:
         return ptx
     # A marker LLVM duplicated is the same text; strip every copy.
     stripped = _MARKER.sub("", ptx)
-    kernel = next(iter(re.findall(r"\.entry\s+([\w$]+)", stripped)), "?")
+    # Use one view of the instructions to find the entry, count writers
+    # and trace addresses. Preserve offsets into the original for rewriting.
+    code = re.sub(
+        r"//[^\n]*|/\*.*?\*/",
+        lambda m: re.sub(r"[^\n]+", lambda line: " " * len(line[0]), m[0]),
+        stripped,
+        flags=re.DOTALL,
+    )
+    kernel = next(iter(re.findall(r"\.entry\s+([\w$]+)", code)), "?")
     if len({(m.group(1), m.group(2)) for m in markers}) != 1:
         _warn(kernel, "the kernel carries different markers")
         return stripped
-    entry = _entry(stripped)
+    entry = _entry(code)
     if entry is None or len(entry[0]) != int(markers[0].group(1)):
         _warn(
             kernel,
@@ -245,18 +263,26 @@ def tma_cache_policy_ptx(ptx: str) -> str:
     if not policy:
         return stripped
     body = stripped[start:end]
-    holds = _map_registers(body, set(params))
-    loads = [f for f in map(_copy_form, _ANY_COPY.findall(stripped)) if f != "other"]
-    known = [m for m in _COPY.finditer(body) if _copy_form(m.group("op")) != "other"]
+    instructions = code[start:end]
+    holds = _map_registers(instructions, set(params))
+    loads = [f for f in map(_copy_form, _ANY_COPY.findall(code)) if f != "other"]
+    known = [
+        m for m in _COPY.finditer(instructions) if _copy_form(m.group("op")) != "other"
+    ]
     if "unknown" in loads or len(loads) != len(known):
         _warn(
             kernel, "a TMA copy of a form this pass does not know, or outside the entry"
         )
 
-    def rewrite(m: re.Match[str]) -> str:
+    # Match complete copies in code only. Splice hints into the original
+    # text so a sample instruction in a comment cannot hide the next copy,
+    # and comments inside a real instruction retain their position.
+    parts = [stripped[:start]]
+    cursor = 0
+    for m in known:
         operands = _operands(m.group("operands"))
         if _copy_form(m.group("op")) != "load" or operands is None or len(operands) < 3:
-            return m.group(0)  # a store, already hinted, or a form it does not know
+            continue  # already hinted or a form the pass does not know
         tensor_map = re.match(r"\[\s*(%?[\w$]+)\s*,", operands[1])
         name = tensor_map.group(1) if tensor_map else ""
         param = name if name in params else holds.get(name)
@@ -265,18 +291,22 @@ def tma_cache_policy_ptx(ptx: str) -> str:
                 kernel,
                 "a TMA copy's tensor map is no descriptor parameter it can trace",
             )
-            return m.group(0)
+            continue
         if param not in policy:
-            return m.group(0)
-        indent, pred = m.group("indent"), m.group("pred") or ""
-        return (
-            f"{indent}{{ .reg .b64 %hl2pol; "
-            f"createpolicy.fractional.L2::{policy[param]}.b64 %hl2pol, 1.0; "
-            f"{pred}{m.group('op')}.{_HINT} {', '.join(operands)}, %hl2pol; }}"
-            f"{m.group('rest')}"
+            continue
+        parts.extend(
+            (
+                body[cursor : m.end("indent")],
+                f"{{ .reg .b64 %hl2pol; createpolicy.fractional.L2::{policy[param]}.b64 %hl2pol, 1.0; ",
+                body[m.end("indent") : m.end("op")],
+                f".{_HINT}",
+                body[m.end("op") : m.end("operands")],
+                ", %hl2pol; }",
+            )
         )
-
-    return stripped[:start] + _COPY.sub(rewrite, body) + stripped[end:]
+        cursor = m.start("rest")
+    parts.extend((body[cursor:], stripped[end:]))
+    return "".join(parts)
 
 
 def _wrap_stages(stages: dict[str, Any], *_: object) -> None:

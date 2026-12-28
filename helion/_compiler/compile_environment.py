@@ -27,9 +27,6 @@ from torch._dynamo.source import GetItemSource
 from torch._dynamo.source import LocalSource
 from torch._dynamo.source import TensorProperty
 from torch._dynamo.source import TensorPropertySource
-from torch._inductor.codegen.wrapper import (
-    user_defined_triton_kernel_transitive_closure_source_code,
-)
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._subclasses import FakeTensor
 import torch.distributed as dist
@@ -1206,6 +1203,11 @@ class CompileEnvironment:
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
         self.host_augmented_tensors: set[torch.Tensor] = set()
+        # Whether the host code calls what the trace cannot see into
+        # (``possibly_written_arg_indices``).
+        self.host_calls_opaque_code = False
+        # What the host code stores to with x[...] = y (likewise).
+        self.host_subscript_stores: set[torch.Tensor] = set()
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -1550,6 +1552,13 @@ class CompileEnvironment:
 
         # TODO(hinriksnaer): tracing flag, not env config. move to CompilerState?
         self.has_barrier: bool = False
+        # Device code keeps ``torch.max`` or ``torch.min`` over a dim of more
+        # than one element once its dead code is removed
+        # (``_note_extrema_with_index`` in ``device_ir.py``), which no backend
+        # compiled before their decomposition: the Triton backend gives such
+        # a kernel's rolled reductions the host's bounds under every index
+        # dtype (``reduction_loop_bounds_from_host``).
+        self.has_extremum_with_index: bool = False
         # hl.pdl_* ops in source order, run at kernel entry or exit.
         self.pdl_entry: list[str] = []
         self.pdl_exit: list[str] = []
@@ -2996,6 +3005,7 @@ class CompileEnvironment:
         # Repeated inference of the same loop site still needs stable symbols.
         mutation_site = tuple(ExtendedAST.current())
         if opaque:
+            self.host_calls_opaque_code = True
             # Python can replace .data and restore it without changing the
             # Tensor version. Its captures/record fields can reach owners not
             # present in the arguments, even before any join exists. Factories
@@ -4114,6 +4124,19 @@ class CompileEnvironment:
             self._symint_cache[key] = result
         return result
 
+    def input_stride_symbol(
+        self, tensor: torch.Tensor, dim: int
+    ) -> torch.SymInt | None:
+        """Return the independent symbol of an explicit input stride read, if any."""
+        if (
+            not self._input_symint_cache
+            or (source := self.input_sources.get(tensor)) is None
+        ):
+            return None
+        return self._input_symint_cache.get(
+            TensorPropertySource(source, TensorProperty.STRIDE, dim)
+        )
+
     def input_symint(self, value: int | torch.SymInt, source: Source) -> torch.SymInt:
         """Represent an input property with an independent symbolic value.
 
@@ -4816,7 +4839,9 @@ class CompileEnvironment:
             from triton import JITFunction
 
             if isinstance(obj, JITFunction):
-                return user_defined_triton_kernel_transitive_closure_source_code(obj)
+                from .triton.inline_triton_ops import jit_source
+
+                return jit_source(obj)
         if is_api_func_itself(obj):
             # An API function is the object the compiler knows: the device
             # graph's nodes name it, and its side effect is registered for

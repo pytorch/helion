@@ -51,10 +51,12 @@ from ..rebound_dims import rebound_operands
 from ..tile_strategy import DeviceGridState
 from ..tile_strategy import DeviceLoopState
 from ..tile_strategy import PerThreadFlattenedTileStrategy
+from ..tile_strategy import _stepped_grid_block
 from ..variable_origin import BlockSizeOrigin
 from .cute_fx_walk import build_inner_outputs_index_from_graphs
 from .cute_fx_walk import reach_matmul_anchors
 from .emitters.memory_access import _cute_resolve_active_slice_block_id
+from .emitters.memory_access import _cute_tile_position_blocks
 from .handler_ops import promoted_stack_operands
 from .indexing import CuteShapeChainView
 from .indexing import is_cute_shape_chain_target
@@ -205,6 +207,9 @@ def _resolve_dim_block_id(
             continue
         bid = info.block_id
         if cg.active_device_loops.get(bid) or bid in grid_axes:
+            # Even a single iteration with extent == step has no lanes.
+            if _stepped_grid_block(bid, cg.device_function.resolved_block_size(bid)):
+                continue
             candidates.append(bid)
     if len(candidates) != 1:
         return None
@@ -2018,12 +2023,7 @@ def _subscript_slot_dims(
     own dims' block ids.
     """
     env = CompileEnvironment.current()
-    used_block_ids = {
-        block_id
-        for idx in subscript
-        if isinstance(idx, torch.SymInt)
-        if (block_id := env.get_block_id(idx)) is not None
-    }
+    used_block_ids = _cute_tile_position_blocks(env, subscript)
     sizes: list[int | torch.SymInt] = []
     block_ids: list[int | None] = []
     group = env.tensor_indexer_broadcast_group([*subscript])

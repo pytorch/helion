@@ -18,14 +18,12 @@ import math
 import operator
 import sys
 import traceback
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 import sympy
 import torch
 from torch._inductor.codegen.triton import texpr
-from torch._inductor.virtualized import V
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.utils._sympy.functions import FloorToInt
 from torch.utils._sympy.functions import TruncToInt
@@ -362,12 +360,10 @@ def _inductors_rounding(
     ``operand`` to a kernel's index type: a call of its helper where it has
     one, a libdevice call where it has none, and the operand alone where
     PyTorch's rounding function gives an integer operand back."""
-    # `texpr` and `V.set_kernel_handler` are Inductor's own and no public
-    # API: checked with PyTorch 2.13.0 (Triton 3.7.1), 2.14.1 (3.8.0) and
-    # 2.16 (3.9.0).  A PyTorch that moves or renames them breaks this helper.
+    # Outside a kernel, Inductor's default handler supplies the index
+    # type that its printer uses for both floor and truncation.
     symbol = sympy.Symbol("rounded_operand", integer=True if integer else None)
-    with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int64")):
-        return texpr(rounding(symbol)).replace("rounded_operand", operand)
+    return texpr(rounding(symbol)).replace("rounded_operand", operand)
 
 
 def _stops_at(error: Exception, call: str) -> bool:

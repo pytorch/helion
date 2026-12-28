@@ -35,6 +35,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.lowering import lowerings
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+from torch._prims_common import canonicalize_dim
 from torch._prims_common import elementwise_dtypes
 from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.experimental import proxy_tensor
@@ -76,6 +77,7 @@ from .ast_extension import checked_call_keyword
 from .ast_extension import create
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
+from .ast_read_writes import Liveness
 from .ast_read_writes import ReadWrites
 from .aten_lowering import resolve_reduction_sizes
 from .aten_lowering import restate_reduction_extents
@@ -157,10 +159,14 @@ from .variable_origin import TensorStrideOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
+    from collections.abc import Sized
     from types import BuiltinMethodType
+    from types import NotImplementedType
+    from typing_extensions import Self
 
     from torch._guards import Source
 
@@ -228,6 +234,95 @@ def _lerp_decomp(
         difference,
         torch.where(far, end, start),
     )
+
+
+# The node meta that marks the argreduce of a ``torch.max`` or ``torch.min``
+# over a dim (``_extremum_with_index``).
+EXTREMUM_WITH_INDEX_META = "extremum_with_index"
+
+
+def _extremum_with_index(
+    x: torch.Tensor, dim: int, keepdim: bool = False, *, largest: bool
+) -> tuple[torch.Tensor, torch.Tensor] | NotImplementedType:
+    """``torch.max(x, dim)`` (``largest``) or ``torch.min(x, dim)`` as eager
+    computes it: the index of the first extremum, or of the first NaN, and
+    the element at that index.  The index is the backend's argreduce, and a
+    backend whose argreduce can return another of equal extrema
+    (``Backend.argreduce_returns_first_extremum``: Pallas) refuses the pair
+    where device code keeps it (``_note_extrema_with_index``).
+
+    Inductor lowers the pair as one node with two outputs, which Helion's
+    reduction lowering does not take (the pair stopped with an internal
+    error): where its Triton branch applies (a CUDA tensor of a dtype other
+    than bool) an arg-reduction that carries the value, ``argmax_with_value``
+    (or ``argmax_value`` beside ``argmax`` when one output is used), and
+    elsewhere (a CPU tensor, bool) an ``amax`` beside an ``argmax``.  That
+    ``amax`` would not be the element at the index where a row's extremum is
+    a zero of both signs: eager returns the zero that comes first, IEEE's
+    maximum +0.0 and its minimum -0.0.  Here the value is a second reduction
+    of the row, in which every element but the one at the index is the
+    reduction's identity: it is that element in any order of combines, a
+    zero with its sign, a NaN as a NaN (whose payload the backend's maximum
+    need not keep).
+    """
+    dim = canonicalize_dim(x.ndim, dim)
+    if x.ndim == 0 or (isinstance(x.size(dim), int) and x.size(dim) == 1):
+        # Inductor lowers a reduction of one element element-wise, value and
+        # index both, as Helion has always compiled it.
+        return NotImplemented
+    argreduce = torch.ops.aten.argmax if largest else torch.ops.aten.argmin
+    # The index of a bool row is that of its int32 image, as Inductor's
+    # argreduce lowering takes it: a backend would otherwise accumulate and
+    # compare the argreduce in a one-bit type (Triton's rolled reduction
+    # carries an int1 accumulator that its loop reassigns an int64).
+    operand = x
+    if x.dtype == torch.bool:
+        operand = x.to(torch.int32)
+    indices = argreduce.default(operand, dim, True)
+    # The argreduce's node carries the pair for ``_note_extrema_with_index``:
+    # its ``original_aten`` names the outermost decomposed operation, which
+    # can be another one whose decomposition calls this one.
+    mode = proxy_tensor.get_proxy_mode()
+    assert mode is not None
+    proxy = proxy_tensor.get_proxy_slot(indices, mode.tracer).proxy
+    proxy.node.meta[EXTREMUM_WITH_INDEX_META] = True
+    shape = [1] * x.ndim
+    shape[dim] = x.size(dim)
+    positions = torch.arange(x.size(dim), device=x.device)
+    if x.dtype.is_floating_point:
+        identity: float | int | bool = -math.inf if largest else math.inf
+    elif x.dtype == torch.bool:
+        identity = not largest
+    else:
+        info = torch.iinfo(x.dtype)
+        identity = info.min if largest else info.max
+    picked = torch.where(positions.view(shape) == indices, x, identity)
+    extremum = torch.ops.aten.amax if largest else torch.ops.aten.amin
+    values = extremum.default(picked, [dim], keepdim)
+    return values, indices if keepdim else indices.squeeze(dim)
+
+
+def _note_extrema_with_index(graph: torch.fx.Graph) -> None:
+    """The ``torch.max`` and ``torch.min`` over a dim of more than one element
+    that ``graph`` keeps once its dead code is removed: the argreduces of
+    their decomposition, which ``_extremum_with_index`` marks
+    (``EXTREMUM_WITH_INDEX_META``).  A backend whose argreduce can return
+    another of equal extrema (``Backend.argreduce_returns_first_extremum``)
+    refuses them, and any other records them (``has_extremum_with_index``).
+    A call whose result is unused, which compiled before the decomposition,
+    is neither."""
+    for node in graph.nodes:
+        if not node.meta.get(EXTREMUM_WITH_INDEX_META):
+            continue
+        env = CompileEnvironment.current()
+        if not env.backend.argreduce_returns_first_extremum:
+            with node.meta["location"]:
+                raise env.backend.unsupported(
+                    "torch.max/torch.min over a dim of more than one element, "
+                    "since its argmax/argmin can return the last of equal "
+                    "extrema where eager returns the first"
+                )
+        env.has_extremum_with_index = True
 
 
 def _computed_as_eager(
@@ -449,6 +544,13 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
     # can decompose a small-k topk into argmax rounds and an aten.cat, which
     # would bypass that lowering.
     decomp_table.pop(torch.ops.aten.topk.default, None)
+    # ``torch.max(x, dim)`` and ``torch.min(x, dim)`` as eager computes them.
+    decomp_table[torch.ops.aten.max.dim] = functools.partial(
+        _extremum_with_index, largest=True
+    )
+    decomp_table[torch.ops.aten.min.dim] = functools.partial(
+        _extremum_with_index, largest=False
+    )
     # ``torch.lerp`` as eager computes it.
     for overload in (torch.ops.aten.lerp.Scalar, torch.ops.aten.lerp.Tensor):
         decomp_table[overload] = _computed_as_eager(_lerp_decomp)
@@ -743,9 +845,12 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                 self, state, device_loop
             )
             initials = self._carried_initials(state)
-            with state.codegen.add_device_loop(
-                device_loop,
-                needs_barrier_before=self.needs_barrier_before,
+            with (
+                state.codegen.carrying(initials.values()),
+                state.codegen.add_device_loop(
+                    device_loop,
+                    needs_barrier_before=self.needs_barrier_before,
+                ),
             ):
                 outputs = [
                     *codegen_call_with_graph(
@@ -757,6 +862,7 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
                 CompileEnvironment.current().backend.finish_device_loop_body(
                     state, device_loop, outputs, initials
                 )
+                _results_apart(state, outputs, _output_nodes(self.graph), initials)
                 # The phi after the loop merges each carried output with its
                 # initial value; the lane loop nest check reads the body's
                 # carries through them (``check_lane_loop_nest``).
@@ -771,11 +877,113 @@ class ForLoopGraphInfo(NodeArgsGraphInfo):
             state.codegen._cute_active_graph_info = previous_active_graph_info
 
 
+# The targets that call child graphs: ``_control_flow_graph_entries`` gives
+# entries to these alone, and ``control_flow_calls`` finds their nodes.
+_CONTROL_FLOW_TARGETS = (
+    _tracing_ops._for_loop,
+    _tracing_ops._for_loop_step,
+    _tracing_ops._if,
+    _tracing_ops._while_loop,
+)
+
+
+def statements_that_rebind(
+    start: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+) -> Iterator[torch.fx.Node]:
+    """The loops and branches whose merge makes one variable of ``start``'s and
+    of a value that they compute: behind them it holds that value."""
+    for user in start.users:
+        if user.target is _tracing_ops._if:
+            # The value of a variable that one branch assigns, for the other.
+            graph_id = user.args[1]
+            assert isinstance(graph_id, int)
+            info = get_graph(graph_id)
+            assert isinstance(info, IfGraphInfo)
+            results = range(2 * len(info.branches_outputs or ()))
+            if any(info.result_source(user, index) is start for index in results):
+                yield user
+        elif user.target is _tracing_ops._phi and user.args[0] is start:
+            result = user.args[1]
+            if isinstance(result, torch.fx.Node) and result.target is operator.getitem:
+                statement = result.args[0]
+                assert isinstance(statement, torch.fx.Node)
+                if statement.target is not _tracing_ops._if:
+                    yield statement
+
+
+def _results_apart(
+    state: CodegenState,
+    results: list[object],
+    nodes: Sequence[object],
+    merged_with: Mapping[int, str],
+) -> None:
+    """Give each of the ``results`` of a loop's body or a branch's arm a variable
+    of its own, where the merge behind the statement joins two that share one with
+    different variables: ``merged_with``, by their place in ``results``.
+
+    ``v, w = t, t.clone()`` is one variable, and would become one with both that
+    the other arm assigns.  Call inside the body's ``set_statements``:
+
+        if flag > 0:              if flag > 0:
+            t = x + 1                 t = x + 1
+                                      t_copy = t
+        else:                     else:
+            t = x + 2                 t = x + 2
+            t = x + 3                 t_copy = x + 3
+
+    In a kernel that updates a tensor in place only a ``clone`` gets a variable of
+    its own, by the ``nodes`` that give the results, and only if no other result
+    with its variable is a view of it, also through a merge: ``v += 1`` behind the
+    statement may have to change ``t.detach()`` as well."""
+    compiler_state = HostFunction.current().compiler_state
+
+    def is_seen_by(clone: int, index: int) -> bool:
+        node, other = nodes[clone], nodes[index]
+        assert isinstance(node, torch.fx.Node)
+        value = other.meta["val"] if isinstance(other, torch.fx.Node) else None
+        variables = {
+            result.id if isinstance(result := results[at], ast.Name) else at
+            for at in (clone, index)
+        }
+        return (
+            len(variables) == 1
+            and isinstance(value, torch.Tensor)
+            and node.meta["val"].untyped_storage() in compiler_state.ssa_storages(value)
+        )
+
+    apart = {
+        index
+        for index in merged_with
+        if not compiler_state.updates_in_place
+        or compiler_state.is_kernels_clone(nodes[index])
+        and not any(is_seen_by(index, other) for other in merged_with if other != index)
+    }
+    joined: dict[str, str] = {}
+    for index, other in sorted(merged_with.items(), key=lambda item: item[0] in apart):
+        result = results[index]
+        if (
+            isinstance(result, ast.Name)
+            and joined.setdefault(result.id, other) != other
+            and index in apart
+        ):
+            copy_name = state.device_function.new_var(f"{result.id}_copy")
+            state.codegen.add_statement(
+                statement_from_string(f"{copy_name} = {result.id}")
+            )
+            results[index] = expr_from_string(copy_name)
+
+
+def _output_nodes(graph: torch.fx.Graph) -> Sequence[object]:
+    (outputs,) = graph.output_node().args
+    assert isinstance(outputs, (list, tuple))
+    return outputs
+
+
 def _control_flow_graph_entries(
     node: torch.fx.Node,
 ) -> tuple[tuple[int, int | None], ...]:
     """Child IDs and direct capture slots, excluding mutable while state."""
-    if node.op != "call_function":
+    if node.op != "call_function" or node.target not in _CONTROL_FLOW_TARGETS:
         return ()
     if _tracing_ops.is_for_loop_target(node.target):
         if len(node.args) >= 4 and isinstance(node.args[0], int):
@@ -801,6 +1009,28 @@ def _control_flow_graph_entries(
 
 def control_flow_child_graph_ids(node: torch.fx.Node) -> tuple[int, ...]:
     return tuple(graph_id for graph_id, _slot in _control_flow_graph_entries(node))
+
+
+def find_calls(
+    graph: torch.fx.Graph, targets: Iterable[Callable[..., object]]
+) -> list[torch.fx.Node]:
+    """The calls of ``graph`` to any of ``targets``, in graph order.
+
+    They come from FX's index of a graph's nodes by target, which every
+    insertion, removal and change of target keeps current, so a query costs
+    the calls it finds, not a walk of the whole graph: per-load proofs of a
+    large kernel ask for them once per load."""
+    return sorted(
+        node
+        for target in targets
+        for node in graph.find_nodes(op="call_function", target=target, sort=False)
+    )
+
+
+def control_flow_calls(graph: torch.fx.Graph) -> list[torch.fx.Node]:
+    """The nodes of ``graph`` that can call child graphs, in graph order
+    (``find_calls``)."""
+    return find_calls(graph, _CONTROL_FLOW_TARGETS)
 
 
 def codegen_node_order(
@@ -975,7 +1205,7 @@ def control_flow_parent_entries(
     return {
         child_id: (node, slot)
         for info in graphs
-        for node in info.graph.nodes
+        for node in control_flow_calls(info.graph)
         for child_id, slot in _control_flow_graph_entries(node)
         if slot is not None
     }
@@ -990,6 +1220,26 @@ def control_flow_parent_ids(graphs: Sequence[GraphInfo]) -> dict[int, int]:
                 # reachable from the root, not a later bookkeeping copy.
                 result.setdefault(child_id, info.graph_id)
     return result
+
+
+def reachable_graphs(graphs: Sequence[GraphInfo]) -> list[GraphInfo]:
+    """The graphs of ``graphs`` that a root runs.  Rolling leaves others behind:
+    the loops that the reduction analysis tried."""
+    by_id = {info.graph_id: info for info in graphs}
+    pending: list[GraphInfo] = [
+        info for info in graphs if isinstance(info, RootGraphInfo)
+    ]
+    result: dict[int, GraphInfo] = {}
+    while pending:
+        info = pending.pop()
+        if info.graph_id in result:
+            continue
+        result[info.graph_id] = info
+        for node in control_flow_calls(info.graph):
+            pending.extend(
+                by_id[graph_id] for graph_id in control_flow_child_graph_ids(node)
+            )
+    return list(result.values())
 
 
 def device_loop_bounds(
@@ -1129,6 +1379,20 @@ class IfGraphInfo(NodeArgsGraphInfo):
         )
         value = inputs[slot]
         return value if isinstance(value, torch.fx.Node) else None
+
+    def result_nodes(
+        self, if_node: torch.fx.Node, get_graph: Callable[[int], GraphInfo]
+    ) -> list[object]:
+        """The node that computes each result of ``if_node``, the ``_if`` this
+        graph is the if branch of (``result_source``)."""
+        nodes: list[object] = []
+        for index in range(2 * len(self.branches_outputs or ())):
+            source = self.result_source(if_node, index)
+            if isinstance(source, tuple):
+                graph_id, output = source
+                source = _output_nodes(get_graph(graph_id).graph)[output]
+            nodes.append(source)
+        return nodes
 
     def copy_outer_outputs(
         self, state: CodegenState, outputs: list[object], branch: int
@@ -1322,23 +1586,35 @@ class IfGraphInfo(NodeArgsGraphInfo):
                     state, else_outputs, 1, else_graph.graph
                 )
 
-        if len(body_stmts) == 0:
-            body_stmts.append(ast.Pass())
-        if len(orelse_stmts) == 0:
-            orelse_stmts.append(ast.Pass())
-
         graph_info = state.get_graph(state.proxy_arg(1))
         assert isinstance(graph_info, IfGraphInfo)
 
         if_return_names, else_return_names = graph_info.get_branches_return_names(
             state, if_outputs, else_outputs
         )
+        if_results: list[object] = [expr_from_string(n) for n in if_return_names]
+        else_results: list[object] = [expr_from_string(n) for n in else_return_names]
+        assert state.fx_node is not None
+        nodes = graph_info.result_nodes(state.fx_node, state.get_graph)
+        with state.codegen.set_statements(body_stmts):
+            _results_apart(
+                state,
+                if_results,
+                nodes[: len(if_results)],
+                dict(enumerate(else_return_names)),
+            )
+        with state.codegen.set_statements(orelse_stmts):
+            joined = [cast("ast.Name", result).id for result in if_results]
+            _results_apart(
+                state, else_results, nodes[len(if_results) :], dict(enumerate(joined))
+            )
 
-        return cast(
-            "list[object]",
-            [expr_from_string(n) for n in if_return_names]
-            + [expr_from_string(n) for n in else_return_names],
-        )
+        if len(body_stmts) == 0:
+            body_stmts.append(ast.Pass())
+        if len(orelse_stmts) == 0:
+            orelse_stmts.append(ast.Pass())
+
+        return if_results + else_results
 
 
 @dataclasses.dataclass
@@ -1429,9 +1705,11 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
         )
 
         body_statements: list[ast.AST] = []
+        initials = self._carried_initials(state)
         with (
             state.codegen.divergent_control_flow(),
             state.codegen.set_statements(body_statements),
+            state.codegen.carrying(initials.values()),
         ):
             # The body reads copies of its inputs, as a for loop's body does:
             # the merges after the loop give an input's name to its updated
@@ -1439,8 +1717,9 @@ class WhileLoopGraphInfo(NodeArgsGraphInfo):
             # input.
             outputs = [*codegen_call_with_graph(state.codegen, self.graph, args)]
             CompileEnvironment.current().backend.finish_while_loop_body(
-                state, outputs, self._carried_initials(state)
+                state, outputs, initials
             )
+            _results_apart(state, outputs, _output_nodes(self.graph), initials)
             loop_condition_update: list[ast.AST] = []
             cond_expr_loop = emit_condition(loop_condition_update)
         body_statements.extend(loop_condition_update)
@@ -1533,6 +1812,11 @@ class DeviceIR:
     def __init__(self) -> None:
         super().__init__()
         self.graphs: list[GraphInfo] = []
+        # (traced extent, mask extent). None marks an axis ahead of
+        # the declared view, which must be singleton in this config.
+        self._coordinate_mask_extents: list[
+            tuple[int | torch.SymInt | None, int | torch.SymInt]
+        ] = []
         self.root_ids: list[int] = []
         self.rolled_reductions: list[RolledReductionInfo] = []
         self.phases: list[KernelPhase] = []
@@ -1547,6 +1831,9 @@ class DeviceIR:
         # A CuTe codegen view can restrict reduction strategies to one launch.
         # Axis identities and configuration slots remain owned by the full IR.
         self.codegen_active_block_ids: frozenset[int] | None = None
+        # Such a view can start from graphs whose reductions are already rolled;
+        # these are the same graphs before that (``source_graphs``).
+        self.unrolled_graphs: list[GraphInfo] | None = None
         # Reduction dims a backend rewrite removed reductions over (CuTe folds
         # the sum of a one-hot row); the unused ones retire with merged dims.
         self.retirable_reduction_block_ids: set[int] = set()
@@ -1558,6 +1845,11 @@ class DeviceIR:
         # Root ``for`` statements in source order (captured in ``lower_to_device_ir``).
         self.root_nodes: list[ast.For] = []
         self._has_atomic_ops: bool | None = None
+
+    @property
+    def source_graphs(self) -> list[GraphInfo]:
+        """The graphs with every reduction over its whole axis, as traced."""
+        return self.graphs if self.unrolled_graphs is None else self.unrolled_graphs
 
     def has_atomic_ops(self) -> bool:
         """True when any FX graph contains an ``hl.atomic_*`` call.
@@ -1616,6 +1908,60 @@ class DeviceIR:
             parts.append("\n".join(lines))
         return "\n\n".join(parts)
 
+    def _record_coordinate_masks(self, graph: torch.fx.Graph) -> None:
+        # Even a load whose value is dead can supply an extent to a
+        # shape-only consumer. Preserve that extent's config constraint,
+        # without keeping the FX node or the load alive.
+        from ..language.memory_ops import is_tile_index_load
+        from ..language.memory_ops import load
+
+        for node in graph.find_nodes(op="call_function", target=load):
+            if len(node.args) < 3 or not is_tile_index_load(node):
+                continue
+            index, predicate = node.args[1:3]
+            if not isinstance(predicate, torch.fx.Node) or not isinstance(
+                index, (list, tuple)
+            ):
+                continue
+            mask = predicate.meta.get("val")
+            result = node.meta.get("val")
+            if not isinstance(mask, torch.Tensor) or not isinstance(
+                result, torch.Tensor
+            ):
+                continue
+            for leading in range(mask.ndim - len(index)):
+                self._coordinate_mask_extents.append((None, mask.shape[leading]))
+            for axis, key in enumerate(index):
+                if not isinstance(key, slice):
+                    continue
+                aligned = 0 if mask.ndim == 1 else axis + mask.ndim - len(index)
+                if 0 <= aligned < mask.ndim:
+                    self._coordinate_mask_extents.append(
+                        (result.shape[axis], mask.shape[aligned])
+                    )
+
+    def _check_coordinate_masks(self, config: Config) -> None:
+        from .compile_environment import _to_sympy
+        from .device_function import substitute_configured_block_sizes
+
+        def one(size: int | torch.SymInt) -> bool:
+            if isinstance(size, int):
+                return size == 1
+            return substitute_configured_block_sizes(_to_sympy(size), config) == 1
+
+        for extent, masked in self._coordinate_mask_extents:
+            if extent is None:
+                if not one(masked):
+                    raise exc.InvalidConfig(
+                        "A tile.index mask extends beyond the view. Add None axes "
+                        "to the load index for independent mask dimensions."
+                    )
+            elif one(extent) and not one(masked):
+                raise exc.InvalidConfig(
+                    "The tile.index mask would expand a singleton coordinate "
+                    "beyond the traced load shape"
+                )
+
     def add_graph(
         self,
         graph: torch.fx.Graph,
@@ -1633,7 +1979,13 @@ class DeviceIR:
             ):
                 raise exc.NotAllowedInHelperFunction
         resolve_scalar_index_aliases(graph)
+        if (
+            CompileEnvironment.has_current()
+            and CompileEnvironment.current().codegen_name == "triton"
+        ):
+            self._record_coordinate_masks(graph)
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
+        _note_extrema_with_index(graph)
         graph_id = len(self.graphs)
         self.graphs.append(graph_info_cls(graph_id=graph_id, graph=graph, **kwargs))
         return graph_id
@@ -2460,13 +2812,21 @@ class DeviceIR:
         resulting graphs. The original graphs are never modified.
         """
 
+        if self._coordinate_mask_extents:
+            self._check_coordinate_masks(config)
         temp = copy.copy(self)
-        temp.graphs = [g.copy() for g in self.graphs]
+        # Rolling registers new graphs on the copy. Their masks were
+        # already checked above and must not accumulate on the bound IR.
+        temp._coordinate_mask_extents = []
+        graphs = self.graphs if roll_reductions else self.source_graphs
+        temp.graphs = [g.copy() for g in graphs]
         temp._rebind_control_flow_captures()
         if self.host_function is not None:
             from .selected_tunable_types import specialize_selected_tunable_types
 
-            specialize_selected_tunable_types(self.host_function, temp.graphs, config)
+            specialize_selected_tunable_types(
+                self.host_function, graphs, temp.graphs, config
+            )
         if roll_reductions:
             temp._apply_rolling(config)
         temp._apply_epilogue_subtiling(config)
@@ -2845,6 +3205,86 @@ class _MappingOrigin:
 _StaticOrigin: TypeAlias = Origin | _SequenceOrigin | _MappingOrigin | None
 
 
+class _GeneratorIdentity:
+    """Which generator a ``_GeneratorTuple`` is.  pytree keeps it
+    as the context of the node, so that the copies of a generator that a
+    branch or a loop on the device lifts are the same generator.  Any two
+    compare equal: pytree compares the contexts of two trees to match their
+    structure, and generators at the same places match."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _GeneratorIdentity)
+
+    def __hash__(self) -> int:
+        return hash(_GeneratorIdentity)
+
+
+# A tuple subclass keeps an attribute of its own only in a ``__dict__``:
+# nonempty ``__slots__`` are not supported for it.
+class _GeneratorTuple(tuple):  # noqa: SLOT001
+    """The value of a generator expression in device code: the tuple of its
+    elements, which the walk computes where the expression stands
+    (KNOWN_GAPS.md, generator-expression-evaluated-where-it-is-written).
+
+    A generator object is true with elements or without, and so is this
+    tuple, wherever its truth is taken: a test, ``not``, ``bool()``,
+    ``and`` / ``or``, ``any()``, or a helper that the kernel calls.  It is
+    itself and no other value for ``is`` (``WalkDeviceAST.visit_Compare``),
+    also where pytree copies it.  It is a tuple for every other use, ``==``
+    included, as type propagation types it, by its elements
+    (KNOWN_GAPS.md, comprehension-value-held-as-a-tuple), and
+    ``tuple(g)`` is a plain tuple of its elements, with their truth."""
+
+    _identity: _GeneratorIdentity
+
+    def __new__(
+        cls, values: Iterable[object], identity: _GeneratorIdentity | None = None
+    ) -> Self:
+        result = super().__new__(cls, values)
+        result._identity = _GeneratorIdentity() if identity is None else identity
+        return result
+
+    def __bool__(self) -> bool:
+        return True
+
+    def same_generator(self, other: object) -> bool:
+        return isinstance(other, _GeneratorTuple) and other._identity is self._identity
+
+
+def _flatten_generator_tuple(
+    value: _GeneratorTuple,
+) -> tuple[list[object], _GeneratorIdentity]:
+    return list(value), value._identity
+
+
+def _flatten_generator_tuple_with_keys(
+    value: _GeneratorTuple,
+) -> tuple[list[tuple[pytree.KeyEntry, object]], _GeneratorIdentity]:
+    entries = [(pytree.SequenceKey(index), item) for index, item in enumerate(value)]
+    # pyrefly: ignore [bad-return]
+    return entries, value._identity
+
+
+def _unflatten_generator_tuple(
+    values: Iterable[object], identity: _GeneratorIdentity
+) -> object:
+    return _GeneratorTuple(values, identity)
+
+
+# Flattened as a tuple is (the lifted inputs of a branch or a loop, the
+# arguments of a traced call, a helper's walk with key paths), and rebuilt as
+# the same generator's value.
+pytree.register_pytree_node(
+    _GeneratorTuple,
+    _flatten_generator_tuple,
+    _unflatten_generator_tuple,
+    serialized_type_name="helion._compiler.device_ir._GeneratorTuple",
+    flatten_with_keys_fn=_flatten_generator_tuple_with_keys,
+)
+
+
 def _item_origin(origin: _StaticOrigin, index: int | str) -> _StaticOrigin:
     if isinstance(origin, _SequenceOrigin):
         assert isinstance(index, int)
@@ -2856,6 +3296,25 @@ def _item_origin(origin: _StaticOrigin, index: int | str) -> _StaticOrigin:
             raise _item_added_in_place("dict")
         return origin.items[index]
     return GetItemOrigin(origin, index) if origin is not None else None
+
+
+def _not_typed(what: str) -> exc.TypeInferenceError:
+    """The error for device code that type propagation never reached, where
+    the code needs what it would have given: a host name's value, the target
+    of a store, a tensor subscript that it completes.  A type can stand for
+    several values: an item that the index of a static loop selects is typed
+    as the first item.  Type propagation follows the type where the code
+    depends on it (the branch of an ``if`` whose test the type decides, the
+    key and the value of a dict comprehension, typed once per element of the
+    type), and the unrolled loop follows each value, so it can reach code
+    that has no types.  Code there that computes with the loop's own values
+    (``acc + 1``) needs none."""
+    return exc.TypeInferenceError(
+        f"{what} is not supported here: type propagation did not reach this "
+        "code, which the unrolled device code reaches with other values (an "
+        "item that the index of a static loop selects is typed as the first "
+        "item)"
+    )
 
 
 def _item_added_in_place(kind: str) -> exc.StatementNotSupported:
@@ -2917,6 +3376,10 @@ class WalkDeviceAST(NodeVisitor):
         self.expression_origins: dict[ast.AST, _StaticOrigin] = {}
         # The expression ``_visit_truth`` is visiting, for ``visit_BoolOp``.
         self._truth_only: ast.AST | None = None
+        # Values that are read later and not by a name in ``scope``, each time those
+        # of a sequence from a place on: the names of the caller of a function that
+        # the kernel defines, and the items that an unrolled loop has not reached.
+        self._held: list[tuple[Sequence[object], int]] = []
 
     def _value_origin(self, node: ast.AST) -> _StaticOrigin:
         if isinstance(node, ast.Name) and node.id in self.scope_origins:
@@ -2989,6 +3452,8 @@ class WalkDeviceAST(NodeVisitor):
             # loop: the iterations of a grid loop run side by side.
             assert isinstance(target.value, ExtendedAST)
             container_type = target.value._type_info
+            if container_type is None:
+                raise _not_typed(f"Storing to {ast.unparse(target)!r}")
             if (
                 isinstance(container_type, TensorType)
                 and not container_type.origin.is_host()
@@ -3029,6 +3494,54 @@ class WalkDeviceAST(NodeVisitor):
     def _static_scope(self) -> dict[str, object]:
         return {k: v for k, v in self.scope.items() if not self.should_become_arg(v)}
 
+    def _start_apart(self, merged: Iterable[str], read: Collection[str]) -> None:
+        """Give each of the ``merged`` names, whose value a loop or a branch is
+        about to merge with the one that it computes, a value of its own where
+        the same one is held by a name of ``read``, itself or in a tuple or a
+        list, or outside the scope (``_held``).
+
+        ``b = a.float()`` of an fp32 ``a`` is ``a``.  As ``a.clone()`` it is a
+        node of its own, for which the code generator decides whether it needs
+        a variable (``GraphInterpreter._shares_a_rebound_variable``)."""
+        state = HostFunction.current().compiler_state
+        for name in merged:
+            value = self.scope.get(name)
+            if (
+                isinstance(value, (torch.Tensor, torch.SymFloat))
+                and not isinstance(value, Tile)
+                and self.should_become_arg(value)
+            ):
+                others = [
+                    held
+                    for key, held in self.scope.items()
+                    if key != name and key in read
+                ]
+                later = [values[start:] for values, start in self._held]
+                leaves = pytree.tree_leaves([others, later])
+                if not any(value is leaf for leaf in leaves):
+                    continue
+                if isinstance(value, torch.SymFloat):
+                    self.scope[name] = _new_var(value)
+                    continue
+                self.scope[name] = copy = value.clone()
+                # In the kernel's Python it is still ``value``: ``b is a``.
+                state.record_ssa_copy(copy, (value,))
+                state.named_copies[copy.untyped_storage()] = copy
+                state.tracer_copies.add(copy.untyped_storage())
+
+    @contextlib.contextmanager
+    def _holding(self, values: Sequence[object], start: int = 0) -> Iterator[None]:
+        """Walk the block with ``values[start:]`` read behind it (``_held``)."""
+        self._held.append((values, start))
+        try:
+            yield
+        finally:
+            self._held.pop()
+
+    @staticmethod
+    def _live_behind(statement: ast.For | ast.If | ast.While) -> set[str]:
+        return HostFunction.current().live_behind.get(statement, set())
+
     def _lift_inputs(self, names: Iterable[str]) -> LiftGraphArgs:
         return LiftGraphArgs(
             {
@@ -3060,7 +3573,9 @@ class WalkDeviceAST(NodeVisitor):
         # which the loop's outputs are then tracked onto.
         claimed = [*self.scope.values()]
         for k, v in outputs.items():
-            if isinstance(v, torch.Tensor) and not isinstance(v, Tile):
+            if isinstance(v, (torch.Tensor, torch.SymFloat)) and not isinstance(
+                v, Tile
+            ):
                 if any(v is w for w in claimed):
                     outputs[k] = _new_var(v)
                 claimed.append(v)
@@ -3190,6 +3705,12 @@ class WalkDeviceAST(NodeVisitor):
         for op, rhs_node in zip(node.ops, node.comparators, strict=True):
             rhs = visit_operand(rhs_node)
             if isinstance(op, (ast.Is, ast.IsNot)) and (
+                type(lhs) is _GeneratorTuple or type(rhs) is _GeneratorTuple
+            ):
+                # A generator is itself and no other value.
+                same = type(lhs) is _GeneratorTuple and lhs.same_generator(rhs)
+                result = same if isinstance(op, ast.Is) else not same
+            elif isinstance(op, (ast.Is, ast.IsNot)) and (
                 type(lhs) in (tuple, list, dict) or type(rhs) in (tuple, list, dict)
             ):
                 left_origin = self._value_origin(lhs_node)
@@ -3469,32 +3990,50 @@ class WalkDeviceAST(NodeVisitor):
         target: ast.AST,
         element_processor: Callable[[], object | None],
         preserve_scope: bool = False,
+        typed_without_steps: bool = False,
     ) -> list[object]:
-        """Common logic for unrolling sequences in both loops and comprehensions."""
+        """Common logic for unrolling sequences in both loops and comprehensions.
+
+        ``typed_without_steps``: whether type propagation leaves the body
+        untyped when the sequence's type has no element (a ``for`` loop, a
+        list comprehension; it refuses a generator expression over such a
+        sequence)."""
         # Get the sequence of values to iterate over
         sequence_value = self.visit(sequence_iter)
         assert isinstance(sequence_value, (tuple, list)), (
             f"Expected tuple or list, got {type(sequence_value)}"
         )
+        if typed_without_steps and sequence_value:
+            assert isinstance(sequence_iter, ExtendedAST)
+            typed = sequence_iter._type_info
+            if typed is not None and typed.iterates_nothing():
+                # Type propagation took this loop as one without steps and
+                # left its body untyped.  A type can stand for several
+                # values: an item that a static loop's index selects is
+                # typed as the first item, which may be empty where the
+                # others are not.
+                raise exc.TypeInferenceError(
+                    f"Iteration over {typed!s} is not supported: it has no "
+                    "elements where the kernel is typed, and "
+                    f"{len(sequence_value)} where the loop is unrolled"
+                )
 
         results = []
         for index, element_value in enumerate(sequence_value):
             element_origin = self._index_origin(sequence_iter, index)
-            if preserve_scope:
-                # For loops: don't create new scope, allow state to persist
-                self._assign(target, element_value, element_origin)
-                result = element_processor()
-                if result is not None:
-                    results.append(result)
-            else:
-                # For comprehensions: create isolated scope for each iteration
+            with self._holding(sequence_value, index + 1):
+                if preserve_scope:
+                    # For loops: don't create new scope, allow state to persist
+                    self._assign(target, element_value, element_origin)
+                    element_processor()
+                    continue
+                # For comprehensions: create isolated scope for each iteration.
+                # Every element is collected, ``None`` too.
                 old_scope = self.scope.copy()
                 old_origins = self.scope_origins.copy()
                 try:
                     self._assign(target, element_value, element_origin)
-                    result = element_processor()
-                    if result is not None:
-                        results.append(result)
+                    results.append(element_processor())
                 finally:
                     self.scope = old_scope
                     self.scope_origins = old_origins
@@ -3512,7 +4051,11 @@ class WalkDeviceAST(NodeVisitor):
             return None  # No result to collect for loops
 
         self._handle_sequence_unrolling(
-            node.iter, node.target, execute_body, preserve_scope=True
+            node.iter,
+            node.target,
+            execute_body,
+            preserve_scope=True,
+            typed_without_steps=True,
         )
 
     def visit_For(self, node: ast.For) -> None:
@@ -3547,7 +4090,9 @@ class WalkDeviceAST(NodeVisitor):
             self._body(node.body)
         elif node._loop_type == LoopType.DEVICE:
             rw: ReadWrites = ReadWrites.from_ast(node)
-            inputs = self._lift_inputs(self._rw_names(rw))
+            names = self._rw_names(rw)
+            self._start_apart(self._rebound(rw), {*names, *self._live_behind(node)})
+            inputs = self._lift_inputs(names)
             supports_step = False
             if isinstance(inner_type, SequenceType):
                 supports_step = all(
@@ -3678,6 +4223,11 @@ class WalkDeviceAST(NodeVisitor):
             dict.fromkeys((*self._rw_names(test_rw), *self._rw_names(body_rw)))
         )
 
+        rebound = self._rebound(body_rw)
+        read = {*names, *self._live_behind(node)}
+        # The trace of the body copies floats, but not tensors (see below).
+        floats = [n for n in rebound if isinstance(self.scope.get(n), torch.SymFloat)]
+        self._start_apart(floats, read)
         inputs = self._lift_inputs(names)
 
         def build_condition(
@@ -3708,9 +4258,7 @@ class WalkDeviceAST(NodeVisitor):
                     and self.should_become_arg(value)
                 ):
                     subgraph_walker.scope[name] = _new_var(value)
-            loop_outputs = self._collect_outputs(
-                subgraph_walker.scope, self._rebound(body_rw)
-            )
+            loop_outputs = self._collect_outputs(subgraph_walker.scope, rebound)
             return loop_outputs.get_graph_args(), loop_outputs
 
         body_graph_id, outputs = self._trace_graph(
@@ -3720,6 +4268,33 @@ class WalkDeviceAST(NodeVisitor):
             cond_graph_id=cond_graph_id,
             copy_tensor_args=False,
         )
+        # The condition and the body are traced with the tensors from ahead of the
+        # loop: they may ask ``b is a`` or update ``b`` in place, which ``a`` sees.
+        # So the loop gets its copies behind the trace.  The graphs do not tell
+        # which name of a tensor a statement read, so a name that the loop reads
+        # gets one only if it reads the tensor by no other name (KNOWN_GAPS.md,
+        # second-holder-reads-the-rebound-value).
+        used = Liveness().ahead(node.body, {*outputs.values}) | test_rw.reads.keys()
+
+        def readers(value: object) -> list[str]:
+            return [
+                name
+                for name, held in inputs.values.items()
+                if name in used and any(value is v for v in pytree.tree_leaves(held))
+            ]
+
+        merged = [
+            name
+            for name in outputs.values
+            if name not in used or readers(self.scope.get(name)) == [name]
+        ]
+        self._start_apart(merged, read)
+        # What the graphs read of a tensor is what its reader holds now.
+        for index in inputs.graph_indices:
+            value = inputs.flat_values[index]
+            for name in readers(value):
+                if inputs.values[name] is value:
+                    inputs.flat_values[index] = self.scope[name]
 
         args = (
             cond_graph_id,
@@ -3730,6 +4305,9 @@ class WalkDeviceAST(NodeVisitor):
         mode = proxy_tensor.get_proxy_mode()
         assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
         tracer = mode.tracer
+        for graph_id in (cond_graph_id, body_graph_id):
+            graph = cast("NodeArgsGraphInfo", self.device_ir.graphs[graph_id])
+            graph.node_args = inputs.get_node_args(tracer)
         proxy_out = tracer.create_proxy(
             "call_function",
             _tracing_ops._while_loop,
@@ -3761,7 +4339,7 @@ class WalkDeviceAST(NodeVisitor):
             ):
                 # ``if not t:`` is ``if t:`` with the branches swapped, so a
                 # tensor predicate stays one (predicate_is_tensor).
-                self._create_if_subgraph(operand, node.orelse, node.body)
+                self._create_if_subgraph(node, operand, node.orelse, node.body)
                 return
             test_proxy = self._trace_not(operand)
         else:
@@ -3772,7 +4350,7 @@ class WalkDeviceAST(NodeVisitor):
             if body:
                 self._body(body)
             return
-        self._create_if_subgraph(test_proxy, node.body, node.orelse)
+        self._create_if_subgraph(node, test_proxy, node.body, node.orelse)
 
     def visit_IfExp(self, node: ast.IfExp) -> object:
         length = self._host_collection_length(node.test)
@@ -3783,6 +4361,7 @@ class WalkDeviceAST(NodeVisitor):
 
     def _create_if_subgraph(
         self,
+        node: ast.If,
         test_proxy: object,
         body: list[ast.stmt],
         orelse: list[ast.stmt],
@@ -3840,27 +4419,23 @@ class WalkDeviceAST(NodeVisitor):
             else_branch=else_graph_idx,
         )
         if_graph = cast("IfGraphInfo", self.device_ir.graphs[if_graph_idx])
+        # The arm that does not assign a name merges the name's argument.  A name
+        # that both arms assign takes nothing from ahead of the branch.
+        both_arms = if_outputs.values.keys() & else_outputs.values.keys()
+        one_arm = [
+            name
+            for name in (*if_outputs.values, *else_outputs.values)
+            if name not in both_arms
+        ]
+        read = {*one_arm} | (self._live_behind(node) - both_arms)
+        self._start_apart(one_arm, read)
+        if_branch_inputs = self._lift_inputs(self._rw_names(if_branch_rw))
+        else_branch_inputs = self._lift_inputs(self._rw_names(else_branch_rw))
 
-        def get_arg_values_and_names(
-            inputs: LiftGraphArgs,
-        ) -> tuple[list[object], list[str]]:
-            input_tensor_arg_values = inputs.get_graph_args()
-
-            def is_tensor_arg_value(v: object) -> bool:
-                return any(v is t for t in input_tensor_arg_values)
-
-            input_tensor_node_names = [
-                k for k, v in inputs.values.items() if is_tensor_arg_value(v)
-            ]
-
-            return input_tensor_arg_values, input_tensor_node_names
-
-        if_arg_values, if_graph.if_arg_names = get_arg_values_and_names(
-            if_branch_inputs
-        )
-        else_arg_values, if_graph.else_arg_names = get_arg_values_and_names(
-            else_branch_inputs
-        )
+        if_arg_values = if_branch_inputs.get_graph_args()
+        else_arg_values = else_branch_inputs.get_graph_args()
+        if_graph.if_arg_names = if_branch_inputs.get_graph_arg_names()
+        if_graph.else_arg_names = else_branch_inputs.get_graph_arg_names()
 
         args = (
             test_proxy,
@@ -3872,6 +4447,9 @@ class WalkDeviceAST(NodeVisitor):
         mode = proxy_tensor.get_proxy_mode()
         assert isinstance(mode, proxy_tensor.ProxyTorchDispatchMode)
         tracer = mode.tracer
+        if_graph.node_args = if_branch_inputs.get_node_args(tracer)
+        else_graph = cast("ElseGraphInfo", self.device_ir.graphs[else_graph_idx])
+        else_graph.node_args = else_branch_inputs.get_node_args(tracer)
         proxy_out = tracer.create_proxy(
             "call_function",
             _tracing_ops._if,
@@ -4031,7 +4609,8 @@ class WalkDeviceAST(NodeVisitor):
             return self.scope[node.id]
         assert isinstance(node, ExtendedAST)
         type_info = node._type_info
-        assert type_info is not None
+        if type_info is None:
+            raise _not_typed(f"Reading {node.id!r}")
         if type_info.origin.is_device():
             raise exc.CrossRootDeviceValue(node.id)
         try:
@@ -4132,9 +4711,15 @@ class WalkDeviceAST(NodeVisitor):
             return result
 
         results = self._handle_sequence_unrolling(
-            generator.iter, generator.target, evaluate_expression, preserve_scope=False
+            generator.iter,
+            generator.target,
+            evaluate_expression,
+            preserve_scope=False,
+            typed_without_steps=True,
         )
         self.expression_origins[node] = _SequenceOrigin(origins)
+        if isinstance(node, ast.GeneratorExp):
+            return _GeneratorTuple(results)
         # Return as tuple to match the expected type for tuple unrolling
         return tuple(results)
 
@@ -4216,8 +4801,13 @@ class WalkDeviceAST(NodeVisitor):
             return tile
 
         if not (_is_static_slice_bound(lower) and _is_static_slice_bound(upper)):
+            # The positions are coordinates, of a tile's index type
+            # (``Backend.tile_index_dtype``): at least 32 bits on a backend
+            # whose coordinates need them under a narrower index type.
+            env = CompileEnvironment.current()
+            dtype = env.backend.tile_index_dtype(env.index_dtype)
             # pyrefly: ignore [bad-argument-type]
-            positions = hl.arange(lower, upper)
+            positions = hl.arange(lower, upper, dtype=dtype)
             # The range holds a slice's positions, not an index tensor's
             # elements: the slice's bounds go with it, for a backend that
             # counts an index tensor's element below zero from the end.
@@ -4277,7 +4867,8 @@ class WalkDeviceAST(NodeVisitor):
             raise exc.InvalidAssignment
         assert isinstance(target, ExtendedAST)
         assert isinstance(target.value, ExtendedAST)
-        assert target.value._type_info is not None
+        if target.value._type_info is None:
+            raise _not_typed(f"Storing to {ast.unparse(target)!r}")
         # Handle list element assignment (e.g., cached[i] = tensor in static_range)
         if isinstance(target.value._type_info, SequenceType):
             index_value = self.visit(target.slice)
@@ -4285,7 +4876,17 @@ class WalkDeviceAST(NodeVisitor):
                 raise exc.InvalidSequenceSubscription(target.slice)
             val = self.visit(node.value)
             base_list = self.visit(target.value)
-            assert isinstance(base_list, list)
+            if not isinstance(base_list, list):
+                # The value of a list comprehension or of a generator
+                # expression, which type propagation types as a list and the
+                # device code holds as a tuple (KNOWN_GAPS.md,
+                # comprehension-value-held-as-a-tuple).
+                raise exc.TypeInferenceError(
+                    f"Assigning to an item of {ast.unparse(target.value)!r} is not "
+                    "supported in device code: it holds the value of a list "
+                    "comprehension or a generator expression, which device code "
+                    "holds as a tuple"
+                )
             try:
                 base_list[index_value] = val
             except IndexError as e:
@@ -4327,6 +4928,8 @@ class WalkDeviceAST(NodeVisitor):
         """Helper method to assign a value to a subscript target."""
         assert isinstance(target, ExtendedAST)
         lhs_type = target._type_info
+        if lhs_type is None:
+            raise _not_typed(f"Storing to {ast.unparse(target)!r}")
 
         # Validate that we're assigning to a tensor subscript
         from .type_info import TensorType
@@ -4385,9 +4988,17 @@ class WalkDeviceAST(NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         assert isinstance(node.target, ExtendedAST)
+        receiver = self.visit(node.target)
+        is_store = (
+            isinstance(node.target, ast.Subscript)
+            and isinstance(node.target.value, ExtendedAST)
+            and isinstance(node.target.value._type_info, (TensorType, StackTensorType))
+        )
+        if isinstance(receiver, torch.Tensor) and not is_store:
+            HostFunction.current().compiler_state.updates_in_place = True
         self._assign(
             node.target,
-            _eval_binary(node.op, self.visit(node.target), self.visit(node.value)),
+            _eval_binary(node.op, receiver, self.visit(node.value)),
             DeviceOrigin(current_location()),
         )
 
@@ -4431,8 +5042,58 @@ class WalkDeviceAST(NodeVisitor):
         if type_info is not None and type_info.origin.is_host():
             # pyrefly: ignore [bad-argument-type]
             return hl.load(self.visit(value), self._subscript_slice_proxy(node.slice))
+        assert isinstance(node, ExtendedAST)
+        if node._type_info is None:
+            return self._untyped_subscript(node)
         # pyrefly: ignore [bad-argument-type]
         return hl.subscript(self.visit(value), self._subscript_slice_proxy(node.slice))
+
+    def _untyped_subscript(self, node: ast.Subscript) -> object:
+        """A subscript in code that type propagation did not reach
+        (``_not_typed``).  Type propagation picks a subscript's lowering by
+        the type of its value, and completes a tensor subscript in place;
+        here the value decides.  An item of a tuple, a list, a dict or a
+        ``torch.Size`` that the device code holds is taken as the typed
+        paths take it, and a subscript of a tensor that the device code
+        computed, which names each of its dims, is the one that type
+        propagation leaves as it is.  The rest is refused: a key that the
+        container does not hold; a host tensor, which typed code loads; a
+        tensor subscript with an ``...`` or fewer indices than the tensor's
+        dims, which type propagation completes; and every other value (a
+        generator, which Python does not subscript; a stack tensor, which
+        typed code loads; a tile)."""
+        value = node.value
+        base = self.visit(value)
+        if type(base) in (tuple, list, dict, torch.Size):
+            key = self.visit(node.slice)
+            size = len(cast("Sized", base))
+            if (
+                type(base) is dict
+                and isinstance(key, (str, int))
+                and key in cast("dict[object, object]", base)
+            ) or (
+                type(base) is not dict and isinstance(key, int) and -size <= key < size
+            ):
+                self.expression_origins[node] = self._index_origin(value, key)
+                # pyrefly: ignore [bad-index]
+                return base[key]
+            raise _not_typed(f"Subscripting {ast.unparse(value)!r}")
+        if not isinstance(base, torch.Tensor) or isinstance(base, Tile):
+            raise _not_typed(f"Subscripting {ast.unparse(value)!r}")
+        index = self._subscript_slice_proxy(node.slice)
+        # A name of a host tensor that device code binds holds a copy of it
+        # (``_new_var``), which ``ssa_source`` follows.
+        host_function = HostFunction.current()
+        source = host_function.compiler_state.ssa_source(base)
+        origin = host_function.tensor_to_origin.get(base if source is None else source)
+        if (
+            (origin is not None and origin.is_host())
+            or any(entry is Ellipsis for entry in index)
+            or sum(entry is not None for entry in index) < base.ndim
+        ):
+            raise _not_typed(f"Subscripting {ast.unparse(value)!r}")
+        # pyrefly: ignore [bad-argument-type]
+        return hl.subscript(base, index)
 
     def _visit_call_args(
         self, node: ast.Call, *, truth: bool = False
@@ -4677,8 +5338,11 @@ class WalkDeviceAST(NodeVisitor):
             and len(args) == 1
             and not kwargs
             and type(result) is tuple
-            and result is args[0]
+            and (result is args[0] or type(args[0]) is _GeneratorTuple)
         ):
+            # ``tuple(t)`` is ``t``, and ``tuple(g)`` holds the elements of
+            # ``g``, in its order (a generator's value is never changed in
+            # place, so the two can share the record).
             self.expression_origins[node] = arg_origins[0]
         if opaque_call:
             if not any(func is fn for fn in (tuple, list, dict)):
@@ -4765,14 +5429,17 @@ class WalkDeviceAST(NodeVisitor):
             self.scope[param.arg] = arg_val
             self.scope_origins[param.arg] = origin
         try:
-            for stmt in func_node.body:
-                if isinstance(stmt, ast.Return):
-                    if stmt.value is None:
-                        return None
-                    value = self.visit(stmt.value)
-                    self.expression_origins[call_node] = self._value_origin(stmt.value)
-                    return value
-                self.visit(stmt)
+            with self._holding([*old_scope.values()]):
+                for stmt in func_node.body:
+                    if isinstance(stmt, ast.Return):
+                        if stmt.value is None:
+                            return None
+                        value = self.visit(stmt.value)
+                        self.expression_origins[call_node] = self._value_origin(
+                            stmt.value
+                        )
+                        return value
+                    self.visit(stmt)
         finally:
             self.scope = old_scope
             self.scope_origins = old_origins
@@ -4850,8 +5517,19 @@ class LiftGraphArgs:
             args.insert(0, self.leading_tensor)
         return args
 
+    def get_graph_arg_names(self) -> list[str]:
+        """The name that holds each of ``get_graph_args``, or ``name[i]`` for
+        the ``i``-th value in a tuple or a list."""
+        names = [
+            name if leaf is value else f"{name}[{i}]"
+            for name, value in self.values.items()
+            for i, leaf in enumerate(pytree.tree_leaves(value))
+        ]
+        return [names[i] for i in self.graph_indices]
+
     def get_node_args(
-        self, tracer: proxy_tensor.PythonKeyTracer
+        self,
+        tracer: proxy_tensor.PythonKeyTracer | proxy_tensor._GraphAppendingTracerEx,
     ) -> list[torch.fx.Node]:
         proxy_args = args_to_proxies(tracer, self.get_graph_args())[0]
         result = []
@@ -5102,13 +5780,12 @@ def _register_load_store_tunables(
 
     from ..autotuner.config_fragment import EnumFragment
     from ..autotuner.config_fragment import ListOf
-    from ..autotuner.config_spec import get_valid_eviction_policies
-    from ..autotuner.config_spec import get_valid_load_cache_modifiers
-    from ..autotuner.config_spec import get_valid_store_cache_modifiers
 
     # Register eviction policies only for loads without explicit eviction_policy
     if loads_without_eviction_policy > 0:
-        choices = get_valid_eviction_policies(env.backend)
+        eviction = env.config_spec.load_eviction_policies.inner
+        assert isinstance(eviction, EnumFragment)
+        choices = cast("tuple[str, ...]", eviction.choices)
         search_choices = (
             env.backend.config_spec_extension().eviction_policy_search_choices(
                 env.config_spec, choices
@@ -5121,21 +5798,14 @@ def _register_load_store_tunables(
 
     # Register cache modifiers only for loads and only when the backend has
     # a non-trivial search space.
-    load_cache_modifier_choices = get_valid_load_cache_modifiers(env.backend_name)
-    if loads_without_cache_modifier > 0 and len(load_cache_modifier_choices) > 1:
-        env.config_spec.load_cache_modifiers = ListOf(
-            EnumFragment(choices=load_cache_modifier_choices),
-            length=loads_without_cache_modifier,
-        )
-
-    # Register cache modifiers for stores when the backend has a non-trivial
-    # search space.
-    store_cache_modifier_choices = get_valid_store_cache_modifiers(env.backend_name)
-    if stores_without_cache_modifier > 0 and len(store_cache_modifier_choices) > 1:
-        env.config_spec.store_cache_modifiers = ListOf(
-            EnumFragment(choices=store_cache_modifier_choices),
-            length=stores_without_cache_modifier,
-        )
+    loads = env.config_spec.load_cache_modifiers
+    stores = env.config_spec.store_cache_modifiers
+    assert isinstance(loads.inner, EnumFragment)
+    assert isinstance(stores.inner, EnumFragment)
+    if loads_without_cache_modifier > 0 and len(loads.inner.choices) > 1:
+        loads.length = loads_without_cache_modifier
+    if stores_without_cache_modifier > 0 and len(stores.inner.choices) > 1:
+        stores.length = stores_without_cache_modifier
 
     # Indexing applies to ALL loads and stores
     total_count = total_load_count + store_count
@@ -5635,6 +6305,12 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         visitor.flush_phases()
         device_ir.phases = visitor.phases
         device_ir.root_nodes = visitor.root_nodes
+        func.compiler_state.updates_in_place |= any(
+            isinstance(node.target, torch._ops.OpOverload)
+            and node.target._schema.is_mutable
+            for info in device_ir.graphs
+            for node in info.graph.nodes
+        )
         source_root_phases = _root_phases(device_ir.phases, len(device_ir.root_ids))
         source_phase_starts = frozenset(
             phase.roots[0] for phase in device_ir.phases[1:]

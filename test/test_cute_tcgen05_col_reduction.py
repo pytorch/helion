@@ -10,6 +10,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.cute.pipeline_smem import pipeline_smem_bytes
+from helion._compiler.cute.tcgen05_config import facts
 from helion._compiler.cute.tcgen05_config import smem
 from helion._compiler.cute.tcgen05_constants import TCGEN05_COL_REDUCTION_EXCHANGE_BYTES
 from helion._compiler.cute.tcgen05_constants import (
@@ -18,6 +19,7 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import tcgen05_col_reduction_exchange_bytes
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
+from helion._testing.cute_dense_tcgen05 import masked_gemm_columns
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -266,6 +268,8 @@ def test_dense_col_stats_and_standalone_col_sum_codegen() -> None:
         code = bound.to_code(bound.config_spec.compiler_seed_configs[0])
         assert "tcgen05_col_exchange" in code
         assert "col_sum.iterator" in code
+        assert "_cute_col_sum_unpack_bf16x2(" in code
+        assert "cute.arch.add_packed_f32x2(" in code
         assert "col_sq.iterator" in code
         assert "col_max.iterator" in code
         assert "cute.arch.fmax(" in code
@@ -277,6 +281,34 @@ def test_dense_col_stats_and_standalone_col_sum_codegen() -> None:
         code_s = bound_s.to_code(bound_s.config_spec.default_config())
         assert "tcgen05_col_exchange" in code_s
         assert "part.iterator" in code_s
+        assert "_cute_col_sum_unpack" not in code_s
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _exp_col_sum(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, part: torch.Tensor
+) -> torch.Tensor:
+    m, k = a.size()
+    for tm, tn in hl.tile([m, b.size(1)], block_size=[128, None]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        x = torch.exp(acc)
+        out[tm, tn] = x.to(a.dtype)
+        part[tm.id, tn] = x.to(a.dtype).float().sum(0)
+    return out
+
+
+def test_col_sum_keeps_transcendental_chain_unpacked() -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((256, 128), dtype=torch.float16)
+        b = torch.empty((128, 128), dtype=torch.float16)
+        part = torch.empty((2, 128), dtype=torch.float32)
+        args = (a, b, torch.empty_like(a), part)
+        bound = _exp_col_sum._bind_isolated(args)
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "tcgen05_col_exchange" in code
+        assert "_cute_col_sum_unpack" not in code
 
 
 def test_col_reduction_edge_guards() -> None:
@@ -1041,8 +1073,8 @@ def _mixed_per_cta_and_ordinary_col_sink_kernel(
 
 def test_per_cta_128_col_sink_2cta_codegen_and_mixed_refusal() -> None:
     """A 128-row per-CTA column sink writes row ``2 * m_tile_id + (rank & 1)``
-    on a 2-CTA BM=256 tile without DSMEM cross-CTA combine, and refuses mixing
-    per-CTA and ordinary column sinks on a 2-CTA tile."""
+    on a 2-CTA BM=256 tile without DSMEM cross-CTA combine. It requires one
+    warp group and refuses mixing per-CTA and ordinary column sinks."""
     with gb300_target(), forbid_cuda_work():
         a = torch.empty((4096, 256), dtype=torch.bfloat16)
         b = torch.empty((256, 4096), dtype=torch.bfloat16)
@@ -1065,9 +1097,161 @@ def test_per_cta_128_col_sink_2cta_codegen_and_mixed_refusal() -> None:
             in code
         )
 
+        two_groups = dict(cfg_2cta.config, tcgen05_epi_warp_groups=2)
+        spec = bk.config_spec
+        with pytest.raises(exc.InvalidConfig, match="one group of four warps"):
+            spec.normalize(dict(two_groups), _fix_invalid=False)
+        spec.normalize(two_groups, _fix_invalid=True)
+        assert two_groups["tcgen05_epi_warp_groups"] == 1
+        assert bk.to_code(helion.Config.from_dict(two_groups)) == code
+
         c2 = torch.empty((16, 4096), dtype=torch.float32)
         bk_mix = _mixed_per_cta_and_ordinary_col_sink_kernel._bind_isolated(
             (a, b, c1, c2)
         )
         with pytest.raises((exc.BackendUnsupported, exc.InvalidConfig)):
             bk_mix.to_code(cfg_2cta)
+
+
+@pytest.mark.parametrize(
+    ("zero_on_true", "fp32_sum", "fill", "op"),
+    [
+        (True, False, 0.0, "true"),
+        (False, False, 0.0, "false"),
+        (True, True, 0.0, None),
+        (True, False, -0.0, None),
+        (True, False, 1.0, None),
+    ],
+)
+def test_zero_mask_requires_rounded_readers_and_positive_zero(
+    zero_on_true: bool, fp32_sum: bool, fill: float, op: str | None
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty((256, 128), dtype=torch.bfloat16)
+        b = torch.empty((128, 128), dtype=torch.bfloat16)
+        mask = torch.empty_like(a, dtype=torch.bool)
+        bound = masked_gemm_columns._bind_isolated(
+            (a, b, mask, zero_on_true, fp32_sum, hl.constexpr(fill))
+        )
+        seed = next(
+            s
+            for s in bound.config_spec.compiler_seed_configs
+            if s.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        )
+        code = bound.to_code(seed)
+        if op is not None:
+            assert f"_cute_mask_bool_zero_{op}_u4_b16(" in code
+        else:
+            assert "_cute_mask_bool_zero_" not in code
+            assert "cute.where(" in code
+
+
+@pytest.mark.parametrize("bm,width,c_stages", [(128, 80, 4), (256, 160, 2)])
+def test_aligned_n_prices_both_column_sums(bm: int, width: int, c_stages: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(8192, 1024, dtype=torch.bfloat16)
+        b = torch.empty(13440, 1024, dtype=a.dtype).T
+        bound = _tunable_m_col_stats._bind_isolated((a, b))
+        spec = bound.config_spec
+        state = spec.tcgen05
+        surface = (
+            facts._one_cta_aligned_n_surface
+            if bm == 128
+            else facts._dense_aligned_n_surface
+        )
+        config = {
+            **surface(state),
+            "tcgen05_tile_n": width,
+            "block_sizes": [bm, bm, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_c_stages": c_stages,
+            "tcgen05_ab_stages": 7,
+        }
+        spec.normalize(dict(config), _fix_invalid=False)
+        code = bound.to_code(helion.Config.from_dict(config))
+        # Each warp stores both sums over the physical tile's columns.
+        # Ignoring this allocation let an eighth stage through.
+        assert f"alloc_smem(cutlass.Float32, {4 * width * 2})" in code
+        assert "num_stages=7" in code
+        with pytest.raises(exc.InvalidConfig, match="SMEM budget"):
+            spec.normalize(dict(config, tcgen05_ab_stages=8), _fix_invalid=False)
+
+
+@helion.kernel(backend="cute", static_shapes=True, ignore_warnings=[exc.FastMathUnused])
+def _aux_col_sum(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    out: torch.Tensor,
+    heavy: hl.constexpr,
+) -> torch.Tensor:
+    m, k = a.size()
+    n = b.size(1)
+    bm = hl.register_block_size(128, m)
+    bn = hl.register_block_size(n)
+    sums = torch.empty([helion.cdiv(m, 128), n], device=a.device, dtype=torch.float32)
+    for tm, tn in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        t = c[tm, tn].float()
+        if heavy:
+            t = torch.exp(t * -0.25) + torch.erf(t)
+        y = (acc * t).to(a.dtype)
+        out[tm, tn] = y
+        parts = tm.block_size // 128
+        sums[tm.begin // 128 + hl.arange(0, parts), tn] = torch.sum(
+            y.float().view(parts, 128, tn), 1
+        )
+    return sums
+
+
+@pytest.mark.parametrize(
+    "m,n,heavy",
+    [
+        (8192, 4608, True),
+        (8192, 4608, False),
+        (8192, 4096, True),
+        (1024, 4608, True),
+        (8192, 576, True),
+    ],
+)
+def test_aligned_n_narrow_store_col_sum_seed(m: int, n: int, heavy: bool) -> None:
+    with gb300_target(), forbid_cuda_work():
+        a = torch.empty(m, 1024, dtype=torch.bfloat16)
+        b = torch.empty(1024, n, dtype=a.dtype)
+        c = torch.empty(m, n, dtype=a.dtype)
+        bound = _aux_col_sum._bind_isolated((a, b, c, torch.empty_like(c), heavy))
+        spec = bound.config_spec
+        # N=576 has no 128- or 256-wide two-CTA seed. In particular
+        # the 192-wide search candidate must not become the default.
+        default = spec.default_config().config
+        assert default.get("tcgen05_tile_n") != 192
+        staged = [
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("tcgen05_tile_n")
+            and seed.config.get("tcgen05_aux_load_mode") == "epi_tma"
+        ]
+        narrow = [
+            seed
+            for seed in staged
+            if seed.config.get("tcgen05_epi_subtile_n") == 32
+            and seed.config.get("tcgen05_aux_load_placement") == "pre_acc_wait"
+        ]
+        if not heavy or n % 192 or m == 1024:
+            assert not narrow
+            return
+        assert any(s.config["tcgen05_ab_stages"] == 5 for s in staged)
+        (seed,) = narrow
+        spec.normalize(dict(seed.config), _fix_invalid=False)
+        assert seed.config["pid_type"] == "persistent_interleaved"
+        assert seed.config["l2_groupings"] == [4]
+        assert seed.config["tcgen05_ab_stages"] == 6
+        code = bound.to_code(seed)
+        assert "_BLOCK_SIZE_1 = 192" in code
+        assert "make_tma_umma_pipeline(num_stages=6" in code
+        assert "tcgen05_col_exchange" in code
+        assert code.index("_cute_exp_exact_f32x2(") < code.index(
+            "tcgen05_acc_pipeline.consumer_wait("
+        )

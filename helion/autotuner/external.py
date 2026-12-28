@@ -17,6 +17,7 @@ from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     import helion
@@ -39,6 +40,15 @@ class UserConfigSpec(ConfigSpec):
         # External names and values belong to the supplied fragments. They
         # can also be Python parameter names or explicitly include None.
         return Config.from_dict(values)
+
+    def _use_own_names(
+        self, config: dict[str, object], *, fix_invalid: bool = False
+    ) -> None:
+        # ``block_size`` is a tunable of its own here.
+        pass
+
+    def effective_overrides(self, overrides: Mapping[str, object]) -> dict[str, object]:
+        return dict(overrides)
 
     def _flat_fields(
         self,

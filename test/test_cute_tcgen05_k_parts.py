@@ -777,6 +777,70 @@ def _two_k_parts_roots(
     return y0, y1
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _two_products_and_the_first(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, n = a.size(0), b.size(1)
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    first = torch.empty_like(out)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[i, k], b[k, j])
+        for k in hl.tile(c.size(1)):
+            acc = torch.addmm(acc, c[i, k], d[k, j])
+        out[i, j] = acc.to(a.dtype)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for k in hl.tile(a.size(1)):
+            acc = torch.addmm(acc, a[i, k], b[k, j])
+        first[i, j] = acc.to(a.dtype)
+    return out, first
+
+
+# 64 threads along M, more than one tcgen05 warp per row, and 16-deep K tiles.
+_WIDE_M_CONFIG = helion.Config(block_sizes=[64, 16, 16, 16, 64, 16, 16])
+
+
+def test_second_k_loop_on_a_wide_m_grid_reads_every_lane() -> None:
+    with gb300_target(), forbid_cuda_work():
+        args = tuple(
+            torch.empty(shape, dtype=torch.bfloat16)
+            for shape in ((64, 32), (32, 16)) * 2
+        )
+        bound = _two_products_and_the_first._bind_isolated(args)
+        first, _ = stage_sources(bound.to_code(_WIDE_M_CONFIG))
+        # The second loop used to run `indices_3 = tile_offset_3` and one
+        # multiply for a tile of 16 elements.
+        assert "for lane_2 in range(16):" in first
+        second = first.split("for tile_offset_3 in range(")[1]
+        assert "for _k in range(16):" in second
+        assert "cute.gemm(tiled_mma, acc_frag, rA, rB, acc_frag)" in second
+
+
+@pytest.mark.cuda
+def test_second_k_loop_on_a_wide_m_grid_adds_every_product() -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability(DEVICE)[0] != 10
+    ):
+        pytest.skip("requires SM10x Blackwell GPU")
+    a = torch.zeros((64, 32), dtype=torch.bfloat16, device=DEVICE)
+    b = torch.zeros((32, 16), dtype=torch.bfloat16, device=DEVICE)
+    c, d = torch.zeros_like(a), torch.zeros_like(b)
+    a[:, 0], b[0, :] = 1, 2
+    c[:, 1], d[1, :] = 1, 1
+    c[:, 31], d[31, :] = 1, 4
+    bound = _two_products_and_the_first._bind_isolated((a, b, c, d))
+    result, first = bound.compile_config(_WIDE_M_CONFIG)(a, b, c, d)
+    torch.testing.assert_close(first, a @ b, atol=0, rtol=0)
+    torch.testing.assert_close(result, a @ b + c @ d, atol=0, rtol=0)
+
+
 def test_multi_root_k_parts_merged_codegen() -> None:
     """Multi-root kernels mixing sequential K-parts and plain GEMM roots admit
     per-region persistent launches, flat-inherit fallback, and single-launch

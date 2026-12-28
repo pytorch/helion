@@ -239,14 +239,17 @@ Embeds small Triton code snippets directly inside a Helion kernel. Common indent
 
 Define (once) and call a ``@triton.jit`` function from Helion device code.
 
-- Accepts either:
-  - a source string containing a single Triton function definition,
-  - a function name string referring to a ``@triton.jit`` function in the kernel’s module, or
-  - a Python function object (or Triton JITFunction; unwrapped via ``.fn``).
-- The function is emitted at module scope once and then invoked from the kernel body.
-- Pass ``output_like`` tensors for shape/dtype checks identical to ``inline_triton``.
+Pass a Triton JIT function, its name in the Helion kernel's module,
+a plain Python function without closure variables, or a source string.
+The first function in a source string is the entry. Each distinct
+source has private imports, constants and helpers. Use absolute imports
+with explicit names. At the top level, define functions and assign
+constants or aliases. Include helpers in the source that calls them.
+Pass ``output_like``
+tensors for the same shape and dtype checks as ``inline_triton``.
 
-Example (by name):
+This example calls a named function and then a source string with a
+private helper.
 
 ```python
 @triton.jit
@@ -257,7 +260,13 @@ def add_pairs(a, b):
 def k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.shape):
-        out[tile] = hl.triton_kernel("add_pairs", args=(x[tile], y[tile]), output_like=x[tile])
+        total = hl.triton_kernel("add_pairs", args=(x[tile], y[tile]), output_like=x[tile])
+        out[tile] = hl.triton_kernel(
+            "def entry(x): return double(x)\n"
+            "def double(x): return x + x",
+            args=(total,),
+            output_like=total,
+        )
     return out
 ```
 

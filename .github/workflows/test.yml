@@ -236,9 +236,11 @@ jobs:
             echo "Error: Expected 4 GPUs but found $GPU_COUNT"
             exit 1
           fi
-          curl -L https://raw.githubusercontent.com/pytorch/pytorch/main/.ci/docker/common/install_cuda.sh -o install_cuda.sh
-          chmod +x install_cuda.sh
-          source install_cuda.sh
+          # Retry rate limits and fail before sourcing an HTTP error page.
+          curl --fail --location --retry 6 --retry-max-time 120 \
+            --connect-timeout 15 --max-time 60 --output install_cuda.sh \
+            https://raw.githubusercontent.com/pytorch/pytorch/main/.ci/docker/common/install_cuda.sh
+          source ./install_cuda.sh
           install_nvshmem 13 3.4.5
 
       - name: Install uv

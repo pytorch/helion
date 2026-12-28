@@ -1138,7 +1138,10 @@ def default_layout_smem_bytes(
             )
         )
         + tcgen05_fixed_smem_overhead_bytes(
-            ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
+            ab_stages=ab_stages,
+            acc_stages=acc_stages,
+            cluster_m=cluster_m,
+            aux_ring_offset_bytes=ab_bytes + aux_ring_bytes if aux_ring_bytes else 0,
         )
     )
 

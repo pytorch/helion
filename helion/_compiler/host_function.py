@@ -35,6 +35,8 @@ from .. import exc
 from . import ast_extension
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
+from .ast_read_writes import Liveness
+from .ast_read_writes import ReadWrites
 from .compile_environment import CompileEnvironment
 from .output_header import SOURCE_MODULE
 from .output_header import library_import_value
@@ -404,6 +406,22 @@ class CompilerState:
     # Every get_remote_tensors local storage, mapped or not: peers' kernels
     # write it unordered by this launch.
     symmetric_locals: set[torch.UntypedStorage] = dataclasses.field(default_factory=set)
+    # Whether the device code updates a tensor in place: ``b += 1``, a function
+    # or a method that does (``b.add_(1)``).  In eager mode a second name of the
+    # tensor sees that.  Known once the device code is traced.
+    updates_in_place: bool = False
+    # Copies (``clone``) that the tracer makes, not the kernel
+    # (``WalkDeviceAST._start_apart``).
+    tracer_copies: set[torch.UntypedStorage] = dataclasses.field(default_factory=set)
+
+    def is_kernels_clone(self, node: object) -> bool:
+        """Whether ``node`` is a ``clone`` that the kernel asks for: a tensor of its
+        own, which sees no update in place of the one that it copies."""
+        return (
+            isinstance(node, torch.fx.Node)
+            and node.target is torch.ops.aten.clone.default
+            and node.meta["val"].untyped_storage() not in self.tracer_copies
+        )
 
     def ssa_source(self, tensor: torch.Tensor) -> torch.Tensor | None:
         """The tensor an SSA fake copies, or None if a join makes it ambiguous."""
@@ -480,6 +498,20 @@ class CompilerState:
         while self.named_copies.get(storage := tensor.untyped_storage()) is tensor:
             (tensor,) = self.ssa_inputs[storage]
         return tensor
+
+
+class _LiveInKernel(Liveness):
+    def passed_on(self, loop: ast.For | ast.While, names: set[str]) -> set[str]:
+        """Each pass of a loop on the device takes what the loop does not assign
+        from outside.  The tracer unrolls a loop over a sequence."""
+        from .type_info import IterType
+
+        if isinstance(loop, ast.For) and not isinstance(
+            getattr(loop.iter, "_type_info", None), IterType
+        ):
+            return names
+        rw = ReadWrites.from_ast(loop)
+        return names & (rw.writes.keys() | rw.method_writes.keys())
 
 
 @dataclasses.dataclass
@@ -565,7 +597,8 @@ class HostFunction:
     @body.setter
     def body(self, value: list[ast.stmt]) -> None:
         self.definition.body = value
-        self.__dict__.pop("binding_counts", None)
+        for name in ("binding_counts", "live_behind"):
+            self.__dict__.pop(name, None)
 
     @functools.cached_property
     def tuple_constants(self) -> TupleConstants:
@@ -578,6 +611,23 @@ class HostFunction:
         """How often the kernel's source binds each name, counted once for
         the body that the device code is lowered from."""
         return _binding_counts(self.args, self.body)
+
+    @functools.cached_property
+    def live_behind(self) -> dict[ast.stmt, set[str]]:
+        """For each loop and each branch, the names whose value behind it is
+        read, in a loop around it also by a later pass.  In a kernel that
+        defines functions, these include all names that a function reads."""
+        functions = [
+            node
+            for statement in self.body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.FunctionDef)
+        ]
+        liveness = _LiveInKernel()
+        for body in (self.body, *(function.body for function in functions)):
+            liveness.ahead(body, set())
+        read = {*ReadWrites.from_list([*functions]).reads}
+        return {statement: names | read for statement, names in liveness.behind.items()}
 
     @property
     def params(self) -> inspect.BoundArguments:

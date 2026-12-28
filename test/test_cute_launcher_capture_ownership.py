@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import contextvars
 import gc
 import sys
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import is_cuda
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_capture_gate import capture_stand_ins
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion._testing.cute_zero_fill import COLUMN_SUM_CONFIG
 from helion._testing.cute_zero_fill import atomic_column_sum
@@ -119,6 +121,14 @@ _STREAM_WORKSPACE_PLANS: dict[str, tuple[dict[str, object], tuple[int, int, int]
         },
         (6, 1, 1),
     ),
+    "merged_sync": (
+        {
+            "kind": "helion_tcgen05_merged_sync",
+            "num_slots": 4,
+            "param": "workspace",
+        },
+        (4, 1, 1),
+    ),
     "side_k_stats": (
         {
             "kind": "helion_tcgen05_side_k_stats",
@@ -182,6 +192,83 @@ def test_cached_launch_arguments_stay_with_their_streams_workspace(
     assert launch() == (first, workspaces[0])
 
 
+@pytest.mark.parametrize("workspace_plan", sorted(_STREAM_WORKSPACE_PLANS))
+def test_a_graph_owns_the_workspace_of_a_launch_of_another_thread(
+    workspace_plan: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thread that captures nothing launches into the capture of another one. The
+    workspace leaves the kernel's caches with that graph, and with no other, such as one
+    that a copied context still names behind its capture."""
+    plan, grid = _STREAM_WORKSPACE_PLANS[workspace_plan]
+    kernel = SimpleNamespace(_helion_cute_wrapper_plans=[plan])
+    mock_cute_launcher_runtime(
+        monkeypatch, lambda dtype, address, space, *, assumed_align: address
+    )
+    # (Each stream stands for its capture id.)
+    streams = [101]
+    capture = lambda device: (7, streams[-1])  # noqa: E731
+
+    @contextlib.contextmanager
+    def on_the_stream(stream: SimpleNamespace) -> Iterator[None]:
+        streams.append(stream.capture)
+        try:
+            yield
+        finally:
+            streams.pop()
+
+    monkeypatch.setattr(launcher, "_cuda_stream_capture_context", capture)
+    monkeypatch.setattr(launch_caches, "cuda_stream_capture_context", capture)
+    monkeypatch.setattr(torch.cuda, "stream", on_the_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: 7)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+    ended, other, own = (
+        SimpleNamespace(
+            _helion_resources=launch_caches.CudaGraphResources({}, {}, set(), set())
+        )
+        for _ in range(3)
+    )
+    underway = {
+        id(graph): (graph, SimpleNamespace(device=None, capture=capture_id))
+        for graph, capture_id in ((other, 100), (own, 101))
+    }
+    monkeypatch.setattr(launch_caches, "_GRAPHS_UNDERWAY", underway)
+    context = contextvars.copy_context()
+    context.run(launch_caches.ACTIVE_CUDA_GRAPH.set, ended)
+    build = launcher._build_cached_cute_schema_and_args
+    context.run(build, kernel, (torch.zeros(4),), grid)
+
+    def kept() -> list[int]:
+        return [
+            len(cache)
+            for name, cache in vars(kernel).items()
+            if name.endswith(("_workspace_cache", "_capture_owned_launch_tensors"))
+        ]
+
+    for graph in (ended, other):
+        graph._helion_resources.release()
+    assert kept() == [1, 1]
+    own._helion_resources.release()
+    assert kept() == [0, 0]
+
+
+def test_a_graph_is_found_only_until_its_capture_ends() -> None:
+    """Behind the end another capture can begin on the stream, by which the graph would be
+    taken for that one's."""
+
+    underway = []
+
+    class Events(list[str]):
+        def append(self, event: str) -> None:
+            super().append(event)
+            underway.append(len(launch_caches._GRAPHS_UNDERWAY))
+
+    events = Events()
+    with capture_stand_ins(events), launch_caches.cute_cuda_graph():
+        events.append("launch")
+    assert events == ["capture_begin", "launch", "capture_end"]
+    assert underway == [0, 1, 0]
+
+
 def test_managed_capture_retains_ungrouped_descriptor_through_lru_eviction() -> None:
     cute_kernel = SimpleNamespace()
     resources = launch_caches.CudaGraphResources({}, {}, set(), set())
@@ -205,6 +292,7 @@ def test_managed_capture_retains_ungrouped_descriptor_through_lru_eviction() -> 
     token = launch_caches.ACTIVE_CUDA_GRAPH.set(graph)  # pyrefly: ignore
     try:
         with (
+            patch.dict(launch_caches._GRAPHS_UNDERWAY, {id(graph): (graph, None)}),
             patch.object(
                 launcher,
                 "_cuda_stream_capture_context",
@@ -437,7 +525,9 @@ def _launched_copy(
 ) -> tuple[Callable[..., torch.Tensor], list[weakref.ReferenceType[object]]]:
     """A copy of the candidate loaded and launched once, as a worker job
     does, and the DSL modules that hold the CUDA libraries it loaded, for
-    every kernel of the generated module."""
+    every kernel of the generated module. Each module refers to itself, as it
+    does through its executor in CuTe DSL 4.8.1 (not in 4.9.0), so that only
+    the collector frees it."""
     fn = _load_compiled_fn(spec)
     fn(*args)
     torch.cuda.synchronize()
@@ -457,7 +547,11 @@ def _launched_copy(
         for module in _library_modules(value)
     ]
     assert _library_modules(kernel)
-    assert all(type(module()).__name__ == "CudaDialectJitModule" for module in modules)
+    for reference in modules:
+        module = reference()
+        assert type(module).__name__ == "CudaDialectJitModule"
+        module.__dict__["_itself"] = module
+    del module
     assert _holding_libraries(modules) == [True] * len(modules)
     return fn, modules
 

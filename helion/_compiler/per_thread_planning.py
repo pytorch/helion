@@ -37,6 +37,7 @@ import sympy
 import torch
 
 from .. import exc
+from .._utils import prev_power_of_2
 from .backend import _active_loop_block_ids
 from .backend import _largest_divisor_at_most
 from .backend import _loop_contains_matmul
@@ -57,6 +58,13 @@ if TYPE_CHECKING:
 
 # The CUDA / Metal hard cap on threads per block (threadgroup).
 MAX_THREADS_PER_BLOCK = 1024
+
+# Threads of one warp: argmin/argmax reduce within one
+# (``CutePersistentReductionEmitter.plan_max_threads``), a persistent row with
+# synthetic lanes runs on one unless one vector per thread covers it
+# (``plan_synthetic_lanes``), and an unpadded row takes whole warps
+# (``unpadded_row_layout``).
+WARP_THREADS = 32
 
 
 def check_thread_limit(
@@ -212,6 +220,27 @@ def fit_reduction_threads(threads: int, other_threads: int) -> int:
     while other_threads * threads > MAX_THREADS_PER_BLOCK and threads > 1:
         threads //= 2
     return threads
+
+
+def fit_rolled_threads(threads: int, fit: Callable[[int], int]) -> int:
+    """The threads of a rolled row that a reduction reduces, where it asks for
+    ``threads``: what ``fit`` leaves of them, which halves a count until it
+    fits (``fit_reduction_threads``), or what it leaves of the power of two
+    below them, where the first is a count that no fold takes.
+
+    Whole warps such as 96 halve to 48 and 24.  ``warp_reduction_sum`` pairs
+    lanes at the offsets 12, 6, 3 and 1, which adds up 16 of 24, and the fold
+    across warps wants whole ones.  64 halve to 32 there.
+
+    Any other row keeps the halved count.  One that does not roll gets a power
+    of two from ``tiled_row_threads``.  A rolled copy folds nothing, and with 8
+    threads for 6 its trip of 128 elements divides a row of 256 where 132 did
+    not: the row loses its bounds mask, which holds back the threads that
+    another root loop adds to its axis."""
+    fitted = fit(threads)
+    if fitted % WARP_THREADS and fitted & (fitted - 1):
+        fitted = fit(prev_power_of_2(threads))
+    return fitted
 
 
 def reductions_keep_threads(

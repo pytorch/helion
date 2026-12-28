@@ -350,9 +350,9 @@ def _render(
         # The compile device's arch, which the load squeeze and the
         # chained-dot clamp read: the render's device is the CPU.
         patch("helion._compat.amd_device_arch", return_value=arch),
-        # Both probes are cached: patched, neither runs (and keeps an answer
-        # for the rest of the process) under the modelled target.
+        # Keep the modelled probes out of the per-device property cache.
         patch("helion._compat._amd_base_arch", return_value=current_arch or arch),
+        patch("helion._compat._current_amd_arch", return_value=current_arch or arch),
         patch("helion._compat._is_amd_cdna", return_value=True),
     ):
         bound = kernel._bind_isolated(args)

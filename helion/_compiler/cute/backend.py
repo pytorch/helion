@@ -54,6 +54,7 @@ from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
 from ..backend import ldexp_product
 from ..backend import log
+from ..per_thread_planning import fit_reduction_threads
 from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
 from .analysis.attention_match import _attention_flash_supported
@@ -93,7 +94,6 @@ from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
 from .reduction_lanes import MAX_VECTOR_ROW_LANES
-from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
@@ -3002,7 +3002,7 @@ class CuteBackend(Backend):
         from .loop_nesting import constexpr_live_graph_ids
 
         return constexpr_live_graph_ids(
-            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn
+            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn.config
         )
 
     def constexpr_live_block_ids(
@@ -3582,6 +3582,7 @@ class CuteBackend(Backend):
         from .passes import launch_attributes
         from .passes import pdl
         from .passes.pipeline import run_kernel_def_passes
+        from .passes.pipeline import run_scalar_store_policy
         from .pdl_ops import validate_explicit_launch
         from .scalar_fragment_assertion import requires_assertion_owner
         from .smem_footprint import check_smem_budget
@@ -3647,6 +3648,9 @@ class CuteBackend(Backend):
                 raise exc.InvalidConfig(
                     "staged indexed rows require their exact final launch block"
                 )
+        # Last: every pass and installer above reads or writes plain
+        # ``.store`` statements (``run_scalar_store_policy``).
+        run_scalar_store_policy(fn_def, ctx)
         return statements
 
     def tensors_proven_disjoint(
@@ -4137,7 +4141,7 @@ class CuteBackend(Backend):
     ) -> None:
         compiled_fn = getattr(module, kernel_name, None)
         kernels = self._compiled_kernels(compiled_fn, kernel_name)
-        source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        source_hash = self.rendered_source_hash(source)
         # Shared stage modules retain their own source hash. Two bundles may
         # reuse the same stage while differing in another stage's configuration.
         targets = (
@@ -4148,6 +4152,11 @@ class CuteBackend(Backend):
         for target in targets:
             with contextlib.suppress(AttributeError, TypeError):
                 target._helion_cute_source_hash = source_hash  # type: ignore[attr-defined]
+
+    def rendered_source_hash(self, source: str) -> str:
+        # What ``annotate_compiled_module`` attaches to the module loaded
+        # from ``source``.
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
     def generated_source_hash(self, compiled_fn: object) -> str | None:
         source_hash = getattr(compiled_fn, "_helion_cute_source_hash", None)
@@ -4193,11 +4202,27 @@ class CuteBackend(Backend):
         # hinted load: the policy leaves no trace in the code.  Which slots
         # those are is decided by the lane passes after codegen, so it is
         # read off renders: every policy reset at once first (one render when
-        # all are dead), else slot by slot, keeping each reset that leaves
-        # the source as it is.  The load-form knobs the search set for the
-        # policies go with them where the source allows.  What is returned
-        # is a config ``same_source`` accepted, as it was asked about, or
-        # ``config`` itself.
+        # all are dead), else in groups, keeping each reset that leaves the
+        # source as it is.  A group whose reset changes the source is halved
+        # down to its first live slot, and the group size follows the dead
+        # and live slots found so far (Hwang's generalized binary splitting,
+        # with what was found standing in for the number of live slots it
+        # needs): one slot at a time while live slots are as common as dead
+        # ones, as the slot-by-slot resets this replaces went, and at most
+        # about 2 k log2(n / k) renders for a few (k) live slots among n set
+        # ones, where one per slot took n.  (A hinted 2-byte tensor keeps
+        # its packets' hint only while all of its slots agree,
+        # ``record_element_packet_policy``, so each of its slots is live: a
+        # selection that hints such tensors throughout still takes about a
+        # render per slot.)  Where resetting a group changes the source
+        # exactly when it holds a slot whose reset alone does, every dead
+        # slot is reset and every live one kept, as the slot-by-slot resets
+        # did.  The load-form knobs the search set for the policies go with
+        # them where the source allows.  What is returned is a config
+        # ``same_source`` accepted, as it was asked about, or ``config``
+        # itself.  Nothing but the answers decides what is asked next, as
+        # the contract requires: the search may run this again for each
+        # wave of renders.
         policies = config.config.get("load_eviction_policies")
         if not isinstance(policies, list) or not any(policies):
             return config
@@ -4223,21 +4248,52 @@ class CuteBackend(Backend):
         # ``cleared`` dropped the form knobs too.  Where the config names
         # one, the policies may all be dead with the knob alive (it also
         # predicates a masked element whose hint the kernel spells out), so
-        # resetting the last set policy is asked about as well.
+        # resetting every policy is asked about as well.
         forms = any(config.config.get(key) is True for key in CUTE_LOAD_HINT_FORM_KEYS)
         accepted = config
         live = list(policies)
-        for index, policy in enumerate(policies):
+
+        def reset(group: Sequence[int]) -> bool:
+            """Reset the policies of ``group`` where the source allows;
+            whether it did."""
+            nonlocal accepted, live
             trial = [*live]
-            trial[index] = ""
-            # Without a form knob ``cleared`` is answered: the last set
-            # policy stays.
-            if policy == "" or not (forms or any(trial)):
-                continue
+            for index in group:
+                trial[index] = ""
+            # Without a form knob every policy reset is ``cleared``, which
+            # is answered.
+            if not (forms or any(trial)):
+                return False
             candidate = with_policies(trial)
-            if same_source(candidate):
-                live = trial
-                accepted = candidate
+            if not same_source(candidate):
+                return False
+            live = trial
+            accepted = candidate
+            return True
+
+        pending = [index for index, policy in enumerate(policies) if policy != ""]
+        dead = kept = 0
+        while pending:
+            ratio = (dead + 1) // (kept + 1)
+            group = pending[: 1 << max(0, ratio.bit_length() - 1)]
+            settled = set(group)
+            if reset(group):
+                dead += len(group)
+            else:
+                # The group holds a live slot: its first one is in the half
+                # whose reset changes the source, or past the half whose
+                # reset does not (where slots act each on its own).  The
+                # slots after it are asked about again.
+                while len(group) > 1:
+                    half = group[: len(group) // 2]
+                    if reset(half):
+                        dead += len(half)
+                        group = group[len(half) :]
+                    else:
+                        settled -= set(group[len(half) :])
+                        group = half
+                kept += 1
+            pending = [index for index in pending if index not in settled]
         # A load-form knob the search set for the policies (``open_load_hint_
         # forms``) is dead when no policy that stays needs its form.
         for key in CUTE_LOAD_HINT_FORM_KEYS:
@@ -4624,6 +4680,8 @@ class CuteBackend(Backend):
             "_cute_red_add_f16_vec": "from helion._compiler.cute.vec_utils import red_add_f16_vec as _cute_red_add_f16_vec",
             "_cute_red_add_bf16_vec": "from helion._compiler.cute.vec_utils import red_add_bf16_vec as _cute_red_add_bf16_vec",
             "_cute_column_pack_bf16x2": "from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2 as _cute_column_pack_bf16x2",
+            "_cute_col_sum_unpack_bf16x2": "from helion._compiler.cute._warp_mma_runtime import unpack_bf16x2 as _cute_col_sum_unpack_bf16x2",
+            "_cute_col_sum_unpack_f16x2": "from helion._compiler.cute.device.ptx import unpack_f16x2 as _cute_col_sum_unpack_f16x2",
             "_cute_column_unpack_bf16x2": "from helion._compiler.cute._flash_row_mma_runtime import unpack_bf16x2 as _cute_column_unpack_bf16x2",
             "_cute_rank1_pack_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_pack_bf16x2 as _cute_rank1_pack_bf16x2",
             "_cute_rank1_mul_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_mul_bf16x2 as _cute_rank1_mul_bf16x2",
@@ -4643,6 +4701,13 @@ class CuteBackend(Backend):
             "_cute_store_u32x4_l2_evict_last": "from helion._compiler.cute.l2_policy import store_u32x4_l2_evict_last as _cute_store_u32x4_l2_evict_last",
             "_cute_store_u16x8_streaming": "from helion._compiler.cute.l2_policy import store_u16x8_streaming as _cute_store_u16x8_streaming",
             "_cute_store_u32x4_streaming": "from helion._compiler.cute.l2_policy import store_u32x4_streaming as _cute_store_u32x4_streaming",
+            "_cute_store_scalar_l2_evict_last": "from helion._compiler.cute.l2_policy import store_scalar_l2_evict_last as _cute_store_scalar_l2_evict_last",
+            "_cute_store_scalar_l2_evict_first": "from helion._compiler.cute.l2_policy import store_scalar_l2_evict_first as _cute_store_scalar_l2_evict_first",
+            "_cute_store_scalar_streaming": "from helion._compiler.cute.l2_policy import store_scalar_streaming as _cute_store_scalar_streaming",
+            "_cute_row_slot_load16": "from helion._compiler.cute.row_lookahead_runtime import load_slot_16b as _cute_row_slot_load16",
+            "_cute_row_slot_copy16": "from helion._compiler.cute.row_lookahead_runtime import copy_slot_16b as _cute_row_slot_copy16",
+            "_cute_row_slot_copy16_evict_first": "from helion._compiler.cute.row_lookahead_runtime import copy_slot_16b_evict_first as _cute_row_slot_copy16_evict_first",
+            "_cute_row_slot_copy16_evict_last": "from helion._compiler.cute.row_lookahead_runtime import copy_slot_16b_evict_last as _cute_row_slot_copy16_evict_last",
             "_cute_ctc_stg_u32x4": "from helion._compiler.cute.l2_policy import store_u32x4 as _cute_ctc_stg_u32x4",
             "_cute_ctc_ldg_u32": "from helion._compiler.cute.l2_policy import load_u32_evict_first as _cute_ctc_ldg_u32",
             "_cute_ctc_ldg_u32x2": "from helion._compiler.cute.l2_policy import load_u32x2_evict_first as _cute_ctc_ldg_u32x2",
@@ -4666,6 +4731,7 @@ class CuteBackend(Backend):
             "_cute_exact_div_redo_f32": "from helion._compiler.cute.exact_division import exact_div_redo_f32 as _cute_exact_div_redo_f32",
             "_cute_exact_div_fast_f32x2": "from helion._compiler.cute.device.ptx import exact_div_fast_f32x2 as _cute_exact_div_fast_f32x2",
             "_cute_exp_f32x2_parts": "from helion._compiler.cute.device.ptx import exp_f32x2_parts as _cute_exp_f32x2_parts",
+            "_cute_log1p_f32x2": "from helion._compiler.cute.epilogue_helpers import log1p_f32x2 as _cute_log1p_f32x2",
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",
             "_cute_copysign": "from helion._compiler.cute.copysign import copysign as _cute_copysign",
             "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
@@ -6541,6 +6607,12 @@ class CuteBackend(Backend):
                 else None
             )
             launched = device_function.cute_state.lanes.launch_block
+            if device_function.cute_state.lanes.register_gather_x_warp and (
+                launched is None or launched[0] != 32
+            ):
+                raise self.unsupported(
+                    f"computed register gather requires a full 32-lane x axis, got {block_arg}"
+                )
             if device_function.cute_state.lanes.shared_fragment_uses_warps and (
                 launched is None or math.prod(launched) % 32 != 0
             ):
@@ -7342,6 +7414,7 @@ class CuteBackend(Backend):
         from .coalesced_transpose_copy import lower_coalesced_transpose_copy
         from .direct_affine_lowering import try_lower_direct_affine_root
         from .ordered_column_sum import lower_ordered_columns
+        from .pointwise_row_packets import lower_pointwise_row_packets
         from .single_row_publication import partition_row_publication
         from .thread_budget import record_root_read_axes
         from .warp_row_partition import partition_row_sums
@@ -7350,6 +7423,8 @@ class CuteBackend(Backend):
         if lower_coalesced_transpose_copy(codegen, grid_state, body):
             return True
         if lower_ordered_columns(codegen, grid_state, body):
+            return True
+        if lower_pointwise_row_packets(codegen, grid_state, body):
             return True
         partition_row_sums(codegen, grid_state, body)
         partition_row_publication(codegen, grid_state, body)
@@ -7947,9 +8022,13 @@ class CuteBackend(Backend):
     def demote_loop_tile_vec_stores(
         self, strategy: TileStrategy, block_ids: list[int]
     ) -> None:
+        from .memory_ops import CuteLaneRelocation
         from .memory_ops import demote_reordered_tile_vec_stores
 
         for block_id in block_ids:
             context = strategy.fn.lane_contexts[block_id]
-            assert context.vloop is not None
+            assert context.vloop is not None and context.lane_body is not None
+            CuteLaneRelocation(
+                context.lane_body, context.vloop, context.relocated
+            ).restore(context.vloop.body, strategy.fn)
             demote_reordered_tile_vec_stores(context, strategy.fn, context.vloop.body)

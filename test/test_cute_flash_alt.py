@@ -44,7 +44,7 @@ from helion._compiler.cute.flash_schedule import verify_flash_schedule
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing import skipIfNotCUDA
-from helion._testing.cute_sass import skip_unless_nvdisasm_runs
+from helion._testing.cute_sass import skip_unless_cute_dsl_dumps_sass
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
@@ -1107,6 +1107,8 @@ def _spilled_base_waits(texts: list[str], window: int = 6) -> list[str]:
     return found
 
 
+# A child interpreter compiles the kernel with the SASS kept: slow tier.
+@pytest.mark.slow
 @skipIfNotCUDA()
 def test_spin_waits_address_their_barriers_uniformly_in_the_sass(
     tmp_path: Path,
@@ -1124,7 +1126,7 @@ def test_spin_waits_address_their_barriers_uniformly_in_the_sass(
     # The child runs this file as a script, so ``sys.path[0]`` is test/, not
     # the repository root the ``test.*`` imports need: hand it the root.
     root = Path(cast("str", helion.__file__)).resolve().parents[1]
-    skip_unless_nvdisasm_runs()
+    skip_unless_cute_dsl_dumps_sass()
     result = subprocess.run(
         [sys.executable, os.path.abspath(__file__), "sass"],
         cwd=root,
@@ -1144,8 +1146,10 @@ def test_spin_waits_address_their_barriers_uniformly_in_the_sass(
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    sass_files = sorted(tmp_path.glob("*.sass"))
-    assert len(sass_files) == 1, sass_files
+    # Only the Helion kernel's: the DSL also dumps any other CuTe kernel the
+    # process compiles (e.g. ones PyTorch builds on import).
+    sass_files = sorted(tmp_path.glob("*_helion_cute_launch_*.sass"))
+    assert len(sass_files) == 1, sorted(tmp_path.glob("*.sass"))
     texts = _sass_instructions(sass_files[0].read_text())
     waits = [t for t in texts if "TRYWAIT" in t]
     spilled = _spilled_base_waits(texts)

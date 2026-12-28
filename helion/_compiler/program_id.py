@@ -1554,8 +1554,8 @@ class L2GroupingProgramIDs(ProgramIDs):
             # Cluster-aware grouped decode (tcgen05 cluster_n > 1). The
             # CUTLASS persistent scheduler hands the ``cluster_n`` CTAs
             # paired along the cluster's N axis the same tile_m and
-            # consecutive tile_n — virtual pids exactly ``num_pid_m``
-            # apart — and the A multicast fills every peer's SMEM half
+            # consecutive tile_n (virtual pids ``num_pid_m`` apart in an
+            # (M, N) grid) and the A multicast fills every peer's SMEM half
             # from one TMA load issued for that shared tile_m. The plain
             # grouped decode below permutes each CTA's virtual pid
             # independently, so peers can decode DIFFERENT tile_m and
@@ -1678,7 +1678,9 @@ class L2GroupingProgramIDs(ProgramIDs):
         which the tcgen05 persistent layout asserts on before any launch.
         The padding gate in cute_mma (N tile count divisible by
         cluster_n) keeps the box decode a bijection over in-range tiles
-        for every launchable grid.
+        of an (M, N) grid. The boxes of an (N, M) grid pair the M tiles:
+        ``Tcgen05PersistentProgramIDs.decode_cluster_n`` keeps them where
+        that count is known to be even, and groups single tiles otherwise.
         """
         assert self.parent_strategy is not None
         return self.parent_strategy.decode_cluster_n()

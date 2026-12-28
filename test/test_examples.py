@@ -55,7 +55,6 @@ from helion._testing import skipIfPallasTpu
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessTensorDescriptor
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
@@ -295,7 +294,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @xfailIfPallas("missing barrier implementation")
-    @skipIfXPU("Split-K barrier not supported on XPU backend")
     def test_split_k_barrier(self):
         m, k, n = 64, 512, 64
         a = torch.randn([m, k], device=DEVICE, dtype=torch.float32)
@@ -719,7 +717,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfXPU("Failed on XPU - https://github.com/pytorch/helion/issues/795")
     def test_template_via_closure1(self):
         bias = torch.randn([1, 512], device=DEVICE, dtype=HALF_DTYPE)
         args = (
@@ -994,7 +991,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         "shape it exceeded the 300s per-test timeout"
     )
     @skipIfTileIR("precision differences with bf16xint16 operations on tileir")
-    @skipIfXPU("precision differences with bf16xint16 operations on xpu")
     def test_bf16xint16(self):
         reference_bf16xint16_pytorch = import_example(
             "bf16xint16_gemm"
@@ -1974,7 +1970,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         self.assertEqual(config.config["cute_mma_dag"], "tcgen05")
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfXPU("failure on XPU")
     def test_attention_block_pointer(self):
         args = (
             torch.randn(2, 32, 1024, 64, dtype=HALF_DTYPE, device=DEVICE),
@@ -2130,7 +2125,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @xfailIfPallas("Pallas rejects int64 inputs (jagged offsets)")
-    @skipIfXPU("Jagged tensor operations not fully supported on XPU")
     @skipIfRefEager("hl.jagged_tile does not support ref mode yet")
     def test_jagged_dense_bmm(self):
         mod = import_path(EXAMPLES_DIR / "jagged_dense_bmm.py")
@@ -2389,7 +2383,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
-    @skipIfXPU("failure on XPU")
     def test_attention_persistent_interleaved_l2_grouping(self):
         """Test attention with persistent interleaved execution and L2 grouping for optimal performance."""
         args = (
@@ -2998,7 +2991,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         self.assertIs(inductor_decomp.select_decomp_table()[silu], inductor_silu)
 
     @xfailIfPallas("tensor-derived if-predicates not supported")
-    @skipIfXPU("Jagged tensor operations not fully supported on XPU")
     def test_jagged_hstu_attn(self):
         batch_size = 4
         max_seq_len = 64
@@ -3068,7 +3060,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             )
 
     @xfailIfPallas("tensor-derived if-predicates not supported")
-    @skipIfXPU("Jagged tensor operations not fully supported on XPU")
     def test_jagged_hstu_attn_masks_sequence_tails(self):
         max_seq_len, heads, head_dim = 16, 1, 16
         total_seq_len = 5
@@ -3533,11 +3524,9 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     # Pallas f32 succeeds under CPU emulation but fails on TPU.
     @skipIfPallas("Pallas int32 gather coverage uses test_gather_gemv_half")
-    @skipIfXPU("Timeout on XPU")
     def test_gather_gemv(self):
         self._check_gather_gemv(torch.float32)
 
-    @skipIfXPU("Timeout on XPU")
     @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_gather_gemv_half(self):
         self._check_gather_gemv(HALF_DTYPE, atol=0.2, rtol=0.2)
@@ -3545,7 +3534,6 @@ class TestExamples(RefEagerTestBase, TestCase):
     # On Pallas ``gather_gemv`` is the kernel that converts the whole table
     # before its loop, as it did for every backend: the interpreter then
     # stops where test_gather_gemv_half does.
-    @skipIfXPU("Timeout on XPU")
     @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
     def test_gather_gemv_int8(self):
         """The tritonbench operator's input format: one-byte weights, which
@@ -3995,7 +3983,6 @@ class TestExamples(RefEagerTestBase, TestCase):
                 block_sizes=[16, 8],
             )
 
-    @skipIfXPU("Timeout on XPU")
     def test_fused_linear_jsd(self):
         args, expected = self._fused_linear_jsd_case()
         check_example(
@@ -4006,7 +3993,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             block_sizes=[64],
         )
 
-    @skipIfXPU("Timeout on XPU")
     # Pallas has no reduction_loops: it would rerun the persistent config.
     @onlyBackends(["triton", "cute"])
     def test_fused_linear_jsd_rolled(self):
@@ -4548,7 +4534,6 @@ class TestExamples(RefEagerTestBase, TestCase):
     @skipIfSharedMemoryLessThan(
         131072, reason="block sizes exceed device shared memory limit"
     )
-    @skipIfXPU("Squeeze-and-excitation network not supported on XPU")
     def test_squeeze_and_excitation_net_fwd(self):
         self._check_squeeze_and_excitation_net_fwd(automatic=False)
 
@@ -4638,7 +4623,6 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @xfailIfPallas("conflicting tiling patterns")
     @skipIfA10G("failure on a10g")
-    @skipIfXPU("Squeeze-and-excitation network not supported on XPU")
     def test_squeeze_and_excitation_net_bwd_dc(self):
         t, _grads, _grad_cb, _grad_c = self._squeeze_and_excitation_net_bwd_inputs()
 
@@ -4667,7 +4651,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @skipIfA10G("failure on a10g")
-    @skipIfXPU("Squeeze-and-excitation network not supported on XPU")
     def test_squeeze_and_excitation_net_bwd_dx(self):
         t, grads, _grad_cb, grad_c = self._squeeze_and_excitation_net_bwd_inputs()
 
@@ -4688,7 +4671,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @skipIfA10G("failure on a10g")
-    @skipIfXPU("ocloc compilation failure with 256-GRF kernel on XPU backend")
     def test_squeeze_and_excitation_net_bwd_da(self):
         t, grads, _grad_cb, grad_c = self._squeeze_and_excitation_net_bwd_inputs()
 
@@ -4705,7 +4687,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         )
 
     @skipIfA10G("failure on a10g")
-    @skipIfXPU("ocloc compilation failure with 256-GRF kernel on XPU backend")
     def test_squeeze_and_excitation_net_bwd_db(self):
         t, grads, grad_cb, _grad_c = self._squeeze_and_excitation_net_bwd_inputs()
 

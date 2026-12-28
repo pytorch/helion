@@ -86,7 +86,7 @@ def test_a_search_on_the_trace_behind_a_kernel_tries_the_dependent_launch(
     trace, the search keeps CUDA events and times no dependent launch, and
     neither does the search alone, nor the one behind ``_work`` in the
     ``cycle`` regime, whose worker reads CUDA-graph replays of cycles of
-    the two kernels whichever timer the search settled on. (On a B200 the
+    the two kernels, including its initial population. (On a B200 the
     dependent launch starts under the tail of ``_work``, reads shorter by
     the launch gap and is returned. The test does not ask for that: the
     search decides by readings of separate windows, which the scripted
@@ -158,6 +158,7 @@ def test_a_search_on_the_trace_behind_a_kernel_tries_the_dependent_launch(
 
     assert in_cycles._benchmark_prelude is not None
     assert in_cycles.settings.autotune_prelude_regime == "cycle"
+    assert not in_cycles.reads_kernel_durations
     assert not dependents(in_cycles)
     assert not in_cycles._reads_launch_gaps()
 

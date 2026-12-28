@@ -24,6 +24,7 @@ from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import exposed_reads
+from ._ast_pass_utils import is_reduction_chunk_loop
 from ._ast_pass_utils import nontrivial_rename_names
 from ._ast_pass_utils import substitute_names
 from .packet_access import call_write_roots
@@ -81,11 +82,7 @@ def _is_pure_iter_expr(expr: ast.expr) -> bool:
 def _is_pure_read_only_sweep(loop: ast.For) -> bool:
     """Whether ``loop`` is a pure read-only rolled sweep (no memory writes,
     barriers, collectives, inplace writes or unstructured control flow)."""
-    if (
-        not isinstance(loop.target, ast.Name)
-        or not loop.target.id.startswith("roffset_")
-        or loop.orelse
-    ):
+    if not is_reduction_chunk_loop(loop) or loop.orelse:
         return False
     if ReadWrites.from_ast(loop).inplace_writes:
         return False
@@ -526,11 +523,7 @@ def _fuse_stmt_list(
     while changed:
         changed = False
         loop_indices = [
-            idx
-            for idx, stmt in enumerate(result)
-            if isinstance(stmt, ast.For)
-            and isinstance(stmt.target, ast.Name)
-            and stmt.target.id.startswith("roffset_")
+            idx for idx, stmt in enumerate(result) if is_reduction_chunk_loop(stmt)
         ]
         for pos in range(len(loop_indices) - 1):
             i1, i2 = loop_indices[pos], loop_indices[pos + 1]

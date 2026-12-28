@@ -15,6 +15,8 @@ from typing import Callable
 from typing import Literal
 from typing import cast
 
+import torch
+
 from .._compat import warps_to_threads
 from ..exc import AutotuneError
 from ..exc import InvalidConfig
@@ -25,6 +27,7 @@ from ..runtime.config import _copy_config_structure
 from ..runtime.config_cache import ConfigSet
 from .block_id_sequence import BlockIdSequence
 from .compiler_coverage import same_value
+from .config_fragment import BlockSizeFragment
 from .config_fragment import Category
 from .config_fragment import ConfigSpecFragment
 from .config_fragment import EnumFragment
@@ -378,7 +381,10 @@ class ConfigGeneration:
 
     def flatten(self, config: Config) -> FlatConfig:
         """Inverse of unflatten: convert a Config to a FlatConfig."""
-        result = self._fragment_default_flat()
+        # Without the backend's repair, which is for the default's block sizes:
+        # an option that ``config`` leaves out would come back with what the
+        # repair chose for them.
+        result = self._slot_defaults()
         flat_fields = self._flat_fields()
         for key, (indices, is_sequence) in self._key_to_flat_indices.items():
             if key not in config.config:
@@ -697,6 +703,18 @@ class ConfigGeneration:
         assert len(flat_values) == len(self.flat_spec)
         if repair:
             self.extension.repair_flat_config(flat_values)
+        slots, is_sequence = self._key_to_flat_indices.get(
+            "reduction_loops", ((), False)
+        )
+        if is_sequence and "reduction_loops" in self._override_values:
+            # The row of an override ``reduction_loops=[4]`` holds the 4, which
+            # the slot refuses (``ReductionLoopSpec``: 8 and up). Read it as the
+            # 8: the override is written over it below.
+            for i in slots:
+                chunk, choices = flat_values[i], self.flat_spec[i]
+                assert isinstance(chunk, int)
+                assert isinstance(choices, BlockSizeFragment)
+                flat_values[i] = min(max(chunk, choices.low), choices.high)
         count: itertools.count[int] = itertools.count()
         if self._field_view is not None or not fix_invalid:
             config = self.config_spec._flat_config_from_fields(
@@ -810,7 +828,12 @@ class ConfigGeneration:
     ) -> None:
         """Halve the block sizes until their product fits ``num_warps`` warps
         of ``max_elements_per_thread`` elements each."""
-        num_threads = warps_to_threads(cast("int", flat_config[self.num_warps_index]))
+        num_warps = cast("int", flat_config[self.num_warps_index])
+        num_threads = (
+            warps_to_threads(num_warps, self.config_spec.device)
+            if torch.version.hip is not None
+            else warps_to_threads(num_warps)
+        )
         # Respect the backend's per-tile element ceiling (Triton: 2**20;
         # Pallas: None, since the real bound is VMEM bytes). Unit-test
         # callers may invoke shrink_config without an active environment;
@@ -844,9 +867,13 @@ class ConfigGeneration:
         Returns:
             The default flat configuration values.
         """
+        config = self._slot_defaults()
+        self.extension.repair_flat_config(config)
+        return config
+
+    def _slot_defaults(self) -> FlatConfig:
         config = [spec.default() for spec in self.flat_spec]
         self._shrink_for_numel_constraints(config)
-        self.extension.repair_flat_config(config)
         return config
 
     def default_flat(self) -> FlatConfig:
@@ -857,6 +884,18 @@ class ConfigGeneration:
             The default flat configuration values.
         """
         return self._fragment_default_flat()
+
+    def _seed_pair(self, flat: FlatConfig) -> tuple[FlatConfig, Config]:
+        """``canonicalize_flat`` of a seed's row, with the config that a search
+        times for the row it returns."""
+        flat, config = self.canonicalize_flat(flat)
+        if self._override_values:
+            # A decode writes the overrides last, so the row that holds them can
+            # decode to another config. ``cute_pdl=True`` over a row without
+            # dependent launch gives a config without ``cute_pdl_release``, and
+            # the row with it one that names ``cute_pdl_release="auto"``.
+            config = self.unflatten(_copy_config_structure(flat))
+        return flat, config
 
     def transfer_seed(
         self,
@@ -875,14 +914,30 @@ class ConfigGeneration:
         defends its title in the final selection
         (``PopulationBasedSearch._resolve_defending_default``) share this
         transfer, so that default resolves to the config of the seed it is.
-        A directly callable seed starts from its ordinary normalized values.
+        A directly callable seed starts from its ordinary normalized values,
+        and under overrides from those of the config that the kernel runs then.
+        An override can set what the seed leaves out, its ``block_sizes`` say,
+        or what one of its options needs: ``normalize`` keeps the unroll factor
+        of a grid loop only under a persistent ``pid_type``.
         """
+        if self._override_values:
+            # (Not every seed goes with the overrides. The others are read
+            # alone, and the decode of their row applies the overrides.)
+            with contextlib.suppress(*_SEED_ERRORS):
+                run = self.config_spec._config_from_requested_values(
+                    {
+                        key: _copy_config_structure(value)
+                        for key, value in config.config.items()
+                    }
+                )
+                self.config_spec._use_own_names(run.config)
+                return self._seed_pair(self.flatten(self._apply_overrides(run)))
         try:
             # A donor that fails direct-call normalization can still project
             # onto this search's fields and fixed overrides.
             with contextlib.suppress(*_SEED_ERRORS):
                 config = self.config_spec.normalized_config(config)
-            return self.canonicalize_flat(self.flatten(config))
+            return self._seed_pair(self.flatten(config))
         except _SEED_ERRORS as e:
             if log_func is not None:
                 log_func(f"Failed to transfer {label}: {e}")
@@ -1092,17 +1147,24 @@ class ConfigGeneration:
         if n <= 0:
             # (a population of no size is the default alone)
             return result
-        for flat, _config in self.user_seed_flat_config_pairs(
+        # By config, not by row. The default's row holds no overrides, so a
+        # seed that decodes to the same config can have another row. And a
+        # row with 0 for a Boolean tunable equals one with False, which can
+        # give other code.
+        taken = ConfigSet() if default is None else ConfigSet([default[1]])
+        for flat, config in self.user_seed_flat_config_pairs(
             user_seed_configs, log_func
         ):
-            if any(flat == existing for existing in result):
+            if config in taken:
                 continue
+            taken.add(config)
             result.append(flat)
             if len(result) >= n:
                 return result[:n]
-        for flat, _config in self.seed_flat_config_pairs(log_func):
-            if any(flat == existing for existing in result):
+        for flat, config in self.seed_flat_config_pairs(log_func):
+            if config in taken:
                 continue
+            taken.add(config)
             result.append(flat)
             if len(result) >= n:
                 return result[:n]

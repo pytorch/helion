@@ -19,10 +19,12 @@ import pytest
 import sympy
 import torch
 from torch._dynamo.source import LocalSource
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
+from helion import _compat
 from helion._argument_device import _find_argument_device
 from helion._compiler.backend_registry import get_backend_class
 from helion._compiler.compile_environment import RuntimeInputSpecialization
@@ -59,6 +61,172 @@ SECOND = BooleanFragment()
 SELECTOR = BooleanFragment()
 FIRST_CONTAINER = (FIRST,)
 SECOND_CONTAINER = (SECOND,)
+
+
+@onlyBackends(["triton"])
+@skipIfRefEager("binding constructs the dot constraints in compiled mode")
+@pytest.mark.parametrize("disable_heuristics", [True, False])
+def test_xpu_binding_keeps_dot_minimum_by_model(disable_heuristics, monkeypatch):
+    @helion.kernel(
+        backend="triton",
+        static_shapes=True,
+        autotune_effort="none",
+        disable_autotuner_heuristics=disable_heuristics,
+    )
+    def matmul(shape, x, y):
+        m, n = shape.size(0), y.size(1)
+        out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+        for i, j in hl.tile([m, n]):
+            out[i, j] = hl.dot(x[i, :], y[:, j])
+        return out
+
+    def captured(pair):
+        _, x, y = pair
+
+        def multiply(i, j):
+            return hl.dot(x[i, :], y[:, j])
+
+        return multiply
+
+    def properties(device):
+        index = device.index if isinstance(device, torch.device) else device
+        product = 1 if index == 1 else 0
+        return types.SimpleNamespace(
+            name=f"model-{product}",
+            device_id=product,
+            gpu_subslice_count=128,
+            has_fp64=True,
+        )
+
+    intel = types.ModuleType("triton.backends.intel.compiler")
+    intel.min_dot_size = lambda props: lambda lhs, rhs: (8 << props["device_id"], 8, 16)
+    # Before torch 2.12 a fake tensor may initialize a real GPU context,
+    # including when another fake tensor is created while binding.
+    monkeypatch.setattr(
+        "torch._subclasses.fake_tensor.init_gpu_context",
+        lambda *args, **kwargs: None,
+        raising=False,
+    )
+    with FakeTensorMode():
+        pairs = [
+            tuple(
+                torch.empty(
+                    (256, 256), dtype=torch.float16, device=torch.device("xpu", d)
+                )
+                for _ in range(3)
+            )
+            for d in range(3)
+        ]
+    # Restore this entry alone. Binding can import native extensions
+    # that cannot be loaded twice in one process.
+    monkeypatch.setitem(sys.modules, "triton.backends.intel.compiler", intel)
+    # No properties from this simulated Intel backend may outlive the test.
+    _compat._min_dot_size.cache_clear()
+    _compat._xpu_model.cache_clear()
+    _compat.get_device_name.cache_clear()
+    try:
+        with (
+            patch.object(torch.xpu, "is_available", return_value=True),
+            patch.object(torch.xpu, "device_count", return_value=3),
+            patch.object(torch.xpu, "current_device", return_value=0),
+            patch.object(torch.xpu, "get_device_properties", properties),
+        ):
+            first, second, same = (matmul.bind(pair) for pair in pairs)
+            assert first is same
+            assert first is not second
+            assert first.config_spec.block_sizes[0].min_size == 8
+            assert second.config_spec.block_sizes[0].min_size == 16
+            assert matmul.bind(pairs[1]) is second
+            assert first._base_spec_key != second._base_spec_key
+            assert matmul._base_specialization_key(pairs[2]) == first._base_spec_key
+            assert first._base_spec_key in matmul._specialize_extra
+            assert second._base_spec_key in matmul._specialize_extra
+            # The shape input remains fixed and both dot operands move.
+            mixed = matmul.bind((pairs[0][0], *pairs[1][1:]))
+            assert mixed is not first
+            assert mixed.config_spec.block_sizes[0].min_size == 16
+            assert matmul.bind((pairs[0][0], *pairs[2][1:])) is first
+            cpu = torch.empty(256)
+            left = matmul.bind((cpu, *pairs[0][1:]))
+            right = matmul.bind((cpu, *pairs[1][1:]))
+            assert left.config_spec.block_sizes[0].min_size == 8
+            assert right.config_spec.block_sizes[0].min_size == 16
+            if not disable_heuristics:
+                return
+            # Test the callable signature without running an Intel kernel.
+            keys = [
+                matmul._base_specialization_key((cpu, cpu, captured(pair)))
+                for pair in pairs
+            ]
+            assert keys[0] != keys[1]
+            assert keys[0] == keys[2]
+
+            class Hidden(torch.Tensor):
+                @property
+                def device(self):
+                    raise AssertionError("device of a constexpr payload was read")
+
+            unused = torch.empty(1).as_subclass(Hidden)
+            kernel = helion.kernel(_unread_constexpr, ref_mode=helion.RefMode.EAGER)
+            args = (pairs[0][0], (unused,))
+            assert kernel.bind(args) is kernel.bind(args)
+    finally:
+        _compat._xpu_model.cache_clear()
+        _compat._min_dot_size.cache_clear()
+        _compat.get_device_name.cache_clear()
+
+
+@onlyBackends(["triton"])
+def test_fullgraph_capture_specializes_xpu_model_by_ordinal(monkeypatch):
+    # Prepared calls without fusion read the model while Dynamo is
+    # tracing. Exercise that lookup even on a host with no XPU.
+    def use_model(x, device):
+        model, product = _compat.xpu_model(device)
+        return x + (1 if (model, product) == ("Intel", "42") else 2)
+
+    monkeypatch.setattr(_compat, "_xpu_model", _compat._xpu_model.__wrapped__)
+    monkeypatch.setattr(torch.xpu, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.xpu,
+        "get_device_properties",
+        lambda device: types.SimpleNamespace(name="Intel", device_id=42 + device.index),
+    )
+    x = torch.zeros(1)
+    compiled = torch.compile(use_model, backend="eager", fullgraph=True)
+    for index in (0, 1, 0):
+        torch.testing.assert_close(
+            compiled(x, torch.device("xpu", index)), x + index + 1
+        )
+
+
+@onlyBackends(["triton"])
+def test_xpu_binding_key_resolves_indexless_device_before_model_lookup(monkeypatch):
+    monkeypatch.setattr(_compat, "_xpu_model", _compat._xpu_model.__wrapped__)
+
+    @helion.kernel(backend="triton", disable_autotuner_heuristics=True)
+    def kernel(device, x):
+        return x
+
+    args = (torch.device("xpu"), torch.empty(1))
+
+    def properties(device):
+        return types.SimpleNamespace(name="Generic XPU", device_id=device.index)
+
+    with (
+        patch.object(torch.xpu, "is_available", return_value=True),
+        patch.object(torch.xpu, "device_count", return_value=2),
+        patch.object(torch.xpu, "current_device", return_value=0) as current,
+        patch.object(torch.xpu, "get_device_properties", properties),
+    ):
+        base = kernel._base_specialization_key(args)
+        fast = kernel._fast_dispatch_key(args)
+        assert fast is not None
+        current.return_value = 1
+        assert kernel._base_specialization_key(args) != base
+        assert kernel._fast_dispatch_key(args) != fast
+        current.return_value = 0
+        assert kernel._base_specialization_key(args) == base
+        assert kernel._fast_dispatch_key(args) == fast
 
 
 @helion.kernel(autotune_effort="none")
@@ -3837,6 +4005,54 @@ def test_closure_tensors_are_in_the_exact_metadata():
 
 class _Derived(torch.Tensor):
     pass
+
+
+@onlyBackends(["triton"])
+def test_xpu_tensor_subclass_keys_do_not_invoke_device_overrides(monkeypatch):
+    class Wrapper(torch.Tensor):
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            raise AssertionError("dispatch should not run while reading a device")
+
+    @helion.kernel(
+        backend="triton", static_shapes=True, disable_autotuner_heuristics=True
+    )
+    def kernel(shape, x):
+        return x
+
+    shape = torch.empty(4)
+    left = torch.empty(4).as_subclass(_Derived)
+    right = torch.empty(4).as_subclass(_Derived)
+    devices = (torch.device("xpu", 0), torch.device("xpu", 1))
+    monkeypatch.setattr(torch.version, "xpu", "test")
+    monkeypatch.setattr(
+        sys.modules["helion.runtime.kernel"],
+        "xpu_model",
+        lambda device: ("test", str(device.index)),
+    )
+    with patch(
+        "helion.runtime.kernel._native_device",
+        side_effect=lambda tensor: (
+            devices[0]
+            if tensor is left
+            else devices[1]
+            if tensor is right
+            else tensor.device
+        ),
+    ):
+        assert kernel._base_specialization_key(
+            (shape, left)
+        ) != kernel._base_specialization_key((shape, right))
+    # A wrapper has an XPU storage and dispatch key even on a CPU build.
+    wrappers = [
+        torch.Tensor._make_wrapper_subclass(
+            Wrapper, (4,), device=d, dtype=torch.float32, dispatch_device=True
+        )
+        for d in devices
+    ]
+    assert kernel._base_specialization_key(
+        (shape, wrappers[0])
+    ) != kernel._base_specialization_key((shape, wrappers[1]))
 
 
 class _RestridedParameter(torch.nn.Parameter):

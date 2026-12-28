@@ -578,6 +578,11 @@ def _read_counts(root: ast.AST) -> Counter[str]:
     return +read
 
 
+# Statements that hold no statement list: what one reads and binds changes
+# only when the statement itself is rewritten.
+_SIMPLE_STATEMENTS = (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Expr)
+
+
 class _Kernel:
     """What the proofs read of the whole kernel: how often each name is
     bound and read, and the constants bound to names."""
@@ -589,6 +594,37 @@ class _Kernel:
         self.bound.update(self.rebound_by_closure)
         # A nested function may keep a captured outer assignment live.
         self.read = _read_counts(ast.Module(body=definition.body, type_ignores=[]))
+        # The reads and bindings of each simple statement ``_folded_fill``
+        # has scanned, by id (each entry holds its statement, so the id stays
+        # its own): every load scans the statements after it, which in a
+        # kernel of hundreds of masked loads cost two walks of each statement
+        # per load.  The pass rewrites only the load and select statements it
+        # folds, and drops their entries (``rewritten``).
+        self._scanned_reads: dict[int, tuple[ast.stmt, Counter[str]]] = {}
+        self._scanned_bindings: dict[int, tuple[ast.stmt, set[str]]] = {}
+
+    def statement_reads(self, stmt: ast.stmt) -> Counter[str]:
+        """``_read_counts(stmt)``."""
+        if not isinstance(stmt, _SIMPLE_STATEMENTS):
+            return _read_counts(stmt)
+        entry = self._scanned_reads.get(id(stmt))
+        if entry is None:
+            entry = self._scanned_reads[id(stmt)] = (stmt, _read_counts(stmt))
+        return entry[1]
+
+    def statement_bindings(self, stmt: ast.stmt) -> set[str]:
+        """``binding_names(stmt)``."""
+        if not isinstance(stmt, _SIMPLE_STATEMENTS):
+            return binding_names(stmt)
+        entry = self._scanned_bindings.get(id(stmt))
+        if entry is None:
+            entry = self._scanned_bindings[id(stmt)] = (stmt, binding_names(stmt))
+        return entry[1]
+
+    def rewritten(self, stmt: ast.stmt) -> None:
+        """Forget what ``stmt`` read and bound before the pass changed it."""
+        self._scanned_reads.pop(id(stmt), None)
+        self._scanned_bindings.pop(id(stmt), None)
 
     def single_use(self, name: str) -> bool:
         """Bound once in the kernel's body and read once.  (For the target
@@ -707,10 +743,10 @@ def _folded_fill(
         reader = None
         for later in range(position + 1, len(statements)):
             stmt = statements[later]
-            if _read_counts(stmt)[name]:
+            if kernel.statement_reads(stmt)[name]:
                 reader = later
                 break
-            if binding_names(stmt) & mask_names:
+            if kernel.statement_bindings(stmt) & mask_names:
                 return None
         if reader is None:
             return None
@@ -810,6 +846,7 @@ def predicate_element_loads(
                 assert isinstance(select, ast.Assign)
                 assert isinstance(select.value, ast.IfExp)
                 select.value = select.value.body
+                kernel.rewritten(select)
             elif policy is not None:
                 # Zero bits under a cache policy: the hinted predicated load
                 # that ``hint_element_loads`` writes for this statement.
@@ -830,5 +867,6 @@ def predicate_element_loads(
                 ),
                 stmt.value,
             )
+            kernel.rewritten(stmt)
             ast.fix_missing_locations(stmt)
     return definition.body

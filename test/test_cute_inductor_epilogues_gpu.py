@@ -275,6 +275,8 @@ def _general_fx_fp32_dags(
         elif mode == "trig_expm1_rsqrt":
             s = torch.rsqrt(torch.abs(bias[tn].to(torch.float32)) + 1.0)
             val = torch.sin(acc) + torch.expm1(acc * 0.1) * s
+        elif mode == "sine_and_cosine":
+            val = torch.sin(acc) + 2.0 * torch.cos(acc)
         elif mode == "deep_diamond":
             v = acc
             for _step in hl.static_range(25):
@@ -384,7 +386,14 @@ def test_general_fx_epilogue_activations_match_torch(mode: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "mode", ["pow_diamond", "trig_expm1_rsqrt", "deep_diamond", "rich_math"]
+    "mode",
+    [
+        "pow_diamond",
+        "trig_expm1_rsqrt",
+        "sine_and_cosine",
+        "deep_diamond",
+        "rich_math",
+    ],
 )
 def test_general_fx_epilogue_fp32_dags_match_torch(mode: str) -> None:
     torch.manual_seed(19)
@@ -398,7 +407,9 @@ def test_general_fx_epilogue_fp32_dags_match_torch(mode: str) -> None:
     aux[0, 3] = -0.0
     bound = _general_fx_fp32_dags._bind_isolated((x, w, bias, aux, mode))
     cfg = bound.config_spec.default_config()
-    assert "cute.gemm(" in bound.to_code(cfg)
+    code = bound.to_code(cfg)
+    assert "cute.gemm(" in code
+    assert ("cute.math.sincos(" in code) == (mode == "sine_and_cosine")
     actual = bound.compile_config(cfg)(x, w, bias, aux, mode)
     acc = x.float() @ w.float()
     if mode == "pow_diamond":
@@ -406,6 +417,8 @@ def test_general_fx_epilogue_fp32_dags_match_torch(mode: str) -> None:
     elif mode == "trig_expm1_rsqrt":
         s = torch.rsqrt(torch.abs(bias.float()) + 1.0)
         expected = torch.sin(acc) + torch.expm1(acc * 0.1) * s
+    elif mode == "sine_and_cosine":
+        expected = torch.sin(acc) + 2.0 * torch.cos(acc)
     elif mode == "deep_diamond":
         v = acc
         for _ in range(25):

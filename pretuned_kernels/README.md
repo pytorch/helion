@@ -65,15 +65,23 @@ pretuned_kernels/
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── sum_cute/                         # GB300 CuTe FP32 row sum from examples/sum.py
 ├── row_amax_cute/                    # GB300 CuTe maximum of each FP32 row
+├── mask_padded_routes_cute/          # GB300 CuTe route masking and score gradient
+├── shared_expert_gate_cute/          # GB300 CuTe shared expert gate and its gradients
+├── pointwise_cute/                   # GB300 CuTe pointwise transforms
 ├── vector_norm_cute/                 # GB300 CuTe Euclidean norm of each FP32 row
 ├── l2_normalize_cute/                # GB300 CuTe BF16 row normalization with the inverse L2 norm saved in FP32
 ├── logsumexp_cute/                   # GB300 CuTe log of the sum of exponentials of each FP32 row
+├── group_norm_cute/                  # GB300 FP32 group normalization with saved statistics
+├── instance_norm_cute/               # GB300 BF16 instance normalization with saved statistics
+├── weight_norm_cute/                 # GB300 FP32 weight normalization with saved norms
 ├── gather_gemv_cute/                 # B200/GB300 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── dist_moe/                         # GB300 CuTe: Dist-MoE's kernels of pretuned_kernels/dist_moe/kernels
 ├── matmul_cute/                      # GB300 BF16 matrix multiplication from examples/matmul.py
 ├── bmm_cute/                         # GB300 BF16 batch matrix multiplication from examples/bmm.py
 ├── addmm_cute/                       # GB300 BF16 matrix multiplication with a residual
 ├── baddbmm_cute/                     # GB300 BF16 batched matrix multiplication with a residual
+├── addmv_cute/                       # GB300 FP32 matrix-vector product with a bias
+├── chunk_bmm_cute/                   # GB300 BF16 batched products with a sequence mask
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -121,9 +129,15 @@ discovery files.
 | `vector_add` | `2**i for i in range(19, 29)` | `x + y` |
 | `sum_cute` | FP32 row sums for 32768 × 1024, 16384 × 3072, 8192 × 4096 and 8192 × 8192 on GB300 | Eager PyTorch, Inductor and Helion Triton |
 | `row_amax_cute` | Maximum of each FP32 row at 16384 × 3072 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `mask_padded_routes_cute` | Padding mask for expert IDs, FP32 scores and the score gradient at 262144 tokens and 6, 8, 10 or 16 routes per token (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
+| `shared_expert_gate_cute` | BF16 gate and its gradients on 16,384 tokens at widths 2048, 2560, 3072, 4096 and 8192 (GB300) | Eager PyTorch and [TorchTitan's Triton kernel](https://github.com/SherlockNoMad/torchtitan_kernels/tree/d2e40da01c980a82b92371dbfd8122a6963aaba3) when installed |
+| `pointwise_cute` | Threshold, hardsigmoid, heaviside, addcdiv, sinc, where, and `cosh_`, `log1p_` and `rsqrt_` in place, on 67,108,864 FP32 or 33,554,432 BF16 values (GB300) | Eager PyTorch and stock torch.compile with default pointwise autotuning |
 | `vector_norm_cute` | Euclidean norm of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `l2_normalize_cute` | BF16 row normalization with the inverse L2 norm saved in FP32 at 262144 × 128 (GB300) | PyTorch, tuned Inductor and Helion Triton |
 | `logsumexp_cute` | Log of the sum of exponentials of each FP32 row at 8192 × 4096 (GB300) | PyTorch, tuned Inductor and Helion Triton |
+| `group_norm_cute` | [FP32 group norm](group_norm_cute/group_norm_cute.py) at 128 × 512 × 512 with 128 groups. Computes the variance from centered values and saves the input and statistics (GB300) | PyTorch, default and tuned Inductor |
+| `instance_norm_cute` | [BF16 instance norm](instance_norm_cute/instance_norm_cute.py) at 16 × 16 × 1024 with affine parameters and saved FP32 statistics (GB300) | PyTorch, default and tuned Inductor |
+| `weight_norm_cute` | [FP32 weight norm](weight_norm_cute/weight_norm_cute.py) at 4096 × 256 with a saved norm per row (GB300) | PyTorch, default and tuned Inductor |
 | `rms_norm_fwd_cute` | GB300 BF16 RMSNorm with saved inverse RMS, using the same four input shapes as `sum_cute` | PyTorch, Inductor, Helion Triton and Quack when installed (`quack-kernels==0.6.5` for the measured configs) |
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
@@ -154,6 +168,8 @@ discovery files.
 | `bmm_cute` | Four [GB300 BF16 batched products](bmm_cute/bmm_cute.py), including both 16-way layouts | PyTorch, Inductor and Quack when installed |
 | `addmm_cute` | [GB300 BF16 addmm](addmm_cute/addmm_cute.py) at 4096 × 4096 × 4096 with a full residual, contiguous or transposed right input | PyTorch, Inductor and Quack when installed |
 | `baddbmm_cute` | [GB300 batched addmm](baddbmm_cute/baddbmm_cute.py) with 16 BF16 products at widths 1024 and 2048, rounding once after the residual | PyTorch, Inductor and Quack when installed |
+| `addmv_cute` | [FP32 matrix-vector product plus bias](addmv_cute/addmv_cute.py) at 4096 × 4096 and 1024 × 65536 (GB300) | PyTorch, default and tuned Inductor |
+| `chunk_bmm_cute` | [BF16 sequence-masked product](chunk_bmm_cute/chunk_bmm_cute.py) over full chunks of 128 and 256 tokens (GB300). Times both the product from `examples/bmm.py` and the mask | PyTorch, default and tuned Inductor |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |

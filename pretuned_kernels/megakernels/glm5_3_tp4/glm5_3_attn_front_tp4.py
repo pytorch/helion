@@ -1,8 +1,9 @@
 # ruff: noqa: ANN001, ANN201, ANN202
 # pyrefly: ignore-errors
-"""GLM-5.3 (GlmMoeDsa) MLA prologue for a TP4 speculative-verify window (one
-request, T <= 8 tokens), from the layer's input RMSNorm output to the FP8
-queries and the window's MLA cache rows, as one persistent Gluon megakernel.
+"""GLM-5.3 (GlmMoeDsa) MLA prologue for a TP4 speculative-verify step (1-8
+requests' windows of 6 rows, T <= 64 tokens: each row has its own position and
+cache slot), from the layer's input RMSNorm output to the FP8 queries and the
+step's MLA cache rows, as one persistent Gluon megakernel.
 
 Per rank: 16 heads. The roots:
 
@@ -132,8 +133,22 @@ def mk_config(bound) -> helion.Config:
             **ring_config_fields(bound, REPLICATED_RING_LOADS),
             cross_loop_transport=transport,
         )
+    # The token tiles: the step's rows on one MMA (lanes: the next power of two,
+    # at least 16). Past 16 lanes (several requests' windows) the absorb's four
+    # FP32 q_b partial pipes ([lanes, K] each, two slots) outgrow the shared
+    # memory: its K box halves to 32 and the ring takes 3 slots (4 slots with
+    # the 32 box: 234 KB at 32 lanes, over the 227 KB limit).
+    rows = int(bound.fake_args[0].size(0))
+    lanes = max(16, 1 << (rows - 1).bit_length())
+    config = dict(CONFIG)
+    config["block_sizes"] = [
+        lanes if i % 2 == 0 else b for i, b in enumerate(CONFIG["block_sizes"])
+    ]
+    if lanes > 16:
+        config["block_sizes"][7] = 32
+        config["num_stages"] = 3
     return helion.Config(
-        **CONFIG,
+        **config,
         **ring_config_fields(bound, RING_LOADS),
         cross_loop_transport=transport,
     )
@@ -341,7 +356,11 @@ def glm5_3_attn_front_tp4(
     qk_head = q_b.size(0) // heads
     rope = qk_head - nope
     assert (
-        rows <= 8 and heads in (8, 16) and kv_lora == 512 and nope == 192 and rope == 64
+        rows <= 64
+        and heads in (8, 16)
+        and kv_lora == 512
+        and nope == 192
+        and rope == 64
     )
     dev = hidden_states.device
     # Literals: a module-level int reaches the kernel as a runtime scalar.
@@ -615,8 +634,12 @@ def compile_kernel(args: tuple):
 
 
 # The served windows: the target's verify window (EAGLE 5/1/6; the MTP draft
-# extend's is 6 too) and the MTP draft's decode step.
-TOKENS = (6, 1)
+# extend's is 6 too) and the MTP draft's decode step, of one request; 4 and 8
+# requests' windows, 8 requests' decode steps. ``ROWS`` (comma-separated)
+# overrides them.
+TOKENS = tuple(
+    int(t) for t in os.environ.get("ROWS", "6,1,24,48,8").split(",") if t.strip()
+)
 
 
 def _inputs(shape, layer: int, rank: int, tokens: int, device, context: int = 1000):

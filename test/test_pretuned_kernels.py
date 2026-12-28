@@ -10,9 +10,11 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import inspect
+import itertools
 import json
 import math
 import os
+import random
 import runpy
 import subprocess
 import sys
@@ -432,6 +434,150 @@ def test_rms_norm_fwd_cute_matches_the_measured_inputs() -> None:
     assert select(x, weight, 1e-6) is None
 
 
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_shared_expert_gate_table() -> None:
+    name = "shared_expert_gate_cute"
+    entry = _import_pretuned_kernel_module(name)
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    select = table.autotune_shared_expert_gate_cute
+    select_grad = table.autotune_shared_expert_gate_grad_cute
+
+    def tensor(width: int) -> SimpleNamespace:
+        shape = (entry.TOKENS, width)
+        return SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_cuda=True,
+            shape=shape,
+            device=torch.device("cuda:0"),
+            ndim=2,
+            size=shape.__getitem__,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 4096,
+        )
+
+    gate = tensor(1)
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        for width in entry.WIDTHS:
+            assert select(gate, tensor(width))
+            lanes = entry.lanes(width)
+            assert select_grad(gate, tensor(width), tensor(width), lanes)
+            assert select_grad(gate, tensor(width), tensor(width), 2 * lanes) is None
+            assert select_grad(gate, tensor(width), tensor(513), lanes) is None
+            another = 2560 if width == 2048 else 2048
+            assert select_grad(gate, tensor(width), tensor(another), lanes) is None
+        assert select(gate, tensor(513)) is None
+        assert select(tensor(2), tensor(2048)) is None
+        for change in (
+            {"dtype": torch.float16},
+            {"device": torch.device("cuda:1")},
+            {"data_ptr": lambda: 4112},
+            {"is_contiguous": lambda: False},
+        ):
+            other = SimpleNamespace(**(vars(tensor(2048)) | change))
+            assert select(gate, other) is None
+            assert select_grad(gate, other, tensor(2048), 32) is None
+            assert select_grad(gate, tensor(2048), other, 32) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert select(gate, tensor(2048)) is None
+        assert select_grad(gate, tensor(2048), tensor(2048), 32) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_pointwise_tables() -> None:
+    name = "pointwise_cute"
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    entry = _import_pretuned_kernel_module(name)
+    table = _import_pretuned_heuristic(name, "sm103")
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        for dtype, length in entry.LENGTHS.items():
+            x = SimpleNamespace(
+                is_cuda=True,
+                device=torch.device("cuda:0"),
+                shape=(length,),
+                dtype=dtype,
+                is_contiguous=lambda: True,
+                data_ptr=lambda: 4096,
+            )
+            for op, (kernel, _) in entry.OPERATIONS.items():
+                select = getattr(table, f"autotune_{op}")
+                others = [x] * (len(inspect.signature(kernel.fn).parameters) - 1)
+                if op == "where":
+                    assert select(x, x, x) is None  # the mask is not boolean
+                    others[0] = SimpleNamespace(**(vars(x) | {"dtype": torch.bool}))
+                assert select(*others, x)
+                for change in (
+                    {"shape": (length // 2,)},
+                    {"dtype": torch.float16},
+                    {"is_contiguous": lambda: False},
+                    {"data_ptr": lambda: 4112},
+                ):
+                    # Each argument is checked, the mask of ``where`` too.
+                    for i, arg in enumerate((*others, x)):
+                        args = [*others, x]
+                        args[i] = SimpleNamespace(**(vars(arg) | change))
+                        assert select(*args) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
+        assert table.autotune_threshold(x) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_route_mask_tables() -> None:
+    name = "mask_padded_routes_cute"
+    entry = _import_pretuned_kernel_module(name)
+    runner = _import_pretuned_runner()
+    assert name in runner.KERNELS and runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    forward = table.autotune_mask_padded_routes_cute
+    backward = table.autotune_mask_route_grad_cute
+
+    def sample(*shape: int, dtype: torch.dtype) -> SimpleNamespace:
+        return SimpleNamespace(
+            dtype=dtype,
+            device=torch.device("cuda:0"),
+            is_cuda=True,
+            shape=shape,
+            ndim=len(shape),
+            size=shape.__getitem__,
+            data_ptr=lambda: 4096,
+            is_contiguous=lambda: True,
+        )
+
+    mask = sample(entry.TOKENS, dtype=torch.bool)
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        for width in (*entry.ROUTES, 7):
+            ids = sample(entry.TOKENS, width, dtype=torch.int64)
+            scores = sample(entry.TOKENS, width, dtype=torch.float32)
+            assert bool(forward(ids, scores, mask)) == (width in entry.ROUTES)
+            assert bool(backward(scores, mask)) == (width in entry.ROUTES)
+        ids = sample(entry.TOKENS, 8, dtype=torch.int64)
+        scores = sample(entry.TOKENS, 8, dtype=torch.float32)
+        for change in (
+            {"dtype": torch.bfloat16},
+            {"is_contiguous": lambda: False},
+            {"data_ptr": lambda: 4112},
+        ):
+            other = SimpleNamespace(**(vars(scores) | change))
+            assert forward(ids, other, mask) is None
+            assert backward(other, mask) is None
+        assert forward(sample(entry.TOKENS, 6, dtype=torch.int64), scores, mask) is None
+        bad_ids = SimpleNamespace(**(vars(ids) | {"data_ptr": lambda: 4112}))
+        assert forward(bad_ids, scores, mask) is None
+        short = sample(4096, 8, dtype=torch.float32)
+        assert backward(short, sample(4096, dtype=torch.bool)) is None
+        bad_mask = SimpleNamespace(**(vars(mask) | {"data_ptr": lambda: 4112}))
+        assert forward(ids, scores, bad_mask) is None
+        assert backward(scores, bad_mask) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)):
+        assert forward(ids, scores, mask) is None
+        assert backward(scores, mask) is None
+
+
 _ROW_REDUCTIONS = {
     "row_amax_cute": ((16384, 3072), torch.float32),
     "vector_norm_cute": ((8192, 4096), torch.float32),
@@ -510,6 +656,97 @@ def test_sum_cute_selects_only_measured_inputs() -> None:
     assert select(sample((1, shape[1]))) is None
 
 
+def _gb300_tensor(
+    shape: tuple[int, ...],
+    columns: bool = False,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        device=torch.device("cuda"),
+        is_cuda=True,
+        dtype=dtype,
+        ndim=len(shape),
+        shape=shape,
+        size=lambda dim: shape[dim],
+        data_ptr=lambda: 4096,
+        is_contiguous=lambda: not columns,
+        mT=SimpleNamespace(is_contiguous=lambda: columns),
+    )
+
+
+_NORM_FORWARDS = ("group_norm_cute", "instance_norm_cute", "weight_norm_cute")
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", _NORM_FORWARDS)
+def test_normalization_table(name: str) -> None:
+    runner = _import_pretuned_runner()
+    assert runner.KERNELS.count(name) == 1
+    assert runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    module = _import_pretuned_kernel_module(name)
+    select = getattr(table, f"autotune_{name}")
+    dtype = torch.bfloat16 if name == "instance_norm_cute" else torch.float32
+    x = _gb300_tensor(module.SHAPE, dtype=dtype)
+    channels = x.shape[0] if name == "weight_norm_cute" else x.shape[1]
+    scale = _gb300_tensor((channels,), dtype=dtype)
+    if name == "group_norm_cute":
+        extra = (_gb300_tensor(scale.shape, dtype=dtype), 128, 1e-6)
+    elif name == "instance_norm_cute":
+        extra = (_gb300_tensor(scale.shape, dtype=dtype), 1e-5)
+    else:
+        extra = ()
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        assert select(x, scale, *extra) == table._CONFIG
+        assert select(scale, x, *extra) is None
+        if name == "group_norm_cute":
+            assert select(x, scale, scale, 64, 1e-6) is None
+        scale.data_ptr = lambda: 4112
+        assert select(x, scale, *extra) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert select(x, _gb300_tensor((channels,), dtype=dtype), *extra) is None
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", ["addmv_cute", "chunk_bmm_cute"])
+def test_addmv_and_chunk_bmm_presets(name: str) -> None:
+    runner = _import_pretuned_runner()
+    assert runner.KERNELS.count(name) == 1
+    assert runner._supported_hardware(name) == {"gb300"}
+    table = _import_pretuned_heuristic(name, "sm103")
+    module = _import_pretuned_kernel_module(name)
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
+        if name == "addmv_cute":
+            select = table.autotune_addmv_cute
+            for m, k in module.SHAPES:
+                bias, a, v = (
+                    _gb300_tensor(s, dtype=torch.float32) for s in ((m,), (m, k), (k,))
+                )
+                assert select(bias, a, v) == table._CONFIGS[m, k]
+                assert select(bias, a, a) is None
+                v.data_ptr = lambda: 4112
+                assert select(bias, a, v) is None
+        else:
+            assert module._product.fn is import_example("bmm").bmm.fn
+            product = table.autotune_chunk_bmm_cute
+            mask = table.autotune_zero_between_segments
+            for batch, tokens, width, k in module.SHAPES:
+                size = batch * tokens // width
+                a = _gb300_tensor((size, width, k))
+                b = _gb300_tensor((size, k, width), columns=True)
+                assert product(a, b) == table._PRODUCT[size, width]
+                assert product(a, _gb300_tensor(b.shape)) is None
+                values = _gb300_tensor((size, width, width))
+                ids = _gb300_tensor((size, width), dtype=torch.int32)
+                assert mask(values, ids) == table._MASK[size, width]
+                assert mask(values, a) is None
+                ids.data_ptr = lambda: 4112
+                assert mask(values, ids) is None
+
+
 @pytest.mark.cpu_only
 @onlyBackends(["cute"])
 @pytest.mark.parametrize("name", ["addmm_cute", "baddbmm_cute"])
@@ -518,19 +755,7 @@ def test_residual_matrix_presets_match_measured_layouts(name: str) -> None:
     assert runner.KERNELS.count(name) == 1
     assert runner._supported_hardware(name) == {"gb300"}
     table = _import_pretuned_heuristic(name, "sm103")
-
-    def sample(shape: tuple[int, ...], columns: bool = False) -> SimpleNamespace:
-        return SimpleNamespace(
-            device=torch.device("cuda"),
-            is_cuda=True,
-            dtype=torch.bfloat16,
-            ndim=len(shape),
-            shape=shape,
-            size=lambda dim: shape[dim],
-            data_ptr=lambda: 4096,
-            is_contiguous=lambda: not columns,
-            mT=SimpleNamespace(is_contiguous=lambda: columns),
-        )
+    sample = _gb300_tensor
 
     with patch.object(torch.cuda, "get_device_capability", return_value=(10, 3)):
         if name == "addmm_cute":
@@ -2443,6 +2668,84 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
     )
 
 
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hc_tp1",
+        "ple_tp1",
+        "ple_prep_tp1",
+        "ple_commit_tp1",
+        "embed_tp1",
+        "gdn_tp1",
+        "commit_tp1",
+        "qsa_tp1",
+        "qsa_decode_tp1",
+        "moe_tp1",
+        "mtp_tp1",
+        "draft_tp1",
+    ],
+)
+def test_qwen3_8_megakernels_check(name: str) -> None:
+    # Each check compares its kernels with a torch reference, or with SGLang's
+    # own ops (bitwise for the integer and state copies), on synthetic weights
+    # and state at the served windows.
+    ops = "sglang.kernels.ops."
+    needs = {
+        "ple_commit_tp1": [ops + "mamba.mamba_state_scatter_triton"],
+        "gdn_tp1": [
+            ops + "attention.fla.layernorm_gated",
+            ops + "attention.linear.gdn_replayssm_spec_decode",
+            ops + "mamba.causal_conv1d_triton",
+        ],
+        "commit_tp1": [ops + "attention.linear.gdn_replayssm_spec_decode"],
+        "draft_tp1": [
+            ops + "speculative.topk1",
+            "sglang.srt.layers.attention.qsa.kernel",
+        ],
+    }
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the Qwen3.8 megakernels need an SM100-family GPU")
+    for module in needs.get(name, ()):
+        try:
+            importlib.import_module(module)
+        except ImportError:
+            pytest.skip(f"the check imports {module}")
+    if name == "commit_tp1":
+        from pretuned_kernels.megakernels.qwen3_8_tp1 import commit_tp1
+
+        if (gap := commit_tp1.reference_gap()) is not None:
+            pytest.skip(gap)
+    directory = PRETUNED_KERNELS_DIR / "megakernels" / "qwen3_8_tp1"
+    path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
+    subprocess.run(
+        [sys.executable, str(directory / f"{name}.py"), "--check"],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, path))},
+        check=True,
+    )
+
+
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(900)
+def test_megakernels_topk_check() -> None:
+    # _topk's exact top-k (register rows, candidate lists of shuffled blocks,
+    # streamed rows) against a sort-based reference on random, tied, mostly-zero
+    # and signed scores.
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the megakernel helpers are checked on an SM100-family GPU")
+    path = [str(PRETUNED_KERNELS_DIR.parent), os.environ.get("PYTHONPATH", "")]
+    subprocess.run(
+        [sys.executable, str(PRETUNED_KERNELS_DIR / "megakernels" / "_topk.py")],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, path))},
+        check=True,
+    )
+
+
 def test_pre_captured_graph_sweep_passes_resets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3342,6 +3645,84 @@ class TestPretunedCuteCodegen(TestCase):
     def test_matmul_cute(self) -> None:
         self._check_matrix_presets("matmul_cute", remaining=False)
 
+    def test_normalization_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        for name in _NORM_FORWARDS:
+            with self.subTest(kernel=name):
+                module = _import_pretuned_kernel_module(name)
+                table = _import_pretuned_heuristic(name, "sm103")
+                kernel = getattr(module, name)
+                args = module.inputs(*module.SHAPE)
+                if name == "group_norm_cute":
+                    args[1].uniform_(-1, 1)
+                    args[2].uniform_(-1, 1)
+                    # Variance is one. Subtracting the squared mean from
+                    # the second moment would round it to zero in FP32.
+                    args[0][1, :, ::2] = 8191
+                    args[0][1, :, 1::2] = 8193
+                args[0][0].zero_()
+                actual = kernel(*args)
+                expected = module.reference(*args)
+                torch.testing.assert_close(actual, expected)
+                if name == "group_norm_cute":
+                    self.assertEqual(actual[1].data_ptr(), args[0].data_ptr())
+                if name == "weight_norm_cute":
+                    self.assertEqual(
+                        actual[1][0].item(), math.sqrt(torch.finfo(torch.float32).tiny)
+                    )
+                bound = kernel.bind(args)
+                config = helion.Config.from_dict(table._CONFIG)
+                self.assertEqual(
+                    bound._config, bound.config_spec.normalized_config(config)
+                )
+
+    def test_addmv_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("addmv_cute")
+        table = _import_pretuned_heuristic("addmv_cute", "sm103")
+        for shape in module.SHAPES:
+            args = module.inputs(*shape)
+            for x in args:
+                x.random_(-2, 3)
+            actual = module.addmv_cute(*args)
+            torch.testing.assert_close(actual, torch.addmv(*args), atol=0, rtol=0)
+            bound = module.addmv_cute.bind(args)
+            expected = helion.Config.from_dict(table._CONFIGS[shape])
+            self.assertEqual(
+                bound._config, bound.config_spec.normalized_config(expected)
+            )
+
+    def test_chunk_bmm_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        module = _import_pretuned_kernel_module("chunk_bmm_cute")
+        table = _import_pretuned_heuristic("chunk_bmm_cute", "sm103")
+        for shape in module.SHAPES:
+            a, b, ids = module.inputs(*shape)
+            # One sequence in the first batch item, several in the rest.
+            ids[0].zero_()
+            a.random_(-2, 3)
+            b.random_(-2, 3)
+            width, k = shape[-2:]
+            lhs, rhs = a.view(-1, width, k), b.view(-1, width, k).mT
+            with patch.object(
+                module._example_kernel,
+                "default_autotuner_fn",
+                side_effect=AssertionError("the chunk BMM product started a search"),
+            ):
+                actual = module.chunk_bmm_cute(a, b, ids)
+            expected = module.reference(a, b, ids)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            key = (lhs.size(0), width)
+            product = module._product.bind((lhs, rhs))
+            self.assertEqual(
+                product._config, helion.Config.from_dict(table._PRODUCT[key])
+            )
+            mask = module.zero_between_segments.bind(
+                (actual.view(-1, width, width), ids.view(-1, width))
+            )
+            config = helion.Config.from_dict(table._MASK[key])
+            self.assertEqual(mask._config, mask.config_spec.normalized_config(config))
+
     def test_residual_matrix_presets(self) -> None:
         _require_table_gpu(self, "sm103")
 
@@ -3451,6 +3832,217 @@ class TestPretunedCuteCodegen(TestCase):
             self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
         module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
         module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_shared_expert_gate_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        name = "shared_expert_gate_cute"
+        entry = _import_pretuned_kernel_module(name)
+        table = _import_pretuned_heuristic(name, "sm103")
+        kernel = entry.shared_expert_gate_cute
+        for width in entry.WIDTHS:
+            with self.subTest(width=width):
+                args = entry.inputs(width)
+                actual = kernel(*args)
+                expected = entry.reference(*args)
+                self.assertTrue(
+                    torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+                )
+                saved = table.autotune_shared_expert_gate_cute(*args)
+                self.assertIsNotNone(saved)
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(helion.Config.from_dict(saved)),
+                )
+
+    def _check_shared_expert_gate_grad(self, *, remaining: bool) -> None:
+        """The bits of autograd, also where the order of a row's additions decides."""
+        _require_table_gpu(self, "sm103")
+        name = "shared_expert_gate_cute"
+        entry = _import_pretuned_kernel_module(name)
+        table = _import_pretuned_heuristic(name, "sm103")
+        kernel = entry.shared_expert_gate_grad_cute
+        for width in entry.WIDTHS:
+            if (width != 8192) != remaining:
+                continue
+            with self.subTest(width=width):
+                lanes = entry.lanes(width)
+                gate, outputs = entry.inputs(width)
+                grad = torch.randn_like(outputs)
+                # Rows of 1, 2**28 and -2**28 whose sum is 1 or 0 by the order: in three
+                # of a lane's eight sums, three lanes, three steps or three warps.
+                columns = [
+                    [places[(turn + i) % 3] * stride for i in range(3)]
+                    for count, stride in (
+                        (8, 1),
+                        (32, 8),
+                        (width // (8 * lanes), 8 * lanes),
+                        (lanes // 32, 256),
+                    )
+                    for places in itertools.combinations(range(count), 3)
+                    for turn in range(3)
+                ]
+                columns = random.Random(0).sample(columns, min(len(columns), 12288))
+                # And across two of them, so that which is added first decides.
+                columns += [[1, 0, 8], [1, 0, 8 * lanes], [8, 0, 256]]
+                rows = len(columns)
+                gate[:rows], outputs[:rows], grad[:rows] = 0, 0, 1
+                outputs[:rows].scatter_(
+                    1,
+                    torch.tensor(columns, device=DEVICE),
+                    torch.tensor([1.0, 2.0**28, -(2.0**28)], device=DEVICE)
+                    .to(outputs.dtype)
+                    .expand(rows, -1),
+                )
+                leaves = [x.clone().requires_grad_() for x in (gate, outputs)]
+                eager = torch.autograd.grad(entry.reference(*leaves), leaves, grad)
+                # The kernel computes the gate's gradient from PyTorch's sum of the row
+                # in fp32 and rounds it once, as autograd does since
+                # pytorch/pytorch#207780. An older PyTorch rounds each operation.
+                total = (grad * outputs).sum(1, keepdim=True)
+                scale = torch.sigmoid(gate)
+                gate_grad = total.float() * (1 - scale.float()) * scale.float()
+                expected = (gate_grad.to(gate.dtype), eager[1])
+                self.assertGreater(torch.unique(expected[0][:rows]).numel(), 1)
+
+                def same_bits(x: torch.Tensor, y: torch.Tensor) -> bool:
+                    return torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+                self.assertTrue(
+                    same_bits(eager[0], expected[0])
+                    or same_bits(eager[0], total * (1 - scale) * scale)
+                )
+                args = (gate, outputs, grad, lanes)
+                for result, reference in (
+                    (kernel(*args), expected),
+                    (entry.reference_grad(*args[:3]), eager),
+                ):
+                    for x, y in zip(result, reference, strict=True):
+                        self.assertTrue(same_bits(x, y))
+                saved = table.autotune_shared_expert_gate_grad_cute(*args)
+                self.assertIsNotNone(saved)
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(helion.Config.from_dict(saved)),
+                )
+
+    @onlyBackends(["cute"])
+    def test_shared_expert_gate_grad_presets(self) -> None:
+        self._check_shared_expert_gate_grad(remaining=False)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_remaining_shared_expert_gate_grad_presets(self) -> None:
+        self._check_shared_expert_gate_grad(remaining=True)
+
+    @onlyBackends(["cute"])
+    def test_pointwise_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        entry = _import_pretuned_kernel_module("pointwise_cute")
+        table = _import_pretuned_heuristic("pointwise_cute", "sm103")
+        # Each function has a config of its own for each type.
+        for op, (kernel, reference) in entry.OPERATIONS.items():
+            for dtype in entry.LENGTHS:
+                with self.subTest(operation=op, dtype=dtype):
+                    args = entry.inputs(op, dtype)
+                    special = torch.tensor(
+                        [
+                            float("nan"),
+                            float("inf"),
+                            float("-inf"),
+                            0.0,
+                            -0.0,
+                            0.25,
+                            -0.5,
+                            -1.0,
+                            -2.0,
+                        ],
+                        device=DEVICE,
+                        dtype=dtype,
+                    )
+                    if op == "where":
+                        mask, x, y = args
+                        mask[:9], mask[9:18] = True, False
+                        x[:9] = y[9:18] = special
+                    else:
+                        args[0][:9] = special
+                    if op == "addcdiv":
+                        args[2][9:13] = torch.tensor(
+                            [0.0, -0.0, float("inf"), float("nan")],
+                            device=DEVICE,
+                            dtype=dtype,
+                        )
+                    if op in entry.IN_PLACE:
+                        expected = reference(args[0].clone())
+                        actual = kernel(*args)
+                        self.assertEqual(actual.data_ptr(), args[0].data_ptr())
+                    else:
+                        actual = kernel(*args)
+                        expected = reference(*args)
+                    if op in ("heaviside", "threshold", "where"):
+                        self.assertTrue(
+                            torch.equal(
+                                actual.view(torch.uint8), expected.view(torch.uint8)
+                            )
+                        )
+                    else:
+                        torch.testing.assert_close(actual, expected, equal_nan=True)
+                        zero = expected == 0
+                        self.assertTrue(
+                            torch.equal(
+                                actual[zero].signbit(), expected[zero].signbit()
+                            )
+                        )
+                    saved = getattr(table, f"autotune_{op}")(*args)
+                    self.assertTrue(saved)
+                    bound = kernel.bind(args)
+                    self.assertEqual(
+                        bound._config,
+                        bound.config_spec.normalized_config(
+                            helion.Config.from_dict(saved)
+                        ),
+                    )
+
+    @onlyBackends(["cute"])
+    def test_route_mask_presets(self) -> None:
+        _require_table_gpu(self, "sm103")
+        name = "mask_padded_routes_cute"
+        entry = _import_pretuned_kernel_module(name)
+        table = _import_pretuned_heuristic(name, "sm103")
+        for width in entry.ROUTES:
+            ids, scores, padding = entry.inputs(width)
+            ids[0, 0] = 2**42 + 7
+            padding[:2] = False
+            padding[2:4] = True
+            scores[:4, :2] = torch.tensor([-0.0, float("nan")], device=DEVICE)
+            expected_ids, expected_scores = entry.reference(ids, scores, padding)
+            actual_ids, actual_scores = entry.mask_padded_routes_cute(
+                ids, scores, padding
+            )
+            actual_grad = entry.mask_route_grad_cute(scores, padding)
+            self.assertTrue(torch.equal(actual_ids, expected_ids))
+            for actual in (actual_scores, actual_grad):
+                self.assertTrue(
+                    torch.equal(
+                        actual.view(torch.uint8), expected_scores.view(torch.uint8)
+                    )
+                )
+            for kernel, args in (
+                (entry.mask_padded_routes_cute, (ids, scores, padding)),
+                (entry.mask_route_grad_cute, (scores, padding)),
+            ):
+                key = kernel.fn.__name__
+                selected = getattr(table, f"autotune_{key}")(*args)
+                self.assertTrue(selected)
+                bound = kernel.bind(args)
+                self.assertEqual(
+                    bound._config,
+                    bound.config_spec.normalized_config(
+                        helion.Config.from_dict(selected)
+                    ),
+                )
 
     @onlyBackends(["cute"])
     def test_row_reduction_presets(self) -> None:

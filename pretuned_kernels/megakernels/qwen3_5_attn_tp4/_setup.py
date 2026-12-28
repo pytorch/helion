@@ -15,6 +15,8 @@ GEMMs and an exact FP32 attention."""
 
 from __future__ import annotations
 
+import os
+
 from pretuned_kernels.megakernels._qwen3_5_tp4 import NORM_EPS
 from pretuned_kernels.megakernels._qwen3_5_tp4 import fp8_linear
 from pretuned_kernels.megakernels._qwen3_5_tp4 import fp8_weight
@@ -23,6 +25,9 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import sglang_quant
 import torch
 
 T = 7  # verify window (speculative-num-draft-tokens)
+# requests (request b's token t at row b T + t; its committed prefix the case's + 37 b)
+B = int(os.environ.get("Q35_ATTN_B", "1"))
+ROWS = B * T
 HIDDEN = 4096
 HEADS, KV_HEADS, HEAD_DIM = 8, 1, 256  # per rank
 Q_SIZE = HEADS * HEAD_DIM  # 2048
@@ -33,9 +38,15 @@ MROPE_SECTION = [11, 11, 10]
 ROPE_THETA = 10_000_000
 MAX_POSITION = 262_144  # max_position_embeddings (cos_sin_cache rows)
 PAGE = 64
-CONTEXT_LEN = 32_768  # --context-length
+# --context-length (Q35_ATTN_CONTEXT: long-context checks, e.g. 147456 with Q35_ATTN_PREFIXES=131072)
+CONTEXT_LEN = int(os.environ.get("Q35_ATTN_CONTEXT", "32768"))
 MAX_PAGES = CONTEXT_LEN // PAGE  # trtllm_mha max_num_pages (page-table width)
-POOL_PAGES = 600  # KV pool pages per layer (+ the padding page 0)
+# KV pool pages per layer (+ the padding page 0): room for every request's longest case
+POOL_PAGES = max(
+    600 if B == 1 else 140 * B, B * (MAX_PAGES + 2) if CONTEXT_LEN > 32_768 else 0
+)
+# (Q35_ATTN_POOL_PAGES: a served-sized pool: past 2^31 FP8 elements, as SGLang's)
+POOL_PAGES = max(POOL_PAGES, int(os.environ.get("Q35_ATTN_POOL_PAGES", "0")))
 # Checkpoint layer 3 (model.language_model.layers.3.self_attn.*).
 QKV_INPUT_SCALE = 0.113839291036129
 O_INPUT_SCALE = 0.0035226005129516125
@@ -138,41 +149,56 @@ def kv_fused(state) -> torch.Tensor:
 
 
 def make_state(seed: int, prefix: int, device="cuda") -> dict:
-    """The request's KV state for one layer: ``prefix`` committed tokens in random
-    pages (FP8 values as the cache write would store them), the page table, the
-    verify tokens' slots and (m)rope positions, and cache_seqlens = prefix + T."""
+    """The requests' KV state for one layer: request b's ``prefix + 37 b``
+    committed tokens in random pages (FP8 values as the cache write would store
+    them), the page table, the verify tokens' slots and (m)rope positions, and
+    cache_seqlens = prefix + T per request."""
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     k_cache, v_cache = kv_buffers(device)
-    total = prefix + T
-    pages = (total + PAGE - 1) // PAGE
-    assert pages <= POOL_PAGES
+    prefixes = [prefix + 37 * b for b in range(B)]
+    # (Q35_ATTN_MIXED="p0:p1:...": each request's committed prefix, the case's ignored)
+    if os.environ.get("Q35_ATTN_MIXED"):
+        prefixes = [int(p) for p in os.environ["Q35_ATTN_MIXED"].split(":")]
+        assert len(prefixes) == B, prefixes
+    counts = [(p + T + PAGE - 1) // PAGE for p in prefixes]
+    assert sum(counts) <= POOL_PAGES
     # Page 0 holds slot 0 (the padding sentinel): requests never own it.
-    perm = torch.randperm(POOL_PAGES, generator=g, device=device)[:pages] + 1
-    page_table = torch.zeros(1, MAX_PAGES, dtype=torch.int32, device=device)
-    page_table[0, :pages] = perm.to(torch.int32)
-    pos = torch.arange(total, device=device)
-    slots = page_table[0, pos // PAGE].long() * PAGE + pos % PAGE
-    # Committed K: unit-RMS rows (post norm/rope), V: projection-sized rows.
-    k = torch.randn(prefix, HEAD_DIM, generator=g, device=device) * 1.2
-    v = torch.randn(prefix, HEAD_DIM, generator=g, device=device) * 1.3
-    k_cache.view(-1, HEAD_DIM)[slots[:prefix]] = (
-        (k / K_SCALE).clamp(-448, 448).to(torch.float8_e4m3fn)
-    )
-    v_cache.view(-1, HEAD_DIM)[slots[:prefix]] = (
-        (v / V_SCALE).clamp(-448, 448).to(torch.float8_e4m3fn)
-    )
-    # Garbage where this window's rows go (the kernel must write them).
-    junk = torch.randn(T, HEAD_DIM, generator=g, device=device).to(torch.float8_e4m3fn)
-    k_cache.view(-1, HEAD_DIM)[slots[prefix:]] = junk
-    v_cache.view(-1, HEAD_DIM)[slots[prefix:]] = junk
+    perm = torch.randperm(POOL_PAGES, generator=g, device=device)[: sum(counts)] + 1
+    page_table = torch.zeros(B, MAX_PAGES, dtype=torch.int32, device=device)
+    cache_loc, positions = [], []
+    first = 0
+    for b, (pre, pages) in enumerate(zip(prefixes, counts, strict=True)):
+        page_table[b, :pages] = perm[first : first + pages].to(torch.int32)
+        first += pages
+        pos = torch.arange(pre + T, device=device)
+        slots = page_table[b, pos // PAGE].long() * PAGE + pos % PAGE
+        # Committed K: unit-RMS rows (post norm/rope), V: projection-sized rows.
+        k = torch.randn(pre, HEAD_DIM, generator=g, device=device) * 1.2
+        v = torch.randn(pre, HEAD_DIM, generator=g, device=device) * 1.3
+        k_cache.view(-1, HEAD_DIM)[slots[:pre]] = (
+            (k / K_SCALE).clamp(-448, 448).to(torch.float8_e4m3fn)
+        )
+        v_cache.view(-1, HEAD_DIM)[slots[:pre]] = (
+            (v / V_SCALE).clamp(-448, 448).to(torch.float8_e4m3fn)
+        )
+        # Garbage where this window's rows go (the kernel must write them).
+        junk = torch.randn(T, HEAD_DIM, generator=g, device=device).to(
+            torch.float8_e4m3fn
+        )
+        k_cache.view(-1, HEAD_DIM)[slots[pre:]] = junk
+        v_cache.view(-1, HEAD_DIM)[slots[pre:]] = junk
+        cache_loc.append(slots[pre:])
+        positions.append(pos[pre:])
     return dict(
         k_cache=k_cache,
         v_cache=v_cache,
         page_table=page_table,
-        seq_lens=torch.tensor([total], dtype=torch.int32, device=device),
-        cache_loc=slots[prefix:].clone(),
-        positions=pos[prefix:].expand(3, T).contiguous(),
+        seq_lens=torch.tensor(
+            [p + T for p in prefixes], dtype=torch.int32, device=device
+        ),
+        cache_loc=torch.cat(cache_loc).clone(),
+        positions=torch.cat(positions).expand(3, ROWS).contiguous(),
     )
 
 
@@ -181,8 +207,8 @@ def make_inputs(seed: int, device="cuda") -> dict:
     g.manual_seed(seed)
     return dict(
         # The layer's input RMSNorm output (qkv_proj's input) and the residual.
-        hidden=randn(g, T, HIDDEN, device=device),
-        residual=randn(g, T, HIDDEN, device=device),
+        hidden=randn(g, ROWS, HIDDEN, device=device),
+        residual=randn(g, ROWS, HIDDEN, device=device),
     )
 
 
@@ -198,7 +224,7 @@ def kernel_args(layer, state, x, rope, partial, group_name) -> tuple:
         cos_sin,
         state["positions"],
         axis_map,
-        kv_fused(state),
+        kv_fused(state).view(torch.int64),  # (the MK takes the pool as int64 words)
         layer["kv_scales"],
         state["cache_loc"],
         state["page_table"],
@@ -210,7 +236,20 @@ def kernel_args(layer, state, x, rope, partial, group_name) -> tuple:
         layer["norm_weight"],
         partial,
         group_name,
+        *split_plan(state["page_table"]),
     )
+
+
+def split_plan(page_table) -> tuple:
+    """The attention MK's split plan arguments (splits, merge_cols, per_box, slots): the
+    shared block's plan over the persistent workers (SMs x the config's num_sm_multiplier,
+    1), the requests (1 KV head a rank), the page-table width, 8 query-row tiles of 8 rows
+    (heads x window lanes) and head dim 256."""
+    from pretuned_kernels.megakernels.qwen3_5_attn_tp4 import (
+        qwen3_5_attn_mixer_tp4 as m,
+    )
+
+    return m.split_plan(page_table.device, page_table.size(0), page_table.size(1))
 
 
 def clone_state(state: dict) -> dict:
@@ -239,18 +278,23 @@ def _paged(cache):
 
 def exact_attention(q, state):
     """FP32 attention over the FP8 values the cache holds (after the window's write):
-    q as FP8 (scale 1), K * k_scale, V * v_scale, exact softmax, causal window."""
-    total = int(state["seq_lens"][0])
-    pos = torch.arange(total, device=q.device)
-    slots = state["page_table"][0, pos // PAGE].long() * PAGE + pos % PAGE
-    k = state["k_cache"].view(-1, HEAD_DIM)[slots].float() * K_SCALE
-    v = state["v_cache"].view(-1, HEAD_DIM)[slots].float() * V_SCALE
-    q8 = q.to(torch.float8_e4m3fn).float().view(T, HEADS, HEAD_DIM)
-    scores = torch.einsum("thd,kd->htk", q8, k) * HEAD_DIM**-0.5
-    mask = pos[None, :] > (total - T + torch.arange(T, device=q.device))[:, None]
-    scores = scores.masked_fill(mask[None], float("-inf"))
-    out = torch.einsum("htk,kd->thd", scores.softmax(-1), v)
-    return out.reshape(T, Q_SIZE)
+    q as FP8 (scale 1), K * k_scale, V * v_scale, exact softmax, causal window (per
+    request)."""
+    outs = []
+    for b in range(B):
+        total = int(state["seq_lens"][b])
+        pos = torch.arange(total, device=q.device)
+        slots = state["page_table"][b, pos // PAGE].long() * PAGE + pos % PAGE
+        k = state["k_cache"].view(-1, HEAD_DIM)[slots].float() * K_SCALE
+        v = state["v_cache"].view(-1, HEAD_DIM)[slots].float() * V_SCALE
+        q8 = q[b * T : (b + 1) * T].to(torch.float8_e4m3fn).float()
+        q8 = q8.view(T, HEADS, HEAD_DIM)
+        scores = torch.einsum("thd,kd->htk", q8, k) * HEAD_DIM**-0.5
+        mask = pos[None, :] > (total - T + torch.arange(T, device=q.device))[:, None]
+        scores = scores.masked_fill(mask[None], float("-inf"))
+        out = torch.einsum("htk,kd->thd", scores.softmax(-1), v)
+        outs.append(out.reshape(T, Q_SIZE))
+    return torch.cat(outs)
 
 
 def torch_qkv(hidden, layer):
@@ -283,7 +327,7 @@ def sglang_qk_prep(qkv, layer, rope, state):
         has_gate=True,
         mrope_axis_map=axis_map,
     )
-    return q.view(T, -1), k.view(T, -1), v, gate
+    return q.view(ROWS, -1), k.view(ROWS, -1), v, gate
 
 
 def sglang_attention(q, k, v, layer, state):
@@ -315,7 +359,7 @@ def sglang_attention(q, k, v, layer, state):
         out_dtype=torch.bfloat16,
         q_len_per_req=T,
     )
-    return out.view(T, Q_SIZE)
+    return out.view(ROWS, Q_SIZE)
 
 
 def sglang_gate(attn, gate):

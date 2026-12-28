@@ -110,7 +110,7 @@ def host_load_is_readonly(
     not an address or cross-lane ordering proof. Local shared atomics cannot
     alias a host storage; their normal initialization/update barriers remain.
     """
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
 
     source_node = node.args[0]
     if not isinstance(source_node, Node):
@@ -120,7 +120,7 @@ def host_load_is_readonly(
         return False
     # Analysis IR can retain inactive rolled alternatives. Use the same
     # root/control-flow projection as the complete-fragment ownership proof.
-    graphs = _reachable_graphs(list(graphs))
+    graphs = reachable_graphs(list(graphs))
     if not any(node.graph is graph.graph for graph in graphs):
         return False
     return all(
@@ -132,23 +132,25 @@ def host_load_is_readonly(
     )
 
 
+_STORES_AND_ATOMICS = (memory_ops.store, *atomic_ops.ATOMIC_OPS)
+_LOADS_STORES_AND_ATOMICS = (memory_ops.load, *_STORES_AND_ATOMICS)
+
+
 def _host_memory_effects(
     graphs: Sequence[GraphInfo], *, loads: bool
 ) -> Iterator[tuple[Node, torch.Tensor | None]]:
     """Each store and atomic of ``graphs`` (and each load, with ``loads``)
     with the host tensor it touches, or ``None`` when none can be named."""
     from ...language import creation_ops
+    from ..device_ir import find_calls
     from .local_atomic import atomic_target_origins
 
     atomic_targets = atomic_target_origins(list(graphs))
+    targets = _LOADS_STORES_AND_ATOMICS if loads else _STORES_AND_ATOMICS
     for graph in graphs:
-        for effect in graph.graph.nodes:
-            if not (
-                effect.target is memory_ops.store
-                or effect.target in atomic_ops.ATOMIC_OPS
-                or (loads and effect.target is memory_ops.load)
-            ):
-                continue
+        # From the graph's index by target, in graph order: a load's proof
+        # costs the kernel's effects, not a walk of every node.
+        for effect in find_calls(graph.graph, targets):
             target_node = atomic_targets.get(effect, effect.args[0])
             if not isinstance(target_node, Node):
                 # Stack tensors carry indirect pointer tuples. Their pointees
@@ -207,7 +209,7 @@ def host_storage_is_exclusive(
     ``tensor``'s storage: the destination-side companion of
     :func:`host_load_is_readonly`, over the same reachable graphs and atomic
     targets."""
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
 
     return all(
         effect in exempt
@@ -218,7 +220,7 @@ def host_storage_is_exclusive(
             )
         )
         for effect, target in _host_memory_effects(
-            _reachable_graphs(list(graphs)), loads=True
+            reachable_graphs(list(graphs)), loads=True
         )
     )
 
@@ -230,8 +232,9 @@ def has_opaque_inline_asm(graphs: Sequence[GraphInfo]) -> bool:
     from .pure_lane_packets import is_pure_scalar_assembly
 
     return any(
-        node.target is inline_asm_elementwise
-        and not is_pure_scalar_assembly(node.args[0], node.args[1], node.args[4])
+        not is_pure_scalar_assembly(node.args[0], node.args[1], node.args[4])
         for graph in graphs
-        for node in graph.graph.nodes
+        for node in graph.graph.find_nodes(
+            op="call_function", target=inline_asm_elementwise
+        )
     )

@@ -2866,6 +2866,23 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
             self.assertGreater(checks, 0)
             self.assertEqual(_prepared_call_violations(dynamic_add), [])
 
+    @onlyBackends(["triton", "cute"])
+    def test_threads_make_first_calls_at_the_same_time(self) -> None:
+        """Each compiles a specialization of its own, and the last two share one."""
+        dynamic_scale = _make_dynamic_scale()
+        x = torch.randn(256, device=DEVICE)
+        factors = (2, 3, 4, 5, 5)
+        start = threading.Barrier(len(factors), timeout=60)
+
+        def call(factor: int) -> torch.Tensor:
+            start.wait()
+            return dynamic_scale(x, factor, 3)
+
+        with ThreadPoolExecutor(len(factors)) as threads:
+            outputs = list(threads.map(call, factors))
+        for factor, output in zip(factors, outputs, strict=True):
+            torch.testing.assert_close(output, x * factor * 3)
+
     def test_evicted_and_reset_prepared_calls_are_prepared_again(self) -> None:
         """A shape whose prepared call left at the bound is dispatched and
         prepared again; a reset drops the index with the prepared calls, and

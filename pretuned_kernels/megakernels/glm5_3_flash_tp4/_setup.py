@@ -23,6 +23,7 @@ import os
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import same
+from pretuned_kernels.megakernels.glm5_3_flash_tp4._common import window_rows
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._mhc import HC_EPS
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._mhc import ITERS
 from pretuned_kernels.megakernels.glm5_3_flash_tp4._mhc import POST_MULT
@@ -43,6 +44,11 @@ HIDDEN = 4096
 # The verify window (EAGLE 5/1/6). GLMF_T checks and times the verify kernels at another
 # request width (the SGLang binding serves 4..8 tokens a request).
 T = int(os.environ.get("GLMF_T", "6"))
+# GLMF_B checks and times them at that many requests: the residual streams and layer
+# inputs in the per-request row layout (``_common.window_rows``: ROWS rows, dead lanes
+# zero), SGLang's per-row tensors dense (B * T rows).
+B = int(os.environ.get("GLMF_B", "1"))
+ROWS = window_rows(B, T)
 NORM_EPS = 1e-5
 SWIGLU_LIMIT = 10.0
 MOE_SHAPE = MoeShape(hidden=HIDDEN, num_experts=288)
@@ -128,32 +134,72 @@ def hc_pre(r, fn, scale, base, norm_w):
     return li, post, comb
 
 
-def boundary_inputs(seed: int = 0, tokens: int = T, device="cuda") -> dict:
+def live_rows(requests: int = B, tokens: int = T, device="cuda") -> torch.Tensor:
+    """The rows holding a token in the per-request layout (``_common.window_rows``),
+    request-major: int64 [requests * tokens] (SGLang's dense row order)."""
+    lane = torch.arange(tokens, device=device)
+    return (8 * torch.arange(requests, device=device)[:, None] + lane).reshape(-1)
+
+
+def pad_rows(dense: torch.Tensor, requests: int = B, tokens: int = T) -> torch.Tensor:
+    """SGLang's dense rows [requests * tokens, ...] in the per-request layout
+    [window_rows, ...], dead lanes zero (one request: a copy)."""
+    out = dense.new_zeros(window_rows(requests, tokens), *dense.shape[1:])
+    out[live_rows(requests, tokens, dense.device)] = dense
+    return out
+
+
+def unpad_rows(rows: torch.Tensor, requests: int = B, tokens: int = T) -> torch.Tensor:
+    """The live rows of the per-request layout as SGLang's dense rows."""
+    return rows[live_rows(requests, tokens, rows.device)]
+
+
+def request_rows(t: dict, request: int, tokens: int = T) -> dict:
+    """A boundary's inputs (``boundary_inputs``' names) of one request alone: its
+    rows of the per-request layout's streams (one request's dense window)."""
+    rows = slice(8 * request, 8 * request + tokens)
+    streams = ("r", "x", "post", "comb")
+    return {k: v[rows].contiguous() if k in streams else v for k, v in t.items()}
+
+
+def boundary_inputs(
+    seed: int = 0, tokens: int = T, device="cuda", requests: int = B
+) -> dict:
     """A layer boundary's inputs: the next sublayer's hc fn [24, 4H] (BF16), scale,
     base and input norm weight, residual streams of unequal scale, an all-reduced
-    sublayer output ``x`` and the sublayer's post / comb."""
+    sublayer output ``x`` and the sublayer's post / comb; ``requests`` windows of
+    ``tokens`` in the per-request row layout (dead lanes zero)."""
     g = torch.Generator(device=device).manual_seed(seed)
 
     def randn(*shape, scale=1.0):
         return torch.randn(shape, device=device, generator=g) * scale
 
     streams = torch.tensor([1.0, 0.7, 1.3, 0.5], device=device)[None, :, None]
-    return {
+    rows = requests * tokens
+    t = {
         "fn": randn(24, HC * HIDDEN, scale=0.02).to(torch.bfloat16),
         "base": randn(24, scale=0.5),
         "scale": 0.5 + randn(3, scale=0.05),
         "norm_w": (1.0 + randn(HIDDEN, scale=0.05)).to(torch.bfloat16),
-        "r": (randn(tokens, HC, HIDDEN) * streams * 2).to(torch.bfloat16),
-        "x": randn(tokens, HIDDEN, scale=0.8).to(torch.bfloat16),
-        "post": POST_MULT * torch.sigmoid(randn(tokens, HC)),
-        "comb": sinkhorn(randn(tokens, HC, HC)),
+        "r": (randn(rows, HC, HIDDEN) * streams * 2).to(torch.bfloat16),
+        "x": randn(rows, HIDDEN, scale=0.8).to(torch.bfloat16),
+        "post": POST_MULT * torch.sigmoid(randn(rows, HC)),
+        "comb": sinkhorn(randn(rows, HC, HC)),
     }
+    if requests > 1:
+        for k in ("r", "x", "post", "comb"):
+            t[k] = pad_rows(t[k], requests, tokens)
+    return t
 
 
-def comb_logits(seed: int, tokens: int = T, device="cuda") -> torch.Tensor:
-    """Random comb logits [T, 4, 4] (a raw comb: ``sinkhorn`` makes it final)."""
+def comb_logits(
+    seed: int, tokens: int = T, device="cuda", requests: int = B
+) -> torch.Tensor:
+    """Random comb logits [rows, 4, 4] (a raw comb: ``sinkhorn`` makes it final), dead
+    lanes zero."""
     g = torch.Generator(device=device).manual_seed(seed)
-    return torch.randn(tokens, HC, HC, generator=g, device=device)
+    c = torch.randn(requests * tokens, HC, HC, generator=g, device=device)
+    return pad_rows(c, requests, tokens) if requests > 1 else c
 
 
 def boundary(x, t: dict, comb=None):
@@ -189,6 +235,25 @@ def report_boundary(rows, out, partial, t: dict, group, raw=False, tol=None) -> 
     return ok
 
 
+def hc_head(r_new, norm_w):
+    """The model's last boundary (SGLang's ``model.norm(hc_contract(R'))``): the
+    streams' mean in BF16, then the final RMSNorm (FP32 math, BF16 out)."""
+    y = r_new.float().mean(dim=1).to(torch.bfloat16).float()
+    norm = torch.rsqrt(y.square().mean(-1, keepdim=True) + NORM_EPS)
+    return (y * norm * norm_w.float()).to(torch.bfloat16)
+
+
+def report_head(rows, out, partial, t: dict, group, tol=2e-2) -> bool:
+    """A last layer's tail (``head``): R' against ``hc_post`` of the all-reduce of
+    every rank's reference ``partial`` and the hidden states (li) against
+    ``hc_head`` of the kernel's R'."""
+    r_new = hc_post(
+        all_reduce(partial, group).to(torch.bfloat16), t["r"], t["post"], t["comb"]
+    )
+    ok = report(rows, "hidden (head)", out[0], hc_head(out[1], t["norm_w"]), tol)
+    return ok & report(rows, "r_new", out[1], r_new, tol)
+
+
 # -------------------------------------------------------------------------- KDA
 
 KDA_HEADS = 16  # per rank (TP4 of 64)
@@ -202,16 +267,24 @@ GA_ROW = FA_ROW + KDA_HEAD_DIM
 FUSED_ROWS = GA_ROW + KDA_HEAD_DIM
 # The buffers a verify step writes (besides its output).
 KDA_WRITES = ("intermediate_ssm", "intermediate_conv")
+# SGLang's ReplaySSM spec-verify rings (--enable-linear-replayssm-spec), written in
+# place of intermediate_ssm: raw v, pre-norm k (BF16), log decay, beta (FP32) per
+# window token at the request's state slot ([slots, heads, RING_LEN, ...]).
+KDA_RINGS = ("replayssm_rawv", "replayssm_rawk", "replayssm_g", "replayssm_beta")
+RING_LEN = 16  # --linear-replayssm-cache-len (SGLang's default)
 
 
-def kda_inputs(seed: int = 0, padded: bool = False, device="cuda") -> dict:
+def kda_inputs(
+    seed: int = 0, padded: bool = False, device="cuda", rings: bool = False
+) -> dict:
     """A KDA layer's per-rank weights, states and verify window in SGLang's layouts
     (``Glm5NextLinearAttention``): the fused a projection [6416, 4096] (q | k | v
     by head, b, f_a | g_a replicated), F_B / G_B [2, 2048, 128], the causal conv
     weights [6144, 4] FP32, A_log, dt_bias, the gated norm weight, o_proj
     [4096, 2048]; the conv [slots, 3, 6144] and recurrent [slots, 16, 128, 128]
-    states (read only) and the step's per-token writes (filled with 42). The
-    request uses state slot 5 and scratch row 1; ``padded``: a padding slot (-1)."""
+    states (read only) and the step's per-token writes (filled with 42; ``rings``:
+    the ReplaySSM rings too). The request uses state slot 5 and scratch row 1;
+    ``padded``: a padding slot (-1)."""
     g = torch.Generator(device=device).manual_seed(seed)
 
     def randn(*shape, dtype=torch.bfloat16, scale=0.1):
@@ -219,7 +292,17 @@ def kda_inputs(seed: int = 0, padded: bool = False, device="cuda") -> dict:
 
     f32, D = torch.float32, KDA_HEAD_DIM
     slots, rows = 8, 3
+    ring = {}
+    if rings:
+        shape = (slots, KDA_HEADS, RING_LEN)
+        ring = {
+            "replayssm_rawv": torch.full((*shape, D), 42.0, device=device).bfloat16(),
+            "replayssm_rawk": torch.full((*shape, D), 42.0, device=device).bfloat16(),
+            "replayssm_g": torch.full((*shape, D), 42.0, device=device),
+            "replayssm_beta": torch.full(shape, 42.0, device=device),
+        }
     return {
+        **ring,
         "hidden_states": randn(T, HIDDEN, scale=1.0),
         "fused_weight": randn(FUSED_ROWS, HIDDEN, scale=0.02),
         "fg_b": randn(2, SEGMENT, D, scale=0.05),
@@ -244,7 +327,9 @@ def kda_reference(t: dict) -> torch.Tensor:
     (q | k | v, beta = sigmoid(b), f = f_a F_B^T, g = g_a G_B^T), the conv output
     and the recurrence in FP32, the recurrence output rounded to BF16 before the
     gated norm rms(o) w sigmoid(g) (as SGLang's verify). Writes the step's caches
-    into ``t``; returns the o_proj partial (BF16 [T, 4096])."""
+    into ``t`` (and the ReplaySSM rings when ``t`` has them: the conv output v and
+    pre-norm k in BF16, the log decay and beta); returns the o_proj partial (BF16
+    [T, 4096])."""
     S, H, D = SEGMENT, KDA_HEADS, KDA_HEAD_DIM
     fused = (t["hidden_states"].float() @ t["fused_weight"].float().T).to(
         torch.bfloat16
@@ -270,6 +355,11 @@ def kda_reference(t: dict) -> torch.Tensor:
             window = four[1:].clone()
             t["intermediate_conv"][row, step] = window.to(torch.bfloat16)
             q, k, v = conv.unbind(0)
+            if "replayssm_rawv" in t:
+                t["replayssm_rawv"][slot, :, step] = v.to(torch.bfloat16)
+                t["replayssm_rawk"][slot, :, step] = k.to(torch.bfloat16)
+                t["replayssm_g"][slot, :, step] = log_decay[step]
+                t["replayssm_beta"][slot, :, step] = beta[step]
             q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) * D**-0.5
             k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
             state = state * torch.exp(log_decay[step])[:, None, :]
@@ -284,6 +374,22 @@ def kda_reference(t: dict) -> torch.Tensor:
     return F.linear(out.view(T, S).float(), t["output_weight"].float()).to(
         torch.bfloat16
     )
+
+
+def kda_replay(state, rawv, rawk, g, beta, n: int) -> torch.Tensor:
+    """SGLang's ReplaySSM commit (``kda_replayssm_exact_fold_kernel``) in torch: the
+    recurrent state [H, v, k] after replaying the first ``n`` window tokens of one
+    slot's rings (rawv / rawk / g [H, L, D], beta [H, L]): k's L2 norm in division
+    form, the decay, the delta rule, the rank-1 update, in FP32."""
+    state = state.clone().float()
+    for step in range(n):
+        k = rawk[:, step].float()
+        k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+        state = state * torch.exp(g[:, step].float())[:, None, :]
+        v = rawv[:, step].float() - (state * k[:, None, :]).sum(-1)
+        v = v * beta[:, step].float()[:, None]
+        state = state + v[:, :, None] * k[:, None, :]
+    return state
 
 
 def kda_writes_correct(candidate: dict, reference: dict) -> bool:

@@ -239,6 +239,12 @@ def _bind_and_interpret(fn, *args: object) -> tuple[str, torch.Tensor | None]:
     return code, result
 
 
+def _statements(code: str) -> list[str]:
+    """The lines of generated code without the comments, which quote the
+    kernel's source."""
+    return [line for line in code.splitlines() if not line.lstrip().startswith("#")]
+
+
 def _loop_over_nothing(
     x: torch.Tensor, nothing: tuple[torch.Tensor, ...], form: hl.constexpr
 ) -> torch.Tensor:
@@ -260,6 +266,31 @@ def _loop_over_nothing(
             factor = 3
     elif form == "comprehension":
         factor += len([1 for _ in nothing])
+    elif form == "else":
+        factor = 1
+        for _ in nothing:
+            factor = 5
+        else:
+            factor = factor + 1
+    elif form == "branch":
+        if x.sum() > 1000000:  # not taken
+            factor = 3
+            for _ in nothing:
+                pass
+    elif form == "else in a branch":
+        if x.sum() > 1000000:  # not taken
+            factor = 3
+            for _ in nothing:
+                factor = 5
+            else:
+                factor = factor + 1
+    elif form == "loop in a loop":
+        if x.sum() < 1000000:  # taken
+            factor = 1
+            for _ in range(1):
+                for _ in nothing:
+                    pass
+                factor = 2
     for tile in hl.tile(x.size(0)):
         acc = x[tile] * factor
         if form == "device loop":
@@ -267,6 +298,103 @@ def _loop_over_nothing(
                 acc = acc + value[tile]
         elif form == "device comprehension":
             acc = acc + sum([value[tile] for value in nothing])
+        out[tile] = acc
+    return out
+
+
+def _static_ranges_without_steps(
+    x: torch.Tensor, empty: torch.Tensor, n: hl.constexpr, loops: hl.constexpr
+) -> torch.Tensor:
+    """``x[:, 0] + 1`` plus the even columns of ``x``, with ``n`` 0, ``empty``
+    of no element and an even number of columns: no ``hl.static_range``
+    takes a step, whether ``loops`` writes them or not."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile, 0] + 1
+        if loops:
+            for _ in hl.static_range(n):  # around a reduction
+                acc = acc + x[tile, :].sum(-1)
+            for _ in hl.static_range(n):  # around a store
+                out[tile] = x[tile, 1]
+            for _ in hl.static_range(n):  # around a device loop
+                for cols in hl.tile(x.size(1)):
+                    acc = acc + x[tile, cols].sum(-1)
+            for i in hl.static_range(2):  # in a static range that takes steps
+                for _ in hl.static_range(n):
+                    acc = acc + x[tile, i]
+            for _ in hl.static_range(empty.size(0)):  # bound by a dim of size 0
+                acc = acc * 2
+            for _ in hl.static_range(x.size(1) % 2):  # an odd first column
+                acc = acc + x[tile, 0]
+        for pair in hl.grid(x.size(1) // 2):  # then the column pairs
+            acc = acc + x[tile, 2 * pair]
+        out[tile] = acc
+    return out
+
+
+def _add_in_place(
+    items: list[torch.Tensor] | dict[str, torch.Tensor], x: torch.Tensor
+) -> None:
+    if isinstance(items, list):
+        items.append(x)
+    else:
+        items["x"] = x
+
+
+def _loop_over_a_container_a_call_fills(
+    x: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """``x * 3`` in Python: the call adds ``x`` to the empty list or dict
+    before the loop reads it."""
+    out = torch.empty_like(x)
+    if form == "dict":
+        items = {}
+    else:
+        items = []
+    _add_in_place(items, x)
+    factor = 2
+    if form != "device loop":
+        factor += len([1 for _ in items])
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile] * factor
+        if form == "device loop":
+            for item in items:
+                acc = acc + item[tile]
+        out[tile] = acc
+    return out
+
+
+def _loop_over_a_selected_item(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    """``x * 2`` in Python: the item that the index selects is empty at
+    ``i = 0`` and has one element at ``i = 1``."""
+    out = torch.empty_like(x)
+    groups = ((), (1,))
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for i in hl.static_range(2):
+            if form == "loop":
+                for _ in groups[i]:
+                    acc = acc + x[tile]
+            elif form == "static range":
+                for _ in hl.static_range(len(groups[i])):
+                    acc = acc + x[tile]
+            elif form == "comprehension":
+                acc = acc + len([1 for _ in groups[i]]) * x[tile]
+        out[tile] = acc
+    return out
+
+
+def _generator_over_nothing(x: torch.Tensor, form: hl.constexpr) -> torch.Tensor:
+    """``x * 3`` in Python: a generator object is true, with elements or
+    without."""
+    out = torch.empty_like(x)
+    factor = 3
+    if form == "host":
+        factor = 3 if (1 for _ in ()) else 2
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile] * factor
+        if form == "device":
+            acc = acc + sum(x[tile] for _ in hl.static_range(0))
         out[tile] = acc
     return out
 
@@ -600,6 +728,211 @@ def _assignment_into_a_list_of_run_time_contents(x: torch.Tensor) -> torch.Tenso
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] + factor
     return out
+
+
+def _code_typing_skips_for_the_first_item(
+    x: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """``x * 2`` in Python: the item that the index selects is empty at
+    ``i = 0`` and has one element at ``i = 1``.  It is typed as the first
+    item, so type propagation skips the body of the ``if`` and the key and
+    the value of the dict comprehension, which the unrolled loop reaches at
+    ``i = 1``."""
+    out = torch.empty_like(x)
+    groups = ((), (1,))
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        if form == "dict comprehension":
+            for i in hl.static_range(2):
+                acc = acc + len({0: x[tile] for _ in groups[i]}) * x[tile]  # noqa: B035
+        elif form == "branch":
+            for i in hl.static_range(2):
+                if groups[i]:
+                    acc = acc + x[tile]
+        elif form == "store in a branch":
+            for i in hl.static_range(2):
+                if groups[i]:
+                    out[tile] = acc + acc
+        elif form == "unpacking store in a branch":
+            for i in hl.static_range(2):
+                if groups[i]:
+                    out[tile], acc = acc + acc, acc
+        elif form == "subscript in a branch":
+            for i in hl.static_range(2):
+                if groups[i]:
+                    acc = acc + acc[None].sum(0)
+        elif form == "host tensor in a branch":
+            held = x
+            for i in hl.static_range(2):
+                if groups[i]:
+                    acc = acc + held[tile]
+        elif form == "items in a branch":
+            pair = (acc, {"x": acc})
+            for i in hl.static_range(2):
+                if groups[i]:
+                    acc = pair[0] + pair[1]["x"]
+        elif form == "dict comprehension of a constant":
+            for i in hl.static_range(2):
+                acc = acc + len({0: 1 for _ in groups[i]}) * x[tile]  # noqa: B035
+        elif form == "dict comprehension of its target":
+            for i in hl.static_range(2):
+                acc = acc + len({0: g for g in groups[i]}) * x[tile]  # noqa: B035
+        elif form == "branch of the loop's own values":
+            for i in hl.static_range(2):
+                if groups[i]:
+                    acc = acc + acc
+        if form not in ("store in a branch", "unpacking store in a branch"):
+            out[tile] = acc
+    return out
+
+
+def _truth_of_a_generator(
+    x: torch.Tensor, flag: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """``x + 2`` in Python for the forms that test a generator at each of
+    the two steps, as ``"reference"`` adds 1 at each: a generator object is
+    true, with elements or without.  The item that the index selects has
+    one element at ``i = 0`` and none at ``i = 1``; the device code holds a
+    generator expression as the tuple of its elements.  The other forms
+    test values that are not generators (``EXPECTED_TRUTH``)."""
+    out = torch.empty_like(x)
+    groups = ((1,), ())
+
+    def same(value):
+        return value
+
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        for i in hl.static_range(2):
+            if form == "reference":
+                acc = acc + 1
+            elif form == "if":
+                if (1 for _ in groups[i]):
+                    acc = acc + 1
+            elif form == "conditional expression":
+                acc = acc + (1 if (1 for _ in groups[i]) else 0)
+            elif form == "name":
+                g = (1 for _ in groups[i])
+                if g:
+                    acc = acc + 1
+            elif form == "tuple":
+                pair = ((1 for _ in groups[i]), 0)
+                if pair[0]:
+                    acc = acc + 1
+            elif form == "not":
+                acc = acc + (0 if not (1 for _ in groups[i]) else 1)
+            elif form == "bool":
+                acc = acc + (1 if bool(1 for _ in groups[i]) else 0)
+            elif form == "starred bool":
+                acc = acc + (1 if bool(*((1 for _ in groups[i]),)) else 0)
+            elif form == "any":
+                acc = acc + (1 if any(((1 for _ in groups[i]),)) else 0)
+            elif form == "or":
+                value = (1 for _ in groups[i]) or ()  # noqa: SIM222
+                if value:
+                    acc = acc + 1
+            elif form == "and":
+                value = (7,) and (1 for _ in groups[i])
+                if value:
+                    acc = acc + 1
+            elif form == "tuple from or":
+                pair = ((1 for _ in groups[i]),) or ()  # noqa: SIM222
+                if pair[0]:
+                    acc = acc + 1
+            elif form == "conditional value":
+                value = (1 for _ in groups[i]) if form else ()
+                if value:
+                    acc = acc + 1
+            elif form == "function":
+                if same(1 for _ in groups[i]):
+                    acc = acc + 1
+            elif form == "tuple of it":
+                if tuple(1 for _ in groups[i]):
+                    acc = acc + 1
+            elif form == "callable by index":
+                if (bool, any)[i](0 for _ in (1,)):
+                    acc = acc + 1
+            elif form == "rebound in a branch":
+                g = (1 for _ in groups[i])
+                if flag[0] > 0:
+                    g = flag[0] < 0
+                else:
+                    g = flag[0] < 0
+                if g:
+                    acc = acc + 1
+            elif form == "item left by a pop":
+                items = [(1 for _ in groups[i]), ()]
+                list.pop(items, 0)
+                if items[0]:
+                    acc = acc + 1
+            elif form == "None elements":
+                acc = acc + len(tuple(None for _ in groups[i]))
+        out[tile] = acc
+    return out
+
+
+def _identity_of_a_generator(
+    x: torch.Tensor, flag: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """``x`` plus what ``EXPECTED_IDENTITY`` gives for the form: a
+    generator object is itself and no other value for ``is``."""
+    out = torch.empty_like(x)
+    groups = ((1,), (), ())
+    for tile in hl.tile(x.size(0)):
+        acc = x[tile]
+        g = (1 for _ in (1,))
+        if form == "add 1":
+            acc = acc + 1
+        elif form == "generator is itself":
+            if g is g:
+                acc = acc + 1
+        elif form == "generator is not its tuple":
+            if g is tuple(g):
+                acc = acc + 1
+        elif form == "two names of one generator in a branch":
+            for i in hl.static_range(1, 3):
+                h = (1 for _ in groups[i])
+                alias = h
+                if flag[0] > 0:
+                    acc = acc + (1 if h is alias else 0)
+        out[tile] = acc
+    return out
+
+
+def _item_assignment_to_a_comprehension(
+    x: torch.Tensor, form: hl.constexpr
+) -> torch.Tensor:
+    """``x + 2`` in Python for the list comprehension; a generator takes no
+    item assignment (``TypeError``)."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if form == "list comprehension":
+            values = [1 for _ in (1,)]
+        else:
+            values = (1 for _ in (1,))
+        values[0] = 2
+        out[tile] = x[tile] + values[0]
+    return out
+
+
+EXPECTED_IDENTITY = {
+    "generator is itself": 1,
+    "generator is not its tuple": 0,
+}
+
+
+EXPECTED_TRUTH = {
+    # ``tuple(g)`` is true where it has elements, at ``i = 0``
+    "tuple of it": 1,
+    # ``bool(g)`` at ``i = 0``; ``any`` of the elements, ``(0,)``, at ``i = 1``
+    "callable by index": 1,
+    # a tensor that holds False
+    "rebound in a branch": 0,
+    # the empty tuple that the pop leaves first
+    "item left by a pop": 0,
+    # one element, None, at ``i = 0``
+    "None elements": 1,
+}
 
 
 @onlyBackends(["triton", "cute"])
@@ -1317,12 +1650,15 @@ class TestHostCallsThatReturnNoItems(RefEagerTestDisabled, TestCase):
 @onlyBackends(["triton", "cute"])
 class TestLoopsOverNothing(RefEagerTestDisabled, TestCase):
     """The body of a loop is typed with the type of an element of its
-    sequence.  A sequence without elements has none: the loop ended in an
-    InternalError (``reduce() of empty iterable``)."""
+    sequence.  A sequence known to have no element (``hl.static_range(0)``)
+    has none to type it with, and the loop takes no step: it was refused
+    (an InternalError, ``reduce() of empty iterable``, before that)."""
 
-    def test_loop_over_a_sequence_without_elements_is_refused(self):
+    def test_loop_over_a_sequence_without_elements_takes_no_step(self):
         """In host code and in device code, for a ``for`` statement and
-        for a comprehension, with an error that names the sequence."""
+        for a comprehension.  In a branch that does not run, and in a host
+        loop, the names keep what Python gives them: the loop's scope
+        closes, and its ``else`` block runs as the statements after it."""
         x = torch.arange(8.0)
         fn = _loop_over_nothing
         for form in (
@@ -1333,21 +1669,113 @@ class TestLoopsOverNothing(RefEagerTestDisabled, TestCase):
             "comprehension",
             "device loop",
             "device comprehension",
+            "else",
+            "branch",
+            "else in a branch",
+            "loop in a loop",
         ):
             with self.subTest(form=form):
                 python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, (), form)
+                torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
+                _, result = _bind_and_interpret(fn, x, (), form)
+                if result is not None:
+                    torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
+
+    def test_static_range_without_steps_compiles_to_nothing(self):
+        """``hl.static_range(0)`` around a reduction, a store, a device
+        loop, in a static range that takes steps, bound by a dim of size 0,
+        and before an ``hl.grid``: the code is that of the kernel without
+        these loops."""
+        x = torch.arange(32.0).reshape(8, 4)
+        empty = torch.empty(0)
+        fn = _static_ranges_without_steps
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, empty, 0, True)
+        expected = 2 * x[:, 0] + 1 + x[:, 2]
+        torch.testing.assert_close(python, expected, rtol=0, atol=0)
+        statements = {}
+        for loops in (True, False):
+            with cpu_target():
+                bound = cpu_bind(
+                    helion.kernel(fn, static_shapes=True), (x, empty, 0, loops)
+                )
+                code = bound.to_code(bound.config_spec.default_config())
+            # Without the comments, which quote the kernel's source.
+            statements[loops] = [
+                line for line in code.splitlines() if not line.lstrip().startswith("#")
+            ]
+        self.assertEqual(statements[True], statements[False])
+
+    def test_loop_over_an_empty_list_or_dict_is_refused(self):
+        """A call that adds to a list or a dict in place runs on stand-ins
+        when the kernel is typed, and the type keeps the container empty
+        (KNOWN_GAPS.md, container-changed-in-place).  A loop or a
+        comprehension over an empty list or dict stays refused, since the
+        run may give it elements."""
+        x = torch.arange(8.0)
+        fn = _loop_over_a_container_a_call_fills
+        for form in ("comprehension", "dict", "device loop"):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
+                torch.testing.assert_close(python, x * 3, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError,
+                        "^Iteration over .* is not supported: it has no "
+                        "elements, but a call may add some in place",
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+
+    def test_loop_over_an_item_that_a_static_index_selects_is_refused(self):
+        """In device code an item that an index of ``hl.static_range``
+        selects is typed as the first item, which is empty here: the
+        unrolled loop reaches a body that the kernel's typing skipped at
+        ``i = 1``, and is refused there, as it was where an empty
+        sequence was refused (before that, an InternalError)."""
+        x = torch.arange(8.0)
+        fn = _loop_over_a_selected_item
+        for form in ("loop", "static range", "comprehension"):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
                 torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
                 with (
                     cpu_target(),
                     self.assertRaisesRegex(
                         exc.TypeInferenceError,
-                        "^Iteration over .* is not supported: it has no elements",
+                        r"^Iteration over SequenceType\(\(\)\) is not supported: "
+                        "it has no elements where the kernel is typed, and 1 "
+                        "where the loop is unrolled",
                     ),
                 ):
-                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, (), form))
-        # A slice of a sequence whose contents only the run knows keeps no
-        # element type, and may hold elements: the error does not call it
-        # empty.
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+
+    def test_generator_expression_over_nothing_is_refused(self):
+        """A generator expression is typed as the sequence of its
+        elements, whose truth is whether it has any, where a generator
+        object is always true; over a sequence without elements it stays
+        refused, in host code and in device code."""
+        x = torch.arange(8.0)
+        fn = _generator_over_nothing
+        for form in ("host", "device"):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
+                torch.testing.assert_close(python, x * 3, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError,
+                        r"^Iteration over SequenceType\(\(\)\) in a generator "
+                        "expression is not supported: it has no elements",
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+
+    def test_loop_over_a_slice_of_run_time_contents_is_refused(self):
+        """A slice of a sequence whose contents only the run knows keeps no
+        element type, and may hold elements: the error does not call it
+        empty."""
+        x = torch.arange(8.0)
         fn = _loop_over_a_slice_of_run_time_contents
         python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x)
         torch.testing.assert_close(python, x * 7, rtol=0, atol=0)
@@ -1704,6 +2132,161 @@ class TestDeviceLoopInANestedFunction(RefEagerTestDisabled, TestCase):
                 self.assertRaises(exc.NestedGridLoop),
             ):
                 _bind_and_interpret(fn, x)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestItemThatAStaticIndexSelects(RefEagerTestDisabled, TestCase):
+    """In device code an item that the index of ``hl.static_range`` selects
+    is typed as the first item, and the loop is unrolled with each item."""
+
+    def test_code_that_typing_did_not_reach_is_refused_where_it_needs_types(
+        self,
+    ):
+        """The unrolled loop reaches code that type propagation skipped for
+        the first item.  A read of a host name, a store, or a tensor
+        subscript that type propagation would complete there ended in an
+        assertion (an InternalError) and is refused with an error of
+        Helion's own, as is a subscript of a host tensor, which typed code
+        loads and which was refused (``BackendUnsupported``).  Code that
+        computes with the loop's own values needs no type: it compiles as
+        before, and items of its tuples and dicts are taken as typed code
+        takes them (refused before)."""
+        x = torch.arange(8.0)
+        fn = _code_typing_skips_for_the_first_item
+        for form, text in (
+            ("dict comprehension", "Reading 'x'"),
+            ("branch", "Reading 'x'"),
+            ("store in a branch", r"Storing to 'out\[tile\]'"),
+            ("unpacking store in a branch", r"Storing to 'out\[tile\]'"),
+            ("subscript in a branch", "Subscripting 'acc'"),
+            ("host tensor in a branch", "Subscripting 'held'"),
+        ):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
+                torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
+                with (
+                    cpu_target(),
+                    self.assertRaisesRegex(
+                        exc.TypeInferenceError,
+                        f"^{text} is not supported here: type propagation did "
+                        "not reach this code",
+                    ),
+                ):
+                    cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
+        for form in (
+            "dict comprehension of a constant",
+            "dict comprehension of its target",
+            "branch of the loop's own values",
+            "items in a branch",
+        ):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, form)
+                torch.testing.assert_close(python, x * 2, rtol=0, atol=0)
+                _, result = _bind_and_interpret(fn, x, form)
+                if result is not None:
+                    torch.testing.assert_close(result, x * 2, rtol=0, atol=0)
+
+    def test_generator_expression_is_true(self):
+        """A generator expression over an item that is empty at ``i = 1``,
+        tested directly, through a name, a tuple, ``not``, ``bool()`` with
+        and without a starred argument, ``any()``, ``not in``, ``or`` and
+        ``and``, a tuple that ``or`` gives, a conditional expression's value
+        and a function: the device code took the truth, or the equality, of
+        the empty tuple there, where a generator object is true and equals
+        only itself.  Each form gives the code of the
+        kernel that adds 1 at each step.  Values that are not generators
+        keep their truth: ``tuple(g)``, ``any`` of a generator's elements,
+        a name that a branch on the device binds to a tensor, the item that
+        a pop moves to the front, and the tuple of ``None`` elements, which
+        lost its elements before."""
+        x = torch.arange(8.0)
+        flag = torch.ones(1)
+        fn = _truth_of_a_generator
+        reference, _ = _bind_and_interpret(fn, x, flag, "reference")
+        for form in (
+            "if",
+            "conditional expression",
+            "name",
+            "tuple",
+            "not",
+            "bool",
+            "starred bool",
+            "any",
+            "or",
+            "and",
+            "tuple from or",
+            "conditional value",
+            "function",
+        ):
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, flag, form)
+                torch.testing.assert_close(python, x + 2, rtol=0, atol=0)
+                code, result = _bind_and_interpret(fn, x, flag, form)
+                self.assertEqual(_statements(code), _statements(reference))
+                if result is not None:
+                    torch.testing.assert_close(result, x + 2, rtol=0, atol=0)
+        for form, added in EXPECTED_TRUTH.items():
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, flag, form)
+                torch.testing.assert_close(python, x + added, rtol=0, atol=0)
+                _, result = _bind_and_interpret(fn, x, flag, form)
+                if result is not None:
+                    torch.testing.assert_close(result, x + added, rtol=0, atol=0)
+
+    def test_generator_is_itself(self):
+        """A generator is itself and no other value for ``is``: not its
+        tuple, and one generator where a branch on the device lifts two
+        names of it (an empty generator was the empty tuple, and one with
+        elements two copies).  The first two forms give the code of the
+        kernel that adds what Python adds, on both backends."""
+        x = torch.arange(8.0)
+        flag = torch.ones(1)
+        fn = _identity_of_a_generator
+        references = {
+            added: _statements(
+                _bind_and_interpret(fn, x, flag, "add 1" if added else "none")[0]
+            )
+            for added in (0, 1)
+        }
+        for form, added in EXPECTED_IDENTITY.items():
+            with self.subTest(form=form):
+                python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, flag, form)
+                torch.testing.assert_close(python, x + added, rtol=0, atol=0)
+                code, result = _bind_and_interpret(fn, x, flag, form)
+                self.assertEqual(_statements(code), references[added])
+                if result is not None:
+                    torch.testing.assert_close(result, x + added, rtol=0, atol=0)
+        form = "two names of one generator in a branch"
+        with self.subTest(form=form):
+            python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(x, flag, form)
+            torch.testing.assert_close(python, x + 2, rtol=0, atol=0)
+            _, result = _bind_and_interpret(fn, x, flag, form)
+            if result is not None:
+                torch.testing.assert_close(result, x + 2, rtol=0, atol=0)
+
+    def test_item_assignment_to_a_comprehension_value_is_refused(self):
+        """Type propagation types a list comprehension's value, and a
+        generator's, as a list, and the device code holds a tuple
+        (KNOWN_GAPS.md, comprehension-value-held-as-a-tuple): assigning to
+        an item ended in an assertion (an InternalError) and is refused
+        with an error of Helion's own."""
+        x = torch.arange(8.0)
+        fn = _item_assignment_to_a_comprehension
+        python = helion.kernel(fn, ref_mode=helion.RefMode.EAGER)(
+            x, "list comprehension"
+        )
+        torch.testing.assert_close(python, x + 2, rtol=0, atol=0)
+        for form in ("list comprehension", "generator"):
+            with (
+                self.subTest(form=form),
+                cpu_target(),
+                self.assertRaisesRegex(
+                    exc.TypeInferenceError,
+                    "^Assigning to an item of 'values' is not supported in device code",
+                ),
+            ):
+                cpu_bind(helion.kernel(fn, static_shapes=True), (x, form))
 
 
 if __name__ == "__main__":

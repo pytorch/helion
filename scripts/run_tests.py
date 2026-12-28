@@ -730,7 +730,8 @@ def acquire_gpus(
             "Stop and inspect remaining processes before reusing these GPUs."
             if e.has_unconfirmed_cleanup
             else "Let the board choose (drop --gpus or CUDA_VISIBLE_DEVICES "
-            "and pass -n), ask on the board, or pass --force."
+            "and pass -n), ask on the board, or pass --force for GPUs you know "
+            "are yours."
         )
         raise SystemExit(f"run_tests: {e}. {hint}") from None
     except gpu_board.NotEnoughGpus as e:
@@ -754,7 +755,7 @@ def acquire_gpus(
     except (gpu_board.BoardError, OSError) as e:
         raise SystemExit(
             f"run_tests: GPU board unavailable ({e}); "
-            "stop and report this GPU board failure to the user"
+            "fix gpu_board.py or report this GPU board failure to the user"
         ) from None
     stack.enter_context(
         gpu_board.hold_claim(

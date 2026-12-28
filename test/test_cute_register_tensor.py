@@ -36,6 +36,8 @@ import helion.language as hl
 if TYPE_CHECKING:
     from typing import Any
 
+pytestmark = pytest.mark.cpu_only
+
 
 def graph(function, dtype=torch.int64):
     return make_fx(function)(torch.arange(32, dtype=dtype).reshape(4, 8))
@@ -373,11 +375,16 @@ def test_sdk_float32_extrema_keep_nan_semantics_and_eliminate_dead_elements(tmp_
             device.operation.clone()
         # Compile to PTX on the CPU. No CUDA context, cubin or kernel launch is
         # needed. Vector element DCE occurs in this downstream SDK pipeline.
+        # The extension compiler, the default from CuTe DSL 4.9.0, hands over
+        # a function of its own dialect, which the first pass lowers.
+        extension = "lir-to-cute-dsl," if "lir.func" in before else ""
         passes.PassManager.parse(
-            "builtin.module(cute-to-nvvm{cubin-format=isa cubin-chip=sm_100a})"
+            f"builtin.module({extension}"
+            "cute-to-nvvm{cubin-format=isa cubin-chip=sm_100a})"
         ).run(lowered.operation)
+        binary = next(op for op in lowered.body.operations if op.name == "gpu.binary")
         ptx = (
-            gpu_ir.ObjectAttr(lowered.body.operations[0].attributes["objects"][0])
+            gpu_ir.ObjectAttr(binary.attributes["objects"][0])
             .object.decode()
             .rstrip("\0")
         )

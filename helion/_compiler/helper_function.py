@@ -11,8 +11,11 @@ from typing import Literal
 from typing import cast
 
 import torch
+from torch.fx.experimental import proxy_tensor
+from torch.utils._pytree import tree_leaves
 from torch.utils._pytree import tree_map_only
 
+from .. import exc
 from .ast_extension import clone_ast
 from .ast_extension import create
 from .ast_extension import create_arg
@@ -138,6 +141,62 @@ def create_combine_function_wrapper(
     return from_flat
 
 
+def trace_combine_graph(
+    combine_fn: CombineFunction,
+    inputs: torch.Tensor | tuple[torch.Tensor, ...],
+    *,
+    reduction: bool,
+) -> torch.fx.Graph:
+    """Match eager's operand rank before FX chooses dtypes and elides casts.
+
+    Reduction callbacks receive individual elements. A scan takes a slice
+    along the scan dimension, which is scalar only for a 1-D input.
+    """
+    from .device_ir import combine_decomp_table
+
+    packed = isinstance(inputs, (tuple, list))
+    operands = tuple(inputs) if packed else (inputs,)
+
+    def trace(shape: tuple[int, ...]) -> torch.fx.Graph:
+        left, right = (
+            tuple(torch.empty(shape, dtype=t.dtype, device=t.device) for t in operands)
+            for _ in range(2)
+        )
+        # The reduction wrapper takes two tuples for a tuple reduction.
+        # The scan wrapper always takes the left slots then the right slots.
+        args = (left, right) if reduction and packed else (*left, *right)
+        return proxy_tensor.make_fx(
+            combine_fn, decomposition_table=combine_decomp_table()
+        )(*args).graph
+
+    if CompileEnvironment.current().backend.trace_scalar_combines and (
+        reduction or operands[0].ndim == 1
+    ):
+        try:
+            scalar = trace(())
+        except exc.Base:
+            # A deliberate refusal such as a device assertion must not
+            # disappear by tracing a different branch on a vector.
+            raise
+        except Exception:
+            # The previous contract traced every callback on vectors.
+            # User callbacks can signal that requirement with an arbitrary
+            # exception, and PyTorch rank errors vary across versions.
+            return trace((1,))
+        # The native region has a fixed signature. Promotion among 0-d
+        # operands can widen a result that the vector trace kept in its
+        # slot dtype, e.g. adding an int64 scalar to an int32 sum.
+        outputs = tree_leaves(scalar.output_node().args[0])
+        if len(outputs) == len(operands) and all(
+            isinstance(out, torch.fx.Node)
+            and isinstance(value := out.meta.get("val"), torch.Tensor)
+            and value.dtype == operand.dtype
+            for out, operand in zip(outputs, operands, strict=True)
+        ):
+            return scalar
+    return trace((1,))
+
+
 class HelperCodegen(CodegenInterface):
     """Codegen wrapper for helper function generation."""
 
@@ -159,7 +218,7 @@ class HelperFunctionManager:
         self._final_names: dict[str, str] = {}
         self._by_structure: dict[tuple[object, ...], str] = {}
         self.scan_word_operators: dict[
-            str, tuple[str, dict[type[ast.operator], str]]
+            str, tuple[str, dict[type[ast.AST] | str, str]]
         ] = {}
 
     def register_helper_function(
@@ -243,8 +302,8 @@ class HelperFunctionManager:
             if variant := self.scan_word_operators.get(final_name):
                 from .triton.scan_ops import InterpretedScanArithmetic
 
-                # A reduction in this kernel can share the same traced helper.
-                # Only the scan calls its interpreter-aware variant.
+                # Scans and reductions can share a traced helper and
+                # its interpreter-aware variant.
                 name, operations = variant
                 scan_func = cast("ast.FunctionDef", clone_ast(func_def))
                 scan_func.name = name

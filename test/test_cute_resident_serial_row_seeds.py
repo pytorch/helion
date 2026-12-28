@@ -63,6 +63,8 @@ _FRAGMENT_COVERAGE_REGISTRATIONS = (
     "register_fragment_split_k_coverage",
     "register_fragment_slab_loads_coverage",
     "register_fragment_packet_loads_coverage",
+    "register_fragment_register_lanes_coverage",
+    "register_fragment_register_warp_sums_coverage",
 )
 _FRAGMENT_COVERAGE_MECHANISMS = frozenset(
     {
@@ -75,6 +77,8 @@ _FRAGMENT_COVERAGE_MECHANISMS = frozenset(
         "cute.fragment_split_k",
         "cute.fragment_slab_loads",
         "cute.fragment_packet_loads",
+        "cute.fragment_register_lanes",
+        "cute.fragment_register_warp_sums",
     }
 )
 

@@ -346,6 +346,7 @@ class CuteTcgen05Config:
         # Row-vector aux rows of the analyzed stores (``aux_tensor``): the SMEM
         # model of the ``pre_acc_wait`` row stages the seeds request.
         self.rowvec_aux_facts: Tcgen05RowvecAuxFacts | None = None
+        self.has_reduction_sink: bool = False
         self.has_col_reduction_sink: bool = False
         self.row_reduction_aux_rides_required: bool = False
         self.staged_epilogue: bool = False

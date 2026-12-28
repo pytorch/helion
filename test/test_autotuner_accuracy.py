@@ -45,7 +45,6 @@ from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
-from helion._testing import skipIfXPU
 from helion._testing.search_harness import mock_search
 from helion.autotuner import AccuracyCheck
 from helion.autotuner import DifferentialEvolutionSearch
@@ -76,6 +75,7 @@ from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_worker import PHASE_COMPILED
 from helion.autotuner.benchmark_worker import BenchmarkTimeout
 from helion.autotuner.finite_search import FiniteSearch
+from helion.autotuner.kernel_args import ArgsSnapshot
 from helion.autotuner.local_cache import _search_policy_hash
 from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.logger import AutotuningLogger
@@ -523,7 +523,8 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             stub.kernel = SimpleNamespace(  # type: ignore[assignment]
                 env=SimpleNamespace(
                     device=torch.device("cuda", 0), process_group_name=None
-                )
+                ),
+                possibly_written_arg_indices=lambda args: frozenset(),
             )
             stub.settings = SimpleNamespace(  # type: ignore[assignment]
                 autotune_accuracy_check=check,
@@ -950,6 +951,46 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         # Verify the result is correct
         torch.testing.assert_close(result, args[0] + args[1])
 
+    def test_autotune_baseline_fn_may_leave_an_argument_alone(self) -> None:
+        """The function returns the kernel's result only, and the search leaves the
+        arguments that the device code and the host code write beside it as one call
+        does."""
+
+        # (The benchmark worker has the arguments in a copy of its own.)
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[n], num_warps=4) for n in (32, 64)],
+            autotune_baseline_fn=lambda x, hits, calls: x * 2,
+            autotune_log_level=0,
+            autotune_benchmark_subprocess=False,
+        )
+        def double(
+            x: torch.Tensor, hits: torch.Tensor, calls: torch.Tensor
+        ) -> torch.Tensor:
+            calls.add_(1)
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * 2
+                hl.atomic_add(hits, [tile], 1)
+            return out
+
+        x = torch.randn([128], device=DEVICE)
+        hits = torch.zeros([128], dtype=torch.int32, device=DEVICE)
+        calls = torch.zeros([1], dtype=torch.int32, device=DEVICE)
+        torch.testing.assert_close(double(x, hits, calls), x * 2)
+        self.assertEqual((hits.tolist(), calls.tolist()), ([1] * 128, [1]))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "reads CUDA's allocator")
+    def test_restoring_an_argument_takes_no_device_memory(self) -> None:
+        """The program may have none left for a copy of a large cache."""
+        cache = torch.zeros(1 << 24, device=DEVICE)
+        snapshot = ArgsSnapshot((cache,), {0})
+        snapshot.args[0].add_(1)
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        snapshot.restore()
+        self.assertEqual(torch.cuda.max_memory_allocated(), before)
+        self.assertEqual(cache.count_nonzero().item(), 0)
+
     def test_autotune_baseline_fn_filters_bad_config(self) -> None:
         """Test that custom baseline function correctly filters incorrect configs."""
         bad_config = helion.Config(block_sizes=[1], num_warps=8)
@@ -1177,12 +1218,14 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         tcgen05 default dropped a term of dk, 58 correct warp configs were
         rejected and the winner shipped a 0.997 relative error).  The
         default runs first, then the reference once, and a disagreement
-        beyond the relative-L2 bound names both configs.
+        beyond the relative-L2 bound names both configs.  Without the
+        accuracy check the baseline is computed too, and the search refused.
         """
         attempted: list[int] = []
         search, _args, reference_block, promoted_block = self._promoted_baseline_search(
             torch.sub, attempted
         )
+        search.settings.autotune_accuracy_check = False
         with self.assertRaisesRegex(
             helion.exc.AutotuneError,
             "disagree on the kernel's outputs .*relative L2 difference",
@@ -3056,7 +3099,6 @@ class TestAutotuneIgnoreErrors(TestCase):
     # Four real searches (finite, random, pattern, differential evolution).
     @pytest.mark.slow
     @skipIfRefEager("Autotuning not supported in ref eager mode")
-    @skipIfXPU("maxnreg parameter not supported on XPU backend")
     def test_autotune_log_started_completed(self):
         """Test started/completion logging with all autotuning algorithms."""
         configs = [
@@ -3092,7 +3134,6 @@ class TestAutotuneIgnoreErrors(TestCase):
                 self._run_autotuner_and_check_logging(factory)
 
     @skipIfRefEager("Autotuning not supported in ref eager mode")
-    @skipIfXPU("maxnreg parameter not supported on XPU backend")
     def test_autotune_skips_restricted_search(self):
         """A run restricted to user-pinned configs (``configs=[...]`` without
         ``force_autotune``) is a biased slice excluded from the dataset: even
@@ -3258,9 +3299,9 @@ class TestFp8UlpAccuracy(unittest.TestCase):
         return (torch.randn(n, generator=generator) * 0.3).to(self.DTYPE)
 
     def _ulp(self, values: torch.Tensor) -> torch.Tensor:
-        from helion.autotuner.accuracy import _fp8_ulp
+        from helion.autotuner.accuracy import _ulp
 
-        return _fp8_ulp(values.abs(), self.DTYPE)
+        return _ulp(values.abs(), self.DTYPE)
 
     def _check(self, actual: torch.Tensor, expected: torch.Tensor, mode: str) -> None:
         from helion.autotuner.accuracy import assert_close
@@ -3680,11 +3721,11 @@ class TestAccuracyCheck(unittest.TestCase):
         self.assertNotEqual(key(peak()), key())
         self.assertEqual(key(peak()), key(peak()))
         self.assertNotEqual(key(peak()), key(peak(0.05)))
-        # A disabled check validates nothing; arbitrary callbacks keep the
-        # baseline key within the current input-cloning version.
+        # Disabled checks keep the old key. Arbitrary callbacks must not
+        # reuse a winner that passed only the default roundoff check.
         self.assertEqual(key(peak(), enabled=False), key())
-        self.assertEqual(key(lambda actual, expected: None), key())
-        self.assertEqual(key(Subclass(atol=0.02, rtol=0.0)), key())
+        self.assertNotEqual(key(lambda actual, expected: None), key())
+        self.assertNotEqual(key(Subclass(atol=0.02, rtol=0.0)), key())
 
     def test_bitwise_fp8_byte_tolerance_never_reaches_inf_or_nan(self) -> None:
         check = AccuracyCheck(atol=0.02, rtol=0.02, fp8_accuracy="bitwise")

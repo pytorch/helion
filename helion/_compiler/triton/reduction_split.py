@@ -566,8 +566,7 @@ class _SplitReduction:
         if limit is not None and plan.length + chunk > limit:
             # A row past the index arithmetic (one the host code expands;
             # the arguments chose the dtype): the chunks' starts and bounds
-            # in int64.  (An index dtype narrower than 32 bits wraps its
-            # lanes' offsets past its range split or not.)
+            # in int64.
             pid = f"{pid}.to(tl.int64)"
         fn.preamble.append(statement_from_string(f"{self.pid_var} = {pid}"))
 
@@ -723,12 +722,11 @@ class SplitPersistentReductionStrategy(_SplitReduction, PersistentReductionStrat
     def _codegen_index(
         self, state: CodegenState, block_size_var: str, numel: sympy.Expr
     ) -> None:
-        env = CompileEnvironment.current()
         offset = self.offset_vars[self.block_index]
         state.add_statement(f"{offset} = {self.base_index_expr(block_size_var)}")
         index_var = self.index_var(self.block_index)
         arange = self._index_init_expr(
-            block_size_var, env.index_type(), self.block_index
+            block_size_var, self._position_type(), self.block_index
         )
         state.add_statement(f"{index_var} = {offset} + {arange}")
         if self._mask_var is not None:

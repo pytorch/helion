@@ -213,10 +213,22 @@ def arange(
     env = CompileEnvironment.current()
     if dtype is None:
         dtype = env.index_dtype
-    # pyrefly: ignore [no-matching-overload]
-    return torch.arange(
-        *args,
-        **kwargs,
-        dtype=dtype,
-        device=env.device if device is None else device,
-    )
+    target = env.device if device is None else device
+    try:
+        return torch.arange(  # pyrefly: ignore [no-matching-overload]
+            *args, **kwargs, dtype=dtype, device=target
+        )
+    except NotImplementedError:
+        from ..runtime.ref_mode import RefModeContext
+
+        if (
+            dtype not in (torch.uint16, torch.uint32, torch.uint64)
+            or kwargs.get("out") is not None
+            or not RefModeContext.has_current()
+            or (context := RefModeContext.current()).has_partial_tile
+        ):
+            raise
+        context.used_unsigned_fallback = True
+        return torch.arange(  # pyrefly: ignore [no-matching-overload]
+            *args, **kwargs, dtype=torch.int64, device=target
+        ).to(dtype)

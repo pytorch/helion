@@ -9,11 +9,13 @@ from torch.fx import has_side_effect
 from .. import exc
 from .._compiler.ast_extension import expr_from_string
 from .._compiler.compile_environment import CompileEnvironment
+from .._compiler.compile_environment import FixedBlockSizeSource
 from .._compiler.indexing_strategy import SubscriptIndexing
 from .._compiler.indexing_strategy import is_block_size_index
 from .._compiler.utils import normalize_index_slices
 from . import _decorators
 from .stack_tensor import StackTensor
+from .tile_ops import tile_index
 
 if TYPE_CHECKING:
     import ast
@@ -469,6 +471,26 @@ def _(
     return (tensor, index, extra_mask, eviction_policy)
 
 
+def coordinate_view_mask(
+    index: Sequence[object], dims: Sequence[int | torch.SymInt]
+) -> bool:
+    """A vector mask selects coordinates before inserting axes. A mask
+    with several axes broadcasts against the view. This decision must
+    stay the same on partial tiles, even when only a single row is live.
+    """
+    return len(index) > 1 and len(dims) > 1
+
+
+def _singleton_extent(env: CompileEnvironment, size: int | torch.SymInt) -> bool:
+    if env.known_equal(size, 1):
+        return True
+    block = env.get_block_id(size)
+    if block is None:
+        return False
+    source = env.block_sizes[block].block_size_source
+    return isinstance(source, FixedBlockSizeSource) and env.known_equal(source.value, 1)
+
+
 @_decorators.register_fake(load)
 def _(
     tensor: torch.Tensor | tuple[object, ...],
@@ -480,6 +502,27 @@ def _(
         target_shape = SubscriptIndexing.result_shape(tensor, index)
         env = CompileEnvironment.current()
         env.backend.process_fake_tensor_load(tensor, index)
+        if (
+            isinstance(extra_mask, torch.Tensor)
+            and tensor.ndim == 1
+            and len(index) > 1
+            and all(
+                key is None or isinstance(key, slice) and key == slice(None)
+                for key in index
+            )
+            and coordinate_view_mask(index, extra_mask.shape)
+        ):
+            # Lowering broadcasts the mask against the *view*. Reducing
+            # such a dimension must see its actual lanes at trace time.
+            offset = extra_mask.ndim - len(index)
+            target_shape = [
+                extra_mask.shape[i + offset]
+                if i + offset >= 0
+                and (key is None or _singleton_extent(env, extent))
+                and not _singleton_extent(env, extra_mask.shape[i + offset])
+                else extent
+                for i, (key, extent) in enumerate(zip(index, target_shape, strict=True))
+            ]
         return env.new_index_result(tensor, target_shape)
     if isinstance(tensor, tuple):
         tensor_like, dev_ptrs = tensor
@@ -489,6 +532,16 @@ def _(
         target_shape = list(dev_ptrs.size()) + tensor_shape
         return tensor_like.new_empty(target_shape)
     raise NotImplementedError(f"Unsupported tensor type: {type(tensor)}")
+
+
+def is_tile_index_load(node: torch.fx.Node) -> bool:
+    """A subscript on the coordinate vector reads registers, not memory."""
+    tensor = node.args[0]
+    return (
+        isinstance(tensor, torch.fx.Node)
+        and tensor.op == "call_function"
+        and tensor.target is tile_index
+    )
 
 
 def _maybe_materialize_tile_index_load(
@@ -505,14 +558,7 @@ def _maybe_materialize_tile_index_load(
     ``tensor_arg`` lookup would ``KeyError``.  Supported subscript entries
     are ``None`` (new axis) and ``slice(None)`` (full slice).
     """
-    from ..language import tile_index
-
-    tensor_node = state.fx_node.args[0] if state.fx_node is not None else None
-    if not (
-        isinstance(tensor_node, torch.fx.Node)
-        and tensor_node.op == "call_function"
-        and tensor_node.target == tile_index
-    ):
+    if state.fx_node is None or not is_tile_index_load(state.fx_node):
         return None
 
     env = CompileEnvironment.current()
@@ -532,8 +578,30 @@ def _maybe_materialize_tile_index_load(
 
 
 @_decorators.get_masked_value(load)
-def _(node: torch.fx.Node) -> int:
-    return 0  # loads are always masked to 0
+def _(node: torch.fx.Node) -> int | None:
+    # A coordinate view also holds indices outside the logical extent.
+    # A reduction must keep its own padding mask for these lanes.
+    if is_tile_index_load(node):
+        return None
+    mask = node.args[2] if len(node.args) > 2 else None
+    tensor = node.args[0]
+    if (
+        isinstance(mask, torch.fx.Node)
+        and isinstance(tensor, torch.fx.Node)
+        and isinstance(arg := tensor.meta.get("val"), torch.Tensor)
+        and arg.ndim == 1
+        and isinstance(index := node.args[1], (tuple, list))
+        and isinstance(pred := mask.meta.get("val"), torch.Tensor)
+        and coordinate_view_mask(index, pred.shape)
+        and all(
+            key is None or isinstance(key, slice) and key == slice(None)
+            for key in index
+        )
+    ):
+        # An axis selected only by the caller's mask need not be zero in
+        # the padding lanes of the corresponding tile.
+        return None
+    return 0
 
 
 def _ref_gather_source(
@@ -617,6 +685,7 @@ def _(
     from ..runtime.ref_mode import device_load
     from ..runtime.ref_mode import enclosed_slice_indices
     from ..runtime.ref_mode import positional_index
+    from ..runtime.ref_mode import record_tile_load
     from ..runtime.ref_mode import slice_indices
     from ..runtime.ref_mode import with_new_axes
     from ..runtime.ref_mode import without_new_axes
@@ -624,6 +693,7 @@ def _(
     from ..runtime.ref_mode import zero_dim_indices_under_a_mask
     from .ref_tile import RefTile
 
+    original_index = index
     index = list(index)
     # A 0-d index tensor beside tiles, slices and integers is the integer it
     # holds, ahead of the layout of the index tensors: it takes no dim.
@@ -651,10 +721,27 @@ def _(
         # Several index tensors broadcast or form a Cartesian product
         indices = _ref_layout_indices(tensor, index, indices)
         # Integer and slice indices give a view.
-        return device_load(
+        value = device_load(
             # pyrefly: ignore [bad-argument-type, bad-index]
             with_new_axes(tensor[tuple(indices)], new_axes)
         )
+        return record_tile_load(value, original_index)
+
+    if (
+        new_axes
+        and tensor.ndim == 1
+        and len(index) == 1
+        and isinstance(index[0], slice)
+        and index[0] == slice(None)
+        and isinstance(extra_mask, torch.Tensor)
+        and coordinate_view_mask(original_index, extra_mask.shape)
+    ):
+        # A full slice needs no gather or bounds check. Keep independent
+        # mask axes in place, including a column mask on a column vector.
+        while extra_mask.ndim > rank and extra_mask.size(0) == 1:
+            extra_mask = extra_mask.squeeze(0)
+        view = with_new_axes(tensor, new_axes)
+        return record_tile_load(torch.where(extra_mask, view, 0), original_index)
 
     extra_mask = without_new_axes(extra_mask, new_axes, rank)
     # A mask with dims of one element ahead of the loaded elements' is taken
@@ -753,7 +840,8 @@ def _(
                 in_bounds = in_bounds.unsqueeze(0)
             valid_mask = valid_mask & in_bounds
 
-    return with_new_axes(torch.where(valid_mask, values, result), new_axes)
+    value = with_new_axes(torch.where(valid_mask, values, result), new_axes)
+    return record_tile_load(value, original_index)
 
 
 @has_side_effect

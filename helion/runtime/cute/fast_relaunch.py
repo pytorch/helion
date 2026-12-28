@@ -102,6 +102,7 @@ class CuteFastRelaunch:
         "capi_func",
         "compile_options",
         "constexpr_flags",
+        "context",
         "cuda_error",
         "cuda_result",
         "cxx_check",
@@ -152,11 +153,16 @@ class CuteFastRelaunch:
         last_raw: int,
         keepalive: tuple[object, ...],
         packed_launch: PackedLaunch | None = None,
+        launch_lock: threading.Lock | None = None,
         alias_guard: MmaDagAliasGuard | None = None,
         cxx_guards: object | None = None,
         wrapper_ready: Callable[[tuple[int, ...]], bool] | None = None,
+        context: int | None = None,
     ) -> None:
         self.executor = executor
+        # The CUDA context of the tensors' GPU, in which alone the launcher tries this
+        # state: a launch from another one faults.
+        self.context = context
         # Whether the marshalled path would launch this metadata with other
         # pointer alignments (an alignment class per pointer, in
         # ``pointer_indices`` order) through a compiled wrapper that the
@@ -252,6 +258,10 @@ class CuteFastRelaunch:
         self.keepalive = keepalive
         self.lock = threading.Lock()
         if packed_launch is None:
+            # ``run_compiled_program`` uses the executor's status cell, which all threads
+            # share in CuTe DSL 4.8.1, as the launcher's other launches do
+            # (``CompiledCuteLauncher.__call__``).
+            self.lock = launch_lock or self.lock
             self.packed_args = None
             self.capi_func = None
             self.cuda_result = None
@@ -608,15 +618,19 @@ class FastRelaunchTable:
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
         compile_options: str | None,
+        context: int | None = None,
     ) -> tuple[bool, object, CuteFastRelaunch | None]:
         """``CuteFastRelaunch.try_launch`` of the state kept under ``key``,
-        unless it is ``current`` (which the launcher tried): the hit, its
-        result, and the state that launched.  With no state under ``key``,
-        ``current`` may launch it leniently (``_try_lenient``)."""
+        unless it is ``current`` (which the launcher tried) or of another CUDA
+        context than ``context``: the hit, its result, and the state that
+        launched.  With no state under ``key``, ``current`` may launch it
+        leniently (``_try_lenient``)."""
         slot = self.slots.get(key)
         if slot is None:
+            if getattr(current, "context", None) != context:
+                return TABLE_MISS
             return self._try_lenient(current, key, args, grid, block, compile_options)
-        if slot.state is current:
+        if slot.state is current or slot.state.context != context:
             return TABLE_MISS
         hit, result = slot.state.try_launch(args, grid, block, compile_options)
         if not hit:
@@ -1129,8 +1143,9 @@ class PackedLaunch:
     kernel, which would otherwise clobber the cached scalar slots.
 
     So is the cell that the entry writes the launch's CUDA status into
-    (``cuda_result``).  The executor has one cell for every thread, and the
-    relaunch reads the status after the entry has returned: a launch of the
+    (``cuda_result``).  In CuTe DSL 4.8.1 the executor has one cell for every
+    thread (4.9.0 has a cell per launching thread), and the relaunch reads
+    the status after the entry has returned: a launch of the
     same executor on another thread, which the relaunch's lock does not
     hold back when it goes through ``run_compiled_program``, could write
     its own status in between, and a failed launch would read as a
@@ -1162,8 +1177,9 @@ def packed_launch(executor: object, exe_args: list[object]) -> object | None:
         ctypes.memmove(packed_args, source, ctypes.sizeof(ctypes.c_void_p) * total)
         cuda_result = executor.cuda_result
         if cuda_result is not None:
-            # The executor packs the address of its one status cell behind
-            # the arguments; the copy points that slot at a cell of its own.
+            # The executor packs the address of its status cell (the calling
+            # thread's, from CuTe DSL 4.9.0) behind the arguments; the copy
+            # points that slot at a cell of its own.
             slot = len(exe_args)
             if packed_args[slot] != ctypes.addressof(cuda_result):
                 log.debug("CuTe direct C-API launch unavailable: no status slot")

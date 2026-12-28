@@ -32,7 +32,6 @@ from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
 from helion._testing import skipIfTileIR
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBackends
 from helion._testing import xfailIfPallas
 from helion._testing import xfailIfPallasInterpret
@@ -953,7 +952,6 @@ class TestLoops(RefEagerTestBase, TestCase):
             kernel.bind((x,))
 
     @skipIfLowVRAM("Test requires high VRAM for [128, 128, 128, 128] tensors")
-    @skipIfXPU("worker crash on XPU")
     def test_3d_device_loop0(self):
         args = (torch.randn([128, 128, 128, 128], device=DEVICE),)
         code, result = code_and_output(
@@ -964,7 +962,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         torch.testing.assert_close(result, torch.sin(args[0]))
 
     @skipIfLowVRAM("Test requires high VRAM for [128, 128, 128, 128] tensors")
-    @skipIfXPU("worker crash on XPU")
     def test_3d_device_loop1(self):
         x = torch.randn([128, 128, 128, 128], device=DEVICE)
         # An output argument retains the serial loop axes under CuTe's
@@ -980,7 +977,6 @@ class TestLoops(RefEagerTestBase, TestCase):
 
     @xfailIfPallas("large 4D tensors may exceed TPU VMEM")
     @skipIfLowVRAM("Test requires high VRAM for [128, 128, 128, 128] tensors")
-    @skipIfXPU("worker crash on XPU")
     def test_3d_device_loop2(self):
         x = torch.randn([128, 128, 128, 128], device=DEVICE)
         args = (x, torch.empty_like(x))
@@ -995,7 +991,6 @@ class TestLoops(RefEagerTestBase, TestCase):
 
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfLowVRAM("Test requires high VRAM for [128, 128, 128, 128] tensors")
-    @skipIfXPU("worker crash on XPU")
     def test_3d_device_loop3(self):
         x = torch.randn([128, 128, 128, 128], device=DEVICE)
         args = (x, torch.empty_like(x))
@@ -1318,7 +1313,6 @@ class TestLoops(RefEagerTestBase, TestCase):
             torch.testing.assert_close(result, expected)
 
     @xfailIfPallas("int64 index dtype not supported on Pallas")
-    @skipIfXPU("worker crash on XPU")
     def test_data_dependent_bounds3(self):
         @helion.kernel()
         def fn(x: torch.Tensor, end0: torch.Tensor, end1: torch.Tensor) -> torch.Tensor:
@@ -2680,7 +2674,6 @@ class TestLoops(RefEagerTestBase, TestCase):
         "asserts how Triton's num_stages and tl.range unroll/pipeline hints "
         "interact; CuTe accepts the keys but emits no such hints"
     )
-    @skipIfXPU("Accuracy issue on XPU backend")
     def test_unroll_with_pipelining(self):
         @helion.kernel(static_shapes=True)
         def matmul(

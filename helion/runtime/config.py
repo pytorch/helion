@@ -130,6 +130,9 @@ StoreCacheModifierLiteral = Literal["", ".cs", ".wt"]
 CuteAsyncLoadCacheLiteral = Literal["cg", "ca"]
 CuteAsyncStorePolicyLiteral = Literal["default", "l2_evict_last"]
 CuteStorePolicyLiteral = Literal["default", "streaming", "l2_evict_last"]
+CuteScalarStorePolicyLiteral = Literal[
+    "default", "l2_evict_last", "l2_evict_first", "streaming"
+]
 CuteCompilerPipelineLiteral = Literal["default", "opt2"]
 CuteExactDivFormLiteral = Literal["redo", "plain"]
 CuteAffineScanScheduleLiteral = Literal[
@@ -173,6 +176,7 @@ class Config(Mapping[str, object]):
         load_cache_modifiers: list[LoadCacheModifierLiteral] | None = None,
         store_cache_modifiers: list[StoreCacheModifierLiteral] | None = None,
         cute_store_policy: CuteStorePolicyLiteral | None = None,
+        cute_scalar_store_policy: CuteScalarStorePolicyLiteral | None = None,
         cute_compiler_pipeline: CuteCompilerPipelineLiteral | None = None,
         cute_exact_div_form: CuteExactDivFormLiteral | None = None,
         cute_async_load_stages: int | None = None,
@@ -180,6 +184,7 @@ class Config(Mapping[str, object]):
         cute_async_load_group_rows: int | None = None,
         cute_async_load_cache: CuteAsyncLoadCacheLiteral | None = None,
         cute_async_store_policy: CuteAsyncStorePolicyLiteral | None = None,
+        cute_row_lookahead_stages: int | None = None,
         cute_bf16x2_recurrence: bool | None = None,
         cute_signed_bitfield_bf16: bool | None = None,
         cute_proven_bounds: bool | None = None,
@@ -293,6 +298,32 @@ class Config(Mapping[str, object]):
                 can stream its TMA output stores. The "l2_evict_last" choice
                 for those stores requires SM103 and CUDA 13. Stores that zero
                 empty groups keep the default policy.
+            cute_scalar_store_policy: Cache policy for the CuTe stores of
+                single elements to global tensors (the stores no packet
+                takes, which keep the default policy under
+                ``cute_store_policy``): "default" (the plain store),
+                "l2_evict_last" (retain in L2), "l2_evict_first" or
+                "streaming" (evict-first ``st.global.cs``). It applies to
+                every store of the kernel's body whose value is an explicit
+                scalar conversion (``cutlass.Float32(...)`` and the like)
+                and whose address is the element pointer of a tensor
+                argument. The other stores keep the default policy: stores
+                of a ``cutlass.Boolean`` or of a value of another form (an
+                element of a register fragment, a named value), stores
+                through a device pointer or a rebound tensor name, stores in
+                a helper function (a body outlined per cluster shape among
+                them), and stores that are not plain element stores
+                (atomics, TMA, ordered ``cute.arch.store``). The two L2
+                policies pass a fixed policy descriptor and require SM103
+                and CUDA 13; elsewhere a config normalizes them to
+                "default", as it does any value for a kernel that stores to
+                no global tensor. A hint changes no stored value and no
+                memory ordering. The autotuner does not search it: a config
+                names it, and ``autotune_config_overrides`` carries it onto
+                every candidate of a search (the search's flat layout has no
+                slot for it, so the value of a seed config does not reach
+                the candidates, and an LLM-guided search drops it from the
+                configs it proposes unless the overrides name it).
             cute_compiler_pipeline: CuTe compiler optimization pipeline. "default"
                 leaves SDK options unchanged; "opt2" requests optimization level 2.
                 Explicit SDK compiler environment overrides still take precedence.
@@ -311,6 +342,46 @@ class Config(Mapping[str, object]):
             cute_async_load_cache: PTX cp.async cache policy ("cg" or "ca").
             cute_async_store_policy: Cache policy for the matching in-place
                 16-byte state store ("default" or "l2_evict_last").
+            cute_row_lookahead_stages: Copy the next trip's packets of a
+                kernel's row loop into shared memory while the current trip
+                runs: 0 (default) or 1.  For a top-level loop over a static
+                ``range`` (``for v in hl.grid(n)`` inside the tile loop),
+                every 16-byte packet load the loop reads at an address that
+                changes from trip to trip becomes a read of the thread's own
+                16-byte slot of a shared-memory buffer (packets x threads x
+                16 bytes); each thread copies the next trip's packets into
+                its slots with ``cp.async.cg`` right after its reads of the
+                current trip, waits for them at the start of the next trip,
+                copies the first trip's before the loop and none past the
+                loop's last trip.  The values are bitwise unchanged: a thread
+                reads only bytes it copied, after waiting for them, from
+                tensors no write of the kernel can reach.  A copy bypasses
+                L1 and keeps the L2 policy of the load it replaces (none for
+                an L1 priority alone) on SM103 with CUDA 13 where the
+                launcher can verify the hinted ``cp.async`` encoding (a
+                disassembler that runs), and is a plain copy otherwise.
+                1 requires a target with ``cp.async``, a kernel without a
+                matmul, ``pid_type="flat"``, no ``hl.pdl_*`` marker and
+                ``cute_min_blocks_per_mp`` of at least 2 (the launch then
+                passes the driver's carveout preference); the render
+                requires a kernel without ``cute_pdl``'s wait and without
+                other ``cp.async``, and exactly one such loop, with static
+                ``Int32`` bounds, at least one trip, a last trip whose sum
+                with the step fits ``Int32`` and no early exit, whose
+                varying packets are unmasked, unconditional, at addresses
+                affine in the loop index and of values fixed over the loop,
+                from tensors the kernel never writes, with a buffer that
+                fits beside the kernel's other shared memory at the declared
+                CTAs per SM.  Anything else is refused with
+                ``InvalidConfig``.  The loop's
+                other loads (element loads, packets every trip reads at the
+                same address) are unchanged.  The autotuner does not search
+                it: a config names it, and ``autotune_config_overrides``
+                carries it onto every candidate of a search (a candidate
+                whose loop does not admit it is refused; the value of a
+                seed config does not reach the candidates, and an LLM-guided
+                search drops it from the configs it proposes unless the
+                overrides name it).
             cute_bf16x2_recurrence: Pack a structurally proven BF16 rank-one
                 recurrence into native BF16x2 operations.
             cute_signed_bitfield_bf16: Convert proved signed byte fields to BF16
@@ -384,14 +455,14 @@ class Config(Mapping[str, object]):
                 with a row term, a load the proofs do not cover and an image
                 past the target's per-block shared memory keep the knob-off
                 code.
-            cute_pair_lane_math: Run the exps, exact divisions and fp32
-                products, sums, differences and fmas of adjacent vector
+            cute_pair_lane_math: Run the exps, log1ps, exact divisions and
+                fp32 products, sums, differences and fmas of adjacent vector
                 lanes together as Blackwell's packed fp32 instructions
                 (sm_100): fewer instructions per element, at the cost of
                 the registers the second lane holds early. The results are
                 bitwise unchanged. It also folds the maxima and minima of
                 bf16 and f16 vector lanes as packed half2 words. It applies
-                to kernels with fp32 exps, sigmoids, divisions or
+                to kernels with fp32 exps, sigmoids, log1ps, divisions or
                 arithmetic, or bf16/f16 max or min reductions, without
                 ``fast_math`` or a matmul, and is on by default where it is
                 part of the kernel's autotune search space; a kernel whose
@@ -772,8 +843,10 @@ class Config(Mapping[str, object]):
                 predicated load. A tensor one of whose loads spells out its
                 own policy (``hl.load(..., eviction_policy=...)``) takes none.
                 Off by default: those loads then go without a hint, as they
-                always have. The autotuner neither searches nor sets it: the
-                hinted 2-byte load costs instructions of its own and has
+                always have. The autotuner neither searches nor sets it (an
+                LLM-guided search drops it from the configs it proposes
+                unless the search's ``autotune_config_overrides`` name it):
+                the hinted 2-byte load costs instructions of its own and has
                 measured slower than the plain one.
             cute_pointer_packets: Move the elements of a stack tensor
                 (``hl.stacktensor_like``: rows at addresses the kernel reads
@@ -847,7 +920,7 @@ class Config(Mapping[str, object]):
                 an AOT bundle without versions may hold keeps the single
                 elements under the option: the bundle runs the code for
                 inputs at any address, and the packets need an aligned one.
-            cute_scan_warp_totals: How a scan over more than one warp of
+            cute_scan_warp_totals: Controls how a scan over more than one warp of
                 threads (``torch.cumsum`` / ``hl.associative_scan`` along a
                 tile axis) carries between its warps. Each warp scans its own
                 elements with shuffles and publishes its total; a thread then
@@ -856,17 +929,18 @@ class Config(Mapping[str, object]):
                 read and ``log2(warps)`` merges per thread). Off, every
                 thread folds them itself, one shared-memory read and merge
                 per warp of the scan: work that grows with the square of the
-                warps. Every merge keeps its operands in scan order, so an
-                associative combine gives the same result either way
-                (integers exactly); a floating-point scan may round
-                differently between the two, because the warp scan groups
-                the totals as a tree instead of left to right. A config that
-                does not name the option therefore takes the warp scan for a
-                scan that computes in integers, where the choice changes no
-                bit, and the fold for a scan with a floating-point value
-                (a stream of it, or a value its combine function computes
-                on the way), which keeps the rounding of a config written
-                before the option existed. The default config and every
+                warps. Off also keeps complete integer rows on the ordinary
+                lowering instead of the blocked prefix. Every merge keeps its
+                operands in scan order, so an associative combine gives the
+                same result either way (integers exactly); a floating-point
+                scan may round differently between the two, because the warp
+                scan groups the totals as a tree instead of left to right. A
+                config that does not name the option therefore takes the warp
+                scan for a scan that computes in integers, where the choice
+                changes no bit, and the fold for a scan with a floating-point
+                value (a stream of it, or a value its combine function
+                computes on the way), which keeps the rounding of a config
+                written before the option existed. The default config and every
                 config the autotuner tries name the warp scan, whatever the
                 elements, for a kernel with a scan and no matrix multiply,
                 unless ``autotune_config_overrides`` name the option, which
@@ -1263,6 +1337,7 @@ class Config(Mapping[str, object]):
             "load_cache_modifiers": load_cache_modifiers,
             "store_cache_modifiers": store_cache_modifiers,
             "cute_store_policy": cute_store_policy,
+            "cute_scalar_store_policy": cute_scalar_store_policy,
             "cute_compiler_pipeline": cute_compiler_pipeline,
             "cute_exact_div_form": cute_exact_div_form,
             "cute_async_load_stages": cute_async_load_stages,
@@ -1270,6 +1345,7 @@ class Config(Mapping[str, object]):
             "cute_async_load_group_rows": cute_async_load_group_rows,
             "cute_async_load_cache": cute_async_load_cache,
             "cute_async_store_policy": cute_async_store_policy,
+            "cute_row_lookahead_stages": cute_row_lookahead_stages,
             "cute_bf16x2_recurrence": cute_bf16x2_recurrence,
             "cute_signed_bitfield_bf16": cute_signed_bitfield_bf16,
             "cute_proven_bounds": cute_proven_bounds,
@@ -1622,6 +1698,10 @@ class Config(Mapping[str, object]):
         )
 
     @property
+    def cute_row_lookahead_stages(self) -> int:
+        return cast("int", self.config.get("cute_row_lookahead_stages", 0))
+
+    @property
     def cute_async_load_stages(self) -> int:
         return cast("int", self.config.get("cute_async_load_stages", 0))
 
@@ -1652,6 +1732,13 @@ class Config(Mapping[str, object]):
         return cast(
             "CuteStorePolicyLiteral",
             self.config.get("cute_store_policy", "default"),
+        )
+
+    @property
+    def cute_scalar_store_policy(self) -> CuteScalarStorePolicyLiteral:
+        return cast(
+            "CuteScalarStorePolicyLiteral",
+            self.config.get("cute_scalar_store_policy", "default"),
         )
 
     @property

@@ -10,6 +10,7 @@ what it spent before there was a table.  The table's policy reads no clock.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import struct
 import threading
@@ -193,6 +194,8 @@ class _Launches:
         self.alias_plan = alias_plan
         self.cxx = cxx
         self.packed = packed
+        # (An earlier test of the process may have initialized CUDA.)
+        monkeypatch.setattr(launcher, "_ensure_cuda_context", lambda: None)
         monkeypatch.setattr(launcher, "_launch_cute_marshalled", self._marshalled)
         monkeypatch.setattr(launcher, "_cute_build_fast_relaunch", self._build)
         monkeypatch.setattr(
@@ -301,6 +304,7 @@ class _Launches:
             cxx=self.cxx,
             packed=self.packed,
         )
+        state.context = launcher._ensure_cuda_context()
         shape = _shape(args)
         state.wrapper_ready = lambda classes: self._ready(shape, classes)
         return state
@@ -847,6 +851,18 @@ def test_a_failed_first_build_marks_the_kernel(
     assert launch.builds == [(8, 4)]
     assert launch.current is False
     assert not hasattr(launch.kernel, launch_caches.FASTPATHS_ATTRIBUTE)
+
+
+def test_a_first_launch_with_tensors_on_two_devices_marks_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If no relaunch state can be made of it, the kernel is not marked, and the next
+    launch, with its tensors on one device, gets one."""
+    launch = _Launches(monkeypatch)
+    launch.refused = {(8, 4)}
+    assert launch(torch.zeros(8, 4), torch.zeros(8, 4).to("meta")) == "marshalled"
+    launch.refused = set()
+    assert [launch(*_args(8)) for _ in range(2)] == ["marshalled", "relaunched"]
 
 
 def test_a_build_that_raises_gives_its_claim_up(
@@ -1823,6 +1839,8 @@ class _Stand:
     """A stand-in state for the table's own bookkeeping, which counts the
     launches it is asked."""
 
+    context = None
+
     def __init__(self, name: int) -> None:
         self.name = name
         self.asked = 0
@@ -1830,6 +1848,48 @@ class _Stand:
     def try_launch(self, *args: object) -> tuple[bool, object]:
         self.asked += 1
         return True, self.name
+
+
+def test_a_launch_runs_on_the_gpu_of_its_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each GPU has a CUDA context, and a launch from that of another one faults on the
+    tensors. So a state is tried in its own context only."""
+    launch, gpu = _Launches(monkeypatch), [0]
+    launched_on: list[tuple[str, int]] = []
+
+    @contextmanager
+    def device(device: torch.device) -> Iterator[None]:
+        outer, gpu[0] = gpu[0], device.index
+        try:
+            yield
+        finally:
+            gpu[0] = outer
+
+    def on_a_gpu(name: str, run: Callable[..., Any]) -> Callable[..., Any]:
+        def runs(*args: object) -> object:
+            launched_on.append((name, gpu[0]))
+            return run(*args)
+
+        return runs
+
+    monkeypatch.setattr(launcher, "_ensure_cuda_context", lambda: 0xC0 + gpu[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: gpu[0])
+    monkeypatch.setattr(torch.cuda, "device", device)
+    marshalled = launcher._launch_cute_marshalled
+    monkeypatch.setattr(
+        launcher, "_launch_cute_marshalled", on_a_gpu("marshalled", marshalled)
+    )
+    for name in ("try_launch", "try_launch_raw"):
+        run = on_a_gpu("state", getattr(CuteFastRelaunch, name))
+        monkeypatch.setattr(CuteFastRelaunch, name, run)
+    x = torch.zeros(8).as_subclass(_OnDevice)
+    x.reported = torch.device("cuda", 1)
+    for current in (0, 1, 0, 0, 1):
+        gpu[0] = current
+        launch(x)
+        assert gpu[0] == current
+    assert launched_on == [("marshalled", 1), *[("state", 1)] * 4]
 
 
 def test_a_lookup_asks_the_state_of_its_key_but_the_current_one() -> None:

@@ -200,7 +200,7 @@ def _compile_tma(code: str, args: tuple[torch.Tensor, ...], mode: str) -> str:
             )
             for tensor in tensors
         )
-        launch = _create_cute_wrapper(kernel, schema, (128, 1, 1), num_sm=148)
+        launch = _create_cute_wrapper(kernel, schema, kwargs["block"], num_sm=148)
         source = "@cute.jit\ndef compile_tma(a: cute.Tensor, b: cute.Tensor, out: cute.Tensor, stream: CUstream):\n    launch(a.iterator, b.iterator, out.iterator, 1, 1, 1, stream)\n"
         wrapper_path = "<fragment_where_tma_wrapper>"
         namespace = {"cute": cute, "CUstream": CUstream, "launch": launch}
@@ -236,6 +236,7 @@ def _compile_tma(code: str, args: tuple[torch.Tensor, ...], mode: str) -> str:
     return compiled[0]
 
 
+@pytest.mark.slow  # Starts an interpreter for each case.
 @pytest.mark.parametrize("mode", ["causal", "nested", "nan_false", "promoted"])
 def test_fragment_where_real_cpu_compile(mode: str) -> None:
     result = subprocess.run(
@@ -244,7 +245,7 @@ def test_fragment_where_real_cpu_compile(mode: str) -> None:
             **os.environ,
             "CUDA_VISIBLE_DEVICES": "",
             "CUTE_DSL_ARCH": "sm_103a",
-            "CUTE_DSL_KEEP_PTX": "1",
+            "CUTE_DSL_KEEP": "ptx",
         },
         capture_output=True,
         text=True,

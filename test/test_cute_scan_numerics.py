@@ -23,6 +23,7 @@ from helion._testing import DEVICE
 from helion._testing import code_and_output
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfRefEagerMark
 from helion._testing.cluster_split_kernels import row_cumsum
 from helion._testing.cluster_split_kernels import row_cumsum_in_place
 from helion._testing.cute_reverse_scan_kernels import (
@@ -49,7 +50,10 @@ from helion._testing.cute_reverse_scan_kernels import (
 from helion._testing.cute_reverse_scan_kernels import (
     root_reverse_row_scan_with_column_counts,
 )
+from helion._testing.cute_scan_kernels import changed_layout_scan_case
+from helion._testing.cute_scan_kernels import pitched_scan
 import helion.language as hl
+from helion.runtime.ref_mode import is_ref_mode_enabled
 
 pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
@@ -657,3 +661,115 @@ def test_serial_scan_across_a_cluster_split() -> None:
             (x.clone(),),
             **config,
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _blocked_prefix_values(x: torch.Tensor, exclusive: hl.constexpr) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for _ in hl.grid(1):
+        values = x[:]
+        prefix = hl.cumsum(values, 0, dtype=torch.int32)
+        if exclusive:
+            prefix = prefix - values
+        out[:] = prefix
+    return out
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(("threads", "exclusive"), [(128, False), (256, True)])
+def test_blocked_prefix_packet_tail_and_overflow(threads: int, exclusive: bool) -> None:
+    # The final CTA lanes and the final vector are partial. This also makes
+    # every thread see nonzero signed values with modular int32 wraparound.
+    x = torch.arange(1537, dtype=torch.int64, device=DEVICE).mul_(0x614B1D15).int()
+    code, result = code_and_output(
+        _blocked_prefix_values,
+        (x, exclusive),
+        num_threads=[threads],
+        cute_vector_widths=[4, 1],
+        cute_lane_layouts=["blocked", "blocked"],
+        pid_type="flat",
+    )
+    if not is_ref_mode_enabled(_blocked_prefix_values.settings):
+        assert f"1537, {threads}, 4, {exclusive})" in code
+    expected = x.long().cumsum(0)
+    if exclusive:
+        expected = expected - x
+    assert torch.equal(result, expected.int())
+
+
+@skipIfNotCUDA()
+def test_blocked_prefix_pitched_rows_and_output_padding() -> None:
+    rows, width, dst_pitch = 5, 515, 523
+    x = torch.arange(rows * 521, dtype=torch.int32, device=DEVICE).view(rows, 521)[
+        :, :width
+    ]
+    dest = torch.full((rows, dst_pitch), -12345, dtype=torch.int32, device=DEVICE)
+    code, got = code_and_output(
+        pitched_scan,
+        (x, dest[:, :width]),
+        num_threads=[128],
+        cute_vector_widths=[4, 1],
+        cute_lane_layouts=["blocked", "blocked"],
+        pid_type="flat",
+    )
+    if not is_ref_mode_enabled(pitched_scan.settings):
+        assert "515, 128, 1, False)" in code
+    assert torch.equal(got, x.long().cumsum(1).int())
+    assert torch.all(dest[:, width:] == -12345)
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize("case", ["moved", "cloned", "strided"])
+def test_blocked_prefix_host_layout_changes(case: str) -> None:
+    fn, args, expected = changed_layout_scan_case(case, torch.device(DEVICE))
+    code, got = code_and_output(
+        fn,
+        args,
+        num_threads=[128],
+        cute_vector_widths=[4, 1],
+        cute_lane_layouts=["blocked", "blocked"],
+        pid_type="flat",
+    )
+    if not is_ref_mode_enabled(fn.settings):
+        assert "_helion_blocked_prefix" not in code
+    assert torch.equal(got, expected)
+    if case == "strided":
+        # Every physical destination outside the derived view is untouched.
+        physical = args[1].as_strided((4200,), (1,), 0)
+        wanted = torch.full_like(physical, -1)
+        wanted.as_strided((2, 512), (2050, 3), 0).copy_(expected)
+        assert torch.equal(physical, wanted)
+
+
+@skipIfNotCUDA()
+@skipIfRefEagerMark("exercise the compiled root against its actual launch schema")
+def test_blocked_prefix_uses_the_launched_strided_storage() -> None:
+    rows, width = 3, 512
+    shape = (rows, width)
+    bound = pitched_scan.bind(
+        (
+            torch.empty(shape, dtype=torch.int32, device=DEVICE),
+            torch.empty(shape, dtype=torch.int32, device=DEVICE),
+        )
+    )
+    cfg = helion.Config(
+        num_threads=[128],
+        cute_vector_widths=[4, 1],
+        cute_lane_layouts=["blocked", "blocked"],
+        pid_type="flat",
+    )
+    assert "512, 128, 4, False)" in bound.to_code(cfg)
+    compiled = bound.compile_config(cfg)
+    # The existing compiled wrapper specializes CuTe on these tensors' actual
+    # strides and pointers, exercising the blocked scalar loads and stores.
+    src = torch.arange(rows * 4096, dtype=torch.int32, device=DEVICE).as_strided(
+        (rows, width), (4096, 2), 3
+    )
+    dst = torch.full((rows * 4096,), -1, dtype=torch.int32, device=DEVICE)
+    view = dst.as_strided((rows, width), (4080, 3), 2)
+    expected = torch.full_like(dst, -1)
+    expected.as_strided(view.shape, view.stride(), view.storage_offset()).copy_(
+        src.cumsum(1, dtype=torch.int32)
+    )
+    compiled(src, view)
+    assert torch.equal(dst, expected)

@@ -84,8 +84,7 @@ def glmf_mtp_eh(
     input_norm,  # [4096] bf16: the decoder's input_layernorm
     e_in,  # [T, chunks, 4096 / chunks] bf16 scratch: enorm(e) (eh_proj's first K half)
     h_in,  # [T, chunks, 4096 / chunks] bf16 scratch: hnorm(h)
-    e_parts,  # [chunks, T, 4096 / W] fp32 scratch
-    h_parts,  # [chunks, T, 4096 / W] fp32 scratch
+    eh_parts,  # [2 * chunks, T, 4096 / W] fp32 scratch: the e half's K-chunk partials, then the h half's
     symmetric_eh,  # [T, 4096 / W] bf16 symmetric: this rank's eh columns
     residual_out,  # [T, 4096] bf16 out: the eh output (the decoder's residual)
     output,  # [T, 4096] bf16 out: input_layernorm(residual)
@@ -105,10 +104,8 @@ def glmf_mtp_eh(
     hl.specialize(e_in.stride())
     hl.specialize(h_in.size())
     hl.specialize(h_in.stride())
-    hl.specialize(e_parts.size())
-    hl.specialize(e_parts.stride())
-    hl.specialize(h_parts.size())
-    hl.specialize(h_parts.stride())
+    hl.specialize(eh_parts.size())
+    hl.specialize(eh_parts.stride())
     hl.specialize(symmetric_eh.size())
     hl.specialize(symmetric_eh.stride())
     hl.specialize(residual_out.size())
@@ -118,9 +115,23 @@ def glmf_mtp_eh(
 
     rows, hidden = prev_hidden.shape
     n_local, _, chunks, chunk_k = eh_w.shape
-    assert rows <= 8 and chunks * chunk_k == hidden
+    # A draft decode step's rows (one a request, <= 8) or the draft extend's (B
+    # windows of T <= 8, SGLang's dense rows: up to 64).
+    assert rows <= 64 and chunks * chunk_k == hidden
+    # (Arithmetic on the specialized sizes: pure host statements.) The eh GEMV's
+    # token tile: every row in one task per weight tile (``_common.lanes``, at
+    # least 16: the BF16 MMA's N), so the weights stream once a step.
+    tn = 16 * min(4, (rows + 15) // 16 + (rows + 15) // 48)
+    # Above 8 rows a norm task takes its token's whole row (one read of the row
+    # for its sum of squares and its columns): a task per (token, 512 columns)
+    # would put 16 norm tasks a row ahead of the weight stream in claim order.
+    nb = 512 * min(8, 1 + 7 * ((rows - 1) // 8))
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
+    # One workspace for both halves' partials: the publish root reads both
+    # behind one wait.
+    e_parts = eh_parts[:chunks]
+    h_parts = eh_parts[chunks:]
     e_flat = e_in.view(rows, hidden)
     h_flat = h_in.view(rows, hidden)
     remote_eh = torch.ops.symm_mem.get_remote_tensors(symmetric_eh, group_name)
@@ -132,7 +143,7 @@ def glmf_mtp_eh(
     # through enorm in FP32 rounded once to BF16 (stock fused_eh_norm:
     # bf16(x * r * w)); each task reads the whole row for its sum of squares, and
     # the e GEMV's K chunk c waits for its one task.
-    for en_t, en_n in hl.tile([rows, hidden], block_size=[1, 512]):
+    for en_t, en_n in hl.tile([rows, hidden], block_size=[1, nb]):
         en_row = input_ids[en_t]
         en_all = hl.arange(hidden)
         en_full = hl.load(embed, [en_row[:, None], en_all[None, :]]).to(torch.float32)
@@ -143,7 +154,7 @@ def glmf_mtp_eh(
         ).to(torch.bfloat16)
 
     # h norm per (token, 512 columns): hnorm likewise.
-    for hn_t, hn_n in hl.tile([rows, hidden], block_size=[1, 512]):
+    for hn_t, hn_n in hl.tile([rows, hidden], block_size=[1, nb]):
         hn_all = hl.arange(hidden)
         hn_full = prev_hidden[hn_t, hn_all].to(torch.float32)
         hn_inv = torch.rsqrt(torch.sum(hn_full * hn_full, dim=1) / hidden + eps)
@@ -155,7 +166,7 @@ def glmf_mtp_eh(
     # eh: this rank's output rows, FP32 partials of the K chunks: the e half,
     # then the h half. (At T=1 TP4 the roots are 8 + 8 + 64 + 64 tasks, one wave:
     # both halves' weights stream from the launch.)
-    for ea_c, ea_n, ea_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, 16]):
+    for ea_c, ea_n, ea_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, tn]):
         ea_acc = hl.zeros([ea_n, ea_t], dtype=torch.float32)
         for ea_kk in hl.tile(chunk_k, block_size=256):
             ea_acc = hl.dot(
@@ -164,7 +175,7 @@ def glmf_mtp_eh(
                 acc=ea_acc,
             )
         e_parts[ea_c.begin, ea_t, ea_n] = ea_acc.T
-    for ha_c, ha_n, ha_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, 16]):
+    for ha_c, ha_n, ha_t in hl.tile([chunks, n_local, rows], block_size=[1, 128, tn]):
         ha_acc = hl.zeros([ha_n, ha_t], dtype=torch.float32)
         for ha_kk in hl.tile(chunk_k, block_size=256):
             ha_acc = hl.dot(
@@ -222,18 +233,21 @@ glmf_mtp_eh_tp4 = helion.kernel(
 
 def mk_config(bound) -> helion.Config:
     """The eh weight stream and its activation operand on the warp-specialized TMA ring,
-    every other access by pointer; dynamic dispatch, Lamport in-band transport."""
+    every other access by pointer; dynamic dispatch, Lamport in-band transport. The
+    ring 3 deep at a token tile of 16 (up to 16 rows), 2 at 32 / 64 (the activation
+    operand's shared memory: 248 / 297 KB at 3)."""
     # (Imported here, below the kernel: its source lines stay put.)
     from pretuned_kernels.megakernels._ring_config import lamport_transports
 
     fields = ring_config_fields(bound, RING_LOADS)
     default = bound.config_spec.default_config().config
+    rows = bound.fake_args[2].size(0)  # prev_hidden
     return helion.Config(
         block_sizes=default["block_sizes"],
         indexing=fields["indexing"],
         pid_type="persistent_blocked",
         num_sm_multiplier=1,
-        num_stages=3,
+        num_stages=3 if rows <= 16 else 2,
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
@@ -248,8 +262,7 @@ def scratch(device: torch.device, tokens: int, n_local: int) -> dict[str, torch.
     return {
         "e_in": torch.zeros(tokens, CHUNKS, k, device=device, dtype=bf16),
         "h_in": torch.zeros(tokens, CHUNKS, k, device=device, dtype=bf16),
-        "e_parts": torch.zeros(CHUNKS, tokens, n_local, device=device, dtype=f32),
-        "h_parts": torch.zeros(CHUNKS, tokens, n_local, device=device, dtype=f32),
+        "eh_parts": torch.zeros(2 * CHUNKS, tokens, n_local, device=device, dtype=f32),
     }
 
 
@@ -283,8 +296,7 @@ def kernel_args(
         input_norm,
         sc["e_in"],
         sc["h_in"],
-        sc["e_parts"],
-        sc["h_parts"],
+        sc["eh_parts"],
         sym,
         out[0],
         out[1],
@@ -299,8 +311,9 @@ def compile_kernel(args: tuple):
 
 # ---------------------------- check and timing (torch.distributed.run, 4 ranks)
 
-# The MTP draft's decode step (one row) and its extend (the verify window).
-TOKENS = (1, 6)
+# The MTP draft's decode step (one row a request) and its extend (the requests' verify
+# windows, SGLang's dense rows): GLMF_B requests of GLMF_T tokens (one request: 1, 6).
+TOKENS = (_setup.B, _setup.B * _setup.T)
 
 
 def _args(ids, prev, w, rank, world, sym, group_name, out) -> tuple:
@@ -330,11 +343,13 @@ def _outputs(tokens: int, device) -> tuple[torch.Tensor, torch.Tensor]:
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Against ``glm5_3_tp4._setup.eh_reference`` (the stock chain on the replicated
-    table, as ``glm5_3_tp4/glm5_3_draft_eh_tp4.py`` checks): tokens across the table
-    (the edges of every quarter included), six back-to-back launches with changing
-    tokens and hidden states (no host synchronization), the residual and the normed
-    output within 1e-2 relative RMS and identical on every rank; then a repeat
-    bitwise."""
+    table, as ``glm5_3_tp4/glm5_3_draft_eh_tp4.py`` checks; per row, so per request):
+    tokens across the table (the edges of every quarter included), six back-to-back
+    launches with changing tokens and hidden states (no host synchronization), the
+    residual and the normed output within 1e-2 relative RMS and identical on every
+    rank; then a repeat and a repeat with NaN scratch and outputs: bitwise. Several
+    requests (GLMF_B): request 0's rows alone give the same bits (the math is per
+    row)."""
     rank, world = group.rank(), group.size()
     device = torch.device("cuda", torch.cuda.current_device())
     w = eh_weights(device, hidden=HIDDEN)
@@ -371,6 +386,39 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         repeat = same(again[0], out[0]) and same(again[1], out[1])
         rows.append(f"  {'repeat':<22} {'bitwise' if repeat else 'DIFFERS  <-- FAIL'}")
         ok &= repeat
+        _setup.poison([*again, *scratch(device, tokens, HIDDEN // world).values()])
+        dist.barrier()
+        args = _args(ids, prev, w, rank, world, sym[1], group.group_name, again)
+        compile_kernel(args)(*args)
+        torch.cuda.synchronize()
+        nan = same(again[0], out[0]) and same(again[1], out[1])
+        rows.append(
+            f"  {'NaN scratch repeat':<22} {'bitwise' if nan else 'DIFFERS  <-- FAIL'}"
+        )
+        ok &= nan
+        if _setup.B > 1:
+            # request 0 alone: its rows (a decode step's first row, the extend's
+            # first window)
+            first = tokens // _setup.B
+            sym0 = symmetric_buffers(first, HIDDEN // world, group.group_name, device)
+            alone = _outputs(first, device)
+            args = _args(
+                ids[:first],
+                prev[:first].contiguous(),
+                w,
+                rank,
+                world,
+                sym0[0],
+                group.group_name,
+                alone,
+            )
+            compile_kernel(args)(*args)
+            torch.cuda.synchronize()
+            own = same(alone[0], out[0][:first]) and same(alone[1], out[1][:first])
+            rows.append(
+                f"  {'request 0 alone':<22} {'bitwise' if own else 'DIFFERS  <-- FAIL'}"
+            )
+            ok &= own
         if verbose or not ok:
             say(f"rank{rank} T={tokens}\n" + "\n".join(rows))
     verdict(ok, group, "glmf_mtp_eh_tp4")

@@ -20,11 +20,13 @@ drop.
 
 from __future__ import annotations
 
+import contextlib
 from contextlib import nullcontext
 import dataclasses
 import functools
 import json
 import logging
+import math
 import random
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -36,6 +38,7 @@ import pytest
 
 import helion
 from helion._compiler.backend import Backend
+from helion._compiler.cute.autotune.config_keys import CUTE_LOAD_HINT_FORM_KEYS
 from helion._compiler.cute.backend import CuteBackend
 from helion._testing.search_harness import mock_kernel
 from helion.autotuner import LFBOTreeSearch
@@ -52,7 +55,11 @@ from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import InitialPopulationStrategy
+from helion.autotuner.render_pool import RenderFuture
+from helion.autotuner.render_pool import RenderStatus
 from helion.autotuner.search_space_logger import canonical_config_id
+from helion.autotuner.speculative_questions import answer_in_waves
+from helion.runtime.config import _config_key
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
@@ -2135,6 +2142,10 @@ def _harness_selection_search(
     return search, compile_config
 
 
+class _OpaqueList(list[object]):
+    """A list subclass: a config value that copies of the config share."""
+
+
 def _rendered(compile_config: Mock) -> list[int]:
     return [call.args[0].num_warps for call in compile_config.call_args_list]
 
@@ -2161,6 +2172,7 @@ def _live_slots(*slots: int) -> Callable[[helion.Config], str]:
         "rejected",
         "rewritten",
         "rewritten_in_place",
+        "opaque_value_edited_in_place",
         "not_viable",
         "second_passes",
     ],
@@ -2172,11 +2184,17 @@ def test_a_proposed_config_passes_the_config_filters_before_it_is_compiled(
     compiled, and the backend's viability check with it.  A config proposed
     in place of the selection is such a candidate: one the filter drops or
     rewrites (into another config, or by editing the one it is given, which
-    is a copy: the proposal stays as the backend made it), or the backend
+    is a copy: the proposal stays as the backend made it, but for an opaque
+    value such as a list subclass, which the copy shares), or the backend
     rules out, is neither rendered nor returned, and the search goes on to
     the next proposal or keeps its selection."""
-    selected = helion.Config(num_warps=1)
-    simpler = helion.Config(num_warps=2)
+    opaque = case == "opaque_value_edited_in_place"
+    selected = helion.Config(
+        num_warps=1, **({"tag": _OpaqueList([1])} if opaque else {})
+    )
+    simpler = helion.Config(
+        num_warps=2, **({"tag": _OpaqueList([1])} if opaque else {})
+    )
     second = helion.Config(num_warps=3)
     seen: list[int] = []
 
@@ -2188,6 +2206,10 @@ def test_a_proposed_config_passes_the_config_filters_before_it_is_compiled(
             return helion.Config(num_warps=4)
         if config.num_warps == 2 and case == "rewritten_in_place":
             config.config["num_warps"] = 4
+        if config.num_warps == 2 and opaque:
+            # The proposal's own list: the proposal is no longer the config
+            # the backend proposed.
+            config.config["tag"].append(2)
         return config
 
     search, compile_config = _harness_selection_search(
@@ -2358,6 +2380,813 @@ def test_backends_without_dead_settings_return_the_selected_config() -> None:
     assert CuteBackend().simplified_selected_config(spec, selected, refuse) is selected  # type: ignore[arg-type]
     unset = helion.Config(load_eviction_policies=["", ""])
     assert CuteBackend().simplified_selected_config(spec, unset, refuse) is unset  # type: ignore[arg-type]
+
+
+def _slot_by_slot(
+    config: helion.Config, same_source: Callable[[helion.Config], bool]
+) -> helion.Config:
+    """What CuTe's hook returned before it reset policies in groups: every
+    policy reset at once (with the form knobs dropped), else each set slot
+    reset in turn, keeping the resets that leave the source as it is, then
+    each form knob dropped where the source allows."""
+    forms = CUTE_LOAD_HINT_FORM_KEYS
+    policies = config.config["load_eviction_policies"]
+    assert isinstance(policies, list)
+    cleared = helion.Config.from_dict(
+        {
+            **{key: value for key, value in config.config.items() if key not in forms},
+            "load_eviction_policies": [""] * len(policies),
+        }
+    )
+    if same_source(cleared):
+        return cleared
+    has_forms = any(config.config.get(key) is True for key in forms)
+    accepted, live = config, list(policies)
+    for index, policy in enumerate(policies):
+        trial = [*live]
+        trial[index] = ""
+        if policy == "" or not (has_forms or any(trial)):
+            continue
+        candidate = helion.Config.from_dict(
+            {**config.config, "load_eviction_policies": trial}
+        )
+        if same_source(candidate):
+            live, accepted = trial, candidate
+    for key in forms:
+        if accepted.config.get(key) is True:
+            candidate = helion.Config.from_dict(
+                {name: value for name, value in accepted.config.items() if name != key}
+            )
+            if same_source(candidate):
+                accepted = candidate
+    return accepted
+
+
+def _code_of(live: set[int], form: bool) -> Callable[[helion.Config], str]:
+    """A render whose code depends on the policies of the ``live`` slots
+    only (each on its own), and with ``form`` on whether the scalar-hint
+    form knob is set."""
+
+    def render(config: helion.Config) -> str:
+        policies = config.config["load_eviction_policies"]
+        assert isinstance(policies, list)
+        return repr(
+            (
+                [policies[slot] for slot in sorted(live)],
+                form and config.config.get("cute_scalar_load_hints") is True,
+            )
+        )
+
+    return render
+
+
+# n set slots, the live ones among them, whether the selection sets a form
+# knob and whether the code depends on it: a few live slots among many,
+# dense and alternating live slots (one render per slot, as before), live
+# slots that start late, and a selection whose policies are all dead under a
+# live form knob.
+@pytest.mark.parametrize(
+    "n,live,forms,form_live",
+    [
+        (64, {5, 40}, False, False),
+        (64, {0, 1, 2, 63}, True, False),
+        (16, set(range(16)), False, False),
+        (24, set(range(0, 24, 2)), False, False),
+        (48, set(range(30, 48)), True, True),
+        (32, set(), True, True),
+        (40, set(random.Random(0).sample(range(40), 9)), False, False),
+    ],
+)
+def test_group_resets_keep_what_slot_by_slot_resets_kept(
+    n: int, live: set[int], forms: bool, form_live: bool
+) -> None:
+    """Where every slot acts on the code on its own, the group resets reach
+    the config the slot-by-slot resets reached: every dead policy reset,
+    every live one and every live form knob kept.  They take no more renders
+    than one per slot (plus the cleared config) where live slots are as
+    common as dead ones, and fewer where they are rare."""
+    selected = helion.Config(
+        load_eviction_policies=["last"] * n,
+        **({"cute_scalar_load_hints": True} if forms else {}),
+    )
+    render = _code_of(live, form_live)
+    selected_code = render(selected)
+    asked: dict[str, int] = {"groups": 0, "slots": 0}
+
+    def same_source(which: str) -> Callable[[helion.Config], bool]:
+        def ask(candidate: helion.Config) -> bool:
+            asked[which] += 1
+            return render(candidate) == selected_code
+
+        return ask
+
+    spec = SimpleNamespace(cute_flash_search_enabled=False)
+    grouped = CuteBackend().simplified_selected_config(
+        spec,  # type: ignore[arg-type]
+        selected,
+        same_source("groups"),
+    )
+    reference = _slot_by_slot(selected, same_source("slots"))
+
+    assert grouped.config == reference.config
+    assert render(grouped) == selected_code
+    kept = [i for i, p in enumerate(grouped.config["load_eviction_policies"]) if p]  # type: ignore[arg-type]
+    assert kept == sorted(live) or (not live and kept == [])
+    assert asked["groups"] <= asked["slots"]
+    if 0 < len(live) <= n // 8:
+        assert asked["groups"] < asked["slots"] // 2
+
+
+def test_a_few_live_slots_among_many_take_about_k_log_n_over_k_renders() -> None:
+    """Three live slots among 512: the search renders the cleared config and
+    groups of slots, about k log2(n / k) renders where one per slot took
+    513, and returns the selection with only the live policies set."""
+    live = {7, 100, 300}
+    selected = helion.Config(load_eviction_policies=["last"] * 512)
+    search, compile_config = _harness_selection_search(
+        selected, hashes=_live_slots(*sorted(live))
+    )
+
+    returned = search._simplified_selected_config(selected)
+
+    policies = returned.config["load_eviction_policies"]
+    assert [i for i, policy in enumerate(policies) if policy] == sorted(live)  # type: ignore[arg-type]
+    # (36 renders: the group size grows from one slot as dead slots are
+    # found, so the first live slot costs a few more than log2(n / k).)
+    renders = compile_config.call_count
+    assert renders <= 1 + 2 * len(live) * math.log2(512 / len(live))
+    assert renders < 513 // 10
+    # Each render is of a config whose policies the selection set or reset.
+    for asked in _rendered_policies(compile_config):
+        assert all(policy in ("last", "") for policy in asked)
+
+
+def _cute_simplification(
+    selected: helion.Config,
+) -> Callable[[Callable[[helion.Config], bool]], helion.Config]:
+    """CuTe's simplification of ``selected``, as a function of the answers
+    it is given."""
+    return functools.partial(
+        CuteBackend().simplified_selected_config,
+        SimpleNamespace(cute_flash_search_enabled=False),
+        selected,
+    )
+
+
+def _agreeing_tensors(size: int, form: bool = False) -> Callable[[helion.Config], str]:
+    """A render in which each run of ``size`` slots is one tensor whose
+    policy counts while all of its slots agree, as a hinted 2-byte tensor
+    keeps its packets' hint (``record_element_packet_policy``): resetting
+    any one slot of a set tensor changes the code."""
+
+    def render(config: helion.Config) -> str:
+        policies = config.config["load_eviction_policies"]
+        assert isinstance(policies, list)
+        tensors = [
+            policies[start] if len(set(policies[start : start + size])) == 1 else "?"
+            for start in range(0, len(policies), size)
+        ]
+        return repr((tensors, form and config.config.get("cute_scalar_load_hints")))
+
+    return render
+
+
+def _gated_slots(pairs: list[tuple[int, int]]) -> Callable[[helion.Config], str]:
+    """A render in which the policy of slot ``a`` of each pair counts only
+    while slot ``b`` is set."""
+
+    def render(config: helion.Config) -> str:
+        policies = config.config["load_eviction_policies"]
+        assert isinstance(policies, list)
+        return repr(
+            [(policies[a] if policies[b] else "", policies[b]) for a, b in pairs]
+        )
+
+    return render
+
+
+def _asked_one_at_a_time(
+    selected: helion.Config, render: Callable[[helion.Config], str]
+) -> tuple[helion.Config, list[object]]:
+    """What CuTe's simplification of ``selected`` returns and the configs it
+    asks about, in order, where each answer is a render in turn."""
+    code = render(selected)
+    asked: list[object] = []
+
+    def same_source(config: helion.Config) -> bool:
+        asked.append(_config_key(config))
+        return render(config) == code
+
+    return _cute_simplification(selected)(same_source), asked
+
+
+def _asked_in_waves(
+    selected: helion.Config,
+    render: Callable[[helion.Config], str],
+    *,
+    width: int,
+    fails: Callable[[helion.Config], bool] = lambda config: False,
+) -> tuple[helion.Config, list[object], dict[str, int]]:
+    """``_asked_one_at_a_time`` through ``answer_in_waves``: workers render
+    a wave at once (``None`` for a render that ``fails``, and for every
+    render of a wave the procedure ended before), the questions the
+    procedure asks in turn without a worker's answer are rendered here.
+    Also returns the waves, the worker renders and the renders here."""
+    code = render(selected)
+    asked: list[object] = []
+    counts = {"waves": 0, "workers": 0, "here": 0}
+
+    def answer(config: helion.Config, rendered: bool | None) -> bool:
+        asked.append(_config_key(config))
+        if rendered is None:
+            counts["here"] += 1
+            return render(config) == code
+        return rendered
+
+    def render_wave(
+        wave: list[helion.Config], meanwhile: Callable[[], bool]
+    ) -> list[bool | None]:
+        assert 0 < len(wave) <= width
+        counts["waves"] += 1
+        counts["workers"] += len(wave)
+        if not meanwhile():
+            return [None] * len(wave)
+        return [None if fails(config) else render(config) == code for config in wave]
+
+    returned = answer_in_waves(
+        _cute_simplification(selected),
+        selected,
+        width=width,
+        answer=answer,
+        render=render_wave,
+        rendering=lambda: True,
+    )
+    return returned, asked, counts
+
+
+def test_waves_ask_what_one_question_at_a_time_asks() -> None:
+    """Rendered in waves, CuTe's simplification asks about the same configs
+    in the same order as it does one render at a time, and returns the same
+    config: each answer it acts on comes from a render of that config asked
+    in its turn.  Random selections (unset policies and the scalar-hint form
+    knob among them), random wave widths and renders that fail (rendered
+    here instead), for codes whose slots act on their own, act as tensors
+    whose slots must agree, act only while another slot is set, or follow
+    no rule at all."""
+    rng = random.Random(0)
+    families = ("independent", "tensors", "gated", "arbitrary")
+    for trial in range(240):
+        n = rng.randint(1, 24)
+        policies = [
+            rng.choice(["", "last", "first"]) if rng.random() < 0.3 else "last"
+            for _ in range(n)
+        ]
+        policies[rng.randrange(n)] = "last"
+        form = rng.random() < 0.3
+        selected = helion.Config(
+            load_eviction_policies=policies,
+            **({"cute_scalar_load_hints": True} if form else {}),
+        )
+        family = families[trial % len(families)]
+        if family == "independent":
+            render = _code_of(
+                {slot for slot in range(n) if rng.random() < 0.5}, rng.random() < 0.5
+            )
+        elif family == "tensors":
+            render = _agreeing_tensors(rng.randint(1, 6), rng.random() < 0.5)
+        elif family == "gated":
+            render = _gated_slots(
+                [(rng.randrange(n), rng.randrange(n)) for _ in range(rng.randint(1, 4))]
+            )
+        else:
+            salt = rng.random()
+
+            def render(config: helion.Config, salt: float = salt) -> str:
+                return str(random.Random(f"{config}{salt}").randrange(3))
+
+        failed = rng.random() < 0.3
+        salt = rng.random()
+
+        def fails(
+            config: helion.Config, failed: bool = failed, salt: float = salt
+        ) -> bool:
+            return failed and random.Random(f"{config}{salt}").random() < 0.3
+
+        returned, asked = _asked_one_at_a_time(selected, render)
+        in_waves, asked_in_waves, _counts = _asked_in_waves(
+            selected, render, width=rng.choice([1, 2, 3, 8]), fails=fails
+        )
+        assert in_waves.config == returned.config, (trial, family)
+        assert asked_in_waves == asked, (trial, family)
+
+
+# n = 64 set slots, waves of up to 8 workers plus a render here: the
+# simplification asks 65 questions where every slot is live (9 a wave).
+@pytest.mark.parametrize(
+    "live,waves",
+    [
+        ("every slot", 8),
+        ("tensors of 8", 8),
+        ("no slot", 1),
+        ("no slot, form knob", 5),
+        ("alternate slots", 14),
+        ("half at random", 13),
+        ("6 slots", 12),
+        ("gated", 12),
+    ],
+)
+def test_waves_of_renders_by_the_slots_that_are_live(live: str, waves: int) -> None:
+    """Every slot live, the simplification takes a ninth of the renders'
+    turns: each wave's guesses (no) are right.  None live, the first wave
+    ends it.  Where live and dead slots mix, a wave ends at its first wrong
+    guess, but the renders after it tell the next waves which resets
+    leave the code as it is."""
+    n = 64
+    renders = {
+        "every slot": _code_of(set(range(n)), False),
+        "tensors of 8": _agreeing_tensors(8),
+        "no slot": _code_of(set(), False),
+        "no slot, form knob": _code_of(set(), True),
+        "alternate slots": _code_of(set(range(0, n, 2)), False),
+        "half at random": _code_of(set(random.Random(1).sample(range(n), 32)), False),
+        "6 slots": _code_of({3, 17, 18, 40, 41, 63}, False),
+        "gated": _gated_slots([(i, (7 * i + 3) % n) for i in range(0, n, 3)]),
+    }
+    selected = helion.Config(
+        load_eviction_policies=["last"] * n,
+        **({"cute_scalar_load_hints": True} if "form" in live else {}),
+    )
+
+    returned, asked = _asked_one_at_a_time(selected, renders[live])
+    in_waves, asked_in_waves, counts = _asked_in_waves(selected, renders[live], width=8)
+
+    assert in_waves.config == returned.config
+    assert asked_in_waves == asked
+    assert counts["waves"] == waves
+    # One render here a wave (its first question), the rest in workers.
+    assert counts["here"] in (waves, waves + 1)
+    if live in ("every slot", "tensors of 8"):
+        assert len(asked) == 65
+        assert counts["workers"] == 65 - waves
+    elif live != "no slot":
+        assert waves < len(asked)
+
+
+def _harness_wave_search(
+    selected: helion.Config,
+    render: Callable[[helion.Config], str],
+    *,
+    workers: int,
+    worker_render: Callable[[helion.Config], str | None] | None = None,
+    moved: bool = False,
+    config_filter: Callable[[helion.Config], helion.Config | None] | None = None,
+    viable: Callable[[helion.Config], bool] = lambda config: True,
+    started: bool = True,
+) -> tuple[PopulationBasedSearch, Mock, list[list[helion.Config]]]:
+    """``_harness_selection_search`` on a local provider whose candidates
+    render in ``workers`` workers: a worker renders a config to
+    ``worker_render(config)`` (by default ``render``; ``None`` for a render
+    that fails, ``"timeout"`` for one past its deadline), whose hash is the
+    source itself, when the config is taken.  The provider keeps its own
+    account of failed workers (its log is a ``Mock``), and the search's
+    batches ``started`` workers or not; its ``note_render`` is a ``Mock``.
+    With ``moved`` each render here moves the kernel's shape state.  Also
+    returns the waves."""
+    search, compile_config = _harness_selection_search(
+        selected, hashes=render, config_filter=config_filter, viable=viable
+    )
+    state = [0]
+    if moved:
+        renders_here = compile_config.side_effect
+
+        def moving(config: helion.Config, allow_print: bool) -> SimpleNamespace:
+            state[0] += 1
+            return renders_here(config, allow_print)
+
+        compile_config.side_effect = moving
+    wave_configs: list[list[helion.Config]] = []
+
+    @contextlib.contextmanager
+    def render_for_comparison(
+        configs: list[helion.Config],
+    ) -> Iterator[SimpleNamespace]:
+        assert len(configs) <= workers
+        wave_configs.append(configs)
+        forked = state[0]
+        taken: list[RenderFuture] = []
+
+        def take(index: int) -> RenderFuture:
+            config = configs[index]
+            code = (worker_render or render)(config)
+            failed = code is None or code == "timeout"
+            taken.append(
+                RenderFuture(
+                    config=config,
+                    result_path="",
+                    timeout=60.0,
+                    status=("timeout" if code == "timeout" else "error")
+                    if failed
+                    else "ok",
+                    code=None if failed else code,
+                    forked_shape_state=forked,
+                    error="RuntimeError: no render" if code is None else None,
+                )
+            )
+            return taken[-1]
+
+        try:
+            yield SimpleNamespace(take=take)
+        finally:
+            provider._note_comparison_renders(taken)
+
+    provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
+    vars(provider).update(
+        log=Mock(),
+        settings=search.settings,
+        settles_source_aliases=lambda: True,
+        _render_pool_enabled=lambda: not provider._render_pool_unavailable,
+        _render_jobs=lambda: workers,
+        _render_workers_started=started,
+        render_for_comparison=render_for_comparison,
+        render_state=lambda: state[0],
+        note_render=Mock(),
+    )
+    search.benchmark_provider = provider
+    search.config_spec.backend.rendered_source_hash = lambda code: code
+    return search, compile_config, wave_configs
+
+
+def _record_filtered(search: PopulationBasedSearch, seen: list[object]) -> None:
+    """Append each config ``search``'s filters see (``_apply_config_filter``:
+    the user's filter, which keeps the waves from starting, and the
+    backend's checks) to ``seen``."""
+    apply = search._apply_config_filter
+
+    def recording(
+        configs: list[helion.Config], **kwargs: bool
+    ) -> tuple[list[helion.Config], list[int]]:
+        seen.extend(_config_key(config) for config in configs)
+        return apply(configs, **kwargs)
+
+    vars(search).update(_apply_config_filter=recording)
+
+
+@pytest.mark.parametrize(
+    "live", ["every slot", "no slot", "alternate slots", "no slot, form knob"]
+)
+def test_the_selection_is_simplified_in_waves_where_workers_render(live: str) -> None:
+    """Where candidates render in workers, the search renders the
+    simplification's next proposal here while workers render the ones
+    after it: it returns the config it returns one render at a time, and
+    the filters see the same proposals in the same order.  A config
+    returned on a worker's answer is rendered here once more."""
+    n = 24
+    render = {
+        "every slot": _code_of(set(range(n)), False),
+        "no slot": _code_of(set(), False),
+        "alternate slots": _code_of(set(range(0, n, 2)), False),
+        "no slot, form knob": _code_of(set(), True),
+    }[live]
+    selected = helion.Config(
+        load_eviction_policies=["last"] * n,
+        **({"cute_scalar_load_hints": True} if "form" in live else {}),
+    )
+    seen: dict[str, list[object]] = {"here": [], "waves": []}
+    search, one_at_a_time = _harness_selection_search(selected, hashes=render)
+    _record_filtered(search, seen["here"])
+    returned = search._simplified_selected_config(selected)
+    worker_render = Mock(side_effect=render)
+    search, compile_config, waves = _harness_wave_search(
+        selected, render, workers=4, worker_render=worker_render
+    )
+    _record_filtered(search, seen["waves"])
+
+    in_waves = search._simplified_selected_config(selected)
+
+    assert in_waves.config == returned.config
+    assert seen["waves"] == seen["here"]
+    rendered_here = [_config_key(c.args[0]) for c in compile_config.call_args_list]
+    # Every render here counts toward the longest render, which sets the
+    # workers' deadline.
+    note_render = search.benchmark_provider.note_render
+    assert note_render.call_count == len(rendered_here)  # pyrefly: ignore[missing-attribute]
+    if live == "every slot":
+        assert in_waves is selected
+        assert one_at_a_time.call_count == 25
+        assert len(waves) == 5
+        assert sum(map(len, waves)) == 20
+        assert len(rendered_here) == 5
+    elif live == "no slot":
+        # The first proposal, every policy reset, rendered here: accepted,
+        # which ends the simplification, so the wave is not waited for.
+        assert len(waves) == 1
+        assert rendered_here == [_config_key(in_waves)]
+        assert worker_render.call_count == 0
+    else:
+        assert len(waves) < one_at_a_time.call_count
+        # Each wave's first proposal is rendered here, and so is a returned
+        # config that a worker's answer accepted, once more, last: the
+        # returned config is always rendered here.
+        assert _config_key(in_waves) in rendered_here
+        assert len(rendered_here) - len(waves) in (0, 1)
+        if live == "alternate slots":
+            assert rendered_here[-1] == _config_key(in_waves)
+            assert len(rendered_here) == len(waves) + 1
+
+
+@pytest.mark.parametrize("why", ["failed", "moved", "no hash"])
+def test_a_proposal_is_rendered_here_where_no_worker_answers_for_it(why: str) -> None:
+    """A worker's answer stands for a render here only where the worker
+    rendered the config, its source has a hash to compare, and the kernel's
+    shape state is still the one the worker forked with (a render here can
+    record a size that later renders read).  Otherwise the proposal is
+    rendered here when its turn comes: the same config is returned, with
+    every proposal rendered here."""
+    n = 12
+    render = _code_of(set(range(0, n, 3)), False)
+    selected = helion.Config(load_eviction_policies=["last"] * n)
+    search, one_at_a_time = _harness_selection_search(selected, hashes=render)
+    returned = search._simplified_selected_config(selected)
+    search, compile_config, waves = _harness_wave_search(
+        selected,
+        render,
+        workers=4,
+        worker_render=(lambda config: None) if why == "failed" else None,
+        moved=why == "moved",
+    )
+    if why == "no hash":
+        search.config_spec.backend.rendered_source_hash = lambda code: None
+
+    in_waves = search._simplified_selected_config(selected)
+
+    assert in_waves.config == returned.config
+    assert waves
+    assert _rendered_policies(compile_config) == _rendered_policies(one_at_a_time)
+
+
+@pytest.mark.parametrize("ignore_errors", [False, True])
+@pytest.mark.parametrize("why", ["failed", "timeout"])
+def test_workers_that_render_nothing_for_three_waves_are_given_up(
+    why: str, ignore_errors: bool
+) -> None:
+    """A worker that fails or runs past its deadline is logged at debug
+    level, and its proposal is rendered here in its turn.  After three
+    waves in a row in which workers failed and none rendered, no wave
+    starts: the rest of the proposals are rendered here one at a time, and
+    the same config is returned.  The give-up is a warning that quotes no
+    worker's error, which can be the config's own (a debug line under
+    ``autotune_ignore_errors``)."""
+    n = 24
+    render = _code_of(set(range(0, n, 3)), False)
+    selected = helion.Config(load_eviction_policies=["last"] * n)
+    search, one_at_a_time = _harness_selection_search(selected, hashes=render)
+    returned = search._simplified_selected_config(selected)
+    search, compile_config, waves = _harness_wave_search(
+        selected,
+        render,
+        workers=4,
+        worker_render=lambda config: None if why == "failed" else "timeout",
+    )
+    search.settings.autotune_ignore_errors = ignore_errors
+    provider = search.benchmark_provider
+    assert isinstance(provider, LocalBenchmarkProvider)
+
+    in_waves = search._simplified_selected_config(selected)
+
+    assert in_waves.config == returned.config
+    assert _rendered_policies(compile_config) == _rendered_policies(one_at_a_time)
+    assert len(waves) == 3
+    assert provider.comparison_render_jobs() == 0
+    logged = [
+        call.args[0] if isinstance(call.args[0], str) else call.args[0]()
+        for call in provider.log.debug.call_args_list  # pyrefly: ignore[missing-attribute]
+    ]
+    give_up = "Render workers rendered nothing in 3 batches in a row"
+    if ignore_errors:
+        provider.log.warning.assert_not_called()  # pyrefly: ignore[missing-attribute]
+        *logged, last = logged
+    else:
+        ((last,), _kwargs) = provider.log.warning.call_args  # pyrefly: ignore[missing-attribute]
+    assert last.startswith(give_up)
+    assert "no render" not in last
+    assert len(logged) == sum(map(len, waves))
+    prefix = "Render worker failed" if why == "failed" else "Render worker exceeded 60s"
+    assert all(line.startswith(prefix) for line in logged)
+
+
+def test_a_wave_in_which_a_worker_rendered_starts_the_count_again() -> None:
+    """The workers are given up after three batches in a row of configs to
+    compare in which workers failed and none rendered.  A batch in which
+    one rendered (its source taken, or not the one this process would
+    render now) starts the count again; one in which no worker ran (the
+    kernel had the configs compiled, the workers were stopped) leaves it as
+    it is."""
+    provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
+    vars(provider).update(log=Mock(), settings=Settings(autotune_ignore_errors=False))
+
+    def batch(*statuses: RenderStatus) -> None:
+        provider._note_comparison_renders(
+            [
+                RenderFuture(
+                    config=helion.Config(), result_path="", timeout=1.0, status=status
+                )
+                for status in statuses
+            ]
+        )
+
+    for statuses in (
+        ("error", "timeout"),
+        ("ok", "error"),
+        ("error",),
+        ("cached", "cancelled"),
+        ("timeout",),
+        ("stale", "timeout"),
+        ("error",),
+        ("cached", "timeout"),
+    ):
+        batch(*statuses)
+    assert provider._failed_comparison_batches == 2
+    assert not provider._render_pool_unavailable
+    batch("error", "cancelled")
+    assert provider._render_pool_unavailable
+    assert provider.log.debug.call_count == 9  # pyrefly: ignore[missing-attribute]
+    provider.log.warning.assert_called_once()  # pyrefly: ignore[missing-attribute]
+
+
+def test_a_proposal_the_backend_rules_out_gets_no_worker() -> None:
+    """A proposal that the backend's viability check rules out, by its
+    config alone, gets no worker: in its turn the filters drop it without a
+    render, as they do one proposal at a time.  The filters see the same
+    proposals in the same order, and the same config is returned."""
+    n = 16
+    render = _code_of({2, 11}, False)
+    selected = helion.Config(load_eviction_policies=["last"] * n)
+    seen: dict[str, list[object]] = {"here": [], "waves": []}
+
+    def viable(config: helion.Config) -> bool:
+        return config.config["load_eviction_policies"][5] != ""
+
+    search, _one_at_a_time = _harness_selection_search(
+        selected, hashes=render, viable=viable
+    )
+    _record_filtered(search, seen["here"])
+    returned = search._simplified_selected_config(selected)
+    search, _compile_config, waves = _harness_wave_search(
+        selected, render, workers=4, viable=viable
+    )
+    _record_filtered(search, seen["waves"])
+
+    in_waves = search._simplified_selected_config(selected)
+
+    assert in_waves.config == returned.config
+    assert returned.config["load_eviction_policies"][5] == "last"
+    assert seen["waves"] == seen["here"]
+    assert waves
+    assert all(viable(config) for wave in waves for config in wave)
+
+
+@pytest.mark.parametrize("why", ["user filter", "no worker in the batches"])
+def test_proposals_render_here_one_at_a_time_without_waves(why: str) -> None:
+    """No wave starts where the user's ``autotune_config_filter`` is set
+    (it is asked about each proposal in its turn and may keep state, so a
+    worker would render a proposal before the filter has seen it, one it
+    rejects as well), nor where the search's batches started no render
+    worker (each batch of one config, say): every proposal is rendered here
+    in its turn, as without workers, after the filter has seen it."""
+    n = 16
+    render = _code_of({2, 11}, False)
+    selected = helion.Config(load_eviction_policies=["last"] * n)
+    seen: dict[str, list[object]] = {"here": [], "waves": []}
+
+    def recording(
+        which: str,
+    ) -> Callable[[helion.Config], helion.Config | None] | None:
+        if why != "user filter":
+            return None
+
+        def config_filter(config: helion.Config) -> helion.Config | None:
+            seen[which].append(_config_key(config))
+            # (it rejects every proposal that resets slot 0)
+            policies = config.config["load_eviction_policies"]
+            return None if policies[0] == "" else config
+
+        return config_filter
+
+    search, one_at_a_time = _harness_selection_search(
+        selected, hashes=render, config_filter=recording("here")
+    )
+    returned = search._simplified_selected_config(selected)
+    worker_render = Mock(side_effect=render)
+    search, compile_config, waves = _harness_wave_search(
+        selected,
+        render,
+        workers=4,
+        worker_render=worker_render,
+        config_filter=recording("waves"),
+        started=why == "user filter",
+    )
+
+    in_waves = search._simplified_selected_config(selected)
+
+    assert in_waves.config == returned.config
+    assert waves == []
+    assert worker_render.call_count == 0
+    assert _rendered_policies(compile_config) == _rendered_policies(one_at_a_time)
+    if why == "user filter":
+        assert returned.config["load_eviction_policies"][0] == "last"
+        assert seen["waves"] == seen["here"]
+
+
+@pytest.mark.parametrize("ran_out_in", [0, 2, 3])
+def test_no_wave_starts_once_the_budget_is_used_up(ran_out_in: int) -> None:
+    """The budget is checked before each wave, before each render here, and
+    before and after each wait for a worker: once it is used up, no wait
+    starts, the answer of a wait it ran out in is not used, and a proposal
+    without a worker's answer is not taken, as one at a time.  The first
+    wave: every policy reset (rendered here, not taken), then slot 0
+    (live) and slots 1 to 3 (dead) on the selection.  The budget runs out
+    during that render here (0) or during the render of the ``ran_out_in``-th
+    worker taken.  The answers that came in before stand: slot 0's no, and
+    with 3 slot 1's yes, which the procedure takes; a config accepted on a
+    worker's answer is rendered here before it is returned, and with the
+    budget used up the selection is kept.  With 2 slot 1's yes came in
+    after the budget ran out: it is not used."""
+    selected = helion.Config(load_eviction_policies=["last"] * 8)
+    render = _code_of({0}, False)
+    worker_render = Mock(side_effect=render)
+    search, compile_config, waves = _harness_wave_search(
+        selected, render, workers=4, worker_render=worker_render
+    )
+    search.log = Mock(trace_enabled=False)
+
+    with patch.object(
+        search,
+        "_autotune_budget_exceeded",
+        side_effect=lambda: (
+            compile_config.call_count >= 1 and worker_render.call_count >= ran_out_in
+        ),
+    ):
+        returned = search._simplified_selected_config(selected)
+
+    assert len(waves) == 1
+    assert len(waves[0]) == 4
+    assert worker_render.call_count == ran_out_in
+    assert _rendered_policies(compile_config) == [[""] * 8]
+    assert returned is selected
+    kept = [
+        call.args[0]
+        for call in search.log.call_args_list
+        if call.args[0].startswith("Keeping the selected config as it is")
+    ]
+    # Slot 1's reset, accepted on its worker's yes, not rendered here.
+    assert len(kept) == (ran_out_in == 3)
+    assert all("which a render worker rendered" in line for line in kept)
+
+
+def test_a_wave_gets_no_worker_once_the_budget_is_used_up() -> None:
+    """The budget is checked once more before a wave's workers are forked:
+    used up after the procedure was run on to the wave, the wave gets no
+    worker, and its first proposal is not rendered here either."""
+    selected = helion.Config(load_eviction_policies=["last"] * 8)
+    search, compile_config, waves = _harness_wave_search(
+        selected, _code_of({0}, False), workers=4
+    )
+    # Not used up when the procedure asks for its first answer, used up
+    # from then on.
+    checks = iter([False])
+
+    with patch.object(
+        search, "_autotune_budget_exceeded", side_effect=lambda: next(checks, True)
+    ):
+        returned = search._simplified_selected_config(selected)
+
+    assert waves == [[]]
+    assert compile_config.call_count == 0
+    assert returned is selected
+
+
+def test_a_config_a_worker_accepted_is_returned_only_if_it_renders_so_here() -> None:
+    """The returned config runs from this process's render of it: where
+    that render does not have the selected code (a render that depends on
+    what this process rendered before), the selection is kept."""
+    n = 8
+    render = _code_of({0, 1}, False)
+    selected = helion.Config(load_eviction_policies=["last"] * n)
+    search, compile_config, waves = _harness_wave_search(
+        selected,
+        lambda config: (
+            "elsewhere"
+            if config.config["load_eviction_policies"] == ["last", "last"] + [""] * 6
+            else render(config)
+        ),
+        workers=4,
+        worker_render=render,
+    )
+
+    returned = search._simplified_selected_config(selected)
+
+    assert returned is selected
+    assert _rendered_policies(compile_config)[-1] == ["last", "last"] + [""] * 6
 
 
 def test_autotune_returns_the_simplified_selection() -> None:

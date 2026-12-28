@@ -27,13 +27,18 @@ when another launch comes between the two (an extern kernel) or the call
 before is a later call of its kernel, which runs bare. The first call is
 timed behind the call the module recorded last only when that call is
 ``after``'s: a kernel in a branch the run skips leaves another kernel's
-call there.
+call there. When a deferred input alignment check between the calls copies
+the input, the runtime discards the recorded call and tunes the next
+kernel alone.
 
 The prelude is the one call before, not every earlier call: a kernel's search
 replays its prelude before each timed call, so a longer one would make the
 searches of a long graph's last kernels slower without changing the state
 they find much. A search behind a prelude caches its winner under the
-prelude's fingerprint (``local_cache._search_policy_hash``).
+prelude's fingerprint (``local_cache._search_policy_hash``). Where such a
+search finds none (the prelude's copies do not fit on the GPU), the kernel is
+tuned alone, and its config is saved under both keys: the next process looks
+behind the prelude first (``benchmark_prelude.alone_in_place_of``).
 
 A kernel timed behind the call before searches in the cycle regime
 (``autotune_prelude_regime="cycle"``): back-to-back cycles of that call and
@@ -57,12 +62,16 @@ import os
 from typing import TYPE_CHECKING
 from typing import Any
 
+import torch
+
 from ..autotuner.benchmark_prelude import KernelSequence
 from ..autotuner.benchmark_prelude import PreludeRefused
 from ..autotuner.benchmark_prelude import PreludeSearchFailed
 from ..autotuner.benchmark_prelude import PreludeUnsupported
+from ..autotuner.benchmark_prelude import alone_in_place_of
 from ..autotuner.benchmark_prelude import followed_in_sequence
 from ..autotuner.benchmark_prelude import timed_behind
+from ..autotuner.benchmark_provider import _free_failed_attempt
 from ..autotuner.benchmark_provider import benchmark_prelude_unsupported
 from ..autotuner.benchmarking import _BENCHMARK_CUDAGRAPH_ENV
 from ..runtime.ref_mode import is_ref_mode_enabled
@@ -122,6 +131,7 @@ class GraphKernels:
     later run, which is then timed behind it."""
 
     def __init__(self) -> None:
+        self.alignment_check: Callable[[object], object] | None = None
         self.registered = 0
         self.launched = 0
         # the kernels some kernel's first call is timed behind (``after``)
@@ -207,15 +217,19 @@ class GraphKernels:
         wanted = name in self.wanted
         has_successor = wanted or followed
         followed_ctx = followed_in_sequence(has_successor)
+        failure: Exception | None = None
+        output = None
         try:
             with timed_behind(prelude), followed_ctx:
                 output = kernel(*args)
         except (PreludeRefused, PreludeSearchFailed) as error:
             # The search could not time behind the call before: the provider
-            # refused the prelude (it cannot reach the benchmark worker), or
-            # the prelude failed there and left the search without a config
-            # (out of memory with its arguments). The kernel is tuned alone,
-            # as without the sequence. Any other failure is the kernel's own.
+            # refused the prelude (it cannot reach the benchmark worker, or left
+            # no memory for the search), or the prelude failed there and left
+            # the search without a config. The kernel is tuned alone, as
+            # without the sequence, and its config saved for this lookup behind
+            # the call before too, where the next process finds it.
+            # Any other failure is the kernel's own.
             log.warning(
                 "Tuning %s alone: its search behind the kernel before it "
                 "failed (%s: %s)",
@@ -223,7 +237,14 @@ class GraphKernels:
                 type(error).__name__,
                 error,
             )
-            with followed_in_sequence(has_successor):
+            failure = error
+        if failure is not None:
+            # The traceback holds the copies that a search in this process made,
+            # and the allocator would keep their memory from the benchmark
+            # worker.
+            _free_failed_attempt(failure)
+            torch.cuda.empty_cache()
+            with followed_in_sequence(has_successor), alone_in_place_of(prelude):
                 output = kernel(*args)
         self.launched += 1
         # This call is kept for a prelude only while a kernel may still be
@@ -266,7 +287,11 @@ class SequencedKernel:
 
     def __call__(self, *args: object) -> object:
         self.module_globals[self.name] = self.kernel
-        return self.graph.launch(
+        graph = self.graph
+        if graph.alignment_check is not None:
+            self.module_globals["copy_if_misaligned"] = graph.alignment_check
+            graph.alignment_check = None
+        result = graph.launch(
             self.kernel,
             args,
             self.index,
@@ -274,6 +299,22 @@ class SequencedKernel:
             self.after,
             followed=self.followed,
         )
+        # Inductor can defer an alignment check to the first user of a
+        # graph input, between this call and the next. Observe that guard
+        # while the prelude is live. The next kernel's first call
+        # restores the original guard before its search.
+        check = self.module_globals.get("copy_if_misaligned")
+        if graph.last is not None and callable(check):
+            graph.alignment_check = check
+
+            def align(value: object) -> object:
+                aligned = check(value)
+                if aligned is not value:
+                    graph.last = None
+                return aligned
+
+            self.module_globals["copy_if_misaligned"] = align
+        return result
 
 
 def in_sequence(

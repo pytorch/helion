@@ -15,6 +15,9 @@ import torch
 from torch._inductor import inductor_prims
 from torch._prims_common import is_integer_dtype
 from torch.overrides import BaseTorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
+from torch.utils.weak import WeakIdKeyDictionary
 
 from .. import exc
 from .._compiler.compile_environment import CompileEnvironment
@@ -153,8 +156,48 @@ def index_tensors_of_one_dtype(tensors: list[torch.Tensor]) -> list[torch.Tensor
     return tensors
 
 
+def _is_integer_offset(idx: object) -> bool:
+    return (
+        type(idx) is torch.Tensor or type(idx) is torch.nn.Parameter
+    ) and is_integer_dtype(idx.dtype)
+
+
+def _index_operands(indices: list[Any]) -> list[Any]:
+    """Widen integer offsets at the access, after kernel arithmetic.
+
+    PyTorch takes uint8 tensors as masks and rejects integer dtypes
+    other than int32 and int64. Keep the existing handling of layouts
+    where a conversion can turn an indexing error into the wrong pairs:
+    a scalar beside several vectors, or separated multidimensional
+    index tensors (KNOWN_GAPS.md).
+    """
+    positions = _integer_index_tensors(indices)
+    result = [*indices]
+    for i in positions:
+        if type(result[i]) is torch.nn.Parameter:
+            result[i] = result[i].detach()
+    if len(positions) > 1:
+        ranks = [result[i].ndim for i in positions]
+        consecutive = positions[-1] - positions[0] + 1 == len(positions)
+        if (max(ranks) > 1 and not consecutive) or (
+            max(ranks) == 1 and 0 in ranks and ranks.count(1) > 1
+        ):
+            return result
+    for i in positions:
+        offset = result[i]
+        if offset.dtype not in (torch.int32, torch.int64):
+            wide = offset.to(torch.int64)
+            if offset.dtype == torch.uint64:
+                # A set high bit cannot be in range. Do not turn it into
+                # a legal negative index such as -1 for an unmasked load.
+                wide = torch.where(wide < 0, torch.iinfo(torch.int64).max, wide)
+            offset = wide
+        result[i] = offset
+    return result
+
+
 def positional_index(
-    tensor: torch.Tensor, indices: list[Any]
+    tensor: torch.Tensor, indices: list[Any], *, normalize: bool = True
 ) -> tuple[list[Any], list[int], int]:
     """``indices`` with an entry at the position of every dim of ``tensor``
     that it indexes; the dims of the indexed result that its ``None`` entries
@@ -174,14 +217,19 @@ def positional_index(
     broadcast shape, where the first of them is, for other index tensors,
     none for an integer.
 
-    An index without ``None`` and ``...`` is returned as it is, with no
-    dims, and so is an index that has no such layout here: one with a mask,
+    After widening integer offsets for PyTorch, an index without
+    ``None`` and ``...`` keeps its layout. So does one with a mask,
     a zero-dimensional index tensor or an entry of another type, and one
     whose index tensors neither form a product nor sit at consecutive
     positions, which compiled code does not broadcast against each other.
     """
     from ..language.ref_tile import RefTile
 
+    # A meshgrid that hl.store built from an ambiguous index can come
+    # back through the subscript handler as a group of adjacent tensors.
+    # Only widen the user's original index, never the reshaped grid.
+    if normalize:
+        indices = _index_operands(indices)
     if not any(idx is None or idx is Ellipsis for idx in indices):
         return indices, [], 0
     tensors = [i for i, idx in enumerate(indices) if type(idx) is torch.Tensor]
@@ -230,11 +278,7 @@ def positional_index(
 
 def _integer_index_tensors(indices: list[Any]) -> list[int]:
     """The positions of the integer index tensors of ``indices``."""
-    return [
-        i
-        for i, idx in enumerate(indices)
-        if type(idx) is torch.Tensor and is_integer_dtype(idx.dtype)
-    ]
+    return [i for i, idx in enumerate(indices) if _is_integer_offset(idx)]
 
 
 _NONE_BETWEEN_INDEX_TENSORS = (
@@ -508,14 +552,14 @@ def broadcast_singleton_tile_load(
 
 
 def _zero_dim_index(idx: object) -> bool:
-    return type(idx) is torch.Tensor and idx.ndim == 0 and is_integer_dtype(idx.dtype)
+    return isinstance(idx, torch.Tensor) and idx.ndim == 0 and _is_integer_offset(idx)
 
 
 def zero_dim_indices_as_integers(tensor: torch.Tensor, indices: list[Any]) -> list[Any]:
     """``indices``, as written, with its 0-d index tensors as the integers
-    they hold, where each of them is an int32 or int64 one inside its dim and
-    every other entry is a tile, a slice, an integer, a ``None`` or an
-    ``...``; any other index is returned as it is.
+    they hold, where each value is inside its dim. Allow at most one
+    vector beside them, along with tiles, slices, integers, ``None`` or
+    ``...``. Any other index is returned as it is.
 
     The reference implementations of ``hl.load`` and ``hl.store`` lay their
     index tensors out as a product, one dim of the indexed elements for each.
@@ -527,15 +571,15 @@ def zero_dim_indices_as_integers(tensor: torch.Tensor, indices: list[Any]) -> li
     dim; the handlers of a subscript leave it to PyTorch's indexing, which
     gives it none either.
 
-    Left as they are: an index with an index tensor that has dims (beside
-    two or more one-dimensional ones compiled code counts a 0-d index among
+    Left as they are: an index with more than one vector or with a
+    higher-rank index tensor (beside two vectors compiled code counts
+    a 0-d index among
     the index tensors it broadcasts: ``KNOWN_GAPS.md``,
     ``zero-dim-index-counts-among-index-tensors``); a 0-d index outside its
     dim, one below zero too, an element out of range of an index tensor
     (``index-tensor-out-of-bounds``; under a mask
     ``zero_dim_indices_under_a_mask`` masks the access); and one of another
-    dtype, which eager PyTorch does not index with as an integer (a uint8
-    index tensor is a mask to it).
+    dtype, such as a boolean mask.
     """
     found = _zero_dim_index_values(tensor, indices)
     if not found or any(not 0 <= value < size for _, value, size in found):
@@ -550,24 +594,23 @@ def _zero_dim_index_values(
     tensor: torch.Tensor, indices: list[Any]
 ) -> list[tuple[int, int, int]] | None:
     """The position, the value and the size of its dim for each 0-d index
-    tensor of ``indices``, where each of them is an int32 or int64 one that
-    indexes a dim and every other entry is a tile, a slice, an integer, a
-    ``None`` or an ``...``; None for any other index."""
+    tensor of ``indices`` in the layouts with at most one vector that
+    ``zero_dim_indices_as_integers`` handles. None for any other index."""
     from ..language.ref_tile import RefTile
 
     dims = entry_dims(tensor, indices)
     found = []
+    vector = False
     for position, idx in enumerate(indices):
         if not isinstance(idx, torch.Tensor) or isinstance(idx, RefTile):
             continue
         dim = dims[position]
-        if not (
-            _zero_dim_index(idx)
-            and idx.dtype in (torch.int32, torch.int64)
-            and dim is not None
-        ):
+        if not vector and idx.ndim == 1 and _is_integer_offset(idx):
+            vector = True
+            continue
+        if not _zero_dim_index(idx) or dim is None:
             return None
-        found.append((position, int(idx), tensor.size(dim)))
+        found.append((position, int(idx.item()), tensor.size(dim)))
     return found
 
 
@@ -590,11 +633,11 @@ def zero_dim_indices_under_a_mask(
     dim becomes the integer it holds (``zero_dim_indices_as_integers``).
 
     The indexes taken are those of ``zero_dim_indices_as_integers``; any
-    other index is returned as it is, and so is one into a dim without
-    elements.
+    other index is returned as it is. An empty dim masks the whole
+    access, and a load gathers from the stand-in in _ref_gather_source.
     """
     found = _zero_dim_index_values(tensor, indices)
-    if not found or any(size == 0 for _, _, size in found):
+    if not found:
         return indices, False
     integers = [*indices]
     masked_out = False
@@ -713,6 +756,12 @@ class RefModeContext:
         # How many device loops (``hl.tile`` / ``hl.grid``) enclose the code
         # running now; zero in host code.
         self.device_loop_depth = 0
+        # A block-wide value can outlive the loop that created it.
+        # A cast can hide its unsigned dtype. Until the interpreter can
+        # distinguish a clipped lane from a broadcast dimension, keep
+        # PyTorch's original limits on calls that combine these two.
+        self.has_partial_tile = False
+        self.used_unsigned_fallback = False
         # How many Helion API reference implementations are running; what
         # they index internally is never a value of the kernel.
         self.ref_impl_depth = 0
@@ -889,11 +938,210 @@ def _check_random_output(out: torch.Tensor, kwargs: dict[str, object]) -> None:
         raise RuntimeError("device type does not match device type of out parameter")
 
 
+_DIV_WITH_ROUNDING_MODE = {
+    torch.div,
+    torch.divide,
+    torch.Tensor.div,
+    torch.Tensor.div_,
+    torch.Tensor.divide,
+    torch.Tensor.divide_,
+}
+
+_REMAINDER = {
+    torch.remainder,
+    torch.Tensor.remainder,
+    torch.Tensor.remainder_,
+    torch.Tensor.__mod__,
+    torch.Tensor.__rmod__,
+    torch.Tensor.__imod__,
+}
+
+
+def _uint64_divmod(
+    func: Callable[..., object],
+    lhs: torch.Tensor | int,
+    rhs: torch.Tensor | int,
+) -> torch.Tensor:
+    """Unsigned division with signed int64 kernels, including the high bit."""
+    if func in (torch.Tensor.__rfloordiv__, torch.Tensor.__rmod__):
+        lhs, rhs = rhs, lhs
+    tensor = lhs if isinstance(lhs, torch.Tensor) else rhs
+    assert isinstance(tensor, torch.Tensor)
+    sign = -(1 << 63)
+
+    def bits(value: torch.Tensor | int) -> torch.Tensor:
+        if isinstance(value, torch.Tensor):
+            return value.view(torch.int64)
+        signed = (value - sign) % (1 << 64) + sign
+        return torch.tensor(signed, dtype=torch.int64, device=tensor.device)
+
+    a, b = bits(lhs), bits(rhs)
+    # For a low divisor, double the quotient of half the dividend.
+    # For a high divisor start at zero. Both estimates are at most
+    # one short. Compare the unsigned remainder by flipping sign bits.
+    half = (a >> 1) & ((1 << 63) - 1)
+    q = torch.where(b < 0, 0, (half // b) << 1)
+    r = a - q * b
+    carry = (r ^ sign) >= (b ^ sign)
+    if func in _REMAINDER:
+        return torch.where(carry, r - b, r).view(torch.uint64)
+    return (q + carry).view(torch.uint64)
+
+
+_UNSIGNED_DIVMOD = (
+    _DIV_WITH_ROUNDING_MODE
+    | _REMAINDER
+    | {
+        torch.floor_divide,
+        torch.Tensor.floor_divide,
+        torch.Tensor.floor_divide_,
+        torch.Tensor.__floordiv__,
+        torch.Tensor.__rfloordiv__,
+        torch.Tensor.__ifloordiv__,
+    }
+)
+
+
+_UNSIGNED_ARITHMETIC = _UNSIGNED_DIVMOD | {
+    torch.add,
+    torch.sub,
+    torch.rsub,
+    torch.subtract,
+    torch.Tensor.__add__,
+    torch.Tensor.__radd__,
+    torch.Tensor.add,
+    torch.Tensor.__iadd__,
+    torch.Tensor.add_,
+    torch.Tensor.__sub__,
+    torch.Tensor.__rsub__,
+    torch.Tensor.sub,
+    torch.Tensor.__isub__,
+    torch.Tensor.sub_,
+    torch.Tensor.subtract,
+    torch.Tensor.subtract_,
+}
+
+
+_VECTOR_REDUCTIONS = {
+    torch.sum,
+    torch.Tensor.sum,
+    torch.amin,
+    torch.Tensor.amin,
+    torch.amax,
+    torch.Tensor.amax,
+    torch.mean,
+    torch.Tensor.mean,
+    torch.prod,
+    torch.Tensor.prod,
+}
+_VECTOR_PRODUCTS = {
+    torch.mul,
+    torch.multiply,
+    torch.Tensor.mul,
+    torch.Tensor.multiply,
+    torch.Tensor.__mul__,
+    torch.Tensor.__rmul__,
+    torch.Tensor.__imul__,
+    torch.Tensor.mul_,
+    torch.Tensor.multiply_,
+}
+
+
+class _VectorTail:
+    """The lone live lane of a one-dimensional tile.
+
+    A length-one load normally broadcasts. For a load clipped to the last
+    lane, a product with a block-wide vector retains the tile's validity
+    mask at a reduction. Keep the full shape for all other consumers,
+    including values carried out of this iteration.
+    """
+
+    def __init__(self, tile: RefTile) -> None:
+        self.tile = tile
+        self.values: WeakIdKeyDictionary = WeakIdKeyDictionary()
+
+    def record(self, value: torch.Tensor) -> None:
+        self.values[value] = None if value.is_inference() else value._version
+
+    def contains(self, value: object) -> bool:
+        return (
+            type(value) is torch.Tensor
+            and value in self.values
+            and (value.is_inference() or value._version == self.values[value])
+        )
+
+    def invalidate(self, target: object) -> None:
+        # Inference tensors have no version counter. Watch writes to the
+        # result and its views, even if the new values equal the old ones.
+        if type(target) is torch.Tensor and target.is_inference():
+            for value in list(self.values):
+                if torch._C._is_alias_of(target, value):
+                    self.values.pop(value, None)
+
+    def product(self, result: object) -> None:
+        if (
+            type(result) is torch.Tensor
+            and result.ndim == 1
+            and result.numel() in (1, self.tile._block_size)
+        ):
+            self.record(result)
+
+    def reduction_input(self, value: object) -> object:
+        if (
+            type(value) is torch.Tensor
+            and self.contains(value)
+            and value.shape == (self.tile._block_size,)
+        ):
+            return value[:1]
+        return value
+
+
+class _InferenceTailWrites(TorchDispatchMode):
+    """Let the operator schema identify writes after Python argument binding.
+
+    This covers in-place operators, keyword aliases and sequences of outputs.
+    Only needed in an inference-mode tail, where version counters are absent.
+    """
+
+    def __init__(self, tails: list[_VectorTail]) -> None:
+        super().__init__()
+        self.tails = tails
+
+    def __torch_dispatch__(
+        self,
+        func: torch._ops.OpOverload,
+        types: object,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        kwargs = kwargs or {}
+        if isinstance(func, torch._ops.OpOverload) and func._schema.is_mutable:
+            for i, arg in enumerate(func._schema.arguments):
+                if arg.alias_info is None or not arg.alias_info.is_write:
+                    continue
+                target = args[i] if i < len(args) else kwargs.get(arg.name)
+                for value in tree_leaves(target):
+                    for tail in self.tails:
+                        tail.invalidate(value)
+        return func(*args, **kwargs)
+
+
+def record_tile_load(value: torch.Tensor, indices: list[object]) -> torch.Tensor:
+    # Some callers use the load reference directly, outside a kernel.
+    context = getattr(ref_mode_tls, "context", None)
+    if context is not None and len(indices) == 1 and type(value) is torch.Tensor:
+        for tail in context.func_mode.vector_tails:
+            if indices[0] is tail.tile and value.shape == (1,):
+                tail.record(value)
+    return value
+
+
 class RefModeTorchFunctionMode(BaseTorchFunctionMode):
     """Torch function mode for Helion ref mode operations."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.vector_tails: list[_VectorTail] = []
         # Map functions to their handlers
         self._func_handlers: dict[Callable[..., object], Callable[..., object]] = {
             torch.addmm: lambda args, kwargs: self._handle_mm_with_bias(
@@ -955,6 +1203,52 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
     ) -> object:
         kwargs = kwargs or {}
 
+        if not self.vector_tails or not RefModeContext.current().in_device_code:
+            return self._dispatch(func, types, args, kwargs)
+
+        if func in _VECTOR_REDUCTIONS or (
+            func in (torch.min, torch.max, torch.Tensor.min, torch.Tensor.max)
+            and len(args) <= 1
+            and not any(key in kwargs for key in ("other", "x2", "dim", "axis"))
+        ):
+            for tail in self.vector_tails:
+                if args:
+                    args = (tail.reduction_input(args[0]), *args[1:])
+                else:
+                    kwargs = {
+                        key: tail.reduction_input(value)
+                        if key in ("input", "x", "a", "x1")
+                        else value
+                        for key, value in kwargs.items()
+                    }
+
+        # The result can overwrite one of its operands. Capture the
+        # operands' masks before the write invalidates them. A buffer
+        # passed only as out= contributes no lanes of its own.
+        product_tails = []
+        if func in _VECTOR_PRODUCTS:
+            operands = [*args, *(v for k, v in kwargs.items() if k != "out")]
+            product_tails = [
+                tail
+                for tail in self.vector_tails
+                if any(tail.contains(v) for v in operands)
+            ]
+        if torch.is_inference_mode_enabled():
+            with _InferenceTailWrites(self.vector_tails):
+                result = self._dispatch(func, types, args, kwargs)
+        else:
+            result = self._dispatch(func, types, args, kwargs)
+        for tail in product_tails:
+            tail.product(result)
+        return result
+
+    def _dispatch(
+        self,
+        func: Callable[..., object],
+        types: list[type[object]],
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> object:
         if func in self._func_handlers:
             dtype = kwargs.get("dtype")
             if isinstance(dtype, type) and dtype in _PYTHON_SCALAR_DTYPES:
@@ -977,6 +1271,13 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
                         break
             return self._func_handlers[func](args, kwargs)
 
+        if (
+            func in _UNSIGNED_ARITHMETIC
+            and RefModeContext.has_current()
+            and RefModeContext.current().in_device_code
+        ):
+            if (result := self._unsigned_arithmetic(func, args, kwargs)) is not None:
+                return result
         func_name = getattr(func, "__name__", None)
         if func_name:
             if func_name in self._method_handlers:
@@ -1207,6 +1508,113 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             normal=normal,
         )
 
+    def _unsigned_arithmetic(
+        self,
+        func: Callable[..., object],
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> torch.Tensor | None:
+        """Use signed kernels for operations missing on unsigned offsets.
+
+        Addition and subtraction wrap at the same width. Floor division
+        and remainder widen to int64 or use a separate uint64 path.
+        Leave other promotions and explicit output buffers to PyTorch.
+        """
+        from ..language.atomic_ops import _UNSIGNED_BITS
+
+        if kwargs.get("out") is not None:
+            return None
+        rounded = func in _DIV_WITH_ROUNDING_MODE
+        if rounded:
+            mode = kwargs.get("rounding_mode", args[2] if len(args) > 2 else None)
+            if type(mode) is not str or mode not in ("floor", "trunc"):
+                return None
+        dtype = None
+        first_shape = None
+        for value in (*args, *kwargs.values()):
+            if rounded and type(value) is str:
+                continue
+            if type(value) is torch.Tensor:
+                if value.dtype not in _UNSIGNED_BITS or (
+                    dtype is not None and dtype != value.dtype
+                ):
+                    return None
+                # A short operand can be a partially loaded tile next
+                # to a full accumulator. Neither clipping nor broadcasting
+                # that pair is safe. Retain the existing behavior.
+                if first_shape is not None and first_shape != value.shape:
+                    return None
+                first_shape = value.shape
+                dtype = value.dtype
+            elif value is not None and type(value) is not int:
+                return None
+        context = RefModeContext.current()
+        if dtype is None or context.has_partial_tile:
+            return None
+        # Preserve working native kernels, including any that PyTorch
+        # adds in the future. Only missing ones need the tail guard.
+        try:
+            return cast("torch.Tensor", func(*args, **kwargs))
+        except NotImplementedError:
+            context.used_unsigned_fallback = True
+
+        divide = func in _UNSIGNED_DIVMOD
+        inplace = func in self._inplace_binary_ops or func in (
+            torch.Tensor.add_,
+            torch.Tensor.sub_,
+            torch.Tensor.subtract_,
+            torch.Tensor.floor_divide_,
+            torch.Tensor.remainder_,
+            torch.Tensor.div_,
+            torch.Tensor.divide_,
+        )
+
+        if divide and dtype == torch.uint64:
+            # The argument parser accepts NumPy aliases, and hands
+            # __torch_function__ the keywords as the caller spelled them.
+            operands = list(args[:2])
+            operands.extend(
+                kwargs[name]
+                for name in ("input", "x", "a", "x1", "other", "x2")
+                if name in kwargs
+            )
+            if len(operands) != 2:
+                return None
+            lhs, rhs = operands
+            if not isinstance(lhs, (torch.Tensor, int)) or not isinstance(
+                rhs, (torch.Tensor, int)
+            ):
+                return None
+            result = _uint64_divmod(func, lhs, rhs)
+            if inplace:
+                assert isinstance(lhs, torch.Tensor)
+                return lhs.copy_(result)
+            return result
+
+        def signed(value: object) -> object:
+            if isinstance(value, torch.Tensor):
+                if divide:
+                    return value.to(torch.int64)
+                return value.view(_UNSIGNED_BITS[value.dtype])
+            if divide and type(value) is int:
+                # PyTorch converts a Python integer into the tensor dtype.
+                return value & torch.iinfo(dtype).max
+            return value
+
+        result = cast(
+            "torch.Tensor",
+            func(
+                *(signed(value) for value in args),
+                **{key: signed(value) for key, value in kwargs.items()},
+            ),
+        )
+        if inplace:
+            target = cast("torch.Tensor", args[0])
+            if divide:
+                target.copy_(result)
+            return target
+        return result.to(dtype) if divide else result.view(dtype)
+
     def _handle_binary_op(
         self,
         func: object,
@@ -1268,7 +1676,7 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
 
     @staticmethod
     def _is_int_tensor(x: object) -> bool:
-        return type(x) is torch.Tensor and is_integer_dtype(x.dtype)
+        return _is_integer_offset(x)
 
     def _handle_getitem(
         self,
@@ -1285,13 +1693,16 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             return tensor[indices]
         is_tuple = isinstance(indices, tuple)
         index_list = list(indices) if is_tuple else [indices]
+        original_index = index_list
         new_axes: list[int] = []
         if any(self._is_int_tensor(idx) for idx in index_list):
             # The layout below takes a slice's dim from its position and
             # keeps index tensors together only with no ``None`` between
             # them.  Without an index tensor, PyTorch lays the result out
             # as compiled code does.
-            index_list, new_axes, _ = positional_index(tensor, index_list)
+            index_list, new_axes, _ = positional_index(
+                tensor, index_list, normalize=context.in_device_code
+            )
         in_device_code = context.in_device_code
         if in_device_code:
             refuse_none_between_index_tensors(tensor, index_list)
@@ -1311,7 +1722,7 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
             tensor[tuple(indices_list) if is_tuple else indices_list[0]], new_axes
         )
         if in_device_code:
-            return device_load(result)
+            return record_tile_load(device_load(result), original_index)
         return result
 
     @staticmethod
@@ -1384,7 +1795,9 @@ class RefModeTorchFunctionMode(BaseTorchFunctionMode):
         if any(self._is_int_tensor(idx) for idx in index_list):
             # As in ``_handle_getitem``; the value loses the dims that the
             # ``None`` entries add.
-            index_list, new_axes, rank = positional_index(tensor, index_list)
+            index_list, new_axes, rank = positional_index(
+                tensor, index_list, normalize=context.in_device_code
+            )
             if type(value) is torch.Tensor:
                 value = without_new_axes(value, new_axes, rank, refuse=True)
         if context.in_device_code:

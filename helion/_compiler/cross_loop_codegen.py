@@ -46,6 +46,7 @@ from .device_function import SyncRole
 from .device_function import TensorArg
 from .device_function import TensorDescriptorArg
 from .device_function import compiler_libdevice_function
+from .device_function import compiler_pure_helper
 from .host_function import HostFunction
 from .program_id import _clone_ast_value
 from .program_id import _clone_stmt
@@ -3242,9 +3243,10 @@ _DRY_PASS_PURE_HELPERS = frozenset(
         *("welford", "welford_reduce", "welford_combine"),
     }
 )
-# Helion's pure fills/reductions; ``triton_wait_signal`` still spins.
+# Helion's pure fills/reductions; ``triton_wait_signal`` still spins.  Its
+# wrappers of Inductor's argreduce helpers are classified as those are.
 _DRY_PASS_PURE_HELION_HELPERS = _PURE_HELION_FILL_CALLS | frozenset(
-    {"max_propagate_nan", "min_propagate_nan"}
+    {"max_propagate_nan", "min_propagate_nan", "max_with_index", "min_with_index"}
 )
 # Tensor methods; descriptor methods such as ``load`` and ``store`` are skipped.
 _DRY_PASS_PURE_METHODS = frozenset(
@@ -3287,8 +3289,11 @@ def _dry_pass_call_kind(call: ast.Call, helpers: frozenset[str]) -> str:
             return "helper"
         # The compiler's own calls of libdevice's fast_math functions are
         # elementwise math, as the ``libdevice.*`` and ``tl_math.*`` calls
-        # are; a raw inline snippet's call of such a name may be anything.
-        return "pure" if compiler_libdevice_function(func.id) else "skipped"
+        # are, and so are its calls of the copies of Helion's persistent
+        # argreduce wrappers; a raw inline snippet's call of such a name may
+        # be anything.
+        pure = compiler_libdevice_function(func.id) or compiler_pure_helper(func.id)
+        return "pure" if pure else "skipped"
     if not isinstance(func, ast.Attribute):
         return "skipped"
     if not (

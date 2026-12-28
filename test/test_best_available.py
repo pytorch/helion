@@ -16,38 +16,51 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import helion
 from helion._compiler.triton.backend import TileIRBackend
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
+from helion._testing import skipIfRefEagerMark
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import base_search
 from helion.autotuner import benchmark_provider
 from helion.autotuner.base_cache import LooseAutotuneCacheKey
+from helion.autotuner.base_search import BenchmarkResult
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import _code_digest
 from helion.autotuner.base_search import _code_text
 from helion.autotuner.base_search import _normalize_spec_key_str
+from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import Category
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import ListOf
 from helion.autotuner.config_fragment import NumThreadsFragment
+from helion.autotuner.config_fragment import PowerOfTwoFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import FlattenLoopSpec
+from helion.autotuner.config_spec import L2GroupingSpec
 from helion.autotuner.config_spec import LoopOrderSpec
 from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import RangeUnrollFactorSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
 from helion.autotuner.external import UserConfigSpec
 from helion.autotuner.external import autotune
+from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.llm_search import LLMGuidedSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.local_cache import SavedBestConfig
 from helion.autotuner.local_cache import iter_cache_entries
+from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.pattern_search import PatternSearch
+from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 from helion.exc import InvalidConfig
+import helion.language as hl
 from helion.runtime.config import Config
 from helion.runtime.config_cache import ConfigSet
 from helion.runtime.kernel import _persistent_key_text
@@ -2078,6 +2091,103 @@ class TestGenerateBestAvailablePopulation(unittest.TestCase):
             [recorded for _, _, recorded in cases],
         )
 
+    @pytest.mark.cpu_only
+    def test_a_seed_is_read_under_the_overrides(self):
+        spec = self._make_config_gen().config_spec
+        spec.grid_block_ids = [0]
+        spec.range_unroll_factors.append(RangeUnrollFactorSpec([0]))
+        spec.l2_groupings.append(L2GroupingSpec([0]))
+        spec.l2_groupings.append(L2GroupingSpec([1]))
+        spec.enable_cross_loop_pipeline()
+        blocks = {"block_sizes": [32, 64]}
+        persistent = {**blocks, "pid_type": "persistent_blocked"}
+        static = {"cross_loop_schedule": "static_pipeline"}
+        for overrides, seed, row in (
+            # ``normalize`` refuses a seed without block sizes.
+            (blocks, {"l2_grouping": 4}, {"l2_groupings": [4, 1]}),
+            (blocks, {"l2_groupings": [4]}, {"l2_groupings": [4, 1]}),
+            (blocks, static, {"cross_loop_pipeline": "static"}),
+            # A flat launch has no such options.
+            (persistent, {"num_sm_multiplier": 4}, {"num_sm_multiplier": 4}),
+            (
+                persistent,
+                {**blocks, "range_unroll_factors": [2], "num_sm_multiplier": None},
+                {"range_unroll_factors": [2]},
+            ),
+            # The override decides, by whichever name either of them uses.
+            (
+                {**blocks, "l2_groupings": [2, 1]},
+                {"l2_grouping": 4, **static},
+                {"l2_groupings": [2, 1], "cross_loop_pipeline": "static"},
+            ),
+            (
+                {**blocks, "l2_grouping": 2},
+                {"l2_groupings": [4, 1], **static},
+                {"l2_groupings": [2, 1], "cross_loop_pipeline": "static"},
+            ),
+            ({**blocks, **static}, {}, {"cross_loop_pipeline": "static"}),
+        ):
+            with self.subTest(overrides=overrides, seed=seed):
+                config_gen = ConfigGeneration(spec, overrides=overrides)
+                pair = config_gen.transfer_seed(Config.from_dict(seed))
+                assert pair is not None
+                for key, value in {"block_sizes": [32, 64], **row}.items():
+                    self.assertEqual(pair[1][key], value)
+                self.assertEqual(config_gen.unflatten(pair[0]), pair[1])
+
+    @pytest.mark.cpu_only
+    def test_a_search_goes_on_under_an_override_that_no_slot_holds(self):
+        # A search draws chunks from 8 up.
+        spec = self._make_config_gen().config_spec
+        spec.reduction_loops.append(ReductionLoopSpec(block_id=2, size_hint=1024))
+        config_gen = ConfigGeneration(spec, overrides={"reduction_loops": [4]})
+        pair = config_gen.transfer_seed(Config(block_sizes=[32, 64], num_warps=8))
+        assert pair is not None
+        row, config = pair
+        self.assertEqual((config.reduction_loops, config.num_warps), ([4], 8))
+        self.assertEqual(config_gen.unflatten(row), config)
+        # The cache saves the winner's row without the overrides.
+        self.assertEqual(
+            config_gen.unflatten(ConfigGeneration(spec).flatten(config)), config
+        )
+        moves = config_gen.coordinate_neighbor_projections(row)
+        self.assertIn("candidate", [move.outcome for move in moves])
+        for move in moves:
+            if move.config is not None:
+                self.assertEqual(move.config.reduction_loops, [4])
+
+    @pytest.mark.cpu_only
+    def test_a_seed_can_have_fewer_loads_than_the_kernel(self):
+        spec = self._make_config_gen().config_spec
+        spec.epilogue_subtile_candidate_enabled = True
+        spec.store_indices = [1]
+        spec.indexing = ListOf(spec.indexing.inner, length=2)
+        subtile = {"epilogue_subtile": 2}
+        short = {"indexing": ["pointer"]}
+        config_gen = ConfigGeneration(spec, overrides=subtile)
+        pair = config_gen.transfer_seed(Config(block_sizes=[32, 64], **short))
+        assert pair is not None
+        self.assertEqual(pair[1].indexing, ["pointer", "tensor_descriptor"])
+        # An override is taken as it is.
+        config_gen = ConfigGeneration(spec, overrides={**subtile, **short})
+        with pytest.raises(InvalidConfig, match="no entry for some"):
+            config_gen.unflatten(config_gen.default_flat())
+
+    @pytest.mark.cpu_only
+    def test_an_external_tunable_only_has_its_name_in_common(self):
+        spec = create_user_config_spec(
+            {
+                "block_size": EnumFragment((16, 32)),
+                "block_sizes": EnumFragment((64, 128)),
+                "reduction_loops": EnumFragment(((8,), (None,))),
+            }
+        )
+        overrides = {"block_sizes": 128, "reduction_loops": (None,)}
+        config_gen = ConfigGeneration(spec, overrides=overrides)
+        pair = config_gen.transfer_seed(Config.from_dict({"block_size": 32}))
+        assert pair is not None
+        self.assertEqual(pair[1].config, {"block_size": 32, **overrides})
+
     def test_duplicate_configs_deduplicated(self):
         """Duplicate cached configs are discarded."""
         config_gen = self._make_config_gen()
@@ -2536,6 +2646,83 @@ class TestDefaultTheOverridesRuleOut(unittest.TestCase):
                     and not pad_random,
                 )
                 self.assertNotIn("None of the 0 seed/default/cache configs", log)
+
+
+def _scaled(x: torch.Tensor) -> torch.Tensor:
+    factor = hl.register_tunable("chosen", PowerOfTwoFragment(1, 4))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] * factor
+    return out
+
+
+def _shifted(x: torch.Tensor) -> torch.Tensor:
+    offset = hl.register_tunable("chosen", IntegerFragment(0, 3))
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + offset
+    return out
+
+
+def _doubled_or_not(x: torch.Tensor) -> torch.Tensor:
+    double = hl.register_tunable("chosen", BooleanFragment())
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        if double:
+            out[tile] = x[tile] * 2
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton", "cute"])
+@skipIfRefEagerMark("ref mode compiles no search space")
+@pytest.mark.parametrize("search_type", [LFBOTreeSearch, PatternSearch])
+@pytest.mark.parametrize(
+    "fn,value", [(_scaled, 0), (_scaled, 0.5), (_shifted, 0.5), (_doubled_or_not, 1)]
+)
+def test_a_search_goes_on_from_a_seed_that_it_would_not_draw(search_type, fn, value):
+    timed: list[Config] = []
+
+    def is_the_seed(config: Config) -> bool:
+        return repr(config["chosen"]) == repr(value)
+
+    def benchmark_batch(configs: list[Config], **_: object) -> list[BenchmarkResult]:
+        # The seed is the fastest, so the search tries its neighbors.
+        timed.extend(configs)
+        return [
+            BenchmarkResult(
+                config=config,
+                fn=len,
+                perf=1.0 if is_the_seed(config) else 2.0,
+                status="ok",
+                compile_time=0.1,
+            )
+            for config in configs
+        ]
+
+    seed = Config.from_dict({"block_sizes": [32, 32], "chosen": value})
+    kernel = helion.kernel(fn, static_shapes=True, autotune_seed_configs=[seed])
+    args = (torch.empty(512, 512),)
+    with cpu_target():
+        search = search_type(
+            cpu_bind(kernel, args),
+            args,
+            initial_population=3,
+            copies=1,
+            max_generations=1,
+        )
+        search._autotune_metrics = AutotuneMetrics()
+        search.benchmark_provider = MagicMock(batch_first_compile_error=None)
+        search.benchmark_provider.take_effective_source_repairs.return_value = None
+        with (
+            patch.object(search, "benchmark_batch", benchmark_batch),
+            patch.object(search, "rebenchmark_population"),
+            patch.object(search, "_finalize", lambda: search.best.config),
+        ):
+            assert is_the_seed(search._autotune())
+    assert not all(map(is_the_seed, timed))
 
 
 if __name__ == "__main__":

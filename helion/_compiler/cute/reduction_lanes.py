@@ -6,10 +6,11 @@ generation (``CuteBackend.adjust_reduction_thread_count``,
 ``CuteBackend.create_synthetic_reduction_lanes``,
 ``CutePersistentReductionEmitter.plan_synthetic_lanes``); config normalization
 predicts the same lane loops from a config to decide whether
-``cute_lane_unroll`` can take one (``_cute_config_forms_lane_loop``), and the
-config generator's launch model fits the threads the same way
-(``_reduction_axes``).  They all call these functions, so the predictions
-follow the code they predict.
+``cute_lane_unroll`` can take one (``_cute_config_forms_lane_loop``).  They all
+call these functions, and those of ``per_thread_planning`` that fit the threads
+(``fit_reduction_threads``, ``fit_rolled_threads``), as the config generator's
+launch model does (``_reduction_axes``), so the predictions follow the code they
+predict.
 """
 
 from __future__ import annotations
@@ -19,25 +20,13 @@ from typing import cast
 
 from ..._utils import next_power_of_2
 from ..per_thread_planning import MAX_THREADS_PER_BLOCK
+from ..per_thread_planning import WARP_THREADS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
 
-# Threads of one warp: argmin/argmax reduce within one
-# (``CutePersistentReductionEmitter.plan_max_threads``), a persistent row with
-# synthetic lanes runs on one unless one vector per thread covers it
-# (``plan_synthetic_lanes``), and an unpadded row takes whole warps
-# (``unpadded_row_layout``).
-WARP_THREADS = 32
-
-
-def fit_reduction_threads(threads: int, other_threads: int) -> int:
-    """``threads`` of a reduction, halved until they fit in one CTA beside
-    the ``other_threads`` of the tiles and reductions it runs with."""
-    while other_threads * threads > MAX_THREADS_PER_BLOCK and threads > 1:
-        threads //= 2
-    return threads
+    from ...autotuner.config_spec import ConfigSpec
 
 
 def looped_reduction_lanes(
@@ -147,6 +136,42 @@ def whole_vector_lanes(lanes: int | None, vector_width: int) -> bool:
         and vector_width > 1
         and lanes % vector_width == 0
         and lanes <= MAX_VECTOR_ROW_LANES
+    )
+
+
+def slice_packet_rounds(
+    extent: int,
+    threads: int,
+    vector_width: int,
+    row_itemsize: int | None,
+    capability: tuple[int, int] | None,
+) -> int | None:
+    """The packets of ``vector_width`` elements that each of ``threads`` threads takes
+    of a full slice of ``extent`` elements in a pointwise kernel, in rounds of one
+    packet per thread; None where the slice is no whole number of packets, a packet is
+    too wide (``fits_row_packets``), or a thread would unroll more than
+    ``MAX_VECTOR_ROW_LANES`` elements.  The last round may leave threads without a
+    packet: no reduction combines the lanes of such a slice."""
+    if (
+        threads <= 0
+        or vector_width <= 1
+        or extent <= 0
+        or extent % vector_width
+        or not fits_row_packets(row_itemsize, vector_width, capability)
+    ):
+        return None
+    rounds = -(-extent // (threads * vector_width))
+    return rounds if rounds * vector_width <= MAX_VECTOR_ROW_LANES else None
+
+
+def takes_slice_packets(config_spec: ConfigSpec, block_id: int) -> bool:
+    """Whether threads can move the full slice over ``block_id`` in packets
+    (``ConfigSpec.cute_packed_slices``), and share the thread axis of another such slice
+    at any count.  Not in the code of an unversioned AOT bundle, which launches at any
+    address."""
+    return (
+        block_id in config_spec.cute_packed_slices
+        and not config_spec.unversioned_aot_code
     )
 
 

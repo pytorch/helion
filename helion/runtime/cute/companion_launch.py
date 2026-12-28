@@ -21,7 +21,6 @@ access to the state.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -30,7 +29,8 @@ import torch
 
 from ... import exc
 from .launch_caches import cuda_stream_capture_context
-from .launch_caches import track_cuda_graph_cache_entry
+from .launch_caches import kept_for_launch
+from .launch_caches import kernel_cache
 from .paged_partition import _capturing_on_any_device
 from .paged_partition import _other_threads_captures_ignored
 
@@ -116,41 +116,29 @@ def companion_state(
     stream_handle, capture_id = cuda_stream_capture_context(device)
     cache_key = (device.type, device.index, grid, nbytes, stream_handle, capture_id)
     spare_key = (device.type, device.index, nbytes)
-    try:
-        cache = cast(
-            "OrderedDict[tuple[object, ...], torch.Tensor]",
-            getattr(cute_kernel, _STATE_CACHE),
-        )
-        spares = cast(
-            "dict[tuple[object, ...], torch.Tensor]", getattr(cute_kernel, _SPARE_CACHE)
-        )
-    except AttributeError:
-        cache = OrderedDict()
-        spares = {}
-        setattr(cute_kernel, _STATE_CACHE, cache)
-        setattr(cute_kernel, _SPARE_CACHE, spares)
+    spares = kernel_cache(cute_kernel, _SPARE_CACHE)
     if capture_id is None and spare_key not in spares:
         spare = _spare_state(device, nbytes)
         if spare is not None:
             spares[spare_key] = spare
-    state = cache.get(cache_key)
-    if state is not None:
-        return state
-    if capture_id is None:
-        state = _eager_state(device, nbytes)
-    else:
-        state = spares.pop(spare_key, None)
-        if state is None:
-            state = _zeroed(device, nbytes)
-    cache[cache_key] = state
-    if capture_id is not None:
-        track_cuda_graph_cache_entry(
-            cute_kernel, _STATE_CACHE, cache_key, state, (state,)
-        )
-    else:
-        eager_keys = [key for key in cache if key[-1] is None]
-        while len(eager_keys) > _STATE_CACHE_LIMIT:
-            cache.pop(eager_keys.pop(0))
+    taken = []
+
+    def make() -> torch.Tensor:
+        if capture_id is None:
+            return _eager_state(device, nbytes)
+        spare = spares.pop(spare_key, None)
+        if spare is None:
+            return _zeroed(device, nbytes)
+        taken.append(spare)
+        return spare
+
+    state = kept_for_launch(
+        cute_kernel, _STATE_CACHE, cache_key, make, _STATE_CACHE_LIMIT
+    )
+    for spare in taken:
+        if spare is not state:
+            # Another thread was first. The next graph takes this one.
+            spares.setdefault(spare_key, spare)
     return state
 
 

@@ -37,6 +37,8 @@ from ..compile_environment import FixedBlockSizeSource
 from ..fx_side_effects import is_impure_node
 from ..inductor_lowering import ReductionLowering
 from . import target_facts
+from .analysis.elementwise_kernel import computes_each_element
+from .analysis.elementwise_kernel import slices_in_packets
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
 from .cute_simt_gemv import simt_gemv_prologue_b_cast_facts
@@ -482,7 +484,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
     from .materialized_fission_codegen import is_single_consumer_row_stats_fission
     from .pair_lane_math import has_fp32_arithmetic
-    from .pair_lane_math import has_pairable_exps_or_divisions
+    from .pair_lane_math import has_pairable_calls
     from .pipeline_inner_loads import has_row_packet_pairs
     from .predicated_element_loads import has_masked_gather_sites
     from .predicated_element_loads import has_window_taps
@@ -554,7 +556,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     config_spec.cute_pipeline_row_packet_sites = bool(
         config_spec.reduction_loops
     ) and has_row_packet_pairs(device_ir)
-    # Exps (sigmoids lower through one), exact divisions or fp32 products,
+    # Exps (sigmoids lower through one), log1ps, exact divisions or fp32 products,
     # sums and differences to pair over vector lanes in Blackwell's packed
     # fp32 instructions, or half-precision maxima to fold as half2 words;
     # not in a kernel with a matmul (its facts are recorded by now).
@@ -564,7 +566,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         and not env.settings.fast_math
         and not config_spec.matmul_facts
         and (
-            has_pairable_exps_or_divisions(
+            has_pairable_calls(
                 device_ir, exact_division=env.settings.cute_exact_division
             )
             or has_fp32_arithmetic(device_ir)
@@ -1792,6 +1794,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     or candidate.operands.lhs.matrix_major == "col"
                 )
             )
+            config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)
             config_spec.tcgen05.row_reduction_aux_rides_required = any(
                 bool(sink.chain.auxiliary_tensor_loads) for sink in col_sinks_for_mma
             )
@@ -2115,6 +2118,8 @@ def register_reduction_layout_slots(
     ]
     # The packets a persistent row may hold (``fits_row_packets``).
     env.config_spec.cute_row_itemsizes = row_itemsizes(env, device_ir)
+    if computes_each_element(device_ir):
+        env.config_spec.cute_packed_slices = slices_in_packets(env, device_ir)
     for rdim in rdims:
         # Reduction lowering materializes output-range blocks even
         # when the range is exactly an already-active tile symbol.

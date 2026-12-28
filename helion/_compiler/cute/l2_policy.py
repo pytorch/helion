@@ -23,12 +23,15 @@ from typing import TYPE_CHECKING
 
 import cutlass
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith
 from cutlass._mlir.dialects import llvm
 from cutlass._mlir.dialects import vector as _vector_dialect
+import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 import torch
 
 from . import cutedsl_compat
+from .cache_hint_forms import L2_EVICT_FIRST_POLICY
 from .cache_hint_forms import L2_POLICY_FORMS
 from .cutedsl_compat import L2_EVICT_LAST_STORE_ABI_VERSION
 
@@ -44,6 +47,9 @@ __all__ = [
     "load_u32_evict_first",
     "load_u32x2_evict_first",
     "load_u32x4_evict_first",
+    "store_scalar_l2_evict_first",
+    "store_scalar_l2_evict_last",
+    "store_scalar_streaming",
     "store_u16x8_streaming",
     "store_u32x4",
     "store_u32x4_streaming",
@@ -312,6 +318,133 @@ def store_u32x4_streaming(ptr: object, values: list[object]) -> None:
     """Store one 16-byte Uint32 fragment as a streaming (evict-first) store."""
 
     _store_u32x4_streaming(ptr, values)
+
+
+# ``cute_scalar_store_policy``: one element stored with a cache policy, the
+# call ``scalar_store_policy.lower_scalar_store_policy`` writes for
+# ``ptr.store(value)``.  The element types whose bits ``Pointer.store`` writes
+# as one 1-, 2-, 4- or 8-byte word.
+_SCALAR_STORE_TYPES = frozenset(
+    {
+        cutlass.Float64,
+        cutlass.Int64,
+        cutlass.Uint64,
+        cutlass.Float32,
+        cutlass.Int32,
+        cutlass.Uint32,
+        cutlass.Float16,
+        cutlass.BFloat16,
+        cutlass.Int16,
+        cutlass.Uint16,
+        cutlass.Int8,
+        cutlass.Uint8,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E5M2,
+    }
+)
+# The register class of a stored word of each width: a 16-bit register holds
+# a byte too (PTX lets a store's source register be wider than its type).
+_SCALAR_STORE_REGISTERS = {8: "h", 16: "h", 32: "r", 64: "l"}
+# The fixed descriptors of the L2 policies (validated for SM103 with CUDA 13;
+# ``scalar_store_policy.scalar_store_policy_supported``).
+_SCALAR_STORE_DESCRIPTORS = {
+    "l2_evict_last": _L2_EVICT_LAST_POLICY,
+    "l2_evict_first": L2_EVICT_FIRST_POLICY,
+}
+
+
+def _store_scalar(
+    ptr: object,
+    value: object,
+    policy: str,
+    *,
+    loc: ir.Location | None,
+    ip: ir.InsertionPoint | None,
+) -> None:
+    """Store ``value`` at ``ptr`` as ``ptr.store(value)`` does, with the cache
+    policy ``policy``: the value converted to the pointer's element type as
+    ``Pointer.store`` converts it, and its bits written as one
+    ``st.global.L2::cache_hint.b{8,16,32,64}`` with the policy's descriptor,
+    or one ``st.global.cs`` for ``streaming``.
+
+    A pointer to another memory space, or to elements of another type
+    (``cutlass.Boolean``, the packed sub-byte floats), takes the plain store:
+    the code ``ptr.store(value)`` was."""
+    dtype = ptr.dtype
+    if dtype not in _SCALAR_STORE_TYPES or ptr.memspace != cute.AddressSpace.gmem:
+        ptr.store(value, loc=loc, ip=ip)
+        return
+    if isinstance(value, cutlass.Numeric):
+        if value.dtype is not dtype:
+            value = value.to(dtype, loc=loc, ip=ip)
+    else:
+        value = dtype(value, loc=loc, ip=ip)
+    width = dtype.width
+    bits = value.ir_value(loc=loc, ip=ip)
+    word = ir.IntegerType.get_signless(width)
+    if bits.type != word:
+        bits = arith.bitcast(word, bits, loc=loc, ip=ip)
+    if width == 8:
+        bits = arith.extui(ir.IntegerType.get_signless(16), bits, loc=loc, ip=ip)
+    register = _SCALAR_STORE_REGISTERS[width]
+    address = ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    if policy == "streaming":
+        operands = [address, bits]
+        assembly = f"st.global.cs.b{width} [$0], $1;"
+        constraints = f"l,{register}"
+    else:
+        descriptor = cutlass.Uint64(_SCALAR_STORE_DESCRIPTORS[policy])
+        operands = [address, bits, descriptor.ir_value(loc=loc, ip=ip)]
+        assembly = f"st.global.L2::cache_hint.b{width} [$0], $1, $2;"
+        constraints = f"l,{register},l"
+    llvm.inline_asm(
+        None,
+        operands,
+        assembly,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def store_scalar_l2_evict_last(
+    ptr: object,
+    value: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """``ptr.store(value)`` with the L2 ``evict_last`` policy."""
+    _store_scalar(ptr, value, "l2_evict_last", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def store_scalar_l2_evict_first(
+    ptr: object,
+    value: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """``ptr.store(value)`` with the L2 ``evict_first`` policy."""
+    _store_scalar(ptr, value, "l2_evict_first", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def store_scalar_streaming(
+    ptr: object,
+    value: object,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """``ptr.store(value)`` with the ``.cs`` streaming operator (evict-first
+    at L1 and L2)."""
+    _store_scalar(ptr, value, "streaming", loc=loc, ip=ip)
 
 
 def _load_u32_words_evict_first(

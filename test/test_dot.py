@@ -35,7 +35,6 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
-from helion._testing import skipIfXPU
 import helion.language as hl
 
 
@@ -754,7 +753,6 @@ class TestDot(RefEagerTestBase, TestCase):
         "checks those strings and no numerics"
     )
     @skipIfRefEager("Debug dtype codegen checks rely on compiled code")
-    @skipIfXPU("Failed on XPU - https://github.com/pytorch/helion/issues/772")
     def test_baddbmm_pipeline_debug_dtype_asserts(self):
         # Reproduces scripts/repro512.py within the test suite and asserts
         # the kernel compiles and runs with debug dtype asserts enabled.
@@ -1199,7 +1197,6 @@ class TestDot(RefEagerTestBase, TestCase):
         """Test hl.dot with N=2 created through reshape."""
         self._test_reshape_n_2(lambda acc, a, b: hl.dot(a, b, acc=acc))
 
-    @skipIfXPU("Accuracy issue on XPU - small M dim tiles produce wrong results")
     def test_mm_small_m_dim(self):
         """Test torch.mm with M=2 smaller than the minimum of 16 for tl.dot."""
         # Allow slightly larger absolute error for torch.mm small-dim tiles
@@ -1278,7 +1275,6 @@ class TestDot(RefEagerTestBase, TestCase):
             lambda acc, a, b: acc + torch.mm(a, b), rtol=1e-2, atol=5e-2
         )
 
-    @skipIfXPU("Accuracy issue on XPU - small M dim tiles produce wrong results")
     def test_matmul_small_m_dim(self):
         """Test torch.matmul with M=2 smaller than the minimum of 16 for tl.dot."""
         # Allow slightly larger absolute error for small-dim tiles
@@ -1600,17 +1596,6 @@ for input_dtype, acc_dtype, static_shapes_option in itertools.product(
             ),
             reason=REF_EAGER_TEST_FAILURES_FP8_E4M3FN_LOW_COMPUTE_CAP[test_name],
         )(_test_func)
-
-    # Apply skipIfXPU decorator if needed
-    if acc_dtype is torch.float16 and input_dtype in (
-        torch.float8_e4m3fn,
-        torch.float8_e5m2,
-        torch.bfloat16,
-        torch.float32,
-    ):
-        _test_func = skipIfXPU("skip: float6 accmulator for non-fp16 input data types")(
-            _test_func
-        )
 
     # Additional ref eager skips for unsupported accumulator/input combos
     if acc_dtype is torch.float16 and input_dtype in (

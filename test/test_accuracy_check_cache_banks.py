@@ -26,6 +26,7 @@ def _search(
         autotune_benchmark_input_banks=banks,
         autotune_accuracy_check=enabled,
         autotune_baseline_accuracy_check_fn=check,
+        autotune_fp8_accuracy="ulp",
     )
     search._benchmark_provider_cls = LocalBenchmarkProvider
     search.final_selection = search._final_selection_from_settings(search.settings)
@@ -74,6 +75,65 @@ def test_accuracy_policy_composes_with_bank_and_finalist_keys(
     assert key(loose, enabled=False) == key(None)
 
 
+@pytest.mark.parametrize("explicit_aot", [False, True])
+def test_default_key_excludes_explicit_tolerances_and_custom_baselines(explicit_aot):
+    """And identical bytes for fp8 outputs, which the default does not ask for. Zero
+    tolerances ask for them too, and a check of one's own does not read the setting."""
+    search = _search(None, banks=1)
+    settings = search.settings
+
+    def key(**overrides):
+        search.settings = settings.copy(**overrides)
+        return _search_policy_hash(
+            search, cute_flash_search_enabled=False, explicit_aot=explicit_aot
+        )
+
+    default = key()
+    custom = {
+        "autotune_baseline_fn": lambda x: x,
+        "autotune_baseline_accuracy_check_fn": lambda x, y: None,
+    }
+    keys = {default, key(**custom), *(key(**{k: v}) for k, v in custom.items())}
+    assert len(keys) == 4
+    assert default == hashlib.sha256(b"helion.input_clone.v6\0").hexdigest()
+    assert (
+        len(
+            {
+                default,
+                key(autotune_baseline_atol=0.01),
+                key(autotune_baseline_rtol=0.01),
+                key(autotune_fp8_accuracy="bitwise"),
+            }
+        )
+        == 4
+    )
+    zero = {"autotune_baseline_atol": 0.0, "autotune_baseline_rtol": 0.0}
+    check = {"autotune_baseline_accuracy_check_fn": AccuracyCheck(atol=0.01, rtol=0.0)}
+    for other in ({"autotune_accuracy_check": False}, zero, check):
+        assert key(**other) == key(autotune_fp8_accuracy="bitwise", **other)
+
+
+def test_an_artifact_of_an_unnamed_flash_policy_excludes_custom_checks(monkeypatch):
+    # A config filter leaves a flash search without a policy to name its check.
+    search = _search(None, banks=1)
+    monkeypatch.setattr(search, "cache_policy", lambda: None)
+    settings = search.settings
+    keys = set()
+    for overrides in (
+        {},
+        {"autotune_baseline_accuracy_check_fn": lambda x, y: None},
+        {"autotune_baseline_fn": lambda x: x},
+        {"autotune_baseline_atol": 0.001},
+    ):
+        search.settings = settings.copy(**overrides)
+        keys.add(
+            _search_policy_hash(
+                search, cute_flash_search_enabled=True, explicit_aot=True
+            )
+        )
+    assert len(keys) == 4
+
+
 def test_accuracy_check_preserves_clone_and_timing_partitions(monkeypatch):
     monkeypatch.delenv("HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS", raising=False)
     check = AccuracyCheck(atol=0.01, rtol=0.0)
@@ -107,4 +167,4 @@ def test_accuracy_check_preserves_clone_and_timing_partitions(monkeypatch):
         autotune_accuracy_check=True,
         autotune_baseline_accuracy_check_fn=lambda actual, reference: None,
     )
-    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) == expected
+    assert _search_policy_hash(baseline, cute_flash_search_enabled=False) != expected

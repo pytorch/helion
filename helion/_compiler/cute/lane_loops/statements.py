@@ -48,6 +48,7 @@ from ...ast_read_writes import HELION_LANE_ORDERED_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
 from .._ast_pass_utils import _is_proven_relocatable_call
+from .._ast_pass_utils import _rw_reads
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import is_cta_reduce_call
@@ -55,6 +56,7 @@ from .._ast_pass_utils import is_vloop
 from ..access_regions import access_address
 from ..address_maps import Load
 from ..cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from ..packet_access import match_packet_access
 from ..reduce_call import CLUSTER_REDUCES
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import _find_lane_reduce_call
@@ -66,6 +68,7 @@ from .owner_guards import _memory_write_calls
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
@@ -619,22 +622,44 @@ def _address_base(address: ast.AST) -> ast.AST:
     return address
 
 
+def _plain_accesses(node: ast.AST) -> Iterator[tuple[ast.Call, ast.AST]]:
+    """The loads and the plain stores in ``node``, each with its address."""
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call):
+            access = match_packet_access(call)
+            address = _store_address(call) if access is None else access.pointer
+            if address is not None:
+                yield call, address
+
+
 _STATEMENT_LISTS = ("body", "handlers", "orelse", "finalbody", "cases")
 
 
-def _held_pointer_tensors(statements: list[ast.AST]) -> dict[int, frozenset[str]]:
-    """The tensors of the stores in ``statements`` through a pointer held in
-    a name that an assignment ahead of the store in ``statements``, on every
-    path to it, binds directly from a tensor's iterator
-    (``ptr = buf.iterator + offset`` names ``buf``), by the id of the store
+def _held_pointer_tensors(
+    statements: list[ast.AST],
+    writes: Callable[[ast.AST], Collection[str]] | None = None,
+    renames: Mapping[str, str] | None = None,
+) -> dict[int, frozenset[str]]:
+    """The tensors of the loads and stores in ``statements`` through a pointer
+    held in a name that an assignment ahead of the access in ``statements``, on
+    every path to it, binds directly from a tensor's iterator
+    (``ptr = buf.iterator + offset`` names ``buf``), by the id of the
     call.  A pointer of any other origin (``cute.make_ptr`` of an address,
-    a name bound outside ``statements``) is not followed."""
+    a name bound outside ``statements``) is not followed.  ``writes`` gives
+    a statement's ``ReadWrites`` writes where the caller has them.  Names that
+    ``renames`` merges later are one."""
     result: dict[int, frozenset[str]] = {}
+    renames = renames or {}
 
     def walk(statements: list[ast.AST], bound: dict[str, frozenset[str]]) -> None:
         bound = dict(bound)
         for statement in statements:
-            written = ReadWrites.from_ast(statement).writes
+            written = (
+                ReadWrites.from_ast(statement).writes
+                if writes is None
+                else writes(statement)
+            )
+            written = {renames.get(name, name) for name in written}
             lists = [
                 children
                 for field in _STATEMENT_LISTS
@@ -648,11 +673,12 @@ def _held_pointer_tensors(statements: list[ast.AST]) -> dict[int, frozenset[str]
                 for children in lists:
                     walk(children, inner)
             else:
-                for call in _memory_write_calls(statement):
-                    address = _store_address(call)
-                    base = None if address is None else _address_base(address)
-                    if isinstance(base, ast.Name) and base.id in bound:
-                        result[id(call)] = bound[base.id]
+                for call, address in _plain_accesses(statement):
+                    base = _address_base(address)
+                    if isinstance(base, ast.Name):
+                        pointer = renames.get(base.id, base.id)
+                        if pointer in bound:
+                            result[id(call)] = bound[pointer]
             for name in written:
                 bound.pop(name, None)
             if (
@@ -663,8 +689,9 @@ def _held_pointer_tensors(statements: list[ast.AST]) -> dict[int, frozenset[str]
                 base = _address_base(statement.value)
                 if isinstance(base, ast.Attribute) and base.attr == "iterator":
                     tensors = frozenset(_addressed_tensors(base))
+                    pointer = statement.targets[0].id
                     if tensors:
-                        bound[statement.targets[0].id] = tensors
+                        bound[renames.get(pointer, pointer)] = tensors
 
     walk(statements, {})
     return result
@@ -676,6 +703,8 @@ def _tensor_accesses(
     skip: Callable[[ast.Call], bool] | None = None,
     unnamed_writes: frozenset[str] | None = None,
     held: Mapping[int, frozenset[str]] | None = None,
+    mentions: collections.Counter[str] | None = None,
+    subscripts: tuple[collections.Counter[str], set[str]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """The tensor names ``node`` reads and the ones it writes.
 
@@ -688,9 +717,11 @@ def _tensor_accesses(
     of the body, ``held``, or else of ``node``).  A write whose tensor no name tells
     (``_writes_an_unnamed_tensor``) writes ``unnamed_writes`` where the
     caller gives them (every tensor of the body), else none but the tensors
-    its address's offset names.
+    its address's offset names.  ``mentions`` and ``subscripts`` are
+    ``node``'s ``_tensor_mentions`` and ``_subscript_assignments`` where the
+    caller has them.
     """
-    read = _tensor_mentions(node)
+    read = _tensor_mentions(node) if mentions is None else collections.Counter(mentions)
     written: set[str] = set()
     if held is None:
         held = _held_pointer_tensors([node])
@@ -718,7 +749,7 @@ def _tensor_accesses(
                 and not _addressed_tensors(_address_base(address))
             ):
                 written |= unnamed_writes
-    plain, updated = _subscript_assignments(node)
+    plain, updated = _subscript_assignments(node) if subscripts is None else subscripts
     written |= set(plain) | updated
     read.subtract(plain)
     return {name for name, count in read.items() if count > 0}, written
@@ -825,8 +856,11 @@ def _packets(node: ast.AST) -> dict[int, tuple[str, str]]:
     beside the per-thread base of its lanes, the packet loads hoisted above
     the V-loop and the store flushes after it.  A packet's address indexes
     the vectorized dimension by the base, which the wrapper's body defines
-    and the V-loop's body advances by its variable; a packet reading no such
-    name, or more than one, is left out (its extent unknown).
+    and the V-loop's body advances by its variable.  The body can define the
+    index of another dimension, too, which does not depend on the loop:
+    ``indices_2 = tile_offset_2 + lane_2`` beside ``lane_base_4 =
+    tile_offset_4 + lane_4 * 8`` in the loop of ``lane_4``.  A packet that
+    reads no such base, or more than one, is left out (its extent unknown).
     """
     packets: dict[int, tuple[str, str]] = {}
     for loop in ast.walk(node):
@@ -838,13 +872,18 @@ def _packets(node: ast.AST) -> dict[int, tuple[str, str]]:
         (vloop,) = vloops
         assert isinstance(vloop, ast.For) and isinstance(vloop.target, ast.Name)
         around = [statement for statement in loop.body if statement is not vloop]
-        defined = {
-            target.id
-            for statement in around
-            if isinstance(statement, ast.Assign)
-            for target in statement.targets
-            if isinstance(target, ast.Name)
-        }
+        defined: set[str] = set()
+        moving = _names_mentioned(loop.target, {})
+        for statement in around:
+            if isinstance(statement, ast.Assign):
+                names = {
+                    target.id
+                    for target in statement.targets
+                    if isinstance(target, ast.Name)
+                }
+                defined |= names
+                if _names_mentioned(statement.value, {}) & moving:
+                    moving |= names
         for statement in around:
             for call in ast.walk(statement):
                 if not (isinstance(call, ast.Call) and _is_packet_call(call)):
@@ -853,6 +892,8 @@ def _packets(node: ast.AST) -> dict[int, tuple[str, str]]:
                 if address is None:
                     continue
                 bases = _names_mentioned(address, {}) & defined
+                if len(bases) > 1:
+                    bases &= moving
                 if len(bases) == 1:
                     packets[id(call)] = (vloop.target.id, bases.pop())
     return packets
@@ -1072,7 +1113,9 @@ def _defining_load(
     )
 
 
-def _access_regions(node: ast.AST) -> dict[str, tuple[_Region, ...]]:
+def _access_regions(
+    node: ast.AST, mentions: collections.Counter[str] | None = None
+) -> dict[str, tuple[_Region, ...]]:
     """The regions the memory-op codegen recorded on ``node``'s accesses, per tensor.
 
     ``language/memory_ops.py`` tags a load or store call with the elements the
@@ -1090,7 +1133,8 @@ def _access_regions(node: ast.AST) -> dict[str, tuple[_Region, ...]]:
             continue
         for tensor in _addressed_tensors(address):
             tagged[tensor].append(regions)
-    mentions = _tensor_mentions(node)
+    if mentions is None:
+        mentions = _tensor_mentions(node)
     return {
         tensor: tuple(regions)
         for tensor, regions in tagged.items()
@@ -1260,6 +1304,7 @@ def _exposed_reads(
     renames: Mapping[str, str],
     *,
     loop_bodies: bool = False,
+    reads: Callable[[ast.AST], Collection[str]] = _rw_reads,
 ) -> frozenset[str]:
     """Canonical names ``statements`` may read before assigning them.
 
@@ -1268,11 +1313,13 @@ def _exposed_reads(
     treated as reading everything it reads first, or with ``loop_bodies``
     what its header and its body do (a body reading a name it assigned
     before reads that iteration's value; what it assigns may never run).
+    ``reads`` gives a node's ``ReadWrites`` reads.
     """
     return exposed_reads(
         statements,
         defined=defined,
         renames=renames,
+        reads=reads,
         loops="may_skip" if loop_bodies else "opaque",
     )
 
@@ -1421,17 +1468,35 @@ def _analyze(
             fence=True,
         )
 
+    # Each walk of ``node`` below runs once: its reads and writes, its tensor
+    # mentions, its subscript assignments and its calls serve every fact
+    # that needs them.
     rw = ReadWrites.from_ast(node)
-    read, written = _tensor_accesses(node, unnamed_writes=unnamed_writes, held=held)
+
+    def node_reads(child: ast.AST) -> Collection[str]:
+        return rw.reads if child is node else _rw_reads(child)
+
+    def node_writes(child: ast.AST) -> Collection[str]:
+        return rw.writes if child is node else ReadWrites.from_ast(child).writes
+
+    mentions = _tensor_mentions(node)
+    subscripts = _subscript_assignments(node)
+    if held is None:
+        held = _held_pointer_tensors([node], node_writes)
+    read, written = _tensor_accesses(
+        node,
+        unnamed_writes=unnamed_writes,
+        held=held,
+        mentions=mentions,
+        subscripts=subscripts,
+    )
+    names = set(mentions)
     # A store through a held pointer or of unknown origin accesses the
     # tensors ``_tensor_accesses`` gives it, which it does not name.
-    tensors = canonical(_tensor_names(node) | written)
-    plain, updated = _subscript_assignments(node)
-    atomics = [
-        call
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call) and _is_atomic_call(call)
-    ]
+    tensors = canonical(names | written)
+    plain, updated = subscripts
+    calls = [call for call in ast.walk(node) if isinstance(call, ast.Call)]
+    atomics = [call for call in calls if _is_atomic_call(call)]
     atomic = (
         bool(atomics)
         and _is_movable(node, also=lambda call: _is_atomic_call(call) or reduced(call))
@@ -1451,9 +1516,8 @@ def _analyze(
     )
     unknown = [
         call
-        for call in ast.walk(node)
-        if isinstance(call, ast.Call)
-        and not (
+        for call in calls
+        if not (
             _is_plain_store(call)
             or _is_plain_load(call)
             or _is_list_append(call)
@@ -1466,7 +1530,7 @@ def _analyze(
     opaque = frozenset().union(*(_tensor_names(call) for call in unknown))
     visible = _tensor_names_outside(node, unknown)
     if pinned and not unknown:
-        opaque = set(_tensor_names(node))
+        opaque = set(names)
     return _Statement(
         index,
         node,
@@ -1482,12 +1546,12 @@ def _analyze(
         uniform_lanes=uniform_lanes,
         partly_uniform_lanes=partly_uniform_lanes,
         subscripted=canonical(set(plain) | updated),
-        exposed_reads=_exposed_reads([node], frozenset(), renames),
+        exposed_reads=_exposed_reads([node], frozenset(), renames, reads=node_reads),
         opaque=canonical(opaque),
         visible=canonical(visible),
         regions={
             renames.get(tensor, tensor): regions
-            for tensor, regions in _access_regions(node).items()
+            for tensor, regions in _access_regions(node, mentions).items()
         },
         lane_ordered=canonical(getattr(node, HELION_LANE_ORDERED_ATTR, ())),
     )
@@ -1882,30 +1946,37 @@ def _simple_statements(node: ast.AST) -> list[ast.AST]:
     return [statement for statement, _guards in _guarded_statements(node)]
 
 
-def _guarded_statements(
-    node: ast.AST, guards: frozenset[str] = frozenset()
-) -> list[tuple[ast.AST, frozenset[str]]]:
-    """The simple statements of ``node`` (``_simple_statements``), each with the conjuncts of the branches around it inside ``node``, ``guards`` included.
+def _guarded_statements(node: ast.AST) -> list[tuple[ast.AST, frozenset[str]]]:
+    """The simple statements of ``node`` (``_simple_statements``), each with the conjuncts of the branches around it inside ``node``."""
+    return [(statement, guards) for statement, guards, _ in _nested_statements(node)]
+
+
+_Compound = ast.For | ast.While | ast.If
+
+
+def _nested_statements(
+    node: ast.AST,
+    guards: frozenset[str] = frozenset(),
+    around: tuple[_Compound, ...] = (),
+) -> list[tuple[ast.AST, frozenset[str], tuple[_Compound, ...]]]:
+    """The simple statements of ``node``, each with the conjuncts of the branches around it and with the loops and branches themselves, outermost first.
 
     A branch's body runs under the conjuncts of its test (``_conjuncts``);
     its else branch and a loop's body under those around the branch or
-    loop.
+    loop.  ``guards`` and ``around`` are those around ``node``.
     """
-    if isinstance(node, (ast.For, ast.While, ast.If)):
-        inside = guards | _conjuncts(node.test) if isinstance(node, ast.If) else guards
-        return [
-            *(
-                pair
-                for child in node.body
-                for pair in _guarded_statements(child, inside)
-            ),
-            *(
-                pair
-                for child in node.orelse
-                for pair in _guarded_statements(child, guards)
-            ),
-        ]
-    return [(node, guards)]
+    if not isinstance(node, (ast.For, ast.While, ast.If)):
+        return [(node, guards, around)]
+    around = (*around, node)
+    inside = guards | _conjuncts(node.test) if isinstance(node, ast.If) else guards
+    return [
+        *(s for child in node.body for s in _nested_statements(child, inside, around)),
+        *(
+            s
+            for child in node.orelse
+            for s in _nested_statements(child, guards, around)
+        ),
+    ]
 
 
 def _dependent_names(

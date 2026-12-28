@@ -10,10 +10,13 @@ import torch
 from torch.fx import Node
 
 from ...language import _tracing_ops
+from ..ast_extension import statement_from_string
 from .autotune.config_keys import ROW_DOT_KEY
 from .fragment_vector_io import PACKET_BYTES
 from .fragment_vector_io import copy_atom
+from .fragment_vector_io import launched_packet_layout
 from .row_carry_terms import empty_if
+from .row_carry_terms import empty_loop
 
 if TYPE_CHECKING:
     import ast
@@ -23,6 +26,7 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from .fragment_context import Fragment
     from .fragment_context import FragmentContext
+    from .fragment_context import HostTensor
 
 
 def warp_carry_tile(tile: int) -> bool:
@@ -49,7 +53,7 @@ def has_carry_packet(spec: ConfigSpec, config: Mapping[str, object]) -> bool:
 class CarryPacketSource:
     """A matched 16-byte access; the address callback retains the load mask."""
 
-    base: str
+    tensor: HostTensor
     address: Callable[[tuple[str, ...]], tuple[str, str]]
 
 
@@ -92,8 +96,7 @@ class WarpCarryPacket:
         address: Callable[[tuple[str, ...]], tuple[str, str]],
         *,
         node: Node,
-        base: str,
-        aligned: bool,
+        tensor: HostTensor,
     ) -> Fragment:
         prefix = (self.row,) if len(fragment.shape) == 2 else ()
         expected = (*prefix, self.column)
@@ -108,7 +111,7 @@ class WarpCarryPacket:
                 return fragment.read(coords)
             if packet is None:
                 if c.df.config.get(ROW_DOT_KEY):
-                    self.sources[node] = CarryPacketSource(base, address)
+                    self.sources[node] = CarryPacketSource(tensor, address)
                 packet = c.df.new_var("fragment_carry_packet")
                 dtype = c.dtype(fragment.dtype)
                 with c.cg.set_statements(cast("list[ast.AST]", self.setup)):
@@ -116,7 +119,8 @@ class WarpCarryPacket:
                         f"{packet} = cute.make_rmem_tensor(({self.lanes},), {dtype})"
                     )
                     c.emit(f"{packet}.fill({c.cast('0', fragment.dtype)})")
-                    source, valid = address((*prefix, f"({self.lane} * {self.lanes})"))
+                    first = f"({self.lane} * {self.lanes})"
+                    source, valid = address((*prefix, first))
                     allowed = empty_if(valid)
                     with c.cg.set_statements(cast("list[ast.AST]", allowed.body)):
                         pointer = c.df.new_var("fragment_carry_pointer")
@@ -125,26 +129,35 @@ class WarpCarryPacket:
                             f"cute.copy({copy_atom(dtype)}, cute.make_tensor("
                             f"{pointer}.align({PACKET_BYTES}), cute.make_layout(({self.lanes},))), {packet})"
                         )
-                        if aligned:
-                            c.emit(vector)
-                        else:
-                            j = c.df.new_var("fragment_carry_scalar")
-                            element = c.cast(
-                                f"({pointer} + {j}).load()", fragment.dtype
+                        # The packet proof read the binding's strides; a host
+                        # wrapper can launch another layout. Use the launch
+                        # schema's alignment and strides, else this packet's
+                        # own address (CuTe's launcher need not specialize
+                        # an aligned pointer), else the scalar walk's
+                        # per-element addresses and masks.
+                        launched = empty_if(
+                            c.predicate(
+                                launched_packet_layout(tensor, self.lanes, PACKET_BYTES)
                             )
-                            # The offset is already a whole packet. CuTe's
-                            # launcher may specialize this argument's pointer
-                            # alignment even when Helion has no base guard.
-                            c.emit(
-                                f"if cutlass.const_expr({base}.alignment >= {PACKET_BYTES}):\n"
-                                f"    {vector}\n"
-                                f"else:\n"
-                                f"    if (cutlass.Int64({pointer}.toint()) & {PACKET_BYTES - 1}) == 0:\n"
-                                f"        {vector}\n"
-                                f"    else:\n"
-                                f"        for {j} in cutlass.range_constexpr({self.lanes}):\n"
-                                f"            {packet}[{j}] = {element}"
-                            )
+                        )
+                        launched.body = [statement_from_string(vector)]
+                        inner = tensor.value.ndim - 1
+                        aligned = empty_if(
+                            f"{tensor.name}.layout.stride[{inner}] == 1 and "
+                            f"(cutlass.Int64({pointer}.toint()) & {PACKET_BYTES - 1}) == 0"
+                        )
+                        aligned.body = [statement_from_string(vector)]
+                        j = c.df.new_var("fragment_carry_scalar")
+                        loop = empty_loop(
+                            f"for {j} in cutlass.range_constexpr({self.lanes})"
+                        )
+                        with c.cg.set_statements(cast("list[ast.AST]", loop.body)):
+                            element, mask = address((*prefix, f"{first} + {j}"))
+                            load = c.cast(f"{element}.load()", fragment.dtype)
+                            c.emit(f"if {mask}:\n    {packet}[{j}] = {load}")
+                        aligned.orelse = [loop]
+                        launched.orelse = [aligned]
+                        c.cg.add_statement(launched)
                     c.cg.add_statement(allowed)
             return f"{packet}[{self.slot}]"
 

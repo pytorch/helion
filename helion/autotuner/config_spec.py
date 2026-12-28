@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -24,8 +25,11 @@ import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 import torch.distributed as dist
 
+from .._compat import GCN5_APUS
 from .._compat import _regs_per_block
 from .._compat import amd_base_arch
+from .._compat import amd_tunable_arch
+from .._compat import amd_tunable_scope
 from .._compat import config_device_capability
 from .._compat import device_num_sm
 from .._compat import get_triton_version
@@ -1372,7 +1376,21 @@ class ConfigSpec:
         # fields, normalization phases, seeds); stateless, so one object per
         # backend serves every spec.
         self.search_surface: BackendSearchSurface = backend.config_spec_extension()
+        # Resolve an indexless ROCm target before recording any of its
+        # tuning facts. A current-device change after binding must not
+        # change the MFMA guard, XCD count or wave size used for search.
+        if (
+            torch.version.hip is not None
+            and (device is None or (device.type == "cuda" and device.index is None))
+            and torch.cuda.is_available()
+        ):
+            device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
+        self._cdna_tunables = supports_amd_cdna_tunables(device)
+        self._amd_tunable_arch = (
+            amd_tunable_arch(device) if self.backend_name == "triton" else None
+        )
+        self._legacy_gcn5 = self._amd_tunable_arch in GCN5_APUS
         # ``VALID_KEYS`` split into (supported, unsupported), keyed on the
         # backend and target it was computed for; see ``_config_key_support``.
         self._config_key_support_cache: (
@@ -1413,6 +1431,12 @@ class ConfigSpec:
         # row holds several packets per thread only where they fit
         # (``fits_row_packets``).
         self.cute_row_itemsizes: dict[int, int] = {}
+        # The full slices that threads can move in packets (``slices_in_packets``), in
+        # a kernel of one root loop that loads, computes elementwise and stores: no
+        # reduction combines the threads of a slice, and no view reads it through
+        # another dim, so any number of threads can take it, on an axis of its own or
+        # on that of another one of them (``plan_axis_partner``).
+        self.cute_packed_slices: frozenset[int] = frozenset()
         # Non-reduction tiles that execute simultaneously. Sibling loops and
         # separate roots reuse physical axes during CuTe launch planning.
         # Their paths (``cute_tile_loop_paths``), each with the reduction
@@ -1827,18 +1851,21 @@ class ConfigSpec:
         self.persistent_reduction_numel_constraints: dict[
             int, list[TensorNumelConstraint]
         ] = {}
-        self.load_eviction_policies = ListOf(
-            EnumFragment(choices=get_valid_eviction_policies(backend)),
-            length=0,
-        )
-        self.load_cache_modifiers = ListOf(
-            EnumFragment(choices=get_valid_load_cache_modifiers(self.backend_name)),
-            length=0,
-        )
-        self.store_cache_modifiers = ListOf(
-            EnumFragment(choices=get_valid_store_cache_modifiers(self.backend_name)),
-            length=0,
-        )
+        with amd_tunable_scope(self._cdna_tunables):
+            self.load_eviction_policies = ListOf(
+                EnumFragment(choices=get_valid_eviction_policies(backend)),
+                length=0,
+            )
+            self.load_cache_modifiers = ListOf(
+                EnumFragment(choices=get_valid_load_cache_modifiers(self.backend_name)),
+                length=0,
+            )
+            self.store_cache_modifiers = ListOf(
+                EnumFragment(
+                    choices=get_valid_store_cache_modifiers(self.backend_name)
+                ),
+                length=0,
+            )
         self.indexing = ListOf(
             EnumFragment(choices=self.valid_indexing_types()),
             length=0,
@@ -2206,6 +2233,9 @@ class ConfigSpec:
         self.cute_fragment_threads_search_enabled = False
         self.cute_fragment_producer_cache_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_producer_cache_search_enabled = False
+        self.cute_fragment_register_lanes_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_register_lanes_search_enabled = False
+        self.cute_fragment_register_warp_sums_search_enabled = False
         self.cute_fragment_register_load_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_scan_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_warp_scan_requirements: tuple[
@@ -2449,7 +2479,8 @@ class ConfigSpec:
         # with ``per_element``): a flattened tile decodes each of their
         # indices from the flat offset.
         self.cute_tile_index_block_ids: set[int] = set()
-        self.backend_tunable_fragments = self.backend.tunable_fragments()
+        with amd_tunable_scope(self._cdna_tunables):
+            self.backend_tunable_fragments = self.backend.tunable_fragments()
         # A backend may give a fragment to any of its own surface's keys
         # (built-in or plugin) except Helion's gated generic ones;
         # _surface_key_fragments adds those to the search.
@@ -2465,7 +2496,7 @@ class ConfigSpec:
         unsupported = sorted(
             key
             for key in self._surface_key_fragments()
-            if not self.backend.supports_config_key(key)
+            if not self.supports_config_key(key)
         )
         if unsupported:
             raise RuntimeError(
@@ -2482,6 +2513,14 @@ class ConfigSpec:
             for spec in self.reduction_loops
             if spec.persistent_reason is None
         }
+
+    def reduced_block_ids(self) -> frozenset[int]:
+        """The blocks that some reduction of the kernel reduces, as
+        ``TileStrategyDispatch.reduced_block_ids`` finds them for the code.  A
+        full slice that is only copied is in ``reduction_block_ids`` and not
+        here."""
+        fact = self.reduction_kernel_fact
+        return frozenset(r.block_id for r in fact.reductions) if fact else frozenset()
 
     @property
     def cute_tile_loop_paths(self) -> tuple[TileLoopPath, ...]:
@@ -2555,6 +2594,11 @@ class ConfigSpec:
             return
         indexing = config.get("indexing")
         if isinstance(indexing, list):
+            if len(indexing) <= max(self.store_indices, default=-1):
+                raise InvalidConfig(
+                    f"indexing={indexing!r} has no entry for some of the "
+                    "kernel's loads and stores"
+                )
             for i in self.store_indices:
                 indexing[i] = "tensor_descriptor"
 
@@ -2815,14 +2859,16 @@ class ConfigSpec:
             self.backend_name,
             self.device,
             self.target_device_capability,
+            self._cdna_tunables,
             registry_generation(),
         )
         cached = self._config_key_support_cache
         if cached is None or cached[0] != state:
             keys = valid_keys()
-            supported = frozenset(
-                key for key in keys if self._supports_config_key_uncached(key)
-            )
+            with amd_tunable_scope(self._cdna_tunables):
+                supported = frozenset(
+                    key for key in keys if self._supports_config_key_uncached(key)
+                )
             cached = (state, supported, keys - supported)
             self._config_key_support_cache = cached
         return cached[1], cached[2]
@@ -2852,9 +2898,6 @@ class ConfigSpec:
                 and self.backend.supports_config_key(key)
             )
         if key == "flatten_dot_stores":
-            # By the compile device, not the GPU ``supports_amd_cdna_tunables``
-            # read first (KNOWN_GAPS.md,
-            # amd-cdna-tunables-follow-the-first-current-gpu).
             return self.backend.supports_config_key(key) and (
                 is_amd_cdna_device(self.device)
             )
@@ -2930,7 +2973,7 @@ class ConfigSpec:
             return EnumFragment(
                 choices=(default, *(s for s in range(11) if s != default))
             )
-        if supports_amd_cdna_tunables():
+        if self._cdna_tunables:
             return IntegerFragment(1, 4, self._default_num_stages())
         if self.backend_name == "metal":
             return IntegerFragment(1, 1, 1)
@@ -3237,8 +3280,10 @@ class ConfigSpec:
                 (``BackendSearchSurface.keeps_wide_persistent_reduction``:
                 CuTe's unrolled masked row and wide vector row) normalizes as
                 without that layout: the thread budget rolls its None into
-                chunks.  ``BoundKernel.render_rolled_fallback`` renders a
-                config so when the backend refuses its persistent form.
+                chunks. On this retry CuTe also counts fixed tile threads
+                for a single rollable row that would otherwise stay
+                persistent. ``BoundKernel.render_rolled_fallback`` requests
+                this normalization after the backend refuses a render.
         """
         if isinstance(config, helion.Config):
             self.normalize(
@@ -3283,21 +3328,11 @@ class ConfigSpec:
             )
             self.warn_override_persistence_refused(refusal)
 
-    def _normalize_values(
-        self,
-        config: dict[str, object],
-        *,
-        _fix_invalid: bool,
-        _cute_register_tiles: bool,
-        _override_persistence: bool,
-        _wide_persistent_rows: bool,
+    def _use_own_names(
+        self, config: dict[str, object], *, fix_invalid: bool = False
     ) -> None:
-        """``normalize`` of a config's values, keeping the reductions the
-        override marks persistent where ``_override_persistence``, and those
-        the backend holds wide in registers where ``_wide_persistent_rows``."""
-        surface = self.search_surface
-        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
-
+        """Rename in ``config`` what it gives by another name of an option:
+        ``l2_grouping=4`` is ``l2_groupings=[4]``."""
         # ``cross_loop_schedule`` was the former public name. Accept old configs
         # only at this boundary, then keep ``cross_loop_pipeline`` as the sole
         # internal key.
@@ -3312,14 +3347,14 @@ class ConfigSpec:
                 else None
             )
             if legacy_pipeline is None:
-                if not _fix_invalid:
+                if not fix_invalid:
                     raise InvalidConfig(
                         "cross_loop_schedule must be one of "
                         "('barrier', 'static_pipeline')"
                     )
             elif "cross_loop_pipeline" not in config:
                 config["cross_loop_pipeline"] = legacy_pipeline
-            elif config["cross_loop_pipeline"] != legacy_pipeline and not _fix_invalid:
+            elif config["cross_loop_pipeline"] != legacy_pipeline and not fix_invalid:
                 raise InvalidConfig(
                     "cross_loop_schedule and cross_loop_pipeline select "
                     "conflicting execution policies"
@@ -3350,6 +3385,23 @@ class ConfigSpec:
                     config[names] = [value for _ in range(len(self.reduction_loops))]
                 else:
                     config[names] = [value]
+
+    def _normalize_values(
+        self,
+        config: dict[str, object],
+        *,
+        _fix_invalid: bool,
+        _cute_register_tiles: bool,
+        _override_persistence: bool,
+        _wide_persistent_rows: bool,
+    ) -> None:
+        """``normalize`` of a config's values, keeping the reductions the
+        override marks persistent where ``_override_persistence``, and those
+        the backend holds wide in registers where ``_wide_persistent_rows``."""
+        surface = self.search_surface
+        surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
+
+        self._use_own_names(config, fix_invalid=_fix_invalid)
 
         # A config saved before the kernel lost its cross-loop dependencies:
         # its cross_loop_pipeline goes, and cross_loop_tmem_prefetch, whose
@@ -3383,6 +3435,23 @@ class ConfigSpec:
 
         surface.normalize_family_gates(self, config, fix_invalid=_fix_invalid)
 
+        if self._amd_tunable_arch is not None and not self._cdna_tunables:
+            # A process that queried CDNA first searched the whole CDNA
+            # menu even on RDNA. Saved winners and explicit settings look
+            # alike. Drop the retired keys before backend validation.
+            for name in (
+                "matrix_instr_nonkdim",
+                "xcd_remap",
+                "load_cache_modifiers",
+                "store_cache_modifiers",
+            ):
+                if name in config:
+                    log.warning(
+                        "Ignoring legacy CDNA option %s on %s",
+                        name,
+                        self._amd_tunable_arch,
+                    )
+                    config.pop(name)
         if unsupported := self.unsupported_config_keys(config):
             # Separate backend-specific keys (e.g. AMD tunables, TileIR tunables)
             # from common keys (e.g. num_warps, num_stages, indexing).
@@ -4248,7 +4317,8 @@ class ConfigSpec:
         Very small block sizes produce enormous grids that the autotuner
         wastes time exploring.  This heuristic floors each root grid so its
         program count (the product of its dimensions' block counts) stays
-        within a budget derived from ``num_compute_units``.
+        within a budget derived from the target's CU count on visible
+        ROCm devices or from ``num_compute_units`` otherwise.
 
         The budget is shared across the dimensions of one grid by water
         filling: a dimension that cannot use its even share of the budget
@@ -4266,7 +4336,19 @@ class ConfigSpec:
         if not self.grid_block_ids:
             return
 
-        budget = num_compute_units() * GRID_PROGRAMS_PER_COMPUTE_UNIT
+        # The ROCm binding key includes the unreserved CU count for the
+        # device being compiled. Do not use a different device's floor.
+        if (
+            torch.version.hip is not None
+            and self.device is not None
+            and self.device.type == "cuda"
+            and self.device.index is not None
+            and self.device.index < torch.cuda.device_count()
+        ):
+            units = device_num_sm(self.device)
+        else:
+            units = num_compute_units()
+        budget = units * GRID_PROGRAMS_PER_COMPUTE_UNIT
         for grid in self._grid_floor_groups():
             specs: list[BlockSizeSpec] = []
             for grid_bid in grid:
@@ -4485,7 +4567,8 @@ class ConfigSpec:
         """``overrides`` (Settings.autotune_config_overrides) as they apply to
         this kernel.  The scalar ``reduction_loop`` becomes the
         ``reduction_loops`` list that normalize() spreads it to, which a
-        generated config, holding that list, takes in its place.  Entries of
+        generated config, holding that list, takes in its place, and so does
+        every other name that normalize() reads as an option's.  Entries of
         None past the kernel's reduction_loops slots go: they ask reductions
         without a loop to roll to stay persistent, which they are.  An entry
         of None that no persistent reduction of the backend can hold
@@ -4493,9 +4576,12 @@ class ConfigSpec:
         the autotuning reference config, a chunk for a row that wide, so the
         generated configs roll it too."""
         result = dict(overrides)
+        # (every config refuses overrides that give an option by both names)
+        with contextlib.suppress(InvalidConfig):
+            named = dict(overrides)
+            self._use_own_names(named)
+            result = named
         slots = len(self.reduction_loops)
-        if "reduction_loop" in result and "reduction_loops" not in result:
-            result["reduction_loops"] = [result.pop("reduction_loop")] * max(slots, 1)
         loops = result.get("reduction_loops")
         if not isinstance(loops, (list, tuple)):
             return result
@@ -4651,12 +4737,10 @@ class ConfigSpec:
     def warn_wide_persistent_rows_refused(
         self, refusal: Exception, slots: Sequence[int]
     ) -> None:
-        """Warn, once for this binding, that the backend refused a config
-        that keeps the reductions of ``slots`` persistent on fewer threads
-        than their elements, in the layout it holds in registers
-        (``BackendSearchSurface.keeps_wide_persistent_reduction``;
-        ``refusal``), and that such a config rolls them into chunks, as
-        normalization rolled them before that layout."""
+        """Warn once per binding that the refused persistent rows in ``slots``
+        rendered in chunks instead. The retry may have dropped a wide
+        register layout or counted fixed tile threads beside the row.
+        """
         if self._wide_row_refusal_warned:
             return
         self._wide_row_refusal_warned = True
@@ -4923,7 +5007,8 @@ class ConfigSpec:
             num_warps_fragment: ConfigSpecFragment = NumWarpsFragment(
                 1, TILEIR_MAX_NUM_WARPS, DEFAULT_NUM_WARPS
             )
-        elif supports_amd_cdna_tunables():
+        elif self._cdna_tunables or self._legacy_gcn5:
+            # These GFX9 APUs lack MFMA but still use 64-thread waves.
             num_warps_fragment = NumWarpsFragment(1, 16, DEFAULT_NUM_WARPS)
         else:
             num_warps_fragment = NumWarpsFragment(1, 32, DEFAULT_NUM_WARPS)
@@ -5473,6 +5558,9 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # raised this block's, ``None`` where it did not
         # (``drop_occupancy_floor``).
         self.occupancy_floor: tuple[int, int] | None = None
+        # The longest tile of any config, a provided one included (``cap``);
+        # ``None`` where only the search has a ceiling.
+        self.cap_size: int | None = None
         self.data_dependent: bool = data_dependent
         # Set by a lowering whose tile overshoots an extent of one (the
         # tcgen05 GEMM's zero-filled MMA tile over a single row): the
@@ -5521,6 +5609,8 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             return pin
         if result < self.min_size:
             result = self.min_size
+        if self.cap_size is not None:
+            result = min(result, self.cap_size)
         return result
 
     def drop_occupancy_floor(self) -> None:
@@ -5591,6 +5681,18 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
             if self.declared_max_size is None
             else min(self.declared_max_size, clamped)
         )
+
+    def cap(self, value: int) -> None:
+        """Hold the block size of every config to *value*, a power of two.
+
+        ``update_max`` bounds the search alone, and a provided config may name a
+        longer tile.  This is for a block whose loop the compiler ran in ranges of
+        *value*: a longer tile would reach into the next range, so it is lowered to
+        the range.
+        """
+        self.update_max(value)
+        value = assert_integer_power_of_two(value)
+        self.cap_size = value if self.cap_size is None else min(self.cap_size, value)
 
     def allow_overshoot(self, ceiling: int) -> None:
         """Raise the autotuner search ceiling above the dimension size.

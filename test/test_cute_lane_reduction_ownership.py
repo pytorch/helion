@@ -139,11 +139,14 @@ def test_tile_id_reduction_store_uses_scalar_tile_bounds(rows, columns, masked):
         assert "_cute_python_mod" in code or "% 2" in code
 
 
-def _execute_tile_id_program(code, x, output, *, require_unique_writes=True):
+def _execute_tile_id_program(
+    code, x, output, *, block_sizes=(4, 128), require_unique_writes=True
+):
     """Replay the actual scalar body with an exact-integer warp-sum oracle."""
     current = [0, 0]
     reads = dict.fromkeys(("scalar_loads", "scalar_stores"), 0)
     writes = []
+    writers = set()
     data = x.flatten().tolist()
     result = output.flatten().tolist()
 
@@ -153,6 +156,7 @@ def _execute_tile_id_program(code, x, output, *, require_unique_writes=True):
 
         def store(self, value):
             writes.append(self.offset)
+            writers.add((self.offset, *current))
             super().store(value)
 
     class Collectives(ast.NodeTransformer):
@@ -187,12 +191,12 @@ def _execute_tile_id_program(code, x, output, *, require_unique_writes=True):
                 thread_idx=lambda: (current[1], 0, 0),
                 lane_idx=lambda: current[1],
                 block_idx=lambda: (current[0], 0, 0),
-            )
+            ),
+            make_rmem_tensor=lambda size, dtype: [dtype(0)] * size,
         ),
         "operator": operator,
         "_cute_python_mod": operator.mod,
-        "_BLOCK_SIZE_0": 4,
-        "_BLOCK_SIZE_1": 128,
+        **{f"_BLOCK_SIZE_{index}": size for index, size in enumerate(block_sizes)},
     }
     exec(
         compile(
@@ -244,6 +248,8 @@ def _execute_tile_id_program(code, x, output, *, require_unique_writes=True):
             sent = np.float32(sum(float(value) for value in active))
     if require_unique_writes:
         assert len(writes) == len(set(writes)), "duplicate reduction writer"
+    # No two threads store one element.
+    assert len(writers) == len(set(writes))
     return torch.tensor(result).reshape(output.shape), writes
 
 
@@ -2219,16 +2225,80 @@ def _tile_id_multi_axis_store(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
+def _tile_id_multi_axis_program(shape, device="cpu"):
+    """Inputs, the sum of every tile, and a config that gives the last axis 32
+    threads. Both tiles are padded, and the store at their ids stands in the lane
+    loop of ``left`` behind both sums."""
+    x = torch.randint(-9, 10, shape, device=device).float()
+    lefts, rights = (shape[1] + 7) // 8, (shape[2] + 127) // 128
+    out = torch.full((shape[0], lefts, rights), torch.nan, device=device)
+    padded = torch.nn.functional.pad(
+        x, (0, 128 * rights - shape[2], 0, 8 * lefts - shape[1])
+    )
+    expected = padded.view(shape[0], lefts, 8, rights, 128).sum((2, 4))
+    return x, out, expected, {"block_sizes": [4, 8, 128], "num_threads": [1, 1, 32]}
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("shape", [(3, 7, 65), (5, 17, 129)])
-def test_tile_id_multi_axis_keeps_nested_reduction_rejection(shape):
-    x = torch.ones(shape)
-    out = torch.empty((shape[0], (shape[1] + 7) // 8, (shape[2] + 127) // 128))
+def test_tile_id_multi_axis_reduction_has_one_writer(shape):
+    x, out, expected, values = _tile_id_multi_axis_program(shape)
     with mock_cuda_unavailable(), _target(), forbid_native_compile():
         bound = cpu_bind(_tile_id_multi_axis_store, (x, out))
         config = bound.config_spec.default_config()
-        config.config.update(block_sizes=[4, 8, 128], num_threads=[1, 1, 32])
-        with pytest.raises(helion.exc.BackendUnsupported, match="nested reduction"):
-            bound.to_code(config)
+        config.config.update(values)
+        code = bound.to_code(config)
+    # All 32 threads hold the sum of the last axis, and so that of both. One of
+    # them stores it, in each lane of ``left``.
+    actual, _writes = _execute_tile_id_program(
+        code, x, out, block_sizes=values["block_sizes"], require_unique_writes=False
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(3, 7, 65), (5, 17, 129)])
+def test_tile_id_multi_axis_reduction_native(shape):
+    x, out, expected, values = _tile_id_multi_axis_program(shape, DEVICE)
+    bound = _tile_id_multi_axis_store.bind((x, out))
+    config = bound.config_spec.default_config()
+    config.config.update(values)
+    bound.compile_config(config)(x, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _sum_over_a_padded_tile(x: torch.Tensor, out: torch.Tensor) -> None:
+    for row, col, part in hl.tile(x.shape[:3], block_size=[32, 32, 8]):
+        out[row, col] = x[row, col, part, :].sum(-1).sum(-1)
+
+
+@pytest.mark.cpu_only
+def test_masked_store_leaves_the_inner_reduction_with_the_outer_one() -> None:
+    # ``part`` and the last axis get a lane loop each. The seven elements of the
+    # tile of eight mask the inner sum, and the columns the store, which stands
+    # behind both sums in the innermost loop. The kernel was refused: "nested
+    # reduction has no complete enclosing-lane schedule".
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(
+            _sum_over_a_padded_tile, (torch.empty(33, 24, 7, 4), torch.empty(33, 24))
+        )
+        code = bound.to_code(bound.config_spec.default_config())
+    (inner,) = (
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For) and "x.iterator" in ast.unparse(node.body)
+        if not any(isinstance(child, ast.For) for child in node.body)
+    )
+    assert ".store(" not in ast.unparse(inner)
+    assert code.count("out.iterator") == 1
+
+
+@pytest.mark.parametrize("shape", [(33, 24, 7, 4), (64, 40, 5, 16)])
+def test_sum_over_a_padded_tile_native(shape: tuple[int, ...]) -> None:
+    x = torch.randint(-9, 10, shape, device=DEVICE).float()
+    out = torch.full(shape[:2], torch.nan, device=DEVICE)
+    _sum_over_a_padded_tile(x, out)
+    torch.testing.assert_close(out, x.sum((2, 3)), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("shape", [(0, 65), (3, 0)])

@@ -728,6 +728,15 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def argreduce_returns_first_extremum(self) -> bool:
+        """Whether an ``argmax`` or ``argmin`` over a dim returns the index of
+        the first of equal extrema, as eager does, on every device the
+        backend targets.  ``torch.max`` and ``torch.min`` over a dim of more
+        than one element take their index from it (``_extremum_with_index``),
+        and a backend without it refuses them (``BackendUnsupported``)."""
+        return True
+
+    @property
     def warns_fast_math_unused(self) -> bool:
         """Whether a kernel with fast-math-sensitive operations warns when the
         ``fast_math`` setting is off (``exc.FastMathUnused``)."""
@@ -2174,6 +2183,19 @@ class Backend(abc.ABC):
         """
         return None
 
+    def rendered_source_hash(self, source: str) -> str | None:
+        """The ``generated_source_hash`` of the function that
+        ``BoundKernel.compile_config`` loads from ``source``, read off the
+        source itself, or ``None`` (the default) where the backend has no
+        such identity.
+
+        The autotuner compares the source a render worker made of a config
+        with a kernel it has measured by it, without loading the source
+        (``PopulationBasedSearch._simplified_selected_config``); where it
+        is ``None`` the autotuner renders the config itself instead.
+        """
+        return None
+
     def should_deduplicate_generated_sources(self, config_spec: ConfigSpec) -> bool:
         """Whether the autotuner may merge source-identical candidates.
 
@@ -2207,24 +2229,47 @@ class Backend(abc.ABC):
     ) -> Config:
         """A simpler config with the generated source of the selected one.
 
-        Called once after a search that drops source aliases
+        Asked after a search that drops source aliases
         (``collapses_generated_source_aliases``) has selected ``config``.
         Such a search times a kernel under the first config that produced
         it, which may carry settings the code does not depend on.
         ``same_source(candidate)`` says whether ``candidate`` may stand for
         the selection: it passes the search's config filters as it is and
         renders to the generated source of the kernel the search measured
-        (``False`` also once the autotune budget is used up, and for a
-        render that fails).  A backend resets settings of its choice that
-        can be inert and keeps each reset ``same_source`` accepts, so the
-        returned config, and a pin made from it, does not carry those
-        settings where the code does not depend on them.  It returns
-        ``config`` or a config ``same_source`` accepted: the search takes no
-        other.  It is no minimal config: a setting the backend does not try
-        stays as selected, whether the code depends on it or not (CuTe tries
-        ``load_eviction_policies`` only: each try is a render in the
-        autotuning process, and those policies are the setting a selection
-        most often carries without effect).  The default returns ``config``.
+        (``False`` for a render that fails, and once the autotune budget is
+        used up, but for a worker's answer, below).  A backend resets
+        settings of its choice that can be inert and keeps each reset
+        ``same_source`` accepts, so the returned config, and a pin made from
+        it, does not carry those settings where the code does not depend on
+        them.  It returns ``config`` or a config ``same_source`` accepted:
+        the search takes no other.  It is no minimal config: a setting the
+        backend does not try stays as selected, whether the code depends on
+        it or not (CuTe tries ``load_eviction_policies`` only: each try is a
+        render, and those policies are the setting a selection most often
+        carries without effect).  The default returns ``config``.
+
+        The procedure has to be a deterministic function of the answers it
+        gets: no state kept between calls and no side effects, so that the
+        same answers make it ask about the same configs in the same order
+        and return the same config.  The search may run it many times.
+        Where candidates render in forked workers it runs the procedure
+        again for each wave of renders, against the answers known so far
+        and, past the first question whose answer is not known yet, against
+        guesses, to choose the configs the workers render
+        (``speculative_questions.answer_in_waves``); only a run that knows
+        every answer it asks for decides what is returned.  ``same_source``
+        raises a ``BaseException`` that is no ``Exception`` to end a run
+        early: the procedure lets it through (it catches ``Exception`` at
+        most).  The answers of that last run are the ones the procedure
+        gets asking one config at a time, except that a worker's render of
+        a config stands for a render in the autotuning process, and the
+        answer of a worker whose wait ended before the budget was used up
+        stands after that as well (one whose wait ends after it is not
+        used).  So ``same_source`` can accept a
+        config once the budget is used up; the search renders a returned
+        config that a worker's answer accepted in the autotuning process
+        before it takes it, and keeps the selection where that render has
+        other code or the budget is used up by then.
         """
         return config
 
@@ -2243,6 +2288,12 @@ class Backend(abc.ABC):
         return None
 
     # -- expression printer: tensors, reductions and casts ---------------------
+
+    def cast_where_arm(
+        self, value: ast.AST, original: torch.dtype, dtype: torch.dtype
+    ) -> ast.AST:
+        """Convert an operand before the backend chooses a selection dtype."""
+        return value if original == dtype else self.cast_ast(value, dtype)
 
     def where_expr(self, mask: str, true_val: str, false_val: str) -> str:
         """Generate a backend-specific conditional select expression."""
@@ -2415,6 +2466,53 @@ class Backend(abc.ABC):
     def reduction_index_zero_expr(self, dtype: str) -> str:
         """Generate the zero-length index expression for an empty reduction."""
         raise exc.BackendUnsupported(self.name, "reduction index zero")
+
+    def reduction_loop_index_dtype(
+        self, index_dtype: torch.dtype, stop: int | None, step: int
+    ) -> torch.dtype:
+        """The dtype of the :meth:`reduction_index_expr` that a rolled
+        reduction adds to the offset of its loop from 0 in steps of
+        ``step`` under the setting ``index_dtype``, in which a rolled argmin
+        or argmax also starts its index, since every iteration assigns it
+        the positions: where ``stop``, the stop of the loop's range, is an
+        integer, the dtype that the compiled code gives the offset plus that
+        expression.  ``stop`` is ``None`` where it is symbolic.  By default
+        the dtype of a tile index (:meth:`tile_index_dtype`), which the
+        positions' arange has."""
+        return self.tile_index_dtype(index_dtype)
+
+    def reduction_loop_stop_expr(self, expr: str, stop: int | None, step: int) -> str:
+        """The stop of a rolled reduction's loop range from 0 in steps of
+        ``step`` as the device code writes it: ``expr``, whose value is
+        ``stop`` where the config makes it an integer (``None`` where it is
+        symbolic).  By default ``expr``."""
+        return expr
+
+    def reduction_loop_symbolic_stop_expr(self, expr: str, stop: str) -> str:
+        """``expr``, the :meth:`reduction_index_expr` of a rolled reduction
+        whose loop stops at the symbolic ``stop``, or the first value of the
+        index of such a rolled argmin or argmax, in its type promoted with
+        the type that the stop takes at the launch, as the loop's offset
+        plus the positions are.  By default ``expr``."""
+        return expr
+
+    def reduction_loop_bounds_from_host(self, index_dtype: torch.dtype) -> bool:
+        """Whether, under the setting ``index_dtype``, a rolled reduction over
+        a symbolic extent of the host's scalars takes as arguments that the
+        host computes (``DeviceFunction.root_grid_operand``) the extent,
+        where it is an expression of them (``8 * x.size(1)``) rather than
+        one of them, and the stop of its loop, the extent rounded up to a
+        multiple of the chunk where a mask covers a partial chunk, instead
+        of computing them in device code.  False by default."""
+        return False
+
+    def reduction_position_type(self, index_dtype: torch.dtype) -> str:
+        """The type in which a reduction strategy holds the positions of a
+        block along the reduced dim under the setting ``index_dtype``: the
+        whole dim of a persistent reduction or the chunk of a split one (a
+        rolled reduction's take :meth:`reduction_loop_index_dtype`).  By
+        default the index type."""
+        return self.index_type_str(index_dtype)
 
     def next_power_of_2_host_expr(self, expr: str) -> str:
         """Generate a host-side next-power-of-2 expression."""
@@ -2649,6 +2747,11 @@ class Backend(abc.ABC):
         For example, Triton returns 'triton.jit'.
         """
         ...
+
+    @property
+    def trace_scalar_combines(self) -> bool:
+        """Trace scalar reduction and 1-D scan operands at their eager rank."""
+        return False
 
     @property
     def helper_decorator(self) -> str:

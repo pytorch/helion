@@ -2571,6 +2571,23 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
                 out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
+    def test_short_k_pads_a_narrow_tile(self) -> None:
+        # An 8-column tile of a K-contiguous B holds one row of B per
+        # column. TMA cannot load the 32-byte rows of a 16-deep bf16 tile,
+        # so K=16 and K=24 run on a 32-deep tile.
+        for n, k in ((8, 16), (13, 24)):
+            a = torch.randn(128, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+            out = torch.full((128, n), float("nan"), device=DEVICE, dtype=a.dtype)
+            bound = plain_mm_into.bind((a, b, out))
+            config = bound.config_spec.default_config()
+            self.assertEqual(config.config["block_sizes"], [64, 8, 32])
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
+            )
+
     def test_single_column_runs_one_zero_filled_tile(self) -> None:
         # A transposed decode GEMV (N = 1): the 8-column tcgen05 tile,
         # zero-filled past the single column, as written for N = 4 above.

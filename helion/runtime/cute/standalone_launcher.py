@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import inspect
+import os as _standalone_os
 import shlex
 import struct as _standalone_struct
+import sys as _standalone_sys
+import threading as _standalone_threading
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -19,8 +22,15 @@ import cutlass
 from cutlass.base_dsl.compiler import ExtraCompilerOpts
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
+from cutlass.cutlass_dsl.cutlass import CuTeDSL as _StandaloneCuTeDSL
 import cutlass.torch as cutlass_torch
 import torch
+
+try:
+    # pyrefly: ignore [missing-import]
+    from cutlass.base_dsl.dsl_lock import dsl_lock as _STANDALONE_DSL_LOCK
+except ImportError:  # CuTe DSL 4.8.1
+    _STANDALONE_DSL_LOCK = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -234,22 +244,99 @@ _STANDALONE_CUDA_SUCCESS = _standalone_cuda_driver.CUresult.CUDA_SUCCESS
 _standalone_cu_ctx_get_current = _standalone_cuda_driver.cuCtxGetCurrent
 
 
-def _standalone_ensure_cuda_context() -> None:
+def _standalone_ensure_cuda_context() -> int:
     """Make the current device's primary CUDA context current on this thread,
     before every launch: the compiled host code of a launch that sets function
-    attributes aborts without one, and a thread can lack one at any launch."""
+    attributes aborts without one, and a thread can lack one at any launch.
+    Returns the context that is current."""
     # Helion's own launcher runs this check too, and its
     # helion.runtime.cute.launcher._ensure_cuda_context says why.
     success = _STANDALONE_CUDA_SUCCESS
     error, context = _standalone_cu_ctx_get_current()
-    if error == success and int(context) == 0:
+    # (None comes with an error.)
+    handle = int(context) if error == success else 0
+    if error == success and handle == 0:
         error, device = _standalone_cuda_driver.cuDeviceGet(torch.cuda.current_device())
         if error == success:
             error, context = _standalone_cuda_driver.cuDevicePrimaryCtxRetain(device)
         if error == success:
             (error,) = _standalone_cuda_driver.cuCtxSetCurrent(context)
+            handle = int(context)
     if error != success:
         raise RuntimeError(f"No CUDA context for a CuTe launch: {error}")
+    return handle
+
+
+class _StandaloneNames(_standalone_threading.local):
+    """Whether this thread compiles for Helion."""
+
+    neutral = False
+
+
+# ``_standalone_compile`` says why. Every exported module runs a copy of this
+# file beside Helion's own, all on the one DSL class of the process and maybe in
+# several threads. So the copies share the DSL's own mangler and the flag of the
+# threads that compile for Helion, both in the globals of the DSL's module, where
+# the first copy puts them (``setdefault`` is atomic). Each copy then installs a
+# mangler that does the same, once, and no copy ever takes another's away. (Modules
+# that another version of Helion exported share the two as well: keep what the keys
+# hold.)
+_STANDALONE_DSL_GLOBALS = vars(_standalone_sys.modules[_StandaloneCuTeDSL.__module__])
+_STANDALONE_DSL_MANGLE_NAME = _STANDALONE_DSL_GLOBALS.setdefault(
+    "_helion_dsl_mangle_name", _StandaloneCuTeDSL.mangle_name
+)
+_STANDALONE_NAMES = _STANDALONE_DSL_GLOBALS.setdefault(
+    "_helion_neutral_names", _StandaloneNames()
+)
+
+
+def _standalone_compile_lock() -> Any:  # noqa: ANN401
+    """The lock that a compile holds, one for the process.
+
+    One thread compiles at a time. The DSL works on one object for the process
+    (``CuTeDSL._get_dsl()``: the module that it builds, its kernels, the compile
+    options), so two compiles at once raise errors of MLIR or abort. CuTe DSL 4.9.0
+    has a lock against that, which its own compiles take. This is that one: a compile
+    of another library may not run while this file clears the DSL's record of the last
+    one. For 4.8.1 the first copy makes a lock, and the copies share it like the names
+    above. Both are reentrant: Helion's launcher holds the lock around this file's
+    compile."""
+    if "_helion_compile_lock" in _STANDALONE_DSL_GLOBALS:
+        return _STANDALONE_DSL_GLOBALS["_helion_compile_lock"]
+    lock = _STANDALONE_DSL_LOCK or _standalone_threading.RLock()
+    if _standalone_sys.platform != "win32":
+        # A child forked while another thread compiles would inherit it held for good,
+        # the DSL's own as well. Before another copy can find the lock and compile.
+        _standalone_os.register_at_fork(
+            # pyrefly: ignore[missing-attribute]
+            after_in_child=lock._at_fork_reinit
+        )
+    return _STANDALONE_DSL_GLOBALS.setdefault("_helion_compile_lock", lock)
+
+
+_STANDALONE_COMPILE_LOCK = _standalone_compile_lock()
+
+
+def _standalone_mangler(
+    dsl_mangler: Callable[..., str], names: _StandaloneNames
+) -> Callable[..., str]:
+    """The DSL's name of a kernel, with "cutedsl" for "cutlass" in a thread that
+    compiles for Helion."""
+
+    def mangle_name(dsl: object, *args: object, **kwargs: object) -> str:
+        name = dsl_mangler(dsl, *args, **kwargs)
+        return name.replace("cutlass", "cutedsl") if names.neutral else name
+
+    # The DSL's class keeps this function until the process ends, and a function
+    # keeps the globals of its module: those of an exported module, which hold its
+    # compiled kernels (``_STANDALONE_COMPILED``), would outlive the module. It
+    # reads none of them, so it gets a namespace of its own, an empty one.
+    return types.FunctionType(mangle_name.__code__, {}, closure=mangle_name.__closure__)
+
+
+cast("Any", _StandaloneCuTeDSL).mangle_name = _standalone_mangler(
+    _STANDALONE_DSL_MANGLE_NAME, _STANDALONE_NAMES
+)
 
 
 def _standalone_compile(
@@ -322,7 +409,50 @@ def _standalone_compile(
             division[0] if len(nvvm) == 1 else f"nvvm-options='{' '.join(nvvm)}'"
         )
     )
-    return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+    # The DSL names each kernel kernel_cutlass_<function>_..., and ptxas
+    # 13.4.59, which nvidia-cutlass-dsl 4.8.1 and 4.9.0 embed, assembles a kernel with
+    # "cutlass" in its name in a way of its own at -O3. That way can lose the
+    # index of a thread where the PTX reads %tid or %ctaid several times, as
+    # libNVVM writes it:
+    #
+    #       mov.u32 %r44, %tid.x
+    #       mul.wide.u32 %rd15, %r44, 2
+    #       add.s64 %rd1, %rd10, %rd15        // a tensor's address + 2 * %tid.x
+    #       ...
+    #       mov.u32 %r95, %tid.x              // read again, in the loop below
+    #
+    # Both reads get the register of the second, R3, and the one S2R that
+    # writes R3 stands below the first use. The kernel then reads and writes
+    # wrong elements, others in each launch, or faults:
+    #
+    #       /*0060*/ LDC R3, c[0x0][0x374]    // %nctaid.y
+    #       /*0190*/ IMAD.WIDE.U32 R30, R3, 0x2, R30
+    #       /*0200*/ S2R R3, SR_TID.X
+    #
+    # The same PTX is right under a name without "cutlass", which ptxas looks for
+    # in lower case. ptxas's --register-usage-level=3 avoids this too but is no
+    # remedy: under it place_chunks_with_layout (pretuned_kernels/dist_moe) counts
+    # wrong.
+    #
+    # So the DSL's name mangler writes "cutedsl" instead, for every kernel of
+    # the launch and only in a thread that compiles for Helion
+    # (``_standalone_mangler``). The DSL's own switch,
+    # set_name_prefix(..., remove_cutlass_symbol=True), is set on one kernel
+    # at a time and keeps a "cutlass" of the user's function name. This can go
+    # once the DSL's ptxas gives one PTX the same code under both names at -O3.
+    with _STANDALONE_COMPILE_LOCK:
+        outer = _STANDALONE_NAMES.neutral
+        _STANDALONE_NAMES.neutral = True
+        try:
+            return cute.compile[tuple(compile_options)](wrapper, *launch_args)
+        finally:
+            _STANDALONE_NAMES.neutral = outer
+            # The DSL keeps the functions of its last trace, which it does not read
+            # again, and with them the globals of their module
+            # (``_standalone_mangler``).
+            dsl = cast("Any", _StandaloneCuTeDSL)._get_dsl()
+            dsl.funcBody = None
+            dsl.preprocessor.processed_functions = set()
 
 
 def _default_cute_launcher(
@@ -391,6 +521,17 @@ def _default_cute_launcher(
         key = (kernel_name, torch.cuda.current_device())
         compiled = _STANDALONE_COMPILED.get(key)
         if compiled is None:
-            compiled = _standalone_compile(wrapper, launch_args, options)
-            _STANDALONE_COMPILED[key] = compiled
+            with _STANDALONE_COMPILE_LOCK:
+                # (another thread may have made it while this one waited)
+                compiled = _STANDALONE_COMPILED.get(key)
+                if compiled is None:
+                    # The DSL's name of the host function holds the values of this
+                    # call, and one such as 1e+16 is not valid in a symbol.
+                    wrapper.set_name_prefix(
+                        wrapper.__name__,
+                        remove_cutlass_symbol=True,
+                        keep_mangled_name=False,
+                    )
+                    compiled = _standalone_compile(wrapper, launch_args, options)
+                    _STANDALONE_COMPILED[key] = compiled
         compiled(*launch_args)

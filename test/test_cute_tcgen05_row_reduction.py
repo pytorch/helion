@@ -36,6 +36,7 @@ from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
+from helion._testing.cute_row_reduction import bmm_xy_partials
 from helion._testing.cute_row_reduction import configured
 from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
@@ -345,6 +346,60 @@ def mm_rowsum_into_its_own_partials(
         out[tile_m, tile_n] = v
         part[tile_m, tile_n.id] = torch.sum(v.to(torch.float32), 1)
     return out, part
+
+
+@pytest.mark.parametrize("n,k,tile_n", [(4096, 1024, 0), (2112, 7168, 240)])
+def test_row_partials_exclude_paired_m_subtiles(n: int, k: int, tile_n: int) -> None:
+    x = torch.empty(4096, k, dtype=torch.bfloat16)
+    wt = torch.empty(n, k, dtype=torch.bfloat16)
+    bound = mm_rowsum_into_its_own_partials._bind_isolated((x, wt.T))
+    spec = bound.config_spec
+    # The kernel registers the N block first, so block_sizes is [N, M, K].
+    seeds = spec.compiler_seed_configs
+    assert all(seed["block_sizes"][1] != 512 for seed in seeds)
+    config = next(
+        dict(seed.config)
+        for seed in seeds
+        if seed["block_sizes"] == [256, 256, 64]
+        and seed.get("tcgen05_tile_n", 0) == tile_n
+        and (tile_n != 0 or seed.get("tcgen05_persistence_model") == "clc_persistent")
+    )
+    config["block_sizes"] = [256, 512, 64]
+    spec.normalize(config, _fix_invalid=True)
+    assert config["block_sizes"] == [256, 256, 64]
+    assert config.get("tcgen05_tile_n", 0) == tile_n
+    assert "tcgen05_red_" in bound.to_code(helion.Config(**config))
+
+
+@pytest.mark.parametrize(
+    "m,k_major,expect_wide",
+    [(8192, True, True), (8192, False, True), (1024, True, False)],
+)
+def test_row_partials_deep_clc_groupings(
+    m: int, k_major: bool, expect_wide: bool
+) -> None:
+    x = torch.empty(m, 4096, dtype=torch.bfloat16)
+    w = (
+        torch.empty(32768, 4096, dtype=torch.bfloat16).T
+        if k_major
+        else torch.empty(4096, 32768, dtype=torch.bfloat16)
+    )
+    bound = mm_rowsum_into_its_own_partials._bind_isolated((x, w))
+    seeds = [
+        seed
+        for seed in bound.config_spec.compiler_seed_configs
+        if seed["block_sizes"] == [256, 256, 64]
+        and seed.get("tcgen05_persistence_model") == "clc_persistent"
+        and seed.get("tcgen05_cluster_n", 1) == 1
+        and seed.get("tcgen05_ab_stages") == 6
+    ]
+    assert any(seed["l2_groupings"] == [4] for seed in seeds)
+    wide = [seed for seed in seeds if seed["l2_groupings"] == [16]]
+    assert bool(wide) == expect_wide
+    for seed in wide:
+        code = bound.to_code(seed)
+        assert "group_size_m = 16" in code
+        assert "tcgen05_red_" in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -776,17 +831,22 @@ def test_atomic_row_reduction_sinks_ride_two_cta_persistent_epilogue() -> None:
 
     bound_rms = _rms_gemm1_atomic._bind_isolated((x, wo.T, res))
     assert not bound_rms.config_spec.tcgen05.kernel_has_atomics
-    code_rms = _code(
-        bound_rms,
-        block_sizes=[256, 256, 128],
-        pid_type="persistent_interleaved",
-        tcgen05_persistence_model="static_persistent",
-        tcgen05_cluster_m=2,
-        tcgen05_cluster_n=1,
-        tcgen05_ab_stages=3,
-    )
+    rms_config: dict[str, object] = {
+        "block_sizes": [256, 256, 128],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 3,
+    }
+    code_rms = _code(bound_rms, **rms_config)
     assert "tcgen05_tma_store_atom" in code_rms
     assert code_rms.count("cute.arch.atomic_add(") == 1
+
+    # An atomic row sum needs one group even without a dense GEMM proof.
+    sample = configured(bound_rms, {**rms_config, "tcgen05_epi_warp_groups": 2})
+    bound_rms.config_spec.normalize(sample.config, _fix_invalid=True)
+    assert sample.config["tcgen05_epi_warp_groups"] == 1
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -1318,3 +1378,28 @@ def test_row_reduction_aux_rider_repairs_direct_store_mode() -> None:
     assert s0["tcgen05_c_store_mode"] == "normal"
     code = bound.to_code(helion.Config(**s0))
     assert "tcgen05_red_" in code
+
+
+@pytest.mark.parametrize("kind", ("sum", "max", "relu"))
+def test_xy_partials_share_mask_only_when_both_stores_lower(kind: str) -> None:
+    args = (
+        torch.empty((3, 144, 80), dtype=torch.bfloat16),
+        torch.empty((3, 208, 80), dtype=torch.bfloat16).mT,
+        kind,
+    )
+    bound = bmm_xy_partials._bind_isolated(args)
+    graphs = bound.host_function.device_ir.graphs
+    with bound.env, bound.host_function:
+        node = _matmul(bound)
+        sinks = tcgen05_row_reduction_sinks(graphs, node)
+        if kind == "relu":
+            # The other use must still see the zero mask before applying ReLU.
+            assert not sinks
+            return
+        assert [s.axis for s in sinks] == [1, 0]
+        assert sinks[0].reduction.args[0] is sinks[1].reduction.args[0]
+        assert all(s.reduction_type == kind for s in sinks)
+    config = helion.Config(
+        block_sizes=[128, 128, 64], pid_type="flat", tcgen05_cluster_m=1
+    )
+    assert "tcgen05_acc_pipeline" in bound.to_code(config)

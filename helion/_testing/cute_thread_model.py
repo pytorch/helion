@@ -6,6 +6,29 @@ turn, and nothing is compiled.  ``cute.arch.sync_threads()`` is a barrier
 run in reverse launch order, and the values stored per element are
 returned: a program that is free of races between CTAs has one result in
 both orders, and a pointwise one stores every element once.
+
+A grouped reduce of the backend (``_cute_grouped_reduce_warp``,
+``_cute_grouped_reduce_shared_two_stage`` and
+``_cute_grouped_reduce_shared_tree``) is a collective as well: every
+thread of the CTA reaches it, then each receives the combine of the values
+of its group, the lanes that share ``lane // group_span`` and ``lane %
+pre``, in lane order.  So is a ``cute.arch.warp_reduction_sum`` or
+``warp_reduction_max`` (a group of ``threads_in_group`` consecutive lanes).
+That is the set the helpers combine, not their order of operations: values
+whose combines round alike in every order (integers held exactly) give the
+device's results.  The device's shuffles pair hardware lanes whatever lane
+a grouped reduce passes, so the model asserts that the lane each thread
+passes is its linear index in the CTA (``x`` fastest): generated code whose
+lane expression departed from the launch would be grouped otherwise on the
+device.  It also asserts the group sizes for which the helpers combine that
+set: the groups tile the CTA; a warp's butterfly shuffles at offsets
+``group_span // 2``, ..., 1, which pair aligned groups of ``group_span``
+lanes only when that is a power of two within a warp (``threads_in_group``
+for a warp reduction), with ``pre`` dividing it; the two-stage form takes
+whole warps per group, and both shared-memory forms the CTA's group count
+(the tree, which takes any span, its thread count as well).  A NaN, which the
+model's ``max`` and ``min`` would not propagate as the device does, and a
+combine the model does not know are refused.
 """
 
 from __future__ import annotations
@@ -13,6 +36,7 @@ from __future__ import annotations
 import ast
 import inspect
 import itertools
+import math
 import operator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -33,8 +57,102 @@ class ThreadProgramRun(NamedTuple):
     launches: list[tuple[tuple[int, ...], tuple[int, ...]]]
 
 
+# The grouped reduces of ``helion._compiler.cute.reduce_helpers``: (value,
+# reduction type, identity, lane, ...) with ``pre`` and ``group_span``.
+_GROUPED_REDUCES = frozenset(
+    {
+        "_cute_grouped_reduce_warp",
+        "_cute_grouped_reduce_shared_two_stage",
+        "_cute_grouped_reduce_shared_tree",
+    }
+)
+_COMBINES: dict[str, Callable[..., Any]] = {
+    "sum": operator.add,
+    "max": max,
+    "min": min,
+}
+
+
+# ``cute.arch`` warp reductions as ``reduction_expr`` emits them, with their
+# reduction types (``warp_reduction_max`` also passes its NaN-propagating
+# ``op``, which a combine of integers does not need).
+_WARP_REDUCTIONS = {"warp_reduction_sum": "sum", "warp_reduction_max": "max"}
+
+
+class _GroupedReduce(NamedTuple):
+    value: object
+    reduction_type: str
+    #: The lane the call passes; ``None`` for a warp reduction, which passes
+    #: none and combines hardware lanes.
+    lane: int | None
+    pre: int
+    group_span: int
+    #: The group count the shared-memory forms size their slots by, and the
+    #: thread count the tree does; ``None`` where the call passes none.
+    group_count: int | None
+    num_threads: int | None
+
+
+def _is_warp_group(lanes: int) -> bool:
+    """Whether a butterfly over ``lanes`` lanes pairs aligned groups of that
+    many: a power of two within a warp."""
+    return 0 < lanes <= 32 and lanes & (lanes - 1) == 0
+
+
+def _grouped_reduce(
+    value: object,
+    reduction_type: str,
+    identity: object,
+    lane: int,
+    *lane_parts: int,
+    pre: int,
+    group_span: int,
+    group_count: int | None = None,
+    num_threads: int | None = None,
+    _helper: str,
+    **options: object,
+) -> _GroupedReduce:
+    """A grouped reduce call's request.  The shared-memory forms pass the
+    lane in group and its residue as well, which follow from the lane."""
+    lane = int(lane)
+    parts = tuple(int(part) for part in lane_parts)
+    sizes = f"pre={pre}, group_span={group_span}"
+    assert reduction_type in _COMBINES, f"the model has no {reduction_type!r}"
+    assert group_span % pre == 0, f"{_helper} over {sizes}"
+    if _helper == "_cute_grouped_reduce_warp":
+        assert _is_warp_group(group_span), f"{_helper} over {sizes}"
+        assert parts == () and group_count is None, f"{_helper} with {parts}"
+    else:
+        assert parts == (lane % group_span, lane % group_span % pre), (
+            f"lane {lane} with parts {parts} ({sizes})"
+        )
+        assert group_count is not None, f"{_helper} without a group count"
+        group_count = int(group_count)
+        if _helper == "_cute_grouped_reduce_shared_two_stage":
+            assert group_span % 32 == 0, f"{_helper} over {sizes}"
+        else:
+            assert num_threads is not None, f"{_helper} without a thread count"
+            num_threads = int(num_threads)
+    return _GroupedReduce(
+        value, reduction_type, lane, pre, group_span, group_count, num_threads
+    )
+
+
+def _warp_reduction(
+    value: object, reduction_type: str, *, threads_in_group: int = 32
+) -> _GroupedReduce:
+    """A warp reduction's request: groups of ``threads_in_group``
+    consecutive hardware lanes."""
+    assert _is_warp_group(threads_in_group), (
+        f"warp reduction over {threads_in_group} lanes"
+    )
+    return _GroupedReduce(value, reduction_type, None, 1, threads_in_group, None, None)
+
+
 class _Barriers(ast.NodeTransformer):
-    """``cute.arch.sync_threads()`` as a statement becomes ``yield``."""
+    """``cute.arch.sync_threads()`` as a statement becomes ``yield``, and a
+    grouped reduce or a warp reduction becomes ``(yield <its request>)``: the
+    thread's result is what the driver sends back."""
 
     def visit_Expr(self, node: ast.Expr) -> ast.AST:
         call = node.value
@@ -44,7 +162,96 @@ class _Barriers(ast.NodeTransformer):
             and call.func.attr == "sync_threads"
         ):
             return ast.copy_location(ast.Expr(ast.Yield(value=None)), node)
+        return self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id in _GROUPED_REDUCES:
+            request = ast.Call(
+                func=ast.Name(id="_grouped_reduce", ctx=ast.Load()),
+                args=node.args,
+                keywords=[
+                    *node.keywords,
+                    ast.keyword(arg="_helper", value=ast.Constant(node.func.id)),
+                ],
+            )
+            return ast.copy_location(ast.Yield(value=request), node)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in _WARP_REDUCTIONS
+            and ast.unparse(node.func.value) == "cute.arch"
+        ):
+            request = ast.Call(
+                func=ast.Name(id="_warp_reduction", ctx=ast.Load()),
+                args=[node.args[0], ast.Constant(_WARP_REDUCTIONS[node.func.attr])],
+                keywords=[
+                    keyword
+                    for keyword in node.keywords
+                    if keyword.arg == "threads_in_group"
+                ],
+            )
+            return ast.copy_location(ast.Yield(value=request), node)
         return node
+
+
+def _linear_thread_index(thread: tuple[int, ...], block: tuple[int, ...]) -> int:
+    """``thread``'s index in a CTA of ``block`` threads, ``x`` fastest: the
+    hardware lane order that the device's shuffles pair."""
+    return sum(index * math.prod(block[:axis]) for axis, index in enumerate(thread))
+
+
+def _grouped_results(
+    requests: list[tuple[tuple[int, ...], _GroupedReduce | None]],
+    block: tuple[int, ...],
+) -> dict[tuple[int, ...], object]:
+    """Each thread's result of the collective the CTA's threads stopped at:
+    nothing at a barrier, its group's combine at a grouped reduce."""
+    kinds = {request is None for _thread, request in requests}
+    if kinds <= {True}:
+        return {}
+    assert kinds == {False} and len(requests) == math.prod(block), (
+        "a grouped reduce that not every thread of the CTA reaches"
+    )
+    reduces = [(thread, request) for thread, request in requests if request is not None]
+    lanes = {}
+    for thread, request in reduces:
+        lane = _linear_thread_index(thread, block)
+        assert request.lane in {None, lane}, (
+            f"thread {thread} of a {block} CTA passes lane {request.lane}; "
+            "the device combines hardware lanes"
+        )
+        lanes[thread] = lane
+    sites = {request._replace(value=None, lane=None) for _thread, request in reduces}
+    assert len(sites) == 1, f"threads at different grouped reduces: {sites}"
+    ((_, reduction_type, _, pre, group_span, group_count, num_threads),) = sites
+    threads = math.prod(block)
+    assert (
+        threads % group_span == 0
+        and group_count in {None, threads // group_span}
+        and num_threads in {None, threads}
+    ), f"a {block} CTA in groups of {group_span} ({group_count=}, {num_threads=})"
+    for _thread, request in reduces:
+        value = request.value
+        assert not (isinstance(value, float) and math.isnan(value)), (
+            "a NaN, which the device's combine propagates"
+        )
+    combine = _COMBINES[reduction_type]
+    groups: dict[tuple[int, int], list[tuple[int, object]]] = {}
+    for thread, request in reduces:
+        lane = lanes[thread]
+        key = (lane // group_span, lane % group_span % pre)
+        groups.setdefault(key, []).append((lane, request.value))
+    totals = {}
+    for key, members in groups.items():
+        values = [value for _lane, value in sorted(members, key=operator.itemgetter(0))]
+        total = values[0]
+        for value in values[1:]:
+            total = combine(total, value)
+        totals[key] = total
+    return {
+        thread: totals[(lane // group_span, lane % group_span % pre)]
+        for thread, lane in lanes.items()
+    }
 
 
 def execute_thread_program(
@@ -111,15 +318,19 @@ def execute_thread_program(
                     function(*args)
                 continue
             running = [(thread, function(*args)) for thread in threads]
+            results: dict[tuple[int, ...], object] = {}
             while running:
                 waiting = []
+                requests = []
                 for thread, generator in running:
                     current["thread"] = thread
                     try:
-                        next(generator)
+                        request = generator.send(results.get(thread))
                     except StopIteration:
                         continue
                     waiting.append((thread, generator))
+                    requests.append((thread, request))
+                results = _grouped_results(requests, block)
                 running = waiting
 
     body: list[ast.stmt] = []
@@ -141,6 +352,8 @@ def execute_thread_program(
             )
         ),
         "_default_cute_launcher": launcher,
+        "_grouped_reduce": _grouped_reduce,
+        "_warp_reduction": _warp_reduction,
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
     }
     exec(

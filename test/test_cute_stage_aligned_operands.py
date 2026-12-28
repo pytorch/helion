@@ -349,7 +349,7 @@ def test_aligned_gemm_is_left_alone() -> None:
     assert not bound.host_function.backend_rewrote_ast
 
 
-def test_written_operand_and_non_matmul_reads_are_not_staged() -> None:
+def test_written_operand_is_not_staged() -> None:
     a = torch.empty((1025, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
     out = torch.empty((1025, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
     bound = _bind(_inplace_gemm, a, a, out)
@@ -358,8 +358,16 @@ def test_written_operand_and_non_matmul_reads_are_not_staged() -> None:
         "a = torch.constant_pad_nd(a, [0, 63])[:, :1025]",
         "b = torch.constant_pad_nd(b, [0, 63])[:, :1025]",
     ]
+
+
+def test_unaligned_pointwise_inputs_skip_staging_use_analysis() -> None:
     bias = torch.empty((1025, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
-    bound = _bind(_bias_rows, bias, bias)
+    assert _needs_staging(bias) is not None
+    with patch(
+        "helion._compiler.cute.stage_aligned_operands._uses_are_benign"
+    ) as check:
+        bound = _bind(_bias_rows, bias, bias)
+    check.assert_not_called()
     assert _staging_statements(bound) == []
 
 
@@ -1519,7 +1527,10 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
             self.assertIn("tma_tensor_a", code)
             self.assertIn("tma_tensor_b", code)
         bound.set_config(config)
-        torch.testing.assert_close(bound(a, b), a @ b, rtol=1e-2, atol=1e-1)
+        # The reference sums in fp32. PyTorch's own bf16 product does not have
+        # to: cuBLAS 13.11 rounds partial sums of ``test_transposed_odd_operand``.
+        expected = (a.float() @ b.float()).to(torch.bfloat16)
+        torch.testing.assert_close(bound(a, b), expected, rtol=1e-2, atol=1e-1)
 
     def test_odd_rows_both_operands(self) -> None:
         a = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)

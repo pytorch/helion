@@ -108,6 +108,7 @@ _BASE_VALID_KEYS = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -162,8 +163,10 @@ _BASE_VALID_KEYS = """
     cute_register_subblocks_warps cute_register_tile_cooperative_fold
     cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
@@ -335,6 +338,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -389,8 +393,10 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_register_subblocks_warps cute_register_tile_cooperative_fold
     cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
@@ -512,6 +518,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -540,8 +547,10 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_register_row cute_register_row_tensor_copy
     cute_register_tile_cooperative_fold cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit
@@ -641,6 +650,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_fragment_published_scalars cute_fragment_pure_producer_regions
     cute_fragment_reduction cute_fragment_register_loads cute_fragment_row_carry
     cute_fragment_register_producers cute_fragment_register_snapshots
+    cute_fragment_register_lanes cute_fragment_register_warp_sums
     cute_fragment_scan cute_fragment_scan_exports cute_fragment_skip_zero_atomics
     cute_fragment_slab_loads cute_fragment_split_k cute_fragment_threads
     cute_fragment_topk_network cute_fragment_unrolled_loops cute_fragment_vector_io
@@ -695,8 +705,10 @@ _BASE_CUTE_ACCEPTED = """
     cute_register_subblocks_warps cute_register_tile_cooperative_fold
     cute_register_tile_store_first
     cute_register_tile_warp_fold cute_replicated_reduction cute_rng_packet
+    cute_row_lookahead_stages
     cute_scalar_epilogue cute_scalar_epilogue_keep_inputs
     cute_scalar_epilogue_owner_fold cute_scalar_load_hints
+    cute_scalar_store_policy
     cute_scaled_accumulator_stages cute_scaled_cluster_m cute_scaled_compact_m
     cute_scaled_epilogue_mode cute_scaled_epilogue_n cute_scaled_epilogue_teams
     cute_scaled_fused_scales cute_scaled_gated_lane_pairs cute_scaled_idle_exit

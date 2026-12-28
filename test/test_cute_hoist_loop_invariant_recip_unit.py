@@ -110,6 +110,38 @@ def test_named_scaled_differences_have_linear_work(
     assert work[1] < 3 * work[0]
 
 
+def test_snapshots_of_a_loop_body_have_linear_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Each snapshot the loop body drops is first looked for after the loop
+    # (``_read_after_its_body``); the statements there are walked once for
+    # all of them, and one visit of each statement replaces every snapshot.
+    original_walk = ast.walk
+    visited = 0
+
+    def counted_walk(node: ast.AST) -> Iterator[ast.AST]:
+        nonlocal visited
+        for child in original_walk(node):
+            visited += 1
+            yield child
+
+    monkeypatch.setattr(ast, "walk", counted_walk)
+    work = []
+    for count in (64, 128):
+        loop = "".join(
+            f"    a{i}_copy = a{i}\n    acc = acc + a{i}_copy\n" for i in range(count)
+        )
+        after = "".join(f"b{i} = a{i} + acc\n" for i in range(count))
+        body = ast.parse(f"for step in steps:\n{loop}{after}").body
+        visited = 0
+        code = _text(hoist_loop_invariant_recips(body, fast_math=False))
+        assert "_copy" not in code
+        assert code.count("acc = acc + a") == count
+        work.append(visited)
+    assert work[0] > 0
+    assert work[1] < 3 * work[0]
+
+
 def test_a_difference_spliced_into_two_statements_is_left_alone() -> None:
     # One expression object at two positions has no one position to check
     # from: the binding of ``a`` sits between its first statement and the
@@ -203,12 +235,37 @@ def test_reads_must_follow_assignment_in_its_own_body(
             "for j in rows:\n    if c:\n        x_copy = x\n    else:\n        consume(x_copy)",
             True,
         ),
+        # So does it inside a branch of that loop's body: the other branch,
+        # the test and the statements before the branch all run again.
+        (
+            (
+                "for j in rows:\n    if c:\n        if d:\n            x_copy = x\n"
+                "            consume(x_copy)\n        else:\n            consume(x_copy)"
+            ),
+            True,
+        ),
+        ("for j in rows:\n    if c:\n        if x_copy:\n            x_copy = x", True),
+        (
+            (
+                "for j in rows:\n    if c:\n        consume(x_copy)\n        if d:\n"
+                "            x_copy = x"
+            ),
+            True,
+        ),
+        # Dropped from an else block, which may be left empty.
+        ("if c:\n    consume(x)\nelse:\n    x_copy = x", False),
+        # The dead assignment the dropped snapshot read goes as well
+        # (``_dce_pure_assigns``), and with it the rest of the loop's body.
+        ("for i in steps:\n    v_0 = x\n    v_0_copy = v_0", False),
     ],
 )
 def test_a_snapshot_read_outside_its_loop_stays(source: str, kept: bool) -> None:
     body = hoist_loop_invariant_recips(ast.parse(source).body, fast_math=False)
-    code = ast.unparse(ast.Module(body=body, type_ignores=[]))
+    module = ast.Module(body=body, type_ignores=[])
+    code = ast.unparse(module)
     assert ("x_copy = x\n" in code + "\n") == kept
+    # A body the dropped statements emptied holds a ``pass``.
+    compile(module, "<snapshots>", "exec")
 
 
 def _unbound_names(code: str) -> set[str]:

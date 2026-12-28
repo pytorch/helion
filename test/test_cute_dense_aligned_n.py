@@ -2755,6 +2755,74 @@ def test_batched_tma_cache_hints_follow_the_load_slots() -> None:
                 )
 
 
+def test_batched_tma_hints_skip_the_residual() -> None:
+    @helion.kernel(backend="cute", static_shapes=True)
+    def bmm_add(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        c: torch.Tensor,
+        early: hl.constexpr,
+        fixed: hl.constexpr,
+    ) -> torch.Tensor:
+        out = torch.empty_like(c)
+        for z, i, j in hl.tile(c.shape):
+            if early:
+                residual = c[z, i, j]
+            acc = hl.zeros([z, i, j], dtype=torch.float32)
+            for k in hl.tile(a.size(2)):
+                if fixed:
+                    x = hl.load(a, [z, i, k], eviction_policy="evict_first")
+                else:
+                    x = a[z, i, k]
+                acc = torch.baddbmm(acc, x, b[z, k, j])
+            if not early:
+                residual = c[z, i, j]
+            out[z, i, j] = acc + residual.float()
+        return out
+
+    args = tuple(torch.empty(4, 512, 512, dtype=torch.bfloat16) for _ in range(3))
+    key = "load_eviction_policies"
+    fingerprints = []
+    for early in (False, True):
+        bound = bmm_add._bind_isolated((*args, early, False))
+        spec = bound.config_spec
+        with bound.env:
+            fingerprints.append(spec.structural_fingerprint())
+            search = ConfigGeneration(spec)
+            seed = next(
+                cfg
+                for _, cfg in search.seed_flat_config_pairs()
+                if cfg.get("tcgen05_aux_load_mode") == "epi_tma"
+            )
+            expected = ["streaming", "streaming"]
+            expected.insert(0 if early else 2, "")
+            for policies in (["", "", ""], expected, ["streaming"] * 3):
+                validate_sparse_config_shape({key: policies}, config_spec=spec)
+                request = helion.Config.from_dict(seed.config | {key: policies})
+                chosen = search.unflatten(search.flatten(request))
+                assert spec.search_proposal(request, {})[0] == chosen
+                assert chosen.get(key) == (expected if any(policies) else None)
+        code = bound.to_code(chosen)
+        for operand in ("a", "b"):
+            assert any(
+                f"cute.copy(tma_atom_{operand}," in line
+                and "cache_policy=_cute_tma_l2_evict_first()" in line
+                for line in code.splitlines()
+            )
+        aux = [
+            line
+            for line in code.splitlines()
+            if "cute.copy(tcgen05_aux_tma_atom" in line
+        ]
+        assert aux and all("cache_policy=" not in line for line in aux)
+    assert fingerprints[0] == fingerprints[1]  # autotune_multi accepts either order.
+
+    # A fixed matrix input leaves two slots, but one belongs to the residual.
+    fixed = bmm_add._bind_isolated((*args, True, True))
+    with fixed.env:
+        assert key not in {d.name for d in fixed.config_spec.iter_search_dimensions()}
+
+
 def test_a_compute_bound_batch_keeps_its_default() -> None:
     # The batched model's lead takes the autotune-off default only for an
     # HBM-bound tile of whole 16-row groups of B per CTA: bf16 3 x

@@ -14,12 +14,17 @@ import torch
 
 import helion
 from helion import _compat
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.config_fragment import BooleanFragment
+from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.config_spec import BlockSizeSpec
+from helion.autotuner.config_spec import ConfigSpec
 import helion.language as hl
+from helion.runtime.settings import default_dot_precision
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -43,9 +48,7 @@ def _amd_cdna(enabled: bool = True) -> Generator[None, None, None]:
         # flatten_dot_stores follows the compile device (here the CPU).
         patch("helion._compat._is_hip", return_value=enabled),
         patch("helion.autotuner.config_spec.is_amd_cdna_device", return_value=enabled),
-        # Both probes are cached: patched, neither runs under is_hip with
-        # CUDA mocked away (and keeps "no CDNA device" for the later tests of
-        # the process).
+        # Avoid caching simulated device properties for later tests.
         patch("helion._compat._amd_base_arch", return_value=None),
         patch("helion._compat._is_amd_cdna", return_value=enabled),
     ):
@@ -417,8 +420,7 @@ def test_kernel_without_dot_stores_ignores_the_option() -> None:
 
 
 def test_option_follows_the_compile_device() -> None:
-    # The gate of the other AMD tunables keeps its answer for the GPU that
-    # was current when it was first read; this key asks the kernel's device.
+    # The dot store gate independently checks the kernel's target.
     with (
         _amd_cdna(),
         patch("helion._compat.supports_amd_cdna_tunables", return_value=False),
@@ -454,23 +456,215 @@ def test_is_amd_cdna_device_reads_that_device() -> None:
         _compat._amd_base_arch_for_index.cache_clear()
 
 
-def test_saved_amd_tunables_keep_loading_on_a_gcn5_apu() -> None:
-    # The gate of the older AMD tunables still counts the GCN 5 APUs as CDNA
-    # (KNOWN_GAPS.md, amd-cdna-gate-counts-gcn5-apus), so the configs saved
-    # there, which carry matrix_instr_nonkdim, keep loading.
-    props = SimpleNamespace(gcnArchName="gfx90c:xnack-")
-    # Every probe between the gate and the patched properties is cached for
-    # the process: cleared, so that they read the modelled APU rather than
-    # the device of an earlier read (an earlier test that patches is_hip on
-    # a CUDA runner leaves its GPU's name in _amd_base_arch_for_index), and
-    # afterwards, so that the model stays out of the later tests.
-    caches = (
-        _compat._amd_base_arch,
-        _compat._amd_base_arch_for_index,
-        _compat._is_amd_cdna,
-    )
-    for cache in caches:
-        cache.cache_clear()
+@pytest.mark.parametrize("start", [0, 1])
+def test_cdna_tunables_follow_the_spec_device(start: int) -> None:
+    arches = ("gfx1100", "gfx942:sramecc+:xnack-")
+    backend = TritonBackend()
+
+    def props(index):
+        if isinstance(index, torch.device):
+            index = index.index
+        return SimpleNamespace(gcnArchName=arches[index], multi_processor_count=304)
+
+    def spec(index: int | None) -> ConfigSpec:
+        return ConfigSpec(
+            backend=backend,
+            device=torch.device("cuda", index),
+            target_device_capability=None,
+            num_sm=304,
+        )
+
+    _compat._amd_base_arch_for_index.cache_clear()
+    try:
+        with (
+            cpu_render_target(),
+            patch("helion._compat._is_hip", return_value=True),
+            patch("torch.cuda.current_device", return_value=start) as current,
+            patch("torch.cuda.get_device_properties", side_effect=props),
+        ):
+            assert _compat.supports_amd_cdna_tunables() is bool(start)
+            # Even where the CUDA-style capability doesn't distinguish
+            # the two architectures, a kernel needs separate bindings.
+            with (
+                patch(
+                    "helion.runtime.kernel.target_device_capability",
+                    return_value=(9, 0),
+                ),
+                patch.object(torch.version, "hip", "7.0"),
+            ):
+                with patch(
+                    "helion._argument_device._current_device_index", return_value=0
+                ):
+                    first = _matmul._base_specialization_key(
+                        (torch.device("cuda"), torch.empty(1))
+                    )
+                with patch(
+                    "helion._argument_device._current_device_index", return_value=1
+                ):
+                    second = _matmul._base_specialization_key(
+                        (torch.device("cuda"), torch.empty(1))
+                    )
+                assert first != second
+            mixed = (spec(0), spec(1))
+            implicit = spec(None)
+            current.return_value = 1 - start
+            assert _compat.supports_amd_cdna_tunables() is not bool(start)
+            assert backend.supports_config_key("matrix_instr_nonkdim") is not bool(
+                start
+            )
+            for target, cdna in (
+                (mixed[0], False),
+                (mixed[1], True),
+                (implicit, bool(start)),
+            ):
+                assert target.supports_config_key("matrix_instr_nonkdim") is cdna
+                assert target.supports_config_key("xcd_remap") is cdna
+                fields = target._flat_fields()
+                assert ("matrix_instr_nonkdim" in fields) is cdna
+                assert fields["num_warps"].high == (16 if cdna else 32)
+                assert fields["num_stages"].high == (4 if cdna else 8)
+                assert (".cg" in target.load_cache_modifiers.inner.choices) is cdna
+                assert (".wt" in target.store_cache_modifiers.inner.choices) is cdna
+                assert (
+                    "first" in target.load_eviction_policies.inner.choices
+                ) is not cdna
+            assert (
+                mixed[1]
+                .normalized_config({"matrix_instr_nonkdim": 16})
+                .config["matrix_instr_nonkdim"]
+                == 16
+            )
+            # A process that probed CDNA first searched these on RDNA.
+            for n in (0, 16, 32):
+                saved = {
+                    "matrix_instr_nonkdim": n,
+                    "xcd_remap": n != 0,
+                    "load_cache_modifiers": [".cg", ""],
+                    "store_cache_modifiers": [".cs", ".wt"],
+                }
+                old = mixed[0].normalized_config(saved)
+                assert not set(saved).intersection(old.config)
+    finally:
+        _compat._amd_base_arch_for_index.cache_clear()
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_same_arch_partitions_and_indexless_spec(implicit: bool) -> None:
+    def props(device):
+        i = device.index if isinstance(device, torch.device) else device
+        return SimpleNamespace(
+            gcnArchName=("gfx942", "gfx942", "gfx1100")[i],
+            multi_processor_count=(38, 304, 96)[i],
+            warp_size=(64, 64, 32)[i],
+        )
+
+    _compat._amd_base_arch_for_index.cache_clear()
+    try:
+        with (
+            cpu_render_target(),
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=1) as current,
+            patch.object(torch.cuda, "get_device_properties", side_effect=props),
+            patch.object(_compat, "_is_hip", return_value=True),
+            patch(
+                "helion.runtime.kernel.target_device_capability", return_value=(9, 4)
+            ),
+        ):
+            target = torch.device("cuda")
+            with patch("helion._argument_device._current_device_index", return_value=0):
+                first = _matmul._base_specialization_key((target, torch.empty(1)))
+            with patch("helion._argument_device._current_device_index", return_value=1):
+                assert (
+                    _matmul._base_specialization_key((target, torch.empty(1))) != first
+                )
+            spec = ConfigSpec(
+                backend=TritonBackend(),
+                device=None if implicit else target,
+                target_device_capability=None,
+                num_sm=304,
+            )
+            current.return_value = 2
+            assert spec.device == torch.device("cuda", 1)
+            assert spec.supports_config_key("flatten_dot_stores")
+            assert spec.supports_config_key("matrix_instr_nonkdim")
+            assert spec.num_xcd == 8
+            grid = BlockSizeSpec(block_id=0, size_hint=262145)
+            spec.grid_block_ids.append(0)
+            spec.block_sizes.append(grid)
+            # Use the modeled devices instead of cpu_render_target's fixed SM count.
+            with (
+                patch.object(torch.cuda, "device_count", return_value=3),
+                patch(
+                    "helion.autotuner.config_spec.device_num_sm", _compat.device_num_sm
+                ),
+            ):
+                spec.raise_grid_block_minimums()
+            # The 304-CU target gives floor 8, versus 32 on 96 CUs.
+            assert grid.autotuner_min == 8
+            # At four 64-lane waves this fits exactly. A current-device
+            # probe on the RDNA board would shrink it to 128 elements.
+            generation = object.__new__(ConfigGeneration)
+            generation.config_spec = spec
+            generation.num_warps_index = 1
+            generation.block_size_indices = [0]
+            flat = [256, 4]
+            with patch.object(_compat.DeviceProperties, "create", side_effect=props):
+                generation._shrink_for_num_warps(flat, 1)
+            assert flat == [256, 4]
+    finally:
+        _compat._amd_base_arch_for_index.cache_clear()
+
+
+def test_missing_ordinal_uses_available_wave_size() -> None:
+    missing = torch.device("cuda", 1)
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(
+            _compat.DeviceProperties,
+            "create",
+            side_effect=[
+                AssertionError("Invalid device id"),
+                SimpleNamespace(warp_size=64),
+            ],
+        ) as create,
+    ):
+        assert _compat.warps_to_threads(4, missing) == 256
+        assert create.call_args.args == (torch.device("cuda", 0),)
+        create.side_effect = AssertionError("unrelated error")
+        with pytest.raises(AssertionError, match="unrelated error"):
+            _compat.warps_to_threads(4, missing)
+
+
+def test_tunable_queries_do_not_change_the_dot_precision_default() -> None:
+    _compat._amd_base_arch.cache_clear()
+    try:
+        with (
+            patch("helion._compat._is_hip", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0) as current,
+            patch.object(
+                _compat,
+                "_amd_base_arch_for_index",
+                side_effect=lambda i: ("gfx950", "gfx942")[i],
+            ),
+        ):
+            assert default_dot_precision("triton") == "ieee"
+            current.return_value = 1
+            assert _compat.amd_tunable_arch(None) == "gfx942"
+            assert default_dot_precision("triton") == "ieee"
+            assert default_dot_precision("triton", torch.device("cuda", 1)) == "tf32"
+    finally:
+        _compat._amd_base_arch.cache_clear()
+
+
+@pytest.mark.parametrize("arch", ["gfx90c:xnack-", "gfx909"])
+def test_saved_amd_tunables_keep_loading_on_a_gcn5_apu(arch: str) -> None:
+    # Old saved configs included matrix_instr_nonkdim by default even
+    # though these GPUs have no MFMA instructions.
+    props = SimpleNamespace(gcnArchName=arch)
+    _compat._amd_base_arch_for_index.cache_clear()
     try:
         with (
             cpu_render_target(),
@@ -479,12 +673,25 @@ def test_saved_amd_tunables_keep_loading_on_a_gcn5_apu() -> None:
             patch("torch.cuda.get_device_properties", return_value=props),
         ):
             spec = cpu_bind(_matmul, _matmul_args(), is_hip=True).config_spec
-            config = helion.Config(**_CONFIG, matrix_instr_nonkdim=0)
-            assert spec.normalized_config(config).config["matrix_instr_nonkdim"] == 0
+            assert not _compat.supports_amd_cdna_tunables()
+            assert not spec.supports_config_key("matrix_instr_nonkdim")
+            assert "matrix_instr_nonkdim" not in spec._flat_fields()
+            assert spec._flat_fields()["num_warps"].high == 16
+            assert spec.load_cache_modifiers.length == 0
+            assert spec.store_cache_modifiers.length == 0
+            saved = {
+                "matrix_instr_nonkdim": 16,
+                "xcd_remap": True,
+                "load_cache_modifiers": [".cg", ""],
+                "store_cache_modifiers": [".wt"],
+            }
+            config = helion.Config(**_CONFIG, **saved)
+            normalized = spec.normalized_config(config)
+            assert not set(saved).intersection(normalized.config)
+            assert config.config["matrix_instr_nonkdim"] == 16
             assert not _compat.is_amd_cdna_device(torch.device("cuda", 0))
     finally:
-        for cache in caches:
-            cache.cache_clear()
+        _compat._amd_base_arch_for_index.cache_clear()
 
 
 def test_option_is_amd_cdna_only() -> None:

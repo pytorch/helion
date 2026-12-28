@@ -143,8 +143,8 @@ class Tcgen05RowReductionSink:
     anchor: Node
     # The accumulator tile's (rows, columns) block sizes.
     tile_shape: tuple[torch.SymInt, torch.SymInt]
-    # The nodes only the store lowering emits: the reduction, the
-    # ``_mask_to`` of its input and the store's cast of its result.
+    # The store lowering emits these nodes. Two sinks may share a mask
+    # but each owns its reduction and the store's cast of its result.
     owned: frozenset[Node]
     # Reduced axis of the 2-D tile: 1 = row reduction (over columns, stored at
     # ``[[leading,] tile_m, tile_n.id]``), 0 = column reduction (over rows,
@@ -807,9 +807,11 @@ def analyze_tcgen05_row_reduction_store(
     *,
     target_fx_nodes: set[Node],
     inner_outputs_by_graph_id: dict[int, tuple[Node | None, ...]],
+    check_mask_users_later: bool = False,
 ) -> Tcgen05RowReductionSink | None:
     """The sink ``store`` is, or ``None`` when it is no sink of a matmul in
-    ``target_fx_nodes``."""
+    ``target_fx_nodes``. With ``check_mask_users_later``, the caller must
+    check that every reader of a shared mask is an accepted sink."""
     if store.op != "call_function":
         return None
     is_atomic = store.target is atomic_ops.atomic_add
@@ -874,7 +876,14 @@ def analyze_tcgen05_row_reduction_store(
         return None
     if source.target is _tracing_ops._mask_to:
         # ``_mask_to(x, other)``: the padded elements read the identity.
-        if len(source.users) != 1 or source.args[1] != identity:
+        if source.args[1] != identity:
+            return None
+        # sum(x, 0) and sum(x, 1) can share a zero mask, as can two
+        # maxima with a -inf mask. Accept only a direct reduction input,
+        # not the inner mask of a nested reduction over both axes.
+        if len(source.users) != 1 and not (
+            check_mask_users_later and source is reduction.args[0]
+        ):
             return None
         owned.add(source)
         source = source.args[0]
@@ -1188,6 +1197,7 @@ def tcgen05_row_reduction_sinks(
             node,
             target_fx_nodes={matmul_fx_node},
             inner_outputs_by_graph_id=inner_outputs,
+            check_mask_users_later=True,
         )
         if sink is not None:
             analyzed.append(sink)
@@ -1211,7 +1221,19 @@ def tcgen05_row_reduction_sinks(
         )
         if _reorderable(graphs, sink, allowed_writes=allowed):
             sinks.append(sink)
-    return tuple(sinks)
+    # Reject the entire group if a mask also feeds an unsupported reduction,
+    # a non-reduction user or a store that cannot move into the epilogue.
+    # Each shared mask admitted above is the direct input of its reduction.
+    readers = {s.reduction for s in sinks}
+    return tuple(
+        sink
+        for sink in sinks
+        if all(
+            node.users.keys() <= readers
+            for node in sink.owned
+            if node.target is _tracing_ops._mask_to and len(node.users) > 1
+        )
+    )
 
 
 def tcgen05_row_reduction_atomic_nodes(

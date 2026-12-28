@@ -525,11 +525,11 @@ def _tcgen05_runtime_n_ptx_compatible() -> bool:
 
 
 # Runtime UMMA-N raw PTX (grouped worklist codegen and its seeds) is enabled only
-# for the exact CuTe DSL release it was validated on; other releases fall back to
+# for the CuTe DSL releases it was validated on; other releases fall back to
 # static-width MMA.
 skipUnlessTcgen05RuntimeNPtx = skipIfFn(
     lambda: not _tcgen05_runtime_n_ptx_compatible(),
-    "runtime UMMA-N PTX is enabled only for the validated nvidia-cutlass-dsl release",
+    "runtime UMMA-N PTX is enabled only for validated nvidia-cutlass-dsl releases",
 )
 
 
@@ -731,9 +731,13 @@ def patch_target_facts(
     * ``smem_capacity_bytes`` / ``smem_budget_bytes`` ->
       ``helion._compiler.cute.target_facts.per_cta_smem_capacity_bytes`` /
       ``per_cta_smem_budget_bytes`` (``per_cta_ab_smem_budget_bytes`` derives
-      from the patched capacity)
+      from the patched capacity, and so does the reduction budget below of a
+      kernel on no CUDA device, unless it is given or the capacity is 0,
+      under which that budget is as without a model)
     * ``reduction_smem_budget_bytes`` ->
-      ``helion._compiler.cute.thread_budget.shared_memory_budget_bytes``
+      ``helion._compiler.cute.thread_budget.shared_memory_budget_bytes``, for
+      a reduction budget other than the capacity, and for a modelled one of a
+      kernel on a CUDA device (which otherwise keeps that device's)
     * ``hardware`` -> ``helion._hardware.get_hardware_info`` (a ``HardwareInfo``
       is returned as is, a callable replaces the probe); ``facts`` with a
       ``hardware_name`` contributes ``facts.hardware_info()``. A concrete CUDA/ROCm

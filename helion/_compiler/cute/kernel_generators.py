@@ -8,9 +8,9 @@ not honor the call declines as its family always did (``InvalidConfig``,
 generators and the ordinary pass continue with that config).  First match wins,
 so the order is part of the semantics.
 
-``REGENERATION`` is the ``RetryPolicy`` for the two CuTe decisions made before
-the tile body exists and revisited once it does, each by generating the kernel
-again (see ``CuteRegeneration``).
+``REGENERATION`` is the ``RetryPolicy`` for the CuTe decisions made before the
+tile body exists and revisited once it does, each by generating the kernel again
+(see ``CuteRegeneration``).
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from ..emitter_protocols import TransformPolicy
 from . import target_facts
 from .autotune.config_keys import COMPACT_ROWS_KEY
 from .execution_plans import VloopSinkLayoutRefused
+from .fragment_dot import WholeTileProductsTooLarge
 from .fragment_mma_dot import FragmentMmaNotApplied
 from .fragment_mma_dot import fragment_mma_off_config
 from .register_tile_admission import RegisterTileUnsupported
@@ -477,11 +478,19 @@ class CuteRegeneration(RetryPolicy):
       and the knob still on, as before the layout existed.  A caller's graphs
       carry the plan, so a caller that supplied them rebuilds them with the
       layout disabled itself (the signal propagates).
+    - A computed fragment contracts the whole tiles of a loop on the tensor
+      cores, which read padded copies of operands that the scalar loop reads in
+      place; when the copies push a root past the shared memory of a CTA
+      (``WholeTileProductsTooLarge``), the kernel is generated again with these
+      products of that root in the scalar loop
+      (``CuteEnvState.scalar_whole_tile_roots``).  The names of the abandoned
+      pass must not survive it: ties in the reuse and the placement of shared
+      buffers go by name.  The config and a caller's graphs stay as they are.
 
     The retries compose: the register tile is admitted afresh on the knob-off
     pass, and the sink pass runs on the rolled body of a rejected register
     tile.  Each fires at most once per ``generate_ast`` call (its repair
-    switches off what raised it).
+    switches off what raised it), the last one once per root.
     """
 
     signals: tuple[type[BaseException], ...] = (
@@ -491,6 +500,7 @@ class CuteRegeneration(RetryPolicy):
         RingMmaNotApplied,
         LaneUnrollNotApplied,
         VloopSinkLayoutRefused,
+        WholeTileProductsTooLarge,
     )
 
     @contextlib.contextmanager
@@ -499,12 +509,16 @@ class CuteRegeneration(RetryPolicy):
         register_tiles_disabled = env_state.register_tile_disabled
         layout_planned = env_state.vloop_sink_reduction_layout_planned
         layout_disabled = env_state.vloop_sink_reduction_layout_disabled
+        # The ids are those of this kernel's roots; a stage's are its own.
+        scalar_roots = env_state.scalar_whole_tile_roots
+        env_state.scalar_whole_tile_roots = frozenset()
         try:
             yield
         finally:
             env_state.register_tile_disabled = register_tiles_disabled
             env_state.vloop_sink_reduction_layout_planned = layout_planned
             env_state.vloop_sink_reduction_layout_disabled = layout_disabled
+            env_state.scalar_whole_tile_roots = scalar_roots
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -541,6 +555,9 @@ class CuteRegeneration(RetryPolicy):
             return ring_mma_off_config(config)
         if isinstance(signal, LaneUnrollNotApplied):
             return lane_unroll_off_config(config)
+        if isinstance(signal, WholeTileProductsTooLarge):
+            env_state.scalar_whole_tile_roots |= {signal.root_id}
+            return config
         assert isinstance(signal, VloopSinkLayoutRefused)
         if caller_graphs or env_state.vloop_sink_reduction_layout_disabled:
             return None

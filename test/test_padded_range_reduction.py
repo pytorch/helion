@@ -34,6 +34,8 @@ from helion._testing.padded_range_kernels import grid_padded_range_sum_and_max
 from helion._testing.padded_range_kernels import grid_padded_range_sum_scales_a_row
 from helion._testing.padded_range_kernels import grid_padded_range_sums_accumulated
 from helion._testing.padded_range_kernels import grid_store_through_a_view_of_the_range
+from helion._testing.triton_codegen import compile_ttgir
+from helion._testing.triton_codegen import compiles_for_nvidia
 from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
 
@@ -1217,6 +1219,353 @@ def test_xpu_transports_a_rounded_negative_zero_as_an_integer(monkeypatch) -> No
     assert (
         "tl.full([], 64, tl.uint16)" in high and ".dtype.primitive_bitwidth" not in high
     )
+
+
+def _multiply_through_singletons(a, b):
+    return (a.unsqueeze(0)[:] * b).squeeze(0)
+
+
+def _negative_product_through_singletons(a, b):
+    return -(a.unsqueeze(0) * b).squeeze(0)
+
+
+def _scalar_left_product(a, b):
+    return (a.squeeze(0).float() * b.unsqueeze(0)).squeeze(0)
+
+
+def _scalar_right_product(a, b):
+    return (a.unsqueeze(0) * b.float().squeeze()).squeeze(0)
+
+
+def _sum_and_cast_to_bfloat16(a0, a1, b0, b1):
+    return a0 + b0, b0.to(torch.bfloat16) + a1
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_integer_scan_rounds_once_to_bfloat16(tmp_path, monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x, y, sums, converted):
+        for t in hl.tile(2, block_size=2):
+            a, b = hl.associative_scan(_sum_and_cast_to_bfloat16, (x[t], y[t]), 0)
+            sums[t] = a
+            converted[t] = b
+        return sums, converted
+
+    # One above a bf16 midpoint. Eager on some PyTorch versions rounds
+    # through fp32. Native Triton performs the conversion in one rounding.
+    x = torch.tensor([0, 33685505], dtype=torch.int32)
+    y = torch.zeros(2, dtype=torch.bfloat16)
+    args = (x, y, torch.empty_like(x), torch.empty_like(y))
+    with cpu_render_target():
+        bound = cpu_bind(scan, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    interpret_triton_selection(source, args, tmp_path / "integer_scan.py", monkeypatch)
+    assert args[-1].tolist() == [0.0, 33816576.0]
+
+
+def _subtract_negative(a, b):
+    return a - (-b)
+
+
+def _select_singleton(a, b):
+    return (a.unsqueeze(0) * b)[0]
+
+
+def _maximum_through_singletons(a, b):
+    return torch.where(a.unsqueeze(0) > b, a, b).squeeze(0)
+
+
+def _mixed_product_through_singletons(a, b):
+    return (a.unsqueeze(0) * b.float()).squeeze(0).to(torch.bfloat16)
+
+
+def _add_through_singletons(a, b):
+    return (a.view(1, 1).permute(1, 0) + b).view(())
+
+
+def _multiply_cast_through_singletons(a, b):
+    return (a.float().unsqueeze(0) * b.float()).squeeze(0).to(torch.bfloat16)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_singleton_views_in_scan_callback(tmp_path, monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def scans(
+        x, y, products, sums, cast_products, negated, totals, high, mixed, left, right
+    ):
+        for t in hl.tile(x.size(0), block_size=4):
+            products[t] = hl.associative_scan(
+                _multiply_through_singletons, x[t], 0, reverse=True
+            )
+            sums[t] = hl.associative_scan(
+                _add_through_singletons, x[t], 0, reverse=True
+            )
+            cast_products[t] = hl.associative_scan(
+                _multiply_cast_through_singletons, y[t], 0, reverse=True
+            )
+            negated[t] = hl.associative_scan(
+                _negative_product_through_singletons, x[t], 0, reverse=True
+            )
+            totals[t] = hl.reduce(_multiply_through_singletons, x[t], dim=0, other=1.0)
+            high[t] = hl.associative_scan(
+                _maximum_through_singletons, x[t], 0, reverse=True
+            )
+            mixed[t] = hl.associative_scan(
+                _mixed_product_through_singletons, y[t], 0, reverse=True
+            )
+            left[t] = hl.associative_scan(_scalar_left_product, y[t], 0, reverse=True)
+            right[t] = hl.associative_scan(_scalar_right_product, y[t], 0, reverse=True)
+        return products, sums, cast_products, negated, totals, high, mixed, left, right
+
+    x = torch.tensor([2.0, 3.0, 4.0], dtype=torch.bfloat16)
+    # 1.09375 * 1.0625 must round up, not truncate to 1.15625.
+    y = torch.tensor([1.0, 1.09375, 1.0625], dtype=torch.bfloat16)
+    args = (x, y, *(torch.empty_like(x) for _ in range(9)))
+    with cpu_render_target():
+        bound = cpu_bind(scans, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    if compiles_for_nvidia():
+        # The interpreter accepts one-element blocks for some scalar slots
+        # that the native verifier rejects.
+        compile_ttgir(source, args, tmp_path / "native_scan_views.py")
+    result = interpret_triton_selection(
+        source, args, tmp_path / "scan_views.py", monkeypatch
+    )
+    assert isinstance(result, tuple)
+    assert result[0].tolist() == [24.0, 12.0, 4.0]
+    assert result[1].tolist() == [9.0, 7.0, 4.0]
+    assert result[2].tolist() == [1.1640625, 1.1640625, 1.0625]
+    assert result[3].tolist() == [24.0, -12.0, 4.0]
+    assert result[4].tolist() == [24.0, 24.0, 24.0]
+    assert result[5].tolist() == [4.0, 4.0, 4.0]
+    for value in result[6:]:
+        torch.testing.assert_close(value, result[2], rtol=0, atol=0)
+
+
+def _uniform_product(a, b):
+    expanded = a.unsqueeze(0).expand(2, 1)
+    return (expanded * b + torch.zeros_like(b))[1, 0]
+
+
+def _signed_or(a, b):
+    v = a.to(torch.int8).unsqueeze(0) | b.to(torch.int8)
+    return torch.where(v < 0, v, v.squeeze().byte()).squeeze(0).int()
+
+
+def _or_through_bfloat16(a, b):
+    m = a.squeeze().bool() | b.squeeze().bool()
+    return torch.where(m, m.int(), a.squeeze().bfloat16()).float()
+
+
+def _add_with_wrapped_start(a, b):
+    c = torch.arange(-1, 0, dtype=torch.uint8, device=a.device)[0]
+    return a + b + c
+
+
+def _where_with_dimensioned_byte(a, b):
+    v = a | b
+    w = v.unsqueeze(0)
+    return torch.where(w < 0, w.byte(), v).squeeze(0).int()
+
+
+def _or_with_dimensioned_byte(a, b):
+    v = a | b
+    return (v.unsqueeze(0).byte() | v).squeeze(0).int()
+
+
+def _legacy_vector_sum(a, b):
+    (n,) = a.shape
+    assert n == 1
+    return a[:] + b[:]
+
+
+def _vector_only_add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if a.dim() != 1:
+        raise ValueError("combine expects a vector")
+    return _legacy_vector_sum(a, b)
+
+
+def _sum_with_int64_scalar(a, b):
+    return a + b + torch.ones((), dtype=torch.int64, device=a.device)
+
+
+def _where_with_vector_int(a, b):
+    v = a | b
+    return torch.where(v == 0, v.byte(), v.squeeze(0)).int()
+
+
+def _checked_scalar_add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if a.ndim == 0:
+        torch._assert_async(a >= 0)
+    return a + b
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("traces a device combine")
+def test_scalar_combine_refusal_does_not_retry_a_vector() -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def checked(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=4):
+            out[t] = hl.associative_scan(_checked_scalar_add, x[t], 0)
+        return out
+
+    with (
+        cpu_render_target(),
+        pytest.raises(exc.BackendUnsupported, match="device assertions"),
+    ):
+        cpu_bind(checked, (torch.ones(4),))
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scalar_combine_inputs_preserve_eager_promotion(tmp_path, monkeypatch):
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def combine(x, y, reduced, scanned, legacy, wide, rows):
+        for t in hl.tile(x.size(0), block_size=2):
+            reduced[t] = hl.reduce(_where_with_dimensioned_byte, x[t], dim=0, other=0)
+            scanned[t] = hl.associative_scan(_or_with_dimensioned_byte, x[t], 0)
+            legacy[t] = hl.associative_scan(_vector_only_add, x[t], 0)
+            wide[t] = hl.reduce(_sum_with_int64_scalar, x[t], dim=0, other=0)
+        for i, j in hl.tile(y.size(), block_size=[2, 2]):
+            rows[i, j] = hl.associative_scan(_where_with_vector_int, y[i, j], 1)
+        return reduced, scanned, legacy, wide, rows
+
+    x = torch.tensor([256, 1], dtype=torch.int32)
+    y = torch.stack((x, x))
+    args = (x, y, *(torch.empty_like(x) for _ in range(4)), torch.empty_like(y))
+    with cpu_render_target():
+        bound = cpu_bind(combine, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    if compiles_for_nvidia():
+        compile_ttgir(source, args, tmp_path / "native_scalar_inputs.py")
+    result = interpret_triton_selection(
+        source, args, tmp_path / "scalar_inputs.py", monkeypatch
+    )
+    assert isinstance(result, tuple)
+    # Eager gives the dimensioned uint8 operand precedence over the
+    # scalar int32 operand. Tracing both as vectors would keep 257.
+    assert result[0].tolist() == [1, 1]
+    assert result[1].tolist() == [256, 1]
+    assert result[2].tolist() == [256, 257]
+    assert result[3].tolist() == [258, 258]
+    # A two-row scan passes vectors. The int32 arm stays dimensioned.
+    assert result[4].tolist() == [[256, 257], [256, 257]]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_uniform_views_preserve_scalar_promotion(tmp_path, monkeypatch) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scans(x, y, products, bits, logical, sums):
+        for t in hl.tile(x.size(0), block_size=4):
+            products[t] = hl.associative_scan(_uniform_product, x[t], 0, reverse=True)
+            bits[t] = hl.associative_scan(_signed_or, x[t], 0, reverse=True)
+            logical[t] = hl.associative_scan(
+                _or_through_bfloat16, y[t], 0, reverse=True
+            )
+            sums[t] = hl.associative_scan(
+                _add_with_wrapped_start, y[t], 0, reverse=True
+            )
+        return products, bits, logical, sums
+
+    x = torch.tensor([-3, 2, 4], dtype=torch.int32)
+    y = torch.tensor([1.0, 0.0, 0.0])
+    args = (x, y, *(torch.empty_like(v) for v in (x, x, y, y)))
+    with cpu_render_target():
+        bound = cpu_bind(scans, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+    # Some interpreter versions also accept a negative start for uint8.
+    assert "([], 255, tl.uint8)" in source
+    result = interpret_triton_selection(
+        source, args, tmp_path / "scan_promotion.py", monkeypatch
+    )
+    assert isinstance(result, tuple)
+    assert result[0].tolist() == [-24, 8, 4]
+    # A scalar uint8 arm must not turn the negative int8 result into 255.
+    assert result[1].tolist() == [-1, 6, 4]
+    # Converting integer 1 to bf16 must produce 1.0, not storage word 1.
+    assert result[2].tolist() == [1.0, 0.0, 0.0]
+    assert result[3].tolist() == [511.0, 255.0, 0.0]
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfTileIR("exercises Triton's bf16 interpreter")
+@helion._testing.skipIfRefEager("interprets compiled Triton helpers")
+def test_scan_subtraction_and_subnormal_cast(tmp_path) -> None:
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def scan(x, y, sums, products, selected):
+        for t in hl.tile(x.size(0), block_size=4):
+            value = hl.inline_triton(
+                "interpreted_bf16_neg = {0}\n"
+                "interpreted_bf16_round = interpreted_bf16_neg\n"
+                "interpreted_bf16_widen = interpreted_bf16_round\n"
+                "interpreted_bf16_widen",
+                args=(x[t],),
+                output_like=x[t],
+            )
+            sums[t] = hl.associative_scan(_subtract_negative, value, 0, reverse=True)
+            products[t] = hl.associative_scan(
+                _multiply_cast_through_singletons, y[t], 0, reverse=True
+            )
+            selected[t] = hl.associative_scan(_select_singleton, x[t], 0, reverse=True)
+        return sums, products, selected
+
+    x = torch.tensor([2.0, 1.0, 0.0], dtype=torch.bfloat16)
+    # Widening the middle operand must preserve the subnormal: its
+    # product with two is the smallest normal bf16 (0x0080).
+    y = torch.tensor([0x3F80, 0x0040, 0x4000], dtype=torch.uint16).view(torch.bfloat16)
+    args = (x, y, *(torch.empty_like(x) for _ in range(3)))
+    with cpu_render_target():
+        bound = cpu_bind(scan, args)
+        source = bound.to_code(
+            bound.config_spec.default_config(), output_origin_lines=False
+        )
+
+    def interpret():
+        torch.set_flush_denormal(False)
+        with pytest.MonkeyPatch.context() as patch:
+            return interpret_triton_selection(
+                source, args, tmp_path / "rounded_scan.py", patch
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        result = worker.submit(interpret).result()
+    assert isinstance(result, tuple)
+    assert result[0].tolist() == [3.0, 1.0, 0.0]
+    assert result[1].view(torch.uint16).tolist() == [0x0080, 0x0080, 0x4000]
+    assert result[2].tolist() == [0.0, 0.0, 0.0]
+
+
+def _reduce_inside_scan(a, b):
+    return ((a.unsqueeze(0).expand(2, 1) * b).sum(0) * 0.5).squeeze(0)
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("checks compiled helper restrictions")
+def test_scan_with_a_reduction_in_the_helper_is_refused():
+    @helion.kernel(static_shapes=True, autotune_effort="none")
+    def scan(x):
+        out = torch.empty_like(x)
+        for t in hl.tile(x.size(0), block_size=4):
+            out[t] = hl.associative_scan(_reduce_inside_scan, x[t], 0, reverse=True)
+        return out
+
+    with cpu_render_target(), pytest.raises(exc.NotAllowedInHelperFunction):
+        bound = cpu_bind(scan, (torch.ones(3),))
+        bound.to_code(bound.config_spec.default_config())
 
 
 @onlyBackends(["triton"])

@@ -1616,6 +1616,7 @@ mailbox[cutlass.Int32(3), producer_state.index] = first
                     len(k_loop_branches(graphs, k_loop)), int("branch" in caller)
                 )
                 df.graph_infos = lambda graphs=graphs: graphs
+                df.config = helion.Config()
                 for method in (
                     "evaluate_constexpr_condition",
                     "constexpr_taken_graph_id",

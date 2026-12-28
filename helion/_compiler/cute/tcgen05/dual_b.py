@@ -889,12 +889,12 @@ def match_dual_b_pair(
     # TMA stores without trailing completion waits is only sound when no other
     # load, store, atomic, or opaque assembly in the reachable graphs can
     # observe or mutate the destinations.
-    from ..local_atomic import _reachable_graphs
+    from ...device_ir import reachable_graphs
     from ..register_loads import _host_memory_effects
     from ..register_loads import has_opaque_inline_asm
 
-    reachable_graphs = _reachable_graphs(list(graphs))
-    if has_opaque_inline_asm(reachable_graphs):
+    reached = reachable_graphs(graphs)
+    if has_opaque_inline_asm(reached):
         return None
     matched_effects = {
         op0.lhs.load,
@@ -923,7 +923,7 @@ def match_dual_b_pair(
             )
     if any(
         effect not in matched_effects
-        for effect, _target in _host_memory_effects(reachable_graphs, loads=True)
+        for effect, _target in _host_memory_effects(reached, loads=True)
     ):
         return None
 

@@ -385,6 +385,35 @@ def skip_unless_interpreter_stores_through_descriptors() -> None:
         )
 
 
+@functools.cache
+def _interpreter_has_bfloat16_constants() -> bool:
+    """Whether Triton's CPU interpreter can make a bfloat16 constant: whether
+    its builder has ``get_bf16``.
+
+    The ``InterpreterBuilder`` of Triton 3.8.0 and of triton-xpu 3.7.2 has
+    none, so a kernel that names a bfloat16 constant, such as the identity of
+    a reduction, stops there with an AttributeError.
+    """
+    from triton.runtime.interpreter import InterpreterBuilder
+
+    return hasattr(InterpreterBuilder, "get_bf16")
+
+
+def skip_unless_interpreter_has_bfloat16_constants() -> None:
+    """Skip the calling test when Triton's CPU interpreter cannot make a
+    bfloat16 constant (that of Triton 3.8.0 or triton-xpu 3.7.2, see
+    ``_interpreter_has_bfloat16_constants``).
+
+    The code renders and compiles as it does under any Triton, so call this
+    after the checks of the generated code and ahead of the interpreter.
+    """
+    if not _interpreter_has_bfloat16_constants():
+        pytest.skip(
+            "this Triton's CPU interpreter cannot make a bfloat16 constant: "
+            "InterpreterBuilder has no get_bf16"
+        )
+
+
 def interpret_triton_selection(
     source: str,
     inputs: tuple[object, ...],
@@ -443,6 +472,31 @@ def _host_wrapper(source: str, path: Path) -> Callable[..., object]:
             if isinstance(node, ast.FunctionDef)
         )
     ]
+
+
+@functools.cache
+def compiles_for_nvidia(capability: tuple[int, int] = (10, 0)) -> bool:
+    """Whether this Triton holds the NVIDIA compiler and the ptxas that it
+    runs for ``capability``, the target of :func:`compile_ttgir`: an XPU
+    build has no NVIDIA backend, and a tool's knob raises in a build that
+    ships no such ptxas.  From sm_90 on, Triton runs ``ptxas-blackwell``
+    (``get_ptxas``); a Triton without it runs one ``ptxas`` for every
+    target."""
+    from triton import backends
+    from triton import knobs
+
+    if "nvidia" not in backends.backends:
+        return False
+    try:
+        from triton.backends.nvidia.compiler import get_ptxas
+    except ImportError:
+        get_ptxas = None
+    try:
+        if get_ptxas is None:
+            return bool(knobs.nvidia.ptxas.path)
+        return bool(get_ptxas(capability[0] * 10 + capability[1]).path)
+    except RuntimeError:
+        return False
 
 
 def compile_ttgir(

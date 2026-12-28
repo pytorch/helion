@@ -104,7 +104,6 @@ from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfXPU
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_codegen import cpu_bind
@@ -911,6 +910,7 @@ class TestConfigAPI(TestCase):
         self.assertIs(helion.Config, runtime.Config)
         self.assertIs(helion.Config, helion.runtime.Config)
 
+    @patch("helion.runtime.kernel._amd_base_arch_for_index", lambda index: None)
     def test_cuda_device_capability_specializes_bound_kernel_cache_key(self) -> None:
         @helion.kernel()
         def device_key_kernel(device: hl.constexpr) -> None:
@@ -2544,7 +2544,6 @@ class TestSettingsEnv(TestCase):
             ("persistent_blocked", "persistent_interleaved"),
         )
 
-    @skipIfXPU("Uses torch.device('cuda') directly")
     def test_autotune_force_persistent_no_symm_mem_keeps_multiplier(self) -> None:
         # force_persistent + distributed but no symm-mem signal must NOT clamp the
         # signal-pad budget; the clamp is symm-mem-specific.
@@ -2562,7 +2561,6 @@ class TestSettingsEnv(TestCase):
             ("persistent_blocked", "persistent_interleaved"),
         )
 
-    @skipIfXPU("Uses torch.device('cuda') directly")
     def test_autotune_force_persistent_clamps_on_symm_mem(self) -> None:
         # force_persistent + a symm-mem arg must clamp to the signal-pad budget.
         settings = helion.Settings(autotune_force_persistent=True)
@@ -2578,7 +2576,6 @@ class TestSettingsEnv(TestCase):
             env.restrict_pid_types_for_persistent((torch.empty(1),))
         self.assertEqual(env.config_spec.max_num_sm_multiplier, 32)
 
-    @skipIfXPU("Uses torch.device('cuda') directly")
     def test_distributed_alone_keeps_all_pid_types(self) -> None:
         # A distributed process alone must NOT restrict pid_types; the kernel
         # must actually require a persistent kernel (barrier / symm-mem arg).
@@ -2594,7 +2591,6 @@ class TestSettingsEnv(TestCase):
             ("flat", "xyz", "persistent_blocked", "persistent_interleaved"),
         )
 
-    @skipIfXPU("Uses torch.device('cuda') directly")
     def test_distributed_barrier_limits_pid_types_to_persistent(self) -> None:
         # A barrier restricts pid_types but is NOT a symm-mem signal, so it must
         # leave max_num_sm_multiplier untouched.
@@ -2613,7 +2609,6 @@ class TestSettingsEnv(TestCase):
         )
         self.assertEqual(env.config_spec.max_num_sm_multiplier, 128)
 
-    @skipIfXPU("Uses torch.device('cuda') directly")
     def test_distributed_symm_mem_arg_limits_pid_types_to_persistent(self) -> None:
         # A symm-mem tensor arg (no barrier) is the other persistent signal and
         # must restrict pid_types just like a barrier does.
@@ -2957,6 +2952,7 @@ class TestHardwareConfigSpecRanges(TestCase):
     are used based on the GPU architecture.
     """
 
+    @patch("helion.autotuner.config_spec.amd_tunable_arch", lambda device: None)
     def test_flat_config_uses_nvidia_ranges_when_not_amd(self) -> None:
         """Test that flat_config uses NVIDIA ranges (1-32, 1-8) when not on AMD."""
         from helion._compiler.triton.backend import TritonBackend

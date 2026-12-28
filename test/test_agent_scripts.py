@@ -572,7 +572,6 @@ def test_hold_claim_renews_and_removes(board):
         deadline = start + 5
         loaded = []
         while time.time() < deadline:
-            # A read racing a renewal's rename skips the claim; read again.
             loaded = gpu_board.load_claims(bd)
             if loaded and loaded[0].expires > start:  # renewed from the real clock
                 break
@@ -580,6 +579,44 @@ def test_hold_claim_renews_and_removes(board):
         assert len(loaded) == 1
         assert loaded[0].expires > start
     assert gpu_board.load_claims(bd) == []
+
+
+def test_a_claim_renewed_after_the_listing_is_read(board, monkeypatch):
+    bd = gpu_board.BoardDir(board)
+    claim = gpu_board.new_claim([3], "held", 60, time.time())
+    gpu_board.save_claim(bd, claim)
+    listing = bd.entries
+
+    def entries(*args):
+        listed = listing(*args)
+        claim.expires += 60  # a renewal renames a new file into place
+        gpu_board.save_claim(bd, claim)
+        return listed
+
+    monkeypatch.setattr(bd, "entries", entries)
+    assert [c.expires for c in gpu_board.load_claims(bd)] == [claim.expires]
+
+
+def test_a_claim_renewed_between_its_open_and_its_fstat_is_read(board, monkeypatch):
+    # The open file then has no link left: neither a dropped claim nor, for
+    # this account's own, a false alert.
+    bd = gpu_board.BoardDir(board)
+    claim = gpu_board.new_claim([3], "held", 60, time.time())
+    gpu_board.save_claim(bd, claim)
+    real_open = os.open
+    renewals = []
+
+    def renewing_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if not renewals and str(path).endswith(".json"):
+            renewals.append(path)  # the read's open: renew before its fstat
+            claim.expires += 60
+            gpu_board.save_claim(bd, claim)
+        return fd
+
+    monkeypatch.setattr(gpu_board.os, "open", renewing_open)
+    assert [c.expires for c in gpu_board.load_claims(bd)] == [claim.expires]
+    assert renewals and not bd.alerts
 
 
 # --------------------------------------------------------------------------
@@ -787,7 +824,7 @@ def test_status_and_log_with_no_or_several_chat_files(board, capsys):
     assert gpu_board.main(["log"]) == 0
     assert "no messages" in capsys.readouterr().out
     assert gpu_board.main(["log", "--since", "1.5h"]) == 0
-    assert capsys.readouterr().out == "no messages in the last 1.5h\n"
+    assert capsys.readouterr().out.startswith("no messages in the last 1.5h\ncursor: ")
     now = time.time()
     write_as(
         "alice",
@@ -834,6 +871,7 @@ def test_guide_prints_the_bootstrap_doc(board, capsys):
     assert out.startswith("# GPU board for this machine") and str(board) in out
     assert "iflag=nofollow" in out and "umask 077" in out
     assert "~/.cache/gpu-board/gpu_board.py" in out
+    assert "log --after CURSOR" in out and "wait --timeout 4h" in out
     # The monitoring daemons it ignores, for other readers of the board.
     words = " ".join(out.split())
     assert "are `dynolog` and all 0 does not count as a process" in words
@@ -1015,15 +1053,12 @@ def test_run_releases_the_claim_when_the_command_cannot_start(board, capsys):
 
 def test_run_refuses_gpus_others_use_and_reports_signals(board, capsys):
     with pytest.raises(SystemExit) as info:
-        gpu_board.main(["run", "--gpus", "1", "--", sys.executable, "-c", "pass"])
+        gpu_board.main(["run", "--gpus", "1", "--", "true"])
     assert "GPU 1 is busy (vasiliy)" in str(info.value)
-    assert "or pass --force" in str(info.value)
-    code = gpu_board.main(
-        ["run", "--gpus", "1", "--force", "--", sys.executable, "-c", "pass"]
-    )
+    assert "or pass --force for GPUs you know are yours" in str(info.value)
+    code = gpu_board.main(["run", "--gpus", "1", "--force", "--", "true"])
     assert code == 0 and "--force: GPU 1 is busy" in capsys.readouterr().err
-    kill = "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"
-    code = gpu_board.main(["run", "--gpus", "0", "--", sys.executable, "-c", kill])
+    code = gpu_board.main(["run", "--gpus", "0", "--", "sh", "-c", "kill -TERM $$"])
     assert code == 128 + signal.SIGTERM
     assert gpu_board.load_claims(gpu_board.BoardDir(board)) == []
 
@@ -1076,6 +1111,318 @@ def test_cli_pick_claim_say_release(board, capsys):
     assert data["free"] == [0] and data["fair_share"] == 3
     assert data["version"] == gpu_board.VERSION and data["protocol"] == 1
     assert data["published_version"] == gpu_board.VERSION
+
+
+def test_status_notes_gpus_busy_with_no_visible_process(board, monkeypatch, capsys):
+    # The fixture's GPU 3 is nearly full with no process of any account.
+    assert gpu_board.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "\nGPU 3 is busy with no visible process and claimed by nobody: a job in "
+        "a container, or a stuck device. If it stays so, tell the user (a "
+        "person); forcing a job onto it is their decision\n" in out
+    )
+    assert out.count("no visible process") == 1  # processes explain GPU 1
+    assert not list((board / "claims").iterdir())  # nothing is kept
+    with pytest.raises(gpu_board.GpuConflict) as conflict:
+        gpu_board.claim_gpus([3], "t", 60, force=False)
+    assert conflict.value.problems == {3: "is busy (no visible process)"}
+    # A claimed one names its claimant, and nothing about forcing a job.
+    claim_file(board, "vasiliy", [3], time.time() + 600)
+    assert gpu_board.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "\nGPU 3 is busy with no visible process and claimed by vasiliy (perhaps "
+        "a job in a container)\n" in out
+    )
+    assert "forcing" not in out
+    assert gpu_board.main(["status", "--json"]) == 0
+    gpu = json.loads(capsys.readouterr().out)["gpus"][3]
+    assert (gpu["index"], gpu["state"], gpu["processes"]) == (3, "busy", {})
+    # With one GPU, whose processes can be unknown, nothing is said.
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *a, **k: _gpus()[3:4])
+    assert gpu_board.main(["status"]) == 0
+    assert "no visible process" not in capsys.readouterr().out
+
+
+def fake_clock(monkeypatch, start: float, *hooks) -> list[float]:
+    """gpu_board's clock, at ``start``, that only its sleep() advances; each
+    sleep then calls the next of ``hooks`` with the new time."""
+    clock = [start]
+    pending = list(hooks)
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+        if pending:
+            pending.pop(0)(clock[0])
+
+    fake = types.SimpleNamespace(
+        time=lambda: clock[0],
+        monotonic=lambda: clock[0],
+        sleep=sleep,
+        localtime=time.localtime,
+        strftime=time.strftime,
+    )
+    monkeypatch.setattr(gpu_board, "time", fake)
+    return clock
+
+
+def cursor_of(out: str) -> str:
+    match = re.search(
+        r"^cursor: (\S+) \(--after \1 reads only later", out, re.MULTILINE
+    )
+    assert match is not None, out
+    return match[1]
+
+
+def test_log_after_a_cursor_reads_only_newer_messages_across_midnight(
+    board, monkeypatch, capsys
+):
+    """A watcher that compared log's text missed messages: after midnight
+    the older lines gain a date. The cursor is a message's time instead."""
+    midnight = time.mktime((*time.localtime()[:3], 0, 0, 0, 0, 0, -1))
+    settle = gpu_board.MESSAGE_SETTLE_SECONDS
+    lines: dict[str, list[str]] = {}
+
+    def say(user: str, ts: float, msg: str, written: float | None = None) -> None:
+        """A message dated ``ts``; its file last written at ``written``."""
+        lines.setdefault(user, []).append(json.dumps({"ts": ts, "msg": msg}) + "\n")
+        path = write_as(user, board / "chat" / f"{user}.jsonl", "".join(lines[user]))
+        os.utime(path, (written or ts, written or ts))
+
+    def log(*args: str) -> str:
+        assert gpu_board.main(["log", *args]) == 0
+        return capsys.readouterr().out
+
+    say("alice", midnight - 3600, "one")
+    say("alice", midnight - 60, "two")
+    clock = fake_clock(monkeypatch, midnight - 30)
+    out = log()
+    assert "23:00 alice: one\n23:59 alice: two\n" in out
+    cursor = cursor_of(out)
+    assert float(cursor) == midnight - 60
+
+    # Dated ahead of its write (within the slack), and so of a later message.
+    say("alice", midnight + 220, "dated ahead", written=midnight + 20)
+    say("bob", midnight + 60, "three")
+    clock[0] = midnight + 120
+    dated = time.strftime("%b %d 23:00", time.localtime(midnight - 3600))
+    assert f"{dated} alice: one" in log()  # the window's lines changed
+    out = log("--after", cursor)
+    assert "bob: three" in out and "two" not in out and "ahead" not in out
+    cursor = cursor_of(out)
+    assert float(cursor) == midnight + 60
+    out = log("--after", cursor)
+    assert out.startswith("no messages after the cursor\ncursor: ")
+    assert cursor_of(out) == cursor
+    # Alice's file was last written before the cursor, her message was not:
+    # it shows once its time comes.
+    clock[0] = midnight + 300
+    out = log("--after", cursor)
+    assert "alice: dated ahead" in out
+    cursor = cursor_of(out)
+    assert float(cursor) == midnight + 220
+    # A message dated further ahead of its file's last write is skipped.
+    say("alice", midnight + 400, "too far ahead", written=midnight + 20)
+    clock[0] = midnight + 600
+    assert log("--after", cursor).startswith("no messages after the cursor\n")
+
+    # A cursor stays a few seconds behind now, for messages being written:
+    # the newest are read again.
+    say("bob", midnight + 598, "just now")
+    out = log()
+    assert "bob: just now" in out
+    assert float(cursor_of(out)) == midnight + 600 - settle
+    out = log("--after", cursor)
+    assert "just now" not in out and cursor_of(out) == cursor
+    clock[0] = midnight + 610
+    out = log("--after", cursor)
+    assert "bob: just now" in out
+    cursor = cursor_of(out)
+
+    # -n takes the oldest after the cursor, never some of one time, and says
+    # how many remain; the cursor continues from there.
+    say("bob", midnight + 700, "same time a")
+    say("carol", midnight + 700, "same time b")
+    say("carol", midnight + 710, "later")
+    clock[0] = midnight + 800
+    out = log("--after", cursor, "-n", "1")
+    assert "bob: same time a" in out and "carol: same time b" in out
+    assert "carol: later" not in out
+    assert "\n1 more message after the cursor\ncursor: " in out
+    cursor = cursor_of(out)
+    assert float(cursor) == midnight + 700
+    out = log("--after", cursor, "-n", "1")
+    assert "carol: later" in out and "more message" not in out
+
+    # A cursor is never before the epoch nor after now; --after takes
+    # nothing else.
+    out = log("--since", "30000d", "-n", "0")
+    assert float(cursor_of(out)) == 0.0
+    assert "alice: one" in log("--after", cursor_of(out))
+    for bad in ("1e400", "nan", "-1", "x", repr(clock[0] + 1)):
+        with pytest.raises(SystemExit):
+            gpu_board.main(["log", "--after", bad])
+    capsys.readouterr()
+
+
+def test_wait_ends_on_a_message_from_another_session_or_account(
+    board, monkeypatch, capsys
+):
+    monkeypatch.setenv("GPU_BOARD_SESSION", "agent-a")
+    start = float(int(time.time()) - 3600)  # before the chat files are written
+    sent = []
+
+    def own(now: float) -> None:  # this session's message does not end it
+        gpu_board.post_message(gpu_board.BoardDir(board), "my own", now)
+
+    def alice(now: float) -> None:
+        sent.append(now)
+        line = json.dumps({"ts": now, "msg": "may I have GPU 0?"}) + "\n"
+        write_as("alice", board / "chat" / "alice.jsonl", line)
+
+    clock = fake_clock(monkeypatch, start, own, alice)
+    assert gpu_board.main(["wait", "--timeout", "1h"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("wait: 1 new message\nmessages (written by other")
+    assert "alice: may I have GPU 0?" in out and "my own" not in out
+    # Read at the first poll that finds it MESSAGE_SETTLE_SECONDS old.
+    assert float(cursor_of(out)) == sent[0] == clock[0] - gpu_board.WAIT_POLL_SECONDS
+    # A message after the cursor given ends it at once.
+    fake_clock(monkeypatch, sent[0] + 60)
+    assert gpu_board.main(["wait", "--timeout", "1h", "--after", repr(start)]) == 0
+    assert "alice: may I have GPU 0?" in capsys.readouterr().out
+    # A SECURITY ALERT keeps its exit status.
+    (board / "chat" / "me.jsonl").unlink()
+    write_as("mallory", board / "chat" / "me.jsonl", "")
+    assert gpu_board.main(["wait", "--timeout", "1h"]) == gpu_board.SECURITY_EXIT
+
+
+def readings(*results):
+    """A sample_gpus that returns, or raises, each of ``results`` in turn."""
+    pending = list(results)
+
+    def sample(*args, **kwargs):
+        result = pending.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return sample
+
+
+def test_wait_ends_when_a_gpu_can_be_taken_or_at_the_timeout(
+    board, monkeypatch, capsys
+):
+    freed = _gpus()
+    freed[1] = gpu_board.Gpu(1, "GPU-bbb", "NVIDIA B200", 116, 183359, 0.0)
+    monkeypatch.setattr(gpu_board, "sample_gpus", readings(_gpus(), freed))
+    start = float(int(time.time()))  # sums of whole seconds stay exact
+    clock = fake_clock(monkeypatch, start)
+    assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "1"]) == 0
+    assert capsys.readouterr().out.startswith("wait: GPU 1 is free and unclaimed\n")
+    assert clock[0] - start == gpu_board.WAIT_GPU_POLL_SECONDS
+    # Idle GPUs count with --shared.
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *args, **kwargs: _gpus())
+    assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "2", "--shared"]) == 0
+    assert capsys.readouterr().out.startswith("wait: GPU 2 is idle and unclaimed\n")
+    assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "9"]) == 1
+    assert "no such GPU: 9" in capsys.readouterr().err
+    # On ROCm, only GPUs that pick could take: in the HIP masks too.
+    rocm = [replace(g, backend="rocm") for g in _gpus()]
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *args, **kwargs: rocm)
+    monkeypatch.setattr(
+        gpu_board,
+        "visible_rocm_indices",
+        lambda gpus, hip_mask: [2, 3] if hip_mask else [g.index for g in gpus],
+    )
+    assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "0"]) == 1
+    assert "no such GPU in the visible ROCr allocation: 0" in capsys.readouterr().err
+    assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "2", "--shared"]) == 0
+    assert capsys.readouterr().out.startswith("wait: GPU 2 is idle and unclaimed\n")
+
+    # How long every reading in a row found a watched GPU busy with no
+    # visible process; a failed reading starts the count again.
+    busy = gpu_board.NvidiaSmiError(
+        "nvidia-smi did not answer (a busy machine? try again)", busy=True
+    )
+    monkeypatch.setattr(
+        gpu_board, "sample_gpus", readings(_gpus(), busy, _gpus(), _gpus())
+    )
+    clock = fake_clock(monkeypatch, start)
+    assert gpu_board.main(["wait", "--timeout", "4m", "--gpus", "3"]) == 0
+    assert capsys.readouterr().out.startswith(
+        "wait: timeout after 4m\nGPU 3 is busy with no visible process at every "
+        "reading of the last 1m and claimed by nobody: a job in a container"
+    )
+    assert clock[0] - start == 240  # no reading once the time is up
+    # A failure that a busy machine explains is read again, and named
+    # whichever event ends the wait.
+    monkeypatch.setattr(gpu_board, "sample_gpus", raises(busy))
+    fake_clock(monkeypatch, start)
+    assert gpu_board.main(["wait", "--timeout", "2m", "--gpus", "0"]) == 0
+    assert capsys.readouterr().out.startswith(
+        f"wait: timeout after 2m; the last GPU reading failed: {busy}\n"
+    )
+
+    def alice(now: float) -> None:
+        line = json.dumps({"ts": now, "msg": "GPU 0 is yours"}) + "\n"
+        write_as("alice", board / "chat" / "alice.jsonl", line)
+
+    fake_clock(monkeypatch, start, alice)
+    assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "0"]) == 0
+    assert capsys.readouterr().out.startswith(
+        f"wait: 1 new message; the last GPU reading failed: {busy}\n"
+    )
+    # Any other failure is a fault to report: it ends the wait at once.
+    for fault in (
+        gpu_board.NvidiaSmiError("nvidia-smi exited with status 255"),
+        gpu_board.GpuDiscoveryError("Cannot read AMD GPU state from sysfs"),
+    ):
+        monkeypatch.setattr(gpu_board, "sample_gpus", raises(fault))
+        clock = fake_clock(monkeypatch, start)
+        assert gpu_board.main(["wait", "--timeout", "1h", "--gpus", "0"]) == 1
+        assert capsys.readouterr().out.startswith(
+            f"wait: the last GPU reading failed: {fault}\n"
+        )
+        assert clock[0] == start
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_wait_ends_when_a_process_exits(board, monkeypatch, capsys, tmp_path):
+    child = subprocess.Popen(["sleep", "60"])
+
+    def end(now: float) -> None:
+        child.kill()  # a zombie until it is reaped below: exited all the same
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+
+    fake_clock(monkeypatch, time.time(), lambda now: None, end)
+    try:
+        pids = ["--pid", str(os.getpid()), "--pid", str(child.pid)]
+        assert gpu_board.main(["wait", "--timeout", "1h", *pids]) == 0
+    finally:
+        child.kill()
+        child.wait()
+    assert capsys.readouterr().out.startswith(f"wait: process {child.pid} exited\n")
+    assert gpu_board.main(["wait", "--timeout", "1h", "--pid", "999999999"]) == 0
+    assert capsys.readouterr().out.startswith("wait: process 999999999 is not running")
+    # The fields come after the name, which the process chose.
+    monkeypatch.setattr(gpu_board, "PROC", tmp_path)
+    fields = " ".join(map(str, range(4, 53)))
+    for pid, stat_line in ((7, f"7 (a) Z 1) S {fields}"), (8, f"8 (b) Z {fields}")):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "stat").write_text(stat_line)
+    assert [gpu_board.process_start(pid) for pid in (7, 8, 9)] == ["22", None, None]
+
+    # Only a missing process has exited: another error (no memory, no
+    # descriptors) leaves it to be read again.
+    def unreadable(now: float) -> None:
+        (tmp_path / "7" / "stat").unlink()
+        (tmp_path / "7" / "stat").mkdir()  # reading it fails with EISDIR
+
+    fake_clock(monkeypatch, time.time(), unreadable)
+    assert gpu_board.main(["wait", "--timeout", "30s", "--pid", "7"]) == 0
+    assert capsys.readouterr().out.startswith("wait: timeout after 30s\n")
 
 
 # --------------------------------------------------------------------------
@@ -3105,6 +3452,7 @@ def test_acquire_gpus_refuses_claimed_or_busy_gpus_unless_forced(board, monkeypa
     with contextlib.ExitStack() as stack, pytest.raises(SystemExit) as info:
         run_tests.acquire_gpus(run_tests.parse_args(["--gpus", "1"]), "t", stack)
     assert "GPU 1 is busy (vasiliy)" in str(info.value)
+    assert "or pass --force for GPUs you know are yours." in str(info.value)
     assert gpu_board.load_claims(gpu_board.BoardDir(board)) == []
     with contextlib.ExitStack() as stack, pytest.raises(SystemExit) as info:
         run_tests.acquire_gpus(run_tests.parse_args(["--gpus", "2"]), "t", stack)

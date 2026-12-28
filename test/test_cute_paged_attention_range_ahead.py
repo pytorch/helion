@@ -636,7 +636,8 @@ def test_a_fixed_distance_moves_every_paired_candidate_onto_the_balanced_partiti
         # 71 seeds on the paired schedule: 43 with one unit per CTA, which
         # take the balanced partition and its query TMA; 6 that prefetch
         # pages, which are dropped with that partition; 3 with a third page
-        # per head, which eight query columns hold on a persistent CTA.
+        # per head, which a search times with one unit per CTA alone
+        # (``CuteConfigGenerationExtension._repair_value_ring``).
         # (Four of the 71 repeat the range-ahead seeds with the spare
         # warp's look, and sixteen more repeat the look's two seeds under
         # the store hint with the scale operands under the default load
@@ -651,7 +652,7 @@ def test_a_fixed_distance_moves_every_paired_candidate_onto_the_balanced_partiti
             assert (moved.config[KEY], moved.config[PARTITION]) == (96, "balanced")
             assert moved.config[QUERY_TMA] is True
             assert PAGES_KEY not in moved.config and COLD not in moved.config
-            assert moved.config.get(RING) == seed.config.get(RING)
+            assert RING not in moved.config
             assert moved.config.get(TILES) == seed.config.get(TILES)
             assert moved.config.get(ORDER) == seed.config.get(ORDER)
         # The seeds of the other schedules have no such prefetch: the search
@@ -683,7 +684,8 @@ def test_a_fixed_distance_moves_every_paired_candidate_onto_the_balanced_partiti
         }
         assert len(failures) == len(others) == 11 + len(hinted)
         assert all(KEY in failure for failure in failures)
-        assert len(forced) == 46
+        # (The three seeds with a third page are others without it.)
+        assert len(forced) == 45
         assert forced == list(dict.fromkeys(moved for _seed, moved in paired))
         # A fixed page count moves every paired seed to one unit per CTA,
         # the four range-ahead seeds and the look's twenty among them: their

@@ -106,6 +106,7 @@ from .cute_mma_dag import swar_byte_ops
 from .cute_mma_dag_emitter_base import _RUNTIME
 from .cute_mma_dag_emitter_base import _TC
 from .cute_mma_dag_emitter_base import _TMA_SWIZZLE
+from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import Coords
 from .cute_mma_dag_emitter_base import MmaDagEmitterBase
 from .cute_mma_dag_emitter_base import _Evaluator
@@ -2287,11 +2288,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                                 f"({col} + {bit})" if bit else col
                             )
                             address = self.address(access, tuple(element))
-                            scalar = {
-                                torch.float32: "stg_f32",
-                                torch.float16: "stg_f16",
-                                torch.bfloat16: "stg_bf16",
-                            }[access.dtype]
+                            scalar = SCALAR_STORES[access.dtype]
                             self.emit_guarded(
                                 self.bounds(access, tuple(element)),
                                 f"{_RUNTIME}.{scalar}({address}, {values[bit]})",
@@ -4086,8 +4083,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         return tuple(coords)
 
     def emit_vec_init(self, loop: Loop) -> None:
-        """Fill the loop's vector carries, or copy an earlier loop's vector
-        carried on into a different slot."""
+        """Fill the loop's vector carries, copy an earlier loop's vector carried
+        on into a different slot, or evaluate a vector from memory."""
         for carry in loop.vec_carries:
             if carry.identity:
                 continue
@@ -4098,6 +4095,15 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                         self.emit(
                             f"{self.vreg(carry.slot, atom, half)} = {self.vreg(source, atom, half)}"
                         )
+                continue
+            if carry.init_value is not None:
+                self.hoist_scalars(carry.init_value)
+                for atom, half in self.vec_regs(carry.slot):
+                    self.evaluator.vec_reg = (atom, half)
+                    coords = self.vec_coords(carry.init_value, carry.slot, atom, half)
+                    value = self.evaluator.evaluate(carry.init_value, coords)
+                    self.evaluator.vec_reg = None
+                    self.emit(f"{self.vreg(carry.slot, atom, half)} = {value}")
                 continue
             for atom, half in self.vec_regs(carry.slot):
                 self.emit(
@@ -4391,7 +4397,7 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                 address = self.address(access, tuple(element))
                 self.emit_guarded(
                     self.bounds(access, tuple(element)),
-                    f"{_RUNTIME}.stg_f32({address}, {value})",
+                    f"{_RUNTIME}.{SCALAR_STORES[access.dtype]}({address}, {value})",
                 )
 
     def emit_derived(self, step: Derived) -> None:

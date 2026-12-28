@@ -227,18 +227,25 @@ def moe_input_nvfp4(x: torch.Tensor, global_scale: float):
     return (code[..., 0] | code[..., 1] << 4).to(torch.uint8), scales
 
 
-def moe_picks(logits: torch.Tensor, bias: torch.Tensor, shape: MoeShape = MOE_SHAPE):
+def moe_picks(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    shape: MoeShape = MOE_SHAPE,
+    table_rows: int = 8,
+):
     """The MoE kernel's routing inputs from FP32 router logits [T, E] and the
-    correction bias (``route_reference``'s rule): ``topk_ids`` [8, top_k] int32
-    in pick order (rows past T: E, none), ``topk_weights`` [8, top_k] FP32 (rows
-    past T: 0) and ``token_experts`` [8, E // 32] int32, the picks as a bitmap
-    (bit b of word w: expert 32 w + b; rows past T: 0)."""
-    T, E, K = logits.size(0), shape.num_experts, shape.top_k
+    correction bias (``route_reference``'s rule), in tables of ``table_rows >= T``
+    rows: ``topk_ids`` [R, top_k] int32 in pick order (rows past T: E, none),
+    ``topk_weights`` [R, top_k] FP32 (rows past T: 0) and ``token_experts``
+    [R, E // 32] int32, the picks as a bitmap (bit b of word w: expert 32 w + b;
+    rows past T: 0)."""
+    T, E, K, R = logits.size(0), shape.num_experts, shape.top_k, table_rows
+    assert T <= R, (T, R)
     ids, wts = _route_picks(logits.float(), bias, shape)
-    topk_ids = torch.full((8, K), E, dtype=torch.int32, device=logits.device)
-    topk_weights = torch.zeros((8, K), dtype=torch.float32, device=logits.device)
+    topk_ids = torch.full((R, K), E, dtype=torch.int32, device=logits.device)
+    topk_weights = torch.zeros((R, K), dtype=torch.float32, device=logits.device)
     topk_ids[:T], topk_weights[:T] = ids.int(), wts
-    bits = torch.zeros((8, E // 32), dtype=torch.int64, device=logits.device)
+    bits = torch.zeros((R, E // 32), dtype=torch.int64, device=logits.device)
     bits[:T].scatter_add_(1, ids // 32, 1 << (ids % 32))
     token_experts = torch.where(bits >= 2**31, bits - 2**32, bits).int()
     return topk_ids, topk_weights, token_experts
@@ -268,7 +275,7 @@ def window_router(
     ``distinct`` experts in all (at most top_k * T), like a served window with
     that many: token t picks top_k consecutive experts of a random pool of
     ``distinct``, from t * top_k on (wrapping). The target logits (picks near 3,
-    the rest near -3) are solved for exactly through ``x`` (T <= 8 rows of
+    the rest near -3) are solved for exactly through ``x`` (T <= 64 rows of
     6144: x x^T is invertible), so the margins dwarf the BF16 rounding."""
     T, E, K = x.size(0), shape.num_experts, shape.top_k
     distinct = min(distinct, K * T)
@@ -654,11 +661,21 @@ def indexer_key_reference(
     return k8, k_scale, gate.to(torch.bfloat16)
 
 
-def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
+def indexer_reference(
+    inp: dict,
+    w: dict,
+    shape: IndexerShape = INDEXER_SHAPE,
+    folded: bool = False,
+    scale_heads: int = 0,
+):
     """FP32 torch reference: the window's FP8 keys and scales, the head gates,
     the FP8 queries and head weights, and each row's logits over its keys (with
     the window's keys in place); the kernel's rounding points (BF16 GEMM
-    outputs, BF16 keys before quantization)."""
+    outputs, BF16 keys before quantization). ``folded``: the head weights'
+    magnitudes folded into the queries before one FP8 scale a row (``row_scale``
+    [T]; with ``scale_heads``, one per that many consecutive heads: [T, heads /
+    scale_heads]), their signs (``signs``, bit h: w_h < 0) applied to the heads'
+    ReLUs; else DeepGEMM's FP8 scale a head, its weight times it."""
     T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
     k8, k_scale, gate_bf = indexer_key_reference(
         inp["x"], inp["positions"], inp["cos_sin"], w, shape
@@ -668,8 +685,21 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     cos, sin = cs[:, :32], cs[:, 32:]
     q = (inp["q_lora"].float() @ w["wq_b"].float().T).to(torch.bfloat16).float()
     q = _rope_first(q.view(T, H, D), cos[:, None], sin[:, None])
-    q8, q_scale = _fp8_rows(q)
-    weights_out = gate * INDEXER_WEIGHT_SCALE * q_scale
+    if folded:
+        wt = gate * INDEXER_WEIGHT_SCALE
+        n = scale_heads or H
+        q8, row_scale = _fp8_rows((wt.abs()[:, :, None] * q).view(T, H // n, n * D))
+        q8 = q8.view(T, H, D)
+        neg = wt < 0
+        weights_out = torch.where(neg, -1.0, 1.0) * row_scale.repeat_interleave(n, 1)
+        if not scale_heads:
+            row_scale = row_scale[:, 0]
+        bit = torch.tensor([1 << h for h in range(H)], device=gate.device)
+        signs = (neg.long() * bit).sum(1).to(torch.int64)
+        signs = torch.where(signs >= 1 << 31, signs - (1 << 32), signs).to(torch.int32)
+    else:
+        q8, q_scale = _fp8_rows(q)
+        weights_out = gate * INDEXER_WEIGHT_SCALE * q_scale
     keys8, scales = cache_views(inp["cache"].clone(), shape)
     page, pt = shape.page, inp["page_table"].long()
     n = pt.numel() * page
@@ -680,9 +710,12 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     ks[P : P + T] = k_scale
     s = torch.einsum("thd,kd->thk", q8.float(), kk)
     logits = (torch.relu(s) * weights_out[:, :, None]).sum(1) * ks[None, :]
-    return dict(
+    out = dict(
         k8=k8, k_scale=k_scale, gates=gate_bf, q8=q8, weights=weights_out, logits=logits
     )
+    if folded:
+        out.update(row_scale=row_scale, signs=signs)
+    return out
 
 
 # -------------------------------------------------------------------- MTP draft

@@ -93,6 +93,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertEqual(
                     backend.canonicalizes_reduction_loop_blocks(), name == "cute"
                 )
+                # A TPU's argmax returned the last of equal maxima.
+                self.assertEqual(
+                    backend.argreduce_returns_first_extremum, name != "pallas"
+                )
                 self.assertFalse(backend.prefers_wall_clock_bench())
                 triton_barriers = codegen_name == "triton" and name != "tileir"
                 self.assertEqual(backend.uses_triton_compiler, name == "triton")

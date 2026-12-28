@@ -25,6 +25,7 @@ from typing import cast
 import torch
 
 from ..ast_extension import clone_ast
+from ..ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..ast_read_writes import binding_names
 from ._ast_pass_utils import COMPARISON_CALLS
@@ -75,6 +76,7 @@ _DTYPE_INFO = {
 # bool row's marker (``cute_bool_byte_packets``) loads one packed integer.
 _STORE_DTYPE_INFO = {
     **_DTYPE_INFO,
+    "cutlass.Int64": ("cutlass.Uint64", 8, "_cute_store_u64_vec"),
     "cutlass.Float8E4M3FN": ("cutlass.Uint8", 1, "_cute_store_fp8e4m3fn_vec"),
     "cutlass.Float8E5M2": ("cutlass.Uint8", 1, "_cute_store_fp8e5m2_vec"),
     "cutlass.Boolean": ("cutlass.Uint8", 1, "_cute_store_u8_vec"),
@@ -87,8 +89,7 @@ _PREDICATED_LANE_DTYPES = frozenset(
 # Element bytes of each generated ``NAME(pointer, values)`` packet flush; the
 # lane passes treat exactly these helpers as one store of ``values``.
 PACKET_STORE_BYTES = {
-    **{helper: itemsize for _carrier, itemsize, helper in _STORE_DTYPE_INFO.values()},
-    "_cute_store_u64_vec": 8,
+    helper: itemsize for _carrier, itemsize, helper in _STORE_DTYPE_INFO.values()
 }
 
 
@@ -102,6 +103,14 @@ def _marker_call(node: ast.AST, name: str, nargs: int) -> ast.Call | None:
     ):
         return node
     return None
+
+
+def _keep_access_regions(scalar: ast.Call, packet: ast.expr) -> None:
+    """Record on ``packet`` the elements that the access ``scalar`` covers in the tile
+    program (``HELION_ACCESS_REGIONS_ATTR``), which hold its lanes."""
+    regions = getattr(scalar, HELION_ACCESS_REGIONS_ATTR, None)
+    if regions is not None:
+        setattr(packet, HELION_ACCESS_REGIONS_ATTR, regions)
 
 
 def _literal(node: ast.AST, typ: type[int | str]) -> int | str | None:
@@ -1633,13 +1642,28 @@ def _safe_base_pointer(
     offset = _sum_terms(
         [term for index, term in enumerate(terms) if index != iterator_index]
     )
+    # _cute_scalar_pointer_expr casts every stride to the offset type, even
+    # when the lane index inside the product is narrower. CuTe rejects
+    #     Int64(i) * Int64(x.layout.stride[0]) if mask else Int32(0)
+    # with TYPE_CONDITIONAL_BRANCH_MISMATCH. Use the stride's cast for zero.
+    index_type = "cutlass.Int32"
+    for term in terms:
+        if (
+            isinstance(term, ast.BinOp)
+            and isinstance(term.op, ast.Mult)
+            and isinstance(stride := term.right, ast.Call)
+            and len(stride.args) == 1
+            and _tensor_stride_reference(stride.args[0]) is not None
+        ):
+            index_type = ast.unparse(stride.func)
+            break
     return ast.BinOp(
         left=_clone_expr(iterator),
         op=ast.Add(),
         right=ast.IfExp(
             test=_clone_expr(guard),
             body=offset,
-            orelse=ast.parse("cutlass.Int32(0)", mode="eval").body,
+            orelse=ast.parse(f"{index_type}(0)", mode="eval").body,
         ),
     )
 
@@ -1796,10 +1820,11 @@ class _HoistedPacket:
     loop that loads the same packet."""
 
     name: str
-    # Tensors the packet reads (None: unresolved) and names its address reads.
+    # Tensors the packet reads (None: unresolved) and the names that its
+    # address and its guard read.
     roots: frozenset[str] | None
     names: frozenset[str]
-    # Whether its address reads an element of a name (``offs[0]``; a layout's
+    # Whether one of them reads an element of a name (``offs[0]``; a layout's
     # ``stride[0]`` is no fragment).
     reads_elements: bool
 
@@ -1876,15 +1901,15 @@ class _BranchLocalPersistentVectorizer:
     @staticmethod
     def _restore_store(marker: ast.Call) -> list[ast.stmt]:
         pointer, value, mask = marker.args[3:]
-        store = ast.Expr(
-            value=ast.Call(
-                func=ast.Attribute(
-                    value=_clone_expr(pointer), attr="store", ctx=ast.Load()
-                ),
-                args=[_clone_expr(value)],
-                keywords=[],
-            )
+        call = ast.Call(
+            func=ast.Attribute(
+                value=_clone_expr(pointer), attr="store", ctx=ast.Load()
+            ),
+            args=[_clone_expr(value)],
+            keywords=[],
         )
+        _keep_access_regions(marker, call)
+        store = ast.Expr(value=call)
         if isinstance(mask, ast.Constant) and mask.value is None:
             return [store]
         return [
@@ -2094,14 +2119,18 @@ class _BranchLocalPersistentVectorizer:
         through the tail's constants."""
         assert isinstance(loop.target, ast.Name)
         lane_var = loop.target.id
-        # ``names_written`` adds the targets of the loops nested in the lane
-        # loop, which ``ReadWrites`` skips: an address reading an inner loop's
-        # index changes inside the lane loop, so it stays there.
-        all_local_writes = {
-            self._canonical(name)
+        # What each statement changes, at any depth.  ``binding_names`` adds the
+        # targets of the loops nested in the lane loop, which ``ReadWrites``
+        # skips: an address reading an inner loop's index changes inside the
+        # lane loop, so it stays there.
+        changes = [
+            {
+                self._canonical(name)
+                for name in {*ReadWrites.from_ast(stmt).writes, *binding_names(stmt)}
+            }
             for stmt in loop.body
-            for name in set(ReadWrites.from_ast(stmt).writes) | names_written(stmt)
-        }
+        ]
+        all_local_writes = set().union(*changes)
         fragments = {
             self._canonical(name)
             for stmt in loop.body
@@ -2127,6 +2156,8 @@ class _BranchLocalPersistentVectorizer:
                 if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
             }
         definitions: dict[str, ast.expr] = {}
+        # Each definition's own name and the names it reads.
+        definition_names: dict[str, set[str]] = {}
 
         @cache
         def outer_definitions() -> dict[str, ast.expr]:
@@ -2281,7 +2312,8 @@ class _BranchLocalPersistentVectorizer:
                             if hoisted is not None:
                                 # Nothing since the earlier loop's packet was
                                 # loaded may have written it or rebound a
-                                # name of its address (``_invalidate_hoisted``).
+                                # name of its address or its guard
+                                # (``_invalidate_hoisted``).
                                 vec_names.append(hoisted.name)
                                 continue
                             vec_name = self._fresh("_persistent_branch_vec")
@@ -2320,20 +2352,33 @@ class _BranchLocalPersistentVectorizer:
                                     kwargs=policy.load_kwargs,
                                 )
                             vector_load = ast.parse(load_source, mode="eval").body
+                            _keep_access_regions(scalar_load, vector_load)
                             before.append(
                                 ast.Assign(
                                     targets=[ast.Name(id=vec_name, ctx=ast.Store())],
                                     value=vector_load,
                                 )
                             )
+                            # The later loop below takes no packet of the first:
+                            #
+                            #     vec = _cute_load_v16b_if(base, keep, 8, ...)
+                            #     for synthetic_lane_1 in ...: ...
+                            #     keep = operator.ge(indices_0, 2)
+                            #     for synthetic_lane_1 in ...: ...
+                            reads = [base] if guard is None else [base, guard]
                             self.hoisted[key] = _HoistedPacket(
                                 vec_name,
                                 self._pointer_roots(base),
-                                frozenset(map(self._canonical, names_read(base))),
+                                frozenset(
+                                    self._canonical(name)
+                                    for read in reads
+                                    for name in names_read(read)
+                                ),
                                 any(
                                     isinstance(node, ast.Subscript)
                                     and isinstance(node.value, ast.Name)
-                                    for node in ast.walk(base)
+                                    for read in reads
+                                    for node in ast.walk(read)
                                 ),
                             )
                         packet, element_index = (
@@ -2474,13 +2519,13 @@ class _BranchLocalPersistentVectorizer:
                                 ),
                                 ctx=ast.Load(),
                             )
-                        flush = ast.Expr(
-                            value=ast.Call(
-                                func=ast.Name(id=store_helper, ctx=ast.Load()),
-                                args=[base, values],
-                                keywords=[],
-                            )
+                        packet_store = ast.Call(
+                            func=ast.Name(id=store_helper, ctx=ast.Load()),
+                            args=[base, values],
+                            keywords=[],
                         )
+                        _keep_access_regions(store_marker, packet_store)
+                        flush = ast.Expr(value=packet_store)
                         after.append(
                             flush
                             if guard is None
@@ -2493,7 +2538,21 @@ class _BranchLocalPersistentVectorizer:
                     continue
 
             rewritten_body.append(stmt)
-            definitions.update(_single_name_definitions([stmt]))
+            # A definition holds until its name or one that it reads changes,
+            # in a branch or a nested loop too (inside of them the code reads
+            # copies, which have no definition here)::
+            #
+            #     keep = operator.lt(r, 512)
+            #     if flag:
+            #         keep = operator.ge(r, 512)  # ``r < 512`` guards no packet
+            for name, names in list(definition_names.items()):
+                if not names.isdisjoint(changes[stmt_index]):
+                    del definitions[name], definition_names[name]
+            for name, value in _single_name_definitions([stmt]).items():
+                definitions[name] = value
+                definition_names[name] = set(
+                    map(self._canonical, {name, *names_read(value)})
+                )
             if collector is not None:
                 sunk[stmt_index] = (collector, after[flushes_from:])
 
@@ -2598,9 +2657,9 @@ class _BranchLocalPersistentVectorizer:
     def _invalidate_hoisted(self, statement: ast.stmt) -> None:
         """Forget the hoisted packets ``statement`` may write (a call that
         may write memory it does not name, ``call_write_roots``, writes all
-        of them) or whose address names it rebinds.  A store into an element,
-        through any name, ends the packets whose address reads an element of
-        a name: another name may hold the fragment
+        of them) or whose address or guard names it rebinds.  A store into an
+        element, through any name, ends the packets of which one reads an
+        element of a name: another name may hold the fragment
         (``alias = offs; alias[0] = 8``)."""
         if not self.hoisted:
             return

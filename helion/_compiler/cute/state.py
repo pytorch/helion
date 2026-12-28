@@ -244,6 +244,10 @@ class CuteEnvState:
     # ``vloop_sink_reduction_layout_disabled`` meanwhile.
     vloop_sink_reduction_layout_planned: bool = False
     vloop_sink_reduction_layout_disabled: bool = False
+    # Roots whose products over whole tiles stay in the scalar loop: set by
+    # ``generate_ast`` while it regenerates a kernel in which the operand copies
+    # of the tensor cores did not fit (``WholeTileProductsTooLarge``).
+    scalar_whole_tile_roots: frozenset[int] = frozenset()
     # ``resident_while_plan``'s memo for the traced graphs, which live as
     # long as the environment (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -679,9 +683,11 @@ class CuteTcgen05State:
     # preferred body's (the A/B TMA atoms built without the multicast across
     # the cluster's N lanes): preferred name -> fallback name.
     fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
-    # Device tensor name -> Cutlass dtype string for direct-store kernels that
-    # omit ``tcgen05_d_tma`` (emitted as ``_helion_cute_compiled_dtypes`` so
-    # ``launcher._validate_compiled_dtypes`` still validates their output dtype).
+    # Device tensor name -> Cutlass dtype string for the tensors whose element
+    # type a kernel states itself (emitted as ``_helion_cute_compiled_dtypes``
+    # and compared by ``launcher._validate_compiled_dtypes``): among them the
+    # output of a direct-store kernel that omits ``tcgen05_d_tma``, the SIMT
+    # GEMV tensors and the blocked int32 prefix's source and destination.
     compiled_dtypes: dict[str, str] = dataclasses.field(default_factory=dict)
     # Dual-accumulator stacked-B (``tcgen05/dual_b.py``): secondary -> primary
     # addmm FX node map and matched dual-B epilogue plans keyed by primary dot.
@@ -832,6 +838,13 @@ class CuteLaneState:
     # the bytes of the in-bounds anchor.  The exact division reads them as
     # it reads a masked select (``hoist_loop_invariant_recip``).
     unselected_packets: set[str] = dataclasses.field(default_factory=set)
+    # The lane loops of full slices, by lane variable: the slice's block.  The
+    # number in a variable's name is no block: a second loop over block 1 is
+    # ``reduction_vec_lane_2``.
+    full_slice_lanes: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The variables that tell whether a chunk of a rolled full slice lies inside
+    # it (``LaneLoopContext.chunk_full_var``).
+    whole_chunk_flags: set[str] = dataclasses.field(default_factory=set)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
@@ -1006,6 +1019,13 @@ class CuteLaneState:
     shared_reduce_launch_block: tuple[int, int, int] | None = None
     # A warp-local fragment consumes, but does not set, the final CTA dimensions.
     shared_fragment_uses_warps: bool = False
+    # A computed matrix gather uses the x coordinate as the hardware lane.
+    register_gather_x_warp: bool = False
+    # Whether the root's writes leave each element to one thread
+    # (``warp_gather._owned_matrix_writes``), by (lane block, row block).
+    warp_gather_writes: dict[tuple[int, int], bool] = dataclasses.field(
+        default_factory=dict
+    )
     # Minimum x threads required by the warp-partitioned row sums in this
     # kernel. Zero means that no row-sum partition was emitted.
     warp_row_threads: int = 0

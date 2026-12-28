@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+from functools import cached_property
 import math
 from typing import TYPE_CHECKING
 from typing import cast
@@ -31,9 +32,13 @@ from .fragment_context import DirectStoreSink
 from .fragment_context import Fragment
 from .fragment_context import FragmentContext
 from .fragment_context import HostTensor
+from .fragment_context import HostWindow
 from .fragment_context import _resolve
+from .fragment_context import subscript_reads
 from .fragment_indexing import memory_index_coordinates
 from .fragment_slab_loads import uniform_integer_expr
+from .fragment_vector_io import copy_atom
+from .fragment_vector_io import launched_packet_layout
 from .handler_ops import scalar_value_dtype
 from .local_atomic import local_indexed_load
 from .register_loads import has_opaque_inline_asm
@@ -41,7 +46,10 @@ from .register_loads import host_load_is_readonly
 from .register_loads import lane_private_load
 from .register_snapshots import SnapshotBinding
 from .register_snapshots import snapshot_logical_shape
+from .row_carry_terms import empty_if
+from .row_carry_terms import empty_loop
 from .scalar_fragment_assertion import check_host_subscripts
+from .sibling_packet_loads import SiblingPacketLoads
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -55,6 +63,10 @@ if TYPE_CHECKING:
 
 class FragmentMemoryEmitter(FragmentContext):
     """Loads and stores between host tensors and staged fragments."""
+
+    @cached_property
+    def sibling_packet_loads(self) -> SiblingPacketLoads:
+        return SiblingPacketLoads(self.env, self.graphs)
 
     def tile_index_and_mask(
         self,
@@ -97,8 +109,60 @@ class FragmentMemoryEmitter(FragmentContext):
             return None
         return lanes
 
+    def copy_host_packet(
+        self,
+        tensor: HostTensor,
+        address: Callable[[tuple[str, ...]], tuple[str, str]],
+        coords: tuple[str, ...],
+        packet: str,
+        dtype: torch.dtype,
+        lanes: int,
+        *,
+        store: bool,
+    ) -> None:
+        """Guard a row packet or direct-store pair against a changed pointer residue.
+
+        Host views may move to a different residue after the original bind.
+        Each scalar in the fallback uses the same address and predicate as
+        the ordinary element walk; a false load mask retains the filled zero.
+        """
+
+        row, first = coords[:-1], coords[-1]
+        pointer, live = address(coords)
+        dim = tensor.value.ndim - 1
+        last_size = self.static_extent(tensor.value.shape[-1])
+        assert last_size is not None
+        branch = empty_if(
+            self.predicate(
+                [
+                    *launched_packet_layout(tensor, lanes, lanes * dtype.itemsize),
+                    f"{tensor.name}.shape[{dim}] == {last_size}",
+                ]
+            )
+        )
+        scalar = self.dtype(dtype)
+        placed = f"cute.make_tensor({pointer}.align({lanes * dtype.itemsize}), cute.make_layout(({lanes},)))"
+        operands = f"{packet}, {placed}" if store else f"{placed}, {packet}"
+        with self.cg.set_statements(cast("list[ast.AST]", branch.body)):
+            self.emit(
+                f"if {live}:\n    cute.copy({copy_atom(scalar, bits=8 * lanes * dtype.itemsize)}, {operands})"
+            )
+        lane = self.df.new_var("fragment_scalar_lane")
+        loop = empty_loop(f"for {lane} in cutlass.range_constexpr({lanes})")
+        with self.cg.set_statements(cast("list[ast.AST]", loop.body)):
+            element, mask = address((*row, f"({first}) + {lane}"))
+            move = (
+                f"{element}.store({packet}[{lane}])"
+                if store
+                else f"{packet}[{lane}] = {self.cast(f'{element}.load()', dtype)}"
+            )
+            self.emit(f"if {mask}:\n    {move}")
+        branch.orelse = [loop]
+        self.cg.add_statement(branch)
+
     def vector_load(
         self,
+        tensor: HostTensor,
         value: Fragment,
         shape: tuple[int, ...],
         lanes: int,
@@ -110,7 +174,6 @@ class FragmentMemoryEmitter(FragmentContext):
         and one predicate per packet, a vector global load into registers
         (zeros when the packet is out of bounds, like the scalar walk) and a
         vector store into the dense staged rows."""
-        from .fragment_vector_io import copy_atom
 
         self.held.append(value)
         result = self.allocate(value)
@@ -123,15 +186,19 @@ class FragmentMemoryEmitter(FragmentContext):
         def body(coords: tuple[str, ...]) -> None:
             inner = self.df.new_var("fragment_packet_inner")
             self.emit(f"{inner} = ({coords[-1]}) * {lanes}")
-            pointer, mask = address((*coords[:-1], inner))
             packet = self.df.new_var("fragment_packet")
             self.emit(
                 f"{packet} = cute.make_rmem_tensor(cute.make_layout(({lanes},)), {scalar})"
             )
             self.emit(f"{packet}.fill({scalar}(0))")
-            self.emit(
-                f"if {mask}:\n"
-                f"    cute.copy({atom}, cute.make_tensor({pointer}.align({lanes * value.dtype.itemsize}), cute.make_layout(({lanes},))), {packet})"
+            self.copy_host_packet(
+                tensor,
+                address,
+                (*coords[:-1], inner),
+                packet,
+                value.dtype,
+                lanes,
+                store=False,
             )
             flat = self.flatten((*coords[:-1], inner), physical)
             self.emit(
@@ -156,15 +223,11 @@ class FragmentMemoryEmitter(FragmentContext):
     ) -> None:
         """Store a window through 16-byte packets: the value recipe is
         evaluated per lane into registers, then one predicated vector store."""
-        from .fragment_vector_io import copy_atom
-
         scalar = self.dtype(tensor.value.dtype)
-        atom = copy_atom(scalar)
 
         def body(coords: tuple[str, ...]) -> None:
             inner = self.df.new_var("fragment_packet_inner")
             self.emit(f"{inner} = ({coords[-1]}) * {lanes}")
-            pointer, mask = address((*coords[:-1], inner))
             packet = self.df.new_var("fragment_packet")
             self.emit(
                 f"{packet} = cute.make_rmem_tensor(cute.make_layout(({lanes},)), {scalar})"
@@ -172,9 +235,14 @@ class FragmentMemoryEmitter(FragmentContext):
             for lane in range(lanes):
                 lane_coords = (*coords[:-1], f"{inner} + {lane}")
                 self.emit(f"{packet}[{lane}] = {stored_value(lane_coords)}")
-            self.emit(
-                f"if {mask}:\n"
-                f"    cute.copy({atom}, {packet}, cute.make_tensor({pointer}.align({lanes * tensor.value.dtype.itemsize}), cute.make_layout(({lanes},))))"
+            self.copy_host_packet(
+                tensor,
+                address,
+                (*coords[:-1], inner),
+                packet,
+                tensor.value.dtype,
+                lanes,
+                store=True,
             )
 
         self.elements((*shape[:-1], shape[-1] // lanes), body)
@@ -387,6 +455,15 @@ class FragmentMemoryEmitter(FragmentContext):
             self.emit(f"if {live}:\n    {result} = {value}")
             return result
 
+        window = offset if extent is None else slice(offset, offset + extent)
+        items = [
+            window
+            if dim == group.window_dim
+            else 0
+            if kind in ("const", "uniform")
+            else slice(None)
+            for dim, (kind, _) in enumerate(group.descriptors)
+        ]
         # A padded member's read emits its guard at the consumer's coordinate.
         # Mark it nonresident so a scan materializes its input before the
         # backedge, while an elementwise sum can read both windows in place.
@@ -400,6 +477,7 @@ class FragmentMemoryEmitter(FragmentContext):
             original.logical_domain,
             cheap=not padded,
             physical_row=None if padded else slab.physical_row,
+            tile_reads=None if padded else subscript_reads(slab, items),
         )
 
     def load_slab(self, group: SlabGroup) -> Fragment:
@@ -558,7 +636,7 @@ class FragmentMemoryEmitter(FragmentContext):
             and host_base_aligned(self.env, fake)
         ):
             result = self.vector_load(
-                value, slab_shape, lanes, address, batched=batched
+                tensor, value, slab_shape, lanes, address, batched=batched
             )
         else:
             result = self.materialize(value, batched=batched)
@@ -858,8 +936,9 @@ class FragmentMemoryEmitter(FragmentContext):
                 ):
                     return None
                 direct.shape = shape
-                direct.dtype = tensor.value.dtype
                 direct.address = address
+                direct.tensor = tensor
+                direct.window = HostWindow(tensor, indices, index_coordinates, address)
                 direct.lanes = (
                     self.row_packet_lanes(
                         tensor, indices, values, shape, output.dtype, index_coordinates
@@ -997,7 +1076,16 @@ class FragmentMemoryEmitter(FragmentContext):
                 )
                 if isinstance(value, Fragment)
             )
-            result = dataclasses.replace(loaded_fragment, dependencies=dependencies)
+            result = dataclasses.replace(
+                loaded_fragment,
+                dependencies=dependencies,
+                # A packet tests the predicate of its first element alone.
+                window=(
+                    HostWindow(tensor, indices, index_coordinates, address)
+                    if mask_value is None
+                    else None
+                ),
+            )
             if (
                 carry_packet is not None
                 and mask_value is None
@@ -1009,7 +1097,6 @@ class FragmentMemoryEmitter(FragmentContext):
                 and carry_packet.accepts_indices(indices)
             ):
                 from .fragment_vector_io import contiguous_packet_lanes
-                from .fragment_vector_io import host_base_aligned
 
                 inner = next(i for i in reversed(indices) if i is not None)
                 proxy = inner.meta.get("val") if isinstance(inner, Node) else None
@@ -1032,8 +1119,7 @@ class FragmentMemoryEmitter(FragmentContext):
                         result,
                         address,
                         node=node,
-                        base=f"{tensor.name}.iterator",
-                        aligned=host_base_aligned(self.env, tensor.value),
+                        tensor=tensor,
                     )
             return result
         if (
@@ -1125,7 +1211,7 @@ class FragmentMemoryEmitter(FragmentContext):
         )
         if lanes is not None:
             result = self.vector_load(
-                loaded_fragment, shape, lanes, address, batched=batched
+                tensor, loaded_fragment, shape, lanes, address, batched=batched
             )
             self.pending_barrier = batched
             return result
@@ -1134,6 +1220,12 @@ class FragmentMemoryEmitter(FragmentContext):
         ) and host_load_is_readonly(node, self.env, self.graphs):
             from .packet_loads import materialize_packet_load
 
+            sibling = self.sibling_packet_loads.stage(
+                self, node, tensor, loaded_fragment, address, batched=batched
+            )
+            if sibling is not None:
+                self.pending_barrier = batched
+                return sibling
             index_values = (
                 values[index] for index in indices if isinstance(index, Node)
             )

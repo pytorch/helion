@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import importlib.metadata
 import logging
+import re
 import subprocess
 
 from packaging.version import InvalidVersion
@@ -25,7 +26,7 @@ from packaging.version import Version
 
 log = logging.getLogger(__name__)
 
-# The cute backend hard-requires the CuTe DSL 4.8.1 API generation, the
+# The cute backend hard-requires the CuTe DSL 4.8.1 API generation or newer, the
 # apache-tvm-ffi package, and CUDA >= 13. ``check_cute_backend_requirements``
 # (wired through ``CuteBackend.validate_environment``) enforces this up front so
 # the rest of the backend can assume the modern APIs unconditionally rather than
@@ -34,9 +35,13 @@ CUTE_MIN_CUDA_VERSION = "13"
 # Central validated CuTe compatibility generation. A bump must revalidate the
 # raw tcgen05 runtime-N PTX fallback in ``cute_mma`` alongside the typed APIs;
 # the pin-consistency test makes every checked-in DSL upgrade pass this line.
-CUTE_VALIDATED_VERSION = Version("4.8.1")
-CUTE_MIN_VERSION = CUTE_VALIDATED_VERSION
-CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION = CUTE_VALIDATED_VERSION
+CUTE_VALIDATED_VERSION = Version("4.9.0")
+CUTE_MIN_VERSION = Version("4.8.1")
+# Written out, not taken from the two above: a new pin has to revalidate the PTX.
+CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS = (Version("4.8.1"), Version("4.9.0"))
+CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES = " or ".join(
+    str(version) for version in CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS
+)
 L2_EVICT_LAST_STORE_ABI_VERSION = 1
 
 
@@ -52,10 +57,13 @@ def fixed_l2_evict_last_store_policy_supported(
     target_device_capability: tuple[int, int] | None,
     cuda_version: str | None,
 ) -> bool:
-    """Whether the validated opaque store-policy descriptor is safe to emit.
+    """Whether the validated opaque store-policy descriptors are safe to emit.
 
-    The descriptor was obtained from CUDA 13 for SM103.  Keep this probe free
-    of CuTe imports so config normalization can use it before backend setup.
+    The evict-last descriptor was obtained from CUDA 13 for SM103, and the
+    scalar stores of ``cute_scalar_store_policy`` pass it and the evict-first
+    one (``cache_hint_forms.L2_EVICT_FIRST_POLICY``) under the same gate.
+    Keep this probe free of CuTe imports so config normalization can use it
+    before backend setup.
     """
 
     return target_device_capability == (10, 3) and bool(
@@ -106,17 +114,16 @@ def installed_cute_dsl_version() -> Version | None:
 
 
 def tcgen05_runtime_n_ptx_compatible() -> bool:
-    """Whether the installed DSL matches the raw runtime-N PTX validation."""
+    """Whether the raw runtime-N PTX is validated on the installed DSL."""
 
     installed = _installed_cute_dsl_version().version
-    if installed is None:
-        return False
-    return installed == CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION
+    return installed in CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSIONS
 
 
 @lru_cache(maxsize=1)
 def warn_tcgen05_runtime_n_ptx_fallback() -> None:
-    """Warn once when a grouped worklist needs the newer-DSL fallback.
+    """Warn once when a grouped worklist needs the fallback of a DSL release
+    that the raw PTX was not validated on.
 
     This is intentionally separate from the side-effect-free compatibility
     probe. Callers invoke the warning only after proving a grouped N,M worklist
@@ -124,20 +131,18 @@ def warn_tcgen05_runtime_n_ptx_fallback() -> None:
     """
 
     installed = _installed_cute_dsl_version().version
-    if installed is None:
+    if installed is None or tcgen05_runtime_n_ptx_compatible():
         return
-    if installed > CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION:
-        log.warning(
-            "Installed nvidia-cutlass-dsl %s is newer than the exact %s version "
-            "validated for grouped tcgen05 runtime-N PTX. Grouped runtime-N "
-            "compiler seeds and promoted defaults are disabled; explicit "
-            "runtime-direct worklist configs fall back to typed static-width "
-            "MMA, including for ragged source-M tails. Use %s for the validated "
-            "narrow runtime-N path.",
-            installed,
-            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION,
-            CUTE_TCGEN05_RUNTIME_N_PTX_VALIDATED_VERSION,
-        )
+    log.warning(
+        "Installed nvidia-cutlass-dsl %s is not a release validated for grouped "
+        "tcgen05 runtime-N PTX (%s). Grouped runtime-N compiler seeds and "
+        "promoted defaults are disabled; explicit runtime-direct worklist "
+        "configs fall back to typed static-width MMA, including for ragged "
+        "source-M tails. Use %s for the validated narrow runtime-N path.",
+        installed,
+        CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES,
+        CUTE_TCGEN05_RUNTIME_N_PTX_RELEASES,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -224,43 +229,114 @@ def emit_producer_tail_tma_umma(
     return f"{indent}{pipeline_expr}.producer_tail({state_expr})"
 
 
-@lru_cache(maxsize=1)
-def _nvdisasm_binary() -> str | None:
-    """The ``nvdisasm`` binary installed here: the one the
-    ``nvidia-cuda-nvdisasm`` wheel ships (installed by Helion's cute extra
-    and installer through the DSL libraries' SASS extra), else one on ``PATH`` or under
-    ``CUDA_HOME``; None when there is none."""
+def _nvdisasm_candidates() -> list[str]:
+    """The ``nvdisasm`` binaries installed here, in the order the SASS checks
+    try them: the one the ``nvidia-cuda-nvdisasm`` wheel ships (installed by
+    Helion's cute extra and installer through the DSL libraries' SASS
+    extra), the first one on ``PATH``, then the ones under ``CUDA_HOME`` and
+    ``CUDA_PATH``; each path once with its symlinks resolved."""
     import os
     import shutil
 
+    found: list[str] = []
     try:
         dist = importlib.metadata.distribution("nvidia-cuda-nvdisasm")
     except importlib.metadata.PackageNotFoundError:
         dist = None
     if dist is not None and dist.files is not None:
-        for entry in dist.files:
-            if entry.name == "nvdisasm":
-                path = str(dist.locate_file(entry))
-                if os.path.isfile(path):
-                    return path
-    found = shutil.which("nvdisasm")
-    if found is not None:
-        return found
-    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
-    if cuda_home:
-        candidate = os.path.join(cuda_home, "bin", "nvdisasm")
-        if os.path.isfile(candidate):
-            return candidate
-    return None
+        found.extend(
+            str(dist.locate_file(entry))
+            for entry in dist.files
+            if entry.name == "nvdisasm"
+        )
+    on_path = shutil.which("nvdisasm")
+    if on_path is not None:
+        found.append(on_path)
+    for variable in ("CUDA_HOME", "CUDA_PATH"):
+        root = os.environ.get(variable)
+        if root:
+            found.append(os.path.join(root, "bin", "nvdisasm"))
+    candidates: list[str] = []
+    files: set[str] = set()
+    for path in found:
+        if os.path.isfile(path) and os.path.realpath(path) not in files:
+            files.add(os.path.realpath(path))
+            candidates.append(path)
+    return candidates
 
 
 # Seconds ``nvdisasm --version`` may take (it answers in milliseconds).
 _NVDISASM_PROBE_TIMEOUT_S = 30
+# The toolkit release ``nvdisasm --version`` names, as in "Cuda compilation
+# tools, release 13.0, V13.0.85".
+_NVDISASM_RELEASE_RE = re.compile(rb"Cuda compilation tools, release (\d+)\.(\d+)")
+
+
+def _nvdisasm_failure(tool: str) -> str | None:
+    """Why ``tool`` is no disassembler for the SASS checks (None: it is one).
+
+    It has to run, and its ``--version`` has to name a CUDA release no older
+    than the one the backend requires (``CUTE_MIN_CUDA_VERSION``): an older
+    ``nvdisasm`` answers ``--version`` but may not decode the cubins the
+    DSL's CUDA 13 assembler writes (CUDA 12.8's stops with "Cannot decode
+    architecture 'SM103'"), and with it taken every hinted kernel would be
+    refused at its launch instead of rendering plain.
+
+    Bounded: the probe runs on the compile path, the normalizer's and the
+    seeds', where a disassembler that hangs would hang every compile that
+    reaches mma_dag."""
+    try:
+        result = subprocess.run(
+            [tool, "--version"],
+            capture_output=True,
+            check=False,
+            timeout=_NVDISASM_PROBE_TIMEOUT_S,
+        )
+    except OSError as error:
+        return f"{tool} does not start: {error}"
+    except subprocess.TimeoutExpired:
+        return f"{tool} --version does not answer within {_NVDISASM_PROBE_TIMEOUT_S} s"
+    if result.returncode != 0:
+        return f"{tool} --version exits with status {result.returncode}"
+    release = _NVDISASM_RELEASE_RE.search(result.stdout or b"")
+    if release is None:
+        return f"{tool} --version names no CUDA release"
+    major, minor = (int(part) for part in release.groups())
+    if major < int(CUTE_MIN_CUDA_VERSION):
+        return (
+            f"{tool} is from CUDA {major}.{minor}, older than the CUDA "
+            f"{CUTE_MIN_CUDA_VERSION} the backend requires"
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class _NvdisasmProbe:
+    # The first candidate that runs and is recent enough, or None.
+    path: str | None = None
+    # Without one: each candidate's failure, or that there is none.
+    unusable_reason: str | None = None
 
 
 @lru_cache(maxsize=1)
+def _probe_nvdisasm() -> _NvdisasmProbe:
+    """The disassembler of the SASS checks: the first of
+    ``_nvdisasm_candidates`` that runs and is recent enough
+    (``_nvdisasm_failure``), each probed once per process and within
+    ``_NVDISASM_PROBE_TIMEOUT_S`` seconds."""
+    failures: list[str] = []
+    for tool in _nvdisasm_candidates():
+        failure = _nvdisasm_failure(tool)
+        if failure is None:
+            return _NvdisasmProbe(path=tool)
+        failures.append(failure)
+    return _NvdisasmProbe(unusable_reason="; ".join(failures) or "no nvdisasm binary")
+
+
 def nvdisasm_unusable_reason() -> str | None:
-    """Why the SASS checks have no disassembler here (None: they have one).
+    """Why the SASS checks have no disassembler here (None: they have one):
+    no installed binary runs and is recent enough (``_nvdisasm_failure``),
+    or none is installed.
 
     An installed binary counts only if it runs: the aarch64 build of the CUDA
     13 wheel's ``nvidia/cu13/bin/nvdisasm`` dies at startup on the GB300
@@ -275,45 +351,31 @@ def nvdisasm_unusable_reason() -> str | None:
         CuteSassCheckFailed: The SASS check hinted_cp_async refused kernel
         '_helion__head_sum_logits_batched': could not disassemble: nvdisasm
         failed (-11)
+
+    So the checks take the next candidate that runs and is recent enough
+    (``_probe_nvdisasm``), such as a CUDA toolkit's binary on ``PATH`` or
+    under ``CUDA_HOME``; the reason lists every candidate's failure when none
+    is.
     """
-    tool = _nvdisasm_binary()
-    if tool is None:
-        return "no nvdisasm binary"
-    try:
-        # (bounded: the probe runs on the compile path, the normalizer's and
-        # the seeds', where a disassembler that hangs would hang every
-        # compile that reaches mma_dag)
-        result = subprocess.run(
-            [tool, "--version"],
-            capture_output=True,
-            check=False,
-            timeout=_NVDISASM_PROBE_TIMEOUT_S,
-        )
-    except OSError as error:
-        return f"{tool} does not start: {error}"
-    except subprocess.TimeoutExpired:
-        return f"{tool} --version does not answer within {_NVDISASM_PROBE_TIMEOUT_S} s"
-    if result.returncode != 0:
-        return f"{tool} --version exits with status {result.returncode}"
-    return None
+    return _probe_nvdisasm().unusable_reason
 
 
 def nvdisasm_path() -> str | None:
-    """The ``nvdisasm`` binary the SASS checks disassemble with
-    (``_nvdisasm_binary``), or None when there is none or it does not run
-    (``nvdisasm_unusable_reason``)."""
-    if nvdisasm_unusable_reason() is not None:
-        return None
-    return _nvdisasm_binary()
+    """The ``nvdisasm`` binary the SASS checks disassemble with: the first
+    installed one that runs and is recent enough (``_probe_nvdisasm``), or
+    None when none is (``nvdisasm_unusable_reason``)."""
+    return _probe_nvdisasm().path
 
 
 def hinted_cp_async_available() -> bool:
-    """Whether the mma_dag emitter may hint its staged operand packets
-    (``cp.async.cg.shared.global.L2::cache_hint``).
+    """Whether the compiler may hint its ``cp.async`` copies
+    (``cp.async.cg.shared.global.L2::cache_hint``): the mma_dag emitter's
+    staged operand packets and the row lookahead's slots.
 
     The DSL's assembler has misencoded that form (``sass_check.py``), so the
     launcher verifies every hinted kernel's SASS before it runs; without a
-    disassembler nothing can be verified and the packets stay plain (the
-    normalizer pins every ``load_eviction_policies`` slot to "").
+    disassembler nothing can be verified and the copies stay plain (the
+    normalizer pins every mma_dag ``load_eviction_policies`` slot to "", and
+    the row lookahead copies without a policy).
     """
     return nvdisasm_path() is not None

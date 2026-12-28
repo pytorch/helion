@@ -50,8 +50,9 @@ class PendingCaptureLaunch:
             # Owned cute_cuda_graph scopes release this metadata at graph reset.
             # Raw torch.cuda.graph scopes retain only the guard's bounded maps;
             # no tensor/descriptor allocation is kept alive by the proof state.
+            key = self.before.key
             track_cuda_graph_cache_entry(
-                self.guard, "captures", self.before.key, nodes, ()
+                self.guard, "captures", key, nodes, (), key.capture_id
             )
 
 

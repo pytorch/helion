@@ -853,6 +853,36 @@ class TestFastDispatchKey(unittest.TestCase):
                     _ArgumentDeviceResolver.from_values(args)(args), expected
                 )
 
+    def test_argument_device_resolver_iterates_tuple_subclasses(self) -> None:
+        class Record(NamedTuple):
+            x: torch.Tensor
+
+            def __getitem__(self, key):
+                raise AssertionError("device discovery should use tuple iteration")
+
+        record = Record(torch.empty(1))
+        meta = torch.device("meta")
+        other = Record(torch.empty(1, device=meta))
+        for args, changed in ((record, other), ((record,), (other,))):
+            resolver = _ArgumentDeviceResolver.from_values(args)
+            learned = resolver.path
+            self.assertEqual(_find_argument_device(args), torch.device("cpu"))
+            self.assertEqual(resolver(args), torch.device("cpu"))
+            self.assertEqual(resolver(changed), meta)
+            self.assertIs(resolver.path, learned)
+
+    def test_device_resolver_checks_earlier_mapping_items(self) -> None:
+        class Mapping(dict):
+            def values(self):
+                raise AssertionError("discovery walks items")
+
+        cpu = torch.empty(1)
+        meta = torch.empty(1, device=torch.device("meta"))
+        resolver = _ArgumentDeviceResolver.from_values(({"p": Mapping(), "q": cpu},))
+        changed = ({"p": Mapping(a=meta), "q": cpu},)
+        self.assertEqual(resolver(changed), meta.device)
+        self.assertEqual(resolver(changed), _find_argument_device(changed))
+
     def test_refinement_across_dtype_shape_stride(self) -> None:
         """Every pair of argument lists with different *full* keys must also
         have different *fast* keys -- the property that makes a fast-key hit

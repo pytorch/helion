@@ -37,6 +37,7 @@ from ..ast_read_writes import HELION_ATOMIC_THREAD_AXES_ATTR
 from ..ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from ..ast_read_writes import HELION_FENCE_BARRIER_ATTR
 from ..ast_read_writes import ReadWrites
+from ..ast_read_writes import target_names
 from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..variable_origin import BlockSizeOrigin
@@ -52,6 +53,8 @@ from .cute_reshape import subscript_rebound_block_dims
 from .dtypes import cute_cast_text
 from .dtypes import cute_unsigned_buffer_read
 from .dtypes import cute_unsigned_read
+from .iota_utils import ATOMIC_RANGE_COPIES
+from .iota_utils import range_is_exact_in
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .warp_atomic import warp_atomic_candidate
 
@@ -707,19 +710,50 @@ def _cute_atomic_target_is_private_zero_filled_sum(
 
 
 def _cute_lane_varying_names(
-    statements: Iterable[ast.AST], seeds: Iterable[str]
+    statements: Iterable[ast.AST],
+    seeds: Iterable[str],
+    aliases: Callable[[str], tuple[str, ...]],
 ) -> set[str]:
-    """Names whose values may differ between the lanes of a constexpr vector
-    loop: ``seeds`` (its lane variable, the per-element index) and everything
-    defined from them, transitively through the given statements."""
-    varying = set(seeds)
-    analysed = [ReadWrites.from_ast(stmt) for stmt in statements]
+    """The variables, each by the first of its names (``aliases``), whose
+    values may differ between the lanes of a constexpr vector loop: ``seeds``
+    (its lane variable, the per-element index) and everything defined from
+    them, transitively through the given statements.  A loop assigns ``v_1``
+    by another name, so the guard ``v_1`` of an atomic behind it varies::
+
+        v_1 = idxs >= 0
+        for tile_offset_2 in range(0, 3):
+            v_4 = v_4_copy_0 + vals  # makes no other name of the loop vary
+            v_3 = vals > 0  # ``v_1`` itself in the end
+    """
+    from .memory_ops import cute_written_variables
+
+    def variables(names: Iterable[str]) -> set[str]:
+        return {aliases(name)[0] for name in names}
+
+    # What each statement reads and what it assigns.  All that a loop or a
+    # branch assigns depends on its range or its test as well.
+    flows: list[tuple[set[str], set[str]]] = []
+
+    def collect(statements: Iterable[ast.AST], around: set[str]) -> None:
+        for stmt in statements:
+            if isinstance(stmt, (ast.For, ast.If)):
+                head = stmt.iter if isinstance(stmt, ast.For) else stmt.test
+                reads = around | variables(ReadWrites.from_ast(head).reads)
+                if isinstance(stmt, ast.For):
+                    flows.append((reads, variables(target_names(stmt.target))))
+                collect((*stmt.body, *stmt.orelse), reads)
+            else:
+                reads = around | variables(ReadWrites.from_ast(stmt).reads)
+                flows.append((reads, cute_written_variables(stmt, aliases)))
+
+    collect(statements, set())
+    varying = variables(seeds)
     changed = True
     while changed:
         changed = False
-        for rw in analysed:
-            if set(rw.reads) & varying and not set(rw.writes) <= varying:
-                varying |= set(rw.writes)
+        for reads, writes in flows:
+            if reads & varying and not writes <= varying:
+                varying |= writes
                 changed = True
     return varying
 
@@ -758,6 +792,7 @@ def _cute_vector_atomic_site(
     from .memory_ops import _cute_defer_grid_vector_op
     from .memory_ops import _cute_tile_axis_block_id
     from .memory_ops import cute_reduction_vector_layout_aligned
+    from .memory_ops import cute_written_variables
 
     fx_node = state.fx_node
     if (
@@ -841,17 +876,24 @@ def _cute_vector_atomic_site(
     env = CompileEnvironment.current()
     if not cute_reduction_vector_layout_aligned(env, target, pos, vec_width):
         return False
+    aliases = state.device_function.variable_aliases
     varying = _cute_lane_varying_names(
-        [*owner.lane_setup_statements, *stack[-1]], {vec_lane_var, fact.index_var}
+        [*owner.lane_setup_statements, *stack[-1]],
+        {vec_lane_var, fact.index_var},
+        aliases,
     )
     # The block's own bounds mask is uniform across the chunk (proven above).
     varying.discard(fact.mask_var or "")
     uniform_texts = [
         expr for axis, expr in enumerate(index_exprs) if axis != pos
     ] + predicates
-    for text in uniform_texts:
-        if set(ReadWrites.from_ast(ast.parse(text, mode="eval")).reads) & varying:
-            return False
+    coordinates = {
+        aliases(name)[0]
+        for text in uniform_texts
+        for name in ReadWrites.from_ast(ast.parse(text, mode="eval")).reads
+    }
+    if coordinates & varying:
+        return False
     tensor_name = state.device_function.tensor_arg(target).name
     base_exprs = list(index_exprs)
     base_exprs[pos] = base_index_var
@@ -868,8 +910,24 @@ def _cute_vector_atomic_site(
         # The flush runs after the whole V-loop: a later statement of the
         # body that touches the target would see the atomic out of order.
         site = next((i for i, stmt in enumerate(body) if stmt is scalar), len(body))
-        if any(tensor_name in _tensor_mentions(stmt) for stmt in body[site + 1 :]):
+        later = body[site + 1 :]
+        if any(tensor_name in _tensor_mentions(stmt) for stmt in later):
             return None
+        # One that assigns a coordinate would move the packet.  The flush reads
+        # the value that the coordinate has at the atomic's own place::
+        #
+        #     v_1_first = v_1
+        #     _tile_atomic_vals_1_0.append(value)
+        #     v_3 = v_1 + 1  # ``v_1`` itself in the end
+        assigned = set().union(*(cute_written_variables(s, aliases) for s in later))
+        first = {
+            variable: state.device_function.new_var(f"{variable}_first")
+            for variable in sorted(coordinates & assigned)
+        }
+        body[site:site] = [
+            statement_from_string(f"{name} = {variable}")
+            for variable, name in first.items()
+        ]
         # Shares the store flush numbering so flushes keep source order, and
         # the store site record so the memory-effect checks see the append as
         # a write of the target (``_cute_statement_written_tensors``) and the
@@ -898,6 +956,9 @@ def _cute_vector_atomic_site(
             guard_expr = expr_from_string(guard)
             assert isinstance(guard_expr, ast.expr)
             flush_stmt = ast.If(test=guard_expr, body=[flush_stmt], orelse=[])
+        for node in ast.walk(flush_stmt):
+            if isinstance(node, ast.Name):
+                node.id = first.get(aliases(node.id)[0], node.id)
         flush_stmt = ast.fix_missing_locations(flush_stmt)
         lane_body.insert(context.vloop_position() + 1 + site_index, flush_stmt)
         body_stmt = statement_from_string(
@@ -1282,6 +1343,7 @@ def _cute_atomic_indexed_blocks(
     if any(isinstance(idx, slice) for idx in index):
         from ..utils import compute_slice_size
         from .emitters.memory_access import _cute_resolve_active_slice_block_id
+        from .emitters.memory_access import _cute_tile_position_blocks
 
         target = state.proxy_arg(0)
         assert isinstance(target, torch.Tensor)
@@ -1290,12 +1352,7 @@ def _cute_atomic_indexed_blocks(
         # Match pointer lowering's choice of slice axis, including equal-sized
         # tile dimensions. A slice indexes that axis; it is not a broadcast
         # atomic that should run only on the axis's leader thread.
-        used_block_ids = {
-            block_id
-            for idx in index
-            if isinstance(idx, torch.SymInt)
-            if (block_id := env.get_block_id(idx)) is not None
-        }
+        used_block_ids = _cute_tile_position_blocks(env, index)
         tensor_dim = 0
         for idx in index:
             if idx is None:
@@ -1809,14 +1866,14 @@ def _resolve_tensor_index_iota_node(
             return None
         visited.add(current)
         if current.target is torch.ops.prims.iota.default:
-            return current
-        if current.op == "call_function" and current.target in {
-            _tracing_ops._new_var,
-            _tracing_ops._phi,
-            torch.ops.aten.clone.default,
-            torch.ops.aten.detach.default,
-            torch.ops.prims.convert_element_type.default,
-        }:
+            if all(
+                range_is_exact_in(current, node.meta["val"].dtype) for node in visited
+            ):
+                return current
+            return None
+        if current.op == "call_function" and (
+            current.target is _tracing_ops._phi or current.target in ATOMIC_RANGE_COPIES
+        ):
             arg = current.args[0] if current.args else None
             if not isinstance(arg, torch.fx.Node):
                 return None
@@ -1924,10 +1981,9 @@ def _active_reduction_axis_of_iota(
     from ..compile_environment import CompileEnvironment
     from .emitters.memory_access import _cute_active_index_var
 
-    iota_node = _resolve_tensor_index_iota_node(state, node)
-    if iota_node is None or state.fx_node is None:
+    if node.target is not torch.ops.prims.iota.default or state.fx_node is None:
         return None
-    iota_val = iota_node.meta.get("val")
+    iota_val = node.meta.get("val")
     if not isinstance(iota_val, torch.Tensor) or iota_val.ndim != 1:
         return None
     env = CompileEnvironment.current()

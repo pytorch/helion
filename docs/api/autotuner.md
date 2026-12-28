@@ -162,7 +162,9 @@ before anything is compiled. So a kernel on which nothing compiles reports that 
 (below), which is 40 configs per generation. When no config runs, the search ends
 with a compile error of the first batch of configs that kept one (a batch of which
 nothing compiled keeps one of its compile errors), and with `NoConfigFound` where no
-batch kept one, as when every config gives a wrong result. Under a process group the
+batch kept one, as when every config gives a wrong result. A search that times its
+configs behind another kernel call ends with `NoConfigFound` too where that call took
+the reading of a config, which may run without it. Under a process group the
 search times the untuned config and one batch of random configs, and no further batch;
 where a batch kept a compile error by then and no config ran, it ends with that error
 there, before any seeds that still wait.
@@ -389,8 +391,11 @@ events reads what the other timers read plus the cost of the launch) and does no
 check. Of the searches that
 change timers, only two kinds have such readings: one that times its candidates in
 its own process, which moves to graph replays below 1,024 us, and one that is timed
-behind the kernels before its own in a sequence, which moves to the trace at any
-reading. A search that is timed alone in the benchmark worker moves to the trace
+behind a flushed prelude in a sequence, which moves to the trace at any
+reading. A search behind a prelude with `autotune_prelude_regime="cycle"`
+keeps the cycle timer for every reading, including final selection. It uses
+the fixed improvement threshold and the same contest slack as event timings.
+A search that is timed alone in the benchmark worker moves to the trace
 below 64 us, and a kernel with the flash search surface keeps the events.
 
 The single-pass final verification of `LFBOTreeSearch` also lets the backend's

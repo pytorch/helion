@@ -1719,6 +1719,9 @@ class CuteTcgen05SearchPlan:
     # (``tcgen05_small_n_zero_fills``) over ``min_search_n``, the scalar
     # fallback's block, which stays the floor a provided config keeps.
     small_n_zero_fills: bool = False
+    # An 8-column tile of a K-major B that TMA loads: its rows need a K tile
+    # of ``TCGEN05_SMALL_N_MIN_K_BYTES`` (``enable_cute_tcgen05_search``).
+    narrow_k_major_b: bool = False
     # ``batched_pair_matrix``: the search reaches the 256 x 256 pair tile
     # over each ragged matrix of a batch.
     batched_pair_matrix: bool = False
@@ -2553,6 +2556,14 @@ def _plan_cute_tcgen05_search_candidate(
             simt_gemv_admitted=simt_gemv_admitted,
             tcgen05_family_admitted=not operand_casts,
             small_n_zero_fills=small_n_zero_fills,
+            narrow_k_major_b=(
+                min_search_n == max_search_n == 8
+                and static_k is not None
+                and rhs_source is not None
+                and _tma_aligned(rhs_source)
+                and rhs_logical_major == "col"
+                and lhs.dtype in (torch.float16, torch.bfloat16)
+            ),
             batched_pair_matrix=pair_matrix,
             one_row_tile_narrow_n=one_row_tile_narrow_n,
             batched_pair128_matrix=pair128_matrix,
@@ -3451,6 +3462,19 @@ def enable_cute_tcgen05_search(
             "xyz",
             reason="small-N MMA operands require role-local TMA loads",
         )
+    depth = TCGEN05_SMALL_N_MIN_K_BYTES // lhs.dtype.itemsize
+    if plan.narrow_k_major_b and max_search_k < depth:
+        # An 8-column K-major B tile needs 64-byte rows. This applies
+        # even to N=13, which uses two such tiles. For BF16 at K=16 or
+        # K=24 the only block was 16, whose TMA copies are misaligned.
+        # Let TMA zero-fill the rest of the last block. A registered or
+        # fixed block keeps its bounds and explicit configs keep their tiles.
+        with contextlib.suppress(KeyError):
+            k_spec = spec.block_sizes.block_id_lookup(k_block_id)
+            if k_spec.registered_bounds is None and k_spec.declared_max_size is None:
+                k_spec.allow_overshoot(depth)
+                max_search_k = max(max_search_k, depth)
+            k_spec.autotuner_min = max(k_spec.autotuner_min, depth)
     for axis_name, shape, max_size in (
         ("m", plan.m, max_search_m),
         ("n", plan.n, max_search_n),

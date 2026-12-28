@@ -11,6 +11,7 @@ import torch
 
 from helion._compiler.cute.grouped_row_union import PAIRED_CLC
 from helion._compiler.cute.grouped_row_union import GroupedRowUnionPlan
+from helion._testing.cute_passes import cute_to_core_pass
 from helion._testing.cute_sdk_module import sdk_module as _sdk
 
 pytestmark = pytest.mark.cpu_only
@@ -269,7 +270,7 @@ def test_emitted_scalar_membership_view_roundtrip() -> None:
         assert sdk.module.operation.verify()
         sdk.passmanager.PassManager.parse(
             "builtin.module(canonicalize,cute-desugar,cute-expand-ops,cute-fold-static,"
-            "canonicalize,convert-cute-to-core,canonicalize)"
+            f"canonicalize,{cute_to_core_pass()},canonicalize)"
         ).run(sdk.module.operation)
         assert sdk.module.operation.verify()
         returned = list(block.operations[-1].operands)

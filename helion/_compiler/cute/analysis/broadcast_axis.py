@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 from torch.fx import Node
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import sym_eq
 
 from ....language._tracing_ops import _mask_to
 from ....language.view_ops import subscript
@@ -71,11 +73,17 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
                 return ((source, source_dim),) if index is not None else False
             source_dim += index is not None
         return False
+    # The checks below must not guard on a tile's tracing hint. Comparing
+    # [64] to [tile, 64] with Python shape equality can specialize tile to
+    # 64. The next render can then emit a 64-row fragment for a 128-row
+    # launch stride.
     if node.target is torch.ops.aten.expand.default:
         source_dim = dim - (value.ndim - source_value.ndim)
-        if source_dim < 0 or source_value.shape[source_dim] == 1:
+        if source_dim < 0 or statically_known_true(source_value.shape[source_dim] == 1):
             return True
-        if source_value.shape[source_dim] != value.shape[dim]:
+        if not statically_known_true(
+            source_value.shape[source_dim] == value.shape[dim]
+        ):
             return False
         return ((source, source_dim),)
     if node.target in (
@@ -84,11 +92,22 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         torch.ops.aten.unsqueeze.default,
         torch.ops.aten.squeeze.dim,
     ):
-        source_axes = [i for i, size in enumerate(source_value.shape) if size != 1]
-        output_axes = [i for i, size in enumerate(value.shape) if size != 1]
-        if dim not in output_axes or [source_value.shape[i] for i in source_axes] != [
-            value.shape[i] for i in output_axes
-        ]:
+        source_axes = [
+            i
+            for i, size in enumerate(source_value.shape)
+            if not statically_known_true(size == 1)
+        ]
+        output_axes = [
+            i
+            for i, size in enumerate(value.shape)
+            if not statically_known_true(size == 1)
+        ]
+        if dim not in output_axes or not statically_known_true(
+            sym_eq(
+                [source_value.shape[i] for i in source_axes],
+                [value.shape[i] for i in output_axes],
+            )
+        ):
             return False
         return ((source, source_axes[output_axes.index(dim)]),)
     if not isinstance(node.target, torch._ops.OpOverload) or (
@@ -100,6 +119,9 @@ def _replicated_axis(node: Node, dim: int) -> bool | tuple[tuple[Node, int], ...
         for arg in node.all_input_nodes
         if isinstance(arg.meta.get("val"), torch.Tensor)
     ]
-    if not inputs or any(arg.meta["val"].shape != value.shape for arg in inputs):
+    if any(
+        not statically_known_true(sym_eq(arg.meta["val"].shape, value.shape))
+        for arg in inputs
+    ):
         return False
     return tuple((arg, dim) for arg in inputs)

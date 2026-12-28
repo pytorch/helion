@@ -29,6 +29,7 @@ import gc
 import importlib
 import threading
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 import weakref
 
@@ -38,6 +39,7 @@ from ... import exc
 from ..triton.launcher import stream_queue
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Generator
 
     from torch.cuda import _POOL_HANDLE
@@ -141,7 +143,7 @@ class CudaGraphResources:
         for owner, attribute, key, value in self.cache_entries.values():
             cache = getattr(owner, attribute, None)
             if isinstance(cache, dict) and cache.get(key) is value:
-                cache.pop(key)
+                cache.pop(key, None)
         self.cache_entries.clear()
         self.tensors.clear()
         self.devices.clear()
@@ -170,6 +172,9 @@ class CuteCUDAGraph(torch.cuda.CUDAGraph):
 ACTIVE_CUDA_GRAPH: contextvars.ContextVar[CuteCUDAGraph | None] = (
     contextvars.ContextVar("helion_cute_active_cuda_graph", default=None)
 )
+# The graphs that ``cute_cuda_graph`` captures at the moment, by their ids, each with the
+# stream that its capture began on.
+_GRAPHS_UNDERWAY: dict[int, tuple[CuteCUDAGraph, torch.cuda.Stream]] = {}
 
 
 # Counted captures underway in the process, on any thread, stream or device
@@ -297,14 +302,24 @@ def outside_captures(*, wait: bool) -> Generator[bool, None, None]:
         _CAPTURE_GATE.release()
 
 
+def captured_graph() -> CuteCUDAGraph | None:
+    """The graph that this thread captures with ``cute_cuda_graph``. (A copy of its
+    context names the graph behind the capture's end too.)"""
+    graph = ACTIVE_CUDA_GRAPH.get()
+    return graph if id(graph) in _GRAPHS_UNDERWAY else None
+
+
 def track_cuda_graph_cache_entry(
     owner: object,
     attribute: str,
     key: object,
     value: object,
     tensors: tuple[torch.Tensor, ...],
+    capture_id: int,
 ) -> None:
-    graph = ACTIVE_CUDA_GRAPH.get()
+    """Have the graph of the capture ``capture_id``, into which this thread launches, own
+    the entry ``key`` of the cache ``attribute`` of ``owner``."""
+    graph = captured_graph() or _graph_of_another_thread(capture_id)
     if graph is None:
         # Raw torch.cuda.graph callers are conservatively retained because the
         # CUDA capture ID does not expose the owning Python CUDAGraph lifetime.
@@ -316,6 +331,15 @@ def track_cuda_graph_cache_entry(
         value,
         tensors,
     )
+
+
+def _graph_of_another_thread(capture_id: int) -> CuteCUDAGraph | None:
+    for graph, stream in [*_GRAPHS_UNDERWAY.values()]:
+        # (An invalidated capture is not this one.)
+        with suppress(exc.BackendUnsupported), torch.cuda.stream(stream):
+            if cuda_stream_capture_context(stream.device)[1] == capture_id:
+                return graph
+    return None
 
 
 @contextmanager
@@ -374,7 +398,13 @@ def cute_cuda_graph(
                 capture_error_mode=capture_error_mode,
             ),
         ):
-            yield graph
+            _GRAPHS_UNDERWAY[id(graph)] = graph, torch.cuda.current_stream()
+            try:
+                yield graph
+            finally:
+                # Ahead of the capture's end, behind which another one can begin on the
+                # stream.
+                del _GRAPHS_UNDERWAY[id(graph)]
     except BaseException:
         torch.cuda.set_stream(prior_stream)
         raise
@@ -483,6 +513,74 @@ def cuda_stream_capture_context(device: torch.device) -> tuple[object, int | Non
     )
 
 
+def kernel_cache(
+    cute_kernel: object, attribute: str
+) -> OrderedDict[tuple[object, ...], Any]:
+    """The launch cache ``attribute`` of a kernel, made at its first use. The threads
+    that launch the kernel share that one: another in its place would free a
+    workspace whose address a CUDA graph of the first one's thread replays with."""
+    try:
+        return getattr(cute_kernel, attribute)
+    except AttributeError:
+        return cast("Any", cute_kernel).__dict__.setdefault(attribute, OrderedDict())
+
+
+def mark_newest(
+    cache: OrderedDict[tuple[object, ...], Any], key: tuple[object, ...]
+) -> None:
+    """Make the entry of ``key`` the last one to be dropped. Another thread may have
+    dropped it already (``drop_oldest``). Until then it stays in the cache: a thread
+    that captures a CUDA graph cannot build the grouped metadata that it misses."""
+    with suppress(KeyError):
+        cache.move_to_end(key)
+
+
+def drop_oldest(
+    cache: dict[tuple[object, ...], Any], limit: int, *, eager: bool = False
+) -> None:
+    """Drop the oldest entries of a kernel's launch cache past ``limit``; with
+    ``eager``, count and drop only those that no CUDA graph owns, whose keys end
+    in None (the capture id).
+
+    The threads that launch a kernel share its caches, which no lock guards, and a
+    dropped graph takes its entries out at any point
+    (``CudaGraphResources.release``). So the keys are read in one step, ``list``,
+    and an entry may be gone by the time it is dropped."""
+    keys = [key for key in list(cache) if not eager or key[-1] is None]
+    for key in keys[: max(len(keys) - limit, 0)]:
+        cache.pop(key, None)
+
+
+def kept_for_launch(
+    cute_kernel: object,
+    attribute: str,
+    cache_key: tuple[object, ...],
+    make: Callable[[], torch.Tensor],
+    limit: int,
+) -> torch.Tensor:
+    """The tensor that a kernel's launch cache ``attribute`` keeps for ``cache_key``,
+    which ends in the capture id. ``make`` makes one for the first launch.
+
+    Of two threads that make one, both get the one that the cache keeps: the graph of
+    the first may replay with its address. The graph of a ``cute_cuda_graph`` capture owns
+    its entry, whichever thread launches. That of a raw capture stays, and the others are
+    bounded by ``limit``."""
+    cache = kernel_cache(cute_kernel, attribute)
+    tensor = cache.get(cache_key)
+    capture_id = cast("int | None", cache_key[-1])
+    if tensor is not None and capture_id is None:
+        return tensor
+    if tensor is None:
+        tensor = cache.setdefault(cache_key, make())
+    if capture_id is not None:
+        track_cuda_graph_cache_entry(
+            cute_kernel, attribute, cache_key, tensor, (tensor,), capture_id
+        )
+    else:
+        drop_oldest(cache, limit, eager=True)
+    return tensor
+
+
 MMA_DAG_FIXUP_WORKSPACE_CACHE_LIMIT = 8
 SPLIT_K_WORKSPACE_CACHE_LIMIT = 8
 
@@ -495,7 +593,6 @@ def cached_exchange_workspace(
     device: torch.device,
     nbytes: int,
     zero_from: int,
-    capture_id: int | None,
     limit: int,
 ) -> torch.Tensor:
     """A launcher-owned exchange workspace cached on ``cute_kernel`` under
@@ -503,26 +600,10 @@ def cached_exchange_workspace(
     from ``zero_from`` on are zeroed once at allocation; a captured graph's
     entry is tracked with the graph, eager entries are bounded by ``limit``.
     """
-    try:
-        cache = cast(
-            "OrderedDict[tuple[object, ...], torch.Tensor]",
-            getattr(cute_kernel, attribute),
-        )
-    except AttributeError:
-        cache = OrderedDict()
-        setattr(cute_kernel, attribute, cache)
-    workspace = cache.get(cache_key)
-    if workspace is not None:
+
+    def make() -> torch.Tensor:
+        workspace = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        workspace[zero_from:].zero_()
         return workspace
-    workspace = torch.empty(nbytes, dtype=torch.uint8, device=device)
-    workspace[zero_from:].zero_()
-    cache[cache_key] = workspace
-    if capture_id is not None:
-        track_cuda_graph_cache_entry(
-            cute_kernel, attribute, cache_key, workspace, (workspace,)
-        )
-    else:
-        eager_keys = [key for key in cache if key[-1] is None]
-        while len(eager_keys) > limit:
-            cache.pop(eager_keys.pop(0))
-    return workspace
+
+    return kept_for_launch(cute_kernel, attribute, cache_key, make, limit)

@@ -52,6 +52,7 @@ from .math_templates import bool_extremum_expr
 from .math_templates import nan_extremum_expr
 from .state import cute_codegen_state
 from .state import cute_env_state
+from .uniform_comparison import match_sign_fold
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -772,35 +773,15 @@ def _nan_extremum(
 _NUMERIC_EXTREMA = frozenset({torch.ops.aten.fmax.default, torch.ops.aten.fmin.default})
 
 
-def _is_rand_magnitude(select: Node) -> bool:
-    """Whether ``select`` is ``torch.where(x < 0, -x - 1, x)``, which
-    ``hl.rand`` takes of its int64 words (``random_ops.
-    _uint32_to_uniform_float``).  Its result is not negative, so one of these
-    over another selects nothing: two of them are no chain of extrema.  A
-    subtraction with an ``alpha`` is another value, and no such select."""
-    condition, negative, kept = select.args
-    return (
-        isinstance(condition, torch.fx.Node)
-        and condition.target is torch.ops.aten.lt.Scalar
-        and tuple(condition.args) == (kept, 0)
-        and isinstance(negative, torch.fx.Node)
-        and negative.target is torch.ops.aten.sub.Tensor
-        and tuple(negative.args[1:]) == (1,)
-        and not negative.kwargs
-        and isinstance(negated := negative.args[0], torch.fx.Node)
-        and negated.target is _NEGATION
-        and tuple(negated.args) == (kept,)
-    )
-
-
 def may_be_signed_integer_extremum(node: Node) -> bool:
     """Whether the generated code may take an extremum of signed integers
     for ``node``: a pointwise extremum (``_EXTREMUM_KINDS``, ``torch.fmax``,
     ``torch.fmin``) or a select.  The toolchain makes an extremum of a select
     whose condition orders its two values (``torch.where(a > b, a, b)``),
     whatever copies and conversions lie between the three, so every
-    ``torch.where`` counts but the int64 one of ``hl.rand``
-    (``_is_rand_magnitude``)."""
+    ``torch.where`` counts but the int64 one that ``hl.rand`` takes of its words
+    (``match_sign_fold``).  Its result is not negative, so one of these over
+    another selects nothing: two of them are no chain of extrema."""
     value = node.meta.get("val")
     if not isinstance(value, torch.Tensor) or value.dtype not in (
         torch.int8,
@@ -810,7 +791,7 @@ def may_be_signed_integer_extremum(node: Node) -> bool:
     ):
         return False
     if node.target is torch.ops.aten.where.self:
-        return not (value.dtype == torch.int64 and _is_rand_magnitude(node))
+        return match_sign_fold(node) is None
     return node.target in _EXTREMUM_KINDS or node.target in _NUMERIC_EXTREMA
 
 

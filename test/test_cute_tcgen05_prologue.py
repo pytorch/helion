@@ -64,10 +64,12 @@ def test_split_init_surface_is_pinned_to_the_installed_dsl():
     from helion._compiler.cute.cutedsl_compat import installed_cute_dsl_version
     from helion._compiler.cute.tcgen05_prologue import split_barrier_init_supported
 
-    assert installed_cute_dsl_version() in rt.SPLIT_INIT_VALIDATED_DSL_VERSIONS
+    installed = installed_cute_dsl_version()
+    assert installed is not None
+    assert installed in rt.SPLIT_INIT_VALIDATED_DSL_VERSIONS
     assert (
         tuple(inspect.signature(inspect.unwrap(MbarrierArray.__init__)).parameters)
-        == rt._MBARRIER_ARRAY_INIT_PARAMETERS
+        == rt._MBARRIER_ARRAY_INIT_PARAMETERS[installed]
     )
     assert tuple(f.name for f in dataclasses.fields(PipelineTmaUmma)) == (
         rt._PIPELINE_TMA_UMMA_FIELDS

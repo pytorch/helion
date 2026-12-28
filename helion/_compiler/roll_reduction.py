@@ -24,6 +24,7 @@ from ..language.reduce_ops import histogram
 from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
 from ..language.view_ops import split as hl_split
+from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
 from .aten_lowering import topk_args
 from .compile_environment import CompileEnvironment
@@ -40,6 +41,9 @@ from .runtime_tensor_guards import register_tensor_alias_specializations
 from .runtime_tensor_guards import tensors_have_proven_disjoint_storage
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .aten_lowering import Lowering
     from .compile_environment import BlockSizeInfo
     from .device_ir import DeviceIR
     from .device_ir import RolledReductionInfo
@@ -113,6 +117,8 @@ class ReductionRoller:
         self._inner_has_effect = False
         self._replayed_reads: set[torch.fx.Node] = set()
         self._replay_error: EffectfulReductionReplay | None = None
+        # Values that a loop or a branch has merged, as they were ahead of it.
+        self._merged_values: dict[torch.fx.Node, torch.fx.Node] = {}
 
     def _record_replay_error(self, message: str) -> None:
         # Finish the structural analysis so saved config slots retain their
@@ -593,6 +599,7 @@ class ReductionRoller:
         ``node_args``, and give each of ``outputs`` (the original nodes whose
         values the loop returns, in order) its result in the outer graph, at
         the location of ``first``, the loop's first node."""
+        node_args = [self._ahead_of_its_merge(arg) for arg in node_args]
         graph_id = self.device_ir.add_reduction_loop_graph(
             graph,
             block_index=self.rdim.block_id,
@@ -622,6 +629,41 @@ class ReductionRoller:
             n.meta["val"] = orig_node.meta["val"]
             n.meta["lowering"] = aten_lowering_dispatch[n.target](n)
 
+    def _ahead_of_its_merge(self, value: torch.fx.Node) -> torch.fx.Node:
+        """``value`` for a rolled loop, which stands where its reduction does.
+
+        A loop or a branch ahead of it may have given ``value``'s variable
+        another value since the source read it:
+
+            a = x[row, :]              row_0 = row
+            for t in range(3):         for t in range(3): row = row + 1
+                row = row + 1          for roffset_1 in range(...):
+            y = a.sum(-1)                  a = load(x + row_0 ...)
+
+        The rolled loop then reads a copy from ahead of that statement.  Not in a
+        kernel that updates a tensor in place: ``value`` may have to see that."""
+        from .device_ir import statements_that_rebind
+
+        if HostFunction.current().compiler_state.updates_in_place:
+            return value
+        if value not in self._merged_values:
+            graphs = self.device_ir.graphs
+            statements = [*statements_that_rebind(value, graphs.__getitem__)]
+            if not statements:
+                return value
+            copy: Callable[..., object] = _tracing_ops._new_var
+            lowering: Lowering = APIFuncLowering(copy)
+            if isinstance(value.meta["val"], torch.Tensor):
+                # The code generator gives a clone a variable, except for that of
+                # a tile's index (``GraphInterpreter._shares_a_rebound_variable``).
+                copy, lowering = torch.ops.aten.clone.default, alias_lowering
+            with self.outer_graph.inserting_before(min(statements)):
+                kept = self.outer_graph.call_function(copy, (value,))
+            kept.meta.update(value.meta)
+            kept.meta["lowering"] = lowering
+            self._merged_values[value] = kept
+        return self._merged_values[value]
+
     def get_inner_arg(self, node: torch.fx.Node) -> torch.fx.Node:
         """Get the input node for the inner graph"""
         if node in self.inner_nodes:
@@ -639,8 +681,23 @@ class ReductionRoller:
             return new_node
         # need to create a new placeholder arg in the inner graph
         outer_node = self.outer_nodes[node]
-        if outer_node.target in _duplicate_ops:
-            # These fake nodes can be duplicated
+        if (
+            outer_node.target in _duplicate_ops
+            or outer_node.target is _tracing_ops._mask_to
+        ):
+            # These fake nodes can be duplicated.  So can a reduction's mask.  A
+            # value that is the same along the dim, ``x[i, 0][None].expand(7)``,
+            # is computed ahead of the loop, and its mask with it, where no
+            # thread has a position in the dim.  Here the mask has one::
+            #
+            #     for roffset_1 in range(0, 7, 4):
+            #         mask_1 = roffset_1 + thread < 7
+            #         acc = acc + (expand if mask_1 else 0)
+            #
+            # Without it the last chunk adds 4 elements, not 3.  A dim that its
+            # chunks fill has no ``mask_1``.  The masks of the value's other
+            # dims, such as the rows of a partial tile, move into the loop too,
+            # as they stand there for a value that the loop computes.
             self.inner_nodes[node] = new_node = self.inner_graph.create_node(
                 node.op,
                 node.target,

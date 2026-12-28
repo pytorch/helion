@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import sys
+from types import FunctionType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,6 +20,7 @@ from torch._inductor import config as inductor_config
 import torch.nn.functional as F
 
 import helion
+from helion._compiler.output_code_utils import global_name_accesses
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessBackends
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
@@ -334,6 +336,7 @@ def test_fast_math_libdevice_names_keep_clear_of_inline_triton(
     libdevice alias is libdevice's function in the module, which no user
     definition replaces, and the interpreted module computes the exp of the
     user's identity function (an exp of 0 is 1, not the user's 0)."""
+    from triton import JITFunction
     from triton.language.extra import libdevice
 
     code, _ = _render(fn, torch.float32, fast_math=True)
@@ -375,28 +378,20 @@ def test_fast_math_libdevice_names_keep_clear_of_inline_triton(
     assert twice <= {"fast_expf"}, (twice, code)
     # Every global that a function reads is defined, also in the wrapper's
     # branch that the interpreter does not take.
-    for function in body:
-        if isinstance(function, ast.FunctionDef):
-            nodes = list(ast.walk(function))
-            local = {
-                argument.arg
-                for argument in (*function.args.args, *function.args.kwonlyargs)
-            }
-            local.update(
-                node.id
-                for node in nodes
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-            )
-            local.update(
-                alias.asname or alias.name
-                for node in nodes
-                if isinstance(node, ast.ImportFrom)
-                for alias in node.names
-            )
-            read = {
-                node.id
-                for node in nodes
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-            }
-            undefined = read - local - module.keys() - vars(builtins).keys()
-            assert not undefined, (function.name, undefined, code)
+    # Each inline entry carries its own globals, including its nested
+    # helpers. Check the names Python actually loads in each function.
+    scopes = [module]
+    checked: set[int] = set()
+    while scopes:
+        scope = scopes.pop()
+        if id(scope) in checked:
+            continue
+        checked.add(id(scope))
+        for value in scope.values():
+            fn = value.fn if isinstance(value, JITFunction) else value
+            if not isinstance(fn, FunctionType) or fn.__code__.co_filename != str(path):
+                continue
+            scopes.append(fn.__globals__)
+            reads = {name for name, _ in global_name_accesses(fn.__code__)}
+            undefined = reads - fn.__globals__.keys() - vars(builtins).keys()
+            assert not undefined, (fn.__name__, undefined, code)

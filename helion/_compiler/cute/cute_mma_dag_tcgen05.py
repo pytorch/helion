@@ -138,6 +138,7 @@ from .cute_mma_dag import tensor_memory_folded_pass_reason
 from .cute_mma_dag_codegen import emit_mma_dag_module_statements
 from .cute_mma_dag_codegen import mma_dag_alias_plan
 from .cute_mma_dag_emitter_base import _RUNTIME
+from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import TMA_KIND
 from .cute_mma_dag_emitter_base import Coords
 from .cute_mma_dag_emitter_base import MmaDagEmitterBase
@@ -4978,11 +4979,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                     element[positions[1 if not store.swap else 0]] = self.col_expr(
                         slot, col + bit
                     )
-                    scalar = {
-                        torch.float32: "stg_f32",
-                        torch.float16: "stg_f16",
-                        torch.bfloat16: "stg_bf16",
-                    }[access.dtype]
+                    scalar = SCALAR_STORES[access.dtype]
                     self.emit(
                         f"{_RUNTIME}.{scalar}({self.address(access, tuple(element))}, {values[bit]})"
                     )
@@ -5338,8 +5335,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         id (``virtual_pid + grid``) and each tile coordinate name (the tile
         begins and the root / leading axis bases) -> its value there, from
         the generic persistent_interleaved program ids' mixed-radix
-        decomposition (None: another program-id strategy, an XCD remap, or
-        an axis the decomposition does not cover)."""
+        decomposition (None: another program-id strategy, an XCD remap, an
+        axis the decomposition does not cover, or a root loop with a begin or
+        a step, which it does not add)."""
         from ..program_id import PersistentInterleavedProgramIDs
 
         pid = self.df.pid
@@ -5348,6 +5346,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         ):
             return None
         infos = pid.pid_info
+        shifted = self.cg.host_function.device_ir.noncanonical_task_origin_block_ids
+        if any(info.block_id in shifted for info in infos):
+            return None
         counts = [f"({info.num_pids_expr(is_device=True)})" for info in infos[:-1]]
         nxt = f"({pid.virtual_pid_var} + {pid.grid_size_expr})"
         coords: dict[str, str] = {}

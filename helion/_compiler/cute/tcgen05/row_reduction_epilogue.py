@@ -46,6 +46,7 @@ the same three layouts.
 
 from __future__ import annotations
 
+import dataclasses
 import textwrap
 from typing import TYPE_CHECKING
 from typing import Any
@@ -247,6 +248,47 @@ def _reduce_subtile_scalar_tree(
     ]
 
 
+def _packed_col_sum_dtype(ride: Tcgen05RowReductionRide) -> torch.dtype | None:
+    """Only defer an actual 16-bit -> fp32 widening through the first shuffle."""
+    if ride.post_store_dag is not None or ride.suffix[-1:] != (torch.float32,):
+        return None
+    src = ride.suffix[-2] if len(ride.suffix) > 1 else ride.stored_dtype
+    return (
+        src
+        if isinstance(src, torch.dtype) and src in (torch.bfloat16, torch.float16)
+        else None
+    )
+
+
+def _packed_col_sum_first_step(
+    dtype: torch.dtype, tree: str, rs_buf: str, col_lane: str, valid_row: str | None
+) -> str:
+    # For sum(y.float(), 0), keep y in its original dtype across the offset-16
+    # shuffle. Each 32-column chunk exchanges eight words instead of sixteen.
+    # The same adjacent columns are widened and added independently in fp32.
+    # The warp MMA helper expands BF16 pairs with a shift and a mask,
+    # saving a conversion on the dependency path after the shuffle.
+    unpack = (
+        "_cute_col_sum_unpack_bf16x2"
+        if dtype == torch.bfloat16
+        else "_cute_col_sum_unpack_f16x2"
+    )
+    mask = f" if {valid_row} else cutlass.Uint32(0)" if valid_row else ""
+    return f"""    _tcgen05_words = cute.recast_tensor({tree}, cutlass.Uint32)
+    _tcgen05_rs_hi = ({col_lane} & cutlass.Int32(16)) != cutlass.Int32(0)
+    for _tcgen05_pair in cutlass.range_constexpr(8):
+        _tcgen05_word = cutlass.const_expr(_tcgen05_col_ch * 16 + _tcgen05_pair)
+        _tcgen05_lo = _tcgen05_words[_tcgen05_word]{mask}
+        _tcgen05_hi = _tcgen05_words[_tcgen05_word + 8]{mask}
+        _tcgen05_keep = _tcgen05_hi if _tcgen05_rs_hi else _tcgen05_lo
+        _tcgen05_send = _tcgen05_lo if _tcgen05_rs_hi else _tcgen05_hi
+        _tcgen05_peer = cute.arch.shuffle_sync_bfly(_tcgen05_send, offset=16)
+        _tcgen05_pair_sum = cute.arch.add_packed_f32x2({unpack}(_tcgen05_keep), {unpack}(_tcgen05_peer))
+        {rs_buf}[2 * _tcgen05_pair] = _tcgen05_pair_sum[0]
+        {rs_buf}[2 * _tcgen05_pair + 1] = _tcgen05_pair_sum[1]
+"""
+
+
 def _col_subtile_scatter(
     state: CodegenState,
     value: CuteTcgen05StoreValue,
@@ -262,6 +304,7 @@ def _col_subtile_scatter(
     col_exchange: str,
     m_size: int,
     n_index: str,
+    packed_dtype: torch.dtype | None = None,
 ) -> list[str]:
     """Warp-reduce one subtile's columns and scatter warp partials into
     ``col_exchange[sink_slot * 4 * bn + col_warp * bn + local_col]``.
@@ -275,12 +318,25 @@ def _col_subtile_scatter(
     df = state.device_function
     bn = value.bn
     slot_base = sink_slot * 4 * bn
-    val_expr = (
-        f"({tree}[_tcgen05_col_i] if {col_row} < cutlass.Int32({m_size}) "
-        f"else cutlass.Float32({float_literal(sink.identity)}))"
-        if m_size % value.bm
-        else f"{tree}[_tcgen05_col_i]"
-    )
+    setup: list[str] = []
+    if packed_dtype is not None:
+        storage = (
+            "cutlass.BFloat16" if packed_dtype == torch.bfloat16 else "cutlass.Float16"
+        )
+        packed = df.new_var("tcgen05_col_packed")
+        setup.append(f"{packed} = cute.make_rmem_tensor({tree}.shape, {storage})")
+        tree = packed
+    valid_row = f"{col_row} < cutlass.Int32({m_size})" if m_size % value.bm else None
+
+    def load(index: str) -> str:
+        expr = f"{tree}[{index}]"
+        if packed_dtype is not None:
+            expr = f"cutlass.Float32({expr})"
+        if valid_row:
+            expr = f"({expr} if {valid_row} else cutlass.Float32({float_literal(sink.identity)}))"
+        return expr
+
+    val_expr = load("_tcgen05_col_i")
     bfly_combine = _combine_scalar(
         sink.reduction_type, "_tcgen05_col_v", "_tcgen05_col_p"
     )
@@ -291,13 +347,20 @@ def _col_subtile_scatter(
     rs_half_combine = _combine_scalar(
         sink.reduction_type, f"{rs_buf}[0]", "_tcgen05_rs_p16"
     )
-    masked_val = (
-        f"({tree}[_tcgen05_col_base + _tcgen05_col_j] if {col_row} < cutlass.Int32({m_size}) "
-        f"else cutlass.Float32({float_literal(sink.identity)}))"
-        if m_size % value.bm
-        else f"{tree}[_tcgen05_col_base + _tcgen05_col_j]"
-    )
+    masked_val = load("_tcgen05_col_base + _tcgen05_col_j")
+    if packed_dtype is None:
+        init = (
+            "    for _tcgen05_col_j in cutlass.range_constexpr(32):\n"
+            f"        {rs_buf}[_tcgen05_col_j] = {masked_val}\n"
+        )
+        steps = 5
+    else:
+        init = _packed_col_sum_first_step(
+            packed_dtype, tree, rs_buf, col_lane, valid_row
+        )
+        steps = 4
     return [
+        *setup,
         f"{tree}.store({values})",
         f"_tcgen05_col_k = cutlass.const_expr(cute.size({tree}))",
         "assert cutlass.const_expr(_tcgen05_col_k <= 64)",
@@ -308,18 +371,16 @@ def _col_subtile_scatter(
         f"_tcgen05_col_coords = {coords}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]",
         f"_tcgen05_col_row_base = cutlass.Int32({slot_base}) + {col_warp} * cutlass.Int32({bn})",
         f"{rs_buf} = cute.make_rmem_tensor(32, cutlass.Float32)",
-        # Reduce-scatter each 32-column chunk across the warp in 31 shuffles
-        # (16 + 8 + 4 + 2 + 1) instead of 32 * 5 = 160 all-reduce shuffles:
-        # after step s (half = 16 >> s), each lane holds only the half of the
-        # active columns matching its lane bit, ending with lane l holding
+        # Reduce-scatter each 32-column chunk in 31 shuffles, or 23 for a
+        # packed first step. At offsets 16, 8, 4, 2, 1 each lane keeps the
+        # half matching its lane bit, ending with lane l holding
         # column (base + l) reduced over all 32 rows of the warp.
         (
             "for _tcgen05_col_ch in cutlass.range_constexpr(_tcgen05_col_chunks):\n"
             "    _tcgen05_col_base = cutlass.const_expr(_tcgen05_col_ch * 32)\n"
-            "    for _tcgen05_col_j in cutlass.range_constexpr(32):\n"
-            f"        {rs_buf}[_tcgen05_col_j] = {masked_val}\n"
-            "    for _tcgen05_col_s in cutlass.range_constexpr(5):\n"
-            "        _tcgen05_col_half = cutlass.const_expr(16 >> _tcgen05_col_s)\n"
+            f"{init}"
+            f"    for _tcgen05_col_s in cutlass.range_constexpr({steps}):\n"
+            f"        _tcgen05_col_half = cutlass.const_expr({1 << (steps - 1)} >> _tcgen05_col_s)\n"
             f"        _tcgen05_rs_hi = ({col_lane} & cutlass.Int32(_tcgen05_col_half)) != cutlass.Int32(0)\n"
             "        for _tcgen05_col_j in cutlass.range_constexpr(_tcgen05_col_half):\n"
             f"            _tcgen05_rs_lo_v = {rs_buf}[_tcgen05_col_j]\n"
@@ -949,6 +1010,22 @@ class Tcgen05RowReductionRiders:
         n_tile_id = f"({self.n_index}) // cutlass.Int32({bn})"
         for slot, idx in enumerate(col_indices):
             sink, ride = self.sinks[idx], self.rides[idx]
+            packed_dtype = None
+            # Keep the original schedule beside transcendental ops. On GB300
+            # the packed first shuffle for sum(y.bfloat16().float(), 0) cut
+            # 8192x1024x4096 with a mask from 52.40 to 51.25 us, but slowed
+            # 16384x768x3072 with erf and exp from 120.74 to 147.40 us.
+            if (
+                sink.reduction_type == "sum"
+                and not sink.chain.transcendental_op_count
+                and (
+                    ride.from_stored
+                    or (ride.from_pre_cast and pre_cast_stored is not None)
+                )
+            ):
+                packed_dtype = _packed_col_sum_dtype(ride)
+                if packed_dtype is not None:
+                    ride = dataclasses.replace(ride, suffix=ride.suffix[:-1])
             values = _eval_rider_value(sink, ride)
             assert self.col_exchange is not None
             fold.extend(
@@ -964,6 +1041,7 @@ class Tcgen05RowReductionRiders:
                     col_warp=col_warp,
                     col_lane=col_lane,
                     col_exchange=self.col_exchange,
+                    packed_dtype=packed_dtype,
                     m_size=self.m_size,
                     n_index=self.n_index,
                 )

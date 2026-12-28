@@ -20,6 +20,7 @@ from test.cute_population_contracts import checked_initial_population
 
 import helion
 from helion import exc
+from helion._compiler.cute import cute_epilogue
 from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
     CuteTcgen05DefaultTileHeuristic,
 )
@@ -61,6 +62,31 @@ def _cpu_codegen() -> Iterator[None]:
 
 # The transcendental forms over an exact-shape operand: the ring's depth.
 _RING_PREFETCH = {"gelu_grad": 2, "gelu_tanh_grad": 1, "selu_grad": 1}
+
+
+@pytest.mark.parametrize(
+    "source, shape, axis",
+    [
+        ((16,), (16, 1), 0),
+        ((16,), (1, -1), 1),
+        ((16,), (4, 4), None),
+        ((16,), (1, 4, 4), None),
+        ((4, 4), (16, 1), None),
+        ((1, 16), (16, 1), None),
+    ],
+)
+def test_vector_broadcast_view(
+    source: tuple[int, ...], shape: tuple[int, ...], axis: int | None
+) -> None:
+    """Only the singleton inserted into a vector can be ignored."""
+    graph = torch.fx.Graph()
+    vector = graph.placeholder("bias")
+    vector.meta["val"] = torch.empty(source)
+    for op in (torch.ops.aten.reshape.default, torch.ops.aten.view.default):
+        view = graph.call_function(op, (vector, shape))
+        for dim in (0, 1):
+            base = cute_epilogue._mask_base_from_broadcast(view, data_axis=dim)
+            assert base is (vector if dim == axis else None)
 
 
 # One axis, one case per epilogue form.
@@ -335,6 +361,49 @@ def test_select_condition_forms_ahead_of_the_accumulator_wait() -> None:
     compare = re.search(r"tcgen05_aux_expr(?:_\d+)* = \S+ <= 0\.0", code)
     assert compare is not None
     assert compare.start() < code.index("tcgen05_acc_pipeline.consumer_wait")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_transposed_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale: torch.Tensor,
+    raw: torch.Tensor,
+    out: torch.Tensor,
+    per_row: hl.constexpr,
+) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for rows, cols in hl.tile((m, n)):
+        acc = hl.zeros((rows, cols), dtype=torch.float32)
+        for inner in hl.tile(k):
+            acc = torch.addmm(acc, a[rows, inner], b[inner, cols])
+        raw[rows, cols] = acc.to(raw.dtype)
+        if per_row:
+            factor = scale[rows].to(torch.float32).reshape([rows, 1])
+        else:
+            factor = scale[cols].to(torch.float32).reshape([1, cols])
+        out[rows, cols] = acc * factor
+
+
+@pytest.mark.parametrize("per_row", [True, False])
+def test_transposed_mm_reshapes_a_vector_scale(per_row: bool) -> None:
+    """A singleton reshape broadcasts the scale and casts it once in the epilogue."""
+    bound = _scaled_transposed_mm._bind_isolated(
+        (
+            torch.empty((256, 256), dtype=torch.bfloat16).t(),
+            torch.empty((512, 256), dtype=torch.bfloat16).t(),
+            torch.empty(256 if per_row else 512, dtype=torch.bfloat16),
+            torch.empty((512, 256), dtype=torch.bfloat16).t(),
+            torch.empty((512, 256), dtype=torch.float32).t(),
+            per_row,
+        )
+    )
+    code = bound.to_code(bound.config_spec.default_config())
+    stride = (1, 0) if per_row else (0, 1)
+    assert f"scale.iterator, cute.make_layout((256, 512), stride={stride})" in code
+    assert "tcgen05_aux_loaded_0.to(cutlass.Float32)" in code
+    assert "cutlass.Float32(load" not in code
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -985,7 +1054,7 @@ def test_row_reduction_sinks_keep_one_epilogue_group(
     shape: tuple[int, int, int], pair_tile: list[int]
 ) -> None:
     """A row-reduction sink beside the GELU store walks the accumulator on
-    one group of four epilogue warps, and code generation refuses a second
+    one group of four epilogue warps, and normalization refuses a second
     group. Such a kernel gets neither the two-group default tile nor the
     two-group lead seed: it keeps the base default, which renders the sink's
     walk."""
@@ -1019,8 +1088,22 @@ def test_row_reduction_sinks_keep_one_epilogue_group(
         and seed.config.get("tcgen05_tvm_ffi_launch") is False
     )
     two_groups = helion.Config(**{**pair.config, "tcgen05_epi_warp_groups": 2})
-    with pytest.raises(exc.BackendUnsupported, match="one group of 4 epilogue warps"):
+    with pytest.raises(exc.InvalidConfig, match="one group of four warps"):
         bound.to_code(two_groups)
+
+
+@pytest.mark.parametrize(("m", "n"), [(8000, 768), (8192, 752)])
+def test_row_reduction_edge_keeps_single_group_tile(m: int, n: int) -> None:
+    """The edge store already uses a single group. Losing the tile
+    heuristic here would revert the 256x256 pair to a flat 128x16 tile.
+    """
+    bound = _bind_activation("gelu_row_sums", m, n, 3072)
+    spec = bound.config_spec
+    assert spec.compiler_default_config is not None
+    default = spec.default_config()
+    assert default.block_sizes == [256, 256, 64]
+    assert default.config.get("tcgen05_epi_warp_groups", 1) == 1
+    assert "tcgen05_red_tAcc = " in bound.to_code(default)
 
 
 # Each kind of row-scatter sink, at a shape where the GELU GEMM alone takes

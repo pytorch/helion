@@ -34,24 +34,52 @@ def _balanced_sum(name, depth):
     return ast.fix_missing_locations(result)
 
 
-@pytest.mark.parametrize("site", ["prefix", "body", "bound", "address"])
+@pytest.mark.parametrize("read", [False, True])
+@pytest.mark.parametrize("site", ["prefix", "body"])
+@pytest.mark.parametrize("depth", [3, 12])
+def test_interchanged_store_budget_is_spent_on_the_coverage(depth, site, read):
+    """A value whose expression is too large to expand keeps the first pass's
+    store only where the serial loop's bound (``prefix``) or the store's
+    address (``body``) reads it."""
+    first, serial, final, candidates = _interchanged(_program())
+    final_serial = final[-1]
+    final_lane = final_serial.body[-1]
+    additions = _doubling_assignments(depth)
+    assert (_definition_snapshots(additions) is None) == (depth == 12)
+    if site == "prefix":
+        first.body[:0] = additions
+        final[:0] = deepcopy(additions)
+        name, owners = "rows", (serial.iter, final_serial.iter)
+    else:
+        serial.body[:0] = additions
+        final_lane.body[:0] = deepcopy(additions)
+        candidates = {index + len(additions) for index in candidates}
+        name, owners = "col", (serial, final_lane)
+    if read:
+        for owner in owners:
+            for node in ast.walk(owner):
+                if (
+                    isinstance(node, ast.Name)
+                    and isinstance(node.ctx, ast.Load)
+                    and node.id == name
+                ):
+                    node.id = f"budget_{depth}"
+    before = ast.dump(ast.Module(body=[first, *final], type_ignores=[]))
+    removed = eliminate_interchanged_stores(
+        first, serial, final, candidates, _PAIRS, set()
+    )
+    assert removed == (0 if read and depth == 12 else 1)
+    if not removed:
+        assert ast.dump(ast.Module(body=[first, *final], type_ignores=[])) == before
+
+
+@pytest.mark.parametrize("site", ["bound", "address"])
 @pytest.mark.parametrize("depth", [3, 12])
 def test_interchanged_store_budget_preserves_unproved_passes(site, depth):
     first, serial, final, candidates = _interchanged(_program())
     final_serial = final[-1]
     final_lane = final_serial.body[-1]
-    if site == "prefix":
-        additions = _doubling_assignments(depth)
-        first.body[:0] = additions
-        final[:0] = deepcopy(additions)
-        assert (_definition_snapshots(additions) is None) == (depth == 12)
-    elif site == "body":
-        additions = _doubling_assignments(depth)
-        serial.body[:0] = additions
-        final_lane.body[:0] = deepcopy(additions)
-        candidates = {index + len(additions) for index in candidates}
-        assert (_definition_snapshots(additions) is None) == (depth == 12)
-    elif site == "bound":
+    if site == "bound":
         expression = _balanced_sum("rows", depth)
         serial.iter.args[0] = expression
         final_serial.iter.args[0] = deepcopy(expression)

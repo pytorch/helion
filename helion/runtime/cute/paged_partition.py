@@ -89,7 +89,7 @@ from ..triton.launcher import stream_queue
 from .graph_lease import cuda_driver
 from .graph_lease import graph_lease_ended
 from .graph_lease import lease_capturing_graph
-from .launch_caches import ACTIVE_CUDA_GRAPH
+from .launch_caches import captured_graph
 from .launch_caches import cuda_stream_capture_context
 from .launch_caches import outside_captures
 from .launch_caches import track_cuda_graph_cache_entry
@@ -415,7 +415,7 @@ def paged_partition_workspace(
     _release_destroyed(state)
     # ``cute_cuda_graph`` owns what its capture uses; a raw graph takes a
     # lease, ahead of the buffer so that a lease CUDA refuses leaves none.
-    managed = ACTIVE_CUDA_GRAPH.get() is not None
+    managed = captured_graph() is not None
     lease = None if managed else lease_capturing_graph(device)
     with state.lock:
         if lease is not None:
@@ -438,6 +438,6 @@ def paged_partition_workspace(
         adopted = workspace is fresh
     if adopted and managed:
         track_cuda_graph_cache_entry(
-            state, "captured", captured, workspace, (workspace,)
+            state, "captured", captured, workspace, (workspace,), capture_id
         )
     return workspace

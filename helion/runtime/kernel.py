@@ -48,6 +48,7 @@ from torch._inductor.codecache import compiled_fx_graph_hash
 from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 import torch.distributed as dist
+from torch.utils._pytree import tree_flatten
 from torch.utils.weak import WeakIdKeyDictionary
 
 from .. import exc
@@ -56,10 +57,12 @@ from .._argument_device import _canonicalize_argument_device
 from .._argument_device import _current_device_index
 from .._argument_device import _find_argument_device as _find_device
 from .._argument_device import _follows_current_device
+from .._compat import _amd_base_arch_for_index
 from .._compat import requires_torch_version
 from .._compat import shape_env_size_hint
 from .._compat import supports_torch_compile_fusion
 from .._compat import target_device_capability
+from .._compat import xpu_model
 from .._compile_time import measure
 from .._compiler.ast_extension import unparse
 from .._compiler.autotuner_heuristics import compiler_promotion_specialization_key
@@ -91,6 +94,8 @@ from .._compiler.host_function import ReproValues
 from .._compiler.host_function import repro_symbol_value
 from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
+from .._compiler.loop_dependency_checker import _storage_id
+from .._compiler.loop_dependency_checker import written_storage_ids
 from .._compiler.output_header import assert_no_conflicts
 from .._compiler.runtime_tensor_guards import _CanonicalLayoutClassifier
 from .._compiler.tensor_utils import _holds_none_of_its_own
@@ -118,6 +123,8 @@ from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
 from ..autotuner.config_fragment import _immutable_fragment_key
 from ..autotuner.config_fragment import _plain_builtin_fragment_key
+from ..autotuner.kernel_args import _input_tree_leaves
+from ..autotuner.kernel_args import _leaf_paths
 from ..autotuner.render_pool import in_render_worker
 from ..language._decorators import is_api_func_itself
 from ..language.constexpr import ConstExpr
@@ -2827,8 +2834,8 @@ def _resolved_argument_device(args: Sequence[object]) -> torch.device | None:
     (``torch.device("cuda")`` ahead of every tensor) resolved against the
     device that is current at the call (``_canonicalize_argument_device``).
 
-    The base signature holds the compute capability and the named target of
-    that device, and the compiler facts its SM count
+    The base signature holds the hardware key of the target (including
+    ROCm architecture and CU count), and the compiler facts its SM count
     (``_device_specialization_key``, ``_CompilerSeedSpecializationExtractor``).
     The values of the arguments do not fix it where it follows the current
     device, or where a dict's insertion order decides which of several
@@ -2851,10 +2858,10 @@ def _device_specialization_key(
 
     `_find_device` intentionally searches tensors and bare `torch.device`
     objects inside supported containers to match binding device selection.
-    Capability splits mixed-sm cache entries. Exact hardware identity is added
-    only when an active compiler heuristic uses it to gate default promotion.
-    Device index remains excluded so otherwise-compatible devices share bound
-    kernels, matching prior behavior.
+    CUDA capability, ROCm architecture and CU count, and targets used by
+    compiler promotion heuristics split entries. On XPU the model also
+    sets the minimum dot tile even with heuristics disabled. Compatible
+    devices can share a binding.
     """
     try:
         device = _canonicalize_argument_device(_find_device(tuple(args)))
@@ -2865,7 +2872,24 @@ def _device_specialization_key(
         if compiler_heuristics_enabled
         else ()
     )
-    return device.type, target_device_capability(device), promotion_key
+    device_type = device.type
+    if device_type == "xpu":
+        # The Intel backend selects its minimum dot tile from the device
+        # properties. The fast key already includes the resolved ordinal,
+        # but a new ordinal can still hit an old binding on the slow path.
+        model, product = xpu_model(device)
+        promotion_key = (("xpu_model", model), ("xpu_product", product), *promotion_key)
+    elif (
+        torch.version.hip is not None
+        and device_type == "cuda"
+        and device.index is not None
+        and (arch := _amd_base_arch_for_index(device.index)) is not None
+    ):
+        # ROCm can report the same major/minor pair for architectures
+        # with different tuning domains, including GFX9 APUs without MFMA.
+        count = torch.cuda.get_device_properties(device.index).multi_processor_count
+        promotion_key = (("amd_arch", arch), ("amd_cus", str(count)), *promotion_key)
+    return device_type, target_device_capability(device), promotion_key
 
 
 @dataclasses.dataclass
@@ -4835,8 +4859,9 @@ class Kernel(Generic[_R]):
         it reads: every per-argument component of ``_base_specialization_key``
         derives from the exact metadata/values the prefix records, and the
         alias partition, custom key and ``is_distributed`` are in it.  Its
-        device component comes from the first device-bearing argument, which
-        the prefix pins for flat arguments, except an index-less accelerator
+        device component comes from the first device-bearing argument
+        and each XPU tensor's model. The prefix pins the devices of flat
+        arguments, except an index-less accelerator
         ``torch.device`` resolving against the *current* device (such calls
         never get here).  The prefix sorts dict entries, so with container
         arguments a miss memoizes only when every reachable device is one
@@ -6470,10 +6495,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # a backend whose renders register specializations: those are
         # missing on this kernel until the parent renders the config itself.
         self._render_only_configs: ConfigCache[None] = ConfigCache()
-        # Normalized configs whose persistent reductions (an override's None,
-        # a row the backend holds wide in registers) the backend refused to
-        # render, mapped to the configs that roll them as without that
-        # persistence, which render instead (``render_rolled_fallback``).
+        # Map a refused persistent config to its successful rolled retry
+        # (``render_rolled_fallback``), including a row whose thread budget
+        # shrinks when the retry counts the fixed tile beside it.
         self._rolled_fallbacks: ConfigCache[Config] = ConfigCache()
         # Shape guards recorded past this index come from code generation.
         self._bind_guard_count = 0
@@ -6880,25 +6904,18 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
     def render_rolled_fallback(
         self, config: Config, render: Callable[[Config], ast.Module]
     ) -> tuple[Config, ast.Module]:
-        """``config`` and ``render(config)``, or, where the backend refuses
-        that render (BackendUnsupported, InvalidConfig) and the normalized
-        ``config`` keeps a reduction persistent that rolls into chunks
-        without what keeps it so, the rolled config and its render, with a
-        warning.  Two things keep a reduction persistent past the threads
-        that would roll it: an ``autotune_config_overrides`` entry of None
-        (``ReductionLoopSpec.override_persistent``; warned of by
-        ``ConfigSpec.warn_override_persistence_refused``) and a layout the
-        backend holds in registers on fewer threads than the row's elements
-        (``BackendSearchSurface.keeps_wide_persistent_reduction``: CuTe's
-        unrolled masked row and wide vector row;
-        ``ConfigSpec.warn_wide_persistent_rows_refused``).
-        The rolled config normalizes without either
-        (``_override_persistence`` and ``_wide_persistent_rows`` False), as
-        the config normalized before them, so a config that rendered rolled
-        then renders so still.  A rolled config that does not render raises
-        its own error, the one the kernel raised without them; the refusal
-        of a config that rolls nothing, and any other error of the render,
-        propagates."""
+        """Return the config and its render, retrying a refused persistent
+        reduction in chunks when the backend can roll it.
+
+        On BackendUnsupported or InvalidConfig, normalize again without an
+        override's request for persistence (``_override_persistence``) or
+        a layout that holds a wide row in registers (``_wide_persistent_rows``).
+        With the latter flag off, CuTe can also count fixed tile threads
+        that leave too few threads for a single otherwise persistent row.
+        Retry only if a persistent slot becomes a chunk. Cache a successful
+        retry and warn; otherwise propagate the original refusal if nothing
+        rolled, or the retry's own error if it failed.
+        """
         config = self._rolled_fallbacks.get(config, config)
         try:
             return config, render(config)
@@ -7374,6 +7391,57 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def is_cacheable(self) -> bool:
         return not self.env.requires_fresh_binding
+
+    def written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """The positions among the flattened ``args`` of those that hold a tensor
+        that the device code may write: with a store or an atomic, through a view or
+        a name that the host code gives it, or in an opaque op that is given the
+        tensor (``hl.inline_triton``, ``hl.triton_kernel``, a distributed op). Not
+        one that the code reaches through a device pointer only. Empty in reference
+        mode, which builds no device code."""
+        host = self.host_function
+        if host is None:
+            return frozenset()
+        with self.env, host:
+            written = written_storage_ids(host.device_ir)
+            # By their paths: this binding also serves a call whose dicts have their
+            # entries in another order.
+            stored = {
+                path
+                for path, arg in zip(
+                    _leaf_paths(self.fake_args),
+                    tree_flatten(self.fake_args)[0],
+                    strict=True,
+                )
+                if any(
+                    isinstance(leaf, torch.Tensor) and _storage_id(leaf) in written
+                    for leaf in _input_tree_leaves(arg)
+                )
+            }
+        return frozenset(
+            index for index, path in enumerate(_leaf_paths(args)) if path in stored
+        )
+
+    @property
+    def takes_other_tensor_objects(self) -> bool:
+        return self.host_function is not None
+
+    def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """``written_arg_indices``, or every position if the host code may write an
+        argument too: with ``x[...] = y`` or ``Tensor.add_``, say, or in a function that
+        it calls and that the trace cannot see into, which can find a tensor anywhere."""
+        from .._compiler._dynamo.variables import _host_mutates_caller
+        from .._compiler._dynamo.variables import _tensor_inputs
+
+        host = self.host_function
+        if host is None or _host_mutates_caller(
+            self,
+            _tensor_inputs(dict(host.params.arguments)),
+            stores=self.env.host_subscript_stores,
+            callbacks=True,
+        ):
+            return super().possibly_written_arg_indices(args)
+        return self.written_arg_indices(args)
 
     def get_cached_path(self, config: ConfigLike | None = None) -> str | None:
         """
@@ -9201,6 +9269,35 @@ def _hashable_dims(dims: Sequence[int | torch.SymInt]) -> tuple[Hashable, ...]:
     return tuple(_hashable_dim(s) for s in dims)
 
 
+_native_device = torch._C.TensorBase.__dict__["device"].__get__
+
+
+def _with_xpu_model(tensor: torch.Tensor, key: Hashable) -> Hashable:
+    """A dot reads its operand's model even if a CPU tensor provides the
+    shape or a callable supplies the operand from its closure. Add that
+    fact only where we already key a tensor. In particular, don't visit
+    a constexpr payload or invoke a device override on a captured tensor.
+    """
+    if type(tensor) is FakeTensor:
+        device = tensor.fake_device
+    elif torch.version.xpu is not None:
+        with torch._C.DisableTorchFunction():
+            if _dispatch_keys(tensor).has(_PYTHON_DISPATCH_KEY):
+                # A subclass can route even the native device getter
+                # through __torch_dispatch__. Its storage has a physical
+                # device even when it is a wrapper with no data pointer.
+                if not torch._C._has_storage(tensor):
+                    return key
+                device = _untyped_storage(tensor).device
+            else:
+                device = _native_device(tensor)
+    else:
+        return key
+    if device.type == "xpu":
+        return key, ("xpu_model", xpu_model(device))
+    return key
+
+
 def _concrete_tensor_key(fn: Kernel, obj: torch.Tensor) -> Hashable:
     # Fast extractor for plain ``torch.Tensor`` / ``torch.nn.Parameter``:
     # exact-type dispatch guarantees concrete int sizes/strides, so
@@ -9211,7 +9308,9 @@ def _concrete_tensor_key(fn: Kernel, obj: torch.Tensor) -> Hashable:
     si = getattr(obj, "_dynamo_static_indices", None)
     static_indices = frozenset(si) if si is not None else _EMPTY_FROZENSET
     if fn.settings.static_shapes:
-        return (obj.dtype, obj.size(), obj.stride(), static_indices)
+        return _with_xpu_model(
+            obj, (obj.dtype, obj.size(), obj.stride(), static_indices)
+        )
     return _dynamic_tensor_key(fn, obj, static_indices)
 
 
@@ -9219,11 +9318,14 @@ def _tensor_key(fn: Kernel, obj: torch.Tensor) -> Hashable:
     si = getattr(obj, "_dynamo_static_indices", None)
     static_indices = frozenset(si) if si is not None else _EMPTY_FROZENSET
     if fn.settings.static_shapes:
-        return (
-            obj.dtype,
-            _hashable_dims(obj.size()),
-            _hashable_dims(obj.stride()),
-            static_indices,
+        return _with_xpu_model(
+            obj,
+            (
+                obj.dtype,
+                _hashable_dims(obj.size()),
+                _hashable_dims(obj.stride()),
+                static_indices,
+            ),
         )
     return _dynamic_tensor_key(fn, obj, static_indices)
 
@@ -9235,7 +9337,7 @@ def _dynamic_tensor_key(
     bucketed = _bucketed_size(obj)
     if dtype is torch.int64:
         # Tensor dimensions and total storage already fit signed Int64.
-        return (obj.dtype, bucketed, static_indices)
+        return _with_xpu_model(obj, (obj.dtype, bucketed, static_indices))
     limit = None if dtype is None else torch.iinfo(dtype).max
     width = _dynamic_tensor_width_key(
         obj,
@@ -9248,7 +9350,7 @@ def _dynamic_tensor_key(
             and get_backend_class(fn.settings.backend).indexes_strided_inputs
         ),
     )
-    return obj.dtype, bucketed, width, static_indices
+    return _with_xpu_model(obj, (obj.dtype, bucketed, width, static_indices))
 
 
 def _sequence_key(fn: Kernel, obj: Sequence) -> Hashable:

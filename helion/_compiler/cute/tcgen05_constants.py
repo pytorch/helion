@@ -908,19 +908,24 @@ def tcgen05_round_up_smem_bytes(value: int, alignment: int) -> int:
 
 
 def tcgen05_fixed_smem_overhead_bytes(
-    *, ab_stages: int, acc_stages: int, cluster_m: int
+    *,
+    ab_stages: int,
+    acc_stages: int,
+    cluster_m: int,
+    aux_ring_offset_bytes: int = 0,
 ) -> int:
     """Static SMEM the role-local GEMM allocates besides its rings and stages.
 
     The AB mbarriers as the arena lays them out (padded to the B ring's
     128 B alignment: 128 B up to eight stages, 256 B up to sixteen), the
     accumulator barriers, the TMEM holding buffer and, on a CTA pair, the
-    dealloc mbarrier. Exact for the measured kernels (164 B one-CTA / 172 B
-    two-CTA up to eight AB stages, 292 B / 300 B at nine to sixteen). It
-    leaves out the 8 B release mbarrier of the dependent-launch L2 warm-up
-    (``cute_mma._build_pdl_l2_warmup``): the rings, the row stages and the
-    opt-in capacity are whole KiB, and these allocations, that barrier and
-    its alignment padding stay under one KiB, so an arena that fits holds it.
+    dealloc mbarrier. With a staged auxiliary ring, count the alignment
+    gap after its barriers too. Without it the measured kernels use 164 B
+    one-CTA / 172 B two-CTA up to eight AB stages, 292 B / 300 B at nine
+    to sixteen. This leaves out the 8 B dependent-launch L2 warm-up barrier
+    (``cute_mma._build_pdl_l2_warmup``). After the last aligned ring the
+    remaining barriers, TMEM pointer and warm-up barrier with its padding
+    fit within one KiB. The opt-in capacity is a whole number of KiB.
     """
     assert ab_stages > 0 and acc_stages > 0
     assert cluster_m in (1, 2, 4)
@@ -928,12 +933,27 @@ def tcgen05_fixed_smem_overhead_bytes(
         2 * ab_stages * TCGEN05_SMEM_MBARRIER_BYTES,
         TCGEN05_SMEM_AB_MBARRIER_CHUNK_BYTES,
     )
+    aux_padding = 0
+    if aux_ring_offset_bytes:
+        # In reverse allocation order ptxas lays out AB barriers, A/B,
+        # auxiliary barriers, then 1 KiB aligned auxiliary rings. The
+        # caller includes the whole-KiB ring payload in the offset, which
+        # preserves the gap. At five AB stages 128 + 32 B become 1 KiB.
+        offset = ab_mbarriers + aux_ring_offset_bytes
+        aux_padding = (
+            tcgen05_round_up_smem_bytes(offset, TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES)
+            - offset
+        )
     acc_mbarriers = 2 * acc_stages * TCGEN05_SMEM_MBARRIER_BYTES
     dealloc = (
         TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES if cluster_m in (2, 4) else 0
     )
     return (
-        ab_mbarriers + acc_mbarriers + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES + dealloc
+        ab_mbarriers
+        + aux_padding
+        + acc_mbarriers
+        + TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES
+        + dealloc
     )
 
 

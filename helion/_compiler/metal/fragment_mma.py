@@ -444,9 +444,9 @@ ATOM_NAX = FragmentAtom(True)
 
 def nax_available() -> bool:
     """Whether the kernel runs on a GPU whose neural accelerators run half
-    inputs fast (``coop_layout.fast_half_inputs``): the M5's.  Codegen
-    bound on CPU tensors runs on no GPU.  The 16x16 atom's layout
-    (:class:`FragmentAtom`) is the M5's, so a GPU family that
+    inputs fast (``coop_layout.fast_half_inputs``): the M5's and M6's.
+    Codegen bound on CPU tensors runs on no GPU.  The 16x16 atom's layout
+    (:class:`FragmentAtom`) is the M5's, which an M6 shares, so a GPU family that
     ``coop_layout.FAST_HALF_FAMILIES`` adds needs its cooperative tensors'
     layout checked against it (``coop_layout.probe``) first."""
     return CompileEnvironment.current().device.type == "mps" and fast_half_inputs()

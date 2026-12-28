@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 
@@ -16,6 +18,49 @@ if TYPE_CHECKING:
 def fragment_config(bound: BoundKernel, **overrides: object) -> helion.Config:
     spec = bound.config_spec
     return helion.Config.from_dict(dict(spec.default_config()) | overrides)
+
+
+def aligned_packet_source(source: str) -> str:
+    """The generated code on an aligned, matching launch for counting its transfers."""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and len(node.orelse) == 1:
+            fallback = node.orelse[0]
+            if (
+                isinstance(fallback, ast.For)
+                and isinstance(fallback.target, ast.Name)
+                and fallback.target.id.startswith("fragment_scalar_lane")
+            ):
+                assert any(
+                    isinstance(call, ast.Call) and ast.unparse(call.func) == "cute.copy"
+                    for stmt in node.body
+                    for call in ast.walk(stmt)
+                )
+                node.orelse.clear()
+    return ast.unparse(tree)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def shifted_matrix_io(
+    x: torch.Tensor, move: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # The fresh, aligned allocations have views at a runtime input's offset.
+    if move:
+        a = x.as_strided_((5, 128), (128, 1), x.storage_offset() // 4)
+    else:
+        a = x.clone().as_strided((5, 128), (128, 1), x.storage_offset())
+    out = torch.empty(648, dtype=x.dtype, device=x.device).as_strided(
+        (5, 128), (128, 1), x.storage_offset()
+    )
+    totals = torch.empty((5, 16), device=x.device, dtype=x.dtype)
+    for row in hl.tile(5):
+        lane = hl.arange(32)
+        subtotal = hl.zeros([row, 32], dtype=torch.float32)
+        for j in hl.static_range(4):
+            subtotal = subtotal + a[row.index[:, None], (4 * lane + j)[None, :]]
+        totals[row, :] = subtotal.reshape(subtotal.size(0), 2, 16).sum(1)
+        out[row, :] = a[row, :]
+    return out, totals
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -291,3 +336,42 @@ def singleton_tail_scan(
         group = (t.begin - begin) // 4
         totals[group] = values.sum()
         scans[group, :] = torch.cumsum(values + 1, dim=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def sibling_gathers(
+    x: torch.Tensor,
+    width: hl.constexpr,
+    members: hl.constexpr,
+    mode: hl.constexpr,
+) -> torch.Tensor:
+    if mode == "move_input":
+        x.as_strided_(x.shape, x.stride(), x.storage_offset() // 4)
+    rows = x.size(0)
+    out = (
+        x[:, :16]
+        if mode == "alias"
+        else torch.empty((rows, 16), device=x.device, dtype=torch.float32)
+    )
+    # A disjoint read keeps the packet-load knob available even when the
+    # gather matrix itself aliases the destination.
+    bias = (
+        torch.ones((rows, 16), device=x.device, dtype=x.dtype)
+        if mode == "alias"
+        else None
+    )
+    for row in hl.tile(rows):
+        lane = hl.arange(32)
+        total = hl.zeros([row, 32], dtype=torch.float32)
+        for j in hl.static_range(cast("int", members)):
+            col = (lane * cast("int", width) + j)[None, :]
+            if mode == "mask":
+                values = hl.load(x, [row.index[:, None], col], extra_mask=col != 3)
+            else:
+                values = x[row.index[:, None], col]
+            total = total + values.float() * (j + 1)
+        result = total.reshape(total.size(0), 2, 16).sum(1)
+        if bias is not None:
+            result = result + bias[row, :].float()
+        out[row, :] = result
+    return out

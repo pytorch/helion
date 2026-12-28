@@ -70,7 +70,8 @@ V-loop stays in place, a statement with memory effects, and the loads ahead
 of it still move.  A statement moves only when every name it reads is
 defined outside the loop, is a lane variable, or is defined exactly once in
 the loop by a statement that moved before it, and when its own name is not
-read earlier in the lane body: a loop-carried value or a name defined twice
+read earlier in the lane body: a loop-carried value or a name defined twice by
+then (also in a branch: ``if k > 0: at = at + 3``, ahead of the load ``x[at]``)
 pins its readers, and a loop-carried name's assignment keeps its place (in
 the load phase it would leave the last lane's value where the lane reads
 the carried one).
@@ -96,6 +97,7 @@ alone never changes the code.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import dataclasses
 from typing import TYPE_CHECKING
 
@@ -470,27 +472,58 @@ class _LevelPlan:
 class _Planner:
     """Decide which statements of one lane loop nest move into the load phase."""
 
-    def __init__(self, loop: ast.For, *, vloops: bool = True) -> None:
+    def __init__(
+        self,
+        loop: ast.For,
+        *,
+        vloops: bool = True,
+        rename_groups: Mapping[str, str] | None = None,
+    ) -> None:
         # Whether tile V-loops are nested levels (``_vloop_extent``).
         self.vloops = vloops
-        rw = ReadWrites.from_ast(loop)
+        self.renames = rename_groups or {}
         # Names written anywhere in the nest (``visit_For`` skips loop
         # targets, so lane variables are not counted here).
-        self.write_counts: dict[str, int] = dict(rw.writes)
+        self.write_counts: dict[str, int] = dict(ReadWrites.from_ast(loop).writes)
         self.next_list = 0
         # For each statement of the nest, the names it reads or an earlier
         # statement of its body reads, or one ahead of its loop in an
-        # enclosing body: a lane reads them before it assigns them.
+        # enclosing body: a lane reads them before it assigns them.  And how
+        # often the lane has written each name that the statement reads when it
+        # comes to it, and how often in all.  Both by the final name: until the
+        # last rename, the index that a branch updates (``if k > 0: at = at +
+        # 3``) has a second name there.
         self.read_before: dict[int, set[str]] = {}
-        self._record_reads(loop.body, set())
+        self.written_before: dict[int, dict[str, int]] = {}
+        self.written: Counter[str] = Counter()
+        self._record(loop.body, set(), self.written)
 
-    def _record_reads(self, body: list[ast.stmt], before: set[str]) -> None:
-        read = before
+    def _final(self, name: str) -> str:
+        return self.renames.get(name, name)
+
+    def _record(
+        self, body: list[ast.stmt], read: set[str], written: Counter[str]
+    ) -> None:
+        """Note what ``body`` reads and what is written by then: ``written`` is
+        the count at its start, and at its end when this returns."""
         for stmt in body:
-            self.read_before[id(stmt)] = {*read, *ReadWrites.from_ast(stmt).reads}
+            rw = ReadWrites.from_ast(stmt)
+            reads = set(map(self._final, rw.reads))
+            self.read_before[id(stmt)] = {*read, *reads}
+            self.written_before[id(stmt)] = {name: written[name] for name in reads}
+            writes: Counter[str] = Counter()
+            for name, count in rw.writes.items():
+                writes[self._final(name)] += count
             if isinstance(stmt, ast.For):
-                self._record_reads(stmt.body, read)
+                inner = written.copy()
+                if not _runs_once(stmt, _loop_trips(stmt, None)):
+                    # What a trip writes, the next one may read in place of a
+                    # value from ahead of the loop.
+                    for name in writes.keys() & written.keys():
+                        inner[name] += writes[name]
+                self._record(stmt.body, read, inner)
             read = self.read_before[id(stmt)]
+            written.update(writes)
 
     def plan(
         self,
@@ -521,10 +554,15 @@ class _Planner:
         # depend on string hashing.
         outer_deps: dict[str, None] = {}
 
-        def reachable(name: str) -> bool:
-            return (
-                self.write_counts.get(name, 0) == 0
-                or name in available
+        def reachable(name: str, stmt: ast.AST) -> bool:
+            # The one value that the lane gave the name by then, or one that no
+            # lane changes; not the one that the lane before it left.
+            final = self._final(name)
+            before = self.written_before[id(stmt)][final]
+            if not before:
+                return not self.written[final]
+            return before == 1 and (
+                name in available
                 or name in hoisted
                 or name in pending
                 or any(name in level for level in outer_pending)
@@ -537,10 +575,11 @@ class _Planner:
             # the last lane's value when the compute phase reads it.
             if (
                 self.write_counts.get(target, 0) != 1
-                or target in self.read_before[id(stmt)]
+                or self._final(target) in self.read_before[id(stmt)]
             ):
                 return False
-            return all(reachable(name) for name in ReadWrites.from_ast(stmt).reads)
+            reads = ReadWrites.from_ast(stmt).reads
+            return all(reachable(name, stmt) for name in reads)
 
         def pull(names: Iterable[str]) -> None:
             """Move the pending pure dependencies (transitively) first."""
@@ -704,6 +743,7 @@ def _plan_unroll(
     *,
     require_full: bool,
     vloops: bool,
+    rename_groups: Mapping[str, str] | None,
 ) -> tuple[_Planner, _LevelPlan, int] | None:
     """A plan of ``loop``'s loads-first unroll and its factor, or ``None``
     when it hoists no load or no factor within ``unroll`` keeps its copies,
@@ -712,7 +752,7 @@ def _plan_unroll(
     around the two phases) applies only when a V-loop's loads split from
     the writes that follow them (``_LevelPlan.vloop_split``), which needs
     V-loop levels (``vloops``), never planned for a forced unroll."""
-    planner = _Planner(loop, vloops=vloops)
+    planner = _Planner(loop, vloops=vloops, rename_groups=rename_groups)
     plan, _deps = planner.plan(loop, extent, set(), [])
     smallest = 1 if plan.vloop_split() else 2
     factor = _unroll_factor(
@@ -734,6 +774,7 @@ def _unroll_one(
     *,
     require_full: bool = False,
     constexpr_values: Mapping[str, int] | None = None,
+    rename_groups: Mapping[str, str] | None = None,
 ) -> list[ast.stmt] | None:
     extent = _ascending_range_extent(loop)
     if (
@@ -762,10 +803,22 @@ def _unroll_one(
     planned = None
     if not require_full:
         planned = _plan_unroll(
-            loop, extent, unroll, statements, require_full=False, vloops=True
+            loop,
+            extent,
+            unroll,
+            statements,
+            require_full=False,
+            vloops=True,
+            rename_groups=rename_groups,
         )
     planned = planned or _plan_unroll(
-        loop, extent, unroll, statements, require_full=require_full, vloops=False
+        loop,
+        extent,
+        unroll,
+        statements,
+        require_full=require_full,
+        vloops=False,
+        rename_groups=rename_groups,
     )
     if planned is None:
         return None
@@ -867,10 +920,12 @@ def unroll_lane_loads(
     *,
     forced_full: Collection[str] = (),
     constexpr_values: Mapping[str, int] | None = None,
+    rename_groups: Mapping[str, str] | None = None,
 ) -> tuple[list[ast.stmt], bool]:
     """Apply the loads-first lane unroll to every lane loop reachable from
     ``body``; returns the new body and whether the knob transformed any loop.
     ``constexpr_values`` resolves the bounds of rolled loops (``_trace_size``).
+    ``rename_groups`` maps the names that the final rename merges to one.
 
     ``forced_full`` names lane variables whose loops are unrolled completely
     whatever the knob says (the vectorized lane loops of a reduced block,
@@ -895,6 +950,7 @@ def unroll_lane_loads(
                         new_var,
                         require_full=True,
                         constexpr_values=constexpr_values,
+                        rename_groups=rename_groups,
                     )
                     if replacement is None:
                         replacement = _force_constexpr(
@@ -909,6 +965,7 @@ def unroll_lane_loads(
                         knob,
                         new_var,
                         constexpr_values=constexpr_values,
+                        rename_groups=rename_groups,
                     )
                     if replacement is not None:
                         fired = True

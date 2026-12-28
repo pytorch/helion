@@ -138,6 +138,16 @@ def is_name_assign(stmt: ast.AST) -> TypeGuard[ast.Assign]:
     )
 
 
+def is_reduction_chunk_loop(stmt: ast.AST) -> TypeGuard[ast.For]:
+    """Whether ``stmt`` is the loop over the chunks of a rolled reduction
+    (``for roffset_1 in range(...)``, ``LoopedReductionStrategy``)."""
+    return (
+        isinstance(stmt, ast.For)
+        and isinstance(stmt.target, ast.Name)
+        and stmt.target.id.startswith("roffset_")
+    )
+
+
 def assigned_name(stmt: ast.AST) -> str | None:
     """If ``stmt`` is ``NAME = value`` with a single ``ast.Name`` target, its id."""
     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:

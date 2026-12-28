@@ -24,6 +24,8 @@ from ..runtime.structural_policy import StructuralConfig
 from .base_search import BaseAutotuner
 from .base_search import BaseSearch
 from .base_search import _worker_replays_stand_in_for_the_trace
+from .benchmark_prelude import replaced_prelude
+from .benchmark_prelude import timed_behind
 from .benchmark_provider import LocalBenchmarkProvider
 from .benchmark_provider import _FaultedKernels
 from .benchmark_provider import _format_selected_multi_shape_measurement
@@ -213,7 +215,8 @@ class LooseAutotuneCacheKey(BoundKernelInMemoryCacheKey):
         hashes stay byte-identical to entries written before this field existed.
     search_policy_hash: Hash of the input-cloning, accuracy, search and timing
         policy. Current searches include the clone version on every backend,
-        including ordinary one-bank searches, and enabled AccuracyCheck policy.
+        including ordinary one-bank searches, explicit accuracy tolerances,
+        enabled AccuracyCheck policy and the presence of unkeyed callbacks.
         The empty default remains readable for historical keys, but those keys
         do not match newly constructed searches.
     """
@@ -460,6 +463,7 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
                     self.autotuner.log(
                         f"Found cached config for {self.kernel.kernel.name}, skipping autotuning.\n{cache_info}"
                     )
+                self._save_for_replaced_search(config)
                 return selected
 
         counters["autotune"]["cache_miss"] += 1
@@ -523,8 +527,33 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
             self.put(config)
             counters["autotune"]["cache_put"] += 1
             log.debug("cache put: %s", str(config))
+        self._save_for_replaced_search(config)
 
         return config
+
+    def _save_for_replaced_search(self, config: Config) -> None:
+        """Save ``config``, which this cache's search found alone, also under
+        the key of the search behind a prelude that it stands in for
+        (``alone_in_place_of``), if any. That search found nothing, and a
+        later process looks for its config first: without the entry it would
+        repeat the failing search, or stop there under
+        ``HELION_ASSERT_CACHE_HIT=1``, with this config in the cache. (An
+        entry holds a config and no reading, so none is taken for one behind
+        the prelude.)"""
+        prelude = replaced_prelude()
+        if prelude is None or should_skip_cache():
+            return
+        assert self._autotuner_factory is not None
+        with timed_behind(prelude):
+            behind = type(self)(
+                self._autotuner_factory(), autotuner_factory=self._autotuner_factory
+            )
+        if (
+            behind._search_policy_allows_cache_write()
+            # (an AOT artifact's key does not name the prelude)
+            and behind._get_cache_key() != self._get_cache_key()
+        ):
+            behind.put(config)
 
     def _release_trial_state(self) -> None:
         """Reclaim CUDA allocator state between best-of-K trials.

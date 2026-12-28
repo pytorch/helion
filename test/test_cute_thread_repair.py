@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import math
 import random
 import re
@@ -19,6 +20,7 @@ from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import PowerOfTwoFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import BlockSizeSpec
@@ -26,9 +28,11 @@ from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import LoopOrderSpec
 from helion.autotuner.config_spec import NumThreadsSpec
 from helion.autotuner.config_spec import ReductionLoopSpec
+from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 from helion.exc import NestedDeviceLoopsConflict
 import helion.language as hl
+from helion.runtime.config_cache import ConfigSet
 
 pytestmark = pytest.mark.cpu_only
 
@@ -41,6 +45,7 @@ if TYPE_CHECKING:
         CuteConfigGenerationExtension,
     )
     from helion._compiler.cute.loop_nesting import TileLoopPath
+    from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
 
 
@@ -471,14 +476,18 @@ def _shrunk(
             return generation.unflatten(flat)
 
 
+def _launched(code: str) -> tuple[int, ...]:
+    """The one block that ``code`` launches (``block=(x, y, z)``)."""
+    (dims,) = re.findall(r"block=\((\d+), (\d+), (\d+)\)", code)
+    return tuple(map(int, dims))
+
+
 def _launch(
     kernel: Kernel[object], args: tuple[object, ...], config: helion.Config
 ) -> tuple[int, ...]:
-    """The block ``config`` launches (``block=(x, y, z)``)."""
+    """The block ``config`` launches."""
     with mock_cuda_unavailable():
-        code = cpu_bind(kernel, args).to_code(config)
-    (dims,) = re.findall(r"block=\((\d+), (\d+), (\d+)\)", code)
-    return tuple(map(int, dims))
+        return _launched(cpu_bind(kernel, args).to_code(config))
 
 
 def _block_threads(
@@ -2451,3 +2460,226 @@ def test_default_config_shares_match_eager() -> None:
         rtol=1e-2,
         atol=1e-2,
     )
+
+
+def _doubled(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] * 2.0
+    return out
+
+
+def _doubled_and_halved(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    doubled = torch.empty_like(x)
+    halved = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        doubled[tile] = x[tile] * 2.0
+    for tile in hl.tile(x.size()):
+        halved[tile] = x[tile] * 0.5
+    return doubled, halved
+
+
+def _column_sums(x: torch.Tensor) -> torch.Tensor:
+    out = x.new_empty([x.size(0), x.size(2)])
+    for row, col in hl.tile(out.size()):
+        total = hl.zeros([row, col], dtype=x.dtype)
+        for inner in hl.tile(x.size(1)):
+            total += x[row, inner, col].sum(1)
+        out[row, col] = total
+    return out
+
+
+@functools.cache
+def _bound(fn: Callable[..., object], shape: tuple[int, ...]) -> BoundKernel:
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+    return cpu_bind(kernel, (torch.empty(shape),))
+
+
+@pytest.mark.parametrize(
+    "fn,shape,config,launch",
+    [
+        # The row of the default holds 8 x 8 x 16 threads. That says nothing
+        # about the threads of other blocks.
+        (_doubled, (64, 64, 64), {"block_sizes": [1, 16, 64]}, (16, 64, 1)),
+        (_doubled, (64, 64, 64), {"block_sizes": [64, 64, 2]}, (16, 32, 2)),
+        # In another loop order another axis gets the 16 threads, and the last
+        # axis of a launch takes no more than 64.
+        (
+            _doubled,
+            (64, 64, 64),
+            {"block_sizes": [16, 16, 16], "loop_orders": [[2, 1, 0]]},
+            (16, 8, 8),
+        ),
+        (
+            _doubled,
+            (512, 64, 64),
+            {"block_sizes": [512, 2, 2], "loop_orders": [[2, 1, 0]]},
+            (2, 2, 64),
+        ),
+        # The planner gives the threads to the first three axes, and to the
+        # outer loops. Inside a grid loop it gives an open axis one thread,
+        # and does not flatten the tile.
+        (_doubled, (8, 8, 8, 8), {"block_sizes": [8, 8, 8, 8]}, (8, 8, 8)),
+        (_column_sums, (16, 16, 16), {"block_sizes": [16, 16, 16]}, (16, 16, 1)),
+        (
+            _add_one_per_row_3d,
+            (4, 512, 64, 64),
+            {
+                "block_sizes": [512, 2, 2],
+                "flatten_loops": [True],
+                "loop_orders": [[2, 1, 0]],
+            },
+            (1, 1, 1),
+        ),
+        # It keeps the counts that a config sets.
+        (
+            _doubled,
+            (64, 64, 64),
+            {"block_sizes": [16, 16, 16], "num_threads": [16, 0, 0]},
+            (16, 8, 8),
+        ),
+        # Two loops share the launch. Their tiles stay 2-D although the config
+        # flattens them, and each open axis gets the 8 threads that are left.
+        (
+            _doubled_and_halved,
+            (256, 256),
+            {
+                "block_sizes": [128, 128, 128, 128],
+                "num_threads": [128, 0, 128, 0],
+                "flatten_loops": [True, True],
+            },
+            (128, 8, 1),
+        ),
+    ],
+)
+def test_a_search_times_a_config_with_its_own_threads(
+    fn: Callable[..., object],
+    shape: tuple[int, ...],
+    config: dict[str, object],
+    launch: tuple[int, int, int],
+) -> None:
+    with cpu_render_target():
+        bound = _bound(fn, shape)
+        generator = ConfigGeneration(bound.config_spec)
+        seed = helion.Config.from_dict(config)
+        pair = generator.transfer_seed(seed)
+        assert pair is not None
+        code = bound.to_code(seed)
+        assert _launched(code) == launch
+        assert bound.to_code(pair[1]) == code
+        # What a search times, and the row that it keeps and saves with it.
+        flat, timed = generator.canonicalize_flat(generator.flatten(seed))
+        assert timed.num_threads == seed.num_threads
+        assert generator.unflatten(flat) in ConfigSet((timed,))
+
+
+@pytest.mark.parametrize(
+    "fn,shape,config,threads,launch",
+    [
+        # The fourth axis runs on one thread, but the planner counts its 4:
+        # 2,048 in all.
+        (
+            _doubled,
+            (8, 8, 8, 8),
+            {"block_sizes": [8, 8, 8, 8], "num_threads": [8, 8, 8, 4]},
+            [4, 8, 8, 4],
+            (4, 8, 8),
+        ),
+        # The last axis of a launch takes 64 threads.
+        (
+            _doubled,
+            (64, 64, 256),
+            {"block_sizes": [4, 4, 128], "num_threads": [0, 0, 128]},
+            [0, 0, 64],
+            (4, 4, 64),
+        ),
+        # Without the packed rows, 4 x 128 threads would be on x and y. Four
+        # rows fit again once the 128 is a 64.
+        (
+            _add_one_per_row_3d,
+            (4, 64, 64, 256),
+            {
+                "block_sizes": [4, 4, 128],
+                "num_threads": [4, 0, 128],
+                "loop_orders": [[0, 2, 1]],
+                "cute_tiles_per_block": 4,
+            },
+            [4, 0, 64],
+            (4, 4, 64),
+        ),
+        # Two loops share the launch, at the wider count of each axis: 128 x 128.
+        (
+            _doubled_and_halved,
+            (256, 256),
+            {
+                "block_sizes": [128, 128, 128, 128],
+                "num_threads": [128, 0, 0, 128],
+                "flatten_loops": [True, True],
+            },
+            [32, 8, 8, 32],
+            (32, 32, 1),
+        ),
+    ],
+)
+def test_a_search_repairs_threads_that_the_planner_refuses(
+    fn: Callable[..., object],
+    shape: tuple[int, ...],
+    config: dict[str, object],
+    threads: list[int],
+    launch: tuple[int, int, int],
+) -> None:
+    with cpu_render_target():
+        bound = _bound(fn, shape)
+        seed = helion.Config.from_dict(config)
+        with pytest.raises(BackendUnsupported):
+            bound.to_code(seed)
+        pair = ConfigGeneration(bound.config_spec).transfer_seed(seed)
+        assert pair is not None
+        assert pair[1].num_threads == threads
+        assert _launched(bound.to_code(pair[1])) == launch
+        pack = config.get("cute_tiles_per_block")
+        assert pair[1].config.get("cute_tiles_per_block") == pack
+
+
+def test_a_search_closes_the_threads_that_it_draws_open() -> None:
+    # A thread per element would be 4,096.
+    with cpu_render_target():
+        generator = ConfigGeneration(_bound(_doubled, (64, 64, 64)).config_spec)
+        row = generator.flatten(helion.Config(block_sizes=[16, 16, 16]))
+        generator.shrink_config(row, 2048)
+        assert generator.unflatten(row).num_threads == [8, 8, 0]
+
+
+class _Uncopied:
+    def __deepcopy__(self, memo: object) -> None:
+        raise AssertionError("copied")
+
+
+def test_a_draw_does_not_copy_a_tunables_choice() -> None:
+    spec = _spec([4096], (((0,),),))
+    spec.user_defined_tunables["choice"] = EnumFragment((_Uncopied(),))
+    generator = ConfigGeneration(spec)
+    generator.shrink_config(generator.default_flat(), 32)
+
+
+def test_a_seed_comes_with_the_config_that_its_row_gives() -> None:
+    # The seed has no block sizes, with or without the override.
+    with cpu_render_target():
+        spec = _bound(_doubled, (4096,)).config_spec
+        search = ConfigGeneration(spec, overrides={"cute_pdl": True})
+        pair = search.transfer_seed(helion.Config(num_threads=[32]))
+        assert pair is not None
+        assert search.unflatten(pair[0]) == pair[1]
+
+
+def test_a_seed_is_timed_with_the_block_sizes_of_an_override() -> None:
+    # The default's block of 32 has no room for 256 threads, but the block of
+    # the override has.
+    with cpu_render_target():
+        bound = _bound(_doubled, (4096,))
+        search = ConfigGeneration(bound.config_spec, overrides={"block_sizes": [256]})
+        pair = search.transfer_seed(helion.Config(num_threads=[256]))
+        assert pair is not None
+        code = bound.to_code(helion.Config(block_sizes=[256], num_threads=[256]))
+        assert "block=(256, 1, 1)" in code
+        assert bound.to_code(pair[1]) == code

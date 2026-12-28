@@ -21,10 +21,10 @@ if TYPE_CHECKING:
 
 CUTLASS_REPOSITORY = "https://github.com/NVIDIA/cutlass"
 # Match Helion's repository-wide, validated CuTe DSL pin.
-CUTLASS_RELEASE_TAG = "v4.8.1"
-CUTLASS_COMMIT = "2c85f497547eb441f0fe80bfb0fb2e6f9add1719"
-CUTLASS_DSL_VERSION = "4.8.1"
-CUTLASS_OPERATOR_API_VERSION = "0.3.0"
+CUTLASS_RELEASE_TAG = "v4.9.0"
+CUTLASS_COMMIT = "0383f97e16189dd5872503395e2f9be7dcf26c3f"
+CUTLASS_DSL_VERSION = "4.9.0"
+CUTLASS_OPERATOR_API_VERSION = "0.4.0"
 CUTLASS_SELECTION_MIN_REPETITIONS = 32
 CUTLASS_SELECTION_CAPTURE_WARMUPS = 2
 CUTLASS_TARGET_SMS = {
@@ -33,7 +33,8 @@ CUTLASS_TARGET_SMS = {
 }
 CUTLASS_OPERATOR_BASELINE = "cutlass_operator_contiguous_offset_bf16"
 _OPERATOR_MODULE = (
-    "cutlass.operators.providers.cutedsl.gemm.sm100_contiguous_offset_2d3d_dense_gemm"
+    "cutlass.operators.providers.cutedsl.index_ptr_grouped_gemm."
+    "sm100_contiguous_offset_2d3d_dense_gemm"
 )
 _PINNED_DEPENDENCIES = {
     "nvidia-cutlass-dsl": CUTLASS_DSL_VERSION,
@@ -109,7 +110,7 @@ def _load_operator_api(
         ops = cast("Any", importlib.import_module("cutlass.operators"))
         module = importlib.import_module(_OPERATOR_MODULE)
         operator_class = cast(
-            "type[object]", module.ContiguousOffset2D3DGemmDenseOperator
+            "type[object]", module.Sm100ContiguousOffset2D3DDenseGemmOperator
         )
     except (AttributeError, ImportError, OSError) as error:
         raise RuntimeError("failed to import CUTLASS grouped operators") from error
@@ -270,12 +271,13 @@ def prepare_cutlass_default(
     if ops.GlobalOptions().use_tvm_ffi is not True:
         raise RuntimeError("CUTLASS global use_tvm_ffi option did not persist")
     with torch.cuda.device(device):
-        args = ops.GroupedGemmArguments(
+        args = ops.IndexPtrGroupedGemmArguments(
             a,
             b_kn,
             output,
             accumulator_type=torch.float32,
             offsets=offsets,
+            offsets_along="m",
         )
         discovered = ops.get_operators(
             args,

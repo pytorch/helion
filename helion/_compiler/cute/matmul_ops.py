@@ -34,6 +34,7 @@ from .matmul_utils import cute_has_synthetic_lane_k
 from .matmul_utils import cute_lower_rhs_for_matmul
 from .matmul_utils import cute_outer_accumulates_result
 from .matmul_utils import cute_outer_accumulator_dtype
+from .matmul_utils import cute_outer_accumulator_narrows_product
 from .matmul_utils import cute_outer_accumulator_out_dtype
 from .matmul_utils import cute_resolve_active_block_id
 from .matmul_utils import cute_resolve_active_matmul_k_block_id
@@ -105,9 +106,13 @@ def _(state: CodegenState) -> object:
         state.fx_node,
         is_acc_none=is_acc_none,
     )
-    effective_out_dtype = cute_outer_accumulator_out_dtype(
-        resolved_out_dtype,
-        outer_acc_dtype,
+    narrows_sum = cute_outer_accumulator_narrows_product(
+        lhs_proxy.dtype, rhs_proxy.dtype, outer_acc_dtype, out_dtype
+    )
+    effective_out_dtype = (
+        resolved_out_dtype
+        if narrows_sum
+        else cute_outer_accumulator_out_dtype(resolved_out_dtype, outer_acc_dtype)
     )
     k_block_id = cute_resolve_active_matmul_k_block_id(
         state.codegen,
@@ -244,6 +249,7 @@ def _(state: CodegenState) -> object:
         accumulate_in_lane_loop=not cute_outer_accumulates_result(
             state.fx_node, is_acc_none=is_acc_none
         ),
+        narrows_sum=narrows_sum,
         k_block_id=k_block_id,
         static_k_extent=static_k_extent,
         acc=None if is_acc_none else acc_ast,

@@ -215,6 +215,49 @@ class TestTmaCachePolicy(TestCase):
         self.assertEqual(tma_cache_policy.tma_cache_policy_ptx(unmarked), unmarked)
 
     @pytest.mark.cpu_only
+    def test_widened_map_address(self) -> None:
+        """Trace the 32-bit move and widening emitted by Triton 3.9 on
+        Blackwell. Ignore commented instructions and refuse ambiguous maps."""
+        copy = _TILE.format(map="%rd5")
+        old = "mov.b64 %rd4, k_param_0;"
+        widened = (
+            "mov.b32 %r12, k_param_0; // mov.b32 %r12, k_param_2;\n"
+            "\t/* ignored } .entry other()\n\tmov.b32 %r12, k_param_3;\n"
+            f"\t@%p1 {copy};\n"
+            "\t*/\n"
+            "\tcvt.u64.u32 %rd4, %r12;"
+        )
+        code = _ptx([copy], _marker("0:x:evict_first")).replace(old, widened)
+        tma_cache_policy._warn.cache_clear()
+        with self.assertNoLogs(_LOGGER, "WARNING"):
+            actual = tma_cache_policy.tma_cache_policy_ptx(code)
+        # Add the example in the comment after hinting the real copy.
+        expected = (
+            _ptx([copy], None)
+            .replace(f"\t@%p1 {copy};\n", _hinted(copy, "evict_first"))
+            .replace(old, widened)
+        )
+        self.assertEqual(actual, expected)
+        # A sample with no semicolon must not consume the copy after it.
+        sample = f"/* Example:\n\t@%p1 {copy}\n*/\n"
+        prefix = "\tmov.u64 %rd7, k_param_3;\n"
+        with self.assertNoLogs(_LOGGER, "WARNING"):
+            actual = tma_cache_policy.tma_cache_policy_ptx(
+                code.replace(prefix, prefix + sample)
+            )
+        self.assertEqual(actual, expected.replace(prefix, prefix + sample))
+        for ambiguous in (
+            code.replace("cvt.u64.u32", "mov.b32 %r12, 0;\n\tcvt.u64.u32"),
+            code.replace("cvta.param", "mov.b64 %rd4, 0;\n\tcvta.param"),
+            code.replace("cvt.u64.u32", "cvt.s64.s32"),
+        ):
+            tma_cache_policy._warn.cache_clear()
+            with self.assertLogs(_LOGGER, "WARNING") as said:
+                actual = tma_cache_policy.tma_cache_policy_ptx(ambiguous)
+            self.assertIn("no descriptor parameter it can trace", "".join(said.output))
+            self.assertNotIn("cache_hint", actual)
+
+    @pytest.mark.cpu_only
     def test_unmatched_marker_leaves_copies_unhinted(self) -> None:
         """A marker whose descriptor count is not the entry's tensor-map
         parameters', a descriptor whose sites disagree, and a tensor map in a

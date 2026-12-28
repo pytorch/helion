@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import cast
 import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -30,6 +31,7 @@ import weakref
 import pytest
 import torch
 from torch.utils._pytree import _deregister_pytree_node
+from torch.utils._pytree import register_dataclass
 from torch.utils._pytree import register_pytree_node
 
 import helion
@@ -38,12 +40,16 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import AccuracyCheck
+from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner import config_generation
+from helion.autotuner.accuracy import RoundoffLimits
 from helion.autotuner.accuracy import _chunked_assert_close
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import entirely_nan
+from helion.autotuner.accuracy import roundoff_limits
 from helion.autotuner.accuracy import same_values
+from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_provider import _MAX_REFERENCE_BASELINE_ATTEMPTS
 from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_ATTEMPTS
 from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_DRAWS
@@ -61,6 +67,7 @@ from helion.autotuner.precompile_future import RemoteError
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
 import helion.language as hl
+from helion.runtime.precompile_shim import already_compiled
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
 from helion.runtime.triton.launcher import HIP_DISPATCH_REFUSED
@@ -174,10 +181,13 @@ def _provider(
     provider = object.__new__(LocalBenchmarkProvider)
     provider.kernel = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
         compile_config=compile_config,
+        host_function=SimpleNamespace(rng_seed_slot_count=0),
         # The baseline runs poison the device's cached memory first (CUDA only).
         env=SimpleNamespace(process_group_name=None, device=torch.device("cpu")),
         format_kernel_decorator=lambda config, settings: f"@helion.kernel({config})",
         maybe_log_repro=lambda *args, **kwargs: None,
+        written_arg_indices=lambda args: frozenset(),
+        possibly_written_arg_indices=lambda args: frozenset(),
     )
     provider.config_spec = spec  # pyrefly: ignore[bad-assignment]
     # The baseline runs poison the device's cached memory when the accuracy
@@ -233,10 +243,21 @@ def test_the_execution_default_produces_the_baseline_when_promoted() -> None:
     provider, compiled, warnings = _provider(
         spec, lambda config: True, lambda c: 1.0 if c.config["mode"] == "simt" else 1.01
     )
+    # (So are the arguments that its host code wrote. The reference writes none.)
+    compile_config = provider.kernel.compile_config
+
+    def writes(config: helion.Config, **options: Any) -> Any:
+        run = compile_config(config, **options)
+        if config.config["mode"] == "simt":
+            return run
+        return lambda x, **launcher: run(x.add_(0), **launcher)
+
+    provider.kernel.compile_config = writes
     output, args = provider._compute_reference_baseline()
     assert [c.config["mode"] for c in compiled] == ["mma", "simt"]
     assert torch.equal(output, torch.full((4,), 1.01)) and not warnings
     assert args[0] is not provider.args[0]
+    assert provider._host_writes == {0}
 
 
 def test_a_promoted_default_disagreeing_with_the_reference_is_refused() -> None:
@@ -263,6 +284,48 @@ def test_a_promoted_default_disagreeing_with_the_reference_is_refused() -> None:
     assert "Execution default: @helion.kernel(" in message
     assert "Autotuning reference config: @helion.kernel(" in message
     assert "mode='mma'" in message and "mode='simt'" in message
+    # The remedy that works: this comparison runs with the accuracy check off too.
+    assert "autotune_baseline_fn" in message
+    assert "HELION_AUTOTUNE_ACCURACY_CHECK" not in message
+
+
+def test_the_disagreement_names_the_smaller_reference_config_that_ran() -> None:
+    # The reference config itself fails, and what disagrees is its output with
+    # half the block size: a user who runs the named config sees that output.
+    spec = _Spec(
+        {"block_sizes": [64], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec,
+        lambda c: c.config["mode"] == "mma" or c.config["block_sizes"][0] == 32,
+        lambda c: 1.0 if c.config["mode"] == "simt" else 2.0,
+    )
+    with pytest.raises(helion.exc.AutotuneError) as raised:
+        provider._compute_reference_baseline()
+    assert [c.config["block_sizes"][0] for c in compiled] == [64, 64, 32]
+    (line,) = re.findall("Autotuning reference config: .*", str(raised.value))
+    assert "[32]" in line and "[64]" not in line
+
+
+def test_two_configs_that_disagree_behind_a_prelude_are_refused_as_alone() -> None:
+    # The reference config runs out of memory and its half block size runs: the
+    # search has two results, and which is right does not depend on the prelude.
+    spec = _Spec(
+        {"block_sizes": [64], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec,
+        lambda c: (
+            torch.OutOfMemoryError("CUDA out of memory.")
+            if c.config == {"block_sizes": [64], "mode": "simt"}
+            else True
+        ),
+        lambda c: 1.0 if c.config["mode"] == "simt" else 2.0,
+    )
+    provider._benchmark_prelude = object()
+    with pytest.raises(helion.exc.AutotuneError, match="disagree"):
+        provider._kernel_baseline()
+    assert [c.config["block_sizes"][0] for c in compiled] == [64, 64, 32]
 
 
 def test_a_reference_that_cannot_run_leaves_the_promoted_default_unchecked() -> None:
@@ -684,6 +747,7 @@ def test_successful_mutation_frees_the_first_cyclic_clone() -> None:
         return x + 1
 
     provider.settings.autotune_baseline_fn = mutate
+    provider.settings.autotune_baseline_accuracy_check_fn = None
     collecting = gc.isenabled()
     gc.disable()
     try:
@@ -1261,6 +1325,7 @@ def _refusing_provider(
         env=bound.env,
         format_kernel_decorator=bound.format_kernel_decorator,
         maybe_log_repro=bound.maybe_log_repro,
+        written_arg_indices=bound.written_arg_indices,
     )
     provider.config_spec = bound.config_spec
     provider.settings = bound.settings
@@ -1695,6 +1760,56 @@ def test_an_unrecoverable_error_after_the_kernels_own_keeps_its_report() -> None
     assert _blocks(compiled) == [64, 8]
 
 
+@pytest.mark.parametrize("where", ["the copies", "the run"])
+@pytest.mark.parametrize("behind", [True, False])
+def test_a_baseline_that_runs_out_of_memory_refuses_its_prelude(
+    monkeypatch: pytest.MonkeyPatch, where: str, behind: bool
+) -> None:
+    """The compiler refuses the reference config, and the config sampled in its
+    place has no memory for its copies of the arguments, or runs out in the driver.
+    The baseline's error is that of the reference config. Behind a prelude, whose
+    arguments take memory too, it says that the kernel may be tuned alone."""
+
+    def runs(config: helion.Config) -> bool:
+        raise RuntimeError("Triton Error [CUDA]: out of memory")
+
+    def no_memory(*args: object) -> None:
+        raise torch.OutOfMemoryError("CUDA out of memory.")
+
+    reference = {"block_sizes": [8], "mode": "simt"}
+    provider, _compiled, _warnings = _provider(
+        _Spec(reference, reference), runs, compiles=lambda c: "sampled" in c.config
+    )
+    sampled = [helion.Config(block_sizes=[32], mode="simt", sampled=True)]
+    provider._sampled_baseline_configs = lambda count, tried: sampled  # pyrefly: ignore[bad-assignment]
+    provider._benchmark_prelude = cast("Any", object()) if behind else None
+    if where == "the copies":
+        monkeypatch.setattr(benchmark_provider_module, "_clone_args", no_memory)
+    expected = PreludeRefused if behind else helion.exc.InvalidConfig
+    with pytest.raises(expected) as raised:
+        provider._kernel_baseline()
+    assert type(raised.value) is expected
+
+
+def test_a_baseline_that_leaves_the_device_in_a_bad_state_keeps_its_report() -> None:
+    """Behind a prelude too, after an attempt that ran out of memory: another search
+    would run on that device."""
+
+    def runs(config: helion.Config) -> bool:
+        if config.config["block_sizes"][0] == 64:
+            raise torch.OutOfMemoryError("CUDA out of memory.")
+        raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [64], "mode": "simt"}
+    )
+    provider, _compiled, _warnings = _provider(spec, runs)
+    provider._benchmark_prelude = cast("Any", object())
+    with pytest.raises(helion.exc.InvalidConfig) as raised:
+        provider._kernel_baseline()
+    assert "illegal memory access" in str(raised.value.__cause__)
+
+
 @pytest.mark.parametrize(
     ("error", "attempts"),
     [
@@ -1762,6 +1877,8 @@ def test_a_baseline_holding_only_nans_is_warned_about() -> None:
                 "autotune_precompile": None,
                 "autotune_baseline_fn": None,
                 "autotune_baseline_accuracy_check_fn": None,
+                "autotune_baseline_atol": None,
+                "autotune_baseline_rtol": None,
                 **settings,
             }
         )
@@ -1790,6 +1907,15 @@ def test_a_baseline_holding_only_nans_is_warned_about() -> None:
 def _baseline_of(kernel: Any, *args: torch.Tensor) -> tuple[list[int], list[str]]:
     """The mutated-argument indices and the warnings of the baseline run of
     ``kernel`` on ``args``, under the default accuracy check."""
+    (_output, mutated_arg_idxs, _post_args), warnings = _compute_baseline_of(
+        args, kernel=kernel
+    )
+    return list(mutated_arg_idxs), warnings
+
+
+def _compute_baseline_of(
+    args: tuple[Any, ...], *, kernel: Any = None, baseline_fn: Any = None
+) -> tuple[Any, list[str]]:
     provider, _compiled, warnings = _provider(
         _Spec({"block_sizes": [64]}, {"block_sizes": [64]}), lambda config: True
     )
@@ -1800,11 +1926,212 @@ def _baseline_of(kernel: Any, *args: torch.Tensor) -> tuple[list[int], list[str]
     provider.settings = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
         autotune_accuracy_check=True,
         autotune_precompile=None,
-        autotune_baseline_fn=None,
+        autotune_baseline_fn=baseline_fn,
         autotune_baseline_accuracy_check_fn=None,
+        autotune_baseline_atol=None,
+        autotune_baseline_rtol=None,
     )
-    _output, mutated_arg_idxs, _post_args = provider._compute_baseline()
-    return list(mutated_arg_idxs), warnings
+    return provider._compute_baseline(), warnings
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_roundoff_requires_both_limits(dtype: torch.dtype) -> None:
+    expected = torch.ones(32, 256, dtype=dtype).T
+    expected[0, :3] = torch.tensor([torch.nan, torch.inf, 16], dtype=dtype)
+    actual = expected.clone()
+    actual[-1, -1] += 1 / 32
+    check = functools.partial(
+        assert_close, actual, expected, 0.01, 0.01, atol_scale="rms"
+    )
+    with pytest.raises(AssertionError):
+        check()
+    # The final chunk alone exceeds unit roundoff. The norm is global.
+    limits = roundoff_limits(expected)
+    _chunked_assert_close(actual, expected, 0.01, 0.01, 511, "rms", limits[0])
+    actual[:, 1:] += 1 / 32
+    with pytest.raises(AssertionError):
+        check(roundoff=limits)
+    actual.copy_(expected)
+    for value in (0, 2, -1, torch.nan, torch.inf):
+        actual[-1, -1] = value
+        with pytest.raises(AssertionError):
+            check(roundoff=limits)
+    actual.copy_(expected)
+    actual[0, 1] = -torch.inf
+    with pytest.raises(AssertionError):
+        check(roundoff=limits)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_roundoff_uses_one_ulp_at_the_peak_with_a_cap(dtype: torch.dtype) -> None:
+    expected = torch.ones(1 << 17, dtype=dtype)
+    actual = expected.clone()
+    actual[0] += 1 / 32
+    check = functools.partial(
+        assert_close, actual, expected, 0.01, 0.01, atol_scale="rms"
+    )
+    # At 1 the excess over 0.02 exceeds one ULP in either format.
+    with pytest.raises(AssertionError):
+        check(roundoff=roundoff_limits(expected))
+    actual[-1] = expected[-1] = 16
+    check(roundoff=roundoff_limits(expected))
+    # At 128 the excess fits an ULP but exceeds eight times scaled atol.
+    actual[-1] = expected[-1] = 128
+    actual[0] = 1 + 7 / 64
+    with pytest.raises(AssertionError):
+        check(roundoff=roundoff_limits(expected))
+
+
+def test_roundoff_rejects_one_misplaced_row() -> None:
+    expected = torch.ones(1 << 17, 2, dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[0] = 0
+    actual[1] = 2
+    # Relative L2 is only 1/256. The peak catches the wrong destination.
+    with pytest.raises(AssertionError):
+        assert_close(actual, expected, 0.01, 0.01, roundoff=roundoff_limits(expected))
+
+
+def test_roundoff_is_per_leaf() -> None:
+    ref = torch.ones(32, dtype=torch.bfloat16)
+    expected = (ref, ref, torch.arange(3))
+    noisy = ref.clone()
+    noisy[0] = 1.25
+    actual = (noisy, *expected[1:])
+    limits = roundoff_limits(expected, actual)
+    assert set(limits) == {0, 1}
+    check = functools.partial(
+        assert_close, expected=expected, atol=0.01, rtol=0.01, roundoff=limits
+    )
+    check(actual)
+    with pytest.raises(AssertionError):
+        check((noisy, noisy, expected[2]))
+    with pytest.raises(AssertionError):
+        check((noisy, ref, expected[2] + 1))
+    noisy[0] = 2
+    with pytest.raises(AssertionError):
+        check(actual)
+
+
+def test_calibration_also_measures_variation_within_the_static_limits() -> None:
+    ref = torch.ones(32, dtype=torch.bfloat16)
+    ref[0] = 0.5
+    repeat = ref.clone()
+    repeat[0] += 5 / 256
+    # Both errors are below their static bounds but exceed half of them.
+    excess, l2 = roundoff_limits(ref, repeat)[0]
+    assert excess == pytest.approx(2 * (5 / 256 - 0.015) * 128)
+    assert l2 == pytest.approx(2 * (5 / 256) / 31.25**0.5)
+
+
+def test_calibration_stays_below_the_error_of_all_zeros() -> None:
+    ref = torch.ones(32, dtype=torch.bfloat16)
+    limits = roundoff_limits(ref, ref * 1.25)
+    assert limits == {0: (2 * (0.25 - 0.02) * 128, 0.5)}
+    with pytest.raises(AssertionError):
+        assert_close(torch.zeros_like(ref), ref, 0.01, 0.01, roundoff=limits)
+    assert roundoff_limits(ref, ref * 0.5) == roundoff_limits(ref)
+    assert roundoff_limits(ref, torch.zeros_like(ref)) == roundoff_limits(ref)
+
+
+def test_roundoff_staged_worker_keeps_argument_positions() -> None:
+    ref = (torch.ones(2048, dtype=torch.bfloat16),) * 2
+    limits = RoundoffLimits(args=roundoff_limits(ref, slots=[1]))
+    job = benchmark_job.AccuracyCheckJob(
+        Mock(), "", "", 0.01, 0.01, scale_atol=True, roundoff=limits
+    )
+    changed = ref[0].clone()
+    changed[0] += 3 / 128
+    with patch.object(benchmark_job, "_staged_post_args", return_value=ref):
+        with pytest.raises(AssertionError):
+            job._check_post_args((changed, ref[1]), "", torch.device("cpu"))
+        job._check_post_args((ref[0], changed), "", torch.device("cpu"))
+
+
+def test_roundoff_repeat_uses_fresh_arguments_and_respects_overrides() -> None:
+    cfg = {"block_sizes": [8]}
+    provider, _, _ = _provider(_Spec(cfg, cfg), lambda config: True)
+    original = torch.zeros(32, dtype=torch.bfloat16)
+    provider.args = (original,)
+    provider._last_baseline_config = helion.Config()
+    provider.settings = Settings(autotune_accuracy_check=True)
+    baseline = torch.ones_like(original)
+    clones = []
+
+    def run(x: torch.Tensor) -> torch.Tensor:
+        clones.append(weakref.ref(x))
+        if len(clones) == 2:
+            raise torch.OutOfMemoryError
+        if len(clones) == 3:
+            raise _FrozenLaunchError("Triton Error [CUDA]: out of memory")
+        return x.fill_(1.25)
+
+    with (
+        patch.object(
+            provider, "_kernel_baseline", return_value=(baseline, (baseline,))
+        ),
+        patch.object(provider.kernel, "compile_config", return_value=run),
+        patch.object(provider, "_precompile_pool_enabled", return_value=True),
+        patch.object(provider, "_run_baseline_precompile") as precompile,
+    ):
+        for field, value in (
+            ("autotune_baseline_atol", 0.01),
+            ("autotune_baseline_rtol", 0.01),
+            ("autotune_baseline_accuracy_check_fn", Mock()),
+            ("autotune_accuracy_check", False),
+        ):
+            with patch.object(provider.settings, field, value):
+                provider._compute_baseline()
+            assert provider._roundoff == RoundoffLimits()
+        for owner, field, value in (
+            (provider.kernel.host_function, "rng_seed_slot_count", 1),
+            (provider, "_output_shape_block_indices", (0,)),
+        ):
+            with patch.object(owner, field, value):
+                provider._compute_baseline()
+            assert provider._roundoff.outputs == {0: (1, 2**-8)}
+        assert not clones
+        provider._compute_baseline()
+        limits = provider._roundoff
+        assert limits.args == limits.outputs == {0: (2 * (0.25 - 0.02) * 128, 0.5)}
+        for _ in range(2):
+            provider._compute_baseline()
+            limits = provider._roundoff
+            assert limits.args == limits.outputs == {0: (1, 2**-8)}
+        precompile.assert_not_called()
+        assert not original.any() and all(ref() is None for ref in clones)
+
+
+@pytest.mark.parametrize("measures", [False, True])
+@pytest.mark.parametrize("writes", [False, True])
+def test_the_repeat_and_what_follows_it_see_no_cyclic_clone(
+    monkeypatch: pytest.MonkeyPatch, writes: bool, measures: bool
+) -> None:
+    cfg = {"block_sizes": [8]}
+    provider, _, _ = _provider(_Spec(cfg, cfg), lambda config: True)
+    provider.settings = Settings(autotune_precompile=None)
+    record = _Record(torch.zeros(4, dtype=torch.bfloat16))
+    record.callback = lambda: record
+    provider.args = (record.tensor, record.callback)
+    clones = []
+
+    def run(x: torch.Tensor, callback: object) -> torch.Tensor:
+        clones.append(weakref.ref(x))
+        if writes:
+            x.add_(1)
+        return x + 1
+
+    def limits(expected: object, repeat: object = None, *slots: Any) -> Any:
+        if repeat is not None and not measures:
+            raise torch.OutOfMemoryError
+        return roundoff_limits(expected, repeat, *slots)
+
+    monkeypatch.setattr(benchmark_provider_module, "roundoff_limits", limits)
+    provider.kernel.compile_config = lambda *args, **kwargs: run
+    alive = _clones_alive_at_each_clone(monkeypatch, provider._compute_baseline)
+    # The run, the snapshot of what it wrote, and the repeat beside that.
+    assert alive == [0, 1, int(writes)]
+    assert [clone() for clone in clones] == [None, None]
 
 
 def test_an_input_holding_nans_is_compared_but_not_warned_about() -> None:
@@ -1822,6 +2149,18 @@ def test_an_input_holding_nans_is_compared_but_not_warned_about() -> None:
         mutated, warnings = _baseline_of(kernel, torch.tensor(values))
         assert mutated == [0]
         assert not [warning for warning in warnings if "NaN" in warning]
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_a_host_write_of_the_values_that_were_there_counts(inference: bool) -> None:
+    # An output that holds the baseline's result keeps its values. The write moves
+    # its version counter, which a copy made in inference mode does not have.
+    def compute_then_copy(x: torch.Tensor, out: torch.Tensor) -> None:
+        out.copy_(x * 2)
+
+    with torch.inference_mode(inference):
+        x = torch.arange(4.0)
+        assert _baseline_of(compute_then_copy, x, x * 2)[0] == [1]
 
 
 def test_an_argument_of_nans_only_is_compared_and_warned_about() -> None:
@@ -1904,6 +2243,44 @@ def test_a_pytree_node_without_keys_is_named_by_its_leaf_index() -> None:
         assert [w for w in warnings if "baseline's argument 0 leaf 0 is NaN" in w]
     finally:
         _deregister_pytree_node(_Keyless)
+
+
+@dataclasses.dataclass
+class _State:
+    scratch: torch.Tensor | None
+    out: torch.Tensor
+
+
+@pytest.mark.parametrize("keys", [True, False])
+def test_a_written_field_is_found_beside_a_new_entry(keys: bool) -> None:
+    """A pytree node type can name its children and leave out those that are None, or
+    name none of them."""
+    if keys:
+        register_dataclass(_State)
+    else:
+        register_pytree_node(
+            _State,
+            lambda state: ([state.out], None),
+            lambda children, _context: _State(None, children[0]),
+        )
+
+    def baseline(state: _State, log: list[object]) -> None:
+        state.out.fill_(1.0)
+        if keys:
+            state.scratch = torch.zeros(2)
+        else:
+            log.append([])
+
+    try:
+        args = (_State(None, torch.zeros(2)), [torch.zeros(2)])
+        (_output, mutated, (state, log)), _warnings = _compute_baseline_of(
+            args, baseline_fn=baseline
+        )
+    finally:
+        _deregister_pytree_node(_State)
+    assert mutated == [0]
+    assert state.scratch is None and state.out.tolist() == [1.0, 1.0]
+    assert len(log) == 1
 
 
 def test_a_written_fp4_argument_is_mutated() -> None:
@@ -1993,6 +2370,8 @@ def _pool_provider(
         env=SimpleNamespace(process_group_name=None, device=torch.device("cpu")),
         format_kernel_decorator=lambda config, settings: f"@helion.kernel({config})",
         maybe_log_repro=lambda *args, **kwargs: None,
+        written_arg_indices=lambda args: frozenset(),
+        possibly_written_arg_indices=lambda args: frozenset(),
     )
     provider = LocalBenchmarkProvider(
         kernel=kernel,  # pyrefly: ignore[bad-argument-type]
@@ -2060,7 +2439,9 @@ def test_a_baseline_compile_past_the_deadline_backs_off() -> None:
             precompiled.append(size)
             if size >= 32:
                 return functools.partial(_compile_forever, compilers)
-            return lambda: True
+            # Only the hung compile needs a real fork. Even `lambda: True`
+            # can miss the two-second deadline starting a child under load.
+            return already_compiled
 
         with patch(
             "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
@@ -2073,39 +2454,27 @@ def test_a_baseline_compile_past_the_deadline_backs_off() -> None:
                 autotune_compile_timeout=2,
             )
         try:
-            # On a loaded host the precompile of block size 16, a fork of the
-            # multi-threaded test worker that does nothing, can miss the 2 s
-            # deadline too and back off once more (to 8): every back-off
-            # must be such a kill, checked below.
-            assert precompiled[:2] == [32, 16], precompiled
-            baseline = precompiled[-1]
+            assert precompiled == [32, 16], precompiled
             # Each attempt compiles once: the run reuses its precompile's
             # compiled config.
-            assert compiled == precompiled
-            assert ran == [baseline]
-            assert torch.equal(
-                provider._baseline_output, torch.full((4,), float(baseline))
-            )
+            assert compiled == [32, 16]
+            assert ran == [16]
+            assert torch.equal(provider._baseline_output, torch.full((4,), 16.0))
             # The compiler the killed precompile started is gone too (on a
             # loaded host the deadline may come before the fork started it).
             pids = [int(name) for name in os.listdir(compilers)]
             assert len(pids) <= 1 and all(_exited(pid) for pid in pids)
         finally:
             provider.cleanup()
-    backoffs = [w for w in log.warnings if "retrying the baseline" in w]
-    assert len(backoffs) == len(precompiled) - 1, log.warnings
-    for size, backoff in zip(precompiled[:-1], backoffs, strict=True):
-        assert f"block_sizes=[{size}]" in backoff
-        assert re.search(
-            r"compile exceeded autotune_compile_timeout=2s "
-            r"\(HELION_AUTOTUNE_COMPILE_TIMEOUT\) in the precompile subprocess, "
-            rf"killed after \d+\.\ds\); retrying the baseline with block sizes "
-            rf"\[{size // 2}\]$",
-            backoff,
-        ), backoff
-    assert log.warnings[-1].startswith(
-        f"Using block sizes [{baseline}] for the accuracy"
-    )
+    (backoff,) = [w for w in log.warnings if "retrying the baseline" in w]
+    assert "block_sizes=[32]" in backoff
+    assert re.search(
+        r"compile exceeded autotune_compile_timeout=2s "
+        r"\(HELION_AUTOTUNE_COMPILE_TIMEOUT\) in the precompile subprocess, "
+        r"killed after \d+\.\ds\); retrying the baseline with block sizes \[16\]$",
+        backoff,
+    ), backoff
+    assert log.warnings[-1].startswith("Using block sizes [16] for the accuracy")
 
 
 def _die_from_a_signal() -> None:

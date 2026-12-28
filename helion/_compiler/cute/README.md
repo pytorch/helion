@@ -32,7 +32,7 @@ grep for it.
 | `cute_mma_dag*.py` | the MMA dataflow (`mma_dag`) family |
 | `chunk_*`, `gdn_recurrence*`, `*rank1_recurrence*`, `direct_affine_*` | the recurrence families |
 | `selection/` | top-k, row top-k, radix select |
-| `computed_fragment.py`, `fragment_*.py` | CTA-local fragment programs |
+| `computed_fragment.py`, `fragment_*.py`, `register_layout.py` | CTA-local fragment programs |
 | `device/`, `*_runtime.py`, `*_helpers.py` | device helpers traced into kernels (`ptx.py` primitive rows, `sync.py`, the family runtimes) |
 | `runtime_hooks.py`, `launch_shape.py`, `standalone.py` | the host-side hooks, the structural launch-shape check, the standalone exporter |
 | `target_facts.py`, `_codegen_modules.py` | the target model and the per-CTA SMEM probes, the op-handler modules registered through `@_decorators.codegen(op, "cute")` |
@@ -107,7 +107,9 @@ the launcher runs the module.  The CuTe backend plugs in at these points:
    `pdl_ops.validate_explicit_launch`,
    `smem_footprint.check_smem_budget` (a kernel past the per-block shared
    memory maximum is `BackendUnsupported`, not a libNVVM failure),
-   `launch_attributes.module_statements`, and `project_launch_block`. Core
+   `launch_attributes.module_statements`, `project_launch_block`, and,
+   after the installers that read plain stores,
+   `passes.pipeline.run_scalar_store_policy` (`cute_scalar_store_policy`). Core
    code then splices explicit
    `hl.pdl_*` entry/exit markers after every body rewrite, preserving source
    order. Explicit markers govern the launch protocol and disable automatic
@@ -180,7 +182,7 @@ rank-1 -> split rank-1 -> fixed-token rank-1; a kernel nobody claims gets
 root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention`, `block_scaled`, `topk`, `register_region`,
 `chunk_prepare`, `chunk_recurrence`, `gdn_recurrence`, `mma_dag`,
 `single_token_rank1`, `split_single_token_rank1`, `fixed_token_rank1`,
-`warp_mma_gemm`, `attention_flash`, `computed_fragment`.  The order is pinned by
+`warp_mma_gemm`, `simt_gemv`, `attention_flash`, `blocked_scan`, `computed_fragment`.  The order is pinned by
 `test/test_cute_root_emitters.py`.
 
 | family | planner | emitter | host side |
@@ -198,7 +200,30 @@ root asks for fragments), `nvfp4_attention_sm120`, `bf16_kv_attention`, `block_s
 | SM120 block scaled (warp `mma.sync ... block_scale`; the `block_scaled` root, kind `block_scaled_warp_mma_sm120`) | `sm120_block_scaled_plan.py` (what every format shares) and the formats' planners: `mxfp8_sm120.py`, `nvfp4_sm120.py`, `w4a8_sm120.py` | `sm120_block_scaled_entry.py` (the host entry per format: scale preparation, then the GEMM), `sm120_block_scaled_runtime.py` (the warp-MMA GEMM and its epilogue modes) | `host_wrappers/block_scaled_sm120.py` |
 | SM120 NVFP4-KV prefill attention (root `nvfp4_attention_sm120`) | `nvfp4_attention_sm120.py` (a structural FX matcher of the source: the KV-cache attention form of `kv_attention_proof.py`, with `fx_matcher`'s helpers, and the NVFP4 decodes) | `sm120_nvfp4_attention_runtime.py` | `host_wrappers/nvfp4_attention_sm120.py` |
 | BF16-KV pool prefill attention (root `bf16_kv_attention`) | `bf16_kv_attention.py` (the same form, with the pool's BF16 rows) | `bf16_kv_attention_runtime.py` | `host_wrappers/bf16_kv_attention.py` |
+| contiguous int32 prefix sums | `blocked_scan.py` checks the full-axis load, additive scan and store, including an optional subtraction of the same input | `device/blocked_prefix.py` scans adjacent runs inside each lane, then lane totals and warp totals; `num_threads` seeds 128 and 256 threads and `cute_vector_widths` permits aligned packets | -- |
 | host-sum tails | `host_sums.py` | `host_single_sum.py`, `host_paired_sum.py`, `host_full_sum.py`, `host_remainder_fills.py` | `runtime/cute/single_sum.py`, `paired_sum.py`, `full_sum.py` |
+
+A computed fragment stages its values in shared memory and ends every phase
+with a barrier. `cute_fragment_register_lanes` (`fragment_registers.py`) holds
+them in registers instead. Shared memory holds only what lanes pass on to each
+other: a value that is read along another axis than the one its lanes hold, or
+at a computed coordinate, and the partial results of a sum over warps. Each of
+them waits once for its writers and, in a loop, once for the readers of the last
+step. A recurrence that updates a matrix needs no barrier if its sums stay
+within a warp and every value is read along the axes that hold it. The root is
+walked twice. The first walk records which coordinates every held value is read
+at. `register_layout.plan_axes` unites the coordinates into axes and spreads
+each axis over the lanes of a warp, the warps of the block and the slots of a
+lane. The second walk visits the slots, reduces over the lanes with butterfly
+shuffles and exchanges partial results between the warps, and `place_barriers`
+adds the barriers, one for all accesses that wait at the same point.
+The value of the knob is the number of lanes along the axis that the root
+reduces most. The axis next to it takes the other lanes and the warps, unless
+`cute_fragment_register_warp_sums` gives the warps to the reduced axis. The
+axes must divide the lanes and the warps, and a lane holds at most 255 registers
+of one value: any other config is refused. The lanes do not wait for each other
+at a load or store: loads must be read-only and stores disjoint, and a store in
+a loop has to give an element to the same lane on every trip.
 
 A kernel with one CTA-local fragment root can check a scalar Boolean it computed,
 for example `torch._assert_async(counts.sum() <= capacity, "capacity exceeded")`.
@@ -1303,12 +1328,14 @@ and another may leave fewer. The tests ask for what does not depend on it:
 no yield in the loop, and fewer convergence regions and fewer try-waits
 inside one than the same kernel has without the bind's bound; these counts
 are their ceilings. The per-key recurrence has two try-waits a tile, and
-the loop of a balanced CTA is left with no `YIELD`, `BSSY` or `BSYNC`. The
-recurrence over reference scores under `early_tmem`, which the kernels of
-the parity work run, votes twice a tile and has three try-waits: the QK
-and, on either side of the vote's branch, the previous PV. Three of its
-tuned kernels (a 2047-key window, position 0), compiled without a device,
-without the form and with it:
+the loop of a balanced CTA is left with no `YIELD` and, by ptxas 13.4.59,
+which nvidia-cutlass-dsl 4.8.1 embeds, with one region, which holds neither
+wait: it is around code behind a group barrier that some threads of the
+group skip. The recurrence over reference scores under `early_tmem`, which
+the kernels of the parity work run, votes twice a tile and has three
+try-waits: the QK and, on either side of the vote's branch, the previous PV.
+Three of its tuned kernels (a 2047-key window, position 0), compiled without
+a device, without the form and with it:
 
 | loop of | instructions | `YIELD` | `BSSY` | `WARPSYNC` | `BRA.DIV` |
 |---|---|---|---|---|---|
@@ -1993,7 +2020,10 @@ regenerates after `RegisterTileUnsupported`, `VloopSinkNotApplied`,
 `FragmentMmaNotApplied`, `RingMmaNotApplied` or `LaneUnrollNotApplied`, with
 the knob that raised switched off, and after `VloopSinkLayoutRefused` (codegen
 refused the tile-first reduction layout `cute_vloop_sink` planned) with the
-knob still on and the default layout.  `materialized_fission` (and
+knob still on and the default layout.  After `WholeTileProductsTooLarge` (the
+operand copies of tensor-core products over whole tiles do not fit a computed
+fragment's shared memory) it keeps the config, and those products of the root
+stay in the scalar loop.  `materialized_fission` (and
 `ordered_phases` through it) regenerates a stage after the two vector-loop
 signals itself, from graphs it rebuilds.
 

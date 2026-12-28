@@ -115,6 +115,7 @@ from .cute_mma_dag import padded_folded_rows
 from .cute_mma_dag import staged_store_reason
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
+from .cute_mma_dag_emitter_base import SCALAR_STORES
 from .cute_mma_dag_emitter_base import _broadcast
 from .cute_mma_dag_emitter_base import _reduce_combine
 from .cute_mma_dag_emitter_base import _shape
@@ -5439,6 +5440,17 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit(
                 f"{self.vreg(carry.slot)} = cutlass.Float32({float_literal(carry.init_fill)})"
             )
+            if carry.init_value is None:
+                continue
+            # A vector from memory: each thread that holds an element loads it.
+            self.hoist_scalars(carry.init_value)
+            guard = self.vec_extent_predicate(carry.slot)
+            with self.block(f"if {guard}:" if guard else None):
+                self.evaluator.vec_reg = (0, 0)
+                coords = self.vector_coords(carry.init_value, carry.slot)
+                value = self.evaluator.evaluate(carry.init_value, coords)
+                self.evaluator.vec_reg = None
+                self.emit(f"{self.vreg(carry.slot)} = {value}")
 
     def emit_reduce(self, step: Reduce, loaded: set[int]) -> None:
         """Reductions of a pointwise value over a fragment along its columns (the
@@ -5609,8 +5621,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             coords = self.vector_coords(step.value, slot)
             value = self.evaluator.evaluate(step.value, coords)
             self.evaluator.vec_reg = None
+            store = SCALAR_STORES[access.dtype]
             self.emit(
-                f"{_RUNTIME}.stg_f32({self.address(access, tuple(element))}, {value})"
+                f"{_RUNTIME}.{store}({self.address(access, tuple(element))}, {value})"
             )
 
     def frag_vec(self, leaf: Node, coords: Coords) -> str:

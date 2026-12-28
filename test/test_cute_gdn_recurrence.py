@@ -73,7 +73,7 @@ from helion._testing.cute_recurrence_host import (
 )
 from helion._testing.cute_recurrence_host import gdn_test_wrapper as _gdn_test_wrapper
 from helion._testing.cute_recurrence_host import gdn_wrapper_plan as _wrapper_plan
-from helion._testing.cute_sass import skip_unless_nvdisasm_runs
+from helion._testing.cute_sass import skip_unless_cute_dsl_dumps_sass
 from helion._testing.tunable_fragments import load_host_function
 import helion.language as hl
 
@@ -2067,21 +2067,16 @@ def test_gdn_recurrence_tightest_smem_budget_cuda(
 # 64-row MMA's widest slices (a whole 256-token chunk per warp) and its
 # register-capped CTAs.
 # Each case compiles in a fresh interpreter with the SASS kept (~10s): the
-# first is the smoke test of the spill check, the rest are the slow tier.
+# test is in the slow tier, as tests that start an interpreter are.
 _WIDE_SLICE_CASES = (
     (128, 4, 1, 1, 128),
-    *(
-        pytest.param(*case, marks=pytest.mark.slow)
-        for case in (
-            (128, 8, 1, 2, 128),
-            (128, 16, 1, 1, 128),
-            (128, 16, 1, 4, 128),
-            (64, 16, 1, 1, 128),
-            (64, 4, 1, 1, 64),
-            (64, 16, 1, 1, 64),
-            (32, 16, 1, 1, 64),
-        )
-    ),
+    (128, 8, 1, 2, 128),
+    (128, 16, 1, 1, 128),
+    (128, 16, 1, 4, 128),
+    (64, 16, 1, 1, 128),
+    (64, 4, 1, 1, 64),
+    (64, 16, 1, 1, 64),
+    (32, 16, 1, 1, 64),
 )
 
 
@@ -2114,6 +2109,7 @@ def _compile_wide_slice_with_sass(
     torch.testing.assert_close(result.float(), expected.float(), atol=1e-1, rtol=1e-2)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("block_v", "epilogue_warps", "stages", "token_groups", "mma_m"),
     _WIDE_SLICE_CASES,
@@ -2131,7 +2127,7 @@ def test_gdn_recurrence_wide_token_slices_do_not_spill_cuda(
     spills (``LDL``/``STL``) in the SASS."""
 
     _require_sm100_runtime()
-    skip_unless_nvdisasm_runs()
+    skip_unless_cute_dsl_dumps_sass()
     result = subprocess.run(
         [
             sys.executable,

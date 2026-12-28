@@ -73,6 +73,12 @@ if TYPE_CHECKING:
     from .cute_mma_dag import Step
 
 _RUNTIME = "_helion_mma_dag"
+# The runtime's one-element store of each dtype; it rounds an fp32 value.
+SCALAR_STORES = {
+    torch.float32: "stg_f32",
+    torch.float16: "stg_f16",
+    torch.bfloat16: "stg_bf16",
+}
 # The tcgen05 runtime (mbarriers, bulk tensor copies) the warp mode's TMA
 # ring borrows.
 _TC = "_helion_mma_dag_tc"
@@ -1718,11 +1724,7 @@ class MmaDagEmitterBase:
         self, address: str, lo: str, hi: str, dtype: torch.dtype, paired: bool
     ) -> None:
         if not paired:
-            scalar = {
-                torch.float32: "stg_f32",
-                torch.float16: "stg_f16",
-                torch.bfloat16: "stg_bf16",
-            }[dtype]
+            scalar = SCALAR_STORES[dtype]
             self.emit(f"{_RUNTIME}.{scalar}({address}, {lo})")
             self.emit(f"{_RUNTIME}.{scalar}({address} + {dtype.itemsize}, {hi})")
         elif dtype == torch.float32:

@@ -26,14 +26,18 @@ would sit in a branch.
 from __future__ import annotations
 
 import ast
+import collections
+import contextlib
 import dataclasses
 import gc
 import itertools
 import logging
+import math
 import re
 import textwrap
 from typing import TYPE_CHECKING
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 import sympy
@@ -49,9 +53,17 @@ from helion._compiler.ast_read_writes import HELION_ACCESS_REGIONS_ATTR
 from helion._compiler.ast_read_writes import HELION_ATOMIC_UNIFORM_LANES_ATTR
 from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from helion._compiler.ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
+from helion._compiler.ast_read_writes import HELION_UNORDERED_STORES_ATTR
+from helion._compiler.ast_read_writes import ReadWrites
+from helion._compiler.cute.address_maps import AddressMaps
+from helion._compiler.cute.address_maps import _tighter
+from helion._compiler.cute.address_maps import uniform_symbol
+from helion._compiler.cute.address_maps import whole_quantities
 from helion._compiler.cute.block_uniform import block_uniform
+from helion._compiler.cute.lane_loops import barriers as lane_barriers
 from helion._compiler.cute.lane_loops import placement as lane_placement
 from helion._compiler.cute.lane_loops import root_passes as lane_root_passes
+from helion._compiler.cute.lane_loops import statements as lane_statements
 from helion._compiler.cute.lane_loops.barriers import add_thread_barriers
 from helion._compiler.cute.lane_loops.markers import HELION_LANE_KEPT_ATTR
 from helion._compiler.cute.lane_loops.markers import _create_lane_loop
@@ -146,9 +158,9 @@ def _simple_kernel() -> object:
 
 
 def test_rolled_slice_copy_leaves_the_other_slices_lane_loop() -> None:
-    # The study-winning config: ``x``'s 512-wide slice is a rolled reduction
-    # (4 threads, chunk 256) and ``y``'s 768-wide slice a persistent one
-    # (32 threads x 32 synthetic lanes).
+    # A study's winning config, but for packets of ``y``: ``x``'s 512-wide slice is a
+    # rolled reduction (4 threads, chunk 256) and ``y``'s 768-wide slice a
+    # persistent one (32 threads x 32 synthetic lanes).
     args = (torch.empty((2048, 512)), torch.empty((2048, 768)))
     code = _generate(
         _simple_kernel(),
@@ -156,7 +168,7 @@ def test_rolled_slice_copy_leaves_the_other_slices_lane_loop() -> None:
         block_sizes=[1],
         num_threads=[0, 4, 32],
         reduction_loops=[256],
-        cute_vector_widths=[4, 2, 8],
+        cute_vector_widths=[4, 1, 8],
         cute_lane_layouts=["blocked", "blocked", "blocked"],
     )
     function = _kernel_function(code)
@@ -2690,6 +2702,51 @@ def test_gathered_address_rules() -> None:
     assert _kinds(items) == ["stmt", "stmt", "sync", "stmt"], items  # pyrefly: ignore [bad-argument-type]
 
 
+def test_statement_facts_walk_each_statement_once() -> None:
+    # The lane nests of a large kernel hold thousands of statements, so a
+    # walk of a statement serves every fact drawn from it: its reads and
+    # writes, tensor mentions and subscript assignments while it is
+    # analyzed, and its accesses for the guards, terms and packets of the
+    # barrier pass.
+    calls: collections.Counter[tuple[str, int, int]] = collections.Counter()
+
+    def counted(name: str, original: Callable[..., object]) -> Callable[..., object]:
+        def wrapper(node: ast.AST, packets: object = None) -> object:
+            calls[name, id(node), id(packets) if packets else 0] += 1
+            return original(node) if packets is None else original(node, packets)
+
+        return wrapper
+
+    statement = ast.parse(
+        f"{_pointer('x', 'indices_0', 'indices_1')}.store(x_stage[indices_1])"
+    ).body[0]
+    with (
+        patch.object(ReadWrites, "from_ast", counted("from_ast", ReadWrites.from_ast)),
+        patch.object(
+            lane_statements,
+            "_tensor_mentions",
+            counted("mentions", lane_statements._tensor_mentions),
+        ),
+        patch.object(
+            lane_statements,
+            "_subscript_assignments",
+            counted("subscripts", lane_statements._subscript_assignments),
+        ),
+    ):
+        _analyze(0, statement, {})
+    assert {
+        name: count for (name, node, _), count in calls.items() if node == id(statement)
+    } == {"from_ast": 1, "mentions": 1, "subscripts": 1}
+    calls.clear()
+    with patch.object(
+        lane_barriers,
+        "_access_addresses",
+        counted("addresses", lane_barriers._access_addresses),
+    ):
+        _lane_nest(_gather_body("column"))
+    assert calls and max(calls.values()) == 1, calls
+
+
 _ROW_DEFINITIONS = (
     "indices_0 = tile_offset_0 + cutlass.Int32(cute.arch.thread_idx()[1])\n"
     "indices_1 = cutlass.Int32(cute.arch.thread_idx()[0])\n"
@@ -2955,6 +3012,80 @@ def test_device_loop_accesses_moving_backwards_close_the_body(
         loop_shifts={_BEGIN: _BLOCK},
     )
     assert _kinds(items) == expected, [ast.unparse(s)[:60] for s in items]  # pyrefly: ignore [bad-argument-type]
+
+
+@pytest.mark.parametrize(
+    ("stride", "expected"),
+    [
+        pytest.param(8, ["stmt"], id="side_by_side"),
+        pytest.param(4, ["stmt", "sync"], id="overlapping"),
+    ],
+)
+def test_vectors_masked_by_their_first_element_are_one_threads(
+    stride: int, expected: list[str]
+) -> None:
+    # Each of four threads stores the eight elements from ``base`` on, under a
+    # mask of ``base`` alone.  The bound of ``base``, 1000, tells nothing beside
+    # the lane: another thread's base could lie one element further.  Its parts
+    # do: the threads' vectors lie side by side when their stride is eight, and
+    # the chunks when theirs is 32.  With a stride of four each thread stores in
+    # its last four lanes what the next thread stores in its first four, and the
+    # order of the lanes matters.
+    headers = ast.parse(
+        "for chunk in range(cutlass.Int32(0), cutlass.Int32(1000), cutlass.Int32(32)):\n"
+        "    for lane in cutlass.range_constexpr(8):\n"
+        "        pass"
+    ).body
+    assert isinstance(headers[0], ast.For)
+    lanes = headers[0].body[0]
+    assert isinstance(lanes, ast.For)
+    items: list[ast.AST | LanePlacement] = [
+        *ast.parse(f"if mask:\n    {_pointer('x', 'base + lane')}.store(c)").body
+    ]
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 4},
+        definitions=ast.parse(
+            f"base = chunk + cutlass.Int32(cute.arch.thread_idx()[0]) * {stride}\n"
+            "mask = base < 1000\n"
+        ).body,
+        masks=frozenset({"mask"}),
+        loop_variables=frozenset({"chunk", "lane", "base"}),
+        loop_body=items,
+        loop_headers=[headers[0], lanes],
+        lane_variables=frozenset({"lane"}),
+    )
+    assert _kinds(items) == expected, [ast.unparse(s)[:60] for s in items]  # pyrefly: ignore [bad-argument-type]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_rows(x: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> None:
+    wide = left.size(1)
+    for rows in hl.tile(x.size(0)):
+        left[rows, :] = x[rows, :wide]
+        right[rows, :] = x[rows, wide:]
+
+
+def test_a_rolled_slice_of_vectors_runs_beside_the_lanes_of_another_one() -> None:
+    """Without a barrier in its innermost loop, nothing holds the rolled slice inside
+    the other slice's lane loop, which would store it once per lane."""
+    x = torch.zeros(24, 1024, dtype=torch.int8)
+    code = _generate(
+        _split_rows,
+        (x, x[:, :1000].clone(), x[:, 1000:].clone()),
+        block_sizes=[1],
+        num_threads=[0, 4, 4],
+        reduction_loops=[256],
+        cute_vector_widths=[8, 8, 1],
+    )
+    function = _kernel_function(code)
+    assert not _barriers(function), code
+    assert "mask_1 = reduction_lane_base_1 < 1000" in code
+    (lanes,) = _loops(function, "synthetic_lane_2")
+    assert _accesses(lanes, "right") and not _accesses(lanes, "left"), code
+    assert _accesses(_loops(function, "roffset_1")[0], "left"), code
 
 
 def _inner_loop(column: str) -> str:
@@ -3237,7 +3368,12 @@ def test_packet_outside_a_wrapper_forces_nothing() -> None:
     assert _kinds(items) == ["stmt", "sync", "stmt"]
 
 
-def _root_items(body: str, definitions: str, axis_sizes: dict[int, int]) -> list[str]:
+def _root_items(
+    body: str,
+    definitions: str,
+    axis_sizes: dict[int, int],
+    loop_headers: Sequence[ast.For] = (),
+) -> list[str]:
     items: list[ast.AST | LanePlacement] = list(ast.parse(body).body)
     add_thread_barriers(
         items,
@@ -3246,8 +3382,710 @@ def _root_items(body: str, definitions: str, axis_sizes: dict[int, int]) -> list
         axis_sizes=axis_sizes,
         definitions=ast.parse(definitions).body,
         masks=frozenset(),
+        loop_headers=loop_headers,
     )
     return _kinds(items)
+
+
+def _loop_terms(
+    header: str, *terms: str
+) -> tuple[AddressMaps, list[sympy.Expr | None]]:
+    """``terms`` in the body of a loop, each 64 threads', as the address maps have them."""
+    loop = _loop_header(header)
+    loop.body = ast.parse("\n".join(terms)).body
+    maps = AddressMaps(
+        axis_sizes={0: 64},
+        loop_counts={},
+        leaves=loop.body,
+        definitions=[],
+        renames={},
+        loaded=(),
+        constants={},
+        outer_loops=[loop],
+    )
+    return maps, [maps.translate(term.value, term) for term in loop.body]
+
+
+@pytest.mark.parametrize(
+    ("statement", "read", "barrier"),
+    [
+        # Offsets of -1 and less, which one access alone has.
+        ("{}", "offset", True),
+        ("{}", "(offset ^ 3)", True),
+        ("{}", "offset % 8", True),
+        ("{}", "7 * (_cute_python_mod(tid, -8) - tid % -8)", True),
+        ("for k in range(2, -3, -1):\n    {}", "k", True),
+        ("for k in range(n, 4):\n    {}", "k", True),
+        ("for k in range(-1, 2):\n    {}\nfor k in range(3):\n    pass", "k", True),
+        # And offsets that are not negative.
+        ("{}", "(tid ^ 3)", False),
+        ("if twice < 99:\n    {}", "(twice ^ 3)", False),
+        ("{}", "(offset & 15)", False),
+        ("{}", "_cute_python_mod(offset, 8)", False),
+        ("{}", "(8 * offset) % 8", False),
+        ("for k in range(4, -1, -1):\n    {}", "k", False),
+        ("for k in range(tid, 64):\n    {}", "k", False),
+    ],
+)
+def test_an_offset_counts_with_its_sign(
+    statement: str, read: str, barrier: bool
+) -> None:
+    """Each of 64 threads loads an element behind those that the threads store, or,
+    with a negative offset, one of them."""
+    items = _root_items(
+        statement.format(f"v = {_pointer('x', f'tid + 64 + {read}')}.load()")
+        + f"\n{_pointer('x', 'tid')}.store(w)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\ntwice = 2 * tid + 1\n"
+        f"offset = {_pointer('offsets', 'tid')}.load()\n",
+        {0: 64},
+    )
+    assert ("sync" in items) == barrier, items
+
+
+@pytest.mark.parametrize(
+    ("finished", "around", "body", "barrier"),
+    [
+        # ``k`` is the variable of the loop around the body, not of a finished one.
+        (
+            "for k in range(3): pass",
+            "for k in range(-1, 3)",
+            "for j in range(k, 9):\n    {}",
+            True,
+        ),
+        (
+            "for k in range(-1, 3): pass",
+            "for k in range(3)",
+            "for j in range(k, 9):\n    {}",
+            False,
+        ),
+        (
+            "for j in range(k, 9): pass",
+            "for k in range(3)",
+            "for j in range(k, 9):\n    {}",
+            False,
+        ),
+        ("", "for k in range(3)", "for j in range(k ^ 3, 9):\n    {}", False),
+        # So it is for a loop that has finished inside that one: its sign, and its
+        # start, which is -1 at the first ``k``.
+        (
+            "for k in range(3): pass\nfor j in range(k ^ 3, 9): pass",
+            "for k in range(-1, 3)",
+            "{}",
+            True,
+        ),
+        (
+            "for k in range(3): pass\nfor j in range((2 * k + 1) % 2, 2, 4): pass",
+            "for k in range(-1, 3)",
+            "{}",
+            True,
+        ),
+        # The load is behind the body's own loop over the name, not in it.
+        (
+            "",
+            "for j in range(-1, 3)",
+            "for j in range(3): pass\n{}",
+            True,
+        ),
+        # From the second iteration on ``k`` is what a later loop left, -1.
+        (
+            "for k in range(3): pass",
+            "for i in range(3)",
+            "for j in range(k, 9):\n    {}\nfor k in range(-3, 0): pass",
+            True,
+        ),
+        (
+            "for k in range(3): pass\nfor j in range(k, k + 1): pass",
+            "for i in range(3)",
+            "{}\nfor k in range(-3, 0): pass",
+            True,
+        ),
+        # Another statement sets the name too: ``j`` starts at -1.
+        (
+            "k = 0",
+            "for i in range(3)",
+            "for j in range(k % 2 - 1, 2, 4):\n    {}\nfor k in range(1, 4, 2): pass",
+            True,
+        ),
+        (
+            "k = -1",
+            "for i in range(3)",
+            "for j in range(k, 9):\n    {}\nfor k in range(3): pass",
+            True,
+        ),
+        (
+            "for k in range(3): pass\nk = k - 3",
+            "for i in range(3)",
+            "for j in range(k, 9):\n    {}",
+            True,
+        ),
+        (
+            "",
+            "for k in range(3)",
+            "k = k - 3\nfor j in range(k, 9):\n    {}",
+            True,
+        ),
+    ],
+)
+def test_a_loop_starts_at_the_variable_of_another_one(
+    finished: str, around: str, body: str, barrier: bool
+) -> None:
+    items = _root_items(
+        body.format(f"v = {_pointer('x', 'tid + 64 + j')}.load()")
+        + f"\n{_pointer('x', 'tid')}.store(w)\n",
+        f"{finished}\ntid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [_loop_header(around)],
+    )
+    assert ("sync" in items) == barrier, items
+
+
+@pytest.mark.parametrize(
+    ("finished", "around", "body"),
+    [
+        ("", ["for k in range(1, 2)"], "k = k + 2"),
+        ("for k in range(1, 2): pass", [], "k = k + 2"),
+        ("", [], "for k in range(1, 2): pass\nk = k + 2"),
+    ],
+)
+def test_an_address_reads_a_name_as_its_loop_leaves_it(
+    finished: str, around: list[str], body: str
+) -> None:
+    # With ``k`` as any number, 99 * k + 1 is no multiple of 3.  But it is 298, whose
+    # cast leaves 42: thread 14 stores what every thread loads.
+    items = _root_items(
+        f"{body}\nv = {_pointer('x', 'cutlass.Uint8(99 * k + 1)')}.load()\n"
+        f"{_pointer('x', '3 * tid')}.store(w)\n",
+        f"{finished}\ntid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [_loop_header(header) for header in around],
+    )
+    assert "sync" in items, items
+
+
+@pytest.mark.parametrize(("other", "trips"), [("", 1), ("k = 0", None)])
+def test_the_trips_of_a_loop_that_starts_at_a_name_set_twice_are_unknown(
+    other: str, trips: int | None
+) -> None:
+    # ``k`` is odd behind its loop, but not behind the other statement.
+    chunks = _loop_header("for c in range(64 * (k % 2), 128, 64)")
+    maps = AddressMaps(
+        axis_sizes={0: 64},
+        loop_counts={},
+        leaves=[],
+        definitions=ast.parse(f"for k in range(1, 4, 2): pass\n{other}").body,
+        renames={},
+        loaded=(),
+        constants={},
+        outer_loops=[chunks],
+    )
+    assert maps.trip_count(chunks) == trips
+
+
+@pytest.mark.parametrize(
+    ("row", "again", "closed"),
+    [
+        # Thread 0 loads what thread 1 stored at the same ``a`` and the ``k`` before.
+        ("a", "k = k + 1", True),
+        ("a", "for k in range(3): pass", True),
+        # The threads meet within one iteration only.
+        ("4 * a + k", "pass", False),
+    ],
+)
+def test_a_barrier_closes_the_body_unless_all_its_variables_are_equal(
+    row: str, again: str, closed: bool
+) -> None:
+    items: list[ast.AST | LanePlacement] = list(
+        ast.parse(
+            f"v = {_pointer('x', row, 'tid + 1')}.load()\n"
+            f"{_pointer('x', row, 'tid')}.store(w)\n{again}\n"
+        ).body
+    )
+    add_thread_barriers(
+        items,
+        [],
+        rename_groups={},
+        axis_sizes={0: 64},
+        definitions=ast.parse("tid = cutlass.Int32(cute.arch.thread_idx()[0])").body,
+        masks=frozenset(),
+        loop_variables=frozenset({"a", "k"}),
+        loop_body=items,
+        loop_headers=[
+            _loop_header("for a in range(8)"),
+            _loop_header("for k in range(4)"),
+        ],
+    )
+    assert _kinds(items) == ["stmt", "sync", "stmt", "stmt"] + ["sync"] * closed, items
+
+
+@pytest.mark.parametrize("start", ["first", "j"])
+def test_a_loop_around_the_body_starts_at_the_variable_of_a_finished_one(
+    start: str,
+) -> None:
+    # ``k`` is -1 at first, so ``first`` is -4 and ``p`` may be negative as well.
+    items = _root_items(
+        f"for p in range(m, 9):\n    v = {_pointer('x', 'tid + 64 + p')}.load()\n"
+        f"{_pointer('x', 'tid')}.store(w)\n",
+        "for k in range(3): pass\nfirst = k ^ 3\nfor j in range(first, 9): pass\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [
+            _loop_header("for k in range(-1, 3)"),
+            _loop_header(f"for m in range({start}, 9)"),
+        ],
+    )
+    assert "sync" in items, items
+
+
+def test_a_loop_may_start_at_an_element_that_all_threads_load() -> None:
+    # The loop's header asks for the value before ``k`` is known as one for all threads.
+    pointer = _pointer("x", "first + tid")
+    items = _root_items(
+        f"for j in range(first, n):\n    v = {pointer}.load()\n{pointer}.store(v)\n",
+        f"first = {_pointer('starts', 'k')}.load()\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 64},
+        [_loop_header("for k in range(3)")],
+    )
+    assert "sync" not in items, items
+
+
+@pytest.mark.parametrize(
+    ("nest", "load", "store", "rows"),
+    [
+        # A tile behind the stored one, where ``k`` starts below 0.
+        (
+            "for k in range(begin, 64, 64):\n    q = k + tid\n    if q < 64:\n        {}\n",
+            "q + 64",
+            "q",
+            1,
+        ),
+        # Element -1 of a row is the last one of the row before.
+        ("if q < n:\n    {}\n", "n * row + q", "n * row + q", 2),
+        # The remainder is 1 where ``n`` is not negative, and then the mask bounds the
+        # loaded index too.
+        ("if tid + 1 < 64:\n    {}\n", "tid + (2 * n + 1) % 2 + 64", "tid + 1", 1),
+        # The remainder may be -1, so the ends are 68 and 34: one row runs into the next.
+        (
+            "if 3 * tid < 67 - (2 * n + 1) % 2:\n    {}\n",
+            "66 * row + 3 * tid",
+            "66 * row + 3 * tid",
+            2,
+        ),
+        (
+            "if tid < 33 - (2 * n + 1) % 2:\n    {}\n",
+            "32 * row + tid",
+            "32 * row + tid",
+            2,
+        ),
+    ],
+)
+def test_a_mask_does_not_bound_an_index_from_below(
+    nest: str, load: str, store: str, rows: int
+) -> None:
+    items = _root_items(
+        nest.format(f"v = {_pointer('x', load)}.load()")
+        + nest.format(f"{_pointer('x', store)}.store(w)"),
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        "row = cutlass.Int32(cute.arch.thread_idx()[1])\n"
+        "q = k + tid\n",
+        {0: 64, 1: rows},
+        [_loop_header("for k in range(begin, 64, 64)")],
+    )
+    assert "sync" in items, items
+
+
+# ``r`` is ``q``, but for the sign of a remainder.
+_SQUARED_SIGN = "m = (2 * n + 1) % 2\nr = tid + m * m\nq = tid + 1"
+_FOUR_AND_TWO = "4 * tid + (4 * n + 2) % 4 * tid"
+_BYTE = "cutlass.Uint8(q + 257)"
+
+
+@pytest.mark.parametrize(
+    ("threads", "names", "masks", "load", "store"),
+    [
+        # An index that a mask bounds, from a loop or a remainder of open sign.
+        (256, "q = k + tid", ("q < 300",) * 2, _BYTE, "q"),
+        (256, "q = (4 * k - 256) % 8 + tid", ("q < 300",) * 2, _BYTE, "q"),
+        # The remainder stands in the masks alone, in one of them, or in the addresses.
+        (256, _SQUARED_SIGN, ("r < 300",) * 2, _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("q < 300", "r < 300"), _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("q < 300",) * 2, "cutlass.Uint8(r + 257)", "r"),
+        (
+            100,
+            f"r = ({_FOUR_AND_TWO}) // 4\nq = 6 * tid // 4",
+            ("r < 300",) * 2,
+            _BYTE,
+            "q",
+        ),
+        (
+            100,
+            f"r = tid + _cute_python_mod({_FOUR_AND_TWO}, 4)\nq = tid + 6 * tid % 4",
+            ("r < 300",) * 2,
+            _BYTE,
+            "q",
+        ),
+        # Beside a mask with a uniform end, or in the end itself.
+        (256, _SQUARED_SIGN, ("q < n and r < 300",) * 2, _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("q < 299 + m * m",) * 2, _BYTE, "q"),
+        (256, _SQUARED_SIGN, ("299 + m * m > q",) * 2, _BYTE, "q"),
+        # And one that depends on ``n`` alone, but for its sign.
+        (
+            3,
+            "q = tid",
+            ("q < 300",) * 2,
+            "cutlass.Uint8(q + 258) + 3 * ((n + 15 * tid) % 5)",
+            "q",
+        ),
+    ],
+)
+def test_an_open_sign_shows_no_threads_apart(
+    threads: int, names: str, masks: tuple[str, str], load: str, store: str
+) -> None:
+    # The 257 is a 1 in 8 bits, so a thread loads what another one stores.  The proof
+    # takes the cast for its operand (KNOWN_GAPS.md,
+    # cute-barrier-proof-takes-operations-approximately), so it may tell nothing by the
+    # parts of these indices.
+    items = _root_items(
+        f"if {masks[0]}:\n    v = {_pointer('x', load)}.load()\n"
+        f"if {masks[1]}:\n    {_pointer('x', store)}.store(v)\n",
+        f"tid = cutlass.Int32(cute.arch.thread_idx()[0])\n{names}\n",
+        {0: threads},
+        [_loop_header("for k in range(n, 300, 256)")],
+    )
+    assert "sync" in items, items
+
+
+def test_the_tighter_of_two_bounds_is_the_same_in_either_order() -> None:
+    # The conjuncts of a mask have no order.
+    begin, end = uniform_symbol("begin"), uniform_symbol("end")
+    for bounds, tightest in (
+        ((20, 300), 20),
+        ((300, math.inf), 300),
+        ((end, 300), 300),
+        ((end, math.inf), math.inf),
+        ((end, begin), begin),
+    ):
+        assert _tighter(*bounds) == _tighter(*reversed(bounds)) == tightest
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        ("(n + tid) % 64",),
+        ("(n + tid) // 8", "(n + tid) % 8"),
+        ("64 * ((8 * offset + 5) % 8) + tid",),
+    ],
+)
+def test_equal_remainders_of_open_sign_are_one_threads(terms: tuple[str, ...]) -> None:
+    pointer = _pointer("x", *terms)
+    items = _root_items(
+        f"v = {pointer}.load()\n{pointer}.store(v + 1)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n"
+        f"offset = {_pointer('offsets', 'tid')}.load()\n",
+        {0: 64},
+    )
+    assert items == ["stmt", "stmt"]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_to_both(x: torch.Tensor, y: torch.Tensor) -> None:
+    for i, j in hl.tile(x.shape):
+        x[i, j] += 1
+    for i, j in hl.tile(y.shape):
+        y[i, j] += 2
+
+
+def test_an_update_in_a_second_loop_nest_has_no_barrier() -> None:
+    # The program's number within the second nest is a difference, ``pid - 1``, and the
+    # tile of the only one along a dimension is that number ``% 1``.
+    code = _generate(
+        _add_to_both,
+        (torch.empty(5, 10), torch.empty(5, 10)),
+        block_sizes=[[8, 16], [8, 16]],
+        num_threads=[[8, 16], [8, 16]],
+    )
+    assert " % num_blocks_1" in code
+    assert not _barriers(_kernel_function(code)), code
+
+
+def test_the_ends_of_an_interval_are_not_rounded() -> None:
+    # Thread 1 loads the element 0 that thread 0 stores.
+    factor = 2**53 + 1
+    items = _root_items(
+        f"if tid == 1:\n    v = {_pointer('x', f'(tid - 1) * {factor}')}.load()\n"
+        f"if tid == 0:\n    {_pointer('x', '0')}.store(w)\n",
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\n",
+        {0: 2},
+    )
+    assert "sync" in items, items
+
+
+@pytest.mark.parametrize(
+    ("values", "apart"),
+    [
+        ("range(0, 9)", True),
+        ("range(n, 9)", True),
+        ("range(8, -1, -1)", False),
+        ("range(0, 9, n)", False),
+        ("(2, 1)", False),
+    ],
+)
+def test_later_iterations_have_the_larger_index_only_in_an_ascending_loop(
+    values: str, apart: bool
+) -> None:
+    """Where ``x[k + 3]`` is read, no earlier iteration has stored ``x[k]``."""
+    maps, (stored, read) = _loop_terms(f"for k in {values}", "k", "k + 3")
+    ranges = maps.pair_ranges({}, {})
+    assert (
+        maps.apart_in_later_iterations(
+            [stored], [read], loops=["k"], ranges=ranges, varying=["k"]
+        )
+        == apart
+    )
+
+
+@pytest.mark.parametrize(
+    ("values", "apart"),
+    [("range(3)", True), ("range(-1, 3)", False), ("(2, 1)", False)],
+)
+def test_a_loop_over_anything_but_a_range_may_have_a_negative_variable(
+    values: str, apart: bool
+) -> None:
+    """``x[tid + 64 + k]`` is behind what the 64 threads store, unless ``k`` is negative."""
+    maps, (stored, read) = _loop_terms(
+        f"for k in {values}",
+        "cute.arch.thread_idx()[0]",
+        "cute.arch.thread_idx()[0] + 64 + k",
+    )
+    ranges = maps.pair_ranges({}, {})
+    proven = maps.same_thread([stored], [read], ranges=ranges, varying=["k"])
+    assert bool(proven) == apart
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reverse_columns(x: torch.Tensor, offsets: torch.Tensor) -> None:
+    for row in hl.grid(x.size(0)):
+        for tile in hl.tile(256):
+            x[row, tile] = x[row, offsets[tile] + tile.index + 256]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _reverse_columns_by_remainders(x: torch.Tensor, offsets: torch.Tensor) -> None:
+    for row in hl.grid(x.size(0)):
+        for tile in hl.tile(256):
+            x[row, tile] = x[row, torch.fmod(offsets[tile], 512) + tile.index + 256]
+
+
+_REVERSE_KERNELS = (_reverse_columns, _reverse_columns_by_remainders)
+_REVERSE_CONFIG: dict[str, object] = {"block_sizes": [256], "num_threads": [256]}
+
+
+@pytest.mark.parametrize("kernel", _REVERSE_KERNELS)
+def test_loads_at_a_loaded_offset_are_ahead_of_the_stores(
+    kernel: helion.Kernel,
+) -> None:
+    # The offset may be negative, as those of ``test_columns_reversed_in_place`` are:
+    # a thread then loads what another one stores.
+    code = _generate(
+        kernel,
+        (torch.empty(8, 264), torch.zeros(256, dtype=torch.int32)),
+        **_REVERSE_CONFIG,
+    )
+    function = _kernel_function(code)
+    (barrier,) = _barriers(function)
+    load, store = (
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, (ast.Assign, ast.Expr))
+        and "x.iterator" in ast.unparse(node)
+    )
+    assert load < barrier.lineno < store, code
+
+
+# 126 times this rounds down as a double.
+_FAR = 2**53 + 33
+
+
+@pytest.mark.parametrize(
+    ("base", "below", "loop", "read", "stored", "meet"),
+    [
+        ("8 * tid", 500, "", "base + 500", "base", False),
+        # Thread 63 reads element 0 in the second pair, which thread 0 stores.
+        ("2 * tid", 127, "", f"(base - 128) * {_FAR}", f"base * {_FAR}", False),
+        ("2 * tid", 127, "", f"(base - 126) * {_FAR}", f"base * {_FAR}", True),
+        # Thread 62 stores element 496, which thread 0 reads where it loads -1, in the
+        # last but one iteration of a descending loop, and for the remainder of -1,
+        # which has the sign of the dividend.
+        ("8 * tid", 500, "", "base + 497 + offsets_of_tid", "base", True),
+        ("8 * tid", 500, "for k in range(2, -3, -1):", "base + 497 + k", "base", True),
+        ("8 * tid", 500, "", "497 + (base - 1) % 8", "base", True),
+        # -255 beside 1, for thread 1.
+        (
+            "256 + tid",
+            300,
+            "",
+            "base + tid % -256 - _cute_python_mod(tid, -256) - 224",
+            "base",
+            True,
+        ),
+        # The 288 of thread 32 is 32 in eight bits, and so is 2**32 + 32 in 32 bits.
+        (
+            "256 + tid",
+            300,
+            "",
+            "cutlass.Int32(cutlass.Uint8(base))",
+            "base - 224",
+            True,
+        ),
+        # The sum of two eight-bit numbers has eight bits: 32 again.
+        (
+            "256 + tid",
+            300,
+            "",
+            "base + cutlass.Int32(cutlass.Uint8(255) + cutlass.Uint8(33))",
+            "base",
+            True,
+        ),
+        (
+            f"cutlass.Int64(tid) + {2**32}",
+            2**32 + 44,
+            "",
+            "cutlass.Int32(base)",
+            f"base - {2**32 - 32}",
+            True,
+        ),
+        # Thread 63 stores the 504 that thread 0 reads for a half: the sum of two is
+        # one, also less twice the zero that one is.
+        (
+            "8 * tid",
+            511,
+            "",
+            "base + 505 - cutlass.Int32(half + half)",
+            "base - 2 * cutlass.Int32(half)",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "",
+            "base + 505 - cutlass.Int32(half + half - 2 * cutlass.Int32(half))",
+            "base",
+            True,
+        ),
+        # And in the second of the two iterations that a step of one makes, which is
+        # 2**32 + 1 in 32 bits.
+        (
+            "8 * tid",
+            511,
+            f"for k in range(0, 2, cutlass.Int32(cutlass.Int64({2**32 + 1}))):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "for k in range(0, 2, cutlass.Int32(65536) * cutlass.Int32(65536) + 1):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        # The same with a remainder and a quotient of numbers that wrap, and with a stop
+        # that wrapped before it got 64 bits: -2 in the second iteration there.
+        (
+            "8 * tid",
+            511,
+            f"for k in range(0, 2, cutlass.Int32(cutlass.Int64({2**32 + 1})) % 3):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "for k in range(0, 2, (cutlass.Int32(65536) * cutlass.Int32(65536) + 4) // 4):",
+            "base + 505 - k",
+            "base",
+            True,
+        ),
+        (
+            "8 * tid",
+            511,
+            "for k in range(0, cutlass.Int64(cutlass.Uint32(-1)) + 2, 2147483647):",
+            "base + 506 + cutlass.Int32(2 * cutlass.Int64(k))",
+            "base",
+            True,
+        ),
+        # A quotient of -2**31 for thread 32: it reads the 256 of thread 0.
+        (
+            "256 + tid",
+            300,
+            "",
+            f"base + 96 + (tid * cutlass.Int32({2**26})) // cutlass.Int32({2**24})",
+            "base",
+            True,
+        ),
+    ],
+)
+def test_what_the_parts_of_a_bounded_index_prove(
+    base: str, below: int, loop: str, read: str, stored: str, meet: bool
+) -> None:
+    """A thread stores what another one reads, or none does: 64 threads, each with
+    a ``base`` of its own under the guard ``base < below``.  The addresses have 64
+    bits."""
+    address = _pointer("x", "AT").replace("Int32", "Int64")
+    load = f"v = {address.replace('AT', read)}.load()"
+    items = _root_items(
+        f"if base < {below}:\n"
+        f"    offsets_of_tid = {_pointer('offsets', 'tid')}.load()\n"
+        + (f"    {loop}\n        {load}\n" if loop else f"    {load}\n")
+        + f"if base < {below}:\n"
+        f"    {address.replace('AT', stored)}.store(w)\n",
+        f"tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = {base}\n",
+        {0: 64},
+    )
+    assert items == (["stmt", "sync", "stmt"] if meet else ["stmt", "stmt"])
+
+
+def test_the_parts_of_an_index_do_not_rest_on_a_name_set_twice() -> None:
+    # Behind its loop ``k`` is 0 or 1, less than the 8 between two threads.  But it is
+    # 8: thread 0 reads what thread 1 stores.
+    items = _root_items(
+        f"if base < 500:\n    v = {_pointer('x', 'base + k')}.load()\n"
+        f"if base < 500:\n    {_pointer('x', 'base')}.store(w)\n",
+        "for k in range(2): pass\nk = 8\n"
+        "tid = cutlass.Int32(cute.arch.thread_idx()[0])\nbase = 8 * tid\n",
+        {0: 64},
+    )
+    assert "sync" in items, items
+
+
+def test_a_proof_is_not_reused_for_another_spelling() -> None:
+    """The model takes the value in eight bits for the value, 256 and up here."""
+    (statement, *definitions) = ast.parse(
+        "v = x[base]\ntid = cute.arch.thread_idx()[0]\nbase = 256 + tid\n"
+    ).body
+    maps = AddressMaps(
+        axis_sizes={0: 8},
+        loop_counts={},
+        leaves=[statement],
+        definitions=definitions,
+        renames={},
+        loaded=(),
+        constants={},
+    )
+    bounds = maps.bounds(statement, ["base < 264"])
+    quantities = whole_quantities(bounds)
+    ranges = maps.pair_ranges(bounds, bounds)
+    # The maps know an expression by the identity of its node: all of them live.
+    texts = ("base", "base - 255", "cutlass.Int32(cutlass.Uint8(base))")
+    base, behind, narrow = (ast.parse(text, mode="eval").body for text in texts)
+    whole = maps.translate(base, statement, quantities)
+    stored = maps.translate(behind, statement, quantities)
+    assert maps.same_thread([whole], [stored], ranges=ranges)
+    # Thread 1 has thread 0's element in eight bits.
+    assert maps.translate(narrow, statement, quantities) == whole
+    assert not maps.same_thread([whole], [stored], ranges=ranges)
 
 
 def test_unknown_call_rules() -> None:
@@ -3461,6 +4299,64 @@ def _carry_previous_column(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_around(x: torch.Tensor) -> torch.Tensor:
+    # The first tile's carry has the index -1: the last column.
+    m, n = x.shape
+    for tile0 in hl.tile(m):
+        for tile1 in hl.tile(n):
+            carry = x[tile0, tile1.begin - 1]
+            x[tile0, tile1] = x[tile0, tile1] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_around_by_the_end(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    for tile0 in hl.tile(m):
+        for tile1 in hl.tile(n):
+            carry = x[tile0, tile1.end - tile1.block_size - 1]
+            x[tile0, tile1] = x[tile0, tile1] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_down_the_planes(
+    x: torch.Tensor, first: hl.constexpr, end: hl.constexpr, step: hl.constexpr
+) -> torch.Tensor:
+    for rows, columns in hl.tile([x.size(0), x.size(2)]):
+        for plane in hl.grid(first, end, step):
+            carry = x[rows, plane, 63]
+            x[rows, plane, columns] = x[rows, plane, columns] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_by_a_step(
+    x: torch.Tensor, first: hl.constexpr, end: hl.constexpr, step: int
+) -> torch.Tensor:
+    # The step is known when the kernel runs, and its sign too.
+    for rows, columns in hl.tile([x.size(0), x.size(2)]):
+        for plane in hl.grid(first, end, step):
+            carry = x[rows, plane, 63]
+            x[rows, plane, columns] = x[rows, plane, columns] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _carry_down_to_a_tile_end(
+    x: torch.Tensor, first: hl.constexpr, end: hl.constexpr, step: hl.constexpr
+) -> torch.Tensor:
+    # The first tile starts at ``end``, below zero, and the planes of its
+    # iteration go down past zero too.
+    for rows, columns in hl.tile([x.size(0), x.size(2)]):
+        for tile in hl.tile(end, -end, block_size=2):
+            for plane in hl.grid(first, tile.end, step):
+                carry = x[rows, plane, 63]
+                x[rows, plane, columns] = x[rows, plane, columns] + carry[:, None]
+    return x
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _carry_to_the_next_tile(x: torch.Tensor) -> torch.Tensor:
     # Iteration j reads the first column of tile j (uniform) and stores the
     # columns after it, the first column of tile j + 1 included.
@@ -3619,6 +4515,18 @@ def _update_to_a_data_dependent_end(x: torch.Tensor, end: torch.Tensor) -> torch
     return x
 
 
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _update_behind_a_size(
+    x: torch.Tensor, skipped: torch.Tensor, end: torch.Tensor
+) -> torch.Tensor:
+    # The loop starts at no literal, but not below 0.
+    for tile0 in hl.tile(x.size(0)):
+        for tile1 in hl.tile(skipped.size(0), end[0]):
+            last = x[tile0, tile1.end - 1]
+            x[tile0, tile1] = x[tile0, tile1] + last[:, None]
+    return x
+
+
 # Rows over two threads and a lane loop of two, columns one per thread.
 _DEVICE_LOOP_COLUMNS_CONFIG = {
     "block_sizes": [4, 64],
@@ -3678,6 +4586,58 @@ def test_carry_from_the_previous_tile_closes_the_device_loop_body() -> None:
     (device_loop,) = _loops(function, "tile_offset_1")
     assert len(_barriers(function)) == 1, code
     assert _barrier_positions(device_loop.body) == [len(device_loop.body) - 1], code
+
+
+@pytest.mark.parametrize("kernel", [_carry_around, _carry_around_by_the_end])
+def test_carry_from_the_last_column_is_ahead_of_the_stores(
+    kernel: helion.Kernel,
+) -> None:
+    # A row of one tile stores the column that its carry reads.  Only a loop that
+    # starts above 0 (``_carry_previous_column``) has no such tile.
+    code = _generate(kernel, (torch.empty((8, 64)),), **_DEVICE_LOOP_COLUMNS_CONFIG)
+    (device_loop,) = _loops(_kernel_function(code), "tile_offset_1")
+    first, last = _barrier_positions(device_loop.body)
+    loads = [
+        index
+        for index, statement in enumerate(device_loop.body)
+        if isinstance(statement, ast.Assign) and _accesses(statement.value, "x")
+    ]
+    assert loads[0] < first < last == len(device_loop.body) - 1, code
+
+
+@pytest.mark.parametrize(
+    ("kernel", "planes", "again"),
+    [
+        (_carry_down_the_planes, (1, -1, -1), False),
+        (_carry_down_the_planes, (1, -2, -2), True),
+        (_carry_by_a_step, (1, -2, -2), True),
+        # The planes 1 and -1 of the tile [-4, -2).
+        (_carry_down_to_a_tile_end, (1, -4, -2), True),
+    ],
+)
+def test_a_carry_in_a_plane_from_the_end_closes_the_loop_body(
+    kernel: helion.Kernel, planes: tuple[int, int, int], again: bool
+) -> None:
+    """Planes 1 and 0 are two, and planes 1 and -1 are one."""
+    code = _generate(
+        kernel, (torch.empty((8, 2, 64)), *planes), **_DEVICE_LOOP_COLUMNS_CONFIG
+    )
+    function = _kernel_function(code)
+    device_loops = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.For)
+        and ast.unparse(node.target).startswith("tile_offset")
+    ]
+    # The loop over the planes has no other one in it.
+    (loop,) = (
+        node
+        for node in device_loops
+        if sum(inner in device_loops for inner in ast.walk(node)) == 1
+    )
+    first, *last = _barrier_positions(loop.body)
+    assert first < len(loop.body) - 1, code
+    assert last == ([len(loop.body) - 1] if again else []), code
 
 
 def test_carry_to_the_next_tile_closes_the_device_loop_body() -> None:
@@ -3840,13 +4800,19 @@ def test_gathered_store_conflict_on_a_single_thread_axis_rejects_the_config(
         _generate(kernel, (x, index, torch.empty((8, 256))), **config)
 
 
-def test_data_dependent_tile_end_keeps_one_barrier() -> None:
+@pytest.mark.parametrize(
+    ("kernel", "skipped"),
+    [(_update_to_a_data_dependent_end, ()), (_update_behind_a_size, (torch.empty(8),))],
+)
+def test_data_dependent_tile_end_keeps_one_barrier(
+    kernel: helion.Kernel, skipped: tuple[torch.Tensor, ...]
+) -> None:
     # ``tile.end - 1`` lies in the tile: the read and the per-thread store
     # meet within an iteration (one barrier) but a later iteration's tile
     # lies past this one's (no closing barrier), as for a static end.
     code = _generate(
-        _update_to_a_data_dependent_end,
-        (torch.empty((8, 256)), torch.tensor([200])),
+        kernel,
+        (torch.empty((8, 256)), *skipped, torch.tensor([200])),
         **_DEVICE_LOOP_COLUMNS_CONFIG,
     )
     function = _kernel_function(code)
@@ -4121,6 +5087,118 @@ def test_mapped_read_in_a_lane_loop_rejects_the_config(kernel: object) -> None:
     # lanes of one thread as the program does.
     with pytest.raises(exc.BackendUnsupported, match="across the lanes"):
         _generate(kernel, _mapped_args(), **_EIGHT_LANES_PER_THREAD_CONFIG)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_through_rows_in_a_loop(
+    x: torch.Tensor, rows: torch.Tensor, v: torch.Tensor
+) -> None:
+    # Where the rows are equal, the last iteration to reach a column stores it.
+    for b in hl.tile(x.size(0) // 8):
+        for i in hl.tile(0, 8, block_size=1):
+            row = 8 * b.index[:, None] + rows[:][None, :]
+            column = 32 * i.index[:, None] + hl.arange(1024)[None, :]
+            x[row, column] = v[i, :].expand(b, 1024)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_at_an_offset_that_the_loop_carries(x: torch.Tensor, v: torch.Tensor) -> None:
+    # The last iteration to reach a column stores it.
+    for b, c in hl.tile([x.size(0), 1024], block_size=[1, 1024]):
+        offset = hl.zeros([b, c], dtype=torch.int32)
+        for i in hl.grid(8):
+            x[b.index[:, None], offset + c.index[None, :]] = v[i].expand(b, c)
+            offset = offset + 32
+
+
+def test_a_store_at_a_carried_offset_ends_its_iteration_with_a_barrier() -> None:
+    args = (torch.empty(16, 2048), torch.empty(8))
+    code = _generate(_store_at_an_offset_that_the_loop_carries, args)
+    (loop,) = _loops(_kernel_function(code), "tile_offset_2")
+    assert _barrier_positions(loop.body) == [len(loop.body) - 1], code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_beside_a_gather_near_the_int32_end(
+    x: torch.Tensor,
+    p: torch.Tensor,
+    v: torch.Tensor,
+    one: torch.Tensor,
+    out: torch.Tensor,
+    begin: int,
+    end: int,
+) -> None:
+    # Each tile of ``t`` stores once to ``x``.  The gather gives the loop a wider
+    # counter; each thread stores to an element of its own beside it.
+    for row in hl.grid(2):
+        for t in hl.tile(begin, end):
+            for c in hl.tile(64):
+                x[row, p[t.begin - begin, c]] = v[t.end - begin - 1, c]
+            q = t.index - t.begin
+            out[row, q] = torch.gather(one[:], 0, (q * 0).to(torch.int64))
+
+
+def test_a_store_in_a_loop_with_a_wider_counter_is_ordered() -> None:
+    begin = 2**31 - 9
+    args = (
+        torch.empty(2, 64),
+        torch.empty(8, 64, dtype=torch.int32),
+        torch.empty(8, 64),
+        torch.empty(1, dtype=torch.int32),
+        torch.empty(2, 8, dtype=torch.int32),
+        begin,
+        begin + 8,
+    )
+    code = _generate(
+        _store_beside_a_gather_near_the_int32_end, args, block_sizes=[2, 64]
+    )
+    (loop,) = _loops(_kernel_function(code), "gather_counter")
+    # Of this loop, not of the loop over the columns.
+    assert any(map(is_barrier, loop.body)), code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _store_at_an_offset_that_a_while_loop_carries(
+    x: torch.Tensor, v: torch.Tensor, n: torch.Tensor
+) -> None:
+    # From the second pass of the ``while`` loop on, two iterations of ``i`` meet.
+    for b, c in hl.tile([x.size(0), 64], block_size=[1, 64]):
+        step = n[b.begin] * 0
+        while step < n[b.begin]:
+            for i in hl.grid(2):
+                column = c.index + 32 * step * i
+                x[b.index[:, None], column[None, :]] = v[i, c][None, :]
+            step = step + 1
+
+
+def test_a_store_at_an_offset_of_a_while_loop_rejects_the_config() -> None:
+    # Before the loop the offset is zero.  No barrier can go into the ``while`` loop,
+    # which some threads may leave earlier.
+    args = (
+        torch.empty(16, 128),
+        torch.empty(2, 64),
+        torch.empty(16, dtype=torch.int32),
+    )
+    with pytest.raises(exc.BackendUnsupported, match="inside a branch"):
+        _generate(_store_at_an_offset_that_a_while_loop_carries, args)
+
+
+def test_a_store_through_loaded_rows_ends_its_iteration_with_a_barrier() -> None:
+    args = (
+        torch.empty(16, 2048),
+        torch.empty(1024, dtype=torch.int32),
+        torch.empty(8, 1024),
+    )
+    code = _generate(
+        _store_through_rows_in_a_loop, args, block_sizes=[1], num_threads=[1, 1024]
+    )
+    (loop,) = _loops(_kernel_function(code), "tile_offset_1")
+    assert _barrier_positions(loop.body) == [len(loop.body) - 1], code
+    # The second element of a thread runs all iterations after the first one's.
+    with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
+        _generate(
+            _store_through_rows_in_a_loop, args, block_sizes=[1], num_threads=[1, 32]
+        )
 
 
 def test_next_column_read_beside_the_store_gets_a_barrier() -> None:
@@ -4722,6 +5800,8 @@ def _repeated_loop_nest(
     regions: Sequence[tuple[int, tuple[object, ...]]] = (),
     constants: dict[str, int] | None = None,
     definitions: str = "",
+    *,
+    unordered: bool = False,
 ) -> list[str]:
     """The kinds of the row lane loop's items after the pass, the device loop ``body`` among them.
 
@@ -4730,10 +5810,14 @@ def _repeated_loop_nest(
     ``regions`` are recorded on the first load or store call of the body
     statements at the given positions, ``constants`` are the block-size
     constants' values and ``definitions`` statements around the nest,
-    before the lanes' own.
+    before the lanes' own.  With ``unordered`` no device loop orders the
+    stores to ``out`` (``cute/store_order.py``).
     """
     (loop,) = ast.parse(_REPEATED_LOOP.format(body=textwrap.indent(body, "    "))).body
     assert isinstance(loop, ast.For)
+    for node in ast.walk(loop):
+        if unordered and isinstance(node, ast.For):
+            setattr(node, HELION_UNORDERED_STORES_ATTR, lambda: {"out"})
     for position, recorded in regions:
         call = next(
             node
@@ -5066,38 +6150,125 @@ def test_unknown_values_leave_the_rest_of_the_term_to_the_proof(
     ("column", "update", "accepted"),
     [
         # Eight lanes: ``8 * base + lane`` confines the update to its lane.
-        pytest.param("base * 8 + indices_0", True, True, id="scaled_update"),
+        pytest.param("base * 8 + indices_0", True, (True, True), id="scaled_update"),
         # ``base + lane`` may meet another lane's element (the base is any
         # integer): the load of one lane's pass beside the store of the
         # other's.
-        pytest.param("base + indices_0", True, False, id="unscaled_update"),
-        # A store alone through a loaded base: whether the lanes' map
-        # folds is the program's own knowledge (a jagged tile's rows begin
-        # at a loaded offset), which the pass does not model.
-        pytest.param("base + indices_0", False, True, id="unscaled_store"),
+        pytest.param("base + indices_0", True, (False, False), id="unscaled_update"),
+        pytest.param("base * 8 + indices_0", False, (True, True), id="scaled_store"),
+        # The second lane's first tile stores over the first lane's last one,
+        # which is wrong only if the program orders the two.
+        pytest.param("base + indices_0", False, (False, True), id="unscaled_store"),
     ],
 )
 def test_loaded_base_in_a_repeated_device_loop_keeps_the_lane_term(
-    column: str, update: bool, accepted: bool
+    column: str, update: bool, accepted: tuple[bool, bool]
 ) -> None:
     # The persistent grouped GEMM's worker loop: the tile's column base is
     # computed from loaded group offsets, and the lanes' columns ride on it
     # times the tile width.
     body = (
-        f"base = {_pointer('starts', 'tile_offset_2')}.load()\n"
+        f"base = {_pointer('starts', 'indices_2')}.load()\n"
         f"column = {column}\n"
         + (
             f"w = {_pointer('out', 'tile_offset_0', 'column')}.load()\n"
             if update
             else ""
         )
-        + f"{_pointer('out', 'tile_offset_0', 'column')}.store(v)\n"
+        + f"{_pointer('out', 'tile_offset_0', 'column')}.store(indices_2)\n"
     )
-    if accepted:
-        assert _repeated_loop_nest(body) == ["stmt"]
-    else:
-        with pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave"):
-            _repeated_loop_nest(body)
+    for unordered in (False, True):
+        if accepted[unordered]:
+            assert _repeated_loop_nest(body, unordered=unordered) == ["stmt"]
+        else:
+            with pytest.raises(exc.BackendUnsupported, match="passes interleave"):
+                _repeated_loop_nest(body, unordered=unordered)
+
+
+@pytest.mark.parametrize("around", [False, True])
+def test_a_loop_beside_a_store_does_not_order_it(around: bool) -> None:
+    # The program orders the iterations of the inner loop.  Behind that loop there
+    # is one store for a tile of the outer loop.
+    inner = "for tile_offset_3 in range(0, 64, 32):\n    acc = acc + tile_offset_3\n"
+    store = f"{_pointer('out', 'tile_offset_0', 'base + indices_0')}.store(acc)\n"
+    body = (
+        f"base = {_pointer('starts', 'indices_2')}.load()\nacc = 0\n{inner}"
+        + textwrap.indent(store, "    " * around)
+    )
+    (loop,) = ast.parse(_REPEATED_LOOP.format(body=textwrap.indent(body, "    "))).body
+    setattr(loop, HELION_UNORDERED_STORES_ATTR, lambda: {"out"})
+    scope = _threaded_column_scopes()[0]
+    placement = LanePlacement("lane_0", [loop])
+    refused = (
+        pytest.raises(exc.BackendUnsupported, match="lanes' passes interleave")
+        if around
+        else contextlib.nullcontext()
+    )
+    with refused:
+        add_thread_barriers(
+            [placement],
+            [scope],
+            rename_groups={},
+            axis_sizes={0: 64},
+            definitions=scope.setup,
+            masks=frozenset(),
+        )
+        assert _kinds(placement.items) == ["stmt"]
+
+
+@pytest.mark.parametrize(
+    ("load", "store", "value", "closed"),
+    [
+        # The rows of a jagged tile, 64 columns in each iteration.
+        pytest.param("t0", "v + t0 + 64 * i", "t0", True, id="jagged_row"),
+        pytest.param("t0", "v, t0 + 32 * i", "t0", True, id="shifted_columns"),
+        # Two rows that are equal are stored on different threads.
+        pytest.param("t0 + 64 * i", "v", "t0", True, id="scatter"),
+        # The loop carries the value, or the offset, which starts at zero.
+        pytest.param("t0", "v", "total", True, id="carried"),
+        pytest.param("t0", "0, first + t0", "t0", True, id="carried_offset"),
+        # Each thread stores one column.
+        pytest.param("i", "v * 64 + t0", "t0", False, id="own_column"),
+        pytest.param("t0 + 64 * i", "v, t0", "t0", False, id="scattered_rows"),
+        # Two iterations never meet.
+        pytest.param("t0", "v, t0 + 64 * i", "t0", False, id="every_column_once"),
+    ],
+)
+def test_a_store_through_an_unknown_index_ends_its_iteration_with_a_barrier(
+    load: str, store: str, value: str, closed: bool
+) -> None:
+    # Not if the program does not order the stores, nor if the loop runs once.  A
+    # tensor that the kernel makes itself is filled by its lowering, which orders
+    # that.
+    source = (
+        "total = first + 1\n"
+        f"v = {_pointer('rows', load)}.load()\n"
+        f"{_pointer('x', *store.split(', '))}.store({value})\n"
+    )
+    source = re.sub(r"\bi\b", "tile_offset_2", source)
+    source = re.sub(r"\bt0\b", "cute.arch.thread_idx()[0]", source)
+    for case in ("ordered", "unordered", "once", "made"):
+        items: list[ast.AST | LanePlacement] = list(ast.parse(source).body)
+        header = _loop_header(
+            f"for tile_offset_2 in range({1 if case == 'once' else 8})"
+        )
+        unordered = {"x"} if case == "unordered" else set()
+        setattr(header, HELION_UNORDERED_STORES_ATTR, lambda u=unordered: u)
+        made = "x = cute.make_tensor(x_ptr, x_layout)\n" if case == "made" else ""
+        add_thread_barriers(
+            items,
+            [],
+            rename_groups={},
+            axis_sizes={0: 64},
+            definitions=ast.parse(f"{made}first = 0").body,
+            masks=frozenset(),
+            loop_variables=frozenset({"tile_offset_2"}),
+            loop_body=items,
+            loop_headers=[header],
+            carries=ast.parse("first = total").body,
+        )
+        expected = ["stmt"] * 3 + ["sync"] * (closed and case == "ordered")
+        assert _kinds(items) == expected, (case, _kinds(items))
 
 
 def test_packets_include_the_hoisted_vector_load() -> None:
@@ -5124,6 +6295,26 @@ def test_packets_include_the_hoisted_vector_load() -> None:
     packets = _packets(wrapper)
     assert set(packets) == {id(call) for call in calls}
     assert set(packets.values()) == {("vec_lane_1", "lane_base_1")}
+
+
+@pytest.mark.parametrize(
+    ("row", "known"),
+    [("lane_0", True), ("2 * lane_1", False), ("lane_base_1", False)],
+)
+def test_a_packet_beside_another_index_of_its_loop(row: str, known: bool) -> None:
+    # The packet's loop defines the index of the row, too.  Of the two names, the
+    # base is the one that moves with the loop.
+    packet = _pointer("x", "indices_0", "lane_base_1")
+    (wrapper,) = ast.parse(
+        "for lane_1 in range(2):\n"
+        "    lane_base_1 = tile_offset_1 + cutlass.Int32(lane_1) * 4\n"
+        f"    indices_0 = tile_offset_0 + cutlass.Int32({row})\n"
+        "    for vec_lane_1 in cutlass.range_constexpr(4):\n"
+        "        pass\n"
+        f"    _cute_store_u32_vec({packet}, packed)\n"
+    ).body
+    expected = [("vec_lane_1", "lane_base_1")] if known else []
+    assert list(_packets(wrapper).values()) == expected
 
 
 _REPEATED_ROWS = sympy.Symbol("_helion_tile_begin_0_0", integer=True)
@@ -8505,6 +9696,40 @@ def test_mapped_read_in_a_lane_loop_rejects_the_config_on_device(
 
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_store_through_loaded_rows_matches_reference() -> None:
+    # Without the barrier every launch was wrong.
+    v = torch.arange(8.0, device=CUDA_DEVICE)[:, None].expand(8, 1024).contiguous()
+    rows = torch.zeros(1024, dtype=torch.int32, device=CUDA_DEVICE)
+    x = torch.full((512, 2048), -1.0, device=CUDA_DEVICE)
+    expected = x.clone()
+    for i in range(8):
+        expected[::8, 32 * i : 32 * i + 1024] = i
+    run = _compiled(
+        _store_through_rows_in_a_loop,
+        (x, rows, v),
+        block_sizes=[1],
+        num_threads=[1, 1024],
+    )
+    run(x, rows, v)  # pyrefly: ignore [not-callable]
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_store_at_a_carried_offset_matches_reference() -> None:
+    # Without the barrier every launch was wrong.
+    v = torch.arange(8.0, device=CUDA_DEVICE)
+    x = torch.full((512, 2048), -1.0, device=CUDA_DEVICE)
+    expected = x.clone()
+    for i in range(8):
+        expected[:, 32 * i : 32 * i + 1024] = i
+    run = _compiled(_store_at_an_offset_that_the_loop_carries, (x, v))
+    run(x, v)  # pyrefly: ignore [not-callable]
+    torch.testing.assert_close(x, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("shape", [(8, 64), (6, 60), (8, 128)])
 def test_next_column_read_beside_the_store_matches_reference(
     shape: tuple[int, int],
@@ -10902,3 +12127,15 @@ def test_carried_update_beside_a_dropout_mask_counts_the_tiles(
     assert bool((kept | (out == 0)).all())
     assert 0.85 < float(kept.float().mean()) < 0.95
     torch.testing.assert_close(cnt, torch.full_like(cnt, float(tile[-1])))
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("kernel", _REVERSE_KERNELS)
+def test_columns_reversed_in_place(kernel: helion.Kernel) -> None:
+    x = torch.arange(4096.0 * 264, device=CUDA_DEVICE).view(4096, 264)
+    expected = torch.cat([x[:, :256].flip(1), x[:, 256:]], 1)
+    offsets = -1 - 2 * torch.arange(256, device=CUDA_DEVICE, dtype=torch.int32)
+    bound = kernel.bind((x, offsets))
+    bound.compile_config(helion.Config.from_dict(_REVERSE_CONFIG))(x, offsets)
+    assert torch.equal(x, expected)
