@@ -49,7 +49,9 @@ from helion.runtime.kernel import _CompilerSeedSpecializationExtractor
 from helion.runtime.kernel import _default_functions
 from helion.runtime.kernel import _default_key_is_fixed
 from helion.runtime.kernel import _GuardedInputFact
+from helion.runtime.kernel import _input_tensor_layouts
 from helion.runtime.kernel import _input_tensor_metadata
+from helion.runtime.kernel import _input_tensors_laid_out_as
 from helion.runtime.kernel import _RuntimeInputSpecializationExtractor
 from helion.runtime.kernel import _specialization_extractors
 from helion.runtime.kernel import _SpecializationAlias
@@ -1640,6 +1642,61 @@ def test_call_on_a_binding_follows_the_code_of_a_function_default():
 
 
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_cached_binding_writes_nothing_for_a_default_that_changed():
+    """``Kernel._cached_binding`` answers, behind a launch, what ``_bind``
+    would return from the cache, and makes and writes nothing.  ``_bind``
+    first reads the defaults of a call that leaves one out: it renews the
+    record of a function default whose code object is another by now
+    (``_renew_default_codes``), and it binds the call with its defaults
+    where one of them keys differently by now
+    (``_read_keyed_default_args``).  For such arguments the cached binding
+    is None, not the binding that the key of the arguments as given still
+    finds, and the record, the count, the aliases and the generation are
+    left as they were."""
+    apply, add, add_two = _applies_a_function_default()
+    kernel = helion.kernel(apply, autotune_effort="none", static_shapes=False)
+    x = torch.empty(16)
+    with (
+        cpu_render_target(),
+        patch.object(BoundKernel, "ensure_config_exists", _compile_observer),
+    ):
+        first = kernel(x)
+        assert kernel._cached_binding((x,)) is first
+        assert kernel._cached_binding((x, add)) is first
+
+        def state():
+            return (
+                kernel._default_codes,
+                kernel._keyed_default_args,
+                kernel._specialization_generation,
+                dict(kernel._specialization_aliases),
+                dict(kernel._bound_kernels),
+            )
+
+        add.__code__ = add_two.__code__
+        before = state()
+        assert kernel._cached_binding((x,)) is None
+        assert state() == before
+        changed = kernel.bind((x,))
+        assert changed is not first
+        assert _offset(changed) == [2]
+        assert kernel._cached_binding((x,)) is changed
+        # A default that keys differently by now: the function default is
+        # given a default of its own.
+        add.__defaults__ = (5,)
+        before = state()
+        assert kernel._keyed_default_args == 0
+        assert kernel._count_keyed_default_args() == 2
+        assert kernel._cached_binding((x,)) is None
+        assert state() == before
+        assert kernel._cached_binding((x, add)) is None
+        rebound = kernel.bind((x,))
+        assert kernel._keyed_default_args == 2
+        assert kernel._cached_binding((x, add)) is rebound
+
+
+@onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("fast_path", ["binding", "kernel"])
 @skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_schema_that_a_new_default_code_took_comes_back_with_a_generation(fast_path):
@@ -3017,6 +3074,59 @@ def test_exact_metadata_of_a_tensor_that_does_not_answer(answers):
             key for key, held_by in kernel._bound_kernels.items() if held_by is bound
         ]
         assert ("input_tensor_metadata", exact) in key.compiler_seed_results
+
+
+class _AnswersNothing(torch.Tensor):
+    """A tensor of a class that refuses every question torch asks it."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        raise RuntimeError("this tensor answers nothing")
+
+
+@onlyBackends(["triton", "cute"])
+@pytest.mark.parametrize("answers", ["no strides", "no sizes", "nothing"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_keyed_call_takes_a_tensor_that_does_not_answer(answers):
+    """A kernel with a ``key=`` function notes the layouts of a call's
+    tensors ahead of its launch, for the read behind the launch that asks
+    the function again.  The walk reaches the tensors of the test above,
+    which do not answer for their strides or for their sizes, and a tensor
+    of the caller's own class that raises for its dtype and device as well:
+    the layouts hold None for what such a tensor does not answer, as the
+    exact metadata does, and the call launches."""
+    cpu = torch.device("cpu")
+    if answers == "no strides":
+        held = _HeldByItsFunction(_ordinary.fn, torch.eye(2).to_sparse_csr())
+        fn = _fill_with
+    elif answers == "no sizes":
+        nested = torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)])
+        held = _HeldByACall(nested)
+        fn = _fill_with_constexpr
+    else:
+        silent = torch.zeros(2).as_subclass(_AnswersNothing)
+        with pytest.raises(RuntimeError, match="answers nothing"):
+            silent.dtype  # noqa: B018
+        held = _HeldByACall(silent)
+        fn = _fill_with_constexpr
+    args = (cpu, 0, held)
+    layouts = _input_tensor_layouts(args)
+    ((kind, (_path, sizes, strides)),) = layouts
+    assert strides is None
+    assert (sizes is None) == (answers != "no strides")
+    assert kind == (None if answers == "nothing" else (torch.float32, cpu))
+    assert _input_tensors_laid_out_as(args, layouts)
+
+    def launch(bound, *args):
+        # In the place of the compile of a config and the launch.
+        bound._run = lambda *args: "ran"
+        return "ran"
+
+    kernel = helion.kernel(
+        fn, static_shapes=False, autotune_effort="none", key=lambda *args: 0
+    )
+    with cpu_render_target(), patch.object(BoundKernel, "__call__", launch):
+        assert kernel(*args) == "ran"
 
 
 def _unread_constexpr(x, extra: hl.constexpr):

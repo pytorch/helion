@@ -32,6 +32,9 @@ from helion._testing import skipIfRefEager
 from helion._utils import counters
 from helion.autotuner import LocalAutotuneCache
 from helion.autotuner import StrictLocalAutotuneCache
+from helion.autotuner.aot_cache import AOTAutotuneCache
+from helion.autotuner.base_cache import AutotuneCacheBase
+from helion.autotuner.base_cache import CacheKeyBase
 from helion.autotuner.base_cache import LooseAutotuneCacheKey
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.remote_cache import RemoteCacheBackend
@@ -42,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterator
 
+    from helion._compiler.backend import Backend
     from helion.runtime.kernel import Kernel
 
 _REPO_ROOT = Path(helion.__file__).resolve().parent.parent
@@ -1044,6 +1048,311 @@ def test_function_argument_key_is_its_code_contents() -> None:
         backend="triton",
     )
     assert plain.stable_hash() == hashlib.sha256(repr(plain).encode()).hexdigest()
+
+
+class _HeldEntryCache(AutotuneCacheBase):
+    """An autotune cache of one entry, held on the class: a kernel builds a
+    cache object for every ``autotune``."""
+
+    entry: ClassVar[helion.Config | None]
+    writes: ClassVar[list[helion.Config]]
+
+    def get(self) -> helion.Config | None:
+        return self.entry
+
+    def put(self, config: helion.Config) -> None:
+        type(self).entry = config
+        self.writes.append(config)
+
+    def _get_cache_key(self) -> CacheKeyBase:
+        return CacheKeyBase()
+
+    def _list_cache_entries(self) -> list[tuple[str, CacheKeyBase]]:
+        return []
+
+
+@contextlib.contextmanager
+def _add_behind_a_cache(
+    cached_block_size: int | None,
+    refusal: Callable[[], Exception] | None,
+    *,
+    searched_block_size: int = 16,
+    refused_block_sizes: tuple[int, ...] = (8,),
+    config_block_size: int | None = None,
+    hits_are_search_results: bool = True,
+    search_returns: Callable[[helion.Config], object] = lambda config: config,
+) -> Iterator[types.SimpleNamespace]:
+    """The add example bound on CPU as a kernel that autotunes behind a cache
+    whose entry is its default config at ``cached_block_size`` (None: no
+    entry) and whose search selects that config at ``searched_block_size``,
+    or raises the next of ``ends`` while that list holds one; the search
+    hands its config back as ``search_returns`` of it.
+    Code generation raises ``refusal()`` for the ``refused_block_sizes``.
+    ``config_block_size`` gives the kernel that config as ``config=``."""
+    searches: list[bool] = []
+    ends: list[BaseException] = []
+
+    class Search(BaseSearch):
+        def autotune(self, *, skip_cache: bool = False) -> helion.Config:
+            searches.append(skip_cache)
+            if ends:
+                raise ends.pop(0)
+            # pyrefly: ignore[bad-return]
+            return search_returns(at(searched_block_size))
+
+    class Cache(_HeldEntryCache):
+        entry: ClassVar[helion.Config | None] = None
+        writes: ClassVar[list[helion.Config]] = []
+        _hits_are_search_results = hits_are_search_results
+
+    kernel = helion.kernel(
+        import_path(EXAMPLES_DIR / "add.py").add.fn,
+        static_shapes=True,
+        autotune_effort="full",
+        autotuner_fn=Cache[Search],
+    )
+    x = torch.empty(64)
+    with cpu_render_target():
+        bound = kernel.bind((x, x))
+        default = bound.config_spec.default_config()
+
+        def at(block_size: int) -> helion.Config:
+            return helion.Config(**{**default.config, "block_sizes": [block_size]})
+
+        if cached_block_size is not None:
+            Cache.entry = at(cached_block_size)
+        if config_block_size is not None:
+            kernel.configs = [at(config_block_size)]
+        backend = type(bound.env.backend)
+        before_codegen = backend.before_codegen
+
+        def refuse(self: Backend, bound_kernel: object, config: helion.Config) -> None:
+            if refusal is not None and config.block_sizes[0] in refused_block_sizes:
+                raise refusal()
+            before_codegen(self, bound_kernel, config)
+
+        with patch.object(backend, "before_codegen", refuse):
+            yield types.SimpleNamespace(
+                bound=bound,
+                args=(x, x),
+                cache=Cache,
+                searches=searches,
+                ends=ends,
+                at=at,
+            )
+
+
+def _unsupported() -> Exception:
+    return exc.BackendUnsupported(_get_backend(), "a block of 8 (test)")
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("compiles the config that an autotune cache holds")
+def test_a_cached_winner_that_code_generation_refuses_is_tuned_again() -> None:
+    """A cached winner that the kernel's code generation refuses
+    (``BackendUnsupported``: one that an earlier version stored and this one
+    no longer generates) is a hit on every call, and ``BoundKernel.autotune``
+    compiled it outside any handler: the kernel raised on every call and was
+    never tuned again.  It is a miss: one search, which reads no cache, and
+    its winner stored over the entry, which the later calls hit."""
+    with _add_behind_a_cache(8, _unsupported) as case:
+        for _ in range(3):
+            assert case.bound.autotune(case.args, force=False) == case.at(16)
+            assert case.bound._config == case.at(16)
+        assert case.searches == [True]
+        assert case.cache.writes == [case.at(16)]
+        assert case.cache.entry == case.at(16)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("compiles the config that an autotune cache holds")
+def test_a_refusal_that_a_search_answered_starts_no_second_search() -> None:
+    """The entry that code generation refuses can still be the cache's
+    after the search that it started: the search found no config, its
+    winner is refused as well, or the store did not take the winner.  The
+    binding remembers how that search ended, so the next calls start no
+    other: they raise the refusal, as every call did, or compile the
+    winner that the binding compiled from it.  A search that was
+    interrupted is no answer."""
+    # No config: the search's error, then the refusal.
+    with _add_behind_a_cache(8, _unsupported) as case:
+        case.ends.append(exc.NoConfigFound())
+        with pytest.raises(exc.NoConfigFound):
+            case.bound.autotune(case.args, force=False)
+        for _ in range(2):
+            with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+                case.bound.autotune(case.args, force=False)
+        assert case.searches == [True]
+        assert case.cache.writes == []
+        assert case.cache.entry == case.at(8)
+    # A winner that code generation refuses as well: its refusal each time.
+    with _add_behind_a_cache(8, _unsupported, searched_block_size=8) as case:
+        for _ in range(3):
+            with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+                case.bound.autotune(case.args, force=False)
+        assert case.searches == [True]
+        assert case.cache.writes == [case.at(8)]
+    # A winner that is another refused config: the entry is that one now,
+    # and its refusal starts no search either.
+    with _add_behind_a_cache(8, _unsupported, refused_block_sizes=(8, 16)) as case:
+        for _ in range(3):
+            with pytest.raises(exc.BackendUnsupported):
+                case.bound.autotune(case.args, force=False)
+        assert case.searches == [True]
+        assert case.cache.writes == [case.at(16)]
+        assert case.cache.entry == case.at(16)
+    # A store that does not take the winner: the binding compiles it again.
+    with _add_behind_a_cache(8, _unsupported) as case:
+
+        def keep(self: _HeldEntryCache, config: helion.Config) -> None:
+            self.writes.append(config)
+
+        with patch.object(case.cache, "put", keep):
+            for _ in range(3):
+                assert case.bound.autotune(case.args, force=False) == case.at(16)
+                assert case.bound._config == case.at(16)
+        assert case.searches == [True]
+        assert case.cache.writes == [case.at(16)]
+        assert case.cache.entry == case.at(8)
+    # The same where the search hands its winner back as a dict, which the
+    # binding compiles as a config of its own.
+    with _add_behind_a_cache(
+        8, _unsupported, search_returns=lambda config: dict(config.config)
+    ) as case:
+        with patch.object(case.cache, "put", lambda self, config: None):
+            for _ in range(3):
+                case.bound.autotune(case.args, force=False)
+                assert case.bound._config == case.at(16)
+        assert case.searches == [True]
+        assert case.cache.entry == case.at(8)
+    # An interrupted search: the next call tunes again.
+    with _add_behind_a_cache(8, _unsupported) as case:
+        case.ends.append(KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            case.bound.autotune(case.args, force=False)
+        assert case.bound.autotune(case.args, force=False) == case.at(16)
+        assert case.searches == [True, True]
+        assert case.cache.entry == case.at(16)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("compiles the config that an autotune cache holds")
+def test_a_cached_winner_that_compiles_is_used_as_stored() -> None:
+    with _add_behind_a_cache(32, _unsupported) as case:
+        for _ in range(2):
+            assert case.bound.autotune(case.args, force=False) == case.at(32)
+        assert case.bound._config == case.at(32)
+        assert case.searches == []
+        assert case.cache.writes == []
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("compiles the config that an autotune cache holds")
+def test_only_a_cached_winner_that_code_generation_refuses_is_tuned_again() -> None:
+    """What ``BoundKernel.autotune`` raised before it still raises, with no
+    search behind it: an error of a cached winner's code generation that is
+    no ``BackendUnsupported`` (an ``InvalidConfig`` is the backend's to make
+    a miss, ``Backend.refuses_cached_config``; another error is a bug), the
+    refusal of a config that a search selected or that the application
+    wrote, the refusal of a cached winner where the application asserts
+    cache hits, and the refusal of what an AOT cache selects, which is no
+    search's stored winner."""
+
+    def invalid() -> Exception:
+        return exc.InvalidConfig("a block of 8 (test)")
+
+    def bug() -> Exception:
+        return RuntimeError("a block of 8 (test)")
+
+    for refusal, raised in (
+        (invalid, exc.InvalidConfig),
+        (bug, RuntimeError),
+    ):
+        with _add_behind_a_cache(8, refusal) as case:
+            for _ in range(2):
+                with pytest.raises(raised, match="a block of 8"):
+                    case.bound.autotune(case.args, force=False)
+            assert case.searches == []
+            assert case.cache.entry == case.at(8)
+    # The winner of a search: tuned once, not again.
+    with _add_behind_a_cache(None, _unsupported, searched_block_size=8) as case:
+        with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+            case.bound.autotune(case.args, force=False)
+        assert case.searches == [False]
+    # The application's config, beside an entry that compiles.
+    with _add_behind_a_cache(32, _unsupported, config_block_size=8) as case:
+        with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+            case.bound.autotune(case.args, force=False)
+        assert case.searches == []
+    with (
+        _add_behind_a_cache(8, _unsupported) as case,
+        patch.dict(os.environ, {"HELION_ASSERT_CACHE_HIT": "1"}),
+    ):
+        with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+            case.bound.autotune(case.args, force=False)
+        assert case.searches == []
+        assert case.cache.entry == case.at(8)
+    # A distributed kernel: its ranks would have to agree on the search.
+    with _add_behind_a_cache(8, _unsupported) as case:
+        with (
+            patch.object(case.bound.env, "process_group_name", "ranks"),
+            pytest.raises(exc.BackendUnsupported, match="a block of 8"),
+        ):
+            case.bound.autotune(case.args, force=False)
+        assert case.searches == []
+        assert case.cache.entry == case.at(8)
+    # An autotuner that reads the entry and hands back a config of its own.
+    with _add_behind_a_cache(8, _unsupported) as case:
+        read = case.cache.autotune
+
+        def own(self: _HeldEntryCache, *, skip_cache: bool = False) -> helion.Config:
+            return helion.Config(**read(self, skip_cache=skip_cache).config)
+
+        with (
+            patch.object(case.cache, "autotune", own),
+            pytest.raises(exc.BackendUnsupported, match="a block of 8"),
+        ):
+            case.bound.autotune(case.args, force=False)
+        assert case.searches == []
+    # An autotuner that reads its cache where the call says to skip it: the
+    # refusal of what it hands the search's call, and no call behind that.
+    with _add_behind_a_cache(8, _unsupported) as case:
+        read = case.cache.autotune
+        reads: list[bool] = []
+
+        def unskipped(
+            self: _HeldEntryCache, *, skip_cache: bool = False
+        ) -> helion.Config:
+            reads.append(skip_cache)
+            return read(self, skip_cache=False)
+
+        with patch.object(case.cache, "autotune", unskipped):
+            for _ in range(2):
+                with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+                    case.bound.autotune(case.args, force=False)
+        assert reads == [False, True, False]
+        assert case.searches == []
+    # The same under the setting that forces every call: one read.
+    with _add_behind_a_cache(8, _unsupported) as case:
+        read = case.cache.autotune
+        reads = []
+        with (
+            patch.object(case.cache, "autotune", unskipped),
+            patch.object(case.bound.settings, "force_autotune", True),
+            pytest.raises(exc.BackendUnsupported, match="a block of 8"),
+        ):
+            case.bound.autotune(case.args, force=False)
+        assert reads == [True]
+        assert case.searches == []
+    assert not AOTAutotuneCache._hits_are_search_results
+    with _add_behind_a_cache(8, _unsupported, hits_are_search_results=False) as case:
+        with pytest.raises(exc.BackendUnsupported, match="a block of 8"):
+            case.bound.autotune(case.args, force=False)
+        assert case.searches == []
 
 
 class InMemoryBackend(RemoteCacheBackend):

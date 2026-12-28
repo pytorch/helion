@@ -7,6 +7,7 @@ import dataclasses
 import hashlib
 import itertools
 import logging
+import os
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
@@ -385,6 +386,10 @@ class _FusionAutotuneAdapter:
         self._factory = bench_kernel_factory
         self._fusion_context_hash = fusion_context_hash
         self._bench_cached_paths: ConfigCache[str] = ConfigCache()
+        # The stored winner that the cache answered this adapter's autotune
+        # with, as for a binding (``BoundKernel._selected_from_cache``): the
+        # cache writes it on the kernel that it tunes, which is this object.
+        self._selected_from_cache: Config | None = None
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._bound_kernel, name)
@@ -774,6 +779,11 @@ class HelionTemplateBuffer(TemplateBuffer):
             and bk.settings.torch_compile_fusion
             and bk.settings.autotune_with_torch_compile_fusion
         )
+        # The fusion key of a stored winner that the cache answered this
+        # call's fusion search with, and the search that follows where the
+        # render below refuses that winner (None: none may; see there).
+        hit_key: object = None
+        retune: Callable[[], Config] | None = None
         # A config tuned under the render's facts is cached by them, on disk
         # too (``BoundKernel.extra_cache_key``): one tuned for another render,
         # or for the binding's own calls, may be one this render refuses.  A
@@ -824,6 +834,23 @@ class HelionTemplateBuffer(TemplateBuffer):
                             self._autotune_args,  # pyrefly: ignore[bad-argument-type]
                             force=False,
                         )
+
+                    def search() -> Config:
+                        with self._call_facts(tuner):
+                            return tuner.env.backend.autotune(
+                                adapter,  # pyrefly: ignore[bad-argument-type]
+                                self._autotune_args,  # pyrefly: ignore[bad-argument-type]
+                                force=True,
+                            )
+
+                    if adapter._selected_from_cache is cfg:
+                        hit_key = fusion_key
+                        if not (
+                            tuner.settings.force_autotune
+                            or os.environ.get("HELION_ASSERT_CACHE_HIT") == "1"
+                            or tuner.env.process_group_name is not None
+                        ):
+                            retune = search
                 if bk_cache is None:
                     bk_cache = {}
                     self._fusion_config_cache[bk] = bk_cache
@@ -859,7 +886,38 @@ class HelionTemplateBuffer(TemplateBuffer):
             "No config available: autotune_args was not provided and "
             "no prior compilation has set a config on BoundKernel"
         )
-        root, source = self._build_and_unparse(cfg, rename_with_placeholders=True)
+        try:
+            root, source = self._build_and_unparse(cfg, rename_with_placeholders=True)
+        except exc.BackendUnsupported:
+            # A stored winner that the fusion search's cache answered with
+            # and that the render refuses is a miss, by the rule and the
+            # exceptions of ``BoundKernel.autotune``: one forced search,
+            # whose winner replaces the entry and the config kept for this
+            # binding and fusion key.  The kept config answers the later
+            # lowerings, so a search that raised, or whose winner is
+            # refused as well, starts no second one.  A refused hit that no
+            # search answered is not kept (none may follow, or it was
+            # interrupted): the next lowering asks the cache again.
+            if hit_key is None:
+                raise
+            kept = self._fusion_config_cache[bk]
+            if retune is None:
+                del kept[hit_key]
+                raise
+            log.warning(
+                "Code generation refuses the cached fusion config of %s; "
+                "tuning it again",
+                self._helion_kernel.name,
+                exc_info=True,
+            )
+            try:
+                cfg = retune()
+            except BaseException as error:
+                if not isinstance(error, Exception):
+                    del kept[hit_key]
+                raise
+            kept[hit_key] = cfg
+            root, source = self._build_and_unparse(cfg, rename_with_placeholders=True)
 
         host_def = _function_def(root, str(Placeholder.KERNEL_NAME))
         imports: list[str] = []

@@ -123,6 +123,8 @@ from ..autotuner.base_search import _AutotunableKernel
 from ..autotuner.base_search import _code_digest
 from ..autotuner.base_search import _code_text
 from ..autotuner.base_search import _normalize_spec_key_str
+from ..autotuner.benchmark_prelude import PreludeRefused
+from ..autotuner.benchmark_prelude import PreludeSearchFailed
 from ..autotuner.benchmark_provider import _SEARCHING_CANDIDATES
 from ..autotuner.benchmark_provider import _baseline_failure_is_unrecoverable
 from ..autotuner.config_fragment import _BUILTIN_TUNABLE_FRAGMENTS
@@ -1332,6 +1334,37 @@ def _captured_tensor_metadata(
         except Exception:
             strides = None
         return path, sizes, strides
+
+
+def _input_tensor_layouts(values: Sequence[object]) -> tuple[Hashable, ...]:
+    """Each input tensor's dtype, device, sizes and strides: what host code
+    can change in place behind a launch, also where the key that selects the
+    binding does not hold it (a dynamic extent inside its size class).  The
+    walk reaches tensors that need not answer: a nested tensor has no sizes,
+    a sparse CSR one no strides, and a tensor of the caller's own class
+    raises what its class raises, for its dtype and device too
+    (``_exact_tensor_metadata``).  Taken ahead of a launch, this raises for
+    none of them and holds None for what a tensor does not answer."""
+    layouts: list[Hashable] = []
+    for path, tensor in _walk_input_tensors(values):
+        try:
+            kind: Hashable = (tensor.dtype, tensor.device)
+        except Exception:
+            kind = None
+        layouts.append((kind, _exact_tensor_metadata(path, tensor)))
+    return tuple(layouts)
+
+
+def _input_tensors_laid_out_as(
+    values: Sequence[object], layouts: tuple[Hashable, ...]
+) -> bool:
+    """Whether ``values``' tensors have ``layouts``
+    (``_input_tensor_layouts``). Asked behind a launch, where nothing may
+    fail: arguments that can no longer be read are not as they were."""
+    try:
+        return _input_tensor_layouts(values) == layouts
+    except Exception:
+        return False
 
 
 def _input_tensor_aliases(
@@ -3148,8 +3181,9 @@ class _EndlessArgumentError(TypeError):
     """The refusal that ``_endless_argument_error`` builds: a ``TypeError``
     to a caller, and a class of its own for the two places of this module
     that tell it from every other ``TypeError``, an application's among
-    them: the fast key, which gives None for it, and the bind after a
-    call's kernel has run."""
+    them: the fast key, which gives None for it, and the base key, which
+    marks the one that a ``key=`` function raised
+    (``_KEY_FUNCTION_ERROR``)."""
 
 
 def _endless_argument_error(
@@ -5737,6 +5771,55 @@ class Kernel(Generic[_R]):
             bool(markers),
         )
 
+    def _cached_binding(
+        self,
+        args: tuple[object, ...],
+        custom_key: object = _CUSTOM_KEY_UNSET,
+        *,
+        with_defaults: bool = False,
+    ) -> BoundKernel[_R] | None:
+        """The binding that ``_bind`` would return for ``args`` from the
+        cache, or None where it would make one (or the key cannot be read).
+        ``custom_key`` is what the kernel's ``key=`` function gave for the
+        call; a kernel without one passes none.  The function is not asked
+        here: the key it gave is the caller's to pass.
+        ``with_defaults`` looks ``args`` up as the call that passes its
+        defaults, whose signature a binding is made under
+        (``_base_spec_key``): a call that leaves a default out has a
+        signature of its own, with the function's key for the arguments as
+        they were given, and ``custom_key`` is then the key of the call
+        with its defaults.
+
+        Called behind a launch, where nothing may fail: the base key and the
+        specialization extras are read from the arguments as the launch left
+        them, and a read that does not end (``_endless_argument_error``)
+        gives None like any other error.  ``_bind`` first reads the
+        defaults of a call that leaves one out, and where one keys
+        differently by now, or a function among them has another code
+        object than its alias was made for, it writes before it looks up
+        (``_read_keyed_default_args``, ``_renew_default_codes``).  Nothing
+        is written here: for such arguments the answer is None, nothing
+        is published for them and the next call binds.  (``__call__``
+        passes a call that leaves a keyed default out with its defaults.)
+        """
+        try:
+            if with_defaults:
+                args = self.normalize_args(*args)
+            if len(args) < self._num_params and (
+                len(args) < self._count_keyed_default_args()
+                or not self._default_codes_hold(len(args))
+            ):
+                return None
+            signature = self._base_specialization_key(
+                args,
+                is_distributed=self._compute_is_distributed(args),
+                custom_key=custom_key,
+            )
+            cache_key = self._get_bound_kernel_cache_key(args, signature)
+            return None if cache_key is None else self._bound_kernels.get(cache_key)
+        except Exception:
+            return None
+
     def _prepare_dispatch_entry(
         self,
         args: tuple[object, ...],
@@ -6924,6 +7007,7 @@ class Kernel(Generic[_R]):
         )
         ephemeral = anchor.env.backend.make_ephemeral_cache()
         ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
+        anchor._selected_from_cache = None
         with ctx:
             while True:
                 multi_args = _MultiShapeAutotuneArgs(
@@ -7008,11 +7092,51 @@ class Kernel(Generic[_R]):
                         bound_kernel, compiled
                     )
 
-            for bound_kernel, compiled in selected:
-                bound_kernel.compile_config(compiled)
-            set_aside = force and self._selects_given_config()
-            for bound_kernel, compiled in selected:
-                bound_kernel._install_config(compiled, was_set=set_aside)
+            try:
+                for bound_kernel, compiled in selected:
+                    bound_kernel.compile_config(compiled)
+            except exc.BackendUnsupported:
+                # A stored winner that the cache answered with and that a
+                # binding's code generation refuses is a miss, by the rule
+                # and the exceptions of ``BoundKernel.autotune``: no binding
+                # has installed it, and the forced call below searches once
+                # and stores its winner over the entry.  One search answers
+                # for a workload, whose key is the entry's: the anchor
+                # remembers it, and a later refused hit raises.
+                if (
+                    force
+                    or anchor.settings.force_autotune
+                    or anchor._selected_from_cache is not config
+                    or os.environ.get("HELION_ASSERT_CACHE_HIT") == "1"
+                    or workload_key in anchor._retuned_multi_cache_refusals
+                ):
+                    raise
+                retune = True
+            else:
+                retune = False
+                set_aside = force and self._selects_given_config()
+                for bound_kernel, compiled in selected:
+                    bound_kernel._install_config(compiled, was_set=set_aside)
+        if retune:
+            log.warning(
+                "Code generation refuses the cached config of %s; tuning it again",
+                self.name,
+            )
+            anchor._retuned_multi_cache_refusals.add(workload_key)
+            try:
+                return self.autotune_multi(
+                    arg_sets,
+                    aggregation=aggregation,
+                    relative_to=relative_to,
+                    cache_tag=cache_tag,
+                    force=True,
+                    **options,
+                )
+            except BaseException as error:
+                if not isinstance(error, Exception):
+                    # A search that was interrupted is no answer.
+                    anchor._retuned_multi_cache_refusals.discard(workload_key)
+                raise
         for bound_kernel, selection_key in fresh_bounds:
             bound_kernel._remember_fresh_selection(selection_key)
         return returned
@@ -7214,28 +7338,81 @@ class Kernel(Generic[_R]):
             args += self._custom_key_defaults.get(len(args), ())
         if bound.env.requires_fresh_binding:
             return bound._call_with_bound_args(*args)
+        # (the tensors as they are passed, for the read behind the launch
+        # that asks a ``key=`` function again)
+        passed_layouts = (
+            None
+            if self._key_fn is None or is_compiling
+            else _input_tensor_layouts(args)
+        )
         result = bound(*args)
         if is_compiling:
             return result
         # Avoid a second bind for signatures the fast paths cannot support.
         # This cheap key check also captures a custom key exactly once.
-        fast_entry = self._fast_dispatch_key_and_guards(args)
+        # It reads the arguments as the launch left them: host code can
+        # change one in place, and a key function need not take what it has
+        # become. Publication is optional, so an error of this read ends it
+        # and is not the call's, with one exception: where the launch left
+        # the arguments as they were passed, this module's own reads of
+        # them have just passed and the error is the application's: its
+        # ``key=`` function's, for the arguments as they were passed. That
+        # one stays what the function raised (``_endless_read``). The
+        # arguments are as they were passed where they still select the
+        # binding that ran and every tensor among them has the layout it
+        # was passed with: under dynamic shapes a length that changes
+        # inside its size class keeps the binding's key, and a key function
+        # reads the length. (Values that the kernel wrote are not compared:
+        # a key function that reads them and fails keeps its error.)
+        try:
+            fast_entry = self._fast_dispatch_key_and_guards(args)
+        except Exception:
+            # (selected as the call that passes its defaults, with the key
+            # the function gave for that call ahead of the launch: the
+            # signature the binding that ran is keyed by, also for a call
+            # that leaves a default out, whose own signature holds the
+            # function's key for the arguments as given)
+            if (
+                self._cached_binding(
+                    args,
+                    _CUSTOM_KEY_UNSET
+                    if self._key_fn is None
+                    else bound._base_spec_key[-1],
+                    with_defaults=True,
+                )
+                is bound
+            ) and (
+                passed_layouts is None
+                or _input_tensors_laid_out_as(args, passed_layouts)
+            ):
+                raise
+            return result
         if fast_entry is not None:
             fast_key = fast_entry.key
             # Resolve any late specialization and publish both fast paths as
             # one atomic update with respect to discovery and reset.
             with self._bind_lock:
                 if self._has_specialization_extras:
-                    try:
-                        bound = self._bind(args)
-                    except _EndlessArgumentError as error:
-                        # As for the store below: the refusal of a read
-                        # that does not end publishes nothing and adds
-                        # no failure after the run.  (Not the error of the
-                        # application's ``key=`` function.)
-                        if getattr(error, _KEY_FUNCTION_ERROR, False):
-                            raise
+                    # A late specialization may have keyed the arguments to
+                    # another binding than the one that ran. Take the one
+                    # the cache holds for them and make none: host code can
+                    # change an argument in place (``scratch.set_(fresh)``
+                    # through a second name of the tensor), the arguments
+                    # are then others than the launch ran, and a binding of
+                    # those can fail with the result computed. The next
+                    # call binds what the cache does not hold. (Nor is
+                    # anything refused here: a read that does not end
+                    # publishes nothing, as for the store below.)
+                    cached = self._cached_binding(
+                        args,
+                        # (the custom key this read captured)
+                        _CUSTOM_KEY_UNSET
+                        if self._key_fn is None
+                        else fast_entry.key[len(args) + 1],
+                    )
+                    if cached is None:
                         return result
+                    bound = cached
                 if bound._run is not None:
                     entry = self._prepare_dispatch_entry(
                         args,
@@ -7489,6 +7666,24 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # ones (``Kernel._has_a_set_config``).  One attribute, so that a reader in
         # another thread gets both of one call.
         self._config_in_place: tuple[Config | None, bool] = (None, False)
+        # The stored winner that this binding's cache answered its last
+        # ``autotune`` with (``AutotuneCacheBase.autotune``; None: it ran a
+        # search, or the cache's hits are no search results): ``autotune``
+        # tunes again where code generation refuses that very config.
+        self._selected_from_cache: Config | None = None
+        # Whether a search has answered the refusal of a cached winner for
+        # this binding in this process (``autotune``), and what the binding
+        # compiled from its last tuning since (None: nothing).  The cache
+        # can still hold a refused entry afterwards (the search stored none
+        # or another refused one, or the store took none): one search
+        # answers, whichever config the binding's entry holds later.
+        self._retuned_cache_refusal = False
+        self._retuned_config: Config | None = None
+        # The same memory for the multi-shape searches that this binding
+        # anchors (``Kernel.autotune_multi``), whose entries are keyed by
+        # their workload: the keys of the workloads whose refused winner a
+        # search has answered.
+        self._retuned_multi_cache_refusals: set[Hashable] = set()
         self._compiler_seed_specialization_extractors: tuple[
             _CompilerSeedSpecializationExtractor, ...
         ] = ()
@@ -8935,6 +9130,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """
         normalized_args = self.kernel.normalize_args(*args)
         selection_key = self._fresh_selection_key
+        retune = False
         # Hand the search to the cached bound these args specialize to. Not while
         # compiling: bind() then returns an isolated bound, and tuning that one
         # would leave this bound, which Inductor's lowering holds, without a config.
@@ -8958,6 +9154,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     return config
             ephemeral = self.env.backend.make_ephemeral_cache()
             ctx = ephemeral if ephemeral is not None else contextlib.nullcontext()
+            self._selected_from_cache = None
             try:
                 with ctx:
                     config = self.env.backend.autotune(
@@ -8981,12 +9178,78 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             else:
                 if ephemeral is not None:
                     self.env.backend.finalize_ephemeral_cache(self, config)
-                set_aside = force and self.kernel._selects_given_config()
-                self._install_config(config, was_set=set_aside)
-                self._remember_fresh_selection(selection_key)
-                return config
-        # Past the handler, which holds what the failed search allocated.
-        return rebound.autotune(normalized_args, force=force, **kwargs)
+                try:
+                    set_aside = force and self.kernel._selects_given_config()
+                    self._install_config(config, was_set=set_aside)
+                except exc.BackendUnsupported:
+                    # Code generation refuses a config that the autotune
+                    # cache held, as a search's candidate that does not
+                    # compile: a winner that an earlier version stored and
+                    # this one no longer generates.  The entry is a hit on
+                    # every call, so the kernel would fail every call and
+                    # never be tuned again.  It is a miss instead: the
+                    # search below reads no cache and stores its winner over
+                    # the entry, as under ``HELION_FORCE_AUTOTUNE``.  The
+                    # refusal is raised of a config that is not the stored
+                    # winner the cache answered with (a search's, the
+                    # application's, what an autotuner made of a hit), of
+                    # one that an autotuner returned to a call that reads no
+                    # cache (forced, by its argument or by the setting), and
+                    # where no search may follow: the application
+                    # asserts that none runs, or the kernel is distributed,
+                    # whose ranks would have to agree on the search.
+                    if (
+                        force
+                        or self.settings.force_autotune
+                        or self._selected_from_cache is not config
+                        or os.environ.get("HELION_ASSERT_CACHE_HIT") == "1"
+                        or self.env.process_group_name is not None
+                    ):
+                        raise
+                    if self._retuned_cache_refusal:
+                        # A search has answered a refusal for this binding
+                        # in this process: no second one, whichever entry
+                        # the cache holds now.  The binding compiles what it
+                        # tuned last, and raises the refusal where it has
+                        # tuned nothing.
+                        if self._retuned_config is None:
+                            raise
+                        self._install_config(self._retuned_config)
+                        return self._retuned_config
+                    log.warning(
+                        "Code generation refuses the cached config of %s; "
+                        "tuning it again",
+                        self.kernel.name,
+                    )
+                    rebound, force, retune = self, True, True
+                else:
+                    if self._retuned_cache_refusal:
+                        self._retuned_config = self._config
+                    self._remember_fresh_selection(selection_key)
+                    return config
+        # Past the handlers, which hold what the failed search allocated and
+        # the refusal's traceback.
+        if not retune:
+            return rebound.autotune(normalized_args, force=force, **kwargs)
+        # The search that answers the refusal.  However it ends, it is the
+        # only one: the binding keeps what it compiles from it, which is
+        # nothing where the search raises or goes on to another binding,
+        # whose winner is not this one's.  A search that was interrupted is
+        # no answer, and neither is one behind a prelude that found no
+        # config (``PreludeRefused``, ``PreludeSearchFailed``): its caller
+        # tunes the kernel alone in its place (``GraphKernels.launch``),
+        # where the cache holds the same entry
+        # (``AutotuneCacheBase._save_for_replaced_search``), and the search
+        # alone answers.
+        self._retuned_cache_refusal, self._retuned_config = True, None
+        try:
+            return rebound.autotune(normalized_args, force=force, **kwargs)
+        except (PreludeRefused, PreludeSearchFailed):
+            self._retuned_cache_refusal = False
+            raise
+        except BaseException as error:
+            self._retuned_cache_refusal = isinstance(error, Exception)
+            raise
 
     def _binding_after_failed_search(
         self, args: tuple[object, ...], error: exc.BaseError
@@ -10174,7 +10437,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             with self.kernel._bind_lock:
                 if (
                     self._reset_generation != self.kernel._reset_generation
-                    or self.kernel._bind(args) is not self
+                    or self.kernel._cached_binding(args) is not self
                     or self._run is not run
                 ):
                     return
