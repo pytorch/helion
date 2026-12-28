@@ -5999,6 +5999,26 @@ def _whole_value_axes(
     return axes, mismatched
 
 
+def _keeps_wide_axes(node: Node) -> bool:
+    """Whether a view only adds or drops axes of extent 1, as
+    ``w[None, :].squeeze(0)`` or ``w[:].reshape(w.size(0))`` do."""
+    if node.target not in (
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.unsqueeze.default,
+        *_RESHAPES,
+    ):
+        return False
+    (source,) = [a for a in node.all_input_nodes if _node_ndim(a) is not None]
+    wide = [
+        [size for size in n.meta["val"].shape if _is_wide(size)] for n in (source, node)
+    ]
+    return all(isinstance(size, int) for sizes in wide for size in sizes) and (
+        wide[0] == wide[1]
+    )
+
+
 @dataclass(frozen=True)
 class _Meeting:
     """How the value of a whole load meets other tensors (``_load_meeting``)."""
@@ -6047,7 +6067,9 @@ def _load_meeting(
             continue
         if node in axes:
             derived.add(node)
-            if _keeps_axes(node.target) and all(a in pointwise for a in reads):
+            if (_keeps_axes(node.target) or _keeps_wide_axes(node)) and all(
+                a in pointwise for a in reads
+            ):
                 pointwise.add(node)
             continue
         ndim = _node_ndim(node)

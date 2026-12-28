@@ -143,6 +143,30 @@ def _count_against_inserted_sum(x: torch.Tensor, t: torch.Tensor) -> torch.Tenso
 
 
 @helion.kernel(autotune_effort="none")
+def _tile_long_reshaped(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * w[:].reshape(w.size(0))
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_unsqueezed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * w[:].unsqueeze(0).squeeze(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _tile_long_squeezed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[tile] * w[None, :].squeeze(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _grid_rows_weighted(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for i in hl.grid(x.size(0)):
@@ -276,6 +300,10 @@ def test_whole_read_along_the_tile_keeps_tile_loads() -> None:
         (_tile_long_weight, (x, w), "w_tile = w[tile]", grad_out * w),
         (_tile_long_weight_scaled, (x, w, s), "w_tile = w[tile_0]", grad_out * w * s),
         (_tile_long_scaled, (x, s), "x_tile = x[tile_0]", grad_out * s),
+        # Views that only add or drop axes of extent 1 keep w along the tile.
+        (_tile_long_reshaped, (x, w), "w_tile = w[tile]", grad_out * w),
+        (_tile_long_unsqueezed, (x, w), "w_tile = w[tile]", grad_out * w),
+        (_tile_long_squeezed, (x, w), "w_tile = w[tile]", grad_out * w),
     ):
         grads, source = _backward_and_source(kernel, grad_out, *args)
         assert load in source
