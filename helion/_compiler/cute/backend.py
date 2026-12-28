@@ -3002,7 +3002,7 @@ class CuteBackend(Backend):
         from .loop_nesting import constexpr_live_graph_ids
 
         return constexpr_live_graph_ids(
-            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn
+            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn.config
         )
 
     def constexpr_live_block_ids(

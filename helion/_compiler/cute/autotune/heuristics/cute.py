@@ -108,6 +108,8 @@ from ...grouped_worklist_policy import get_grouped_worklist_target_policy
 from ...grouped_worklist_policy import grouped_worklist_target_identities
 from ...indexing import cute_lane_remainder_terms
 from ...indexing import match_cute_lane_remainder
+from ...loop_nesting import constexpr_live_graph_ids
+from ...loop_nesting import innermost_loop_reduction_blocks
 from ...loop_nesting import sibling_row_loop_blocks
 from ...loop_nesting import tile_loop_paths
 from ...matmul_utils import cute_matmul_root_placements
@@ -122,6 +124,7 @@ from ...pdl_release import resident_ctas_per_sm
 from ...ragged_k_gemm_config import ragged_k_facts_of
 from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...reduction_lanes import MAX_VECTOR_ROW_LANES
+from ...reduction_lanes import THREADED_SEQUENCES
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import fit_reduction_threads
 from ...reduction_lanes import slice_packet_rounds
@@ -236,6 +239,9 @@ from ..config_keys import _cute_chunk_recurrence_config_is_safe
 from ..flash_surface import cute_flash_gated_seed_configs
 from ..flash_surface import cute_flash_seed_configs
 from ..flash_surface import pdl_searched
+from ..search_surface import _cute_tile_vector_lanes
+from ..search_surface import _thread_count
+from ..search_surface import _tile_axis_threads
 from ..search_surface import cute_lane_carry_row
 from ..search_surface import cute_lone_row_reduction
 from ..search_surface import enable_cute_affine_scan_search
@@ -3247,6 +3253,77 @@ def _row_lanes_hold_tile(spec: ConfigSpec, tile_threads: int) -> bool:
     return fit_reduction_threads(min(padded, budget), tile_threads) < padded
 
 
+def _row_refuses_tile_threads(
+    env: CompileEnvironment, device_ir: DeviceIR, seed: Config
+) -> bool:
+    """Whether the backend refuses ``seed`` for the threads that it puts on a
+    device loop's tile, because the loop also reduces a persistent row
+    (``cute_lane_carry_row``).
+
+    It does where the loop reduces its own tile as well, however short the
+    row, as in a mix-order reduction::
+
+        for tile_x in hl.tile(128):
+            tmp0 = in0[tile_y, tile_x, :]
+            out0[tile_y, tile_x] = torch.sum(tmp0, -1)
+            part0 = part0 + torch.sum(tmp0, 1)
+
+    Four rows on each of 32 threads, and a thread per element of a row of
+    eight, would run::
+
+        for vec_lane in cutlass.range_constexpr(4):
+            v = ...  # the row at the thread's base + vec_lane
+            row_sum = cute.arch.warp_reduction_sum(v, threads_in_group=8)
+            part0 = part0 + _cute_grouped_reduce_shared_two_stage(v, ...)
+
+    The sum of each row keeps the one over the rows inside the lane loop,
+    where it adds one row of each thread: a partial of the program's sum,
+    which the lowering refuses ("reduction over a vector lane loop's own
+    block left in the loop").  A threaded ``cute_reduction_sequence`` needs
+    the tile's threads side by side, and the row's stand between them
+    ("sequence reduction needs consecutive CTA-local groups").
+
+    A loop that only stores the sum of a row takes the tile's threads where
+    the row keeps a thread per element beside them
+    (``_row_lanes_hold_tile``), and so does any loop whose threads take the
+    rows one at a time and no threaded sequence.
+
+    The normalized config decides, as that is the one that runs: a tile can
+    have more rows than ``seed`` asks for, and a test of its size such as
+    ``if tile_x.block_size == 1:`` leaves one side out of the code, with the
+    reductions there.  ``autotune_config_overrides``, which a search lays over
+    a seed, do not count."""
+    spec = env.config_spec
+    blocks = cute_lane_carry_row(spec)
+    if blocks is None:
+        return False
+    tiles, row = blocks
+    try:
+        normalized = spec.normalized_config(seed)
+    except InvalidConfig:
+        # No answer: a search repairs such a seed or skips it.
+        return False
+    host_function = device_ir.host_function
+    assert host_function is not None
+    with host_function:
+        live = constexpr_live_graph_ids(device_ir, device_ir.graphs, normalized)
+    reduced = innermost_loop_reduction_blocks(device_ir, device_ir.graphs, live)
+    if row not in reduced:
+        return False
+    config = normalized.config
+    threads = _tile_axis_threads(spec, config, spec.reduction_block_ids)
+    if (
+        tiles[-1] in reduced
+        and tiles[-1] in threads
+        and (
+            _cute_tile_vector_lanes(spec, config, tiles[-1]) > 1
+            or config.get("cute_reduction_sequence") in THREADED_SEQUENCES
+        )
+    ):
+        return True
+    return _row_lanes_hold_tile(spec, _thread_count(threads))
+
+
 class CuteTileVecHeuristic(AutotunerHeuristic):
     """Seed config for canonical tile kernels (softmax_two_pass etc.)
     that drive their own explicit tile loop over the reduction axis.
@@ -3353,7 +3430,7 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
             # lowering proves.  A vector of the rows on one thread is
             # proven for some row bodies only ("vector lane reduction has
             # no complete scalar ownership proof" for the others), and
-            # beside lanes of the row for none (``_row_lanes_hold_tile``).
+            # on several threads for none (``_row_refuses_tile_threads``).
             return []
         outer_block_id, inner_block_id, vec, _extent = axis
         spec = env.config_spec
@@ -3375,9 +3452,6 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
         ) and cls._is_light_nested_indirect_reduction(env, device_ir, inner_block_id)
         seeds: list[Config] = []
         for block, threads in shapes:
-            if _row_lanes_hold_tile(spec, threads):
-                # A row reduced under the tile's loop, with nothing carried.
-                continue
             seed: dict[str, Any] = {
                 "block_sizes": _seq_config_list(
                     spec.block_sizes, {outer_block_id: 1, inner_block_id: block}
@@ -3397,7 +3471,9 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
                 )
             if seed_proven_bounds:
                 seed["cute_proven_bounds"] = True
-            seeds.append(Config(**seed))
+            config = Config(**seed)
+            if not _row_refuses_tile_threads(env, device_ir, config):
+                seeds.append(config)
         return seeds
 
 
@@ -3690,9 +3766,10 @@ class CuteTileVecWarpReduceHeuristic(AutotunerHeuristic):
             ),
         }
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
@@ -5440,9 +5517,10 @@ class CuteResidentRowHeuristic(AutotunerHeuristic):
             # at cluster 4-16 on B200).
             seed["cute_min_blocks_per_mp"] = 3
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteResidentRowWideClusterHeuristic(AutotunerHeuristic):
@@ -5529,9 +5607,10 @@ class CuteResidentRowWideClusterHeuristic(AutotunerHeuristic):
             # threads); a handful of spills costs less than the lost CTA.
             seed["cute_min_blocks_per_mp"] = cls._TARGET_THREADS_PER_SM // threads
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteResidentMultiRowHeuristic(AutotunerHeuristic):
@@ -5609,9 +5688,10 @@ class CuteResidentMultiRowHeuristic(AutotunerHeuristic):
             ),
         }
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteTileVecWarpPerRowHeuristic(AutotunerHeuristic):
@@ -5684,9 +5764,10 @@ class CuteTileVecWarpPerRowHeuristic(AutotunerHeuristic):
             ),
         }
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 # The reductions the column and de-linearized row heuristics seed.
@@ -7252,17 +7333,12 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
         chunk = max(fragment.low, min(cls.THREADS * vec * cls.UNROLL, fragment.high))
         vec = max(1, min(vec, chunk // cls.UNROLL))
         threads = max(1, min(cls.THREADS, chunk // (vec * cls.UNROLL)))
-        if _row_lanes_hold_tile(spec, threads):
-            # The loop also reduces a row under it whose lanes would sit
-            # around the tile's: the seed never compiles there, and the
-            # row's structure keeps ``cute_lane_unroll`` searchable.
-            return None
         others = {
             item.block_id: 1
             for item in spec.block_sizes
             if item.block_id != reduced_block_id
         }
-        return Config.from_dict(
+        config = Config.from_dict(
             {
                 "block_sizes": _seq_config_list(
                     spec.block_sizes, {**others, reduced_block_id: chunk}
@@ -7277,6 +7353,9 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
                 "cute_uniform_lane_compares": True,
             }
         )
+        # The backend can refuse the seed beside a row that the loop reduces.
+        # The row's structure keeps ``cute_lane_unroll`` searchable.
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteTransposedColumnReductionHeuristic(AutotunerHeuristic):
