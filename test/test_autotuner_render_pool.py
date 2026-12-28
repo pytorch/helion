@@ -641,6 +641,13 @@ class TestForkedWorkerIsolation(TestCase):
 class TestRenderAheadBookkeeping(TestCase):
     """The pool's handling of its workers, and the provider's plan for them."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        # A supervisor exits a few milliseconds after its worker, on a loaded machine
+        # later than the second for which a close waits.
+        patience = patch.object(process_utils, "RETIRED_SUPERVISOR_SECONDS", 30.0)
+        self._test_stack.enter_context(patience)
+
     def test_finished_and_cancelled_workers_are_closed(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -873,6 +880,7 @@ class TestRenderAheadBookkeeping(TestCase):
             recorded_workers(kill=lambda self: None) as started,
             patch.object(render_pool, "_render_in_child", _sleep_in_child),
             patch.object(process_utils, "KILL_WAIT_SECONDS", 1.0),
+            patch.object(process_utils, "RETIRED_SUPERVISOR_SECONDS", 1.0),
         ):
             pool = _stub_pool(tmp, count=4, jobs=4)
             pool._start_ahead(0)

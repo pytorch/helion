@@ -577,8 +577,9 @@ class TestAutotuneBudget(TestCase):
         normalized = helion.Config(block_sizes=[64])
 
         class RecordingProvider(LocalBenchmarkProvider):
-            def __init__(self, *, config_spec, **_kwargs) -> None:
+            def __init__(self, *, config_spec, args, **_kwargs) -> None:
                 self.config_spec = config_spec
+                self.args = args
 
         settings = Settings(autotune_log_level=logging.CRITICAL)
         config_gen = Mock()
@@ -2276,6 +2277,24 @@ class TestAutotuneBudget(TestCase):
                     self.assertEqual(str(error), "nope 1")
                     self.assertIs(provider.batch_first_compile_error, error)
                 self.assertEqual(len(compiles), 3)
+
+    @pytest.mark.cpu_only
+    def test_a_compile_error_does_not_hide_a_reading_that_the_prelude_took(
+        self,
+    ) -> None:
+        """A config of an earlier batch had no reading because of the benchmark
+        prelude. Alone it may run, so the search ends without a config, which its
+        caller repeats alone, and not with the compile error of this batch."""
+
+        def compile_config(config, allow_print):
+            raise RuntimeError("nope")
+
+        provider = self._make_stub_provider()
+        provider.kernel.compile_config = compile_config
+        provider._prelude_failures = 1
+        with self.assertRaises(exc.NoConfigFound) as raised:
+            provider.benchmark([helion.Config(block_sizes=[1])])
+        self.assertEqual(str(raised.exception.__cause__), "nope")
 
     @pytest.mark.cpu_only
     def test_a_batch_names_the_configs_the_backend_declined(self) -> None:

@@ -26,6 +26,7 @@ from helion.autotuner import heuristic_search
 from helion.autotuner import search_algorithms
 from helion.autotuner.base_search import BenchmarkResult
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
+from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import PreludeStep
 from helion.autotuner.benchmark_prelude import followed_in_sequence
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
@@ -3413,6 +3414,21 @@ class TestHeuristicSearch(unittest.TestCase):
         self.assertEqual(len(run.timed), 13)
         self.assertEqual(len({repr(values) for values in run.timed}), 13)
         self.assertEqual(str(raised.exception), "none of 2 configs compiled")
+
+    def test_a_search_whose_prelude_took_a_reading_ends_without_a_config(self):
+        """The seeds do not compile, and a random config has no reading because of
+        the prelude (it ran out of memory beside its arguments, say). The search does
+        not end with the seeds' compile error, but as one that may find a config
+        alone (``BaseSearch.autotune``)."""
+        with (
+            patch.object(LocalBenchmarkProvider, "_prelude_failures", 1),
+            scripted(lambda values: math.inf, seeds=[flat()], max_trials=4) as (
+                search,
+                _run,
+            ),
+            self.assertRaises(PreludeSearchFailed),
+        ):
+            search.autotune()
 
     def test_the_recovery_draws_random_batches_until_a_config_runs(self):
         """A kernel whose compiler accepts few configs: the seed does not

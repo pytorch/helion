@@ -310,6 +310,7 @@ def _runtime_settings(**overrides: object) -> SimpleNamespace:
         "autotune_accuracy_check": True,
         "autotune_baseline_atol": None,
         "autotune_baseline_rtol": None,
+        "autotune_fp8_accuracy": "ulp",
         "autotune_best_of_k": 1,
         "static_shapes": True,
     }

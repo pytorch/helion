@@ -6,12 +6,17 @@ import dataclasses
 import functools
 import importlib
 import marshal
+import math
 import sys
 import types
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import cast
 
 import torch
+from torch.autograd.graph import increment_version
+from torch.utils._pytree import SUPPORTED_NODES
+from torch.utils._pytree import GetAttrKey
 from torch.utils._pytree import tree_flatten
 from torch.utils._pytree import tree_unflatten
 
@@ -22,8 +27,10 @@ from helion._dist_utils import is_symm_mem_tensor
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Sequence
+    from collections.abc import Set as AbstractSet
 
     from _typeshed import DataclassInstance
     from torch.utils._pytree import TreeSpec
@@ -354,6 +361,101 @@ def _function_operand_values(
     )
 
 
+def _nodes_with_paths(
+    tree: object,
+    path: tuple[object, ...] = (),
+    within: frozenset[int] = frozenset(),
+    graph: _InputCloneGraph | None = None,
+) -> Iterator[tuple[tuple[object, ...], object, bool]]:
+    """Each node of a pytree with its path and whether it is a leaf, the leaves in the
+    order of ``tree_flatten``. A path has the key of a dict, the name of a field, or a
+    position where a node's type is registered without keys. So it is the same for a
+    dict whose entries come in another order. (``within``: the nodes around it, one of
+    which can be here again. ``graph``: what has read the tree, for the same children.)"""
+    if id(tree) in within:
+        return
+    graph = _InputCloneGraph() if graph is None else graph
+    children, spec = graph.flatten(tree)
+    yield path, tree, spec.is_leaf()
+    if spec.is_leaf():
+        return
+    keys: Sequence[object] = range(len(children))
+    registered = SUPPORTED_NODES.get(type(tree))
+    if registered is None:
+        # (A namedtuple. As PyTorch names its fields, which a record's are not.)
+        keys = [GetAttrKey(name) for name in cast("Any", tree)._fields]
+    elif registered.flatten_with_keys_fn is not None:
+        keys = [key for key, _ in registered.flatten_with_keys_fn(tree)[0]]
+    for key, child in zip(keys, children, strict=True):
+        yield from _nodes_with_paths(child, (*path, key), within | {id(tree)}, graph)
+
+
+def _leaf_paths(tree: object) -> list[tuple[object, ...]]:
+    return [path for path, _node, is_leaf in _nodes_with_paths(tree) if is_leaf]
+
+
+def path_order(path: tuple[object, ...]) -> tuple[tuple[str, str], ...]:
+    """A key to sort paths by, and to name them to other processes."""
+    return tuple((type(key).__name__, repr(key)) for key in path)
+
+
+def operands_with_paths(
+    tree: object,
+    path: tuple[object, ...] = (),
+    within: frozenset[int] = frozenset(),
+    graph: _InputCloneGraph | None = None,
+) -> Iterator[tuple[tuple[object, ...], object]]:
+    """Each place of ``tree`` that holds a tensor, a number or another value, also inside
+    the records and the functions that ``_input_tree_leaves`` looks into, with its path:
+    the name of a record's field, and of a variable or of a parameter that a function
+    holds. (The other parameters as for ``_nodes_with_paths``.)"""
+    graph = _InputCloneGraph(include_functions=True) if graph is None else graph
+    for at, node, is_leaf in _nodes_with_paths(tree, path, within, graph):
+        held: Iterable[tuple[str, object]]
+        if not is_leaf:
+            continue
+        if isinstance(node, types.FunctionType):
+            cells, defaults, kwdefaults = graph.function_operands(node)
+            names = [*node.__code__.co_freevars, "defaults", "kwdefaults"]
+            held = zip(names, [*cells, defaults, kwdefaults], strict=True)
+        elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+            held = graph.record_fields(node)
+        else:
+            yield at, node
+            continue
+        for name, value in held:
+            inside = within | {id(node)}
+            yield from operands_with_paths(value, (*at, name), inside, graph)
+
+
+def symmetric_tensors(
+    args: Sequence[object],
+    process_group_name: str | None,
+    indices: AbstractSet[int] | None = None,
+    graph: _InputCloneGraph | None = None,
+) -> list[tuple[tuple[object, ...], torch.Tensor]]:
+    """The places of the flattened ``args`` at ``indices`` (of all for None) that hold a
+    tensor in symmetric memory, with their paths and in the order of these. The copy of
+    such a tensor is a collective, and another rank may have the entries of a dict in
+    another order."""
+    graph = _InputCloneGraph(include_functions=True) if graph is None else graph
+    leaves = [node for node in _nodes_with_paths(args, graph=graph) if node[2]]
+    places = [
+        (at, operand)
+        for index, (path, leaf, _is_leaf) in enumerate(leaves)
+        if indices is None or index in indices
+        for at, operand in operands_with_paths(leaf, path, graph=graph)
+        if isinstance(operand, torch.Tensor)
+    ]
+    # (Sorted first: ``is_symm_mem_tensor`` is a collective in an older PyTorch.)
+    places.sort(key=lambda place: path_order(place[0]))
+    return [
+        (path, tensor)
+        for path, tensor in places
+        if is_symm_mem_tensor(tensor, process_group_name)
+    ]
+
+
 def _input_tree_leaves(
     tree: object, *, graph: _InputCloneGraph | None = None
 ) -> Iterator[object]:
@@ -639,22 +741,8 @@ def _copy_function_operands(
 
 
 def _clone_tensor_leaves(args: Sequence[object]) -> Sequence[object]:
-    """``args`` with every tensor leaf on private storage, aliasing preserved.
-
-    Tensors a function argument captures (an ``addmm`` epilogue's bias) or
-    takes as defaults are operands of the kernel too, so a function leaf is
-    rebuilt with its closure cells, defaults and keyword defaults cloned the
-    same way. Functions outside the copied storage and shared-cell components
-    keep their identity. Unregistered dataclasses expose their stored fields
-    just as they do to the frontend.
-    Nonfield instance state stays shallow, and no initialization/copy hook runs.
-    """
+    """``args`` with every tensor leaf on private storage, aliasing preserved."""
     storage_clones: dict[int, torch.Tensor] = {}
-    object_clones: dict[int, object] = {}
-    tree_clones: dict[int, tuple[object, object]] = {}
-    cell_clones: dict[int, types.CellType] = {}
-    graph = _InputCloneGraph(include_functions=True)
-    copy_ids = graph.copy_ids(args, lambda value: isinstance(value, torch.Tensor))
 
     def clone_tensor(leaf: torch.Tensor) -> torch.Tensor:
         storage = leaf.untyped_storage()
@@ -674,14 +762,48 @@ def _clone_tensor_leaves(args: Sequence[object]) -> Sequence[object]:
             view = torch._neg_view(view)
         return view
 
+    try:
+        return _map_tensor_leaves(args, clone_tensor)
+    finally:
+        storage_clones.clear()  # (_map_tensor_leaves leaves clone_tensor in a cycle)
+
+
+def _map_tensor_leaves(
+    args: Sequence[object], map_tensor: Callable[[torch.Tensor], torch.Tensor]
+) -> Sequence[object]:
+    """``args`` with ``map_tensor`` of every tensor leaf."""
+    return _map_leaves(args, lambda leaf: isinstance(leaf, torch.Tensor), map_tensor)
+
+
+def _map_leaves(
+    args: Sequence[object],
+    is_mapped: Callable[[object], bool],
+    map_leaf: Callable[[Any], object],
+) -> Sequence[object]:
+    """``args`` with ``map_leaf`` of every leaf that ``is_mapped`` picks.
+
+    Tensors a function argument captures (an ``addmm`` epilogue's bias) or
+    takes as defaults are operands of the kernel too, so a function leaf is
+    rebuilt with its closure cells, defaults and keyword defaults mapped the
+    same way. Functions outside the mapped leaves and shared-cell components
+    keep their identity. Unregistered dataclasses expose their stored fields
+    just as they do to the frontend.
+    Nonfield instance state stays shallow, and no initialization/copy hook runs.
+    """
+    object_clones: dict[int, object] = {}
+    tree_clones: dict[int, tuple[object, object]] = {}
+    cell_clones: dict[int, types.CellType] = {}
+    graph = _InputCloneGraph(include_functions=True)
+    copy_ids = graph.copy_ids(args, is_mapped)
+
     def clone_tree(tree: object) -> object:
         return _map_input_tree(tree, clone_leaf, tree_clones, graph.flatten, copy_ids)
 
     def clone_leaf(leaf: object) -> object:
         if id(leaf) in object_clones:
             return object_clones[id(leaf)]
-        if isinstance(leaf, torch.Tensor):
-            result = clone_tensor(leaf)
+        if is_mapped(leaf):
+            result = map_leaf(leaf)
             object_clones[id(leaf)] = result
             return result
         if isinstance(leaf, types.FunctionType):
@@ -704,8 +826,133 @@ def _clone_tensor_leaves(args: Sequence[object]) -> Sequence[object]:
         # The mutually recursive helpers keep these tables alive until
         # cyclic collection. Release their tensor references immediately.
         graph.clear()
-        for copies in (storage_clones, object_clones, tree_clones, cell_clones):
+        for copies in (object_clones, tree_clones, cell_clones):
             copies.clear()
+
+
+class ArgsSnapshot:
+    """The memory behind the flattened ``args`` at ``indices``, for runs of the kernel
+    that are not the caller's. They get ``self.args``: tensor objects of their own on
+    the same memory. So what the host code does to a tensor's layout (``hits.t_()``) or
+    its autograd history does not reach the caller's. ``restore`` puts back the values,
+    of which this keeps a copy in host memory. It also moves the version counter of a
+    tensor that an in-place op of the host code wrote: with ``as_strided`` that can be
+    memory beside the elements, which is not put back, and a pending backward pass that
+    saved the tensor raises then. (A store of the device code moves no counter, as in any
+    call of the kernel.)"""
+
+    def __init__(self, args: Sequence[object], indices: AbstractSet[int]) -> None:
+        aliases: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def alias(tensor: torch.Tensor) -> torch.Tensor:
+            own = _alias(tensor)
+            aliases.append((tensor, own))
+            return own
+
+        self.args = _map_tensor_leaves(args, alias)
+        self._aliases = [*aliases]
+        aliases.clear()  # (_map_tensor_leaves() leaves ``alias`` in a cycle.)
+        leaves = tree_flatten(args)[0]
+        tensors = {
+            id(tensor): tensor
+            for index in sorted(indices)
+            for tensor in _input_tree_leaves(leaves[index])
+            if isinstance(tensor, torch.Tensor)
+            and tensor.layout is torch.strided
+            and not tensor.is_nested
+            and tensor.numel() > 0
+        }
+        self._kept = []
+        for tensor in tensors.values():
+            values = tensor.data
+            if values.dtype == torch.float4_e2m1fn_x2:
+                # (PyTorch cannot index packed fp4.)
+                values = values.view(torch.uint8)
+            memory, places = _places(values)
+            kept = memory[places].to("cpu", copy=True)
+            self._kept.append((tensor, memory, places, kept))
+
+    def restore(self) -> None:
+        """Restore each tensor, and raise the first error of those that cannot be."""
+
+        def as_bytes(tensor: torch.Tensor) -> torch.Tensor:
+            tensor = tensor.resolve_conj().resolve_neg().contiguous()
+            return tensor.reshape(-1).view(torch.uint8)
+
+        # (In inference mode an inference tensor has no counter to read.)
+        written = [
+            tensor
+            for tensor, own in self._aliases
+            if not own.is_inference() and own._version > 0
+        ]
+        errors = []
+        # (An inference tensor cannot be written outside of this mode.)
+        with torch.inference_mode():
+            for tensor, memory, places, kept in self._kept:
+                try:
+                    # Only what changed is written: the memory may be read-only.
+                    if torch.equal(as_bytes(memory[places].cpu()), as_bytes(kept)):
+                        continue
+                    if places is Ellipsis:
+                        # (If it has no gaps, without a copy on its device.)
+                        memory.copy_(kept)
+                    else:
+                        memory[places] = kept.to(memory.device)
+                except Exception as error:
+                    errors.append(error)
+                    written.append(tensor)
+        for tensor in written:
+            increment_version(tensor)
+        if errors:
+            raise errors[0]
+
+
+def _alias(tensor: torch.Tensor) -> torch.Tensor:
+    """Another tensor object on the memory of ``tensor``, with a version counter and an
+    autograd history of its own. Host code that asks for ``requires_grad`` or
+    ``is_leaf`` gets the same answer. (Not for a nested tensor, which no kernel takes.
+    And the alias of a view is no view.)"""
+    own = tensor.data
+    if tensor.requires_grad and not tensor.is_nested:
+        with torch.inference_mode(False), torch.enable_grad():
+            leaf = own.new_empty(0).requires_grad_()
+            result = leaf if tensor.is_leaf else leaf * 1
+        result.data = own
+        own = result
+    if exact_tensor(tensor):
+        # A cache key reads the dims that torch.compile was told to keep static.
+        vars(own).update(vars(tensor))
+    return own
+
+
+def _places(tensor: torch.Tensor) -> tuple[torch.Tensor, Any]:
+    """A view of the memory of ``tensor`` and an index into it that takes the places of
+    the elements, and nothing between them. That is never more than the memory they
+    span: an expanded tensor and the windows of an unfold have many elements in one
+    place."""
+    dims = [
+        (stride, size)
+        for stride, size in zip(tensor.stride(), tensor.size(), strict=True)
+        if size > 1 and stride > 0
+    ]
+    step = math.gcd(*(stride for stride, _ in dims)) or 1
+    dims = [(stride // step, size) for stride, size in dims]
+    span = 1 + sum(stride * (size - 1) for stride, size in dims)
+    if math.prod(size for _, size in dims) <= span:
+        sizes, strides = [n for _, n in dims], [stride * step for stride, _ in dims]
+        return tensor.as_strided(sizes, strides), ...
+    taken = torch.zeros(span, dtype=torch.bool)
+    taken[0] = True
+    for stride, size in dims:
+        # The places so far, `size` times, each `stride` further on.
+        copies = 1
+        while copies < size:
+            more = min(copies, size - copies)
+            taken[more * stride :] |= taken[: -more * stride].clone()
+            copies += more
+    memory = tensor.as_strided([span], [step])
+    # (The windows of an unfold mostly leave no gap.)
+    return memory, ... if taken.all() else taken.nonzero()[:, 0].to(tensor.device)
 
 
 def _clone_mps_storage_group(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -737,12 +984,49 @@ def _plain_mps_tensor(tensor: torch.Tensor) -> bool:
     return all(name is None for name in getattr(tensor, "names", ()))
 
 
+def signal_pad_places(
+    args: Sequence[object], process_group_name: str | None
+) -> frozenset[tuple[object, ...]]:
+    """The places of ``args`` that hold a number which points to the signal pads of a
+    tensor among them (``signal_pad_ptrs_dev``), by their paths."""
+    if process_group_name is None:
+        return frozenset()
+    pads = {
+        get_signal_pad_ptrs_dev(tensor, process_group_name)
+        for _path, tensor in symmetric_tensors(args, process_group_name)
+    }
+    return frozenset(
+        path
+        for path, value in operands_with_paths(args)
+        if type(value) is int and value in pads
+    )
+
+
+def without_signal_pads(
+    args: Sequence[object], places: AbstractSet[tuple[object, ...]]
+) -> Sequence[object]:
+    """``args`` without the numbers at ``places`` (``signal_pad_places``). Each copy of
+    the arguments has signal pads of its own, also where a run puts another tensor in the
+    place of the one that they belong to."""
+    if not places:
+        return args
+    pads = {
+        value
+        for path, value in operands_with_paths(args)
+        if type(value) is int and path in places
+    }
+    return _map_leaves(
+        args, lambda leaf: type(leaf) is int and leaf in pads, lambda leaf: None
+    )
+
+
 def _clone_args(
     args: Sequence[object],
     process_group_name: str | None,
     idx_to_clone: Sequence[int] | None = None,
     *,
     preserve_storage: bool = False,
+    in_ordinary_memory: bool = False,
 ) -> Sequence[object]:
     """Clone selected tensor leaves while preserving their alias topology.
 
@@ -756,6 +1040,9 @@ def _clone_args(
     dataclass or function occupies one slot, which selects its stored fields
     or populated closure/default operands. Functions outside replaced storage
     and shared-cell paths retain their identity.
+    The copy of a tensor in symmetric memory is in such memory too, and a
+    collective. ``in_ordinary_memory``: every copy is an ordinary one, of which the
+    other ranks need not know.
     """
 
     clone_indices = None if idx_to_clone is None else set(idx_to_clone)
@@ -808,12 +1095,14 @@ def _clone_args(
     tensor_replacements: dict[int, torch.Tensor] = {}
     signal_pad_replacements: dict[int, int] = {}
     symmetric_tensor_ids: set[int] = set()
-
-    for i, arg in enumerate(args_flat):
-        if (
-            _should_clone(i)
-            and isinstance(arg, torch.Tensor)
-            and is_symm_mem_tensor(arg, process_group_name)
+    if not in_ordinary_memory and any(
+        _should_clone(i)
+        and isinstance(arg, torch.Tensor)
+        and is_symm_mem_tensor(arg, process_group_name)
+        for i, arg in enumerate(args_flat)
+    ):
+        for _path, arg in symmetric_tensors(
+            args, process_group_name, clone_indices, graph
         ):
             arg_id = id(arg)
             symmetric_tensor_ids.add(arg_id)

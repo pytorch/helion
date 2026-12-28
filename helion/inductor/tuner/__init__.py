@@ -88,12 +88,14 @@ from ...autotuner.base_cache import _UncachedAutotuneCache
 from ...autotuner.base_cache import should_skip_cache
 from ...autotuner.base_search import BaseAutotuner
 from ...autotuner.benchmark_prelude import BenchmarkPrelude
+from ...autotuner.benchmark_prelude import PreludeRefused
 from ...autotuner.benchmark_prelude import PreludeUnsupported
 from ...autotuner.benchmark_prelude import active_prelude
 from ...autotuner.benchmark_prelude import followed_in_sequence
 from ...autotuner.benchmark_prelude import is_followed_in_sequence
 from ...autotuner.benchmark_prelude import read_prelude_and_args
 from ...autotuner.benchmark_prelude import timed_behind
+from ...autotuner.benchmark_provider import _baseline_failure_is_oom
 from ...autotuner.benchmark_worker import _set_pdeathsig
 from ...autotuner.precompile_future import _unload_compiled_fn
 from ...runtime.settings import default_autotuner_fn
@@ -234,19 +236,20 @@ def _cache_key(autotuner: AutotuneCacheBase) -> str | None:
 class _Search:
     """A search for the tuner process: of kernel ``name`` of the module that
     PyCodeCache loaded under ``key`` from ``path``, on the arguments and
-    behind the prelude in file ``job``, on CUDA device ``device``, the GPU at
-    PCI location ``pci``, in the parent's environment ``environ``, with the
-    data fields ``settings`` of the parent's kernel's Settings, and marked
-    ``followed`` where a kernel of its sequence runs right behind it
-    (``followed_in_sequence``). In the parent the bound kernel's config
-    space has the persistent caches' fingerprint ``config_space``, and its
-    autotuner the key ``cache_key`` in the autotune cache (None for a search
-    that keeps no entry)."""
+    behind the prelude of ``behind`` kernel calls in file ``job``, on CUDA
+    device ``device``, the GPU at PCI location ``pci``, in the parent's
+    environment ``environ``, with the data fields ``settings`` of the parent's
+    kernel's Settings, and marked ``followed`` where a kernel of its sequence
+    runs right behind it (``followed_in_sequence``). In the parent the bound
+    kernel's config space has the persistent caches' fingerprint
+    ``config_space``, and its autotuner the key ``cache_key`` in the autotune
+    cache (None for a search that keeps no entry)."""
 
     key: str
     path: str
     name: str
     job: str
+    behind: int
     device: int
     pci: str
     environ: dict[str, str]
@@ -397,6 +400,7 @@ class _TunerProcess:
                 path=fn.__code__.co_filename,
                 name=bound_kernel.kernel.name,
                 job=job,
+                behind=len(prelude.steps),
                 device=index,
                 pci=_pci_location(index),
                 # As this process has it now: a search here reads it (the
@@ -428,7 +432,7 @@ class _TunerProcess:
                 search.name,
                 search.device,
                 search.pci,
-                len(prelude.steps),
+                search.behind,
             )
             with self.lock:
                 reply = self._request(request, search.name)
@@ -566,7 +570,19 @@ def _reply(search: _Search) -> _Found | _Declined | _Failed:
     os.environ.clear()
     os.environ.update(search.environ)
     try:
-        return _search(search)
+        try:
+            return _search(search)
+        except PreludeRefused:
+            raise
+        except Exception as error:
+            if search.behind and _baseline_failure_is_oom(error):
+                # This process holds copies of both calls' arguments. Alone, the
+                # kernel needs its own only.
+                raise PreludeRefused(
+                    "the search ran out of GPU memory with copies of the arguments "
+                    "of this kernel and of the call before it"
+                ) from error
+            raise
     except Exception as error:
         return _Failed.capture(error)
     finally:

@@ -520,7 +520,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_baseline_atol
 
-   Absolute tolerance for baseline output comparison during autotune accuracy checks. For floating-point tensors the default is ``1e-2 * max(1, rms(baseline))`` per tensor, including when only the relative tolerance is set. Both tolerances default to zero under ``autotune_fp8_accuracy="bitwise"`` only when every tensor dtype collected from the outputs and post-call arguments is fp8 and neither tolerance is set. An explicit absolute tolerance disables this scaling.
+   Absolute tolerance for baseline output comparison during autotune accuracy checks. For floating-point tensors the default is ``1e-2 * max(1, rms(baseline))`` per tensor, including when only the relative tolerance is set. Both tolerances default to zero under ``autotune_fp8_accuracy="bitwise"`` only when every tensor of the outputs and of the arguments that the baseline wrote is fp8 and neither tolerance is set. (A tensor given to an opaque op such as ``hl.inline_triton`` counts as written.) An explicit absolute tolerance disables this scaling.
 
 .. autoattribute:: Settings.autotune_baseline_rtol
 
@@ -532,7 +532,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_fp8_accuracy
 
-   How autotune accuracy checks compare fp8 output tensors against the baseline. ``"ulp"`` (default) compares dequantized values: each finite element must lie within one fp8 ulp plus the tolerances (a ``float8_e8m0fnu`` element within one exponent step, without the tolerances), NaN and infinite elements must match exactly, and the one-ulp differences must not be systematically one-directional. ``"bitwise"`` requires identical bytes whenever every output is fp8 and no explicit tolerance is set. Explicit zero tolerances (``autotune_baseline_atol=0`` with ``autotune_baseline_rtol=0``) select ``"bitwise"`` whatever this setting says. Ignored when ``autotune_baseline_accuracy_check_fn`` is set: that check replaces the default one (an :class:`helion.autotuner.AccuracyCheck` compares fp8 outputs by its own ``fp8_accuracy``). Controlled by ``HELION_AUTOTUNE_FP8_ACCURACY``.
+   How autotune accuracy checks compare fp8 output tensors against the baseline. ``"ulp"`` (default) compares dequantized values: each finite element must lie within one fp8 ulp plus the tolerances (a ``float8_e8m0fnu`` element within one exponent step, without the tolerances), NaN and infinite elements must match exactly, and the one-ulp differences must not be systematically one-directional. ``"bitwise"`` requires identical bytes whenever every output, and every argument that the baseline wrote, is fp8 and no explicit tolerance is set. (A tensor given to an opaque op such as ``hl.inline_triton`` counts as written.) Explicit zero tolerances (``autotune_baseline_atol=0`` with ``autotune_baseline_rtol=0``) select ``"bitwise"`` whatever this setting says. Ignored when ``autotune_baseline_accuracy_check_fn`` is set: that check replaces the default one (an :class:`helion.autotuner.AccuracyCheck` compares fp8 outputs by its own ``fp8_accuracy``). Controlled by ``HELION_AUTOTUNE_FP8_ACCURACY``.
 
 .. autoattribute:: Settings.autotune_search_acf
 

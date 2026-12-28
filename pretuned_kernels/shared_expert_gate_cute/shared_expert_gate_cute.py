@@ -37,7 +37,9 @@ def shared_expert_gate_grad_cute(
     ``lanes`` is the number of threads among which PyTorch splits a row's sum.
     Each reads groups of eight values and adds them up in eight sums. With the
     saved configs those sums are added in PyTorch's order too, so the gradients are
-    PyTorch's bit for bit. Another config may add them in another order.
+    PyTorch's bit for bit. (A PyTorch from before pytorch/pytorch#207780 rounds the
+    gate's gradient after each operation, and here it is rounded once.) Another config
+    may add them in another order.
     """
     assert outputs.ndim == 2 and gate.shape == (outputs.size(0), 1)
     assert grad.shape == outputs.shape and outputs.size(1) % (8 * lanes) == 0

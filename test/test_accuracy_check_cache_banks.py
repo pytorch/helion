@@ -26,6 +26,7 @@ def _search(
         autotune_benchmark_input_banks=banks,
         autotune_accuracy_check=enabled,
         autotune_baseline_accuracy_check_fn=check,
+        autotune_fp8_accuracy="ulp",
     )
     search._benchmark_provider_cls = LocalBenchmarkProvider
     search.final_selection = search._final_selection_from_settings(search.settings)
@@ -76,6 +77,8 @@ def test_accuracy_policy_composes_with_bank_and_finalist_keys(
 
 @pytest.mark.parametrize("explicit_aot", [False, True])
 def test_default_key_excludes_explicit_tolerances_and_custom_baselines(explicit_aot):
+    """And identical bytes for fp8 outputs, which the default does not ask for. Zero
+    tolerances ask for them too, and a check of one's own does not read the setting."""
     search = _search(None, banks=1)
     settings = search.settings
 
@@ -99,10 +102,15 @@ def test_default_key_excludes_explicit_tolerances_and_custom_baselines(explicit_
                 default,
                 key(autotune_baseline_atol=0.01),
                 key(autotune_baseline_rtol=0.01),
+                key(autotune_fp8_accuracy="bitwise"),
             }
         )
-        == 3
+        == 4
     )
+    zero = {"autotune_baseline_atol": 0.0, "autotune_baseline_rtol": 0.0}
+    check = {"autotune_baseline_accuracy_check_fn": AccuracyCheck(atol=0.01, rtol=0.0)}
+    for other in ({"autotune_accuracy_check": False}, zero, check):
+        assert key(**other) == key(autotune_fp8_accuracy="bitwise", **other)
 
 
 def test_an_artifact_of_an_unnamed_flash_policy_excludes_custom_checks(monkeypatch):

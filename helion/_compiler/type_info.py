@@ -1398,6 +1398,7 @@ class TensorType(TypeInfo):
     ) -> TypeInfo:
         if origin.is_host():
             warning(exc.TensorOperationInWrapper)
+            CompileEnvironment.current().host_subscript_stores.add(self.fake_value)
         else:
             lhs_shape = self._device_indexing_size(key)
             lhs_rank = len(lhs_shape)

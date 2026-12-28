@@ -162,6 +162,15 @@ def _accuracy_partition(settings: Settings) -> str:
         settings.autotune_baseline_accuracy_check_fn
         is not keyable_accuracy_check(settings),
     )
+    if (
+        settings.autotune_fp8_accuracy == "bitwise"
+        and settings.autotune_baseline_accuracy_check_fn is None
+        and (settings.autotune_baseline_atol, settings.autotune_baseline_rtol) != (0, 0)
+    ):
+        # (Without a key of their own, these searches would take winners that passed
+        # within an ulp, or by the tolerances of an fp32 argument. Zero tolerances ask
+        # for identical bytes too, and an own check reads neither.)
+        parts = (*parts, "bitwise")
     if not settings.autotune_accuracy_check or parts == (None, None, False, False):
         return ""
     return f"helion.tolerances.v1:{parts!r}"

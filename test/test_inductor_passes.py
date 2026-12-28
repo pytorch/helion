@@ -389,6 +389,27 @@ class TestTunerProcess(TestCase):
         self.assertIs(type(restored), RuntimeError)
         self.assertRegex(str(restored), r"Unpicklable: lost$")
 
+    def test_out_of_memory(self):
+        # Behind another call, copies of that call's arguments may be what does
+        # not fit, as they load or as the baseline runs beside them: a refused
+        # prelude, on which kernel_sequence tunes the kernel alone. Alone, the
+        # error is the search's own.
+        loading = torch.OutOfMemoryError("CUDA out of memory.")
+        baseline = helion.exc.InvalidConfig("the reference config failed")
+        baseline.__cause__ = loading
+        for error in (loading, baseline):
+            for behind in (1, 0):
+                search = SimpleNamespace(behind=behind, environ=dict(os.environ))
+                with patch.object(tuner, "_search", side_effect=error):
+                    restored = tuner._reply(search).restore()
+                self.assertIs(type(restored), PreludeRefused if behind else type(error))
+                self.assertIn("CUDA out of memory.", str(restored.__cause__))
+        # Any other failure behind a call is the kernel's own.
+        search = SimpleNamespace(behind=1, environ=dict(os.environ))
+        with patch.object(tuner, "_search", side_effect=helion.exc.InvalidConfig("x")):
+            restored = tuner._reply(search).restore()
+        self.assertIs(type(restored), helion.exc.InvalidConfig)
+
 
 class TestPostGradPass(TestCase):
     def test_chain(self):
