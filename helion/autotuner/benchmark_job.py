@@ -705,6 +705,7 @@ class AccuracyCheckJob:
     rtol: float
     scale_atol: bool = False
     fp8_accuracy: str = "bitwise"
+    ranks: dict[int, int] = dataclasses.field(default_factory=dict)
     mutated_arg_indices: tuple[int, ...] = ()
     baseline_post_args_path: str | None = None
     check_input_accuracy: bool = True
@@ -775,6 +776,7 @@ class AccuracyCheckJob:
             scale_atol_by_expected_rms=self.scale_atol,
             fp8_accuracy=self.fp8_accuracy,
             roundoff=roundoff,
+            ranks=self.ranks,
         )
 
     def _check_post_args(

@@ -142,14 +142,14 @@ MIN_SEEDS_WITHOUT_RANDOM_DRAWS = 16
 
 
 def launch_release_measured(config_spec: ConfigSpec) -> bool:
-    """Whether the search running now can rank ``cute_pdl_release="launch"``:
-    the kernel's searches sample it, which the bind decides from its
+    """Whether this search can rank dependent launches on threaded reductions
+    and ``cute_pdl_release="launch"``. The bind opts into these trials with its
     cycle-regime setting (``ConfigSpec.timed_in_sequence_cycles``,
     ``search_surface.launch_release_observed``), and this one times its
     candidates behind an active benchmark prelude, in back-to-back cycles
     of the prelude's work and the candidate.  Read for each candidate a
     search makes or admits (``CuteConfigGenerationExtension.
-    repair_flat_config``, ``search_surface._hold_proposed_launch_release``),
+    repair_flat_config``, ``search_surface._hold_proposed_dependent_launch``),
     never into the search space, whose fingerprints the bind records."""
     return config_spec.timed_in_sequence_cycles and active_prelude() is not None
 
@@ -1829,22 +1829,34 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         the config can hold its lanes, as normalization does
         (``sequence_tile_holds_warp_lanes``): a shrink halves the block
         sizes of a canonical row."""
-        sequence = self.generation._key_to_flat_indices.get("cute_reduction_sequence")
-        if sequence is None or flat_config[sequence[0][0]] not in THREADED_SEQUENCES:
+        layout = self.generation._key_to_flat_indices
+        sequence = layout.get("cute_reduction_sequence")
+        if sequence is None:
+            return
+        overrides = self.generation._override_values
+        # Overrides are applied after this repair. A scalar draw can
+        # still run a threaded reduction, or vice versa.
+        mode = overrides.get("cute_reduction_sequence", flat_config[sequence[0][0]])
+        if mode not in THREADED_SEQUENCES:
             return
         block_index_by_id = self._threads.block_index_by_id
+        spec = self.generation.config_spec
+        sizes = overrides.get("block_sizes")
         if not sequence_tile_holds_warp_lanes(
-            flat_config[block_index_by_id[block_id]]
+            spec.block_sizes.config_get(sizes, block_id)
+            if isinstance(sizes, list)
+            else flat_config[block_index_by_id[block_id]]
             if block_id in block_index_by_id
             else None
-            for block_id in self.generation.config_spec.cute_sequence_reduction_blocks
+            for block_id in spec.cute_sequence_reduction_blocks
         ):
             flat_config[sequence[0][0]] = "scalar"
             return
-        # Search aliasing rule: keep cute_pdl off for threaded resident/reload
-        # reduction sequences (stalls back-to-back norm+GEMM chains by 2.5-3.2
-        # us on GB200) while leaving explicit user configs valid in normalize().
-        layout = self.generation._key_to_flat_indices
+        # In a repeated GEMM -> reduction pair, a dependent launch may
+        # overlap setup with the GEMM or pack the reduction onto its few
+        # idle SMs. Timing the pair in cycles measures both effects.
+        if "cute_pdl" in overrides or launch_release_measured(spec):
+            return
         pdl = layout.get("cute_pdl")
         if pdl is not None and flat_config[pdl[0][0]] is True:
             flat_config[pdl[0][0]] = False
@@ -1927,7 +1939,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         lead of the tail release where it renders nothing
         (``_repair_release_lead``), for a deeper raw V ring on a
         persistent partition (``_repair_value_ring``), and for ``cute_pdl``
-        on threaded resident/reload reduction sequences
+        on threaded sequences outside a measured cycle
         (``_repair_reduction_sequence``)."""
         self._keep_capture_policy(flat_config)
         self._keep_launch_release_behind_a_prelude(flat_config)

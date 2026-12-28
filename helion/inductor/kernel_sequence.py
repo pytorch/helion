@@ -8,7 +8,8 @@ kernel picks a config for a state it never runs in. So the generated code wraps
 every kernel (``in_sequence``): the first call of each one, during the graph's
 first run, is timed behind the call before it (``benchmark_prelude``'s
 ``timed_behind``, the regime of better-benchmark's ports), and later calls go
-to the kernel itself. In the output code::
+to the kernel itself. For two consecutive consumers of a tuple, replay
+the producer as well when tuning the second consumer. In the output code::
 
     helion_fused_sum_view_1 = PyCodeCache.load(
         helion_fused_sum_view_1_source, "7c1f0d2a9b3e5f64"
@@ -20,16 +21,25 @@ to the kernel itself. In the output code::
         after="helion_fused_add_0",
     )
 
-``after`` is the kernel whose first call is the call before, named where the
-code is written (``codegen.sequence``), and the module is loaded under a key
-of its predecessors (``module_key``): None, and the kernel is tuned alone,
-when another launch comes between the two (an extern kernel) or the call
-before is a later call of its kernel, which runs bare. The first call is
+``after`` names the preceding kernel where the code is written
+(``codegen.sequence``). The module key accounts for its predecessors
+(``module_key``). For consecutive calls of one kernel, ``after_repeats``
+counts the extra calls to observe before restoring the bare kernel.
+Only the last call supplies the prelude. Another launch between the
+calls, such as an extern kernel, breaks the sequence. The first call is
 timed behind the call the module recorded last only when that call is
 ``after``'s: a kernel in a branch the run skips leaves another kernel's
 call there. When a deferred input alignment check between the calls copies
 the input, the runtime discards the recorded call and tunes the next
 kernel alone.
+
+A kernel without a prelude is tuned alone: the first of a graph, or one
+behind an extern kernel. Every timed call of its search starts on an idle
+device, where a dependent launch (``cute_pdl``) has nothing to overlap. The
+graph runs the kernel behind other work, the first one behind the last one
+of the call before. So the search keeps its tile, and
+``retime_sequence`` then compares the launches of that tile in a loop with
+the kernel behind it, or by itself where the graph has none there.
 
 The prelude is the one call before, not every earlier call: a kernel's search
 replays its prelude before each timed call, so a longer one would make the
@@ -61,6 +71,9 @@ import logging
 import os
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import NamedTuple
+
+import torch
 
 from ..autotuner.benchmark_prelude import KernelSequence
 from ..autotuner.benchmark_prelude import PreludeRefused
@@ -74,9 +87,13 @@ from ..autotuner.benchmarking import _BENCHMARK_CUDAGRAPH_ENV
 from ..runtime.ref_mode import is_ref_mode_enabled
 from ..runtime.settings import _env_get_bool
 from ..runtime.settings import runs_default_search
+from .sequence_timing import _can_select
+from .sequence_timing import _local_kernel
+from .sequence_timing import retime_sequence
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from ..runtime.kernel import BoundKernel
     from ..runtime.kernel import Kernel
@@ -120,9 +137,38 @@ def times_short_kernels(bound: BoundKernel[Any]) -> bool:
     return spec.backend.autotune_short_kernel_below_us(spec) is not None
 
 
+class _Call(NamedTuple):
+    bound: BoundKernel[Any]
+    args: tuple[object, ...]
+    output: object
+    searched: Callable[..., object] | None
+    # This call chose the config, from readings that start on an idle device.
+    alone: bool = False
+    # Where the module defines the kernel, in the order of the calls.
+    index: int = 0
+    # The first call of this graph chose the config, not that of another one.
+    tuned: bool = False
+
+    def record(self, sequence: KernelSequence) -> None:
+        assert self.searched is not None
+        sequence.record(self.searched, self.args, self.output)
+
+    def feeds(self, args: Sequence[object]) -> bool:
+        return isinstance(self.output, tuple) and any(
+            # A batched fold takes rows.flatten(0, 1). Match the storage
+            # and dtype that KernelSequence uses to replay this view.
+            isinstance(arg, torch.Tensor)
+            and arg.dtype == item.dtype
+            and arg.untyped_storage() is item.untyped_storage()
+            for item in self.output
+            if isinstance(item, torch.Tensor)
+            for arg in args
+        )
+
+
 class GraphKernels:
-    """The kernel calls of one generated module's first run: the first call
-    that ran last, which the next kernel's first call is timed behind.  A
+    """The initial run of one generated module. Keep the last call, including
+    a repeat, for the next kernel's search and launch comparison. A
     first run that fails between the two (an allocation out of memory)
     leaves the call kept, with its tensors, until the next first call, in a
     later run, which is then timed behind it."""
@@ -131,12 +177,12 @@ class GraphKernels:
         self.alignment_check: Callable[[object], object] | None = None
         self.registered = 0
         self.launched = 0
-        # the kernels some kernel's first call is timed behind (``after``)
-        self.wanted: set[str] = set()
-        # (kernel name, compiled function, arguments, output) of the last call
-        self.last: (
-            tuple[str, Callable[..., object], tuple[object, ...], object] | None
-        ) = None
+        # Predecessors named by ``after`` and their remaining repeats.
+        self.wanted: dict[str, int] = {}
+        # Keep at most two previous calls for the next launch comparison, or
+        # three where they are the first ones of the graph.
+        # Sibling consumers of a tuple also replay their common producer.
+        self.last: tuple[str, _Call, _Call | None, _Call | None] | None = None
 
     def launch(
         self,
@@ -148,14 +194,24 @@ class GraphKernels:
         *,
         followed: bool = False,
     ) -> object:
-        """The first call of ``kernel``, defined ``index``-th in the module as
-        ``name``, timed behind the first call of kernel ``after`` where that
-        is the call before and the search can take it."""
+        """Observe the initial calls of ``kernel``, defined ``index``-th in
+        the module as ``name``. Time its first call behind ``after`` where
+        that is the call before and the search can take it."""
         # Whatever this call does, the call before it is no one's prelude
         # after it: taken now, it is let go also when binding the kernel or
         # building the prelude fails, which leaves the bare kernel in the
         # module's globals, and nothing would replace it.
         last, self.last = self.last, None
+        repeating = last is not None and last[0] == name and self.wanted[name] > 0
+        previous = (
+            last if last is not None and (last[0] == after or repeating) else None
+        )
+        if repeating:
+            # The first call selected the config. Replace its arguments,
+            # output and compiled specialization with this call's.
+            self.wanted[name] -= 1
+            last = None
+        producer = first = None
         call_args = kernel.normalize_args(*args)
         prelude = None
         bound = kernel.bind(call_args)
@@ -185,16 +241,22 @@ class GraphKernels:
             and times_short_kernels(bound)
         ):
             sequence = KernelSequence()
-            sequence.record(*last[1:])
-            # Kernels recorded by note_call() (which can be a prelude) return
-            # None: the kernel partials_sum_source() renders
-            # (helion_partials_sum_N) returns its output, but its wrapper call
-            # is never recorded by note_call() or held as self.last. So no
-            # prelude call has an output a later argument could stand for;
-            # should one, a call it cannot replay leaves this kernel tuned alone.
+            # rows, cols = mm(a, b); fold_rows(rows); fold_cols(cols)
+            # Measuring just fold_rows -> fold_cols misses the overlap of
+            # both PDL launches with mm. Replay the producer for siblings
+            # that take its outputs directly, keeping other preludes short.
+            if (
+                last[2] is not None
+                and last[2].feeds(last[1].args)
+                and last[2].feeds(call_args)
+            ):
+                last[2].record(sequence)
+            last[1].record(sequence)
+            if last[1].feeds(call_args):
+                producer = last[1]
             with contextlib.suppress(PreludeUnsupported):
                 prelude = sequence.prelude(call_args)
-        # The prelude holds what it needs of the call before.
+        # The prelude and producer now hold any calls still needed.
         del last
         # A kernel that a later kernel's first call is timed behind, or that
         # has consecutive calls of itself with no intervening launch
@@ -214,6 +276,9 @@ class GraphKernels:
         wanted = name in self.wanted
         has_successor = wanted or followed
         followed_ctx = followed_in_sequence(has_successor)
+        # PyCodeCache gives A(x); B(y) and A(x); C(y) one Kernel for A. The
+        # graph that tunes it chooses its launch for both.
+        tunes = _can_select(kernel) and bound._config is None and _times_in_cycles()
         try:
             with timed_behind(prelude), followed_ctx:
                 output = kernel(*args)
@@ -232,24 +297,106 @@ class GraphKernels:
                 type(error).__name__,
                 error,
             )
-            with followed_in_sequence(has_successor), alone_in_place_of(prelude):
+            refused, producer, prelude = prelude, None, None
+            with followed_in_sequence(has_successor), alone_in_place_of(refused):
                 output = kernel(*args)
-        self.launched += 1
+        # In A -> B -> C -> D, the launch selected for C with A,B may
+        # vary between runs. D's search must replay (and key on) C's
+        # individual search winner. Freeze that function before re-timing.
+        searched = None
+        if wanted:
+            if repeating and previous is not None and previous[1].bound is bound:
+                searched = previous[1].searched
+            else:
+                searched = bound.compile_config(allow_print=False)
+        alone = tunes and prelude is None
+        if repeating:
+            assert previous is not None
+            alone, tunes = previous[1].alone, previous[1].tuned
+        current = _Call(bound, tuple(call_args), output, searched, alone, index, tunes)
+        if alone and not wanted:
+            calls = [(bound, current.args, output)]
+            retime_sequence(calls, bound, partial=self.registered > 1)
+        if previous is not None:
+            # Compare a launch with both neighbours once we know their
+            # winning tiles. For mm(x); mm(y); gate(x,y) keep both dots.
+            _, before, left, start = previous
+            if (
+                (repeating or prelude is not None)
+                and bound.config_spec is not None
+                and _can_select(kernel)
+                and _can_select(before.bound.kernel)
+                and _times_in_cycles()
+            ):
+                producer = before
+                if left is not None and left.index == 0:
+                    first = left
+                # In rows(x); fold(x); fold(y); gate(x, y), the window of
+                # gate holds the two folds. This one is the last with rows.
+                if repeating:
+                    retime = left is not None and left.bound is not bound
+                else:
+                    retime = left is not None or not wanted
+                if retime:
+                    window = [before, current]
+                    if left is not None:
+                        window.insert(0, left)
+                        # A graph of act(x); mm(x, w); rows(y); fold(rows)
+                        # runs in this loop as it does in the program.
+                        if start is not None:
+                            window.insert(0, start)
+                    head = window[0]
+                    partial = len({c.index for c in window}) < self.registered
+                    # The window before chose the launch of its first kernel,
+                    # behind the one that this window leaves out. Of two folds
+                    # the second is behind the first here as well.
+                    known = head.index > 0 and not head.alone
+                    if any(c.bound is head.bound for c in window[1:]):
+                        known = False
+                    # Below full effort another graph can have tuned a kernel,
+                    # and chosen its launch.
+                    tuned = [c.bound for c in window if c.tuned]
+                    keep = [c.bound for c in window if c.bound not in tuned]
+                    if known:
+                        keep.append(head.bound)
+                    retime_sequence(
+                        [(c.bound, c.args, c.output) for c in window],
+                        partial=partial,
+                        keep=keep,
+                    )
+            elif before.alone and not repeating:
+                calls = [(c.bound, c.args, c.output) for c in (before, current)]
+                retime_sequence(calls, before.bound, partial=self.registered > 2)
+            elif (
+                not repeating
+                and left is not None
+                and start is None
+                and (left.alone or left.index == 0)
+                and (left.tuned or before.tuned)
+            ):
+                # In act(x); mm(x, w); topk(y), the window of act and mm waited
+                # for topk, whose search cannot be timed behind mm.
+                window = [left, before]
+                retime_sequence(
+                    [(c.bound, c.args, c.output) for c in window],
+                    partial=True,
+                    keep=[c.bound for c in window if not c.tuned],
+                )
+        if not repeating:
+            self.launched += 1
         # This call is kept for a prelude only while a kernel may still be
         # timed behind it: not when no kernel names it, every kernel has run,
         # or the last one the module defines has. (A kernel that skipped the
         # first run, one in a branch not taken, is tuned alone when it first
         # runs, not behind a call of an earlier run.)
         if wanted and self.launched < self.registered and index < self.registered - 1:
-            compiled = bound.compile_config(allow_print=False)
-            self.last = (name, compiled, tuple(call_args), output)
+            self.last = (name, current, producer, first)
         return output
 
 
 class SequencedKernel:
-    """A kernel until its first call, which ``GraphKernels`` times behind the
-    call before it; the call then puts the kernel itself in the module's
-    globals, so the generated code calls it directly from then on."""
+    """Observe a kernel until its last consecutive call needed for a
+    prelude. The generated code then calls the kernel directly."""
 
     def __init__(
         self,
@@ -260,6 +407,7 @@ class SequencedKernel:
         after: str | None,
         *,
         followed: bool = False,
+        after_repeats: int = 0,
     ) -> None:
         self.kernel = kernel
         self.graph = graph
@@ -271,11 +419,22 @@ class SequencedKernel:
         self.index = graph.registered
         graph.registered += 1
         if after is not None:
-            graph.wanted.add(after)
+            graph.wanted[after] = after_repeats
 
     def __call__(self, *args: object) -> object:
         self.module_globals[self.name] = self.kernel
         graph = self.graph
+        if (
+            graph.last is not None
+            and graph.last[0] != self.name
+            and graph.wanted[graph.last[0]]
+        ):
+            # A different first call interrupted the expected repeats.
+            # Retire their wrapper and discard the incomplete run.
+            pending = self.module_globals.get(graph.last[0])
+            if isinstance(pending, SequencedKernel):
+                self.module_globals[pending.name] = pending.kernel
+            graph.last = None
         if graph.alignment_check is not None:
             self.module_globals["copy_if_misaligned"] = graph.alignment_check
             graph.alignment_check = None
@@ -287,6 +446,8 @@ class SequencedKernel:
             self.after,
             followed=self.followed,
         )
+        if graph.last is not None and graph.wanted[self.name]:
+            self.module_globals[self.name] = self
         # Inductor can defer an alignment check to the first user of a
         # graph input, between this call and the next. Observe that guard
         # while the prelude is live. The next kernel's first call
@@ -299,6 +460,7 @@ class SequencedKernel:
                 aligned = check(value)
                 if aligned is not value:
                     graph.last = None
+                    self.module_globals[self.name] = self.kernel
                 return aligned
 
             self.module_globals["copy_if_misaligned"] = align
@@ -312,19 +474,33 @@ def in_sequence(
     after: str | None = None,
     *,
     followed: bool = False,
+    after_repeats: int = 0,
 ) -> SequencedKernel:
     """``kernel``, defined as ``name`` in the generated module whose globals
     are ``module_globals``, wrapped for its first call, which is timed behind
-    the first call of kernel ``after`` or, None, alone (module docstring).
+    the last of ``1 + after_repeats`` calls of ``after`` or, None, alone.
     ``followed=True`` marks a kernel with consecutive repeat calls so its
     first call runs inside ``followed_in_sequence(True)`` even when no
     distinct kernel names it as ``after``."""
     if after is not None and _times_in_cycles():
+        # PyCodeCache can return the very same Kernel in two wrappers.
+        # Fork both ends when the first edge appears. An isolated
+        # kernel never gets a copy.
+        first = module_globals.get(after)
+        if isinstance(first, SequencedKernel) and first.after is None:
+            first.kernel = _local_kernel(first.kernel)
+        kernel = _local_kernel(kernel)
         # (before any binding: the setting enters the search's key, which the
         # tuner process recomputes from the settings this one sends it)
         kernel.settings.autotune_prelude_regime = "cycle"
     graph = module_globals.setdefault("_helion_graph_kernels", GraphKernels())
     assert isinstance(graph, GraphKernels)
     return SequencedKernel(
-        kernel, graph, module_globals, name, after, followed=followed
+        kernel,
+        graph,
+        module_globals,
+        name,
+        after,
+        followed=followed,
+        after_repeats=after_repeats,
     )

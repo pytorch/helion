@@ -417,7 +417,9 @@ def _graph_warmup_device_index(device: torch.device | str | int | None) -> int:
     return torch.cuda.current_device() if index is None else index
 
 
-def steady_graph_dispatch(device: torch.device | str | int | None = None) -> str:
+def steady_graph_dispatch(
+    device: torch.device | str | int | None = None, *, again: bool = False
+) -> str:
     """Drive this process into its steady CUDA graph dispatch state, once.
 
     A fresh process replays CUDA graphs with a shorter gap between kernel
@@ -454,6 +456,11 @@ def steady_graph_dispatch(device: torch.device | str | int | None = None) -> str
     graph the benchmarking helpers capture (``do_bench``,
     ``interleaved_bench``, ``do_bench_cuda_graph``) is preceded by this
     call, as is the catalogue harness's first timed graph.
+
+    ``again`` launches even so. Launches that the host queues behind graph
+    replays can end the steady state: on GB300 a graph of two short kernels
+    replayed at 4.8 us a round before them and at 7.1 after them, and at 4.8
+    behind four or more new launches on side streams.
     """
     if not _graph_warmup_enabled():
         return _GRAPH_WARMUP_OPTED_OUT
@@ -465,13 +472,15 @@ def steady_graph_dispatch(device: torch.device | str | int | None = None) -> str
     try:
         index = _graph_warmup_device_index(device)
         note = _graph_warmup_notes.get(index)
-        if note is not None:
+        if note is not None and not again:
             return note
         x = torch.ones(1024, device=torch.device("cuda", index))
         kept = [_graph_warmup_launch(x) for _ in range(_GRAPH_WARMUP_LAUNCHES)]
     except Exception as error:
         _log.debug("CUDA graph dispatch warm-up failed; skipping", exc_info=True)
         return f"failed: {type(error).__name__}: {error}"
+    if again:
+        _graph_warmup_kept.clear()
     _graph_warmup_kept.extend(kept)
     _graph_warmup_notes[index] = _GRAPH_WARMUP_NOTE
     return _GRAPH_WARMUP_NOTE

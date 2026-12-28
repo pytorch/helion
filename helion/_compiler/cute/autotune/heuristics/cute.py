@@ -16611,8 +16611,8 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
         # Streamed-once pointwise inputs benefit from L2::evict_last on the
         # hoisted vec loads (triton's pointwise winners routinely carry
         # evict_last; measured +1.7% on fp32 mul under do_bench's flush).
-        # Seed-only: this heuristic never promotes to the autotune-off
-        # default, and a plain-policy alternate is planted alongside.
+        # A plain-policy alternate is planted alongside. An untuned kernel can
+        # run this seed as well (``promote_pointwise_seed``).
         # Sized from the live spec, not memory_op_facts: loads carrying an
         # explicit ``hl.load(..., eviction_policy=...)`` get no config slot,
         # so the fact count can exceed the list the search space expects.

@@ -140,6 +140,160 @@ class _Spec:
         return helion.Config(**dict(config.config, block_sizes=sizes))
 
 
+@helion.kernel
+def _top_columns(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 2], dtype=torch.int64, device=x.device)
+    for i in hl.tile(x.size(0)):
+        _, out[i, :] = torch.topk(x[i, :], 2, dim=-1)
+    return out
+
+
+@helion.kernel
+def _top_columns_of_a_softmax(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 2], dtype=torch.int64, device=x.device)
+    for i in hl.tile(x.size(0)):
+        e = torch.exp(x[i, :])
+        _, out[i, :] = torch.topk(e / e.sum(-1, keepdim=True), 2, dim=-1)
+    return out
+
+
+@helion.kernel
+def _top_columns_of_a_matmul(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0), 2], dtype=torch.int64, device=x.device)
+    for i in hl.tile(x.size(0)):
+        _, out[i, :] = torch.topk(hl.dot(x[i, :], w[:, :]), 2, dim=-1)
+    return out
+
+
+@helion.kernel
+def _softmax_backward(g: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(g)
+    for i in hl.tile(g.size(0)):
+        s = torch.sum(g[i, :] * p[i, :], -1)
+        out[i, :] = p[i, :] * (g[i, :] - s[:, None])
+    return out
+
+
+@helion.kernel
+def _relu_backward(g: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(g)
+    for i, j in hl.tile(g.shape):
+        kept = torch.relu(x[i, j].to(torch.float64)) * 0.5
+        out[i, j] = torch.where(kept <= 0.0, 0.0, g[i, j])
+    return out
+
+
+@helion.kernel
+def _reaches_one(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.shape):
+        out[i, j] = (x[i, j] >= 1).to(x.dtype)
+    return out
+
+
+@helion.kernel
+def _sign_of_a_difference(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.shape):
+        out[i, j] = (x[i, j] - y[i, j] > 0).to(x.dtype)
+    return out
+
+
+@helion.kernel
+def _whole_part(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.shape):
+        out[i, j] = torch.floor(x[i, j])
+    return out
+
+
+@helion.kernel
+def _halves(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.shape):
+        out[i, j] = x[i, j] // 0.5
+    return out
+
+
+@helion.kernel
+def _positive_in_fp16(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for i, j in hl.tile(x.shape):
+        out[i, j] = (x[i, j].to(torch.float16) > 0).to(x.dtype)
+    return out
+
+
+@helion.kernel
+def _top_columns_and_counts(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty([x.size(0), 2], dtype=torch.int64, device=x.device)
+    counts = torch.empty_like(out)
+    for i in hl.tile(x.size(0)):
+        _, out[i, :] = torch.topk(hl.dot(x[i, :], w[:, :]), 2, dim=-1)
+        counts[i, :] = (x[i, :] > 0).sum(-1)[:, None].expand(i, 2)
+    return out, counts
+
+
+@helion.kernel
+def _top_columns_of_two_products(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty([x.size(0), 2], dtype=torch.int64, device=x.device)
+    half = torch.empty_like(out)
+    for i in hl.tile(x.size(0)):
+        s = hl.dot(x[i, :], w[:, :])
+        _, out[i, :] = torch.topk(s, 2, dim=-1)
+        _, half[i, :] = torch.topk(s.view(i, 2, 32).amax(1), 2, dim=-1)
+    return out, half
+
+
+@helion.kernel
+def _top_columns_and_a_flat_count(
+    x: torch.Tensor, w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty([x.size(0), 2], dtype=torch.int64, device=x.device)
+    count = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    for i in hl.tile(x.size(0)):
+        _, out[i, :] = torch.topk(hl.dot(x[i, :], w[:, :]), 2, dim=-1)
+        count[i] = (x[i, :] > 0).sum(-1)
+    return out, count.view(-1, 2)
+
+
+@pytest.mark.parametrize(
+    "kernel, args, ranks, decides",
+    [
+        # The scores of ``_top_columns`` are its input: every config reads the
+        # same ones, and another column is a wrong one.
+        (_top_columns, 1, {}, True),
+        (_top_columns_of_a_softmax, 1, {2: 64}, True),
+        (_top_columns_of_a_matmul, 2, {2: 64}, True),
+        # The counts must agree, whatever view of them the kernel returns.
+        (_top_columns_and_counts, 2, {}, True),
+        (_top_columns_and_a_flat_count, 2, {}, True),
+        # Column 40 is no column of the second one.
+        (_top_columns_of_two_products, 2, {}, True),
+        # Only a computed value can turn the comparison of a ReLU: one ulp
+        # leaves the sign of an input.
+        (_softmax_backward, 2, {}, False),
+        (_relu_backward, 2, {}, False),
+        (_reaches_one, 1, {}, True),
+        (_sign_of_a_difference, 2, {}, True),
+        (_whole_part, 1, {}, True),
+        # torch.div(x, 0.5, rounding_mode="floor") in the kernel's graph.
+        (_halves, 1, {}, True),
+        # 2**-25 * (1 + 2**-23) rounds to an FP16 subnormal, 2**-25 to zero.
+        (_positive_in_fp16, 1, {}, True),
+    ],
+)
+def test_ranks_and_decisions_of_a_kernel(
+    kernel: Any, args: int, ranks: dict[int, int], decides: bool
+) -> None:
+    bound = cpu_bind(kernel, (torch.zeros(64, 64),) * args)
+    assert benchmark_provider_module._ranks_of_own_sums(bound) == ranks
+    assert benchmark_provider_module._decides(bound) is decides
+
+
 def _cannot_launch(config: helion.Config) -> None:
     raise RuntimeError(f"{config.config} cannot run")
 
@@ -177,7 +331,9 @@ def _provider(
     provider = object.__new__(LocalBenchmarkProvider)
     provider.kernel = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
         compile_config=compile_config,
-        host_function=SimpleNamespace(rng_seed_slot_count=0),
+        host_function=SimpleNamespace(
+            rng_seed_slot_count=0, device_ir=SimpleNamespace(graphs=[])
+        ),
         # The baseline runs poison the device's cached memory first (CUDA only).
         env=SimpleNamespace(process_group_name=None, device=torch.device("cpu")),
         format_kernel_decorator=lambda config, settings: f"@helion.kernel({config})",
@@ -261,12 +417,113 @@ def test_a_promoted_default_disagreeing_with_the_reference_is_refused() -> None:
         message = str(error)
     else:
         raise AssertionError("the disagreement was not refused")
-    assert [c.config["mode"] for c in compiled] == ["mma", "simt"]
+    # The third run: the reference on arguments one ulp smaller.
+    assert [c.config["mode"] for c in compiled] == ["mma", "simt", "simt"]
     assert "disagree on the kernel's outputs" in message
     assert "relative L2 difference 5.000e-01" in message
     assert "Execution default: @helion.kernel(" in message
     assert "Autotuning reference config: @helion.kernel(" in message
     assert "mode='mma'" in message and "mode='simt'" in message
+
+
+def test_a_kernel_that_one_ulp_turns_gets_no_second_run() -> None:
+    # Of (x >= 1).float() at x = 1, the reference returns 1, and 0 with x one
+    # ulp smaller. A default that is wrong returns 0 as well.
+    spec = _Spec(
+        {"block_sizes": [64], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    provider, compiled, _warnings = _provider(spec, lambda config: True)
+    provider.args = (torch.ones(4, 4),)
+    provider.kernel.host_function = cpu_bind(_reaches_one, provider.args).host_function
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        compiled.append(config)
+        right = config.config["mode"] == "simt"
+        return lambda x: (x >= 1).float() * right
+
+    provider.kernel.compile_config = compile_config
+    with pytest.raises(helion.exc.AutotuneError, match="relative L2 difference"):
+        provider._compute_reference_baseline()
+    assert [c.config["mode"] for c in compiled] == ["mma", "simt"]
+
+
+def _in_order(x: torch.Tensor) -> torch.Tensor:
+    return functools.reduce(torch.add, x.unbind(-1))
+
+
+def _by_halves(x: torch.Tensor) -> torch.Tensor:
+    while x.size(-1) > 1:
+        x = x[..., ::2] + x[..., 1::2]
+    return x[..., 0]
+
+
+def _gates(v: torch.Tensor, total: Any) -> torch.Tensor:
+    s = v.sum(-1, keepdim=True)
+    return 1 / s[:, 0] - total(v / s / s)
+
+
+def _centered(x: torch.Tensor, total: Any) -> torch.Tensor:
+    return x[:, 0] - total(x) / x.size(-1)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize(
+    "program, x",
+    [
+        (_gates, torch.rand([64, 8], generator=torch.Generator().manual_seed(0))),
+        (
+            _gates,
+            torch.rand([64, 8192], generator=torch.Generator().manual_seed(0)),
+        ),
+        # The halves of equal terms add up without a rounding error.  They would
+        # if all of them were one ulp smaller, too.
+        (_centered, torch.full([64, 256], 0.1)),
+    ],
+)
+def test_a_zero_gradient_agrees_up_to_its_rounding_errors(
+    program: Any, x: torch.Tensor, lost: bool
+) -> None:
+    # d/dv (v / v.sum()).sum() = 1 / s - (v / s**2).sum() = 0.  Each order of
+    # the additions leaves another 1e-7, unrelated to the 1e-7 of the other.
+    spec = _Spec(
+        {"block_sizes": [64], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    provider, _compiled, _warnings = _provider(spec, lambda config: True)
+    provider.args = (x,)
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        if config.config["mode"] == "simt":
+            return lambda x: program(x, _by_halves)
+        return lambda x: program(x, lambda terms: _in_order(terms[:, lost:]))
+
+    provider.kernel.compile_config = compile_config
+    if lost:
+        with pytest.raises(helion.exc.AutotuneError, match="relative L2 difference"):
+            provider._compute_reference_baseline()
+        return
+    output, args = provider._compute_reference_baseline()
+    assert (output - program(x, _by_halves)).norm() > 0.5 * output.norm() > 0
+    assert torch.equal(args[0], x) and torch.equal(provider.args[0], x)
+
+
+def test_an_output_beside_a_pole_holds_no_rounding_errors_alone() -> None:
+    # One ulp of x moves the first 1 / (x - 1) from 2**22 to 2**23, more than
+    # a default that returns zeros is wrong by.
+    x = torch.rand([64, 8], generator=torch.Generator().manual_seed(0)) + 2
+    x[0, 0] = 1 + 2**-22
+    spec = _Spec(
+        {"block_sizes": [64], "mode": "simt"}, {"block_sizes": [64], "mode": "mma"}
+    )
+    provider, _compiled, _warnings = _provider(spec, lambda config: True)
+    provider.args = (x,)
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        right = config.config["mode"] == "simt"
+        return lambda x: 1 / (x - 1) if right else torch.zeros_like(x)
+
+    provider.kernel.compile_config = compile_config
+    with pytest.raises(helion.exc.AutotuneError, match="relative L2 difference"):
+        provider._compute_reference_baseline()
 
 
 def test_a_reference_that_cannot_run_leaves_the_promoted_default_unchecked() -> None:

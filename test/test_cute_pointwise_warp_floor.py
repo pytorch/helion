@@ -8,6 +8,7 @@ import torch
 import helion
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_fragment import NumThreadsFragment
 from helion.autotuner.config_fragment import PowerOfTwoFragment
@@ -51,6 +52,53 @@ def _cast_2d(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_row(x: torch.Tensor, row: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile(x.size()):
+        out[tile_m, tile_n] = (x[tile_m, tile_n] + row[tile_n]).to(torch.bfloat16)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _cast_into(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(x.size()):
+        out[tile_m, tile_n] = x[tile_m, tile_n].to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scale_in_a_loop(x: torch.Tensor, out: torch.Tensor) -> None:
+    m, n, k = x.size()
+    for tile_m, tile_n in hl.tile([m, n]):
+        for tile_k in hl.tile(k, block_size=4):
+            out[tile_m, tile_n, tile_k] = x[tile_m, tile_n, tile_k] * 2
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _repeat_columns(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = torch.repeat_interleave(x[tile_m, :], 2, dim=1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_columns(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_b, tile_m in hl.tile([x.size(0), x.size(1)]):
+        out[tile_b, tile_m, :, :] = x[tile_b, tile_m, :].reshape(tile_b, tile_m, 8, 2)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scale_rows_by_index(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(x.size()):
+        out[tile_m, tile_n] = x[tile_m, tile_n] * tile_m.index.reshape(tile_m, 1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add_in_place(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_m, tile_n in hl.tile(x.size()):
+        value = x[tile_m, tile_n].to(torch.float32) + out[tile_m, tile_n]
+        out[tile_m, tile_n] = value.to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _row_sum(x: torch.Tensor) -> torch.Tensor:
     m, _n = x.size()
     out = torch.empty([m], dtype=torch.float32, device=x.device)
@@ -87,7 +135,7 @@ def test_1d_pointwise_floors_block_size_and_threads_to_warp(n: int) -> None:
         bs_frag = spec.block_sizes[0]._fragment(spec)
         nt_frag = spec.num_threads[0]._fragment(spec)
         assert bs_frag.low == 32
-        assert spec.default_config().config["block_sizes"] == [32]
+        assert spec.autotune_reference_config().config["block_sizes"] == [32]
         assert isinstance(nt_frag, EnumFragment)
         search_vals = nt_frag.search_values()
         assert search_vals is not None
@@ -107,6 +155,103 @@ def test_1d_pointwise_floors_block_size_and_threads_to_warp(n: int) -> None:
         # Explicit user sub-warp config still compiles (min_size untouched).
         sub_code = bound.to_triton_code(helion.Config(block_sizes=[4], num_threads=[4]))
         assert "block=(4, 1, 1)" in sub_code
+
+
+@pytest.mark.parametrize(
+    ("shape", "blocks", "threads"),
+    [
+        # The first seed, whose CTAs outnumber the SMs.
+        ((7962624,), [2048], [256]),
+        # It would reach 24 SMs here, and 288 CTAs of 512 elements fill all.
+        ((147456,), [512], [128]),
+        # Tiles of one row have too few threads.
+        ((100000, 3), [512, 4], [64, 4]),
+        ((4096, 768), [1, 1024], [0, 256]),
+        # Too short for 128 threads.
+        ((64,), [32], None),
+    ],
+)
+def test_untuned_pointwise_default_fills_the_device(
+    shape: tuple[int, ...], blocks: list[int], threads: list[int] | None
+) -> None:
+    kernel = _cast_1d if len(shape) == 1 else _add_row
+    args = [torch.empty(shape)]
+    if len(shape) == 2:
+        args.append(torch.empty(shape[1]))
+    with gb300_target():
+        spec = cpu_bind(kernel, tuple(args)).config_spec
+        config = spec.default_config().config
+        assert config["block_sizes"] == blocks
+        assert config.get("num_threads") == threads
+        # A search starts from the same seeds and keeps its reference.
+        tuned = helion.kernel(
+            kernel.fn, backend="cute", static_shapes=True, autotune_effort="quick"
+        )
+        assert cpu_bind(tuned, tuple(args)).config_spec.compiler_default_config is None
+
+
+def test_untuned_pointwise_default_stores_whole_sectors() -> None:
+    # Packets along x, whose threads would each store into another 32-byte
+    # sector of an output that is contiguous along the other axis:
+    #
+    #     block_sizes=[1, 1024], num_threads=[0, 256]
+    x = torch.empty(4096, 1024)
+    rows = torch.empty_like(x, dtype=torch.bfloat16)
+    columns = torch.empty(1024, 4096, dtype=torch.bfloat16).T
+    with gb300_target():
+        for args, blocks, threads in (
+            ((x, rows), [1, 1024], [0, 256]),
+            ((x, columns), [64, 64], [32, 8]),
+            # No seed stores whole sectors: the threads are all on the columns.
+            ((x[:197, :768], columns[:197, :768]), [32, 32], None),
+        ):
+            bound = cpu_bind(_cast_into, args)
+            config = bound.config_spec.default_config()
+            assert config.config["block_sizes"] == blocks
+            assert config.config.get("num_threads") == threads
+            assert "@cute.kernel" in bound.to_code(config)
+
+
+def test_untuned_pointwise_default_of_a_tile_around_a_loop() -> None:
+    # The packets of a seed have an entry for the loop inside the tile too.
+    x = torch.empty(4096, 512, 8)
+    with gb300_target():
+        bound = cpu_bind(_scale_in_a_loop, (x, torch.empty_like(x)))
+        spec = bound.config_spec
+        assert len(spec.cute_vector_widths) > len(spec.block_sizes)
+        assert "@cute.kernel" in bound.to_code(spec.default_config())
+
+
+def test_untuned_reshape_of_a_tile_keeps_its_default() -> None:
+    # A seed puts threads along the axes that the reshape merges or splits:
+    #
+    #     a store of a reshape that moves elements between threads
+    #     computed fragments require rectangular flattened grid tiles
+    with gb300_target():
+        for kernel, x, out in (
+            (_repeat_columns, torch.empty(64, 16), torch.empty(64, 32)),
+            (_repeat_columns, torch.empty(7965, 16), torch.empty(7965, 32)),
+            (_split_columns, torch.empty(44, 563, 16), torch.empty(44, 563, 8, 2)),
+        ):
+            spec = (bound := cpu_bind(kernel, (x, out))).config_spec
+            assert spec.compiler_default_config is None
+            assert "@cute.kernel" in bound.to_code(spec.default_config())
+        # An axis of one element more keeps every element on its thread.
+        args = (torch.empty(4096, 768), torch.empty(4096, 768))
+        spec = (bound := cpu_bind(_scale_rows_by_index, args)).config_spec
+        assert spec.compiler_default_config is not None
+        assert "@cute.kernel" in bound.to_code(spec.default_config())
+
+
+def test_untuned_in_place_update_keeps_its_default() -> None:
+    # A seed of 32 rows on 8 threads does not compile: a thread would read
+    # and write the rows of its lanes in turn.
+    with gb300_target():
+        x = torch.empty(10141, 42, dtype=torch.bfloat16)
+        for args in ((x, torch.empty_like(x)), (x.T, torch.empty(42, 10141))):
+            bound = cpu_bind(_add_in_place, args)
+            assert bound.config_spec.compiler_default_config is None
+            assert "@cute.kernel" in bound.to_code(bound.config_spec.default_config())
 
 
 def test_1d_pointwise_subwarp_extents_are_untouched() -> None:

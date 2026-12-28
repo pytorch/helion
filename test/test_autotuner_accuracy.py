@@ -1176,7 +1176,8 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         tcgen05 default dropped a term of dk, 58 correct warp configs were
         rejected and the winner shipped a 0.997 relative error).  The
         default runs first, then the reference once, and a disagreement
-        beyond the relative-L2 bound names both configs.
+        beyond the relative-L2 bound names both configs, once the reference
+        has run again on arguments one ulp smaller.
         """
         attempted: list[int] = []
         search, _args, reference_block, promoted_block = self._promoted_baseline_search(
@@ -1187,7 +1188,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             "disagree on the kernel's outputs .*relative L2 difference",
         ) as ctx:
             search._prepare()
-        self.assertEqual(attempted, [promoted_block, reference_block])
+        self.assertEqual(attempted, [promoted_block, reference_block, reference_block])
         # Each config's decorator is named (the block size shows in every
         # backend's config repr).
         lines = {
@@ -1241,6 +1242,70 @@ class TestAutotunerAccuracy(AutotunerTestCase):
                 for c in warn.call_args_list
             )
         )
+
+    def test_swapped_ranks(self) -> None:
+        from helion.autotuner.accuracy import assert_close
+
+        @dataclasses.dataclass
+        class Routes:
+            columns: torch.Tensor
+
+        # The dots of two configs add their products in other orders, and one
+        # score of row 285 rounds up or down.
+        a = torch.arange(4096).view(512, 8) % 64
+        a[285] = torch.tensor([5, 33, 2, 60, 17, 8, 41, 9])
+
+        def ranked(*columns: int) -> torch.Tensor:
+            b = a.clone()
+            b[285] = torch.tensor(columns)
+            return b
+
+        for b in (
+            ranked(5, 33, 60, 2, 17, 8, 41, 9),  # column 2 passes column 60
+            ranked(5, 2, 60, 17, 33, 8, 41, 9),  # column 33 passes three
+            ranked(5, 33, 2, 60, 17, 8, 41, 7),  # column 7 takes the last rank
+            ranked(5, 2, 60, 17, 8, 41, 9, 7),  # and column 33 leaves
+        ):
+            for x, y in ((a, b), (b, a), (a.int(), b.int()), (Routes(a), Routes(b))):
+                with self.assertRaises(AssertionError):
+                    assert_close(x, y, atol=1e-2, rtol=1e-2)
+                assert_close(x, y, atol=1e-2, rtol=1e-2, ranks={8: 64})
+                self.assertIn("differs", relative_l2_disagreement(x, y, 0.05) or "")
+                self.assertIsNone(relative_l2_disagreement(x, y, 0.05, ranks={8: 64}))
+
+        swap = ranked(5, 33, 60, 2, 17, 8, 41, 9)
+        two = torch.arange(4096).view(2048, 2)
+        far = two.clone()
+        far[7] += 10000
+        for x, y, ranks in (
+            (ranked(6, 34, 3, 61, 18, 9, 42, 10), a, {8: 64}),  # the next columns
+            (ranked(9, 41, 8, 17, 60, 2, 33, 5), a, {8: 64}),  # the smallest first
+            (ranked(5, 33, 7, 60, 17, 8, 41, 9), a, {8: 64}),  # one column between
+            (ranked(5, 33, 2, 60, 17, 8, 41, 5), a, {8: 64}),  # a column twice
+            (ranked(5, 33, 2, 60, 17, 8, 41, 64), a, {8: 64}),  # no such column
+            (ranked(5, 33, 2, 60, 17, 8, 41, -1), a, {8: 64}),
+            (a[:, [1, 0, 2, 3, 4, 5, 6, 7]], a, {8: 64}),  # a swap in every row
+            (swap, a, {4: 64}),  # numbers of an output that ranks nothing
+            (far, two, {2: 20000}),  # a whole row, and two numbers of 4,096
+        ):
+            with self.assertRaises(AssertionError):
+                assert_close(x, y, atol=1e-2, rtol=1e-2, ranks=ranks)
+            self.assertIsNotNone(relative_l2_disagreement(x, y, 0.05, ranks=ranks))
+        with self.assertRaises(AssertionError):
+            assert_close(swap.float(), a.float(), atol=1e-2, rtol=1e-2, ranks={8: 64})
+
+    def test_nudged_records(self) -> None:
+        # Rounding errors of 1e-7 about zero, in a record: another order of
+        # additions leaves others, as a second run on nudged inputs does.
+        @dataclasses.dataclass
+        class Gradients:
+            x: torch.Tensor
+
+        a, b, n = (torch.tensor(v) * 1e-7 for v in ([1.0, -2.0], [2.0, 1.0], [1.5, 0]))
+        for wrap in (Gradients, lambda t: [t]):
+            args = (wrap(a), wrap(b), 0.05)
+            self.assertIn("relative L2", relative_l2_disagreement(*args) or "")
+            self.assertIsNone(relative_l2_disagreement(*args, nudged=wrap(n)))
 
     def test_relative_l2_disagreement(self) -> None:
         a = torch.randn([256], device=DEVICE)

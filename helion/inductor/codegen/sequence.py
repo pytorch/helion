@@ -1,7 +1,7 @@
 """The call a Helion kernel's first call is timed behind
 (``helion.inductor.kernel_sequence``), named where the wrapper code is
-written. Name the preceding Helion call when it is its kernel's first,
-the call the runtime records, and nothing else can launch work between
+written. Name the preceding Helion call when it belongs to its kernel's
+first run of consecutive calls and nothing else can launch work between
 them. The one exception is a deferred input alignment check. The runtime
 drops the prelude if this check copies its input. In the output code::
 
@@ -17,10 +17,9 @@ defines ``helion_fused_sum_1`` as::
 
 A first call after ``extern_kernels.mm(buf0, arg1_1, out=buf2)`` gets
 ``after=None`` and is tuned alone: timed behind ``helion_fused_0``, its
-search would replay a call that does not run just before it. So does one
-after the second call of a kernel: in ``K(a, b); K(b, c); L(c, d)`` the
-runtime records only ``K(a, b)``, and behind it ``L`` would find in L2 what
-``K(a, b)`` left, not the ``c`` that ``K(b, c)`` has just written.
+search would replay a call that does not run just before it. In
+``K(a, b); K(b, c); L(c, d)``, ``L`` gets ``after="K", after_repeats=1``.
+The runtime records ``K(b, c)`` so that ``L`` reads the newly written ``c``.
 
 When a kernel is called back to back with no intervening GPU launch (as in
 ``K(a, b); K(c, d)``), ``note_call()`` updates its definition line to pass
@@ -102,13 +101,13 @@ class _Calls:
 
     called: set[str] = dataclasses.field(default_factory=set)
     # The last one, as (kernel name, the wrapper written to, index of its
-    # line in that wrapper's lines), when it was its kernel's first call;
-    # None when it was a later one.
+    # line in that wrapper's lines), while still in its initial run.
     last: tuple[str, weakref.ref[PythonWrapperCodegen], int] | None = None
+    repeats: int = 0
     # The immediately preceding Helion kernel call, first or repeated, used to
     # detect consecutive calls of the same kernel with no launch between them.
     prev_call: tuple[str, weakref.ref[PythonWrapperCodegen], int] | None = None
-    # The buffers each kernel's first call passed (``_buffer``), by position
+    # The buffers the last call in each kernel's initial run passed (``_buffer``), by position
     args: dict[str, list[str]] = dataclasses.field(default_factory=dict)
     # The key each kernel's module is loaded under (module_key)
     keys: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -122,22 +121,24 @@ _CALLS: weakref.WeakKeyDictionary[PythonWrapperCodegen, _Calls] = (
 
 
 def predecessor(wrapper: PythonWrapperCodegen) -> str | None:
-    """The kernel whose first call the next call written to ``wrapper``, a
-    kernel's first, is timed behind (module docstring); None: tuned alone,
+    """The kernel the next first call written to ``wrapper`` is timed
+    behind (module docstring); None: tuned alone,
     also when the call before was written to another wrapper (another graph
     partition, across the op that split the graph)."""
     calls = _CALLS.get(wrapper.get_root_graph())
     if calls is None or calls.last is None:
         return None
     name, written_to, index = calls.last
-    # The runtime can drop the prelude of K(a); check(b); L(b) when
-    # check copies. Keep the guard as a barrier in note_call for
-    # K(a); check(b); K(b), where the repeat runs bare.
     if written_to() is not wrapper or any(
         _launches(line, observe_alignment=True) for line in wrapper.lines[index + 1 :]
     ):
         return None
     return name
+
+
+def predecessor_repeats(wrapper: PythonWrapperCodegen) -> int:
+    """Number of extra calls to observe before the named predecessor ends."""
+    return _CALLS[wrapper.get_root_graph()].repeats
 
 
 def _buffer(arg: str) -> str:
@@ -203,21 +204,25 @@ def note_call(wrapper: PythonWrapperCodegen, name: str, args: list[str]) -> None
     body it was rendered with."""
     calls = _CALLS.setdefault(wrapper.get_root_graph(), _Calls())
     prev = calls.prev_call
-    if (
-        prev is not None
-        and prev[0] == name
-        and prev[1]() is wrapper
-        and not any(_launches(line) for line in wrapper.lines[prev[2] + 1 : -1])
-    ):
+    same = prev is not None and prev[0] == name and prev[1]() is wrapper
+    between = wrapper.lines[prev[2] + 1 : -1] if prev is not None and same else []
+    if same and not any(_launches(line) for line in between):
         defn = calls.definitions.get(name)
         if defn is not None and not defn.followed:
             line = defn.line_ref()
             if line is not None:
                 defn.followed = True
                 line.kernel_body = defn.followed_body
-    first = name not in calls.called
-    calls.called.add(name)
-    calls.last = (name, weakref.ref(wrapper), len(wrapper.lines) - 1) if first else None
+    # Once another launch or partition separates two calls, the second
+    # runs bare. Even a further repeat cannot start a new observed run.
+    repeated = (
+        same
+        and calls.last is not None
+        and not any(_launches(line, observe_alignment=True) for line in between)
+    )
+    calls.repeats = calls.repeats + 1 if repeated else 0
     calls.prev_call = (name, weakref.ref(wrapper), len(wrapper.lines) - 1)
-    if first:
+    calls.last = calls.prev_call if name not in calls.called or repeated else None
+    calls.called.add(name)
+    if calls.last is not None:
         calls.args[name] = list(args)

@@ -30,6 +30,9 @@ from helion._testing.cute_resident_sequence import _reduce
 from helion._testing.cute_resident_sequence import _reference
 from helion._testing.cute_resident_sequence import _rewrite
 from helion._testing.cute_resident_sequence import _source
+from helion.autotuner.benchmark_prelude import BenchmarkPrelude
+from helion.autotuner.benchmark_prelude import PreludeStep
+from helion.autotuner.benchmark_prelude import timed_behind
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -500,9 +503,8 @@ def test_resident_sequence_trims_one_trip_strided_lanes_and_caches_cross_loop() 
         assert (1, 32, 32) in res_nt
         assert (1, 64, 64) in res_nt
 
-        # 5. Search flat repair keeps cute_pdl off for threaded resident/reload
-        # sequences (avoiding SM-packing stalls behind persistent GEMMs), while
-        # explicit user configs with cute_pdl=True still normalize cleanly.
+        # 5. A search that times the kernel alone cannot see stalls
+        # behind its predecessor. Explicit configs still accept PDL.
         gen = ConfigGeneration(b_gl.config_spec)
         for seq_mode in ("resident", "reload"):
             pdl_cfg = dict(cfg_gl) | {
@@ -519,6 +521,29 @@ def test_resident_sequence_trims_one_trip_strided_lanes_and_caches_cross_loop() 
             repaired_cfg = gen.unflatten(flat)
             assert repaired_cfg["cute_pdl"] is False
             assert gen.flatten(repaired_cfg) == flat
+            proposal = helion.Config(**explicit_cfg)
+            admitted, returned = b_gl.config_spec.search_proposal(proposal)
+            assert admitted["cute_pdl"] is False
+            assert "cute_pdl" in returned
+            assert not admitted.config.get("cute_pdl_spread", False)
+            assert "cute_pdl_release" not in admitted.config
+            fixed, _ = b_gl.config_spec.search_proposal(proposal, {"cute_pdl": True})
+            assert fixed["cute_pdl"] is True
+
+            # A sequence override is applied after the search repairs the
+            # proposal or flat candidate. Apply the hold to that schedule.
+            scalar = helion.Config(
+                **(explicit_cfg | {"cute_reduction_sequence": "scalar"})
+            )
+            override = {"cute_reduction_sequence": seq_mode}
+            pinned = ConfigGeneration(b_gl.config_spec, overrides=override)
+            admitted, _ = b_gl.config_spec.search_proposal(scalar, override)
+            for forced in (
+                pinned.layer_overrides(admitted),
+                pinned.unflatten(pinned.flatten(scalar)),
+            ):
+                assert forced["cute_reduction_sequence"] == seq_mode
+                assert forced["cute_pdl"] is False
         scalar_pdl = dict(b_gl.config_spec.default_config().config) | {
             "cute_reduction_sequence": "scalar",
             "cute_pdl": True,
@@ -526,6 +551,36 @@ def test_resident_sequence_trims_one_trip_strided_lanes_and_caches_cross_loop() 
         b_gl.config_spec.normalize(scalar_pdl, _fix_invalid=False)
         flat_scalar = gen.flatten(helion.Config(**scalar_pdl))
         assert flat_scalar[gen._key_to_flat_indices["cute_pdl"][0][0]] is True
+
+
+@pytest.mark.parametrize("regime", ["cycle", "flush"])
+def test_sequence_pdl_behind_prelude(regime: str) -> None:
+    with cpu_target():
+        x = torch.empty(64, 768, dtype=torch.bfloat16)
+        g = torch.empty(768, dtype=torch.bfloat16)
+        kernel = helion.kernel(
+            backend="cute", static_shapes=True, autotune_prelude_regime=regime
+        )(_gelu_layernorm_two_pass.fn)
+        spec = cpu_bind(kernel, (x, g, g.clone())).config_spec
+        prelude = BenchmarkPrelude((PreludeStep(fn=lambda: None, args=()),), (x,))
+        for sequence in ("resident", "reload"):
+            cfg = helion.Config(
+                block_sizes=[1, 1024, 1024],
+                num_threads=[1, 32, 32],
+                cute_lane_layouts=["blocked", "strided", "strided"],
+                cute_vector_widths=[1, 8, 8],
+                cute_reduction_sequence=sequence,
+                cute_pdl=True,
+            )
+            for predecessor in (None, prelude):
+                expected = regime == "cycle" and predecessor is not None
+                with timed_behind(predecessor):
+                    gen = ConfigGeneration(spec)
+                    flat = gen.unflatten(gen.flatten(spec.normalized_config(cfg)))
+                    proposal, _ = spec.search_proposal(cfg)
+                    for candidate in (flat, proposal):
+                        assert candidate["cute_reduction_sequence"] == sequence
+                        assert candidate["cute_pdl"] is expected
 
 
 def test_resident_sequence_trim_and_prune_soundness_guards() -> None:

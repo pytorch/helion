@@ -406,9 +406,9 @@ kernel of a compiled graph that another kernel runs right behind
 (`followed_in_sequence`): for such a kernel it times the releasing twin of the fastest
 finalist (the same config with `cute_pdl` on) and widens the band to at least three
 ticks of the trace clock, a release costing the kernel's own reading a tick or two.
-(There is no twin to time where that finalist is a threaded resident or reload
-reduction sequence: a search keeps `cute_pdl` off for one, so its twin is the finalist
-itself.)
+For a threaded resident or reload reduction, the search can time a releasing
+twin only when it measures the candidate and its predecessor in back-to-back
+cycles. Other searches keep `cute_pdl` off for these reductions.
 `LFBOTreeSearch` runs the verification where its time budget leaves room for it.
 `HeuristicSearch` has no such step and reads the mark nowhere, and no kernel of the
 measurement above carried the mark: its kernels are hand-written, and
@@ -436,6 +436,20 @@ behind the kernel before its own and read from the trace (above, with the same
 exception for a threaded resident or reload reduction sequence); in the search of a
 kernel that is tuned alone, a releasing config is judged by the kernel's own timing
 alone. `HELION_AUTOTUNER=LFBOTreeSearch` restores the preference.
+
+`helion.inductor` chooses the launch of such a kernel again after its search. A kernel of
+a compiled graph is tuned alone when no Helion kernel runs right before it, as the first
+one. Its timed calls start on an idle device, but in the program it starts behind other
+work. The tile stays, and `cute_pdl` off, on, and on with `cute_pdl_spread` are timed in
+turn with the kernel behind it, or by itself where the graph has none there. Up to four
+kernels in a row choose their launches together. Each choice is timed in CUDA graph
+replays and in calls that the host makes one at a time, and is dropped if it is more than
+1% slower than the search's launches in either. A loop that leaves out the kernel before
+its first one does not show what an early launch saves there. Such a launch may be 4%
+slower in the loop, and for a kernel that was tuned alone its pad another 4%. This adds
+up to two compiles a kernel and 5 to 15 seconds. It applies at every effort that
+searches, and not to a kernel with configs, overrides, a filter, a search of its own or
+an exported heuristic (`AOTAutotuneCache`).
 
 A kernel with the CuTe flash search surface loses the structural coverage rows with
 this default. The population that `LFBOTreeSearch` starts from at `quick` effort
