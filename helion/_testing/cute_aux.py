@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from contextlib import contextmanager
 import os
 from typing import TYPE_CHECKING
@@ -168,6 +169,49 @@ def cpu_codegen() -> Generator[None, None, None]:
 def rank_two_code(args: tuple[torch.Tensor, ...], config: helion.Config) -> str:
     with cpu_codegen():
         return rank_two_aux._bind_isolated(args).to_code(config)
+
+
+def assert_aux_read_fence_order(code: str, *, use_tma_load: bool = False) -> int:
+    """Each staged release must immediately follow a per-reader fence."""
+    count = 0
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, ast.With):
+            # The enclosing statement list checks a TMA elected release.
+            # Do not count its inner expression again as a direct release.
+            continue
+        for _, value in ast.iter_fields(node):
+            if not isinstance(value, list):
+                continue
+            for index, statement in enumerate(value):
+                if isinstance(statement, ast.With) and len(statement.body) == 1:
+                    body = statement.body[0]
+                else:
+                    body = statement
+                if not isinstance(body, ast.Expr) or not isinstance(
+                    body.value, ast.Call
+                ):
+                    continue
+                function = body.value.func
+                if not (
+                    isinstance(function, ast.Attribute)
+                    and function.attr == "consumer_release"
+                    and isinstance(function.value, ast.Name)
+                    and function.value.id.startswith("tcgen05_aux_pipeline")
+                ):
+                    continue
+                assert index >= 2
+                assert ast.unparse(value[index - 1]) == "cute.arch.fence_acq_rel_cta()"
+                load = value[index - 2]
+                assert isinstance(load, ast.Assign)
+                assert ast.unparse(load.targets[0]).startswith("tcgen05_aux_loaded_")
+                assert ast.unparse(load.value).endswith(".load()")
+                assert isinstance(statement, ast.With) == use_tma_load
+                if isinstance(statement, ast.With):
+                    assert ast.unparse(statement.items[0].context_expr) == (
+                        "cute.arch.elect_one()"
+                    )
+                count += 1
+    return count
 
 
 @contextmanager
