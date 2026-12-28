@@ -19,6 +19,8 @@ import helion.language as hl
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from helion.runtime.kernel import Kernel
+
 pytestmark = pytest.mark.cuda
 
 
@@ -277,7 +279,7 @@ def _check(name: str, config: dict[str, object]) -> None:
     assert spec.cute_mma_dag is not None
     chosen = spec.normalized_config(helion.Config.from_dict(config))
     code = bound.to_code(chosen)
-    assert ("mma_bf16" if config["cute_mma_dag"] == "warp" else "tcgen05") in code
+    assert ("mma_bf16" if config["cute_mma_dag"] == "warp" else "tcgen05_mma(") in code
     got = bound.compile_config(chosen)(*args)
     torch.testing.assert_close(got, want, rtol=3e-2, atol=3e-2)
 
@@ -371,3 +373,157 @@ def test_rows_past_the_tensor_read_as_zero() -> None:
     bound.compile_config(config)(x, w, out)
     want = torch.nn.functional.pad(x[8:].float(), (0, 0, 0, 8)) @ w.float()
     torch.testing.assert_close(out, want, rtol=1e-3, atol=1e-3)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def product_into_an_image(
+    x: torch.Tensor, w: torch.Tensor, image: torch.Tensor
+) -> torch.Tensor:
+    """The sum of two products for the pixels of 16 rows of 8, every other one of an
+    image twice as wide: a row of the sum is a pixel, and its columns go to the planes of
+    the channels.  The first pixel of a row stays away."""
+    steps, pixels, d = x.shape
+    for p, c in hl.tile([pixels, w.size(2)]):
+        acc = hl.zeros([p, c], dtype=torch.float32)
+        for s in range(steps):
+            for k in hl.tile(d):
+                acc = hl.dot(x[s, p, k], w[s, k, c], acc=acc)
+        row, col = p.index // 8, p.index % 8
+        value = acc.to(image.dtype)
+        kept = (col > 0)[:, None]
+        hl.store(image, [row * 16 + 2 * col, c], value, extra_mask=kept)
+    return image
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mode", ["warp", "tcgen05"])
+def test_rows_go_to_the_planes_of_an_image(mode: str, dtype: torch.dtype) -> None:
+    if mode == "tcgen05":
+        require_blackwell_tcgen05_runtime()
+    if dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("the conversion to fp8 needs an sm_89 GPU")
+    gen = torch.Generator(DEVICE).manual_seed(0)
+    # (Small integers: every sum is exact, and so rounds the same way everywhere.)
+    x, w = (
+        torch.randint(-1, 2, size, generator=gen, device=DEVICE).to(torch.bfloat16)
+        for size in ((2, 128, 64), (2, 64, 64))
+    )
+    planes = torch.full((64, 16, 16), -7.0, device=DEVICE).to(dtype)
+    # A place in the first plane, and the channel: channels are 256 places apart.
+    image = planes.view(64, -1).T
+    bound = product_into_an_image.bind((x, w, image))
+    config = bound.config_spec.normalized_config(
+        helion.Config.from_dict(
+            {"block_sizes": [64, 64, 64], "cute_mma_dag": mode}
+            | ({"cute_mma_dag_warps": 2} if mode == "warp" else {})
+        )
+    )
+    code = bound.to_code(config)
+    assert ("mma_bf16" if mode == "warp" else "tcgen05_mma(") in code
+    bound.compile_config(config)(x, w, image)
+    want = torch.full((64, 16, 16), -7.0, device=DEVICE)
+    total = (x.float() @ w.float()).sum(0)
+    want[:, :, 2::2] = total.T.view(64, 16, 8)[:, :, 1:]
+    torch.testing.assert_close(planes.float(), want.to(dtype).float(), rtol=0, atol=0)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def product_to_picked_rows(
+    x: torch.Tensor, w: torch.Tensor, place: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A row, with the sum of its tile's rows added, goes where a table says, and
+    nowhere for -1."""
+    for p, c in hl.tile([x.size(1), w.size(2)]):
+        acc = hl.zeros([p, c], dtype=torch.float32)
+        for s in range(2):
+            for k in hl.tile(x.size(2)):
+                acc = hl.dot(x[s, p, k], w[s, k, c], acc=acc)
+        at = place[p]
+        value = (acc + acc.sum(0)[None, :]).to(out.dtype)
+        hl.store(out, [at, c], value, extra_mask=(at >= 0)[:, None])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def product_to_rows_ahead(
+    x: torch.Tensor, w: torch.Tensor, place: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A row goes 70 places down, the last ones past the end."""
+    for p, c in hl.tile([x.size(1), w.size(2)]):
+        acc = hl.zeros([p, c], dtype=torch.float32)
+        for s in range(2):
+            for k in hl.tile(x.size(2)):
+                acc = hl.dot(x[s, p, k], w[s, k, c], acc=acc)
+        out[p.index + 70, c] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def product_to_picked_columns(
+    x: torch.Tensor, w: torch.Tensor, place: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """The columns of the result are rows, at every other place, and half of them."""
+    for p, c in hl.tile([x.size(1), w.size(2)]):
+        acc = hl.zeros([p, c], dtype=torch.float32)
+        for s in range(2):
+            for k in hl.tile(x.size(2)):
+                acc = hl.dot(x[s, p, k], w[s, k, c], acc=acc)
+        kept = (c.index % 2 == 0)[:, None]
+        hl.store(out, [2 * c.index, p], acc.to(out.dtype).T, extra_mask=kept)
+    return out
+
+
+# The tensor's rows are ``length`` elements apart: whole packets, which are stored in
+# pairs of elements, or an odd number of elements.
+@pytest.mark.parametrize(
+    ("kernel", "mode", "length"),
+    [
+        (product_to_picked_rows, "warp", 64),
+        (product_to_picked_rows, "warp", 65),
+        (product_to_picked_rows, "tcgen05", 64),
+        (product_to_picked_rows, "tcgen05", 65),
+        (product_to_rows_ahead, "warp", 65),
+        (product_to_rows_ahead, "tcgen05", 64),
+        (product_to_picked_columns, "warp", 64),
+    ],
+)
+def test_rows_go_to_computed_places_of_a_matrix(
+    kernel: Kernel, mode: str, length: int
+) -> None:
+    if mode == "tcgen05":
+        require_blackwell_tcgen05_runtime()
+    gen = torch.Generator(DEVICE).manual_seed(0)
+    x, w = (
+        torch.randint(-1, 2, size, generator=gen, device=DEVICE).to(torch.bfloat16)
+        for size in ((2, 128, 64), (2, 64, 64))
+    )
+    if kernel is product_to_picked_columns:
+        x, w = w, x.mT
+    total = (x.float() @ w.float()).sum(0)
+    place = torch.randperm(192, generator=gen, device=DEVICE)[:128].to(torch.int32)
+    place[::5] = -1
+    rows = 256 if kernel is product_to_picked_columns else 192
+    # (Eight more rows than the kernel's tensor has, which no store may reach.)
+    buffer = torch.full((rows + 8, length), -7.0, device=DEVICE, dtype=torch.bfloat16)
+    want = buffer.float()
+    if kernel is product_to_picked_rows:
+        tiles = total.view(2, 64, 64)
+        value = (tiles + tiles.sum(1, keepdim=True)).view(128, 64)
+        want[place[place >= 0], :64] = value[place >= 0]
+    elif kernel is product_to_rows_ahead:
+        want[70:rows, :64] = total[:122]
+    else:
+        want[:rows:4, :64] = total.T[::2]
+    args = (x, w, place, buffer[:rows, :64])
+    bound = kernel.bind(args)
+    config = bound.config_spec.normalized_config(
+        helion.Config.from_dict(
+            {"block_sizes": [64, 64, 64], "cute_mma_dag": mode}
+            | ({"cute_mma_dag_warps": 2} if mode == "warp" else {})
+        )
+    )
+    code = bound.to_code(config)
+    assert ("mma_bf16" if mode == "warp" else "tcgen05_mma(") in code
+    bound.compile_config(config)(*args)
+    want = want.to(torch.bfloat16).float()
+    torch.testing.assert_close(buffer.float(), want, rtol=0, atol=0)
