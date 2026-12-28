@@ -1379,7 +1379,6 @@ class TestDotRequirements(RefEagerTestDisabled, TestCase):
         ref = args[0].float() @ args[1].float()
         torch.testing.assert_close(result, ref, atol=1e-1, rtol=1e-2)
 
-    @skipIfMTIA("MTIA backend does not support 3D dot reshape patterns")
     def test_bmm_constrains_batch_block_to_one(self) -> None:
         """Triton warp-spec only stably supports 2D tl.dot.
         For batched matmul (baddbmm/bmm), the batch dimension block size must
