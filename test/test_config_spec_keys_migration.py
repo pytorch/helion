@@ -179,7 +179,7 @@ _BASE_VALID_KEYS = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -410,7 +410,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -565,7 +565,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace
@@ -723,7 +723,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
     cute_scaled_tile_n cute_scaled_tma_output cute_scaled_warp_route cute_scan_warp_totals cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
-    cute_simt_mma cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
+    cute_simt_mma cute_simt_mma_k_groups cute_simt_mma_layout cute_sm120_raster_m cute_sm120_swizzle
     cute_split_k_finalizer_warps
     cute_split_k_cluster_n cute_split_k_partitions cute_split_k_schedule
     cute_split_k_stages cute_split_k_tile_n cute_split_k_workspace

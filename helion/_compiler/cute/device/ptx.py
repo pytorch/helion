@@ -831,6 +831,19 @@ cp_async_4 = ptx_op(
     ),
 )
 
+cp_async_4_zfill = ptx_op(
+    "cp_async_4_zfill",
+    "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+    (cutlass.Int32, cutlass.Int64, cutlass.Int32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``cp.async.ca.shared.global`` of one 4-byte word reading "
+        "``src_bytes`` (4 or 0) bytes from global memory: at 0 the word is "
+        "zero-filled and nothing is read."
+    ),
+)
+
 cp_async_16_ca = ptx_op(
     "cp_async_16_ca",
     "cp.async.ca.shared.global [$0], [$1], 16;",

@@ -234,6 +234,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_bf16x2_recurrence",
     "cute_register_chain",
     "cute_simt_mma",
+    "cute_simt_mma_k_groups",
     "cute_simt_mma_layout",
     "cute_signed_bitfield_bf16",
     "cute_proven_bounds",

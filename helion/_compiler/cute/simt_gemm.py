@@ -13,13 +13,16 @@ with rank-1 ``fma`` updates read from the staged tiles.
 The scalar epilogue and the root lane loops stay in place.  The thread layout
 is the launch's own ``num_threads`` choice: ``rm = bm / threads_m`` and
 ``rn = bn / threads_n`` are exactly the lane counts the scalar scheduler gives
-those axes.  Like the collective matmul, the K-loop lowering only leaves a
-``_helion_pending_simt_gemm`` marker where the scalar program binds the dot
-result (``mark_simt_gemm``); the lane-loop distribution keeps a marked body
-as the full nest, and ``lower_simt_gemm`` then splices the whole GEMM (shared
-tiles, the staged K loop, the finished tile parked in shared memory) ahead of
-the outermost lane loop and turns the marker into each lane's read of its own
-element, the same ``smem_c`` hand-off the universal lowering uses.
+those axes.  (The ``packed`` layout, ``simt_gemm_packed.py``, divides the tile
+over the threads itself, and the launch only says which elements of the
+finished tile a thread reads.)  Like the collective matmul, the K-loop
+lowering only leaves a ``_helion_pending_simt_gemm`` marker where the scalar
+program binds the dot result (``mark_simt_gemm``); the lane-loop distribution
+keeps a marked body as the full nest, and ``lower_simt_gemm`` then splices the
+whole GEMM (shared tiles, the staged K loop, the finished tile parked in
+shared memory) ahead of the outermost lane loop and turns the marker into
+each lane's read of its own element, the same ``smem_c`` hand-off the
+universal lowering uses.
 
 The specialized-loop detection (``_detect_specialized_mma_loop``), the
 operand-load suppression (``prepare_cute_simt_gemm_loads``) and this module
@@ -42,19 +45,30 @@ import torch
 from ... import exc
 from ..ast_extension import expr_from_string
 from ..indexing_strategy import _loop_starts_below_zero
+from . import target_facts
+from .simt_gemm_packed import OperandTile
+from .simt_gemm_packed import finished_element
+from .simt_gemm_packed import operand_whole_packets
+from .simt_gemm_packed import packed_gemm
+from .simt_gemm_packed import packed_program
+from .simt_gemm_packed import reserve_prefix
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
+    import sympy
     from torch.fx import Node
 
+    from ...runtime.config import Config
     from ..compile_environment import CompileEnvironment
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
+    from .simt_gemm_packed import PackedGemm
+    from .simt_gemm_packed import StepRange
 
 SIMT_MMA_KEY = "cute_simt_mma"
 # Register-block row ownership: "blocked" owns rm consecutive rows (one or
@@ -63,6 +77,12 @@ SIMT_MMA_KEY = "cute_simt_mma"
 # thread layout, so the search decides.
 SIMT_MMA_LAYOUT_KEY = "cute_simt_mma_layout"
 SIMT_MMA_LAYOUTS: tuple[str, ...] = ("blocked", "strided")
+# From sm_100 on a third layout, which multiplies two columns by one
+# instruction (``simt_gemm_packed.py``), alone reads the number of thread
+# groups that divide the k steps of a tile.
+SIMT_MMA_PACKED = "packed"
+SIMT_MMA_K_GROUPS_KEY = "cute_simt_mma_k_groups"
+SIMT_MMA_K_GROUPS: tuple[int, ...] = (1, 2, 4)
 MARKER = "_helion_pending_simt_gemm"
 # The one-instruction PTX helpers shared with the warp-MMA owner.
 RUNTIME = "_helion_mma_dag"
@@ -76,12 +96,25 @@ def simt_mma_requested(config: object) -> bool:
     return callable(getter) and getter(SIMT_MMA_KEY, False) is True
 
 
+def simt_mma_layouts(capability: tuple[int, int] | None) -> tuple[str, ...]:
+    """The layouts a device of ``capability`` can run."""
+    if capability is not None and capability >= (10, 0):
+        return (*SIMT_MMA_LAYOUTS, SIMT_MMA_PACKED)
+    return SIMT_MMA_LAYOUTS
+
+
 def simt_mma_layout(config: object) -> str:
     getter = getattr(config, "get", None)
     layout = (
         getter(SIMT_MMA_LAYOUT_KEY, SIMT_MMA_LAYOUTS[0]) if callable(getter) else None
     )
-    return layout if layout in SIMT_MMA_LAYOUTS else SIMT_MMA_LAYOUTS[0]
+    known = layout in SIMT_MMA_LAYOUTS or layout == SIMT_MMA_PACKED
+    return cast("str", layout) if known else SIMT_MMA_LAYOUTS[0]
+
+
+def simt_mma_k_groups(config: Config) -> int:
+    groups = config.get(SIMT_MMA_K_GROUPS_KEY, 1)
+    return cast("int", groups) if groups in SIMT_MMA_K_GROUPS else 1
 
 
 def simt_gemm_root_layout_supported(
@@ -92,12 +125,15 @@ def simt_gemm_root_layout_supported(
     root_n_threads: int,
     root_m_threads_explicit: bool,
     root_n_threads_explicit: bool,
+    layout: str = SIMT_MMA_LAYOUTS[0],
 ) -> bool:
     """Whether an explicit root thread layout can own a ``bm x bn`` tile.
 
     Automatic counts are resolved later by the scalar scheduler (always to a
     divisor of the tile); only explicit requests are checked here so the
     detection and the emitter agree on every config the search can produce.
+    The packed layout has register blocks of its own, so its launch only
+    says how the threads read the finished tile.
     """
     for extent, threads, explicit in (
         (bm, root_m_threads, root_m_threads_explicit),
@@ -108,7 +144,10 @@ def simt_gemm_root_layout_supported(
     if root_m_threads_explicit and root_n_threads_explicit:
         if root_m_threads * root_n_threads > 1024:
             return False
-        if (bm // root_m_threads) * (bn // root_n_threads) > MAX_REGISTER_BLOCK:
+        if (
+            layout != SIMT_MMA_PACKED
+            and (bm // root_m_threads) * (bn // root_n_threads) > MAX_REGISTER_BLOCK
+        ):
             return False
     return True
 
@@ -181,6 +220,13 @@ class SimtGemmSite:
     m_tests: tuple[str, ...]
     n_tests: tuple[str, ...]
     k_tests: tuple[str, ...]
+    # The program of the ``packed`` layout, and what its names start with.
+    packed: PackedGemm | None = None
+    packed_prefix: str = ""
+
+
+def _transposed(access: Callable[[str, str], str]) -> Callable[[str, str], str]:
+    return lambda first, second: access(second, first)
 
 
 def _inside_tests(
@@ -222,6 +268,46 @@ def k_step_tests(
     return _inside_tests(int(size))
 
 
+def _operand_tile(
+    env: CompileEnvironment,
+    source: torch.Tensor,
+    access: Callable[[str, str], str],
+    *,
+    extent: int,
+    size: int,
+    offset_var: str,
+    begin: sympy.Expr | None,
+    row_tests: tuple[str, ...],
+    k_contiguous: bool,
+    k_steps: StepRange,
+) -> OperandTile:
+    """How the packed layout stages the operand read by ``access(row, k)``, for a
+    grid axis that starts at row ``begin``."""
+    element = ast.parse(access("row", "step"), mode="eval").body
+    assert isinstance(element, ast.Subscript) and isinstance(element.slice, ast.Tuple)
+    dims = [ast.unparse(index) for index in element.slice.elts]
+    first = int(begin) if begin is not None and begin.is_Integer else None
+    row_multiple = 1 if first is None else math.gcd(first, extent, size)
+    return OperandTile(
+        access=access,
+        strides=tuple(
+            env.known_stride(source, dim) if env.traced_strides_hold(source) else None
+            for dim in range(source.ndim)
+        ),
+        extent=extent,
+        offset_var=offset_var,
+        row_tests=row_tests,
+        k_contiguous=k_contiguous,
+        whole_packets=operand_whole_packets(
+            env,
+            source,
+            dims=(dims.index("row"), dims.index("step")),
+            k_contiguous=k_contiguous,
+            multiple=k_steps.multiple if k_contiguous else row_multiple,
+        ),
+    )
+
+
 def mark_simt_gemm(
     cg: GenerateAST,
     *,
@@ -246,6 +332,7 @@ def mark_simt_gemm(
     rhs_load: Node,
     lhs_source: torch.Tensor,
     rhs_source: torch.Tensor,
+    k_steps: StepRange,
     k_tests: tuple[str, ...],
     m_local: str,
     n_local: str,
@@ -271,7 +358,8 @@ def mark_simt_gemm(
         raise _reject("thread counts must divide the output tile")
     rm = bm // threads_m
     rn = bn // threads_n
-    if rm * rn > MAX_REGISTER_BLOCK:
+    layout = simt_mma_layout(df.config)
+    if layout != SIMT_MMA_PACKED and rm * rn > MAX_REGISTER_BLOCK:
         raise _reject(f"register block {rm}x{rn} exceeds {MAX_REGISTER_BLOCK}")
     elements_fn = getattr(strategy, "_elements_per_thread_for_block", None)
     lane_vars = getattr(strategy, "_lane_var_by_block", None)
@@ -301,7 +389,51 @@ def mark_simt_gemm(
         for size in source.shape
     ):
         raise _reject("rows and k steps are counted in 32 bits")
+    m_tests = _tile_tests(grid, m_block_id, bm, m_size)
+    n_tests = _tile_tests(grid, n_block_id, bn, n_size)
     sites = df.cute_state.lanes.simt_gemm_sites
+    packed = None
+    if layout == SIMT_MMA_PACKED:
+        from ..compile_environment import CompileEnvironment
+
+        env = CompileEnvironment.current()
+        lhs = _operand_tile(
+            env,
+            lhs_source,
+            lhs_access,
+            extent=bm,
+            size=m_size,
+            offset_var=m_offset_var,
+            begin=grid.block_id_to_info[m_block_id].begin_expr,
+            row_tests=m_tests,
+            k_contiguous=lhs_k_contiguous,
+            k_steps=k_steps,
+        )
+        rhs = _operand_tile(
+            env,
+            rhs_source,
+            _transposed(rhs_access),
+            extent=bn,
+            size=n_size,
+            offset_var=n_offset_var,
+            begin=grid.block_id_to_info[n_block_id].begin_expr,
+            row_tests=n_tests,
+            k_contiguous=rhs_k_contiguous,
+            k_steps=k_steps,
+        )
+        planned = packed_gemm(
+            lhs=lhs,
+            rhs=rhs,
+            bk=bk,
+            steps=k_steps,
+            k_tests=k_tests,
+            total_threads=total_threads,
+            groups=simt_mma_k_groups(df.config),
+            shared_capacity=target_facts.per_cta_smem_capacity_bytes(env.device),
+        )
+        if isinstance(planned, str):
+            raise _reject(f"the packed layout has no program: {planned}")
+        packed = planned
     site = SimtGemmSite(
         identity=len(sites),
         bm=bm,
@@ -338,10 +470,12 @@ def mark_simt_gemm(
         base_a=df.new_var("simt_base_a"),
         base_b=df.new_var("simt_base_b"),
         tid_var=df.new_var("simt_tid"),
-        layout=simt_mma_layout(df.config),
-        m_tests=_tile_tests(grid, m_block_id, bm, m_size),
-        n_tests=_tile_tests(grid, n_block_id, bn, n_size),
+        layout=layout,
+        m_tests=m_tests,
+        n_tests=n_tests,
         k_tests=k_tests,
+        packed=packed,
+        packed_prefix=reserve_prefix(df.new_var) if packed is not None else "",
     )
     sites.append(site)
     if site.layout == "blocked" and (rm % 4 == 0 or rn % 4 == 0):
@@ -611,10 +745,7 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
             + f"    {store}\n"
         )
 
-    def transposed(access: Callable[[str, str], str]) -> Callable[[str, str], str]:
-        return lambda n_expr, k_expr: access(k_expr, n_expr)
-
-    rhs_access = transposed(site.rhs_access)
+    rhs_access = _transposed(site.rhs_access)
     operands = (
         (
             site.stage_a,
@@ -776,11 +907,22 @@ def lower_simt_gemm(
         marker_parent, marker_index = path[-1]
         assignment = marker_parent[marker_index]
         assert isinstance(assignment, ast.Assign)
-        assignment.value = cast(
-            "ast.expr",
-            expr_from_string(f"{site.s_c}[{site.m_local}, {site.n_local}]"),
-        )
-        program = _program(site, original.iter)
+        if site.packed is not None:
+            finished = finished_element(
+                site.packed, site.packed_prefix, site.m_local, site.n_local
+            )
+            program = packed_program(
+                site.packed,
+                site.packed_prefix,
+                linear_tid=site.linear_tid,
+                k_offset_var=site.k_offset_var,
+                k_iter=original.iter,
+                k_end_expr=site.k_end_expr,
+            )
+        else:
+            finished = f"{site.s_c}[{site.m_local}, {site.n_local}]"
+            program = _program(site, original.iter)
+        assignment.value = cast("ast.expr", expr_from_string(finished))
         inner = next(
             i
             for i, (statements, _index) in enumerate(path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import TYPE_CHECKING
 
@@ -21,9 +22,16 @@ from ...cute_fx_walk import walk_carrier_to_tcgen05_matmul
 from ...matmul_utils import cute_matmul_root_placements
 from ...mma_support import cute_fp32_dot_uses_tf32
 from ...simt_gemm import MAX_REGISTER_BLOCK
+from ...simt_gemm import SIMT_MMA_K_GROUPS
+from ...simt_gemm import SIMT_MMA_K_GROUPS_KEY
 from ...simt_gemm import SIMT_MMA_KEY
 from ...simt_gemm import SIMT_MMA_LAYOUT_KEY
 from ...simt_gemm import SIMT_MMA_LAYOUTS
+from ...simt_gemm import SIMT_MMA_PACKED
+from ...simt_gemm import simt_mma_layouts
+from ...simt_gemm_packed import MAX_PACKED_REGISTER_BLOCK
+from ...simt_gemm_packed import packed_block
+from ...simt_gemm_packed import packets_divide
 from .cute import _seq_config_list
 
 if TYPE_CHECKING:
@@ -51,6 +59,11 @@ _TILE_LADDER: tuple[tuple[int, int, int, int], ...] = (
     (32, 32, 16, 16),
 )
 _K_STEPS: tuple[int, ...] = (8, 16)
+# The packed layout's tiles (sm_100 on), and the most tiles, and splits of a
+# tile, that are seeded: ``_packed_tile_cost`` ranks them.
+_PACKED_TILES: tuple[int, ...] = (128, 64, 32, 16)
+_PACKED_MIN_TILE = 512
+_PACKED_SEEDS = 5
 # CTAs per SM the grid-scaling tunable (a split-K factor) is sized for: one
 # wave with a little slack, and a second seed with enough CTAs for two
 # resident CTAs per SM.
@@ -63,6 +76,64 @@ _OTHER_TILE = 16
 # 100-config search ends, and the thread moves a search makes from the lead of
 # another) is under "Four warps" in the class docstring.
 _LEAD_THREADS = 128
+
+
+def _packed_shape(
+    bm: int, bn: int, bk_low: int, bk_high: int
+) -> tuple[int, int, int] | None:
+    """``(threads, k groups, k step)`` for a packed tile, or None.
+
+    128 threads, or 64 for a tile whose packets those do not divide.  The
+    fewest groups that give a thread a register block of 8x8, or four where
+    none does.  And the deeper k step where the two buffers of both operands
+    take at most 512 bytes a thread, so that an SM's shared memory holds three
+    CTAs of 128 threads.
+    """
+    for threads in (128, 64):
+        groups = next(
+            (
+                groups
+                for groups in SIMT_MMA_K_GROUPS
+                if bm * bn * groups >= MAX_REGISTER_BLOCK * threads
+            ),
+            SIMT_MMA_K_GROUPS[-1],
+        )
+        if bm * bn * groups > MAX_PACKED_REGISTER_BLOCK * threads:
+            continue
+        deep = 2 * (bm + bn) * 64 * 4 <= 512 * threads
+        for bk in (64, 32, 16, 8) if deep else (32, 16, 8):
+            # (the operands' storage orders are the kernel arguments': a seed
+            # has a program for each of them)
+            if (
+                bk_low <= bk <= bk_high
+                and bk % (4 * groups) == 0
+                and packed_block(bm, bn, threads, groups) is not None
+                and all(
+                    packets_divide(extent, bk, threads, k_contiguous=k_contiguous)
+                    for extent in (bm, bn)
+                    for k_contiguous in (False, True)
+                )
+            ):
+                return threads, groups, bk
+    return None
+
+
+def _packed_tile_cost(
+    bm: int, bn: int, ctas: int, num_sm: int, register_block: int
+) -> float:
+    """The relative time of a packed GEMM cut into ``ctas`` tiles of ``bm x
+    bn``: 1 for SMs that are busy to the end with multiply-adds alone.
+
+    Three things decide it.  SMs are idle while others finish the last wave:
+    1024 CTAs are 6.7 for each of 152 SMs, and the launch takes 7.  A k step
+    of a tile copies ``bm + bn`` elements for ``bm * bn`` multiply-adds.  And
+    an SM hides less of the latencies with a single CTA, or with register
+    blocks so large that its register file holds two.
+    """
+    waves = -(-ctas // num_sm) * num_sm / ctas
+    alone = 1.05 if ctas <= num_sm else 1.0
+    large = 1.08 if register_block > MAX_REGISTER_BLOCK else 1.0
+    return waves * alone * large * (1 + 7 / bm + 7 / bn)
 
 
 def _grid_scaling_tunable(
@@ -85,7 +156,12 @@ def _grid_scaling_tunable(
     info = env.block_sizes[extra[0]]
     extent = info.size
     source = info.block_size_source
-    if not isinstance(extent, int) or not isinstance(source, FixedBlockSizeSource):
+    # (an empty axis has no CTAs to size)
+    if (
+        not isinstance(extent, int)
+        or extent < 1
+        or not isinstance(source, FixedBlockSizeSource)
+    ):
         return None
     value = source.value
     if not isinstance(value, torch.SymInt):
@@ -286,6 +362,13 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
     launch shares one thread block across phases and cannot host the GEMM's
     thread layout.
 
+    **On a device that has the packed layout** (sm_100 on) every seed is one
+    of it, at most ``_PACKED_SEEDS``, in the order of ``_packed_tile_cost``
+    (with the split-K tunable at the values that fill a wave or two, and the
+    other phases' tiles sized for a wave), and the first is the lead of an
+    output of static extents.  The rest of this text, the ladder and its lead,
+    is about the other devices and about outputs too narrow for those tiles.
+
     **The lead seed of a split-K GEMM behind a barrier** (``lead_seed_config``;
     the kernel's own tunable sets the K split, each split's partial tile goes
     to a workspace, and a later phase reduces the workspace).  The list has
@@ -408,10 +491,11 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
         """The seed a search that times few seeds takes first (class
-        docstring), one of ``get_seed_configs``; None for a kernel that is
-        not a split-K GEMM whose partials a phase behind a barrier reduces,
-        whose M or N is not static, whose output is not two ladder tiles a
-        side or whose tunable has no split that fills one wave."""
+        docstring), one of ``get_seed_configs``.  None where M or N is not
+        static and, for seeds that are not of the packed layout, for a kernel
+        that is not a split-K GEMM whose partials a phase behind a barrier
+        reduces, whose output is not two ladder tiles a side or whose tunable
+        has no split that fills one wave."""
         return cls._seeds(env, device_ir)[1]
 
     @classmethod
@@ -527,6 +611,66 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
                 {scaling[0]: value}
                 for value in _grid_scaling_values(env, scaling, tiles)
             ]
+
+        if SIMT_MMA_PACKED in simt_mma_layouts(spec.target_device_capability):
+            # Two multiply-adds an instruction: every other layout is slower.
+            lows = {block_id: fragments[block_id].low for block_id in other_values}
+            others = _wave_tiles(env, device_ir, root, other_values, lows)
+            num_sm = max(spec.num_sm, 1)
+            ranked = []
+            for bm, bn in itertools.product(_PACKED_TILES, repeat=2):
+                if bm * bn < _PACKED_MIN_TILE or not (
+                    fragments[m].low <= bm <= fragments[m].high
+                    and fragments[n].low <= bn <= fragments[n].high
+                ):
+                    continue
+                tiles = (
+                    -(-fact.static_m // bm) * -(-fact.static_n // bn)
+                    if fact.static_m and fact.static_n
+                    else num_sm
+                )
+                for override in wave_splits(bm, bn) or [{}]:
+                    ctas, partials, bk_high = tiles, 0.0, fragments[k].high
+                    if scaling is not None:
+                        _name, extent, expression = scaling
+                        split = Config.from_dict({**base, **override})
+                        block = expression.evaluate(split)
+                        splits = -(-extent // block)
+                        # A partial element costs a store, a load and an add.
+                        ctas, partials = tiles * splits, 64 * splits / extent
+                        bk_high = min(bk_high, block)
+                    shape = _packed_shape(bm, bn, fragments[k].low, bk_high)
+                    if shape is None:
+                        continue
+                    threads, groups, bk = shape
+                    cost = partials + _packed_tile_cost(
+                        bm, bn, ctas, num_sm, bm * bn * groups // threads
+                    )
+                    ranked.append((cost, bm, bn, shape, override))
+            # (of two equal tiles the wider one: turning a row-major left
+            # operand around costs more than copying the right one)
+            ranked.sort(key=lambda entry: (entry[0], -entry[2]))
+            packed = []
+            for _cost, bm, bn, (threads, groups, bk), override in ranked:
+                # Neighbouring threads store neighbouring elements.
+                threads_n = min(bn, threads)
+                packed.append(
+                    seed(
+                        {**others, m: bm, n: bn, k: bk},
+                        {
+                            **other_threads,
+                            m: threads // threads_n,
+                            n: threads_n,
+                            k: 0,
+                        },
+                        SIMT_MMA_PACKED,
+                        {**override, SIMT_MMA_K_GROUPS_KEY: groups},
+                    )
+                )
+            if packed:
+                static = all(type(env.block_sizes[axis].size) is int for axis in (m, n))
+                packed = dedupe_configs(packed)[:_PACKED_SEEDS]
+                return packed, packed[0] if static else None
 
         k_steps = [bk for bk in _K_STEPS if fragments[k].low <= bk <= fragments[k].high]
         result = []

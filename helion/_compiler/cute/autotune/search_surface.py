@@ -444,6 +444,7 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "cute_gathered_mma_stages",
         "cute_register_chain",
         "cute_simt_mma",
+        "cute_simt_mma_k_groups",
         "cute_simt_mma_layout",
         FRAGMENT_MMA_KEY,
         RING_MMA_KEY,
@@ -5256,7 +5257,9 @@ def _normalize_cute_register_chain(
 def _normalize_cute_simt_mma(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    from ..simt_gemm import SIMT_MMA_LAYOUTS
+    from ..simt_gemm import SIMT_MMA_K_GROUPS
+    from ..simt_gemm import SIMT_MMA_K_GROUPS_KEY
+    from ..simt_gemm import simt_mma_layouts
 
     key = "cute_simt_mma"
     if key in config:
@@ -5271,16 +5274,19 @@ def _normalize_cute_simt_mma(
     # The layout is inert while the GEMM is off (a flat field keeps its
     # default there, and the strict coverage round trip must stay the
     # identity); only an unknown value is invalid.
-    layout_key = "cute_simt_mma_layout"
-    if layout_key not in config:
-        return
-    if config[layout_key] not in SIMT_MMA_LAYOUTS:
-        if fix_invalid:
-            config[layout_key] = SIMT_MMA_LAYOUTS[0]
-        else:
-            raise InvalidConfig(
-                f"cute_simt_mma_layout must be one of {SIMT_MMA_LAYOUTS}"
-            )
+    for option, choices in (
+        (
+            "cute_simt_mma_layout",
+            simt_mma_layouts(config_spec.target_device_capability),
+        ),
+        (SIMT_MMA_K_GROUPS_KEY, SIMT_MMA_K_GROUPS),
+    ):
+        # (By type as well: 2.0 and True are equal to choices.)
+        value = config.get(option, choices[0])
+        if type(value) is not type(choices[0]) or value not in choices:
+            if not fix_invalid:
+                raise InvalidConfig(f"{option} must be one of {choices}")
+            config[option] = choices[0]
 
 
 def _normalize_cute_proven_bounds(
@@ -8629,10 +8635,16 @@ def cute_flat_fields(
                 else (False,),
             )
         if config_spec.cute_simt_mma_enabled:
-            from ..simt_gemm import SIMT_MMA_LAYOUTS
+            from ..simt_gemm import SIMT_MMA_K_GROUPS
+            from ..simt_gemm import SIMT_MMA_K_GROUPS_KEY
+            from ..simt_gemm import SIMT_MMA_PACKED
+            from ..simt_gemm import simt_mma_layouts
 
+            layouts = simt_mma_layouts(capability)
             fields["cute_simt_mma"] = EnumFragment((False, True))
-            fields["cute_simt_mma_layout"] = EnumFragment(SIMT_MMA_LAYOUTS)
+            fields["cute_simt_mma_layout"] = EnumFragment(layouts)
+            if SIMT_MMA_PACKED in layouts:
+                fields[SIMT_MMA_K_GROUPS_KEY] = EnumFragment(SIMT_MMA_K_GROUPS)
         # CuTe's SIMT search normally has no pid_type coordinate.  A
         # metadata-specialized compiler seed may nevertheless prove one
         # exact 3-D ``xyz`` launch safe after the earlier, deliberately
