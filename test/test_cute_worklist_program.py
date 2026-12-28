@@ -406,6 +406,30 @@ _GENERIC_BLOCK_SIZES = (
 )
 
 
+def test_program_runtime_cannot_replace_the_device_function(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    require_cute_codegen()
+    with cute_epilogue.gb300_render_target():
+        bound = wp.gated._bind_isolated((*wp.operands(n=512, width=256), "swiglu"))
+        assert bound.host_function is not None
+        monkeypatch.setattr(bound.host_function.definition, "name", "tc_prog")
+        monkeypatch.setattr(bound.kernel, "name", "tc_prog")
+        code = bound.to_code(bound.config_spec.default_config())
+    tree = ast.parse(code)
+    (helper,) = [
+        alias.asname
+        for stmt in tree.body
+        if isinstance(stmt, ast.Import)
+        for alias in stmt.names
+        if alias.name.endswith("._tcgen05_worklist_program_runtime")
+    ]
+    assert helper != "_helion_tc_prog"
+    assert f"{helper}.lanes_hold(" in code
+    assert "def _helion_tc_prog(" in code
+    assert "_launcher(_helion_tc_prog," in code
+
+
 def test_worklist_admission_and_generic_split_exchange_have_separate_layouts() -> None:
     """The worklist gate keeps its native plan; ordinary configs use a proved exchange."""
     require_cute_codegen()

@@ -96,6 +96,8 @@ from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
 from .._compiler.loop_dependency_checker import _storage_id
 from .._compiler.loop_dependency_checker import written_storage_ids
+from .._compiler.output_code_utils import needs_kernel_scope
+from .._compiler.output_code_utils import scope_kernel_globals
 from .._compiler.output_header import assert_no_conflicts
 from .._compiler.runtime_tensor_guards import _CanonicalLayoutClassifier
 from .._compiler.tensor_utils import _holds_none_of_its_own
@@ -7103,6 +7105,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 body_start = len(root.body)
             body_root = ast.Module(body=root.body[body_start:], type_ignores=[])
             ast.fix_missing_locations(body_root)
+            private_globals = needs_kernel_scope(root, self.kernel.name)
         if guarded_facts is not None:
             self.kernel._publish_guard_facts(self, guarded_facts)
         # Export after codegen and outside the fake-tensor environment: backends
@@ -7124,9 +7127,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             body_root = build_dependency_free_code(
                 self, options, import_lines, body_root
             )
-        with measure("BoundKernel.unparse"):
-            body = unparse(body_root, output_origin_lines=output_origin_lines)
         imports = "\n".join(import_lines)
+        with measure("BoundKernel.unparse"):
+            # Exports can add dependencies in either part of the module.
+            # In particular the JAX launcher puts its imports in the header.
+            if private_globals or (
+                (dependency_free or jax_fn)
+                and (
+                    needs_kernel_scope(body_root, self.kernel.name)
+                    or needs_kernel_scope(ast.parse(imports), self.kernel.name)
+                )
+            ):
+                body_root = scope_kernel_globals(body_root, self.kernel.name)
+            body = unparse(body_root, output_origin_lines=output_origin_lines)
         if imports:
             return f"from __future__ import annotations\n\n{imports}\n\n{body}"
         return f"from __future__ import annotations\n\n{body}"

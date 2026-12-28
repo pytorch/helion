@@ -1525,9 +1525,7 @@ class TritonBackend(Backend):
         Helion's wrappers of Inductor's helpers, which run as compiled
         Triton does there and are Inductor's when compiled.  Gluon and
         TileIR kernels, which it does not run, call Inductor's, as before
-        the wrappers.  A kernel in which ``helion_triton_helpers`` can be
-        another binding (KNOWN_GAPS.md,
-        kernel-named-like-a-triton-import-breaks-its-device-code) calls
+        the wrappers. A kernel that reserves ``helion_triton_helpers`` calls
         copies of the wrappers in its own module
         (``_copied_argreduce_helpers``): the kernel's host or device
         function takes the name, its host code binds or reads it (a

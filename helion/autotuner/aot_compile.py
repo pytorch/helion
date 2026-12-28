@@ -22,6 +22,7 @@ exposed as a scalar/container argument or checked by the emitted runtime wrapper
 from __future__ import annotations
 
 import ast
+import builtins
 import contextlib
 import importlib.util
 import inspect
@@ -48,6 +49,8 @@ from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
 from .._compiler.output_code_utils import host_functions_read
 from .._compiler.output_code_utils import imports_helion
+from .._compiler.output_code_utils import scope_kernel_globals
+from .._compiler.output_code_utils import unscoped_kernel_body
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
 from ..runtime.kernel import _index_tensors
@@ -223,7 +226,12 @@ def _config_identifiers(bodies: Iterable[str]) -> set[str]:
 
 
 def _rename_config_symbols(
-    body: str, kernel_name: str, config_idx: int, used: set[str] | None = None
+    body: str,
+    kernel_name: str,
+    config_idx: int,
+    used: set[str] | None = None,
+    *,
+    scoped: bool = False,
 ) -> str:
     """
     Rename module-level symbols so multiple configs coexist in one file.
@@ -242,7 +250,26 @@ def _rename_config_symbols(
             f"standalone AOT file: a name collides with the entry point {host_name!r}"
         )
     used.add(host_name)
-    rename = {kernel_name: host_name}
+    rename = {}
+    if scoped:
+        # Only the host definition and its attachments name this entry.
+        # Reads in functions (even in the host itself) are of the builtin
+        # or library import. Retargeting them would call the variant.
+        tree = ast.parse(body)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == kernel_name:
+                stmt.name = host_name
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == kernel_name
+                    ):
+                        target.value.id = host_name
+        body = ast.unparse(tree)
+    else:
+        rename[kernel_name] = host_name
     device_name = f"_helion_{kernel_name}"
     for name in _module_bindings(body):
         if name == device_name or name.startswith(f"{device_name}_"):
@@ -882,8 +909,11 @@ def generate_standalone_file(
         for backend in list_backends()
         if (native := get_backend_class(backend).aot_runtime_imports())
     ]
+    private_globals = kernel_name in vars(builtins)
     for code in triton_codes:
         imports, body = _split_imports_and_body(code)
+        body, scoped = unscoped_kernel_body(body, kernel_name)
+        private_globals |= scoped
         # A runtime-backed variant can retain its own device helpers. The
         # exact launcher import identifies the backend for this variant.
         native_variants = [
@@ -947,9 +977,11 @@ def generate_standalone_file(
     # Every variant shares the file's imports and module-level names.
     used = _config_identifiers(bodies)
     used.add(kernel_name)
-    used.update(_module_level_names(ast.parse("\n".join(all_imports))))
+    imported = _module_level_names(ast.parse("\n".join(all_imports)))
+    used.update(imported)
+    private_globals |= kernel_name in imported
     bodies = [
-        _rename_config_symbols(body, kernel_name, i, used)
+        _rename_config_symbols(body, kernel_name, i, used, scoped=private_globals)
         for i, body in enumerate(bodies)
     ]
     if n > 1:
@@ -1219,7 +1251,11 @@ def generate_standalone_file(
         parts.extend([f"    ][{select_expr}](*args, **kwargs)", ""])
 
     content = "\n".join(parts)
-    _check_kernel_name_not_shadowed(ast.parse(content), [], kernel_name)
+    tree = ast.parse(content)
+    if not _variants_only and private_globals:
+        content = ast.unparse(scope_kernel_globals(tree, kernel_name)) + "\n"
+    else:
+        _check_kernel_name_not_shadowed(tree, [], kernel_name)
 
     # -- write --------------------------------------------------------------
     if kernel_source_file is not None:

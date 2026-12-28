@@ -3013,9 +3013,8 @@ def test_a_written_nan_stored_by_a_kernel_named_float_is_eagers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store of a written NaN writes the NaN by its bits, with no name
-    that a kernel's own could shadow: the generated module defines the
-    kernel under its name, here ``float`` (KNOWN_GAPS.md,
-    kernel-named-like-a-builtin-breaks-its-generated-code).  Run in Triton's
+    that a kernel's own could shadow. The generated module exports the
+    kernel under its name, here ``float``. Run in Triton's
     CPU interpreter, the store writes eager's positive NaN."""
 
     @helion.kernel(static_shapes=True, autotune_effort="none")

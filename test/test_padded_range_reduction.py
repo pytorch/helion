@@ -1286,7 +1286,7 @@ def test_interpreted_bfloat16_suffix_adds_values_instead_of_word_encodings(
     # constexpr helpers may construct vector results or resolve a builtin.
     rounders = [
         fn.name
-        for fn in ast.parse(source).body
+        for fn in ast.walk(ast.parse(source))
         if isinstance(fn, ast.FunctionDef)
         and [arg.arg for arg in fn.args.args] == ["left", "right", "multiply"]
         and any(
