@@ -2040,7 +2040,18 @@ def test_export_classifier_identity_and_input_projection_match_bound_kernel(
         )
     )
     assert observed == expected
-    assert {guard[5] for guard in guards} == {("data_ptr",), ("storage_span",)}
+    assert {guard[5] for guard in guards} == {
+        ("data_ptr", "storage_span"),
+        ("storage_span",),
+    }
+    x = torch.empty(38)[1:]
+    storage = x.untyped_storage()[x.element_size() :]
+    other = x.new_empty(0).set_(storage, 0, x.shape, x.stride())
+    assert x.data_ptr() == other.data_ptr()
+    classifiers = _export_classifiers(guards)
+    with_prefix = _export_guard_key((x, *args[1:]), guards, classifiers)
+    no_prefix = _export_guard_key((other, *args[1:]), guards, classifiers)
+    assert with_prefix != no_prefix
     broken = list(guards)
     fields = list(broken[0])
     fields[3] = "0" * 64

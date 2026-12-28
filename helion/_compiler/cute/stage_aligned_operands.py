@@ -818,6 +818,8 @@ def _tma_shifted_lhs_names(
     k_size = int(lhs_tensor.size(1))
     n_size = int(rhs_tensor.size(1))
     ptr_mod16 = bound.data_ptr() % 16
+    if bound.storage_offset() * bound.element_size() < ptr_mod16:
+        return set()
     s0 = int(lhs_tensor.stride(0))
     plain_output = ptr_mod16 == 0 and _has_plain_16bit_tma_gemm_store(
         host, lhs, rhs, m_size, n_size

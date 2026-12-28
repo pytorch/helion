@@ -18440,6 +18440,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
         from ...cute_mma import host_function_matmul_output_staging
+        from ...cute_mma import host_function_matmul_stores_tiles
         from ...cute_mma import host_function_prologue_tma_store_provable
 
         # Codegen proves a pointer-preserving host view operand through its
@@ -18484,6 +18485,15 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         tcgen05_state.matmul_inputs_tma_provable = inputs_provable
         if tcgen05_state.prologue_active:
             tcgen05_state.prologue_tma_store_available = prologue_tma_store
+            tcgen05_state.matmul_stores_tiles = host_function_matmul_stores_tiles(
+                env, host_function
+            )
+            if inputs_provable and "flat" in tcgen05_state.allowed_pid_types:
+                from ...runtime_hooks import _narrow_prologue_pid_types
+
+                _narrow_prologue_pid_types(
+                    host_function, env.config_spec, inputs_aligned=True
+                )
         if tcgen05_state.unbatched_pair128_m_edge and not provable:
             # The bound base-pointer proof declined TMA (e.g. a zero-offset
             # tensor whose data_ptr() is not 16-byte aligned). Restore the

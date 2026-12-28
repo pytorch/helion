@@ -19,7 +19,9 @@ from helion._testing import DEVICE
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -245,6 +247,80 @@ class TestCuteTcgen05TmaShiftedCPU(unittest.TestCase):
             )._bind_isolated((x_nc, w_rg))
             self.assertFalse(bk_nc.config_spec.tcgen05.prologue_active)
 
+    def test_shifted_rows_use_tma_across_output_edges(self) -> None:
+        with mock_cuda_unavailable(), cpu_target():
+            for m, n, k, offset in (
+                (64, 128, 1024, 1),
+                (128, 256, 1024, 1),
+                (256, 128, 1024, 1),
+                (100, 512, 4096, 1),
+                (200, 512, 4096, 1),
+                (128, 384, 4096, 1),
+                (320, 264, 1024, 1),
+                (300, 264, 1000, 1),
+                (300, 96, 1000, 1),
+                (512, 136, 1024, 1),
+                (300, 256, 1024, 1),
+                (512, 384, 256, 1),
+                (509, 384, 251, 3),
+            ):
+                stride = (k + offset + 7) // 8 * 8
+                a = torch.empty((m, stride), dtype=torch.bfloat16)[
+                    :, offset : offset + k
+                ]
+                b = torch.empty((k, n), dtype=a.dtype)
+                bound = cpu_bind(_unaligned_a_gemm, (a, b))
+                code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn("_cute_mask_range_u4_b16", code)
+                self.assertIn(f"cute.domain_offset((0, cutlass.Int32(-{offset}))", code)
+                self.assertIn(f"x.storage_offset() < {offset}", code)
+                self.assertNotIn("_helion_stage_copy", code)
+                self.assertNotIn("for _load_i", code)
+
+    def test_shifted_rows_keep_the_prologue_on_partial_m_and_k(self) -> None:
+        with gb300_target(), forbid_cuda_work():
+            a = torch.empty((96, 96), dtype=torch.bfloat16)[:, 6:86]
+            b = torch.empty((80, 600), dtype=a.dtype)[:, :592]
+            bound = _unaligned_a_gemm_relu._bind_isolated((a, b))
+            code = bound.to_code(bound.config_spec.default_config())
+            self.assertIn("_cute_mask_range_u4_b16", code)
+            self.assertIn("cute.gemm(", code)
+
+    def test_shifted_rows_require_space_for_the_prefix(self) -> None:
+        with mock_cuda_unavailable(), cpu_target():
+            dtype = torch.bfloat16
+            data = bytearray(2 * 300 * 1008 + 16)
+            start = -torch.frombuffer(data, dtype=dtype).data_ptr() % 16
+            parent = torch.frombuffer(data, dtype=dtype, offset=start, count=300 * 1008)
+            view = parent.view(300, 1008)[:, 1:1001]
+            other = torch.frombuffer(
+                data, dtype=dtype, offset=start + 2, count=300 * 1008
+            )
+            no_prefix = other.view(300, 1008)[:, :1000]
+            self.assertEqual(view.data_ptr(), no_prefix.data_ptr())
+            w = torch.empty((1000, 264), dtype=dtype)
+            with_prefix = _unaligned_a_gemm.bind((view, w))
+            without = _unaligned_a_gemm.bind((no_prefix, w))
+            self.assertIsNot(with_prefix, without)
+            self.assertIn(
+                "_cute_mask_range_u4_b16",
+                with_prefix.to_code(with_prefix.config_spec.default_config()),
+            )
+            self.assertIn(
+                "_helion_stage_copy",
+                without.to_code(without.config_spec.default_config()),
+            )
+
+    def test_shifted_rows_keep_staging_without_a_device_prologue(self) -> None:
+        with mock_cuda_unavailable(), cpu_target():
+            for m, n, k in ((32, 128, 8192), (8192, 256, 32), (256, 32, 1024)):
+                a = torch.empty((m, k + 8), dtype=torch.bfloat16)[:, 1 : 1 + k]
+                b = torch.empty((k, n), dtype=a.dtype)
+                bound = cpu_bind(_unaligned_a_gemm, (a, b))
+                code = bound.to_code(bound.config_spec.default_config())
+                self.assertIn("_helion_stage_copy", code)
+                self.assertIn("tcgen05_ab_tma", code)
+
     def test_tma_shifted_seeds_clc_epi32_and_hides_invalid_search_knobs(self) -> None:
         with cpu_target():
             x = torch.empty((8192, 4095), dtype=torch.bfloat16)
@@ -291,42 +367,6 @@ class TestCuteTcgen05TmaShiftedCPU(unittest.TestCase):
             bk.config_spec.normalize(epi64_cfg, _fix_invalid=False)
             self.assertIn("mask_range_u4_b16", bk.to_code(helion.Config(**epi64_cfg)))
 
-            # Shapes outside the guaranteed default-seed envelope (Case A:
-            # M not in {64} U 128Z or N not in {128} U 256Z; Case B: N % 256 != 0)
-            # keep host staging instead of dropping into slow SIMT.
-            for m_un, k_un, n_un in (
-                (100, 4096, 512),
-                (200, 4096, 512),
-                (128, 4096, 384),
-                (320, 1024, 264),
-                (300, 1000, 264),
-                (512, 1024, 136),
-                (300, 1024, 256),
-            ):
-                a_un = torch.empty((m_un, k_un + 8), dtype=torch.bfloat16)[
-                    :, 1 : 1 + k_un
-                ]
-                b_un = torch.empty((k_un, n_un), dtype=torch.bfloat16)
-                bk_un = cpu_bind(_unaligned_a_gemm, (a_un, b_un))
-                self.assertFalse(bk_un.config_spec.tcgen05.prologue_active)
-                code_un = bk_un.to_code(bk_un.config_spec.default_config())
-                self.assertIn("_helion_stage_copy_0_", code_un)
-                self.assertIn("tcgen05_ab_tma", code_un)
-
-            # Admitted Case A boundary shapes lower through tma_shifted on their
-            # default_config() (even under 1-CTA demotion).
-            for m_ok, n_ok in ((64, 128), (128, 256), (256, 128)):
-                a_ok = torch.empty((m_ok, 1032), dtype=torch.bfloat16)[:, 1:1025]
-                b_ok = torch.empty((1024, n_ok), dtype=torch.bfloat16)
-                bk_ok = cpu_bind(_unaligned_a_gemm, (a_ok, b_ok))
-                self.assertEqual(
-                    bk_ok.config_spec.tcgen05.prologue_raw_mode, "tma_shifted"
-                )
-                self.assertIn(
-                    "_cute_mask_range_u4_b16",
-                    bk_ok.to_code(bk_ok.config_spec.default_config()),
-                )
-
             for n_un in (384, 520):
                 a_nb = torch.empty((2048, 1021), dtype=torch.bfloat16)
                 b_nb = torch.empty((1021, n_un), dtype=torch.bfloat16)
@@ -350,6 +390,50 @@ class TestCuteTcgen05TmaShiftedCPU(unittest.TestCase):
 
 
 class TestCuteTcgen05TmaShiftedGPU(unittest.TestCase):
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_shifted_rows_clip_both_axes(self) -> None:
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 requires SM100")
+        # Exercise both 16-bit formats across the four store boundaries.
+        # The explicit one-CTA config uses a 64-row MMA on M below 128.
+        for dtype, m, n, k, shift in (
+            (torch.bfloat16, 512, 384, 256, 1),  # N edge
+            (torch.bfloat16, 509, 384, 251, 3),  # M, N and K edges
+            (torch.float16, 95, 384, 251, 3),  # 64-row MMA, M edge
+            (torch.float16, 92, 264, 1000, 7),  # 64-row MMA, both edges
+        ):
+            stride = (k + shift + 7) // 8 * 8
+            x = torch.full((m + 3, stride), float("nan"), device=DEVICE, dtype=dtype)
+            a = x[2:-1, shift : shift + k].random_(0, 3)
+            b = torch.empty((k, n), device=DEVICE, dtype=dtype).random_(0, 3)
+            bound = _unaligned_a_gemm.bind((a, b))
+            if m < 128:
+                cfg = helion.Config(
+                    block_sizes=[64, 64, 64],
+                    pid_type="persistent_blocked",
+                    tcgen05_cluster_m=1,
+                    tcgen05_cluster_n=1,
+                )
+            else:
+                cfg = bound.config_spec.default_config()
+            code = bound.to_code(cfg)
+            self.assertIn("_cute_mask_range_u4_b16", code)
+            if m < 128:
+                self.assertIn("'bm': 64", code)
+            run = bound.compile_config(cfg)
+            torch.testing.assert_close(
+                run(a, b), (a.float() @ b.float()).to(dtype), rtol=0, atol=0
+            )
+            # Same pointer as a, but the storage starts at that pointer.
+            storage = x.untyped_storage()[a.storage_offset() * x.element_size() :]
+            no_prefix = x.new_empty(0).set_(storage, 0, a.shape, a.stride())
+            self.assertEqual(no_prefix.data_ptr(), a.data_ptr())
+            with self.assertRaisesRegex(RuntimeError, "aligned prefix"):
+                run(no_prefix, b)
+            with self.assertRaisesRegex(RuntimeError, "address residue"):
+                run(x[2:-1, :k], b)
+
     @pytest.mark.cuda
     @skipIfNotCUDA()
     def test_tma_shifted_inf_nan_soundness(self) -> None:

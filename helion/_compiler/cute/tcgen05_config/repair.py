@@ -9889,6 +9889,9 @@ def _fix_cluster_m1_persistent_search_config(
         and type(bn) is int
         and type(bk) is int
         and not batched_one_cta_ragged_ok
+        # The shifted prologue masks its partial K tile and retains TMA
+        # on clipped output tiles. Flattening it drops the prologue.
+        and not surface._tma_shifted_prologue(state)
         and (
             extents[2] < bk
             or (extents[2] % bk != 0 and (extents[0] % bm != 0 or extents[1] % bn != 0))
@@ -9904,10 +9907,9 @@ def _fix_cluster_m1_persistent_search_config(
             )
         )
     ):
-        # 1-CTA persistent TMA requires whole M tiles (except plain ragged
-        # batched GEMMs at bm=128 with whole N >= 64 and K whole or K > bk,
-        # covered by ``tcgen05_one_cta_batched_ragged``) and, on unbatched K
-        # tails, whole output tiles with K > bk
+        # Outside the batched and shifted prologue cases covered by
+        # ``tcgen05_one_cta_ragged``, 1-CTA persistent TMA requires whole
+        # M tiles and, on unbatched K tails, whole output tiles with K > bk
         # (``tcgen05_preserve_tma_for_one_cta_k_tail``); single-K-tile (K < bk)
         # or unproved ragged samples drop TMA and hit the host guard, so
         # flatten them to the flat edge path.

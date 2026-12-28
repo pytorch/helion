@@ -351,7 +351,12 @@ def _specialized_int(
     return int(expression) if not expression.free_symbols else None
 
 
-def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
+_VecAlignment = tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...], bool]
+
+
+def _persistent_vec_alignment_signature(
+    values: Sequence[object],
+) -> _VecAlignment | None:
     """Cache-key facts needed by persistent vector alignment/extent checks."""
     if (
         len(values) != 1
@@ -362,8 +367,15 @@ def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
     tensor = values[0]
     element_size = tensor.element_size()
     max_vector_elements = max(_CUTE_ALIGNMENT_MAX_BYTES // element_size, 1)
+    residue = int(tensor.data_ptr()) % _CUTE_ALIGNMENT_MAX_BYTES
+    # The shifted TensorMap starts at ptr - ptr % 16. A storage that
+    # starts at ptr itself cannot supply those bytes, even for the same
+    # pointer, sizes and strides as a slice with an aligned prefix.
+    has_prefix = (
+        residue % 16 == 0 or int(tensor.storage_offset()) * element_size >= residue % 16
+    )
     return (
-        int(tensor.data_ptr()) % _CUTE_ALIGNMENT_MAX_BYTES,
+        residue,
         tuple(int(size) % max_vector_elements for size in tensor.shape),
         tuple(
             (
@@ -372,15 +384,16 @@ def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
             )
             for stride in tensor.stride()
         ),
+        has_prefix,
     )
 
 
-_PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_matrix_v3"
+_PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_matrix_v4"
 # The same inputs' base residues and stride facts without their size residues:
 # what a runtime-owner binding registers in place of the key above
 # (``key_vec_alignment_by_bases``).  One binding registers one of the two
 # (``_vec_alignment_key``).
-_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_bases_v1"
+_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_bases_v2"
 
 
 def _vec_alignment_key(env: CompileEnvironment) -> str:
@@ -403,13 +416,9 @@ def _base_alignment_matrix_signature(values: Sequence[object]) -> Hashable:
     place of its sizes (the key of a runtime-owner binding,
     ``key_vec_alignment_by_bases``)."""
     return tuple(
-        None if signature is None else (signature[0], None, signature[2])
+        None if signature is None else (signature[0], None, signature[2], signature[3])
         for signature in (
-            cast(
-                "tuple[int, object, object] | None",
-                _persistent_vec_alignment_signature((value,)),
-            )
-            for value in values
+            _persistent_vec_alignment_signature((value,)) for value in values
         )
     )
 
@@ -421,19 +430,28 @@ def _persistent_vec_alignment_prepared_guard(
     """Prepared-call predicate for ``_persistent_vec_alignment_matrix_signature``.
 
     The prepared argument guard pins each source's type, dtype, shape and
-    stride, which fixes every signature component except the base pointer
-    residue; a source whose signature is ``None`` stays a non-tensor.
+    stride. Check the address residue and, when needed, the storage
+    prefix the shifted TensorMap reads.
     """
     namespace: dict[str, object] = {}
     checks: list[str] = []
     for index, (extract, signature) in enumerate(
-        zip(source_extractors, cast("tuple[object, ...]", expected), strict=True)
+        zip(
+            source_extractors,
+            cast("tuple[_VecAlignment | None, ...]", expected),
+            strict=True,
+        )
     ):
         if signature is None:
             continue
-        residue = cast("tuple[int, object, object]", signature)[0]
+        residue, _, _, has_prefix = signature
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
         checks.append(f"{source}.data_ptr() % {_CUTE_ALIGNMENT_MAX_BYTES} == {residue}")
+        if residue % 16:
+            comparison = ">=" if has_prefix else "<"
+            checks.append(
+                f"{source}.storage_offset() * {source}.element_size() {comparison} {residue % 16}"
+            )
     return eval_guard_source(
         f"lambda args: {' and '.join(checks) or 'True'}", namespace
     )
@@ -512,11 +530,11 @@ def _vec_alignment_specialization(
     published, and its code reads its own form's results only."""
     if size_residues:
         name, classifier = (
-            "byte_alignment_matrix_v3",
+            "byte_alignment_matrix_v4",
             _persistent_vec_alignment_matrix_signature,
         )
     else:
-        name, classifier = "byte_alignment_bases_v1", _base_alignment_matrix_signature
+        name, classifier = "byte_alignment_bases_v2", _base_alignment_matrix_signature
     return RuntimeInputSpecialization(
         sources=sources,
         classifier_identity=(
@@ -525,7 +543,7 @@ def _vec_alignment_specialization(
             tuple(map(repr, sources)),
         ),
         classifier=classifier,
-        reusable_tensor_properties=frozenset(("data_ptr",)),
+        reusable_tensor_properties=frozenset(("data_ptr", "storage_span")),
         prepared_guard_factory=_persistent_vec_alignment_prepared_guard,
         optional_in_schema=True,
     )
@@ -654,7 +672,7 @@ def tensor_has_specialized_tma_alignment(
     signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
     if signature is None:
         return False
-    base_residue, _size_residues, stride_facts = signature
+    base_residue, _size_residues, stride_facts, _has_prefix = signature
     # The shared signature retains wider packet-alignment residues, while
     # TensorMap bases and non-contiguous strides require 16-byte alignment.
     return env.input_residues_hold_modulo(16) and tensor_map_describes(
@@ -664,12 +682,12 @@ def tensor_has_specialized_tma_alignment(
 
 def _bound_vec_alignment_signature(
     env: CompileEnvironment, source: Source | None
-) -> tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None:
+) -> _VecAlignment | None:
     """The bound alignment signature of an input source, if it was specialized.
 
     ``_persistent_vec_alignment_signature`` records ``(data_ptr % 32,
     size % max_vector_elements per dim, (stride == 1, stride_bytes % 32) per
-    dim)``, with ``None`` for the size residues in a binding that does not
+    dim, aligned prefix in storage)``, with ``None`` for sizes in a binding that does not
     key them (``key_vec_alignment_by_bases``); the readers below each
     derive one cache-key-backed fact from it without retaining the example
     inputs.
@@ -685,7 +703,7 @@ def _bound_vec_alignment_signature(
     ):
         return None
     signatures = cast(
-        "tuple[tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None, ...]",
+        "tuple[_VecAlignment | None, ...]",
         facts,
     )
     return signatures[specialization.sources.index(source)]
@@ -932,7 +950,7 @@ def cute_tensor_base_mod16(
     tensor: torch.Tensor,
 ) -> int | None:
     """Cache-key-backed ``data_ptr % 16`` residue of ``tensor``, or ``None``
-    when the base alignment is unproven (e.g. ``FakeTensor`` or dynamic stride).
+    when the aligned prefix might be outside storage or the base is unknown.
 
     Reads only ``_bound_vec_alignment_signature`` and compiler-allocation facts,
     so the result is invariant after the example inputs are garbage-collected.
@@ -950,7 +968,7 @@ def cute_tensor_base_mod16(
             return None
         source, offset_bytes = owner
         signature = _bound_vec_alignment_signature(env, source)
-        if signature is None:
+        if signature is None or not signature[3]:
             return None
         return (signature[0] + offset_bytes) % 16
     if env.tensor_storage_is_compiler_allocated(tensor):

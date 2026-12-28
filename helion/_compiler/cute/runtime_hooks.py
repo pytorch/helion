@@ -296,6 +296,21 @@ def record_host_structural_facts(
                     ).default()
                 block_spec.min_size = min_sz
                 block_spec.autotuner_min = min(block_spec.autotuner_min, min_sz)
+    _narrow_prologue_pid_types(host_function, config_spec)
+    if (
+        config_spec.tcgen05.has_col_reduction_sink
+        and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128
+    ):
+        config_spec.tcgen05.cluster_m2_search_constraints = None
+
+
+def _narrow_prologue_pid_types(
+    host_function: HostFunction,
+    config_spec: ConfigSpec,
+    *,
+    inputs_aligned: bool = False,
+) -> None:
+    tc_pro = config_spec.tcgen05
     if (
         tc_pro.prologue_active
         and not (tc_pro.prologue_raw_mode == "tma_shifted" and tc_pro.warp_mma_admitted)
@@ -303,12 +318,19 @@ def record_host_structural_facts(
         and not tc_pro.kernel_has_atomics
         and not tc_pro.has_col_reduction_sink
         and not tc_pro.contraction_under_device_if
-        and any(
-            pid_type.startswith("persistent")
-            for pid_type in config_spec.allowed_pid_types
-        )
         and tcgen05_facts.prologue_tile_bounds_admit_persistent(tc_pro)
     ):
+        if not any(pid.startswith("persistent") for pid in tc_pro.allowed_pid_types):
+            # On a small grid the pair schedule may be absent. Once the
+            # input TensorMaps are proven, one CTA can clip the same boxes.
+            # With only flat left, relu(a) @ b emits dot_acc = dot_acc + ...
+            # for each k instead of cute.gemm(...).
+            if not inputs_aligned or not tcgen05_facts.one_cta_prologue_edges(tc_pro):
+                return
+            restored = tcgen05_facts._two_cta_restorable_persistent_pids(tc_pro)
+            if not restored:
+                return
+            tcgen05_facts._apply_restored_pid_types(tc_pro, restored)
         # Unified operand prologues and side K-reductions lower through
         # tcgen05 only on persistent schedules; disallowing flat (after
         # multi-root, atomic, and block-bound checks) keeps the autotuner's
@@ -325,11 +347,6 @@ def record_host_structural_facts(
             "xyz",
             reason=tcgen05_facts.PROLOGUE_PERSISTENT_PID_REASON,
         )
-    if (
-        config_spec.tcgen05.has_col_reduction_sink
-        and config_spec.tcgen05.matmul_fixed_block_sizes[0] == 128
-    ):
-        config_spec.tcgen05.cluster_m2_search_constraints = None
 
 
 def begin_codegen(bound: BoundKernel[Any]) -> None:

@@ -20,6 +20,8 @@ from typing import cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import torch
+
 # Validated CtaGroup.TWO autotune/runtime envelope for the B200 CuTe path.
 # Re-verify the K-cap runtime and guard-boundary tests before raising the
 # K-tile threshold or broadening the tile shape.
@@ -717,6 +719,28 @@ TCGEN05_STRADDLED_ROW_ROUND_SUBTILES = 2
 TCGEN05_L2_LINE_BYTES = 128
 # The row alignment a TMA descriptor needs (global strides in 16-byte units).
 TCGEN05_TMA_ROW_ALIGN_BYTES = 16
+
+
+def tcgen05_tma_store_extent(extent: int, itemsize: int) -> int:
+    """Elements in whole packets along the contiguous mode of a TMA store."""
+    return extent - extent % (TCGEN05_TMA_ROW_ALIGN_BYTES // itemsize)
+
+
+def tcgen05_tma_store_run(tensor: torch.Tensor) -> int | None:
+    """The dim along which a stored matrix is contiguous.
+
+    A dim of one element can have stride 1 as well. A contiguous [M, N, 1]
+    output runs along N and an [M, 1] output along M.
+    """
+    return next(
+        (
+            dim
+            for dim in reversed(range(tensor.ndim))
+            if tensor.stride(dim) == 1
+            and not (isinstance(size := tensor.shape[dim], int) and size == 1)
+        ),
+        None,
+    )
 
 
 def tcgen05_rows_straddle_l2_lines(row_bytes: int) -> bool:

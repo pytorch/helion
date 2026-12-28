@@ -3425,6 +3425,7 @@ def enable_cute_tcgen05_search(
             or batched_one_cta_ragged
             or dense_swap_ab_admitted
             or plan.swapped_prologue_narrow_n
+            or prologue_raw_mode == "tma_shifted"
         ),
         enable_cluster_m2_search=allow_cluster_m2_search,
         cluster_m2_static_k=static_k if allow_cluster_m2_search else None,

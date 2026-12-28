@@ -1867,6 +1867,21 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
                 offset,
             )
 
+    def test_vec_alignment_prepared_guard_distinguishes_storage_prefix(self) -> None:
+        backing = torch.empty(64, dtype=torch.bfloat16)
+        view = backing[1:17]
+        storage = backing.untyped_storage()[backing.element_size() :]
+        other = backing.new_empty(0).set_(storage, 0, view.shape, view.stride())
+        self.assertEqual(view.data_ptr(), other.data_ptr())
+        for original, changed in ((view, other), (other, view)):
+            expected = _persistent_vec_alignment_matrix_signature((original,))
+            guard = _persistent_vec_alignment_prepared_guard(
+                (lambda args: cast("Hashable", args[0]),), expected
+            )
+            self.assertTrue(guard((original,)))
+            self.assertFalse(guard((changed,)))
+            self.assertFalse(guard((backing[:16],)))
+
     def test_storage_disjoint_prepared_guard_matches_classifier(self) -> None:
         sources = tuple(
             (lambda args, _index=index: cast("Hashable", args[_index]))

@@ -2911,6 +2911,25 @@ def _config_is_two_cta_mma(
 PROLOGUE_PERSISTENT_PID_REASON = "operand prologues lower on persistent schedules"
 
 
+def one_cta_prologue_edges(state: CuteTcgen05Config) -> bool:
+    """The transform stays in the input TMA box and has no separate stores, and
+    the epilogue stores its tile in place."""
+    return (
+        state.prologue_active
+        and state.matmul_stores_tiles
+        and state.prologue_side in ("A", "B")
+        and state.prologue_raw_mode == "inplace"
+        and not state.prologue_is_batched
+        and not state.prologue_paired_k
+        and not state.prologue_has_side_store
+        and not state.prologue_side_2d_modes
+        and not state.a_side_k_reduction
+        and not state.swap_ab
+        and not state.has_reduction_sink
+        and not state.aux_kernel_detected
+    )
+
+
 def prologue_tile_bounds_admit_persistent(state: CuteTcgen05Config) -> bool:
     """Whether static extents and per-axis block bounds admit at least one
     persistent operand-prologue tile supported by
