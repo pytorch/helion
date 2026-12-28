@@ -1319,6 +1319,381 @@ class TestSoftmaxDivision(TestCase):
         self.assertNotIn('float("nan")', block)
 
 
+class TestRdimParts(TestCase):
+    def test_weight_before_parts(self):
+        def fn(a, b, w):
+            return (w * torch.cat((a, b), -1).float()).sum(-1)
+
+        # Each half of w is a parameter of its own, whose rdim is a part's: w[:],
+        # read first, would name an rdim of 2304 elements. CuTe loads w[0:1152]
+        # an element at a time where Helion rolls the rdim, and in0[:] in packets.
+        (source,) = helion_sources(
+            fn,
+            cuda_tensor(37, 1152, dtype=torch.bfloat16),
+            cuda_tensor(37, 1152, dtype=torch.bfloat16),
+            cuda_tensor(2304),
+            backend="cute",
+        )
+        self.assertIn(" = in0[:]\n", source)
+        self.assertIn(" = in2[:]\n", source)
+        self.assertIn("rdim = in0[:].size(0)", source)
+
+    def test_reduce_flattened_cat(self):
+        def fn(a, b, wa, wb):
+            t = torch.cat((a.float() + wa.float(), b.float() + wb.float()), -2)
+            t = t.flatten(-2)
+            m = t.abs().amax(-1, keepdim=True)
+            return t * m, m + 1
+
+        # r // 16 < 72 cuts the rdim at 1152. Not a literal power of two,
+        # so hl.arange(1152) would not share the dim of in0[tile_x, :].
+        for backend in ("cute", "triton"):
+            args = [
+                cuda_tensor(*shape, dtype=torch.float16)
+                for shape in ((37, 72, 16), (37, 72, 16), (16,), (16,))
+            ]
+            (source,) = helion_sources(fn, *args, backend=backend)
+            self.assertNotIn("extra_mask=", source)
+            self.assertNotIn("torch.where", source)
+            self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+            self.assertEqual(source.count("torch.maximum("), 1)
+            self.assertEqual(source.count("torch.amax("), 1)
+            self.assertEqual(source.count("out0[tile_x, :] ="), 1)
+            self.assertEqual(source.count("out1[tile_x, :] ="), 1)
+            self.assertEqual(source.count("out2[tile_x] ="), 1)
+
+    def test_shared_statistics(self):
+        def fn(a, b):
+            t = torch.cat((a, b), -1).float()
+            v, m = torch.var_mean(t, -1, correction=0, keepdim=True)
+            return (t - m) * torch.rsqrt(v + 1e-5)
+
+        def parts(k):
+            return cuda_tensor(37, k, dtype=torch.bfloat16)
+
+        (source,) = helion_sources(fn, parts(96), parts(96))
+        self.assertNotIn("extra_mask=", source)
+        # Both Welford nodes use the same two statistics, each one sum of
+        # a + b: a sum per part would cross the threads twice as often. There
+        # is one denominator for the whole rdim, never a mean of the two
+        # variances.
+        self.assertEqual(source.count("torch.sum("), 2)
+        self.assertIn(" = 192.0", source)
+        self.assertNotIn(" = 96.0", source)
+        self.assertEqual(source.count("torch.rsqrt("), 1)
+        (unequal,) = helion_sources(fn, parts(64), parts(96))
+        self.assertEqual(unequal.count("extra_mask="), 2)
+
+    def test_multiple_parts(self):
+        def fn(*parts):
+            return torch.cat(parts, -1).amax(-1)
+
+        parts = [cuda_tensor(37, 96, dtype=torch.float16) for _ in range(5)]
+        (three,) = helion_sources(fn, *parts[:3])
+        self.assertNotIn("extra_mask=", three)
+        self.assertEqual(three.count("torch.maximum("), 2)
+        self.assertEqual(three.count("torch.amax("), 1)
+        # Inductor reads a buffer of four inputs from memory, once written: a
+        # cat of five is computed first, for the reductions to read whole.
+        (five,) = helion_sources(fn, *parts)
+        self.assertEqual(five.count("extra_mask="), 5)
+        self.assertEqual(five.count("torch.amax("), 1)
+
+    def test_every_reduction_takes_its_parts_together(self):
+        def reduced(reduce, a, b):
+            return reduce(torch.cat((a, b), -1), -1)
+
+        def softmax(a, b):
+            return torch.cat((a, b), -1).softmax(-1)
+
+        for reduce, combine, dtype in (
+            (torch.sum, r"tmp\d+ \+ tmp", torch.int32),
+            (torch.prod, r"tmp\d+ \* tmp", torch.float32),
+            (torch.any, r"torch\.logical_or\(", torch.bool),
+        ):
+            pair = [cuda_tensor(37, 96, dtype=dtype) for _ in range(2)]
+            (source,) = helion_sources(functools.partial(reduced, reduce), *pair)
+            self.assertNotIn("extra_mask=", source)
+            self.assertEqual(len(re.findall(combine, source)), 1)
+            self.assertEqual(source.count(f"torch.{reduce.__name__}("), 1)
+        # One max of both parts, and one sum of the exps under it.
+        (source,) = helion_sources(softmax, *[cuda_tensor(37, 96) for _ in range(2)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.amax("), 1)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_a_cat_of_a_cat(self):
+        # The outer cat masks r < 128, the inner one r < 64 too.
+        def fn(a, b, c):
+            t = torch.cat((torch.cat((a, b), -1), c), -1)
+            return t - t.mean(-1, keepdim=True)
+
+        (source,) = helion_sources(fn, *[cuda_tensor(37, 64) for _ in range(3)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_short_parts(self):
+        # No factory's dim names twelve elements: rdim is the dim of a part.
+        def fn(a, b):
+            t = torch.cat((a, b), -1)
+            return t - t.mean(-1, keepdim=True)
+
+        (source,) = helion_sources(fn, *[cuda_tensor(37, 12) for _ in range(2)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+
+    def test_a_result_takes_over_the_buffer_of_another(self):
+        # The square root takes over the buffer of the sum.
+        def fn(a, b):
+            return torch.cat((a, b), -1).square().sum(-1).sqrt()
+
+        (source,) = helion_sources(fn, *[cuda_tensor(37, 64) for _ in range(2)])
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_long_parts_stay_one_block(self):
+        # No input has the rdim of 4096, but its parts name theirs.
+        def fn(a, b):
+            return torch.cat((a, b), -1).amax(-1), torch.cat((a, b), -1).amin(-1)
+
+        args = [cuda_tensor(37, 2048, dtype=torch.bfloat16) for _ in range(2)]
+        (source,) = helion_sources(fn, *args, backend="cute")
+        self.assertNotIn("tile_r", source)
+        self.assertNotIn("extra_mask=", source)
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+
+    def test_part_broadcast_over_x(self):
+        def fn(a, b):
+            return torch.cat((a.expand_as(b), b), -1).sum(-1)
+
+        # a[:] does not span the tile: the reduction of the selected values
+        # keeps its form.
+        (source,) = helion_sources(
+            fn,
+            cuda_tensor(1, 31, dtype=torch.float64),
+            cuda_tensor(101, 31, dtype=torch.float64),
+        )
+        self.assertEqual(source.count("extra_mask="), 2)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_parts_read_through_an_index(self):
+        def gather(a, b, ids):
+            return torch.cat((a[ids].float(), b.float()), -1).sum(-1)
+
+        (source,) = helion_sources(
+            gather,
+            *(cuda_tensor(37, 96, dtype=torch.float16) for _ in range(2)),
+            cuda_tensor(37, dtype=torch.int64),
+            assert_indirect_indexing=False,
+        )
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 1)
+
+    def test_decline_other_masks(self):
+        def stats(a, b):
+            t = torch.cat((a, b), -1)
+            return t.amax(-1), t.argmax(-1)
+
+        a, b = (cuda_tensor(37, 96, dtype=torch.float16) for _ in range(2))
+        (indices,) = helion_sources(stats, a, b)
+        self.assertIn("extra_mask=", indices)
+        # r < 96 partitions this pad, but its other half has no load.
+        (pad,) = helion_sources(
+            lambda a: torch.nn.functional.pad(a, (0, 96)).float().sum(-1), a
+        )
+        self.assertIn("extra_mask=", pad)
+
+    def test_parts_without_a_live_load(self):
+        # Each where drops t on its half of r. The segments would reduce
+        # x[tile_x] and x[tile_x] + 1 expanded over the rdim, which CuTe
+        # launches without threads for it (KNOWN_GAPS.md,
+        # reduction-over-a-broadcast-rdim); with an x of one rdim, x[:] would
+        # span r, but not tile_x.
+        def fn(x, a, b):
+            r = torch.arange(32, device=x.device)
+            t = torch.cat((a, b), -1)
+            return torch.where(r < 16, x, torch.where(r >= 16, x + 1, t)).amax(-1)
+
+        parts = [cuda_tensor(48, 16) for _ in range(2)]
+        for x in (cuda_tensor(48, 1), cuda_tensor(32)):
+            for backend in ("cute", "triton"):
+                (source,) = helion_sources(fn, x, *parts, backend=backend)
+                self.assertNotIn(".expand(", source)
+                self.assertIn("torch.where(", source)
+
+        # With t on one half the kernel reads its part there directly.
+        def one_half(x, a, b):
+            r = torch.arange(32, device=x.device)
+            return torch.where(r < 16, x, torch.cat((a, b), -1)).amax(-1)
+
+        for backend in ("cute", "triton"):
+            (source,) = helion_sources(
+                one_half, cuda_tensor(48, 1), *parts, backend=backend
+            )
+            self.assertNotIn("extra_mask=", source)
+            self.assertIn("in1[tile_x, :]", source)
+
+    def test_an_input_names_the_rdim_of_the_parts(self):
+        # The view of a half of w or of a is a dim that Helion rolls, and one that
+        # hl.arange() shares: hl.zeros([tile_x, 12]).size(1) is the number 12.
+        def weighted(w, *parts):
+            return (w * torch.cat([part.flip(-1) for part in parts], -1)).sum(-1)
+
+        def swapped(a, part):
+            r = torch.arange(2 * part, device=a.device)
+            return (torch.cat((a[:, part:], a[:, :part]), -1) * r).sum(-1)
+
+        for backend in ("cute", "triton"):
+            for part in (12, 2**21):
+                halves = [cuda_tensor(2, part) for _ in range(2)]
+                for name, fn, args in (
+                    ("in0[:].size(0)", weighted, (cuda_tensor(2 * part), *halves)),
+                    (
+                        "in0[tile_x, :].size(1)",
+                        swapped,
+                        (cuda_tensor(2, 2 * part), part),
+                    ),
+                ):
+                    with self.subTest(backend, name=name, part=part):
+                        (source,) = helion_sources(
+                            fn, *args, backend=backend, split_reductions=False
+                        )
+                        self.assertIn(f"rdim = {name}\n", source)
+                        self.assertNotIn("extra_mask=", source)
+
+    def test_a_result_over_a_buffer_that_is_read(self):
+        # The reductions read y, or the buffer of the convolution that the result
+        # takes over, along the rdim: the whole rdim, at the elements that the kernel
+        # stores.
+        def updated(y, a, b):
+            t = torch.cat((a, b), -1) + y
+            return y.copy_(t - t.mean(-1, keepdim=True))
+
+        def taken_over(x, w, a, b):
+            y = torch.nn.functional.conv2d(x, w, padding=1).view(32, 192)
+            t = torch.cat((a, b), -1) + y
+            return t - t.mean(-1, keepdim=True)
+
+        # Here only what follows the reduction reads y.
+        def added(y, a, b):
+            t = torch.cat((a, b), -1)
+            return y.add_(t - t.mean(-1, keepdim=True))
+
+        halves = [cuda_tensor(32, 96) for _ in range(2)]
+        image, weight = cuda_tensor(1, 1, 32, 192), cuda_tensor(1, 1, 3, 3)
+        for fn, args, masked in (
+            (updated, (cuda_tensor(32, 192), *halves), True),
+            (taken_over, (image, weight, *halves), True),
+            (added, (cuda_tensor(32, 192), *halves), False),
+        ):
+            (source,) = helion_sources(fn, *args)
+            self.assertEqual("extra_mask=" in source, masked, fn.__name__)
+
+    def test_parts_without_a_name_for_the_rdim(self):
+        # Flipped parts are flat loads. A factory's dim is a block of the part's
+        # size, which Helion cannot roll, or of 12 elements a number.
+        def fn(a, b):
+            return torch.cat((a.flip(-1), b.flip(-1)), -1).amax(-1)
+
+        for part, masked in ((12, True), (16, False), (1024, True), (2**21, True)):
+            args = [cuda_tensor(2, part) for _ in range(2)]
+            for backend in ("cute", "triton"):
+                (source,) = helion_sources(
+                    fn, *args, backend=backend, split_reductions=False
+                )
+                self.assertEqual("extra_mask=" in source, masked, (backend, part))
+
+    def test_a_split_softmax_keeps_its_weights(self):
+        # Its first kernel reduces (x, 1), chunks of 8192 with two parts each.
+        def fn(a, b):
+            return torch.cat((a, b), -1).flatten(1).softmax(-1)
+
+        args = [cuda_tensor(2, 8, 4096) for _ in range(2)]
+        options = {"online_softmax": True, "split_reductions": True}
+        for backend in ("cute", "triton"):
+            first, *_ = helion_sources(
+                fn, *args, backend=backend, **options, **{"triton.multi_kernel": 1}
+            )
+            self.assertIn("extra_mask=", first)
+
+    def test_a_variance_keeps_its_loop(self):
+        # No input names the rdim of 2048. Its loop scales each term and merges the
+        # blocks with their rounding, where the parts would be one block. The bf16
+        # values of a binade sum exactly: on CuTe the whole rdim is one block, and so
+        # are the parts. A mean takes them for any dtype.
+        def var(a, b):
+            return torch.var_mean(torch.cat((a, b), -1).float(), -1, correction=0)
+
+        def mean(a, b):
+            return torch.cat((a, b), -1).float().mean(-1)
+
+        options = {"split_reductions": False, "triton.multi_kernel": 1}
+        for backend, fn, dtype, loops in (
+            ("cute", var, torch.float32, True),
+            ("cute", var, torch.bfloat16, False),
+            ("cute", mean, torch.float32, False),
+            ("triton", var, torch.float32, True),
+            ("triton", mean, torch.float32, False),
+        ):
+            with self.subTest(backend, fn=fn.__name__, dtype=dtype):
+                args = [cuda_tensor(37, 1024, dtype=dtype) for _ in range(2)]
+                (source,) = helion_sources(fn, *args, backend=backend, **options)
+                self.assertEqual("for tile_r in hl.tile(2048):" in source, loops)
+                self.assertEqual("extra_mask=" in source, loops)
+
+    @skipUnlessBackends(["cute"])
+    def test_a_very_long_variance_is_corrected_over_its_parts(self):
+        # w names the rdim of 24576, which stock would loop over: CuTe keeps it one
+        # block with four sums, of the scaled values, their squares, the deviations
+        # and the squared ones, each over both parts.
+        def norm(a, b, w):
+            return torch.nn.functional.layer_norm(torch.cat((a, b), -1), w.shape, w)
+
+        args = [cuda_tensor(16, 12288) for _ in range(2)]
+        options = {"backend": "cute", "split_reductions": False}
+        (source,) = helion_sources(norm, *args, cuda_tensor(24576), **options)
+        self.assertNotIn("extra_mask=", source)
+        self.assertNotIn("tile_r", source)
+        self.assertEqual(source.count("torch.sum("), 4)
+
+    @skipUnlessBackends(["cute"])
+    def test_long_parts_keep_a_dim_that_helion_rolls(self):
+        # No input names the rdim. Helion pads a dim of 3072 and can roll it,
+        # but the dim of a part is one block of 1024 lanes, which CuTe runs as
+        # well for the amax of a bf16 value.
+        def largest(*parts):
+            return torch.cat([part.flip(-1) for part in parts], -1).amax(-1)
+
+        args = [cuda_tensor(2, 1024, dtype=torch.bfloat16) for _ in range(3)]
+        (source,) = helion_sources(
+            largest, *args, backend="cute", split_reductions=False
+        )
+        self.assertIn("hl.zeros([tile_x, 3072])", source)
+
+    def test_a_part_names_the_rdim_that_helion_rolls(self):
+        # Helion can roll the rdim of 1536, and so it can its parts of 768,
+        # whose index r has the dim of a load, not of hl.zeros([tile_x, 768]).
+        def fn(a, b, w):
+            r = torch.arange(1536, device=a.device)
+            return (torch.cat((a, b), -1) * torch.sin(r * w)).sum(-1)
+
+        args = [cuda_tensor(16384, 768), cuda_tensor(16384, 768), cuda_tensor(1)]
+        (source,) = helion_sources(fn, *args, backend="cute")
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+
+    def test_parts_fit_the_metal_buffer_slots(self):
+        # 3 inputs and 15 outputs. With a view of each half of w and of each output
+        # but the sum the kernel would bind 33 buffers, and Metal has 31 slots.
+        def fn(a, b, w, count):
+            s = (w * torch.cat((a, b), -1)).sum(-1, True)
+            return s, *(w * i + s for i in range(1, count))
+
+        args = [cuda_tensor(256, n) for n in (32, 32, 64)]
+        for count, buffers in ((14, 31), (15, 18)):
+            (source,) = helion_sources(fn, *args, count, backend="metal")
+            self.assertEqual(source.count(": torch.Tensor"), buffers)
+
+
 class TestCatReductions(TestCase):
     def split(self, fn, *args):
         """fn traced with Inductor's decompositions, after
