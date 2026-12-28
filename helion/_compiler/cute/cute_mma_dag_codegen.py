@@ -210,10 +210,14 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
     the stores on that proof.  It is a proof over the fake tensors the
     kernel is compiled against, which have one storage per argument: a
     caller passing one tensor (or two views of one buffer) under two names
-    is only visible at launch, where the guard refuses it.
+    is only visible at launch, where the guard refuses it.  Views that share no
+    byte pass: apart by their spans, or, of views that the kernel takes of one
+    tensor itself, as columns of it that have the sizes and strides that this
+    kernel was compiled for (``column_layouts``).
     """
     names: list[str] = []
     stored: list[bool] = []
+    fakes: list[torch.Tensor] = []
     for access in program.accesses:
         name = df.tensor_arg(access.fake, prefer_name=access.name).name
         is_store = _is_call(access.node, memory_ops.store)
@@ -223,6 +227,7 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
             continue
         names.append(name)
         stored.append(is_store)
+        fakes.append(access.fake)
     for fake, prefer in program.side_tensors:
         # (The index tables and the scalar reductions' inputs are read
         # ahead of the stores as well.)
@@ -230,7 +235,23 @@ def mma_dag_alias_plan(df: DeviceFunction, program: MmaDagProgram) -> dict[str, 
         if name not in names:
             names.append(name)
             stored.append(False)
-    return {"kind": ALIAS_KIND, "tensor_names": names, "stored": stored}
+            fakes.append(fake)
+    plan: dict[str, object] = {
+        "kind": ALIAS_KIND,
+        "tensor_names": names,
+        "stored": stored,
+    }
+    # Views that the kernel's host code takes of one tensor.
+    storages = [fake.untyped_storage()._cdata for fake in fakes]
+    layouts = {
+        name: (fake.element_size(), tuple(fake.shape), fake.stride())
+        for name, fake, storage in zip(names, fakes, storages, strict=True)
+        if storages.count(storage) > 1
+        and all(isinstance(n, int) for n in (*fake.shape, *fake.stride()))
+    }
+    if layouts:
+        plan["column_layouts"] = layouts
+    return plan
 
 
 class WarpMmaDagEmitter(MmaDagEmitterBase):
