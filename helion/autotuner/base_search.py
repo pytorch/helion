@@ -1544,6 +1544,8 @@ class BaseSearch(BaseAutotuner):
             try:
                 return self._autotune_and_log(skip_cache=skip_cache)
             finally:
+                if self._faulted is not None:
+                    self._faulted.release_opaque_functions()
                 self._restore_caller_random_state()
 
     @property

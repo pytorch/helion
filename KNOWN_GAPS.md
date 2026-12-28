@@ -10441,37 +10441,6 @@ inputs with two seeds, six element layouts and three loop layouts.
   on NVIDIA, where it has to be measured.
 - Pinned by: none.
 
-## retimed-device-fault-stays-a-finalist
-
-- Area: autotuner fault records across hybrid search stages or best-of-K
-  trials, for backends without a generated source hash whose compiled
-  callable does not support weak references.
-- What is wrong: after an isolated remeasurement reports a device fault,
-  a different config that compiles to the same callable can be timed
-  again in a fresh search. Use a provider whose
-  `generated_source_hash(fn)` returns `None` and one shared callable of
-  this class.
-
-  ```python
-  class Entry:
-      __slots__ = ("kernel",)
-
-      def __call__(self, *args):
-          return self.kernel(*args)
-  ```
-
-  If trial one faults on block 32 and trial two compiles block 64 to the
-  same object, block 32 is excluded and block 64 can run. A repeated
-  fault can leave the caller's device context unusable. This case is
-  simulated. Within one search the callable is recognized by identity.
-- Since: on `main` at `aba75086d`, independent trials shared no fault
-  record, even for identical configs.
-- Why deferred: a strong reference across trials keeps the trial's
-  compiled kernels and device allocations alive, and an object ID can be
-  reused. The backend or provider must supply a durable identity.
-- Pinned by: none. `test_trial_faults_share_aliases_without_retaining_callables`
-  in `test/test_autotuner_rebenchmark.py` checks the weak-reference case.
-
 ## torch-compile-freezes-compound-output-hints
 
 - Area: `infer_output_spec` in `helion/_compiler/_dynamo/variables.py`,

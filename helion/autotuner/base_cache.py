@@ -661,6 +661,14 @@ class AutotuneCacheBase(BaseAutotuner, abc.ABC, metaclass=AutotuneCacheMeta):
         # Only a sticky worker error outlives a trial. A new best-of-K
         # invocation starts clean, even if it uses this cache again.
         self._trial_faults = _FaultedKernels()
+        try:
+            return self._run_best_of_k(k, skip_cache=skip_cache)
+        finally:
+            self._trial_faults.release_opaque_functions()
+
+    def _run_best_of_k(self, k: int, *, skip_cache: bool) -> Config:
+        assert self._trial_faults is not None
+        settings = self.autotuner.settings
         base_seed = settings.autotune_random_seed
         # Each trial starts from the compile timeout trial 1 saw.
         # BaseSearch.autotune puts back the timeout set_adaptive_compile_timeout
