@@ -406,8 +406,8 @@ def tcgen05_transposes_skinny_product(
     ``cp.async`` beside a.T's TMA loads where its producer takes them
     (``tcgen05_cp_async_a_strided_layout``: rows an even count of elements
     apart over an even n), while as written TMA loads neither operand over
-    them (the scalar producers run, or the CuTe backend first copies a b of
-    ``STAGING_MIN_ELEMENTS`` elements or more): such rows do not keep the
+    them (the scalar producers run, or the CuTe backend can copy b into
+    aligned rows first): such rows do not keep the
     product as written in the slab clauses (unmeasured; the pair clause
     above keeps them), the others do. The warp-MMA admission
     reads the real strides, as the planner's does: over b's rows sliced
@@ -531,11 +531,10 @@ def _operands_tma_aligned(
     of bf16 512x20008x128 loads neither operand through TMA over a's rows
     sliced from [512, 129] (258 bytes apart) or over an overlapping a of
     strides (1, 1), and both over a contiguous a. The CuTe backend copies
-    such an operand of ``STAGING_MIN_ELEMENTS`` elements or more first
-    (``stage_aligned_operands``), row-major, which makes a.T (transposed)
-    and a K-major b (as written) N-major, layouts these rules did not
-    measure; helion.inductor copies a 16-bit one, K-major still, before it
-    asks them (``HelionChoices.stage_matmul_operand``)."""
+    such an operand to aligned rows (``stage_aligned_operands``): a large
+    one, and a small one beside it, before it plans the kernel, another one
+    as a choice of the search. These rules judge the layout they are given and
+    assume no later copy."""
     return _tma_strides_aligned(a_strides, itemsize) and _tma_strides_aligned(
         b_strides, itemsize
     )
@@ -814,7 +813,7 @@ def tcgen05_transposes_misaligned_a_rows(
     behind a host guard that refuses every launch, where over b's rows from
     [360, 640] the transposed pair loads both operands through TMA, and the
     product transposes there and over rows from [360, 648]. The CuTe
-    backend first copies a b of ``STAGING_MIN_ELEMENTS`` elements or more
+    backend can copy b into aligned rows
     (``stage_aligned_operands``), row-major, which makes the transposed
     product's b.T K-major, unless it leaves b.T to the flat one-CTA
     kernel's ``cp.async`` (beside an a.T at most ``CP_ASYNC_MAX_N`` wide):
@@ -1765,6 +1764,15 @@ class _CuteTcgen05SearchPlanningResult:
     guards_complete: bool
 
 
+def tcgen05_tf32_layout_supported(lhs: str | None, rhs: str | None) -> bool:
+    # The TMA AB pipeline recasts Float32 to TFloat32 with K-major A.
+    # For an M-major A, e.g. a.T @ b.T, search the other MMA paths.
+    # Narrowing to tcgen05 would emit only scalar
+    #     dot_acc = dot_acc + dot_product_0
+    # or reject a split-K choice that needs the TMA pipeline.
+    return lhs == "row" and rhs in ("row", "col")
+
+
 def _plan_cute_tcgen05_search_candidate(
     lhs: torch.Tensor,
     rhs: torch.Tensor,
@@ -2480,6 +2488,10 @@ def _plan_cute_tcgen05_search_candidate(
 
     lhs_logical_major = _logical_major(lhs_source_major, lhs_permuted)
     rhs_logical_major = _logical_major(rhs_source_major, rhs_permuted)
+    if is_tf32 and not tcgen05_tf32_layout_supported(
+        lhs_logical_major, rhs_logical_major
+    ):
+        return reject()
     swap_n_granularity = min(TCGEN05_SWAP_AB_BLOCK_NKS)
     swap_k_granularity = min(tcgen05_swap_ab_block_ks(is_fp8))
     dense_swap_ab_eligible = (

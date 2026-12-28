@@ -133,6 +133,7 @@ from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
 from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
+from ...state import cute_env_state
 from ...strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -153,6 +154,7 @@ from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import COLLECTIVE_SEED_TILES
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
@@ -3778,6 +3780,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     name = "cute_collective_matmul"
     backend = "cute"
     priority = 15
+    promote_seed_to_default = True
+    # The seeds serve other GPUs too, but only these were measured as a default.
+    PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
 
     @classmethod
@@ -3786,10 +3791,17 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         # Copy legality needs guarded strides even when heuristic seeds are
         # disabled and the caller explicitly selects a collective config.
-        if cls._axes(env, device_ir):
-            enable_cute_proven_bounds(env.config_spec)
-            return cls.CACHE_SPECIALIZATION_FACTS
-        return frozenset()
+        if not cls._axes(env, device_ir):
+            return frozenset()
+        enable_cute_proven_bounds(env.config_spec)
+        facts = cls.CACHE_SPECIALIZATION_FACTS
+        if any(f.lhs_dtype == torch.float32 for f in env.config_spec.matmul_facts):
+            # The number of SMs decides the default (should_promote).
+            sm_count: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+                {"device_num_sm"}
+            )
+            facts = facts | sm_count
+        return facts
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -3814,6 +3826,43 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     ) -> Config | None:
         seeds = cls.get_seed_configs(env, device_ir)
         return seeds[0] if seeds else None
+
+    @classmethod
+    def should_promote(cls, env: CompileEnvironment) -> bool:
+        # TF32 has no TMA pipeline for a.T @ b. The ordinary default would
+        # multiply in tiles of 16 rows without tensor cores:
+        #     dot_acc = dot_acc + dot_product_0
+        # The first seed copies tiles of 64 x 32 to shared memory instead:
+        #     cute.gemm(collective_mma, acc, a_smem, b_smem, acc)
+        # On a small grid such as [96, 968] it reaches 62 of the 152 SMs of
+        # a GB300. The scalar tiles fill them all and take less time.
+        # A K block of 128 starts from tiles of 128 x 64, which reach fewer.
+        # Under dot_precision="ieee" these tiles would have no MMA either.
+        spec = env.config_spec
+        seed = cute_env_state(env).collective_seed
+        if (
+            seed is None
+            or not super().should_promote(env)
+            or not cute_fp32_dot_uses_tf32()
+            or spec.tcgen05.search_enabled
+            or spec.seeds.compiler_default_config is not None
+        ):
+            return False
+        tiles = 0
+        for fact in spec.matmul_facts:
+            m, n = fact.static_m, fact.static_n
+            if fact.lhs_dtype != torch.float32 or fact.lhs_ndim != 2 or not (m and n):
+                return False
+            blocks = fact.m_block_id, fact.n_block_id
+            bm, bn = (
+                None if b is None else env.block_sizes[b].from_config(seed)
+                for b in blocks
+            )
+            if not (isinstance(bm, int) and isinstance(bn, int)):
+                return False
+            tiles += -(-m // bm) * -(-n // bn)
+        num_sm = _device_num_sm(env)
+        return num_sm is not None and tiles >= num_sm
 
     @staticmethod
     def _axes(
@@ -4239,18 +4288,7 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         non_matmul_defaults = {
             block_id: fragments[block_id].default() for block_id in non_matmul_axes
         }
-        for bm, bn, bk in (
-            (64, 32, 64),
-            (64, 64, 64),
-            (32, 32, 64),
-            (32, 32, 32),
-            (128, 32, 64),
-            (64, 32, 32),
-            (128, 64, 128),
-            (64, 64, 128),
-            (32, 64, 32),
-            (32, 64, 64),
-        ):
+        for bm, bn, bk in COLLECTIVE_SEED_TILES:
             if any(bk % factor for _, _, _, factor in axes):
                 continue
             values = {
@@ -4476,9 +4514,83 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
                     for epilogue in ("vector_unrolled", "vector")
                 ]
             )
-        return cls._interleave_bounded_k_seeds(
+        seeds = cls._interleave_bounded_k_seeds(
             spec, dedupe_configs(result), bounded_parameters
         )
+        # Seeds may be refused in a search, a default may not.
+        cute_env_state(env).collective_seed = (
+            seeds[0] if seeds and _takes_collective_mma(device_ir) else None
+        )
+        return seeds
+
+
+def _takes_collective_mma(device_ir: DeviceIR) -> bool:
+    """Whether the collective MMA can compute the products of a kernel.
+
+    It stages their operands across the computation of the outputs, so it
+    refuses threads that wait for each other there, as for
+        even, odd = hl.split(acc.view(tile_m.block_size, tile_n.block_size // 2, 2))
+        acc - acc.sum(-1, keepdim=True)
+    or for a tile that reads what it stored:
+        h[tile_m, tile_n] = acc
+        out[tile_m, tile_n] = h[tile_m, tile_n] * 2
+    with "unclassified effects in the row-loop region". Loops on both sides of
+    an hl.barrier() run under conditions that it cannot prove uniform."""
+    # (the heuristics register while helion is still importing)
+    from .....language import _tracing_ops
+    from .....language import creation_ops
+    from .....language import memory_ops
+    from .....language import tile_ops
+    from ....device_ir import RootGraphInfo
+    from ...cute_mma_dag import _is_pointwise
+    from ...cute_mma_dag import _view_index
+
+    others = (
+        operator.getitem,
+        _tracing_ops._for_loop,
+        _tracing_ops._get_symnode,
+        _tracing_ops._host_tensor,
+        _tracing_ops._mask_to,
+        _tracing_ops._new_var,
+        _tracing_ops._phi,
+        creation_ops.full,
+        memory_ops.load,
+        memory_ops.store,
+        tile_ops.tile_index,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.permute.default,
+    )
+    return (
+        len(device_ir.phases) == 1
+        and all(
+            node.op != "call_function"
+            or node.target in others
+            or _is_pointwise(node)
+            or _view_index(node) is not None
+            for info in device_ir.graphs
+            if isinstance(info, RootGraphInfo)
+            for node in info.graph.nodes
+        )
+        and not _loads_what_it_stored(device_ir)
+    )
+
+
+def _loads_what_it_stored(device_ir: DeviceIR) -> bool:
+    """Whether a tile loads a tensor again after a store to it."""
+    from .....language import memory_ops
+    from ....device_ir import RootGraphInfo
+
+    graphs = device_ir.graphs
+    stored: set[int] = set()
+    # The graphs of its loops come before that of the tile.
+    for info in reversed(graphs):
+        for node in info.graph.nodes:
+            if node.target is memory_ops.load:
+                if stored & _storage_ids(graphs, info.graph_id, node.args[0]):
+                    return True
+            elif node.target is memory_ops.store and isinstance(info, RootGraphInfo):
+                stored |= _storage_ids(graphs, info.graph_id, node.args[0])
+    return False
 
 
 def _half_atomic_output(device_ir: DeviceIR) -> bool:

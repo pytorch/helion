@@ -1115,6 +1115,19 @@ class HelionTemplateBuffer(TemplateBuffer):
             if isinstance(target, ast.Name)
         }
 
+        # A host function can carry metadata, e.g. gemm.launches = 2.
+        # Leaving gemm unchanged raises NameError when the wrapper loads.
+        # Only rename the receiver at module scope, never a host local.
+        for stmt in root.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == host_fn
+                    ):
+                        target.value.id = str(Placeholder.KERNEL_NAME)
+
         device_def: ast.FunctionDef | None = None
         # Inline function factories execute with a private globals dict.
         # Their own definitions and references do not belong to this scope.

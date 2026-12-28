@@ -809,8 +809,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import tcgen05_member_major_offered
         from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
         from .cute_mma import tcgen05_swap_ab_preferred
+        from .mma_support import cute_fp32_dot_uses_tf32
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
+        from .tcgen05.search_plan import tcgen05_tf32_layout_supported
 
         # The same structural analyzer gates tcgen05 search and codegen
         # for every matrix rank. This prevents transformed loads from
@@ -1278,7 +1280,21 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # their layout knobs.  A chain the per-phase planner
             # declines takes the standalone surface below.
             pass
-        elif single_analysis:
+        # x @ w + y.T @ v in TF32 is one launch. TMA cannot load y.T, so only the
+        # first product has a plan. Its default of eight parts of K was refused
+        # for the second: "tcgen05_split_k=8 requires the flat one-CTA tcgen05 TMA
+        # pipeline over a plain rank-2 GEMM".
+        elif single_analysis and not (
+            cute_fp32_dot_uses_tf32()
+            and any(
+                candidate.operands.lhs.mma_dtype == torch.float32
+                and not tcgen05_tf32_layout_supported(
+                    candidate.operands.lhs.matrix_major,
+                    candidate.operands.rhs.matrix_major,
+                )
+                for candidate, _lhs, _rhs, _node in mma_candidates
+            )
+        ):
             candidate, lhs, search_plan = search_candidates[0]
             mma_node = next(
                 node for item, _lhs, _rhs, node in mma_candidates if item is candidate
@@ -1788,10 +1804,15 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             config_spec.tcgen05.matmul_rhs_k_major_tma_b = (
                 candidate.operands.rhs.matrix_major == "col"
-                and _tensor_tma_aligned(candidate.operands.rhs.source_fake)
                 and (
-                    _tensor_tma_aligned(candidate.operands.lhs.source_fake)
-                    or candidate.operands.lhs.matrix_major == "col"
+                    bool(config_spec.tcgen05.precopies)
+                    or (
+                        _tensor_tma_aligned(candidate.operands.rhs.source_fake)
+                        and (
+                            _tensor_tma_aligned(candidate.operands.lhs.source_fake)
+                            or candidate.operands.lhs.matrix_major == "col"
+                        )
+                    )
                 )
             )
             config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)

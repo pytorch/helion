@@ -22,6 +22,20 @@ if TYPE_CHECKING:
 
     import torch
 
+# (M, N, K) tiles offered by CuteCollectiveMatmulHeuristic.
+COLLECTIVE_SEED_TILES = (
+    (64, 32, 64),
+    (64, 64, 64),
+    (32, 32, 64),
+    (32, 32, 32),
+    (128, 32, 64),
+    (64, 32, 32),
+    (128, 64, 128),
+    (64, 64, 128),
+    (32, 64, 32),
+    (32, 64, 64),
+)
+
 # Validated CtaGroup.TWO autotune/runtime envelope for the B200 CuTe path.
 # Re-verify the K-cap runtime and guard-boundary tests before raising the
 # K-tile threshold or broadening the tile shape.
@@ -1440,6 +1454,8 @@ TCGEN05_MEMBER_MAJOR_CONFIG_KEY = "tcgen05_member_major"
 # cluster is gang-scheduled, so a CTA that waits for its peers' partials
 # never waits on a CTA that has not started.
 TCGEN05_SPLIT_K_CLUSTER_CONFIG_KEY = "tcgen05_split_k_cluster"
+# Stage unaligned operands before the GEMM or read the original views directly.
+TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY = "tcgen05_prologue_precopy"
 # Dedicated transform-warp count (4 or 8) for unified operand-A / operand-B
 # pointwise and weight-dequant prologues.
 TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY = "tcgen05_prologue_xform_warps"

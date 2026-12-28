@@ -1263,7 +1263,7 @@ class TensorType(TypeInfo):
 
     def propagate_attribute(self, attr: str, origin: AttributeOrigin) -> TypeInfo:
         assert origin.key == attr
-        if attr in {"dtype", "device", "ndim", "shape", "T"}:
+        if attr in {"dtype", "device", "ndim", "shape", "T", "mT"}:
             return TypeInfo.from_example(getattr(self.fake_value, attr), origin)
         return TensorAttributeType(origin, self)
 

@@ -9452,6 +9452,8 @@ class TestCuteLowerings(unittest.TestCase):
             cfg = _make_tcgen05_persistent_config(
                 block_sizes=[128, 128, 16],
                 pid_type="persistent_blocked",
+                # An aligned copy of x would bypass the legacy guard.
+                tcgen05_prologue_precopy=False,
             )
             bound.set_config(cfg)
             code = bound.to_code(cfg)
@@ -9820,6 +9822,8 @@ class TestCuteLowerings(unittest.TestCase):
             cfg = _make_tcgen05_persistent_config(
                 block_sizes=[256, 256, 16],
                 pid_type="persistent_blocked",
+                # An aligned copy of x would bypass the legacy guard.
+                tcgen05_prologue_precopy=False,
                 tcgen05_cluster_m=2,
             )
             bound.set_config(cfg)

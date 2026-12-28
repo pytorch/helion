@@ -211,6 +211,42 @@ def _glu_with_aux_load(
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
+def _sum_in_place(
+    x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    i = wg.size(0)
+    for tile_m, tile_i in hl.tile([m, i]):
+        acc_g = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        acc_u = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc_g = torch.addmm(acc_g, xa, wg[tile_i, tile_k].T)
+            acc_u = torch.addmm(acc_u, xa, wu[tile_i, tile_k].T)
+        old = y[tile_m, tile_i].to(torch.float32)
+        y[tile_m, tile_i] = (old + acc_g + acc_u).to(x.dtype)
+    return y
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _sum_over_first_row(
+    x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    i = wg.size(0)
+    for tile_m, tile_i in hl.tile([m, i]):
+        acc_g = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        acc_u = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc_g = torch.addmm(acc_g, xa, wg[tile_i, tile_k].T)
+            acc_u = torch.addmm(acc_u, xa, wu[tile_i, tile_k].T)
+        first = y[:1, tile_i].to(torch.float32)
+        y[tile_m, tile_i] = (first + acc_g + acc_u).to(x.dtype)
+    return y
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
 def _glu_preact_only(
     x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, y3: torch.Tensor
 ) -> torch.Tensor:
@@ -648,6 +684,25 @@ def _glu_silu_pre_chunk_read_between(
     return out
 
 
+def test_dual_b_adds_to_its_own_output() -> None:
+    """y[tile] = y[tile] + acc_g + acc_u reads each element once, before the
+    epilogue stores it. Without tcgen05 this kernel took 603 us instead of 22.6
+    for 4784 x 352 outputs and K = 1568. A read of row 0 in every tile could
+    see what the first tile stored."""
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.empty(4784, 1568, dtype=dtype)
+            wg, wu = (torch.empty(352, 1568, dtype=dtype) for _ in range(2))
+            y = torch.empty(4784, 352, dtype=dtype)
+            bound = _sum_in_place._bind_isolated((x, wg, wu, y))
+            assert bound.config_spec._cute_tcgen05_config.dual_b_count == 2
+            seed = bound.config_spec.compiler_seed_configs[0]
+            source = bound.to_triton_code(seed)
+            assert "tcgen05_dual_t2r" in source and "tcgen05_dual_rAux" in source
+            bound = _sum_over_first_row._bind_isolated((x, wg, wu, y))
+            assert bound.config_spec._cute_tcgen05_config.dual_b_count == 1
+
+
 def test_dual_b_pair128_and_swizzle_codegen() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         w = torch.empty(2 * 14336, 4096, dtype=torch.bfloat16)
@@ -1083,6 +1138,36 @@ def test_dual_b_2cta_activations_sm100() -> None:
         out = k(x, w[:256], w[256:])
         ref, _, _ = _ref_glu(x, w[:256], w[256:], act)
         torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+def test_dual_b_adds_to_its_own_output_sm100() -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability(DEVICE)[0] != 10
+    ):
+        pytest.skip("requires SM10x Blackwell GPU")
+    torch.manual_seed(0)
+    # The last tiles are partial for 333 rows and 138 columns.
+    for dtype, m, n in (
+        (torch.bfloat16, 512, 256),
+        (torch.bfloat16, 333, 138),
+        (torch.float16, 333, 256),
+        (torch.bfloat16, 48, 256),
+    ):
+        x = torch.randn(m, 320, dtype=dtype, device=DEVICE) * 0.2
+        wg, wu = (torch.randn(n, 320, dtype=dtype, device=DEVICE) for _ in range(2))
+        rows = torch.randn(m, 256, dtype=dtype, device=DEVICE)
+        old = rows[:, :n].float()
+        expected = (old + x.float() @ wg.float().T + x.float() @ wu.float().T).to(dtype)
+        spec = _sum_in_place._bind_isolated((x, wg, wu, rows[:, :n])).config_spec
+        assert spec._cute_tcgen05_config.dual_b_count == 2
+        for config in (spec.default_config(), spec.compiler_seed_configs[0]):
+            kernel = helion.kernel(_sum_in_place.fn, config=config, static_shapes=True)
+            y = rows.clone()
+            kernel(x, wg, wu, y[:, :n])
+            torch.testing.assert_close(y[:, :n], expected, atol=3e-2, rtol=2e-2)
+            assert torch.equal(y[:, n:], rows[:, n:])
 
 
 @pytest.mark.cuda

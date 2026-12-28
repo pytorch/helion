@@ -1963,7 +1963,8 @@ def _generate_ast(
                 # Ahead of the host function, which a repro caller calls; the
                 # host function itself holds the tensors.
                 module_body.extend(_unloaded_host_tensor_record(codegen, module_body))
-            for stmt in (host_def, *call_def, *main_def):
+            host_attributes = env.backend.host_attribute_statements(func, host_def)
+            for stmt in (host_def, *host_attributes, *call_def, *main_def):
                 assert isinstance(stmt, ast.stmt)
                 module_body.append(stmt)
             result = ast.Module(module_body, [])

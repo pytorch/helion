@@ -43,6 +43,7 @@ from .sink_vector_loops import vloop_sink_off_config
 from .state import cute_env_state
 from .tcgen05.merged_phase_sync import build_stage_sync_plans
 from .tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_REGION_SPLIT_K_CONFIG_KEY
 from .tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_CONFIG_KEYS
 from .tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
@@ -275,6 +276,16 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
         generate=_plain_generator("dependent_phases", "generate_dependent_phases"),
         transform_policy=_complete_kernel_only(
             "dependent phases require their complete ordered-launch owner"
+        ),
+    ),
+    KernelGenerator(
+        "precopied_gemm",
+        applies=lambda func, config, transforms: (
+            config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY) is True
+        ),
+        generate=_plain_generator("stage_aligned_operands", "generate_precopied_gemm"),
+        transform_policy=_complete_kernel_only(
+            "an operand copy needs the complete host program"
         ),
     ),
     KernelGenerator(

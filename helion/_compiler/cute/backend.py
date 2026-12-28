@@ -3731,8 +3731,13 @@ class CuteBackend(Backend):
         self, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         from .autotune.heuristics import register_seed_facts
+        from .state import cute_env_state
 
-        return register_seed_facts(env, device_ir)
+        facts = register_seed_facts(env, device_ir)
+        num_sm: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+            {"config_num_sm"}
+        )
+        return facts | num_sm if cute_env_state(env).stages_by_num_sm else facts
 
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
@@ -7622,6 +7627,18 @@ class CuteBackend(Backend):
         if (guard := specialized_grouped_call_guard(env, fn.config)) is not None:
             statements = [guard, *statements]
         return statements, [*metadata, *fill_kernels, *copy_kernels]
+
+    def host_attribute_statements(
+        self, host: HostFunction, host_def: ast.stmt
+    ) -> list[ast.stmt]:
+        from .stage_aligned_operands import staged_copy_launches
+
+        launches = staged_copy_launches(host_def)
+        if not launches:
+            return []
+        return [
+            statement_from_string(f"{host.name}._helion_cute_launches = {launches}")
+        ]
 
     def canonicalizes_reduction_loop_blocks(self) -> bool:
         return True

@@ -29,12 +29,14 @@ from helion._compiler.cute.stage_aligned_operands import _collect_tensor_leaves
 from helion._compiler.cute.stage_aligned_operands import _has_non_benign_global_tensor
 from helion._compiler.cute.stage_aligned_operands import _has_unchecked_host_call
 from helion._compiler.cute.stage_aligned_operands import _needs_staging
+from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import default_cute_mma_support
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
+from helion._testing import patch_target_facts
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_cp_async_a import bmm_into
 from helion._testing.cute_cp_async_a import gemm_into
@@ -198,7 +200,13 @@ def _bind(fn: object, *args: torch.Tensor, **settings: object) -> BoundKernel:
     return helion.kernel(fn, backend="cute", static_shapes=True, **settings).bind(args)  # pyrefly: ignore[bad-argument-type]
 
 
-def _staging_statements(bound: BoundKernel) -> list[str]:
+def _staging_statements(
+    bound: BoundKernel, *, precopies: tuple[str, ...] = ()
+) -> list[str]:
+    # An empty host prelude must not hide a deferred copy of a mutable input.
+    assert (
+        tuple(copy.target for copy in bound.config_spec.tcgen05.precopies) == precopies
+    )
     return [
         ast.unparse(statement)
         for statement in bound.host_function.body
@@ -228,10 +236,154 @@ def test_needs_staging_rule() -> None:
     # Rank-1 and rank-4 operands and axes of extent one are ignored.
     assert _needs_staging(torch.empty(4097, dtype=torch.bfloat16)) is None
     assert _needs_staging(torch.empty((2, 4, 1024, 68), dtype=torch.bfloat16)) is None
-    # Small operands keep the scalar producers (STAGING_MIN_ELEMENTS).
-    assert _needs_staging(torch.empty((16, 4100), dtype=torch.float8_e4m3fn)) is None
-    assert _needs_staging(torch.empty((63, 4097), dtype=torch.bfloat16)) is None
+    # Even a short matrix can need staging. Empty and broadcast inputs never do.
+    assert _needs_staging(torch.empty((16, 4100), dtype=torch.float8_e4m3fn)) == 124
+    assert _needs_staging(torch.empty((63, 4097), dtype=torch.bfloat16)) == 63
+    assert _needs_staging(odd[:0]) is None
+    assert _needs_staging(odd[:1].expand(4, -1)) is None
     assert _needs_staging(torch.empty((1, 4096), dtype=torch.bfloat16)) is None
+
+
+def _precopy_config(bound: BoundKernel, enabled: bool) -> helion.Config:
+    spec = bound.config_spec
+    return spec.normalized_config(
+        {**spec.default_config().config, "tcgen05_prologue_precopy": enabled}
+    )
+
+
+def _staged_code(bound: BoundKernel, *operands: str) -> str:
+    assert not _staging_statements(bound, precopies=operands)
+    default = bound.config_spec.default_config()
+    assert default == _precopy_config(bound, True)
+    code = bound.to_code(default)
+    assert f"_helion_cute_launches = {1 + len(operands)}" in code
+    assert "tcgen05_ab_tma" in code
+    direct = bound.to_code(_precopy_config(bound, False))
+    assert "_helion_stage_copy_" not in direct
+    assert "constant_pad_nd" not in direct
+    assert bound.to_code(default) == code
+    return code
+
+
+def _gemm_beside_zeros(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    extra = torch.zeros([m, n], dtype=a.dtype, device=a.device)
+    for i, j in hl.tile([m, n]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, a[i, r], b[r, j])
+        out[i, j] = acc.to(a.dtype)
+    return out, extra
+
+
+def test_launch_count_includes_copies_and_fills() -> None:
+    # The search decides about the first copy. The second operand is large and
+    # copied in any case. Under cute_pdl another kernel fills the zeros.
+    for shape in ((96, 67, 64), (1024, 1025, 1024)):
+        m, k, n = shape
+        a = torch.empty((m, k), dtype=torch.bfloat16, device=CPU_DEVICE)
+        b = torch.empty((k, n), dtype=a.dtype, device=CPU_DEVICE)
+        bound = _bind(_gemm_beside_zeros, a, b)
+        config = bound.config_spec.default_config()
+        for pdl in (False, True):
+            config.config["cute_pdl"] = pdl
+            code = bound.to_code(config)
+            launches = 2 + pdl
+            assert code.count("    _launcher(") == launches
+            assert f"_gemm_beside_zeros._helion_cute_launches = {launches}" in code
+
+
+def test_a_large_operand_is_copied_beside_six_columns() -> None:
+    # Eight columns are the fewest that tcgen05 takes, so b is not copied with
+    # a. The search only decides about b. a would be copied without it, too.
+    a = torch.empty((512, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((1025, 6), dtype=a.dtype, device=CPU_DEVICE)
+    bound = _bind(_gemm_beside_zeros, a, b)
+    config = bound.config_spec.default_config()
+    for precopy, copies in ((True, 2), (False, 1)):
+        config.config["tcgen05_prologue_precopy"] = precopy
+        code = bound.to_code(config)
+        assert "a = a_staged[:, :1025]" in code
+        assert ("b = b_staged[:, :6]" in code) == precopy
+        assert code.count("_launcher(_helion_stage_copy_") == copies
+
+
+def test_precopy_requires_a_safe_unaligned_operand() -> None:
+    a = torch.empty((96, 67), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((67, 64), dtype=a.dtype, device=CPU_DEVICE)
+    kernel = helion.kernel(_gemm_with_mutable_arg, backend="cute", static_shapes=True)
+    disjoint = kernel.bind((a, b, torch.empty_like(a)))
+    assert "a = a_staged[:, :67]" in _staged_code(disjoint, "a")
+    alias = kernel.bind((a, b, a.view_as(a)))
+    assert alias is not disjoint
+    aligned = torch.empty((96, 72), dtype=a.dtype, device=CPU_DEVICE)[:, :67]
+    # Replay the saved default with aligned rows, aliased inputs or copies off.
+    saved = disjoint.config_spec.default_config()
+    assert saved.get("tcgen05_prologue_precopy") is True
+    other = torch.empty_like(a)
+    for bound in (
+        kernel.bind((aligned, b, other)),
+        alias,
+        _bind(_gemm_with_mutable_arg, a, b, other, cute_stage_unaligned_operands=False),
+    ):
+        assert not _staging_statements(bound)
+        normalized = bound.config_spec.normalized_config(saved)
+        assert "tcgen05_prologue_precopy" not in normalized
+        assert "_helion_stage_copy_" not in bound.to_code(saved)
+
+
+def _registered_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    m, k = a.size()
+    n = b.size(1)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    bk = hl.register_block_size(16)
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for i, j in hl.tile([m, n], block_size=[bm, bn]):
+        acc = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(k, block_size=bk):
+            acc = torch.addmm(acc, a[i, r], b[r, j])
+        out[i, j] = acc.to(a.dtype)
+    return out
+
+
+def test_precopy_for_registered_tiles() -> None:
+    # Registered dimensions still have config entries. Both unaligned
+    # inputs can be copied into aligned rows before the TensorMap loads.
+    a = torch.empty((1024, 67), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((128, 67), dtype=a.dtype, device=CPU_DEVICE).T
+    _staged_code(_bind(_registered_gemm, a, b), "a", "b")
+
+
+def test_flat_default_stages_registered_tiles() -> None:
+    # With 16-wide K tiles the flat default cannot realign A in the
+    # producer. Without the copy it emits a scalar dot instead of TMA.
+    a = torch.empty((512, 260), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((260, 256), dtype=a.dtype, device=CPU_DEVICE)
+    bound = _bind(_registered_gemm, a, b)
+    assert bound.config_spec.tcgen05.prologue_active
+    default = bound.config_spec.default_config()
+    assert default.get("pid_type") == "flat"
+    code = bound.to_code(default)
+    assert "_helion_stage_copy_" in code
+    assert "tcgen05_ab_tma" in code
+
+
+def test_precopy_respects_tma_stage_alignment() -> None:
+    # A narrow K-major B tile can have unaligned rows in shared memory
+    # even when both staged operands would have aligned global strides.
+    a = torch.empty((128, 17), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((9, 17), dtype=a.dtype, device=CPU_DEVICE).T
+    bound = _bind(_ordinary_gemm, a, b)
+    default = bound.config_spec.default_config()
+    assert "cute.gemm(" in bound.to_code(default)
+    direct = _precopy_config(bound, False)
+    assert "_helion_stage_copy" not in bound.to_code(direct)
+    assert bound.to_code(default) == bound.to_code(direct)
 
 
 def test_odd_gemm_operands_are_staged_and_tma_proven() -> None:
@@ -332,6 +484,278 @@ def test_k_major_rows_stage_through_a_copy_kernel_into_the_k_wide_view() -> None
     assert "_helion_stage_copy_" not in wide_code
 
 
+def test_a_small_operand_is_copied_with_a_large_one() -> None:
+    # TMA loads both operands of a GEMM or neither. Without a copy of the small
+    # a, the pipeline would load both of them one element at a time:
+    #     for _load_i in range((8192 + 64 - 1) // 64):
+    #         sB_mma[...] = b[pid_0, _gk, _gn]
+    def batch(*shape: int) -> torch.Tensor:
+        return torch.empty((5, *shape), dtype=torch.bfloat16, device=CPU_DEVICE)
+
+    out = batch(50, 1002)
+    for a, expected in (
+        (batch(50, 514), "a = torch.constant_pad_nd(a, [0, 62])[:, :, :514]"),
+        # The epilogue warps cannot load these columns of 50 with cp.async.
+        # The copy keeps their order, for one pass over the rows of a.mT.
+        (batch(514, 50).mT, "a = torch.constant_pad_nd(a.mT, [0, 14])[:, :, :50].mT"),
+    ):
+        b = batch(514, 1002)
+        bound = _bind(bmm_into, a, b, out)
+        assert _staging_statements(bound) == [
+            expected,
+            "b = torch.constant_pad_nd(b, [0, 22])[:, :, :1002]",
+        ]
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "constant_pad_nd" not in code
+        assert code.count("_launcher(_helion_stage_copy_") == 2
+
+    # An aligned b would lose its TMA loads to every other column of a.
+    a = torch.empty((9, 672), dtype=torch.bfloat16, device=CPU_DEVICE)[:, ::2]
+    b = torch.empty((336, 7992), dtype=a.dtype, device=CPU_DEVICE)
+    bound = _bind(_ordinary_gemm, a, b)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 48])[:, :336]"
+    ]
+    # Two small operands do not pay for the copies' launches.
+    a, b = batch(50, 130), batch(130, 50)
+    assert not _staging_statements(_bind(bmm_into, a, b, batch(50, 50)))
+
+
+def _two_products(
+    x: torch.Tensor, a: torch.Tensor, b: torch.Tensor, p: torch.Tensor, q: torch.Tensor
+) -> None:
+    for tile_m, tile_n in hl.tile(p.shape):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            xk = x[tile_m, tile_k]
+            acc = torch.addmm(acc, xk, a[tile_k, tile_n])
+            acc1 = torch.addmm(acc1, xk, b[tile_k, tile_n])
+        p[tile_m, tile_n] = acc.to(p.dtype)
+        q[tile_m, tile_n] = acc1.to(q.dtype)
+
+
+def test_right_operands_of_one_left_operand_are_copied_in_one_order() -> None:
+    # One MMA computes x @ a.mT and x @ b if both are stored alike. The copy of a
+    # alone would keep its order and leave both products to scalar threads.
+    def matrix(*shape: int) -> torch.Tensor:
+        return torch.empty(shape, dtype=torch.float16, device=CPU_DEVICE)
+
+    x, out = matrix(2000, 283)[:, :278], matrix(2000, 1572)
+    columns, rows = matrix(1572, 278).T, matrix(278, 1572)
+    kept = "torch.constant_pad_nd(a.mT, [0, 42])[..., :278].mT"
+    padded = "torch.constant_pad_nd(a, [0, 28])[..., :1572]"
+    for b, text in (
+        (rows, padded),
+        # A copy packs every other column into rows.
+        (matrix(278, 3144)[:, ::2], padded),
+        (columns.clone(), kept),
+    ):
+        bound = _bind(_two_products, x, columns, b, out, out.clone())
+        assert f"a = {text}".replace("...", ":") in _staging_statements(bound)
+        code = bound.to_code(bound.config_spec.default_config())
+        assert "cute.gemm(" in code and "dot_acc = dot_acc" not in code
+
+
+def test_two_loops_that_share_an_operand_copy_it_in_one_order() -> None:
+    def kernel(
+        x: torch.Tensor,
+        y: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        c: torch.Tensor,
+        p: torch.Tensor,
+        q: torch.Tensor,
+    ) -> None:
+        for tile_m, tile_n in hl.tile(p.shape):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(x.size(1)):
+                acc = torch.addmm(acc, x[tile_m, tile_k], a[tile_k, tile_n])
+                acc1 = torch.addmm(acc1, x[tile_m, tile_k], b[tile_k, tile_n])
+            p[tile_m, tile_n] = (acc + acc1).to(p.dtype)
+        for tile_m, tile_n in hl.tile(q.shape):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            acc1 = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(y.size(1)):
+                acc = torch.addmm(acc, y[tile_m, tile_k], b[tile_k, tile_n])
+                acc1 = torch.addmm(acc1, y[tile_m, tile_k], c[tile_k, tile_n])
+            q[tile_m, tile_n] = (acc + acc1).to(q.dtype)
+
+    def matrix(*shape: int) -> torch.Tensor:
+        return torch.empty(shape, dtype=torch.float16, device=CPU_DEVICE)
+
+    # c lies in rows, so b beside it and a beside b are copied to rows. A copy of
+    # a by columns made the default persistent, which two loops cannot be.
+    x, out = matrix(2000, 283)[:, :278], matrix(2000, 1572)
+    a, c = matrix(1572, 278).T, matrix(278, 1572)
+    bound = _bind(kernel, x, x.clone(), a, a.clone(), c, out, out.clone())
+    copies = _staging_statements(bound)
+    for name in "abc":
+        assert f"{name} = torch.constant_pad_nd({name}, [0, 28])[:, :1572]" in copies
+    bound.to_code(bound.config_spec.default_config())
+
+
+def test_a_small_operand_stays_if_its_copy_cannot_help() -> None:
+    b = torch.empty((1026, 4098), device=CPU_DEVICE)
+    a = torch.empty((33, 1026), device=CPU_DEVICE)
+    with patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=True)):
+        bound = _bind(_ordinary_gemm, a, b, dot_precision="tf32")
+        assert [text[0] for text in _staging_statements(bound)] == ["a", "b"]
+        # No TF32 pipeline loads the columns of a, so the copy transposes them.
+        columns = torch.empty((1026, 33), device=CPU_DEVICE).T
+        bound = _bind(_ordinary_gemm, columns, b, dot_precision="tf32")
+        assert _staging_statements(bound)[0] == (
+            "a = torch.constant_pad_nd(a, [0, 30])[:, :1026]"
+        )
+        # Aligned columns would stay columns.
+        columns = torch.empty((1026, 40), device=CPU_DEVICE).T
+        b = torch.empty((1026, 130), device=CPU_DEVICE)
+        assert not _staging_statements(
+            _bind(_ordinary_gemm, columns, b, dot_precision="tf32")
+        )
+    # The large operand is written, so it keeps its rows of 2004 bytes.
+    a = torch.empty((8, 50, 514), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((8, 514, 1002), dtype=a.dtype, device=CPU_DEVICE)
+    assert not _staging_statements(_bind(bmm_into, a, b, b[:, :50]))
+
+
+@pytest.mark.parametrize("impl", ["auto", "universal"])
+def test_a_small_operand_stays_without_a_tcgen05_mma(
+    impl: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No tcgen05 kernel would load the copy of a: neither on a GPU without that
+    # MMA nor under HELION_CUTE_MMA_IMPL=universal. It would only add a launch.
+    monkeypatch.setenv("HELION_CUTE_MMA_IMPL", impl)
+    on = impl != "auto"
+
+    def batch(*shape: int) -> torch.Tensor:
+        return torch.empty((5, *shape), dtype=torch.bfloat16, device=CPU_DEVICE)
+
+    support = default_cute_mma_support(tcgen05_f16bf16=on, tcgen05_tf32=on)
+    with patch_cute_mma_support(support):
+        bound = _bind(bmm_into, batch(50, 514), batch(1002, 514).mT, batch(50, 1002))
+        assert [text[0] for text in _staging_statements(bound)] == ["b"]
+        a = torch.empty((33, 1026), device=CPU_DEVICE)
+        b = torch.empty((1026, 4098), device=CPU_DEVICE)
+        bound = _bind(_ordinary_gemm, a, b, dot_precision="tf32")
+        assert [text[0] for text in _staging_statements(bound)] == ["b"]
+
+
+def _bmm_into_both_orders(
+    a: torch.Tensor, b: torch.Tensor, rows: torch.Tensor, columns: torch.Tensor
+) -> None:
+    for z, m, n in hl.tile(rows.shape):
+        acc = hl.zeros([z, m, n], dtype=torch.float32)
+        for k in hl.tile(a.size(-1)):
+            acc = torch.baddbmm(acc, a[z, m, k], b[z, k, n])
+        rows[z, m, n] = acc.to(rows.dtype)
+        columns[z, m, n] = acc.to(columns.dtype)
+
+
+def test_a_batch_stored_in_both_orders_copies_no_small_operand() -> None:
+    # In z = x @ w; return z, z.mT.contiguous() the tcgen05 epilogue would store
+    # a tile by rows and by columns, which it cannot do for a batch. On warp MMAs
+    # the copy of a only adds its launch: 21.3 us became 23.6 on GB300.
+    def batch(*shape: int) -> torch.Tensor:
+        return torch.empty((5, *shape), dtype=torch.bfloat16, device=CPU_DEVICE)
+
+    a, b = batch(19, 270), batch(270, 2742)
+    for columns, copied in (
+        (batch(2742, 19).mT, ["b"]),
+        (batch(19, 2742), ["a", "b"]),
+    ):
+        bound = _bind(_bmm_into_both_orders, a, b, batch(19, 2742), columns)
+        assert [text[0] for text in _staging_statements(bound)] == copied
+
+
+def test_exact_fp32_operands_are_copied_for_a_small_grid() -> None:
+    # The threads of an exact fp32 GEMM load one element at a time. Aligned rows
+    # save them nothing if the 16x16 tiles use every SM: on GB300 the untuned
+    # 1541x5141x2545 took 34.8 ms with copies of both operands, and 14.9 without.
+    # 38 tiles leave most of 152 SMs idle, and those copies stay.
+    a = torch.empty((302, 1754), device=CPU_DEVICE)
+    b = torch.empty((29, 1754), device=CPU_DEVICE).T
+    for num_sm, copied in ((152, ["a"]), (38, [])):
+        with patch_target_facts(num_sm=num_sm):
+            bound = _bind(_ordinary_gemm, a, b, dot_precision="ieee")
+            assert [text[0] for text in _staging_statements(bound)] == copied
+            code = bound.to_code(bound.config_spec.default_config())
+            assert ("a = torch.constant_pad_nd(a, [0, 6])[:, :1754]" in code) is bool(
+                copied
+            )
+            assert "_helion_stage_copy_" not in code
+
+
+@pytest.mark.parametrize("heuristics", [True, False])
+def test_the_number_of_sms_that_decides_a_copy_is_in_the_key(heuristics: bool) -> None:
+    # 960 x 32 outputs are 120 tiles of 16 x 16. A binding for the 132 SMs of one
+    # GPU copies a, and it must not serve a GPU of the same kind with 114.
+    a = torch.empty((960, 1001), device=CPU_DEVICE)
+    b = torch.empty((1001, 32), device=CPU_DEVICE)
+    settings = {"disable_autotuner_heuristics": not heuristics}
+    for num_sm, copied in ((132, ["a"]), (114, [])):
+        with patch_target_facts(num_sm=num_sm):
+            bound = _bind(_ordinary_gemm, a, b, dot_precision="ieee", **settings)
+            assert [text[0] for text in _staging_statements(bound)] == copied
+            assert "config_num_sm" in bound.env.compiler_fact_specialization_facts
+    # Rows that TMA can load are not copied on any GPU.
+    a, b = torch.empty((960, 1024), device=CPU_DEVICE), b[:1].expand(1024, 32).clone()
+    bound = _bind(_ordinary_gemm, a, b, dot_precision="ieee", **settings)
+    assert not cute_env_state(bound.env).stages_by_num_sm
+
+
+def test_fp32_operands_off_tcgen05_are_copied_by_pytorch() -> None:
+    # Four columns are too few for a TF32 pipeline. Untuned, 12814x179x4 takes
+    # 171 us on GB300 after the copy kernel and 58 us after the copy of PyTorch.
+    a = torch.empty((12814, 186), device=CPU_DEVICE)[:, :179]
+    with patch_cute_mma_support(default_cute_mma_support(tcgen05_tf32=True)):
+        for n, by_kernel in ((4, False), (64, True)):
+            b = torch.empty((179, n), device=CPU_DEVICE)
+            bound = _bind(_ordinary_gemm, a, b, dot_precision="tf32")
+            code = bound.to_code(bound.config_spec.default_config())
+            assert ("_helion_stage_copy_" in code) is by_kernel
+            assert ("a = torch.constant_pad_nd(a, " in code) is not by_kernel
+
+
+def _batch_start_gemm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for z, m, n in hl.tile([8, 197, 64], block_size=[1, None, None]):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(197):
+            lhs = a[z.begin, m, k]
+            acc = torch.addmm(acc, lhs, b[z.begin, k, n])
+        out[z.begin, m, n] = acc.to(out.dtype)
+
+
+def _offset_batch_gemm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for z, m, n in hl.tile([8, 197, 64], block_size=[1, None, None]):
+        acc = hl.zeros([m, n], dtype=torch.float32)
+        for k in hl.tile(197):
+            acc = torch.addmm(acc, a[z.begin + 1, m, k], b[z.begin, k, n])
+        out[z.begin, m, n] = acc.to(out.dtype)
+
+
+def test_batch_start_stages_only_plain_read_only_operands() -> None:
+    storage = torch.empty((9, 197, 197), dtype=torch.bfloat16, device=CPU_DEVICE)
+    a = storage[1:]
+    b = torch.empty((8, 197, 64), dtype=a.dtype, device=CPU_DEVICE)
+    out = torch.empty_like(b)
+    bound = _bind(_batch_start_gemm, a, b, out)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 59])[:, :, :197]"
+    ]
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "a = a_staged[:, :, :197]" in code
+    assert "cute.copy(tma_atom_a," in code
+    assert "cute.copy(tma_atom_b," in code
+
+    # Reading the first eight of nine planes also preserves the batch index.
+    # An offset in the kernel or an output alias still disables staging.
+    assert _staging_statements(_bind(_batch_start_gemm, storage, b, out))
+    assert not _staging_statements(_bind(_offset_batch_gemm, storage, b, out))
+    assert not _staging_statements(_bind(_batch_start_gemm, a, b, a[:, :, :64]))
+
+
 def test_only_the_unaligned_operand_is_staged() -> None:
     a = torch.empty((1024, 1025), dtype=torch.bfloat16, device=CPU_DEVICE)
     b = torch.empty((1025, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
@@ -340,6 +764,11 @@ def test_only_the_unaligned_operand_is_staged() -> None:
     assert _staging_statements(bound) == [
         "x = torch.constant_pad_nd(x, [0, 63])[:, :1025]"
     ]
+    # The kernel is planned on this copy. The ragged rows alone would
+    # leave the flat default [64, 16, 16].
+    default = bound.config_spec.default_config()
+    assert default.get("block_sizes") == [128, 128, 64]
+    assert default.get("tcgen05_cluster_m") == 2
 
 
 def test_aligned_gemm_is_left_alone() -> None:
@@ -442,7 +871,7 @@ def test_misaligned_bound_base_is_staged_and_cache_separated() -> None:
     # hardware by the boundary-masked ``tma_shifted`` prologue (no DRAM copy)
     # while remaining cache-separated from the aligned view in either order.
     bound_mis_a = _bind(_ordinary_gemm, a_misaligned, b)
-    assert _staging_statements(bound_mis_a) == []
+    assert not _staging_statements(bound_mis_a, precopies=("a",))
     assert bound_mis_a.config_spec.tcgen05.prologue_raw_mode == "tma_shifted"
     ka1 = helion.kernel(_ordinary_gemm, backend="cute", static_shapes=True)
     ba1_al = ka1.bind((a_aligned, b))
@@ -1442,9 +1871,8 @@ def test_matmul_operator_keeps_staging_an_m_major_a() -> None:
 
 
 def test_small_unaligned_b_keeps_staging_an_m_major_a() -> None:
-    # B below the staging minimum is left unpadded, but its 260-byte rows
-    # still fail the TensorMap rule: the producer runs beside a TMA B only,
-    # so A keeps its staged copy.
+    # B's 260-byte rows fail the TensorMap rule. The cp.async producer
+    # requires a TMA B, so A needs a staging copy too.
     a, _, residual = _x_transposed_args(1018, 128)
     b = torch.empty((512, 130), dtype=torch.bfloat16, device=CPU_DEVICE)[:, :128]
     bound = _bind(residual_gemm, a, b, residual)
@@ -1559,14 +1987,21 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
             negated = torch._neg_view(storage)
             self.assertTrue(negated.is_neg())
             self._check(negated, b, copied=("a", "b"))
+            # The same binding can win without staging. It must keep
+            # the original row stride while materializing the view.
+            bound = _gemm.bind((negated, b))
+            bound.set_config(_precopy_config(bound, False))
+            torch.testing.assert_close(
+                bound(negated, b), negated @ b, rtol=1e-2, atol=1e-1
+            )
 
     def test_transposed_odd_operand(self) -> None:
         a = torch.randn(1025, 512, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(512, 1025, device=DEVICE, dtype=torch.bfloat16)
         # ``a.T`` ([512, 1025], strides (1, 512)) has 1024-byte outer strides
         # and stays in place; ``b.T`` ([1025, 512], strides (1, 1025)) has
-        # 2050-byte outer strides and is relaid out row-major.
-        self._check(a.T, b.T, padded=("b",))
+        # 2050-byte outer strides and is copied in its order.
+        self._check(a.T, b.T, copied=("b",))
 
     def test_aligned_operands_untouched(self) -> None:
         a = torch.randn(1024, 1024, device=DEVICE, dtype=torch.bfloat16)
@@ -1606,6 +2041,23 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
                 torch.testing.assert_close(
                     out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
                 )
+
+    def test_batch_start_loads_from_an_offset_view(self) -> None:
+        torch.manual_seed(0)
+        storage = torch.randn(9, 197, 197, device=DEVICE, dtype=torch.bfloat16)
+        a = storage[1:]
+        b = torch.randn(8, 197, 64, device=DEVICE, dtype=a.dtype)
+        out = torch.full_like(b, float("nan"))
+        before = storage.clone()
+        bound = _bind(_batch_start_gemm, a, b, out)
+        config = bound.config_spec.default_config()
+        self.assertIn("a = a_staged[:, :, :197]", bound.to_code(config))
+        bound.set_config(config)
+        bound(a, b, out)
+        self.assertTrue(torch.equal(storage, before))
+        torch.testing.assert_close(
+            out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
+        )
 
     def test_misaligned_base_and_small_stride_copy_through_copy_kernel(self) -> None:
         torch.manual_seed(0)

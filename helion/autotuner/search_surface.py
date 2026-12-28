@@ -121,6 +121,10 @@ class BackendSearchSurface:
         """The complete ordered flat-field table, or None for the generic table."""
         return None
 
+    def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
+        """Fields used to propose configs, but not needed to consume named configs."""
+        return frozenset()
+
     def normalize_entry(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
