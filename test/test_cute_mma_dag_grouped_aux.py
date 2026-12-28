@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import helion
+from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_mma_dag_grouped import grouped_carry_matmul
@@ -165,16 +166,12 @@ def test_unsupported_grouped_index_keeps_generic_fallback(
         bound.to_code(helion.Config(block_sizes=[64]))
 
 
-@pytest.mark.parametrize(
-    "dtype,grouped", [(torch.float32, True), (torch.uint8, True), (torch.uint8, False)]
-)
-def test_vector_auxiliary_protocols_are_not_extended(
-    dtype: torch.dtype, grouped: bool
-) -> None:
+@pytest.mark.parametrize("grouped", [True, False])
+def test_vectors_of_bytes_are_no_side_loads(grouped: bool) -> None:
     args = (
         torch.empty((64, 128), dtype=torch.int8),
         torch.empty((128, 64), dtype=torch.bfloat16),
-        torch.empty((43 if grouped else 128,), dtype=dtype),
+        torch.empty((43 if grouped else 128,), dtype=torch.uint8),
         grouped,
     )
     with cpu_target():
@@ -184,6 +181,44 @@ def test_vector_auxiliary_protocols_are_not_extended(
         )
         assert bound.config_spec.cute_mma_dag is None
         bound.to_code(helion.Config(block_sizes=[64, 64]))
+
+
+def test_vector_read_per_group_stays_out_of_the_ring() -> None:
+    """``scales[tk.index // 3]``: the ring's side tiles hold consecutive
+    elements of a vector, so the lanes load the picked ones themselves."""
+    args = (
+        torch.empty((64, 128), dtype=torch.int8),
+        torch.empty((128, 64), dtype=torch.bfloat16),
+        torch.empty((43,), dtype=torch.float32),
+        True,
+    )
+    config = {"block_sizes": [64, 64], "cute_mma_dag": "warp"}
+    with cpu_target():
+        kernel = helion.kernel(
+            grouped_vector_matmul, backend="cute", static_shapes=True
+        )
+        bound = cpu_bind(kernel, args)
+        assert bound.config_spec.cute_mma_dag is not None
+        for aux in ({}, {"cute_mma_dag_aux": "ring"}):
+            code = bound.to_code(helion.Config.from_dict({**config, **aux}))
+            assert "ldg_f32" in code
+            assert "cp_async_4" not in code
+
+
+@pytest.mark.cuda
+def test_vector_read_per_group_has_eagers_values() -> None:
+    gen = torch.Generator(DEVICE).manual_seed(0)
+    a = torch.randint(-9, 9, (64, 128), generator=gen, device=DEVICE, dtype=torch.int8)
+    b = torch.randn((128, 64), generator=gen, device=DEVICE, dtype=torch.bfloat16)
+    scales = torch.randn((43,), generator=gen, device=DEVICE)
+    want = helion.kernel(grouped_vector_matmul, ref_mode=helion.RefMode.EAGER)(
+        a, b, scales, True
+    )
+    kernel = helion.kernel(grouped_vector_matmul, backend="cute", static_shapes=True)
+    bound = kernel.bind((a, b, scales, True))
+    config = helion.Config(block_sizes=[64, 64], cute_mma_dag="warp")
+    got = bound.compile_config(config)(a, b, scales, True)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-4)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

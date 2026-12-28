@@ -502,6 +502,9 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # declines every config (``plan_mma_dag``), so the mode is no
         # choice of the search, its seeds or a config that names tiles alone.
         return None
+    if any(access.gather is not None for access in program.accesses):
+        # Rows at computed indices are staged by the warp mode's packets.
+        return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
         # with a fused epilogue) runs on the warp emitter: neither
@@ -564,7 +567,7 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         or (vector_steps and all(step.loop < 0 for step in vector_steps))
         or (split is not None and split.extent > TCGEN05_MAX_N)
         or any(step.loop < 0 for step in program.derived)
-        or any(loop.tile_end is not None for loop in program.loops)
+        or any(loop.varying_end for loop in program.loops)
         or any(
             carry.init_frag is not None or carry.init_value is not None
             for carry in program.carries
@@ -4767,7 +4770,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 for bit in range(2):
                     self.evaluator.reg = (chunk, col + bit)  # type: ignore[assignment]
                     self.evaluator.element = bit
-                    coords = self.element_coords(step.node, slot, c + bit)
+                    coords = self.element_coords(
+                        step.node, slot, c + bit, step.transposed
+                    )
                     value = self.evaluator.define(step.node, coords)
                     self.emit(f"{name}[{col + bit}] = cutlass.Float32({value})")
                 self.evaluator.reg = None

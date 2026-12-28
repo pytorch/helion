@@ -260,6 +260,11 @@ def _is_2d_row_major_tma_access(
         and len(access.tile_positions) == 2
         and access.dims[0].index == row_axis
         and access.dims[1].index == col_axis
+        # (A box past the end of a loop over part of a longer dim would hold
+        # the tensor's own elements, where a block that does not divide the
+        # loop takes the end of the tensor to clip it.)
+        and rows == access.dims[0].extent
+        and cols == access.dims[1].extent
         and access.index_map is None
         and not access.grouped
         and not access.windows
@@ -349,8 +354,8 @@ def analyze_vertical_chain(program: MmaDagProgram) -> VerticalChainFacts | None:
         or loop_last.parent != -1
         or not loop0.innermost
         or not loop_last.innermost
-        or loop0.tile_end is not None
-        or loop_last.tile_end is not None
+        or loop0.varying_end
+        or loop_last.varying_end
         or len(loop0.axes) != 1
         or len(loop_last.axes) != 1
         or len(loop0.carries) != 1

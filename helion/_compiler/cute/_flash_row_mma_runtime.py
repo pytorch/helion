@@ -212,6 +212,15 @@ def octet_max_nan(value: object) -> object:
     return value
 
 
+def octet_min(value: object) -> object:
+    """NaN-propagating min over the eight lanes sharing ``lane % 4``."""
+    for offset in (4, 8, 16):
+        value = cute.math.min(
+            value, cute.arch.shuffle_sync_bfly(value, offset), propagate_nan=True
+        )
+    return value
+
+
 def lane_group_min(value: object, width: int) -> object:
     """NaN-propagating min over the ``width`` consecutive lanes of a row."""
     offset = 1
