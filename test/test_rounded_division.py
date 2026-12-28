@@ -974,10 +974,7 @@ class TestRoundedDivision(TestCase):
         kernel computes (``_eager_cuda``): the Triton backend's in Triton's
         interpreter, the CuTe backend's as its per-thread program.
         ``test_cute_division_cuda.py`` runs both on a GPU against eager."""
-        dtypes = [torch.float32, torch.float64, torch.float16]
-        if _get_backend() == "cute":
-            # Triton's interpreter truncates where a cast to bfloat16 rounds.
-            dtypes.append(torch.bfloat16)
+        dtypes = [torch.float32, torch.float64, torch.float16, torch.bfloat16]
         # A kernel's scalar argument is a float32.  The reciprocal of this
         # subnormal one is an infinity, and so is eager's quotient of every
         # dividend that is not below it; the others' are NaNs.  Triton's
