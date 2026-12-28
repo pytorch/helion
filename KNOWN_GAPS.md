@@ -18942,3 +18942,25 @@ these labelled lines.
   commit that added this entry does not touch. And a program that updates a saved
   tensor by a kernel on purpose, such as a cache, would raise.
 - Pinned by: none.
+
+## cute-zero-fill-launches-without-a-copy-are-not-counted
+
+- Area: the CuTe backend, `staged_copy_launches`
+  (`helion/_compiler/cute/stage_aligned_operands.py`) and its reader
+  `benchmarking.launch_count`; kernels whose host function launches zero
+  fills (`cute_pdl=True`) and no staging copy.
+- What is wrong: such a wrapper launches a fill kernel and then its own,
+  but sets no `_helion_cute_launches`, so `launch_count` returns 1:
+
+      out = torch.empty([m, n], dtype=a.dtype, device=a.device)
+      extra = torch.zeros([m, n], dtype=a.dtype, device=a.device)
+
+  The timers of a search then read the gap between the two launches on the
+  host as time of the kernel, and `_settled_reach` bounds the reading by one
+  launch. The results of the kernel are right.
+- Since: on `main` when the entry was added.
+- Why deferred: counting the fills changes how the search of every kernel
+  with a dependent zero fill is timed, e.g. FlashAttention backward and column
+  reductions. That needs searches of those kernels before and after.
+- Pinned by: `test_cute_flash_bwd_row_mma.py` and `test_cute_pdl.py` compare
+  whole modules with and without `cute_pdl` and expect no count.

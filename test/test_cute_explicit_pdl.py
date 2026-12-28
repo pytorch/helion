@@ -193,6 +193,7 @@ def test_native_seed_screen_matches_generator_registry() -> None:
     # Every config-selected generator needs a witness, including choices that
     # enter through seeds or coverage rather than random search fragments.
     witnesses = {
+        "precopied_gemm": {"tcgen05_prologue_precopy": True},
         "grouped_prefix_adaptive_n": {"tcgen05_grouped_prefix_adaptive_n": True},
         "packed_operand": {"cute_materialized_operand_schedule": "warp_narrow4"},
         "row_resident": {"cute_materialized_schedule": "warp_rows2"},

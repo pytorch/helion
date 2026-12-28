@@ -286,6 +286,47 @@ class TestCuteTcgen05TmaShiftedCPU(unittest.TestCase):
             self.assertIn("_cute_mask_range_u4_b16", code)
             self.assertIn("cute.gemm(", code)
 
+    def test_shifted_and_precopied_seeds_share_a_binding(self) -> None:
+        with gb300_target(), forbid_cuda_work():
+            a = torch.empty((765, 4104), dtype=torch.float16)[:, 2:4098]
+            b = torch.empty((4096, 184), dtype=a.dtype)[:, :172]
+            bound = _unaligned_a_gemm._bind_isolated((a, b))
+            default = bound.config_spec.default_config()
+            shifted = bound.to_code(default)
+            self.assertIn("_cute_mask_range_u4_b16", shifted)
+            self.assertNotIn("_helion_stage_copy", shifted)
+            key = "tcgen05_prologue_precopy"
+            seeds = bound.config_spec.compiler_seed_configs
+            self.assertEqual({seed.get(key) for seed in seeds}, {True, False})
+            flat_seed = next(seed for seed in seeds if seed.get(key))
+            self.assertEqual(flat_seed.block_sizes, [128, 8, 128])
+            self.assertEqual(flat_seed.pid_type, "flat")
+            copied = bound.to_code(flat_seed)
+            self.assertIn("_helion_stage_copy", copied)
+            self.assertIn("torch.empty((765, 4160)", copied)
+            self.assertIn("_helion_cute_launches = 2", copied)
+            self.assertNotIn("_helion_cute_launches", shifted)
+            self.assertIn("cute.gemm(", copied)
+            self.assertNotIn("_cute_mask_range_u4_b16", copied)
+            # A saved flat config has no prologue knob. Reuse its old
+            # staged MMA, or it emits a scalar loop over 128 K lanes.
+            flat = helion.Config(block_sizes=[128, 8, 128], pid_type="flat")
+            legacy = bound.to_code(flat)
+            self.assertIn("_helion_stage_copy", legacy)
+            self.assertIn("cute.gemm(", legacy)
+            self.assertEqual(shifted, bound.to_code(default))
+
+    def test_flat_fallback_keeps_the_original_input(self) -> None:
+        with gb300_target(), forbid_cuda_work():
+            a = torch.empty((1024, 1032), dtype=torch.float16)[:, 1:1025]
+            b = torch.empty((1024, 512), dtype=a.dtype)
+            bound = _unaligned_a_gemm._bind_isolated((a, b))
+            flat = helion.Config(block_sizes=[256, 128, 64], pid_type="flat")
+            code = bound.to_code(flat)
+            self.assertNotIn("_helion_stage_copy", code)
+            self.assertNotIn("_helion_cute_launches", code)
+            self.assertIn("for lane_", code)
+
     def test_shifted_rows_require_space_for_the_prefix(self) -> None:
         with mock_cuda_unavailable(), cpu_target():
             dtype = torch.bfloat16
@@ -390,6 +431,33 @@ class TestCuteTcgen05TmaShiftedCPU(unittest.TestCase):
 
 
 class TestCuteTcgen05TmaShiftedGPU(unittest.TestCase):
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_shifted_and_precopied_seeds_mask_both_ends(self) -> None:
+        if torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("tcgen05 requires SM100")
+        for m, pitch, offset, k, n, rhs_pitch, dtype in (
+            (765, 4104, 2, 4096, 172, 184, torch.float16),
+            (300, 1008, 1, 1000, 264, 272, torch.bfloat16),
+        ):
+            a = torch.full((m, pitch), float("nan"), device=DEVICE, dtype=dtype)
+            x = a[:, offset : offset + k].random_(-1, 2)
+            w = torch.empty((k, rhs_pitch), device=DEVICE, dtype=dtype)[:, :n].random_(
+                -1, 2
+            )
+            expected = (x.float() @ w.float()).to(dtype)
+            bound = _unaligned_a_gemm.bind((x, w))
+            for precopy in (True, False):
+                seed = next(
+                    cfg
+                    for cfg in bound.config_spec.compiler_seed_configs
+                    if cfg.get("tcgen05_prologue_precopy") is precopy
+                )
+                run = bound.compile_config(seed)
+                torch.testing.assert_close(
+                    run(x, w), expected, rtol=0, atol=0, check_stride=True
+                )
+
     @pytest.mark.cuda
     @skipIfNotCUDA()
     def test_shifted_rows_clip_both_axes(self) -> None:

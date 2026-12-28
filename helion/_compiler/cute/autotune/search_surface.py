@@ -130,6 +130,8 @@ from ..cute_register_subblocks import MASK_KEY as RSB_MASK_KEY
 from ..cute_register_subblocks import PREFETCH_KEY as RSB_PREFETCH_KEY
 from ..cute_register_subblocks import ROLL_KEY as RSB_ROLL_KEY
 from ..cute_register_subblocks import WARPS_KEY as RSB_WARPS_KEY
+from ..cute_warp_mma_gemm import MATMUL_FAMILY_TCGEN05
+from ..cute_warp_mma_gemm import WARP_MMA_FAMILY_KEY
 from ..cutedsl_compat import fixed_l2_evict_last_store_policy_supported
 from ..cutedsl_compat import readonly_packet_load_supported
 from ..direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
@@ -233,6 +235,7 @@ from ..split_k_workspace_config import WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY
 from ..split_k_workspace_config import normalize_workspace_config
 from ..split_k_workspace_config import workspace_search_fields
 from ..split_k_workspace_config import workspace_tile_n_choices_of
+from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..target_facts import widest_packet_bytes
 from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
@@ -241,6 +244,7 @@ from ..tcgen05_config import surface
 from ..tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_WORKLIST_NM
+from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_flat_grouped_config import CONVERTER_WARPS as GROUPED_RNA_WARPS
 from ..tcgen05_flat_grouped_config import K_KEY as GROUPED_RNA_K_KEY
 from ..tcgen05_flat_grouped_config import PREFIX_SCAN_KEY as GROUPED_PREFIX_SCAN_KEY
@@ -7328,9 +7332,43 @@ def normalize_recurrence_families(
         )
 
 
+def _prefers_precopy(config_spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    # A persistent shifted kernel can realign A in the producer. A flat
+    # tile (e.g. a registered 16-wide K tile) needs the copy for TMA.
+    family = config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+    return family == MATMUL_FAMILY_TCGEN05 and (
+        not config_spec.tcgen05.prologue_active or config.get("pid_type") == "flat"
+    )
+
+
 def normalize_pre_pid_type(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    precopy = surface.prologue_precopy_enabled(config_spec.tcgen05)
+    if precopy and _prefers_precopy(config_spec, config):
+        config.setdefault(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY, True)
+    _normalize_gated_boolean(
+        config,
+        TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY,
+        enabled=precopy,
+        requirement="a GEMM operand that can be staged on the host",
+        fix_invalid=fix_invalid,
+        # A plain GEMM saved on unaligned rows spells out True. Its
+        # tile can still run without a copy on aligned or aliased inputs.
+        default=(
+            surface.plain_gemm_precopy_supported(config_spec.tcgen05)
+            and not config_spec.has_explicit_pdl
+            and config.get(WARP_MMA_FAMILY_KEY, MATMUL_FAMILY_TCGEN05)
+            == MATMUL_FAMILY_TCGEN05
+        ),
+    )
+    if (
+        config_spec.tcgen05.prologue_active
+        and config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY) is True
+        and "pid_type" not in config
+    ):
+        config["pid_type"] = "flat"
+        config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = "non_persistent"
     repair.normalize_pre_pid_type(
         config_spec.tcgen05,
         config,
@@ -9085,6 +9123,10 @@ def flatten_missing_field_default(
 
 
 def trim_reference_config(config_spec: ConfigSpec, config: Config) -> None:
+    if surface.prologue_precopy_enabled(config_spec.tcgen05) and _prefers_precopy(
+        config_spec, config.config
+    ):
+        config.config[TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY] = True
     # The additive finalizer choice must not change existing seed configs.
     config.config.pop(SPLIT_K_FINALIZER_KEY, None)
     if config.get(RADIX_ALGORITHM_KEY, "legacy") == "legacy":
@@ -9677,6 +9719,13 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None
     ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment] | None:
         return cute_flat_fields(config_spec, flash_pipeline_family)
+
+    def multi_shape_optional_fields(self, config_spec: ConfigSpec) -> frozenset[str]:
+        # Only some bindings can copy an unaligned operand. The others drop
+        # that choice from the config of the anchor.
+        if surface.prologue_precopy_enabled(config_spec.tcgen05):
+            return frozenset({TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY})
+        return frozenset()
 
     def normalize_entry(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool

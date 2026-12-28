@@ -243,6 +243,7 @@ from ..tcgen05_constants import TCGEN05_MERGE_ROOTS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_CLUSTER_SPLIT_K_CHOICES
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CHOICES
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -13280,6 +13281,15 @@ def _fix_search_config_body(
         and config.get("tcgen05_cluster_m", 1) != 2
     ):
         config[TCGEN05_TILE_FACTOR_CONFIG_KEY] = 1
+    # Pair repair can return a tile to one CTA. A copied A now uses
+    # the ordinary flat kernel, including when both output axes clip.
+    if (
+        state.prologue_active
+        and config.get(TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY) is True
+        and config.get("tcgen05_cluster_m", 1) == 1
+    ):
+        config["pid_type"] = "flat"
+        config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = "non_persistent"
     _fix_cluster_m1_persistent_search_config(state, config)
     _fix_cluster_m1_flat_block_m_search_config(state, config)
     if (

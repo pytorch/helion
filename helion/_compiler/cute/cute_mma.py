@@ -18399,8 +18399,10 @@ def _tcgen05_fp32_lowering_blocked(
     scalar fallback that runs instead needs the K loop's lanes and the
     generic root thread layout.
     """
-    if not (
-        lhs_operand.matrix_major == "row" and rhs_operand.matrix_major in ("row", "col")
+    from .tcgen05.search_plan import tcgen05_tf32_layout_supported
+
+    if not tcgen05_tf32_layout_supported(
+        lhs_operand.matrix_major, rhs_operand.matrix_major
     ):
         return True
     # A shifted base or an unaligned row stride precludes TMA. The
@@ -22081,8 +22083,8 @@ def _member_chains_have_tensor_maps(
     the members' TensorMaps only, so a members loop that fails it keeps the
     lowering it had before members loops were admitted (``w1 =
     torch.empty(n, k + 1)[:, :k]``, whose 8194-byte rows no TensorMap
-    addresses; the staging pass copies such an operand of
-    ``STAGING_MIN_ELEMENTS`` or more first). The 16-byte bases are proved at
+    addresses; the staging pass can copy eligible
+    operands into aligned rows). The 16-byte bases are proved at
     code generation (``_tcgen05_member_group_refusal``).
     """
     env = CompileEnvironment.current()
@@ -22589,8 +22591,7 @@ def plan_tcgen05_pipeline(
             and _lhs_major == "col"
             and tcgen05_use_tma_b
             # the producer runs whole tiles or the flat-edge TMA path; without
-            # the path an unstaged A (below ``STAGING_MIN_ELEMENTS``, or with
-            # staging off) keeps the scalar producers
+            # the path an unstaged A keeps the scalar producers
             and env.settings.cute_flat_edge_tma
             and _tcgen05_tma_operand_is_aligned(env, rhs_operand)
             and _tcgen05_cp_async_a_config_ok(env, df.config)

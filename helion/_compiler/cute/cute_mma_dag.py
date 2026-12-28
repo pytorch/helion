@@ -6158,6 +6158,33 @@ def _is_pointwise(node: Node) -> bool:
     )
 
 
+def _view_index(node: Node) -> Sequence[object] | None:
+    """``[:, None]`` of ``v[:, None]``, also written ``v.reshape([tile_m, 1])``
+    (the way Inductor broadcasts a column over the tile), or None."""
+    from ...language import view_ops
+
+    if _is_call(node, view_ops.subscript):
+        index = node.args[1] if len(node.args) > 1 else None
+        return index if isinstance(index, (list, tuple)) else None
+    if not _is_call(node, torch.ops.aten.view.default):
+        return None
+    value = node.meta.get("val")
+    source = cast("Node", node.args[0]).meta.get("val")
+    if not isinstance(value, torch.Tensor) or not isinstance(source, torch.Tensor):
+        return None
+    ones = [isinstance(size, int) and size == 1 for size in value.shape]
+    kept = [size for size, one in zip(value.shape, ones, strict=True) if not one]
+    known_equal = CompileEnvironment.current().known_equal
+    # Only inserted singletons: [tile_m] -> [tile_m, 1]
+    if (
+        not any(ones)
+        or len(kept) != source.ndim
+        or not all(map(known_equal, kept, source.shape))
+    ):
+        return None
+    return [None if one else slice(None) for one in ones]
+
+
 def _uniform_input(node: Node) -> bool:
     """Whether a chain input is uniform over the tile (0-d / size-1 dims)."""
     val = node.meta.get("val")

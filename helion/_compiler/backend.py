@@ -3678,6 +3678,14 @@ class Backend(abc.ABC):
         shape-bake exemption) renders those statements here."""
         return statements, []
 
+    def host_attribute_statements(
+        self, host: HostFunction, host_def: ast.stmt
+    ) -> list[ast.stmt]:
+        """Statements for the module after the finished host function
+        ``host_def``, such as attributes that it needs (CuTe's count of kernel
+        launches per call). ``[]`` by default."""
+        return []
+
     def synthetic_thread_axis_sizes(self, codegen: GenerateAST) -> Mapping[int, int]:
         """The thread extent along each launch axis the body being generated
         addresses outside its loop strategies (CuTe: the free ``hl.arange``
