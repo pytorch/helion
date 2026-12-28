@@ -316,6 +316,10 @@ class CuteTileVecStoreSite:
     # a store of one element per lane.
     group: CuteComponentGroup | None = None
     tail_stmt: ast.stmt | None = None
+    # A row that an index picks or the kernel masks
+    # (``memory_ops._cute_picked_row_store_ctx``): the restored store is what such
+    # a body always had, so any later access restores it.
+    picked: bool = False
 
     def site_statements(self) -> list[ast.stmt]:
         """The statements standing in for this site's stores in the V-loop
@@ -806,12 +810,14 @@ def _cute_register_tile_unroll_vec_store(
     packed_values: PackedStoreValue | None = None,
     flat_rows: FlatRowPacket | None = None,
     base_ptr_override: str | None = None,
+    picked: bool = False,
 ) -> ast.stmt | None:
     """Vector-store counterpart of ``_cute_register_tile_unroll_vec_hoist``.
 
     Caller must guarantee the per-element mask is uniform across the V
-    lanes (``numel % V == 0``, no extra_mask); the flush reuses the scalar
-    mask expression, whose per-element vars hold the last unrolled lane's
+    lanes (``numel % V == 0``, and an ``extra_mask`` only from
+    ``memory_ops._cute_picked_row_store_ctx``: ``picked``); the flush reuses the
+    scalar mask expression, whose per-element vars hold the last unrolled lane's
     (uniform) value after the V-loop.  ``scalar_stmt`` is the per-lane scalar
     store this site replaces; the site is recorded in ``context.vec_stores``
     so a later access of the tensor in the same lane loop can restore it.
@@ -829,7 +835,7 @@ def _cute_register_tile_unroll_vec_store(
     lane_pos = (
         lane_axis_pos if lane_axis_pos is not None else context.lane_axis(index_exprs)
     )
-    return emitter.flush_store(
+    body_stmt = emitter.flush_store(
         state,
         tensor_name=tensor_name,
         base_ptr_expr=(
@@ -846,6 +852,8 @@ def _cute_register_tile_unroll_vec_store(
         scalar_stmt=scalar_stmt,
         packed_values=packed_values,
     )
+    context.vec_stores[-1].picked = picked
+    return body_stmt
 
 
 def _cute_register_tile_component_store(
@@ -947,6 +955,7 @@ def _cute_register_reduction_unroll_vec_store(
     lane_axis_pos: int | None = None,
     scalar_stmt: ast.stmt,
     tail_stmt: ast.stmt | None = None,
+    picked: bool = False,
 ) -> ast.stmt | None:
     """Reduction-lane variant of ``_cute_register_tile_unroll_vec_store``.
 
@@ -999,6 +1008,7 @@ def _cute_register_reduction_unroll_vec_store(
         scalar_stmt=scalar_stmt,
     )
     context.vec_stores[-1].tail_stmt = tail_stmt
+    context.vec_stores[-1].picked = picked
     return body_stmt
 
 
