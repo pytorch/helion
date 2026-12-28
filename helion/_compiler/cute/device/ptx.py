@@ -187,6 +187,21 @@ lds_s32 = ptx_op(
     doc="``ld.shared.s32``: one int32 value.",
 )
 
+lds_volatile_s32 = ptx_op(
+    "lds_volatile_s32",
+    "ld.volatile.shared.s32 $0, [$1];",
+    (cutlass.Int32,),
+    (cutlass.Int32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.volatile.shared.s32``: one int32 value another thread of the "
+        "CTA may be writing (a polled progress word).  A plain ``ld.shared`` "
+        "in a polling loop is loop-invariant to ptxas, which then drops the "
+        "loop: the poll passes at once."
+    ),
+)
+
 lds_b32 = ptx_op(
     "lds_b32",
     "ld.shared.b32 $0, [$1];",

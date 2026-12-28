@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from .grouped_full_coverage import Tcgen05GroupedFullCoveragePlan
     from .grouped_row_placement import GroupedRowPlacement
     from .grouped_row_union import GroupedRowUnionPlan
+    from .grouped_uncovered_rows import GroupedUncoveredRowsPlan
     from .published_scalars import PublishedScalarRequest
     from .register_producers import RegisterProducerRequest
     from .signed_bitfield import SignedBytePacket
@@ -175,6 +176,18 @@ class CuteTcgen05GroupedPlan:
     # ``gather4``, or ``ldst``) for grouped worklists.
     a_producer_kind: str | None = None
     a_producer_plan: GroupedAProducerPlan | None = None
+    # The device table's row intervals that start where the one before them
+    # ends are folded into that one before the scheduler reads the table, so
+    # a run of adjacent groups is tiled as one interval and only its end is a
+    # padded tile.  Legal where a row's result depends on its group through
+    # the group's interval alone.
+    merge_adjacent_rows: bool = False
+    # The output is a host zero fill that only this worklist's store touches:
+    # the kernel zeroes the rows outside the device table's intervals and the
+    # host fill becomes ``empty`` (``grouped_uncovered_rows``).  Under the
+    # proof of ``merge_adjacent_rows``: the table's intervals are the rows
+    # the kernel stores.
+    zero_uncovered_rows: GroupedUncoveredRowsPlan | None = None
 
     def __post_init__(self) -> None:
         assert (self.valid_m is None) == (self.store_m is None)
@@ -203,6 +216,17 @@ class CuteTcgen05GroupedPlan:
             assert not self.fixed_tensormaps
             assert self.full_coverage is None
         assert not self.device_split_sizes or self.source_m_tile is not None
+        if self.merge_adjacent_rows or self.zero_uncovered_rows is not None:
+            assert self.device_split_sizes
+            assert self.worker_balance is None
+            assert not self.bounded_output_shift
+            # (``cute_mma._grouped_table_holds_the_stored_rows``)
+            assert not self.mailbox_clc
+            assert self.a_producer_plan is None
+            assert self.source_starts is None
+            assert not self.offsets_implicit_zero
+        if self.zero_uncovered_rows is not None:
+            assert self.full_coverage is None
         assert self.device_n_size is None or (
             self.device_split_sizes and self.device_n_size > 0
         )

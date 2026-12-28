@@ -57,6 +57,12 @@ primitives:
   copies behind the vector scratch, peers' values added in rank order so
   every CTA holds the same sum; cluster barriers after the barrier init
   and before the exit keep remote accesses inside every CTA's lifetime).
+- Under the split epilogue a row has two threads (warps w and w + 4, half
+  of the columns each).  A row reduction along the split axis then needs
+  the fixup grid (``emit_fixup_exchange``): each thread's partial is one of
+  the round's, a tile's first half ahead of its second, so every thread of
+  the row combines the same values in column order and holds the row's
+  vectors in its own register (``region_split_exchange``).
 """
 
 from __future__ import annotations
@@ -87,7 +93,9 @@ from .cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_MMA
 from .cute_mma_dag import MMA_DAG_PERSISTENT_KEY
-from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
+from .cute_mma_dag import MMA_DAG_SPLIT_GRID
+from .cute_mma_dag import MMA_DAG_SPLIT_KEY
+from .cute_mma_dag import MMA_DAG_SPLIT_PAIR
 from .cute_mma_dag import MMA_DAG_STAGES_KEY
 from .cute_mma_dag import MMA_DAG_STORE_KEY
 from .cute_mma_dag import MMA_DAG_STORE_STAGED
@@ -109,8 +117,10 @@ from .cute_mma_dag import VecOp
 from .cute_mma_dag import VecStore
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
+from .cute_mma_dag import async_route_reason
 from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import cluster_split_axis
+from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import padded_folded_rows
 from .cute_mma_dag import streamed_loop_subject
 from .cute_mma_dag_emitter_base import _RUNTIME
@@ -155,6 +165,7 @@ from .cute_mma_dag_tcgen05 import _tma_dims
 from .cute_mma_dag_tcgen05 import derived_frag_axes
 from .cute_mma_dag_tcgen05 import derived_items
 from .cute_mma_dag_tcgen05 import fits_tensor_map
+from .cute_mma_dag_tcgen05 import pair_items
 from .cute_mma_dag_tcgen05 import produced_nodes
 from .cute_mma_dag_tcgen05 import resident_slots
 from .cute_mma_dag_tcgen05 import tcgen05_atom_bytes
@@ -209,6 +220,13 @@ CLUSTER_EXCHANGE_COPIES = 2 * MMA_DAG_CLUSTER_MAX
 # 16-bit operands take the F16 MMA kind, fp32 operands the TF32 kind (the
 # tensor core truncates to tf32 as Triton's dot does on this target).
 OPERAND_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# The pair split's dealloc barrier (``Tcgen05RegionMmaDagEmitter.render``).
+PAIR_BARRIER_BYTES = 8
+# Rows of a row tile the pair split takes (``region_config_reason``).
+TCGEN05_PAIR_ROWS = 128
+# The most lines of one ring tile a thread prefetches per iteration
+# (``Tcgen05RegionMmaDagEmitter.emit_ring_prefetch``).
+RING_PREFETCH_MAX_LINES = 16
 ITEM_TILE = "tile"
 ITEM_RAW = "raw"
 ITEM_EXCHANGE = "exchange"
@@ -517,10 +535,127 @@ def region_split_reason(program: MmaDagProgram) -> str | None:
     region program (None: it has).  A fragment reduction sums a thread's
     whole row (its lane halves meet by one shuffle) and a vector relayout
     reads the row's elements through the scratch: both need the row in
-    one warp, so programs with vectors keep the row layout (fail closed)."""
-    if program.vec_slots or program.reduces or program.scans:
-        return "a fragment reduction or a vector of the program needs whole rows"
-    return None
+    one warp, so programs with vectors keep the row layout (fail closed)
+    -- except where the row's halves can meet in the split's exchange
+    round (``region_split_exchange``)."""
+    if not (program.vec_slots or program.reduces or program.scans):
+        return None
+    if region_split_exchange(program):
+        return None
+    return "a fragment reduction or a vector of the program needs whole rows"
+
+
+def region_split_exchange(program: MmaDagProgram) -> bool:
+    """Whether the split epilogue of this program meets its rows' halves in
+    the exchange round of a split axis (the fixup grid's workspace: every
+    thread of a row's warp pair is one more partial of the round): the
+    reductions are root row reductions of fragments along the one axis a
+    split may take (``cluster_split_axis``), and every vector is a row
+    vector of the fragments' one row axis -- the thread's own register in
+    both warps of the pair, never relaid through the scratch.  Such a
+    program takes the split only on the fixup grid
+    (``mma_dag_epilogue_reason``)."""
+    if not program.reduces or program.scans:
+        return False
+    axis = cluster_split_axis(program)
+    if axis is None:
+        return False
+    row_axes = {rows for rows, _cols in program.slots}
+    if len(row_axes) != 1 or axis in row_axes:
+        return False
+    for step in program.reduces:
+        if step.vec is not None or step.frag is None or step.orient != "rows":
+            return False
+        if (
+            step.loop >= 0
+            or program.slots[program.frag_slots[step.frag]][1] is not axis
+        ):
+            return False
+    if any(loop.vec_carries for loop in program.loops):
+        return False
+    return all(slot.axis in row_axes for slot in program.vec_slots)
+
+
+def region_pair(program: MmaDagProgram) -> tuple[Dot, Operand] | None:
+    """The dot and its B operand that the pair split
+    (``cute_mma_dag_split = "pair"``) runs as ``cta_group::2`` MMAs over two
+    adjacent row tiles (None: no subject).
+
+    The two CTAs of a pair hold the two row tiles of one N tile.  The
+    tensor core reads A from both CTAs' shared memory by rows and B by
+    columns, so each CTA stages its own rows of A and half of the N tile's
+    columns of B, and its tensor memory receives its rows of the result:
+    everything behind the K loop (the epilogue, the split's exchange round,
+    the stores) is the one-CTA program's.  The subject is the program whose
+    one dot accumulates in a plain K loop (``streamed_loop_candidates``)
+    over two loaded 16-bit tiles with no pass, with the dot's rows on a root
+    tile axis and its columns -- the contiguous dim of the B tile -- on the
+    split axis; nothing else may read the ring (no derived value in the
+    loop), since a CTA holds half of the B tile, and the loop's bound is
+    the same for every row tile, since one CTA issues the MMAs of both.
+    A program with a root guard, a runtime-range loop or a row-mapped tile
+    (``MmaDagProgram.region_forms``) has none: the leader would issue for
+    a peer whose guard is false, and half a tile is a column offset of a
+    contiguous one.  This is the program's half; what the bound tensors add
+    (a source TMA cannot stage) is ``pair_operands_direct``."""
+    if program.region_forms:
+        return None
+    if len(program.dots) != 1 or len(program.loops) != 1:
+        return None
+    dot = program.dots[0]
+    if dot.loop not in streamed_loop_candidates(program):
+        return None
+    if program.loops[dot.loop].tile_end is not None:
+        # A bound that follows the row tile gives the two CTAs of a pair
+        # different trip counts, and the leader issues the MMAs of both.
+        return None
+    if any(step.loop == dot.loop for step in program.derived):
+        return None
+    for operand in (dot.a, dot.b):
+        load = operand.load
+        if operand.kind != "load" or load is None:
+            return None
+        if (
+            operand.pointwise
+            or load.dtype != operand.dtype
+            or load.windows
+            # (rows that an index picks, or at an offset, are staged by a
+            # pass, not by TMA into the ring)
+            or load.gather is not None
+            or operand.dtype not in (torch.bfloat16, torch.float16)
+            or not program.is_ring(dot, operand)
+        ):
+            return None
+    split = cluster_split_axis(program)
+    if split is None or dot.cols is not split or dot.rows.kind != AXIS_ROOT:
+        return None
+    a_rows, a_cols, _a_major = operand_geometry(program, dot.a)
+    b_rows, b_cols, _b_major = operand_geometry(program, dot.b)
+    if b_cols is not split or b_rows is split or split in (a_rows, a_cols):
+        return None
+    if cast("Access", dot.a.load).fake is cast("Access", dot.b.load).fake:
+        # (One tensor on both sides may share one tile: ``tile_key``.)
+        return None
+    return dot, dot.b
+
+
+def pair_operands_direct(env: CompileEnvironment, dot: Dot) -> bool:
+    """Whether both operand tiles of the pair split's dot (``region_pair``)
+    take the direct TMA route into the ring for the bound tensors, as the
+    planner's routes read them (``async_route_reason`` without a config,
+    and ``fits_tensor_map``).  A base that is not proven 16-byte aligned,
+    a stride off the 16-byte grid or a source that no tensor map describes
+    (more dims than one holds, the stride 0 of an expanded row) takes the
+    synchronous pass, which reads global memory per CTA
+    and is the one-CTA grid's: ``plan_tcgen05_regions`` refuses the pair on
+    it.  The facts carry the answer (``Tcgen05Facts.pair_direct``) for the
+    normalization, which falls back to the one-CTA grid, and for the seeds;
+    the split's choices stay the program's."""
+    return all(
+        async_route_reason(env, operand) is None
+        and fits_tensor_map(cast("Access", operand.load))
+        for operand in (dot.a, dot.b)
+    )
 
 
 def operand_geometry(
@@ -1631,9 +1766,11 @@ def item_bytes(item: Tcgen05SmemItem, resolved: Sequence[int]) -> int:
     """Bytes of one copy of ``item`` (aligned to the swizzle atom row)."""
     if item.kind == ITEM_SCRATCH:
         return SCRATCH_ENTRIES * item.elem_bytes
-    return _align(
-        resolved[item.rows] * resolved[item.cols] * item.elem_bytes, SLAB_ALIGNMENT
-    )
+    cols = resolved[item.cols]
+    if item.halved:
+        # The pair split's B tile: half of the columns per CTA.
+        cols //= 2
+    return _align(resolved[item.rows] * cols * item.elem_bytes, SLAB_ALIGNMENT)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1792,6 +1929,64 @@ def region_aux_skip(
     return frozenset(skip)
 
 
+def side_stage_candidates(
+    program: MmaDagProgram, sizes: Sequence[int]
+) -> tuple[tuple[Node, int], ...]:
+    """The side vectors a CTA can widen once into shared memory, as (load
+    node, columns of the CTA's tile): loop-invariant one-dim 16-bit loads
+    along a fragment's column axis (``weight[:]`` in a row epilogue).
+
+    Every epilogue thread otherwise loads the 16-byte global packets of its
+    columns, unpacks them and converts each element: two conversions per
+    output element and thread for a weight and a bias, a fifth of the split
+    epilogue's instructions on matmul_layernorm, and global loads under the
+    output's TMA store.  Staged, thread ``t`` widens column ``t`` behind the
+    first ring prologue (under the first tiles' latency) and the epilogue
+    reads fp32 packets from shared memory: matmul_layernorm at 2048^3,
+    fp16, GB300, 8 x 256 columns under the split epilogue, 1.7 -> 1.1 us
+    from the round's totals to the staged row.  None in a program with a
+    root guard, a runtime-range loop or a row-mapped tile
+    (``MmaDagProgram.region_forms``), whose first loop may run no trip
+    and whose columns are no thread index of a contiguous vector."""
+    from ...language import memory_ops
+
+    if program.region_forms:
+        return ()
+    columns = {cols.index for _rows, cols in program.slots}
+    result = []
+    for access in program.accesses:
+        node = access.node
+        if node.op != "call_function" or node.target is not memory_ops.load:
+            continue
+        if (
+            access.grouped
+            or len(access.dims) != 1
+            or len(access.tile_dims) != 1
+            or access.windows
+            or access.dtype not in (torch.float16, torch.bfloat16)
+            or program.level(access) >= 0
+        ):
+            continue
+        axis = access.tile_dims[0]
+        if axis.index in columns:
+            result.append((node, sizes[axis.index]))
+    return tuple(result)
+
+
+# What a region kernel allocates beside its layout and the barriers that
+# ``plan_tcgen05_regions`` counts into its shared memory: the cluster
+# reduction's two barriers (16 bytes), the lookahead loop's three (24) and
+# the padding ahead of the first 16-byte aligned staged vector (up to 12).
+# The staged side vectors keep this much clear of the capacity and of the
+# next occupancy boundary.
+SIDE_STAGE_SLACK_BYTES = 64
+
+
+def side_stage_bytes(side: Sequence[tuple[Node, int]]) -> int:
+    """Shared memory of the staged side vectors (fp32, 16-byte packets)."""
+    return sum(_align(cols * 4, 16) for _node, cols in side)
+
+
 def region_barrier_bytes(tc: Tcgen05Facts, stages: int, mma_warp: bool = False) -> int:
     """The mbarriers (one per ring slot, one more per slot of a streamed
     loop -- two more under the MMA warp, ``md_ready`` -- one per staged
@@ -1818,6 +2013,7 @@ def region_smem_bytes(
     derived: str = MMA_DAG_DERIVED_EXCHANGE,
     persistent: bool = False,
     mma_warp: bool = False,
+    pair: bool = False,
 ) -> int:
     """The shared memory of the resolved sizes under ``loads`` (``tma``
     keeps the aux tiles that fit, so the ``lane`` footprint is never
@@ -1825,10 +2021,13 @@ def region_smem_bytes(
     the ``cute_mma_dag_derived`` route ``derived`` (a pass chain's tile
     is a ring tile under ``pass``); ``persistent``: the persistent launch's
     layout, whose root items never overlay the frames; ``mma_warp``: the
-    streamed loops' ``md_ready`` barriers."""
+    streamed loops' ``md_ready`` barriers; ``pair``: the pair split's
+    layout (``pair_items``) and its dealloc barrier."""
     tc = facts.tcgen05
     assert tc is not None
     items = derived_items(tc.items, derived)
+    if pair:
+        items = pair_items(items, tc.pair_item)
     skip = region_aux_skip(
         items,
         facts.loops,
@@ -1840,7 +2039,11 @@ def region_smem_bytes(
         persistent,
     )
     layout = region_layout(items, facts.loops, resolved, stages, skip, persistent)
-    return layout.total + region_barrier_bytes(tc, stages, mma_warp)
+    return (
+        layout.total
+        + region_barrier_bytes(tc, stages, mma_warp)
+        + (PAIR_BARRIER_BYTES if pair else 0)
+    )
 
 
 def region_tmem_layout(
@@ -2358,6 +2561,19 @@ def region_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         }
     )
     lookahead_loop, lookahead_slot = region_lookahead(program) or (-1, -1)
+    pair = region_pair(program)
+    pair_item = -1
+    pair_direct = pair is not None and pair_operands_direct(
+        CompileEnvironment.current(), pair[0]
+    )
+    if pair is not None:
+        # (The two operands load different tensors: each has its own item.)
+        pair_item = next(
+            index
+            for index, (item, payload) in enumerate(region_items(program))
+            if item.kind == ITEM_TILE
+            and cast("tuple[Dot, Operand]", payload)[1] is pair[1]
+        )
     # The persistent tile loop issues the next tile's prologue of every
     # root ring loop under this tile's epilogue: a root loop whose bounds
     # are not static (``hl.grid`` over loaded offsets) has no prologue to
@@ -2413,11 +2629,14 @@ def region_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         aux_items=sum(1 for item in items if item.kind == ITEM_AUX),
         derived_frags=derived_frag_axes(program),
         split_epilogue=region_split_reason(program) is None,
+        split_exchange=region_split_exchange(program),
         lookahead_loop=lookahead_loop,
         lookahead_slot=lookahead_slot,
         ahead_loops=region_ahead_loops(program),
         streamed_loops=len(streamed_loop_candidates(program)),
         streamed=streamed_loop_facts(program),
+        pair_item=pair_item,
+        pair_direct=pair_direct,
         tmem_operands=len(tmem_a_candidates(program))
         + len(shared_operand_dots(program)),
         # The streamed epilogue's subject: root stores of a block without
@@ -2440,6 +2659,19 @@ def _analyze_vertical_chain(program: MmaDagProgram) -> VerticalChainFacts | None
     from .cute_mma_dag_tcgen05_vertical import analyze_vertical_chain
 
     return analyze_vertical_chain(program)
+
+
+def streamed_loop_contiguous(program: MmaDagProgram, loop: Loop) -> bool:
+    """Whether the operand tiles of a streamed loop lie one tile apart a
+    trip in their tensors: a loop of step one (no ``Loop.step``) over no
+    row-mapped access.  ``cute_mma_dag_ring_prefetch`` computes the lines
+    of a later trip's tiles from that."""
+    return loop.step is None and not any(
+        operand.load is not None and operand.load.row_map is not None
+        for dot in program.dots
+        if dot.loop == loop.index
+        for operand in (dot.a, dot.b)
+    )
 
 
 def streamed_loop_facts(program: MmaDagProgram) -> tuple[StreamedLoopFacts, ...]:
@@ -2465,6 +2697,7 @@ def streamed_loop_facts(program: MmaDagProgram) -> tuple[StreamedLoopFacts, ...]
                     if operand.kind == "frag"
                     and program.chain_root(operand) is not None
                 ),
+                contiguous=streamed_loop_contiguous(program, loop),
             )
         )
     return tuple(result)
@@ -2480,6 +2713,7 @@ def region_config_reason(
     lookahead: bool = False,
     persistent: bool = False,
     mma_warp: bool = False,
+    pair: bool = False,
 ) -> Reason | None:
     """The region-specific legality of the resolved sizes (the shared tile
     / fragment rules ran already) under the ``cute_mma_dag_derived`` route
@@ -2487,9 +2721,45 @@ def region_config_reason(
     ``lookahead``: the doubled dot slot; ``persistent``: the persistent
     launch's layout and its exclusions, ``region_persistent_reason``;
     ``mma_warp``: ``cute_mma_dag_pass_warps='mma'``, whose streamed loops
-    take ``md_ready`` barriers and must accumulate in tensor memory)."""
+    take ``md_ready`` barriers and must accumulate in tensor memory;
+    ``pair``: ``cute_mma_dag_split='pair'``, whose B ring tile is half the
+    slice per CTA and whose K loop is the plain streamed one of one tile
+    per CTA)."""
     tc = facts.tcgen05
     assert tc is not None
+    if pair:
+        # The pair's leader issues the plain K loop's batches for both
+        # CTAs: the schedules that move the dot (the lookahead), add a tile
+        # loop around it (the persistent launch) or a warp of their own
+        # (the MMA warp) are the one-CTA grid's.
+        for on, key in (
+            (lookahead, MMA_DAG_LOOKAHEAD_KEY),
+            (persistent, MMA_DAG_PERSISTENT_KEY),
+            (mma_warp, MMA_DAG_PASS_WARPS_KEY),
+        ):
+            if on:
+                return Reason(
+                    f"{key}: {MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} runs the "
+                    "plain K loop of one tile per CTA",
+                    key,
+                )
+        for rows, _cols in facts.frags:
+            # The pair's MMA spans two row tiles of 128 rows: a 64-row
+            # tile's rows sit in other tensor-memory lanes under
+            # ``cta_group::2`` than the one-CTA epilogue reads (the pair at
+            # 64 rows computed wrong rows on GB300).
+            if resolved[rows] != TCGEN05_PAIR_ROWS:
+                return Reason(
+                    f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} pairs row tiles "
+                    f"of {TCGEN05_PAIR_ROWS} rows, not {resolved[rows]}"
+                )
+        half = resolved[tc.items[tc.pair_item].cols] // 2
+        elem_bytes = tc.items[tc.pair_item].elem_bytes
+        if half * elem_bytes < ATOM_MAX_BYTES or (half * elem_bytes) % ATOM_MAX_BYTES:
+            return Reason(
+                f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r}: half of the B tile "
+                f"({half} columns) is not whole {ATOM_MAX_BYTES}-byte slabs"
+            )
     if persistent:
         reason = region_persistent_reason(facts, lookahead=lookahead)
         if reason is not None:
@@ -2558,6 +2828,7 @@ def region_config_reason(
         derived=derived,
         persistent=persistent,
         mma_warp=mma_warp,
+        pair=pair,
     )
     if facts.smem_capacity and smem > facts.smem_capacity:
         return Reason(
@@ -2687,10 +2958,22 @@ def plan_tcgen05_regions(
     exchange_mode: str = MMA_DAG_EXCHANGE_AUTO,
     persistent: bool = False,
     mma_warp: bool = False,
+    pair: bool = False,
 ) -> Tcgen05Plan:
     env = CompileEnvironment.current()
     tc = facts.tcgen05
     assert tc is not None and tc.regions
+    if pair and (
+        tc.pair_item < 0
+        or persistent
+        or mma_warp
+        or lookahead == MMA_DAG_LOOKAHEAD_ON
+        or region_pair(program) is None
+    ):
+        # (``region_config_reason`` refused the config; fail closed.)
+        raise _decline(
+            f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r} has no subject here"
+        )
     split = epilogue == MMA_DAG_EPILOGUE_SPLIT
     if split and (warps != 8 or not tc.split_epilogue):
         # (``tcgen05_config_reason`` refused the config; fail closed.)
@@ -2720,12 +3003,15 @@ def plan_tcgen05_regions(
         )
     # Under the pass route a pass chain's exchange item is a ring tile of
     # its loop (``derived_items``); its payload stays the fragment operand.
+    planned_items = derived_items(
+        [item for item, _p in region_items(program)], derived_mode
+    )
+    if pair:
+        planned_items = pair_items(planned_items, tc.pair_item)
     items = [
         (item, payload)
         for item, (_item, payload) in zip(
-            derived_items([item for item, _p in region_items(program)], derived_mode),
-            region_items(program),
-            strict=True,
+            planned_items, region_items(program), strict=True
         )
     ]
     skip = region_aux_skip(
@@ -2782,6 +3068,7 @@ def plan_tcgen05_regions(
         swizzle: str,
         atom_bytes: int,
         at: int,
+        half_elems: int = 0,
     ) -> TmaSpec:
         dims = _tma_dims(access)
         box = []
@@ -2853,6 +3140,7 @@ def plan_tcgen05_regions(
                 groups=groups,
                 group_rows=group_rows,
                 box_bytes=box_bytes,
+                half_elems=half_elems,
             )
         spec = TmaSpec(
             index=len(tma),
@@ -2871,9 +3159,11 @@ def plan_tcgen05_regions(
             groups=groups,
             group_rows=group_rows,
             box_bytes=box_bytes,
+            half_elems=half_elems,
         )
         tma.append(spec)
-        shared_maps[key] = spec
+        # (The shared map is the tensor's box; a pair's half is its reader's.)
+        shared_maps[key] = dataclasses.replace(spec, half_elems=0)
         return spec
 
     tiles: dict[tuple[Node, str], Tcgen05Tile] = {}
@@ -2896,6 +3186,12 @@ def plan_tcgen05_regions(
         dot, operand = cast("tuple[Dot, Operand]", payload)
         rows_axis, cols_axis, k_major = operand_geometry(program, operand)
         rows, cols = sizes[rows_axis.index], sizes[cols_axis.index]
+        # The pair split's B tile: this CTA's half of the columns (the
+        # tensor core reads the other half from the pair's other CTA).
+        half_elems = 0
+        if item.halved:
+            cols //= 2
+            half_elems = cols
         es = operand.dtype.itemsize
         atom = tcgen05_atom_bytes(cols * es)
         if atom is None:
@@ -2985,6 +3281,14 @@ def plan_tcgen05_regions(
             raw_offset = raw_row_bytes = 0
             src_rows_axis, src_cols_axis = source_geometry(operand)
             src_rows, src_cols = sizes[src_rows_axis.index], sizes[src_cols_axis.index]
+            if pair and (route != ROUTE_DIRECT or item.copies != 0):
+                # (An unaligned source takes the synchronous pass, which
+                # reads global memory per CTA: the one-CTA grid's.)
+                raise _decline(
+                    f"{MMA_DAG_SPLIT_KEY}={MMA_DAG_SPLIT_PAIR!r}: operand "
+                    f"{operand.value.name} needs the direct TMA route into the ring "
+                    f"(route {route!r})"
+                )
             if route in (ROUTE_DIRECT, ROUTE_INPLACE):
                 spec = tma_spec(
                     load,
@@ -2996,6 +3300,7 @@ def plan_tcgen05_regions(
                     swizzle,
                     atom,
                     offset,
+                    half_elems,
                 )
             elif route == ROUTE_CONVERT:
                 # A widened 16-bit raw tile lands on its tile's own bytes
@@ -3260,7 +3565,9 @@ def plan_tcgen05_regions(
                 atom_bytes,
                 staging_offsets[store.access.node],
             )
-    barrier_bytes = region_barrier_bytes(tc, stages)
+    barrier_bytes = region_barrier_bytes(tc, stages) + (
+        PAIR_BARRIER_BYTES if pair else 0
+    )
     smem = layout.total + barrier_bytes
     if facts.smem_capacity and smem > facts.smem_capacity:
         raise _decline(
@@ -3268,6 +3575,25 @@ def plan_tcgen05_regions(
         )
     if column > TCGEN05_MAX_TMEM_COLS:
         raise _decline(f"{column} TMEM columns exceed {TCGEN05_MAX_TMEM_COLS}")
+    # The side vectors go to shared memory where that is free: within the
+    # capacity and without costing the SM a resident CTA (the layout and
+    # the occupancy the config was admitted and ranked with stand).
+    side_stage = side_stage_candidates(program, sizes)
+    if side_stage and facts.smem_capacity:
+        # ``smem`` leaves out the MMA warp's ``md_ready`` barriers and what
+        # ``SIDE_STAGE_SLACK_BYTES`` lists: the staged vectors have to fit
+        # beside those as well.
+        uncounted = (
+            region_barrier_bytes(tc, stages, mma_warp)
+            - region_barrier_bytes(tc, stages)
+            + SIDE_STAGE_SLACK_BYTES
+        )
+        staged_smem = smem + uncounted + side_stage_bytes(side_stage)
+        tmem_cols = tcgen05_tmem_cols(column)
+        if staged_smem > facts.smem_capacity or mma_dag_ctas_per_sm(
+            staged_smem, facts.smem_capacity, tmem_cols
+        ) != mma_dag_ctas_per_sm(smem, facts.smem_capacity, tmem_cols):
+            side_stage = ()
     ring_tx = {
         loop: sum(
             (tile.tma or tile.raw_tma).bytes  # type: ignore[union-attr]
@@ -3389,6 +3715,8 @@ def plan_tcgen05_regions(
         tmem_operands=tmem_routes,
         mma_warp=mma_warp,
         ahead_loops=ahead_loops,
+        side_stage=side_stage,
+        pair=pair,
     )
 
 
@@ -3510,6 +3838,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             )
         )
         self.tma_issued = False
+        # Root stores whose first TMA store group went out at the middle of
+        # the staging (``staged_columns``): store -> the slabs it took.
+        self.early_slabs: dict[Store, frozenset[int]] = {}
         # Rounds and partial slabs of the fixup split's exchange emitted so
         # far, rounds of the cluster's, the fused pair's second moment, and
         # the fused-pair memo (None: not looked up; (): none).
@@ -3633,6 +3964,12 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # of it, so the loop's first batch is not queued behind tiles it
         # does not read; None: at the kernel's start.
         self.root_group_after_loop: int | None = None
+        # The pair split (``cute_mma_dag_split = "pair"``): the CTAs of two
+        # adjacent row tiles form a cluster; the leader (``md_half == 0``)
+        # issues the K loop's ``cta_group::2`` MMAs over both CTAs' ring
+        # tiles, and its slot barriers collect both CTAs' TMA bytes.
+        self.pair = self.tc.pair
+        self.cta_group = f"{_PRIMS}.CTAGroup.{'CTA_2' if self.pair else 'CTA_1'}"
 
     # -- naming ---------------------------------------------------------------
 
@@ -3726,7 +4063,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             with self.nest(f"if {_PRIMS}.elect_sync():"):
                 enable = "True" if accumulate or step else "False"
                 self.emit(
-                    f"{_PRIMS}.tcgen05_mma({_PRIMS}.Tcgen05MMAKind.{kind}, {_PRIMS}.CTAGroup.CTA_1, "
+                    f"{_PRIMS}.tcgen05_mma({_PRIMS}.Tcgen05MMAKind.{kind}, {self.cta_group}, "
                     f"{acc}, "
                     f"{a_operand}, "
                     f"md_db{index}.advance_start_address({b_tile.k_step_offset(step, b_major)}), "
@@ -4012,9 +4349,25 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     @property
     def fixup(self) -> bool:
         """Whether the split's CTAs form the fixup grid (``cute_mma_dag_split
-        = "fixup"``): the N tiles of a row tile folded into the launch dim,
-        the row sums exchanged through a global workspace."""
-        return self.plan.cluster > 1 and self.plan.split_mode == MMA_DAG_SPLIT_FIXUP
+        = "fixup"`` or ``"pair"``): the N tiles of a row tile folded into the
+        launch dim, the row sums exchanged through a global workspace."""
+        return self.plan.cluster > 1 and self.plan.split_mode in MMA_DAG_SPLIT_GRID
+
+    def batch_lead(self) -> str:
+        """The header of a block that issues or commits a batch: the
+        issuing warp's (``lead``), and under the pair split the leader's
+        alone, whose batches run over both CTAs."""
+        if self.pair:
+            return f"if md_warp == {self.lead_warp} and md_half == 0:"
+        return self.lead()
+
+    @property
+    def exchange_halves(self) -> int:
+        """Partials a row sends into one exchange round per tile: one, or
+        the warp pair's two under the split epilogue (warps w and w + 4
+        each reduce their half of the row's columns; the round carries
+        both, the first half first)."""
+        return 2 if self.split else 1
 
     @property
     def cluster_reduces(self) -> bool:
@@ -4054,6 +4407,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 self.emit(
                     f"{self.axis_base(axis)} = {self.index_cast(self.cg.tile_begin_var(axis.block_id))}"
                 )
+        self.define_trip_counts()
 
     # -- the split's exchange rounds --------------------------------------------
 
@@ -4202,9 +4556,11 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     def emit_moment_exchange(
         self, total: str, m2: str, frag_slot: int, width: int
     ) -> str:
-        """The fused pair's round over this tile's sum ``total`` and second
-        moment ``m2`` (``width`` columns): the tiles' pairs combined in tile
-        order by Chan's update.  Returns the sum; sets ``fused_m2``."""
+        """The fused pair's round over this thread's sum ``total`` and
+        second moment ``m2`` (``width`` columns: the tile's, or the warp
+        pair's half of them under the split epilogue): the round's pairs
+        combined in column order by Chan's update.  Returns the sum; sets
+        ``fused_m2``."""
         if self.half_cols(frag_slot):
             m2 = self.bind("md_s", f"{m2} + cute.arch.shuffle_sync_bfly({m2}, 16)")
         sums, moments = self.emit_split_exchange([total, m2], frag_slot)
@@ -4236,9 +4592,12 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         rows' partials (one slab each), thread 0 arrives on the row tile's
         counter behind a CTA barrier (release; the first arrival's ticket
         fixes this launch's base) and spins until the T tiles of this round
-        arrived (acquire), then every thread reads the T partials of its
-        row from L2 (``ld.global.cg``, never a stale L1 line)."""
+        arrived (acquire), then every thread reads the partials of its row
+        from L2 (``ld.global.cg``, never a stale L1 line): T of them, or
+        under the split epilogue the 2 T of the tiles' warp pairs (a
+        tile's first half, then its second: column order)."""
         tiles = self.plan.cluster
+        halves = self.exchange_halves
         rounds = self.split_rounds
         index = self.fixup_round
         self.fixup_round += 1
@@ -4246,27 +4605,40 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         rows = self.slot(frag_slot).rows
         assert rows == self.fixup_rows
         row = self.row_var(frag_slot)
+        # The round runs in the epilogue warps' branch, so its two barriers
+        # span those warps: the CTA's own where they are the whole launch,
+        # the epilogue's where they are not (the row layout on eight warps,
+        # an MMA warp), whose other warps would meet a CTA-wide barrier at
+        # whatever barrier they reach next.
+        sync = (
+            self.sync
+            if 32 * self.epilogue_warps == self.plan.launch_threads
+            else self.epilogue_sync
+        )
+        # This thread's partial of the round: the tile's, or the tile's
+        # warp-pair half's.
+        sender = "md_crank" if halves == 1 else "(md_crank * 2 + md_warp // 4)"
         bases = []
         for partial in partials:
             slab = self.fixup_slab
             self.fixup_slab += 1
             assert slab < self.fixup_slabs
-            # The slab's partials of this row tile: [n tile][row] fp32.
+            # The slab's partials of this row tile: [n tile][half][row] fp32.
             base = self.bind(
                 "md_fx",
                 f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64({slab} * md_rows + md_mtile) "
-                f"* {tiles * rows * 4}",
+                f"* {tiles * halves * rows * 4}",
             )
             with self.block("if md_lane < 16:" if self.half_rows(frag_slot) else None):
                 self.emit(
-                    f"{_RUNTIME}.stg_f32({base} + cutlass.Int64(md_crank * {rows} + {row}) * 4, {partial})"
+                    f"{_RUNTIME}.stg_f32({base} + cutlass.Int64({sender} * {rows} + {row}) * 4, {partial})"
                 )
             bases.append(base)
-        self.emit(self.sync)
+        self.emit(sync)
         counter = self.bind(
             "md_fc",
             f"{FIXUP_WORKSPACE_PARAM} + cutlass.Int64(md_rows) "
-            f"* {self.fixup_slabs * tiles * rows * 4} + cutlass.Int64(md_mtile) * 4",
+            f"* {self.fixup_slabs * tiles * halves * rows * 4} + cutlass.Int64(md_mtile) * 4",
         )
         # The CTA barrier orders every thread's partial store before thread
         # 0's release arrival (release cumulativity: CUTLASS's barrier
@@ -4295,14 +4667,14 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 f"{_RT}.spin_until_reached_acquire_gpu_u32({counter}, "
                 f"md_gen + cutlass.Uint32({(index + 1) * tiles}))"
             )
-        self.emit(self.sync)
+        self.emit(sync)
         return [
             [
                 self.bind(
                     "md_s",
-                    f"{_RT}.ldcg_f32({base} + cutlass.Int64({tile * rows} + {row}) * 4)",
+                    f"{_RT}.ldcg_f32({base} + cutlass.Int64({part * rows} + {row}) * 4)",
                 )
-                for tile in range(tiles)
+                for part in range(tiles * halves)
             ]
             for base in bases
         ]
@@ -4316,6 +4688,12 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         round's parity; one thread expects the cluster's bytes on its own),
         waits for its own barrier (every peer's partials landed) and reads
         the ranks' values from local shared memory."""
+        if self.split:
+            # (``mma_dag_epilogue_reason`` keeps such a program's split
+            # epilogue to the fixup grid; fail closed.)
+            raise _decline(
+                "a row reduction under the split epilogue needs the fixup round"
+            )
         cluster = self.plan.cluster
         rows = self.slot(frag_slot).rows
         row = self.row_var(frag_slot)
@@ -4516,6 +4894,14 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.maybe_issue_root_group()
         self.pending_batch_dots = []
 
+    def commit_args(self) -> str:
+        """The group of a commit (and, under the pair split, its multicast
+        to the same barrier of both CTAs: the leader's batch read both
+        CTAs' slots and wrote both CTAs' tensor memory)."""
+        if self.pair:
+            return f"multicast_mask=3, group={self.cta_group}"
+        return f"group={self.cta_group}"
+
     def emit_commit(self) -> None:
         with self.nest(f"if {_PRIMS}.elect_sync():"):
             if not self.streaming_fast:
@@ -4523,15 +4909,13 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 # its exit: nothing inside it waits on ``md_cb``, and one
                 # commit per batch on the MMA warp's path cost ~25 ns per
                 # iteration.)
-                self.emit(
-                    f"{_PRIMS}.tcgen05_commit(md_cb, group={_PRIMS}.CTAGroup.CTA_1)"
-                )
+                self.emit(f"{_PRIMS}.tcgen05_commit(md_cb, {self.commit_args()})")
             if self.streaming is not None:
                 # The slot this batch read is free once the batch is done.
                 loop = self.streaming
                 self.emit(
                     f"{_PRIMS}.tcgen05_commit(md_empty{loop} + md_st{loop}, "
-                    f"group={_PRIMS}.CTAGroup.CTA_1)"
+                    f"{self.commit_args()})"
                 )
 
     # -- TMA ------------------------------------------------------------------
@@ -4619,6 +5003,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     value = self.axis_base(axis)
                 if subscript.offset is not None:
                     value = f"{value} + {self.uniform(subscript.offset, {})}"
+            if position == spec.slab_dim and spec.half_elems:
+                # The pair split's B tile: the second CTA's half.
+                value = f"{value} + md_half * {spec.half_elems}"
             if position == spec.slab_dim and slab:
                 value = f"{value} + {slab * spec.slab_elems}"
             if self.issuing_next:
@@ -4637,11 +5024,24 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         barrier: str,
         tx_bytes: int,
         base: str,
+        *,
+        paired: bool = False,
     ) -> None:
         """One elected thread: expect ``tx_bytes`` on ``barrier`` and issue
-        every box of ``tiles`` at ``base`` + the tile offsets."""
-        self.emit(f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, {tx_bytes})")
-        self.emit_tma_boxes(tiles, values, barrier, base)
+        every box of ``tiles`` at ``base`` + the tile offsets.  ``paired``
+        (the pair split's ring): the boxes of both CTAs complete on the
+        leader's barrier (``cta_group::2`` loads; ``cta2_mbar`` names the
+        leader's copy), which the leader alone arms with both CTAs' bytes --
+        a peer's box may complete ahead of the leader's arrival: the phase
+        ends with that arrival and no pending bytes."""
+        if paired:
+            with self.nest("if md_half == 0:"):
+                self.emit(
+                    f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, {2 * tx_bytes})"
+                )
+        else:
+            self.emit(f"{_PRIMS}.mbarrier_arrive_expect_tx({barrier}, {tx_bytes})")
+        self.emit_tma_boxes(tiles, values, barrier, base, paired=paired)
 
     def emit_tma_boxes(
         self,
@@ -4649,10 +5049,14 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         values: Mapping[int, str],
         barrier: str,
         base: str,
+        *,
+        paired: bool = False,
     ) -> None:
         """The issuing thread: every box of ``tiles`` at ``base`` + the tile
         offsets, on ``barrier`` (which expects their bytes already)."""
-        for box in self.tma_boxes(tiles, values, barrier, base, hoist=True):
+        for box in self.tma_boxes(
+            tiles, values, barrier, base, hoist=True, paired=paired
+        ):
             self.emit(box)
 
     def tma_boxes(
@@ -4662,11 +5066,15 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         barrier: str,
         base: str,
         hoist: bool = False,
+        *,
+        paired: bool = False,
     ) -> list[str]:
         """The TMA load of every box of ``tiles`` at ``base`` + the tile
         offsets, on ``barrier``.  With ``hoist`` the predicates of the
         boxes' table reads are bound here, ahead of the boxes the caller
-        emits next (in its issuing block)."""
+        emits next (in its issuing block).  ``paired``: the pair split's
+        cluster-global form on the leader's copy of ``barrier``
+        (``emit_tma_group``)."""
         boxes = []
         guards: dict[str, str] | None = {} if hoist else None
         for tile in tiles:
@@ -4681,6 +5089,15 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     coords = ", ".join(
                         self.region_tma_coords(spec, values, slab, group, guards)
                     )
+                    if paired:
+                        # (``region_pair`` admits no row-mapped operand.)
+                        assert spec.groups == 1
+                        boxes.append(
+                            f"{_PRIMS}.cp_async_bulk_tensor_shared_cluster_global({dst}, "
+                            f"{spec.param}.get_ptr(), [{coords}], "
+                            f"{_RT}.cta2_mbar({barrier}), [], group={self.cta_group})"
+                        )
+                        continue
                     boxes.append(
                         f"{_PRIMS}.cp_async_bulk_tensor_shared_cta_global({dst}, "
                         f"{spec.param}.get_ptr(), [{coords}], {barrier})"
@@ -4698,6 +5115,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             f"md_full{loop} + ({stage})",
             tc.ring_tx[loop],
             f"{tc.ring_offsets[loop]} + ({stage}) * {tc.ring_bytes[loop]}",
+            paired=self.pair,
         )
 
     def emit_staged_issue(self, region: int) -> None:
@@ -5004,7 +5422,8 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     if isinstance(step, Derived):
                         self.root_readers_left.discard(step.node)
                 self.maybe_issue_root_group()
-            with self.nest(self.lead()):
+            # (The pair split's batches are the leader's, over both CTAs.)
+            with self.nest(self.batch_lead()):
                 self.emit(
                     f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
                 )
@@ -5218,7 +5637,7 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         if stats:
             assert moments is not None and fused is not None
             total = self.emit_moment_exchange(
-                moments[0], moments[1], reduce_slot, fused[2]
+                moments[0], moments[1], reduce_slot, fused[2] // self.exchange_halves
             )
         elif split:
             assert total is not None
@@ -5262,6 +5681,48 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 coords = ["0"] * len(access.dims)
                 coords[position] = self.col_expr(slot, col)
                 self.evaluator.evaluate(node, tuple(coords))
+
+    def emit_side_stage(self) -> bool:
+        """Every CTA thread widens its columns of the staged side vectors
+        (``Tcgen05Plan.side_stage``) into their shared buffers -- thread
+        ``t`` column ``t``, and ``t`` plus the thread count where the tile
+        is wider -- and a CTA barrier publishes them: the loads behind it
+        read them (``_PassEvaluator._packet_load``).  Emitted once, at the
+        first top-level loop behind its ring prologue (the tiles' latency
+        hides the vectors' global loads; a persistent launch stages every
+        tile's columns there), or ahead of a root block without loops; a
+        read ahead of that point keeps its global packets.  Returns whether
+        this call emitted the staging and its barrier."""
+        tc = self.tc
+        if not tc.side_stage or self.side_ready:
+            return False
+        threads = self.plan.launch_threads
+        for index, (node, cols) in enumerate(tc.side_stage):
+            access = self.accesses[node]
+            load = (
+                "ldg_bf16_as_f32"
+                if access.dtype == torch.bfloat16
+                else "ldg_f16_as_f32"
+            )
+            for first in range(0, cols, threads):
+                column = f"(md_tidx + {first})" if first else "md_tidx"
+                with (
+                    self.nest(f"if md_tidx < {cols - first}:")
+                    if first + threads > cols
+                    else _NoNest()
+                ):
+                    # (read-only only where no dependent-launch wait stands
+                    # ahead of the load: ``_load_args``)
+                    args = self._load_args(
+                        self.address(access, (column,)), None, self.readonly(access)
+                    )
+                    self.emit(
+                        f"{_RUNTIME}.sts_f32(md_sp{index} + {column} * 4, "
+                        f"{_RUNTIME}.{load}({args}))"
+                    )
+        self.emit(self.sync)
+        self.side_ready = True
+        return True
 
     def emit_tma_store_wait(
         self, read: bool, pending: int = 0, *, loop_stores: bool = False
@@ -5310,6 +5771,82 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             else:
                 self.emit_direct_store(store)
 
+    def staged_columns(self, store: Store, parity: str, slot: int, done: int) -> None:
+        """A root store of a wide tile that goes out by TMA: once every
+        thread has staged the first half of its columns, a CTA barrier lets
+        the store thread issue those slabs' boxes, which then drain under
+        the second half's math instead of behind it; the end issues the
+        rest (``flush_drains``).  The tile's TMA store is the kernel's last
+        phase and runs at the memory's rate (64 KiB per CTA: 1.2 us at
+        2048^3 on GB300), with nothing else to do meanwhile.
+        matmul_layernorm at 2048^3, fp16, 8 x 256 columns under the split
+        epilogue (side vectors staged): the row's values and the store 2.4
+        -> 1.9 us.  Whole slabs per thread only (an even count), with every
+        launch thread in the epilogue (the barrier is the CTA's) and no
+        lane-divergent row guard open."""
+        spec = self.tc.store_tma.get(store.access.node)
+        if (
+            spec is None
+            or store.loop >= 0
+            or store in self.early_slabs
+            or store not in self.tc.staged_stores
+            # (A row-mapped store's boxes wait for the tile's end: its
+            # limits decide there whether the tile goes out by TMA at all,
+            # ``flush_drains``.)
+            or store.access.row_map is not None
+        ):
+            return
+        es = store.access.dtype.itemsize
+        local = self.local_cols(slot) * es
+        geometry = self.slot(slot)
+        if (
+            local % (2 * ATOM_MAX_BYTES)
+            or done * es * 2 != local
+            or spec.slab_bytes != geometry.rows * ATOM_MAX_BYTES
+            or self.half_rows(slot)
+            or self.half_cols(slot)
+            or self.row_guards
+            or 32 * self.epilogue_warps != self.plan.launch_threads
+        ):
+            return
+        per_thread = local // ATOM_MAX_BYTES
+        early = frozenset(
+            part * per_thread + index
+            for part in range(spec.slabs // per_thread)
+            for index in range(per_thread // 2)
+        )
+        self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
+        self.emit(self.sync)
+        with self.nest(f"if md_tidx == {TMA_STORE_THREAD}:"):
+            self.emit_tma_store_slabs(store, parity, self.values, sorted(early))
+            self.emit(f"{_PRIMS}.cp_async_bulk_commit_group()")
+        self.early_slabs[store] = early
+        self.tma_issued = True
+
+    def emit_tma_store_slabs(
+        self,
+        store: Store,
+        parity: str,
+        values: Mapping[int, str],
+        slabs: Sequence[int],
+    ) -> None:
+        """The store thread: the TMA store boxes of ``slabs`` of the
+        store's staging tile."""
+        spec = self.tc.store_tma[store.access.node]
+        base = self.staging_base(store, parity).replace("md_s0 + ", "", 1)
+        # (One box a slab and, for a folded store whose dims do not nest in
+        # the tensor's order, a group.)
+        group_bytes = spec.slab_bytes // spec.groups
+        for slab in slabs:
+            for group in range(spec.groups):
+                coords = ", ".join(self.region_tma_coords(spec, values, slab, group))
+                at = slab * spec.slab_bytes + group * group_bytes
+                box = f"{base} + {at}" if at else base
+                self.emit(
+                    f"{_PRIMS}.cp_async_bulk_tensor_global_shared_cta({spec.param}.get_ptr(), "
+                    f"md_smem + ({box}), [{coords}])"
+                )
+
     def flush_drains(self) -> None:
         """Drain the staged stores (behind a CTA barrier the caller emitted):
         the store thread issues the TMA stores as one bulk group, every
@@ -5348,28 +5885,15 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     if store not in tma:
                         continue
                     spec = self.tc.store_tma[store.access.node]
-                    base = self.staging_base(store, parity).replace("md_s0 + ", "", 1)
+                    early = self.early_slabs.get(store, frozenset())
                     full = whole.get(store.access.node)
                     with self.nest(f"if {full}:") if full else _NoNest():
-                        # (One box a slab and, for a folded store whose
-                        # dims do not nest in the tensor's order, a group.)
-                        group_bytes = spec.slab_bytes // spec.groups
-                        for slab in range(spec.slabs):
-                            for group in range(spec.groups):
-                                coords = ", ".join(
-                                    self.region_tma_coords(
-                                        spec,
-                                        cast("dict[int, str]", values),
-                                        slab,
-                                        group,
-                                    )
-                                )
-                                at = slab * spec.slab_bytes + group * group_bytes
-                                box = f"{base} + {at}" if at else base
-                                self.emit(
-                                    f"{_PRIMS}.cp_async_bulk_tensor_global_shared_cta({spec.param}.get_ptr(), "
-                                    f"md_smem + ({box}), [{coords}])"
-                                )
+                        self.emit_tma_store_slabs(
+                            store,
+                            parity,
+                            cast("dict[int, str]", values),
+                            [slab for slab in range(spec.slabs) if slab not in early],
+                        )
                 self.emit(f"{_PRIMS}.cp_async_bulk_commit_group()")
             self.tma_issued = True
         self.drains = []
@@ -5414,9 +5938,13 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         family = self.vec_family_slot(slot)
         if family is None:
             return "md_tidx == 0"
+        owners = []
+        if self.split:
+            # Both warps of a pair hold the row's element.
+            owners.append("md_warp < 4")
         if self.half_rows(family):
-            return "md_lane < 16"
-        return None
+            owners.append("md_lane < 16")
+        return " and ".join(owners) or None
 
     def vec_extent_predicate(self, slot: int) -> str | None:
         """Exclude rows of a rectangular family that have no vector element."""
@@ -5458,8 +5986,16 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         (the warp's rows by shuffles, the epilogue warps through the
         scratch, relaid into the row layout), or of a vector into a scalar."""
         program = self.program
-        if self.split:
-            # (``region_split_reason`` declines programs with reductions.)
+        if self.split and not (
+            step.vec is None
+            and step.frag is not None
+            and step.orient == "rows"
+            and self.fixup
+            and self.is_split_axis(program.slots[program.frag_slots[step.frag]][1])
+        ):
+            # (``region_split_reason`` admits row reductions along the split
+            # axis alone, ``mma_dag_epilogue_reason`` on the fixup grid: the
+            # warp pair's halves of a row meet in its round.)
             raise _decline(
                 f"{step.node.name}: a fragment reduction under the split epilogue"
             )
@@ -5495,7 +6031,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 )
             if self.is_split_axis(program.slots[frag_slot][1]):
                 if fused is not None and step is fused[0]:
-                    total = self.emit_fused_variance(total, values, frag_slot, fused[2])
+                    total = self.emit_fused_variance(
+                        total, values, frag_slot, fused[2] // self.exchange_halves
+                    )
                 else:
                     (tiles,) = self.emit_split_exchange([total], frag_slot)
                     total = self.emit_ordered_reduce(tiles, step.kind)
@@ -5675,7 +6213,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # never offered this mode); fail closed should one appear.
             raise _decline(f"vector {leaf.name} read inside a row guard")
         if self.split:
-            # (``region_split_reason`` declines programs with vectors.)
+            # (``region_split_reason`` declines programs with vectors, but
+            # for the row vectors of ``region_split_exchange``, which are a
+            # thread's own register and never read through the scratch.)
             raise _decline(f"vector {leaf.name} read under the split epilogue")
         program = self.program
         vslot = program.vec_leaves[leaf]
@@ -5713,11 +6253,13 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
 
     # -- loops ----------------------------------------------------------------
 
-    def emit_loop_carry_init(self, loop: Loop) -> None:
+    def emit_loop_carry_init(self, loop: Loop) -> bool:
         """Seed the loop's TMEM carries: zeros, this thread's row of the init
         tile, an earlier loop's accumulator (in place, or copied), or a
         pointwise value over one (``A = where(strict_lower, -beta * kk, 0)``,
-        evaluated per element of the loaded row)."""
+        evaluated per element of the loaded row).  Returns whether some seed
+        was stored to tensor memory (a register carry's seed is the
+        thread's own)."""
         program = self.program
         carries = [
             carry
@@ -5729,10 +6271,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             )
         ]
         if not carries:
-            return
-        if any(carry.slot not in self.resident for carry in carries) or any(
-            carry.init_frag is not None for carry in carries
-        ):
+            return False
+        stored = any(carry.slot not in self.resident for carry in carries)
+        if stored or any(carry.init_frag is not None for carry in carries):
             self.wait_latest()
         with self.block(self.epi_header()):
             self.slot_regs = {}
@@ -5836,10 +6377,11 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                     self.emit_carry_registers(name, slot, chunk)
                 if carry.init_value is not None:
                     self.evaluator.leave_frag()
-            if any(carry.slot not in self.resident for carry in carries):
+            if stored:
                 self.emit(f"{_PRIMS}.tcgen05_wait(kind={_PRIMS}.Tcgen05Wait.STORE)")
             self.slot_regs = {}
         self.emit(f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.BEFORE_THREAD_SYNC)")
+        return stored
 
     def emit_carry_alias(self, source: int, target: int) -> None:
         """The point where an elided carry copy would have run: from here
@@ -5938,7 +6480,8 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
     def emit_region_loop(self, loop: Loop, region: int) -> None:
         tc = self.tc
         index = loop.index
-        self.emit_loop_carry_init(loop)
+        # Whether some carry of the loop is seeded in tensor memory.
+        seeded = self.emit_loop_carry_init(loop)
         self.emit_vec_init(loop)
         for carry in loop.carries:
             self.defined.add(carry.placeholder)
@@ -5964,6 +6507,31 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         # first tile issues its own prologue (the previous tile issued this
         # one's at its exit, ``emit_next_tile_prologue``).
         ahead_issued = self.cross_tile and region < 0
+        # A plain streamed loop has no CTA barrier ahead of its batches
+        # (``emit_streamed_iteration``): nothing in the loop orders another
+        # warp's seed of the accumulator before warp 0's first MMA.
+        plain_streamed = (
+            ring
+            and bool(tc.ring_tx.get(index))
+            and index in self.streamed
+            and index not in self.ws_loops
+            and loop.innermost
+            and not self.has_passes(tc.ring_tiles.get(index, ()))
+            and not tc.aux_tiles.get(index)
+        )
+        if self.pair and plain_streamed and seeded:
+            # The pair split: the leader's MMAs write the peer's tensor
+            # memory too, and no barrier of the leader's CTA knows of the
+            # peer's seeds, nor does the slot barrier it waits on, whose
+            # wait is CTA-scoped (``device/sync.py``: a tensor-memory
+            # handoff between the CTAs takes the tcgen05 fences around a
+            # release and an acquire of cluster scope).  A barrier of the
+            # cluster stands behind both CTAs' seeds and their fences
+            # (``emit_loop_carry_init``), ahead of the tile requests; the
+            # leader's batch fences behind it, ahead of its first MMA
+            # (``AFTER_THREAD_SYNC``).
+            self.emit("cute.arch.cluster_arrive()")
+            self.emit("cute.arch.cluster_wait()")
         if ring and tc.ring_tx.get(index):
             # The ring prologue: the first ``stages - 1`` iterations' tiles
             # (the first iteration's with a single slot), in flight while
@@ -6010,6 +6578,8 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                         tc.staged_tx[-1],
                         "0",
                     )
+        # The side vectors' staging, with the prologue's tiles in flight.
+        side_barrier = region < 0 and self.emit_side_stage()
         self.settle_tiles(self.loop_consumers(loop), region)
         # The other root raw tiles (read by no dot of this loop: a root dot
         # behind it) overlay the frame this loop's body writes (its refills,
@@ -6018,6 +6588,18 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         self.settle_keys({tile.key for tile in self.pending_root_raw()}, region)
         if index in self.ahead_loops:
             self.emit_ahead_first_dot(loop, begin, end, trip)
+        if plain_streamed and seeded and not self.pair and not side_barrier:
+            # The carries' seeds are every epilogue warp's tensor-memory
+            # stores: the first batch waits for them here, not for its tile.
+            # The tile says nothing of them: it may have been requested by
+            # the tile before (a cross-tile persistent launch), and a seed
+            # that is loaded is as far from its store as the tile is from
+            # its MMA, one load each.  A zero seed behind which this loop
+            # requests its own tiles is a prologue ahead of the first MMA
+            # and no more ordered than that.  (The side vectors' CTA barrier
+            # above stands behind the seeds as well, wherever this loop
+            # staged them.)
+            self.emit(self.sync)
         if index in self.ws_loops:
             self.emit_ws_loop(loop, begin, end, var)
         else:
@@ -6059,12 +6641,10 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                 # alone: one ``md_cb`` commit stands for them all (every
                 # batch is done), counted once.
                 with (
-                    self.nest(self.lead()),
+                    self.nest(self.batch_lead()),
                     self.nest(f"if {_PRIMS}.elect_sync():"),
                 ):
-                    self.emit(
-                        f"{_PRIMS}.tcgen05_commit(md_cb, group={_PRIMS}.CTAGroup.CTA_1)"
-                    )
+                    self.emit(f"{_PRIMS}.tcgen05_commit(md_cb, {self.commit_args()})")
                 self.emit("md_cn = md_cn + 1")
         for carry in loop.carries:
             self.defined.add(carry.phi)
@@ -6719,15 +7299,109 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         offset = var if begin == "0" else f"({var} - {begin})"
         issue = f"{count} + {ahead}"
         producer = 1 if fast and self.plan.warps >= 2 else self.lead_warp
+        prefetch = (
+            fast
+            and self.plan.ring_prefetch > 0
+            and streamed_loop_contiguous(self.program, loop)
+        )
         with (
             self.nest(f"if md_warp == {producer}:"),
             self.nest(f"if {_PRIMS}.elect_sync():"),
             self.nest(f"if {offset} + {ahead} < {end} - {begin}:"),
         ):
+            if prefetch:
+                # The prefetch warps' pace: this iteration's refill is next
+                # (the previous one is out; the slot's previous reader may
+                # still be running).
+                self.emit(f"{_RUNTIME}.sts_b32(md_rpa, cutlass.Uint32({count}))")
             self.emit_slot_free_wait(index, issue)
             self.emit_ring_issue(
                 index, {**self.values, index: f"({var} + {ahead})"}, issue
             )
+        if prefetch:
+            self.emit_ring_prefetch(index, begin, end, ahead, producer)
+
+    def emit_ring_prefetch(
+        self, index: int, begin: str, end: str, ahead: int, producer: int
+    ) -> None:
+        """``cute_mma_dag_ring_prefetch`` in a plain streamed K loop: the
+        warps that neither issue the MMAs nor refill the ring touch the
+        source lines of the ring tiles ``ring_prefetch`` iterations past
+        the refill's tile with ``prefetch.global.L2``, one warp per tile,
+        so the prefetches keep the refill's pace and lead.  Lane ``l``
+        takes rows ``l``, ``l + 32``, ... of the tile, every 128-byte line
+        of each.  A tile of more than ``RING_PREFETCH_MAX_LINES`` lines a
+        thread is left to its TMA; so is every tile when the config has no
+        idle warp.
+
+        The pace is the producer's progress word (``md_rpa``: the running
+        count of the last iteration whose refill it reached, published
+        behind its wait for the slot's previous reader), not that wait
+        itself: a prefetch warp that falls a ring behind the K loop would
+        wait on a slot barrier for a phase that has come and gone (the
+        barrier tells two phases apart, not three), and for good once the
+        loop is over -- short K tiles outrun the prefetch (64 x 16 tiles
+        hung that way).  The word only grows, so a late warp runs on and a
+        finished producer has released every prefetch iteration; a warp so
+        late that the refill has requested its tile skips the tile."""
+        tc = self.tc
+        var = self.loop_index_var(index)
+        count = self.counter(index)
+        distance = ahead + self.plan.ring_prefetch
+        offset = var if begin == "0" else f"({var} - {begin})"
+        idle = [
+            warp
+            for warp in range(self.plan.warps)
+            if warp not in (self.lead_warp, producer)
+        ]
+        tiles = [tile for tile in tc.ring_tiles.get(index, ()) if tile.tma is not None]
+        if not idle:
+            return
+        values = {**self.values, index: f"({var} + {distance})"}
+        for position, tile in enumerate(tiles):
+            spec = tile.tma
+            assert spec is not None
+            access = spec.access
+            es = tile.elem_bytes
+            row_dims = [
+                dim
+                for at, dim in enumerate(spec.dims)
+                if at != spec.slab_dim and spec.box[at] > 1
+            ]
+            if len(row_dims) > 1:
+                continue
+            rows = spec.box[spec.dims.index(row_dims[0])] if row_dims else 1
+            row_stride = access.strides[row_dims[0]] * es if row_dims else 0
+            row_bytes = spec.slabs * spec.slab_elems * es
+            per_thread = -(-rows // 32) * -(-row_bytes // 128)
+            if per_thread > RING_PREFETCH_MAX_LINES:
+                continue
+            base = self.iteration_base_expr(access, values)
+            if spec.half_elems:
+                # (The pair split's B tile: this CTA's half.)
+                base = f"{base} + cutlass.Int64(md_half) * {spec.half_elems * es}"
+            with (
+                self.nest(f"if md_warp == {idle[position % len(idle)]}:"),
+                self.nest(f"if {offset} + {distance} < {end} - {begin}:"),
+            ):
+                self.emit(f"md_rpl = {_RT}.spin_until_progress(md_rpa, {count})")
+                with self.nest(f"if md_rpl - {count} < {self.plan.ring_prefetch}:"):
+                    for first in range(0, rows, 32):
+                        row = f"md_lane + {first}" if first else "md_lane"
+                        with (
+                            self.nest(f"if {row} < {rows}:")
+                            if first + 32 > rows
+                            else _NoNest()
+                        ):
+                            for line in range(0, row_bytes, 128):
+                                address = (
+                                    f"{base} + cutlass.Int64({row}) * {row_stride}"
+                                )
+                                if line:
+                                    address = f"{address} + {line}"
+                                self.emit(
+                                    f"{_PRIMS}.prefetch_l2(cutlass.inttoptr({address}, 1, cutlass.Uint8))"
+                                )
 
     def emit_ws_loop(self, loop: Loop, begin: str, end: str, var: str) -> None:
         """A streamed ring loop with operand passes under
@@ -7127,8 +7801,25 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             # this CTA, the row tile count (the workspace's extent), and
             # this launch's arrival base (set by the first exchange round).
             tiles = self.plan.cluster
-            self.emit(f"md_crank = cutlass.Int32(cute.arch.block_idx()[0]) % {tiles}")
-            self.emit(f"md_mtile = cutlass.Int32(cute.arch.block_idx()[0]) // {tiles}")
+            if self.pair:
+                # The pair split: the launch dim holds (row tile pair, N
+                # tile, half), the half fastest, so the two row tiles of an
+                # N tile are the two CTAs of a (2, 1, 1) cluster and
+                # ``md_half`` is the CTA's rank in it (0: the leader).
+                self.emit("md_half = cutlass.Int32(cute.arch.block_idx()[0]) % 2")
+                self.emit(
+                    f"md_crank = cutlass.Int32(cute.arch.block_idx()[0]) // 2 % {tiles}"
+                )
+                self.emit(
+                    f"md_mtile = cutlass.Int32(cute.arch.block_idx()[0]) // {2 * tiles} * 2 + md_half"
+                )
+            else:
+                self.emit(
+                    f"md_crank = cutlass.Int32(cute.arch.block_idx()[0]) % {tiles}"
+                )
+                self.emit(
+                    f"md_mtile = cutlass.Int32(cute.arch.block_idx()[0]) // {tiles}"
+                )
             self.emit(f"md_rows = cutlass.Int32(cute.arch.grid_dim()[0]) // {tiles}")
             self.emit("md_gen = cutlass.Uint32(0)")
         if self.split:
@@ -7182,6 +7873,24 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             )
             barriers.append(self.pre_name(loop))
         self.emit("md_tslot = cute.arch.alloc_smem(cutlass.Int32, 1, alignment=4)")
+        if self.plan.ring_prefetch:
+            # The refill's progress (``emit_ring_prefetch``): the running
+            # count of the last iteration whose refill the producer reached,
+            # in the slack of the TMEM slot's allowance
+            # (``region_barrier_bytes``).
+            self.emit("md_rpw = cute.arch.alloc_smem(cutlass.Int32, 1, alignment=4)")
+            self.emit("md_rpa = cutlass.Int32(md_rpw.toint())")
+        if self.pair:
+            # The pair's tensor memory is freed once both CTAs are done:
+            # warp 0 of each arrives on the other's barrier at its exit.
+            self.emit("md_dlb = cute.arch.alloc_smem(cutlass.Int64, 1, alignment=8)")
+        for index, (node, cols) in enumerate(tc.side_stage):
+            # A staged side vector's fp32 elements (``emit_side_stage``).
+            self.emit(
+                f"md_sd{index} = cute.arch.alloc_smem(cutlass.Float32, {cols}, alignment=16)"
+            )
+            self.emit(f"md_sp{index} = cutlass.Int32(md_sd{index}.toint())")
+            self.side_staged[node] = f"md_sp{index}"
         cluster_reduces = self.cluster_reduces
         if cluster_reduces:
             # The cluster barriers of the row-sum exchanges, one per round
@@ -7194,6 +7903,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         with self.nest("if md_tidx == 0:"):
             for name in barriers:
                 self.emit(f"{_PRIMS}.mbarrier_init({name}, 1)")
+            if self.plan.ring_prefetch:
+                # (No iteration reached yet: every running count is >= 0.)
+                self.emit(f"{_RUNTIME}.sts_b32(md_rpa, cutlass.Uint32(4294967295))")
             if tc.lookahead:
                 self.emit(f"{_PRIMS}.mbarrier_init(md_lke, {32 * self.epilogue_warps})")
             for loop in self.ring_loops:
@@ -7215,6 +7927,8 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             if cluster_reduces:
                 self.emit(f"{_PRIMS}.mbarrier_init(md_clb, 1)")
                 self.emit(f"{_PRIMS}.mbarrier_init(md_clb + 1, 1)")
+            if self.pair:
+                self.emit(f"{_PRIMS}.mbarrier_init(md_dlb, 32)")
             self.emit(f"{_PRIMS}.fence_mbarrier_init()")
             for loop in self.ring_loops:
                 if loop in self.streamed:
@@ -7225,12 +7939,25 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
         with self.nest(self.lead()):
             self.emit(
-                f"{_PRIMS}.tcgen05_alloc(md_tslot, {tc.tmem_cols}, group={_PRIMS}.CTAGroup.CTA_1)"
+                f"{_PRIMS}.tcgen05_alloc(md_tslot, {tc.tmem_cols}, group={self.cta_group})"
             )
-            self.emit(
-                f"{_PRIMS}.tcgen05_relinquish_alloc_permit(group={_PRIMS}.CTAGroup.CTA_1)"
-            )
+            if not self.pair:
+                self.emit(
+                    f"{_PRIMS}.tcgen05_relinquish_alloc_permit(group={self.cta_group})"
+                )
+        if self.pair:
+            # Both CTAs' barriers are initialized and both allocations done
+            # before a peer's TMA completes on the leader's slot barrier, the
+            # leader commits to the peer's barriers or either gives up the
+            # allocation permit (the two-CTA allocation's handshake).
+            self.emit("cute.arch.cluster_arrive_relaxed()")
+            self.emit("cute.arch.cluster_wait()")
         self.emit(self.sync)
+        if self.pair:
+            with self.nest(self.lead()):
+                self.emit(
+                    f"{_PRIMS}.tcgen05_relinquish_alloc_permit(group={self.cta_group})"
+                )
         if cluster_reduces:
             # Every peer's barrier is initialized before any remote arrival.
             self.emit("cute.arch.cluster_arrive_relaxed()")
@@ -7337,8 +8064,13 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
             self.emit(
                 f"{_PRIMS}.tcgen05_fence({_PRIMS}.Tcgen05Fence.AFTER_THREAD_SYNC)"
             )
+            if self.pair:
+                # The pair's tensor memory goes once the peer is done with
+                # it too (its warp's 32 arrivals on this CTA's barrier).
+                self.emit("cute.arch.mbarrier_arrive(md_dlb, md_half ^ 1)")
+                self.emit(f"{_RT}.mbar_wait(md_dlb, 0)")
             self.emit(
-                f"{_PRIMS}.tcgen05_dealloc(md_acc0, {tc.tmem_cols}, group={_PRIMS}.CTAGroup.CTA_1)"
+                f"{_PRIMS}.tcgen05_dealloc(md_acc0, {tc.tmem_cols}, group={self.cta_group})"
             )
         assert plan.threads == 32 * tc.warps
         return "\n".join(self.lines) + "\n"
@@ -7475,6 +8207,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
                         tc.staged_tx[-1],
                         "0",
                     )
+        if not any(isinstance(step, Loop) for step in program.body):
+            # No loop to hide the staging under: ahead of the root block.
+            self.emit_side_stage()
         self.emit(self.sync)
         self.emit_region(program.body, -1)
         if self.drains:
@@ -7496,8 +8231,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         """The tcgen05 instruction descriptor of every dot."""
         for dot in self.program.dots:
             index = self.dot_index[dot.node]
-            desc = self.instr_desc(dot, self.plan.size(dot.rows))
-            self.emit(f"md_idesc{index} = {desc}")
+            # (The pair split's MMA spans both CTAs' rows.)
+            rows = self.plan.size(dot.rows) * (2 if self.pair else 1)
+            self.emit(f"md_idesc{index} = {self.instr_desc(dot, rows)}")
 
 
 __all__ = [

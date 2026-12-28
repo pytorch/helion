@@ -71,6 +71,7 @@ from test.cute_population_contracts import tcgen05_mma_support
 from helion import exc
 from helion._testing import DEVICE
 from helion._testing import import_example
+from helion._testing import in_ref_eager_mode
 from helion._testing import pairwise
 from helion._testing import patch_target_facts
 from helion._testing import skipIfRefEagerMark
@@ -80,6 +81,7 @@ from helion._testing.cute_mma_dag import LAUNCHES
 from helion._testing.cute_mma_dag import assert_close
 from helion._testing.cute_mma_dag import assert_tf32_bf16_dot
 from helion._testing.cute_mma_dag import cast_tensor
+from helion._testing.cute_mma_dag import causal_full_slice_gemm
 from helion._testing.cute_mma_dag import run_cute
 from helion._testing.cute_mma_dag import run_triton
 from helion._testing.cute_mma_dag import tensors
@@ -7624,6 +7626,70 @@ def test_a_varying_bound_without_an_operand_pass_refuses_partial_trips() -> None
     assert dag.mma_dag_config_reason(facts, {0: 128, 1: 64, 2: 64}, 4, 2) is None
     with bound.env, pytest.raises(InvalidConfig):
         bound.config_spec.normalized_config(_config(16, 64, 64, warps=4, stages=2))
+
+
+def _causal_full_slice_config(cluster: int, split: str) -> helion.Config:
+    return helion.Config(
+        block_sizes=[128, 64],
+        cute_mma_dag="tcgen05",
+        cute_mma_dag_warps=4,
+        cute_mma_dag_stages=2,
+        cute_mma_dag_cluster=cluster,
+        cute_mma_dag_split=split,
+    )
+
+
+@pytest.mark.parametrize("split", ["cluster", "fixup"])
+def test_a_split_axis_keeps_the_per_cta_trip_counts(split: str) -> None:
+    # A K loop whose bound follows the row tile runs a trip count per CTA.
+    # The fixup grid derives its axis bases from its own launch dim and has
+    # to define the loop bounds behind them as the cluster split does: its
+    # kernel read ``md_trips0`` without ever defining it.
+    a = torch.empty((256, 256), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((256, 1024), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind_fn(causal_full_slice_gemm, (a, b))
+    with bound.env:
+        config = bound.config_spec.normalized_config(
+            _causal_full_slice_config(4, split)
+        )
+    assert config.config["cute_mma_dag_split"] == split
+    body = _kernel_body(bound.to_code(config))
+    bound_line = re.search(
+        r"md_end0 = cutlass\.Int32\(128 \+ 128 \* \(md_a\d+ // 128\)\)", body
+    )
+    assert bound_line is not None
+    trips = "md_trips0 = cutlass.Int32((md_end0 + 63) // 64)"
+    loop = "for md_i in cutlass.range(0, md_trips0):"
+    assert bound_line.start() < body.index(trips) < body.index(loop)
+
+
+@pytest.mark.skipif(
+    in_ref_eager_mode()
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] != 10,
+    reason="runtime check of a tcgen05 kernel: needs sm100 / sm103",
+)
+@pytest.mark.cuda
+@pytest.mark.parametrize("split", ["cluster", "fixup"])
+def test_a_split_axis_runs_the_per_cta_trip_counts(split: str) -> None:
+    # Four row tiles of 128 run 2, 4, 6 and 8 trips of the K loop, each
+    # tile's eight CTAs along the split axis the same.
+    torch.manual_seed(0)
+    m = k = 512
+    a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+    b = torch.randn((k, 2048), device=DEVICE, dtype=torch.bfloat16)
+    bound = _bind_fn(causal_full_slice_gemm, (a, b))
+    config = bound.config_spec.normalized_config(_causal_full_slice_config(8, split))
+    assert config.config["cute_mma_dag_split"] == split
+    fn = bound.compile_config(config)
+    out = fn(a, b)
+    expected = torch.empty_like(out, dtype=torch.float32)
+    for tile in range(m // 128):
+        rows = slice(tile * 128, (tile + 1) * 128)
+        extent = (tile + 1) * 128
+        expected[rows] = a[rows, :extent].float() @ b[:extent].float()
+    torch.testing.assert_close(out.float(), expected, atol=0.5, rtol=2e-2)
+    assert torch.equal(fn(a, b), out)
 
 
 # Loop-less programs: one GEMM over staged tiles with a fused epilogue

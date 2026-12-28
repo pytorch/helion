@@ -91,7 +91,10 @@ def full_allocation_b_two_cta_profile_supported(
     cluster_m: object,
     cluster_n: object,
 ) -> bool:
-    """The complete TWO/source256 profile, independent of the ONE profiles."""
+    """The complete TWO/source256 profile, independent of the ONE profiles:
+    a pair, or the two pairs of a 4-CTA cluster (``cluster_n=2``: both pairs
+    read one source-row tile through the same immutable descriptor, its
+    load multicast between them, each for its own column tile)."""
     values = (
         block_m,
         block_n,
@@ -101,14 +104,10 @@ def full_allocation_b_two_cta_profile_supported(
         cluster_m,
         cluster_n,
     )
-    return all(type(value) is int for value in values) and values == (
-        256,
-        256,
-        128,
-        3,
-        240,
-        2,
-        1,
+    return (
+        all(type(value) is int for value in values)
+        and values[:6] == (256, 256, 128, 3, 240, 2)
+        and cluster_n in (1, 2)
     )
 
 

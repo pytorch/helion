@@ -27,8 +27,11 @@ def _checked(rc: tuple[Any, ...]) -> tuple[Any, ...]:
     return rc[1:]
 
 
-def stream_resources(stream: object) -> tuple[int, int]:
-    """Require an ordinary full-device stream in the probing thread's context.
+def stream_resources(
+    stream: object, subject: str = "checked cooperative grid"
+) -> tuple[int, int]:
+    """Require an ordinary full-device stream in the probing thread's context
+    for ``subject``; its context's identity and the device's SM count.
 
     Even on a cache hit, a green-context stream may target a different subset
     of SMs on the same CUDA device. A probe stream created in the thread's
@@ -42,7 +45,7 @@ def stream_resources(stream: object) -> tuple[int, int]:
         or (green is not None and int(green))
     ):
         raise exc.InvalidConfig(
-            "checked cooperative grid requires a regular stream in the current CUDA context"
+            f"{subject} requires a regular stream in the current CUDA context"
         )
     (device,) = _checked(driver.cuCtxGetDevice())
     (sms,) = _checked(
@@ -56,12 +59,54 @@ def stream_resources(stream: object) -> tuple[int, int]:
         )
     )
     if not sms or int(resources.sm.smCount) != sms:
-        raise exc.InvalidConfig(
-            "checked cooperative grid requires the ordinary full SM allocation"
-        )
+        raise exc.InvalidConfig(f"{subject} requires the ordinary full SM allocation")
     # Context IDs cannot be recycled as context handles can be.
     (identity,) = _checked(driver.cuCtxGetId(context))
     return int(identity), int(sms)
+
+
+def current_context_identity() -> int:
+    """The identity of the calling thread's current CUDA context. A stream
+    handle means another stream under another context (the default
+    stream's handle is the same in every one), so what was checked for a
+    stream holds for the context it was checked in. Context IDs cannot be
+    recycled as context handles can be."""
+    (current,) = _checked(driver.cuCtxGetCurrent())
+    (identity,) = _checked(driver.cuCtxGetId(current))
+    return int(identity)
+
+
+def stream_identity(stream: object) -> int:
+    """CUDA's id of ``stream``, unique for the life of the process. A handle
+    names a stream only while that stream exists, and the per-thread default
+    stream's handle another stream in each thread. Not for a capturing
+    stream: the query invalidates its capture."""
+    (identity,) = _checked(driver.cuStreamGetId(stream))
+    return int(identity)
+
+
+def require_waiting_grid_residency(stream: object, resident: int) -> None:
+    """Refuse a launch on ``stream`` of a grid whose CTAs spin on each
+    other's arrivals (the exchange round of the ``cute_mma_dag`` fixup and
+    pair grids) unless the ``resident`` CTAs that wait for each other can be
+    on SMs together.
+
+    The launch is not cooperative, so nothing but the SM count vouches for
+    that: one CTA per SM is the least a launch gets. The stream therefore
+    has to be a regular stream of the current context with the device's
+    full SM allocation (a green-context stream may run on fewer SMs of the
+    same device), on a device with at least ``resident`` SMs. That shows
+    room for the waiting CTAs; that they are dispatched together rests, as
+    the grids do, on CUDA starting a launch's CTAs in order (a row tile's
+    CTAs are adjacent in the launch).
+    """
+    subject = "a cute_mma_dag exchange grid"
+    _context, sms = stream_resources(stream, subject)
+    if sms < resident:
+        raise exc.InvalidConfig(
+            f"{subject} has {resident} CTAs that wait for each other and need "
+            f"as many SMs; the device has {sms}"
+        )
 
 
 def check_cooperative_residency(

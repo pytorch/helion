@@ -32,6 +32,16 @@ share their shared memory (``smem_merge_branch_allocs=True``); the DSL
 overlays ``SmemAllocator`` allocations only, so the outlined body's
 ``cute.arch.alloc_smem`` calls become ``allocate_array`` calls (two static
 copies of a 6-stage 256x256 ring would not fit: libNVVM fails).
+
+A grouped N,M worklist takes the same launch
+(``cute_mma._grouped_worklist_runs_column_lanes``).  It computes
+``C.T = B @ A.T``, so its output column tiles lie along the physical M axis
+and the packed rows are physical operand B: the preferred cluster is
+``(4, 1, 1)``, two pairs side by side along M over two column tiles of one
+source-row tile, with B multicast between them
+(``cute_mma._tcgen05_physical_cluster_shape``), and the fallback pair runs
+the column lane of the unit it occupies (``block_idx.x // 2``) and loads its
+own rows.
 """
 
 from __future__ import annotations

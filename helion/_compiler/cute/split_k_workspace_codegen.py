@@ -41,13 +41,19 @@ from .materialized_fission_codegen import _empty_graph
 from .materialized_fission_codegen import _module_source
 from .materialized_fission_codegen import prepend_missing_imports
 from .memory_ops import tensor_has_specialized_tma_alignment
+from .passes.pdl import _smem_per_sm
+from .pdl_release import SMEM_ALLOCATION_UNIT
+from .pdl_release import SPREAD_KEEP_HELPER
+from .pdl_release import SPREAD_PAD_NAME
 from .pdl_release import ZERO_FILL_KERNEL_PREFIX
+from .pdl_release import spread_pad_bytes
 from .pipeline_smem import analyze_pipeline_smem_facts
 from .split_k_workspace import analyze_split_k_workspace
 from .split_k_workspace import atomic_epilogue_geometry
 from .split_k_workspace import cutlass_dtype_name
 from .split_k_workspace import torch_dtype_name
 from .split_k_workspace import workspace_schedule
+from .split_k_workspace_config import EVICT_FIRST_NONE
 from .state import cute_env_state
 from .tcgen05_config import facts
 from .tcgen05_prologue import PROLOGUE_RUNTIME_MODULE
@@ -228,6 +234,12 @@ def _producer_source(
 
             module = generate_ast(host, config, False)
             plans = child_state.resolved_wrapper_plans
+            if schedule.prefetch:
+                # (ahead of the K-offset rewrite: it reads the tiles'
+                # coordinates off the batch views' ``cute.local_tile``)
+                _prefetch_partition_tiles(module, schedule, proof, plans)
+            if schedule.evict_first != EVICT_FIRST_NONE:
+                _evict_first_operand_loads(module, schedule, plans)
             if schedule.k_offset:
                 _offset_partition_k_coordinates(module, schedule, plans)
             units = (
@@ -249,6 +261,362 @@ def _producer_source(
                     module, proof, schedule, plans
                 )
             return _module_source(module), plans
+
+
+# The bytes one ``prefetch.global.L2`` brings in, and the most lines of one
+# operand tile a thread of the load warp touches behind a refill; a tile of
+# more keeps to its TMA.
+PREFETCH_LINE_BYTES = 128
+PREFETCH_MAX_LINES_PER_THREAD = 16
+_PREFETCH_MODULE = "_helion_split_k_ptx"
+_PREFETCH_PREFIX = "_helion_split_k_pf"
+
+
+def _prefetch_operand_lines(
+    operand: str,
+    origin: str,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    itemsize: int,
+) -> list[str] | None:
+    """The prefetches of one CTA's operand tile at element offset ``origin``
+    of ``operand``, for the thread whose lane is ``_helion_split_k_pf_lane``:
+    ``dims`` are the tile's two ``(extent, element stride)`` axes. The axis
+    of stride one is contiguous, so the tile is one run per index of the
+    other axis: lane l takes the runs l, l + 32, ..., every
+    ``PREFETCH_LINE_BYTES`` of each. ``None`` for a tile without a
+    contiguous axis or of more than ``PREFETCH_MAX_LINES_PER_THREAD`` lines
+    a thread."""
+    (first_extent, first_stride), (second_extent, second_stride) = dims
+    if second_stride == 1:
+        runs, run_stride, run_elems = first_extent, first_stride, second_extent
+    elif first_stride == 1:
+        runs, run_stride, run_elems = second_extent, second_stride, first_extent
+    else:
+        return None
+    if run_stride <= 0:
+        return None
+    lines_per_run = -(-run_elems * itemsize // PREFETCH_LINE_BYTES)
+    if -(-runs // 32) * lines_per_run > PREFETCH_MAX_LINES_PER_THREAD:
+        return None
+    lines: list[str] = []
+    for first in range(0, runs, 32):
+        run = (
+            f"{_PREFETCH_PREFIX}_lane + {first}"
+            if first
+            else f"{_PREFETCH_PREFIX}_lane"
+        )
+        indent = ""
+        if first + 32 > runs:
+            lines.append(f"if {run} < {runs}:")
+            indent = "    "
+        for line in range(lines_per_run):
+            offset = f"{origin} + cutlass.Int64({run}) * {run_stride}"
+            if line:
+                offset += f" + {line * PREFETCH_LINE_BYTES // itemsize}"
+            lines.append(
+                f"{indent}{_PREFETCH_MODULE}.prefetch_global_l2({operand}.iterator + ({offset}))"
+            )
+    return lines
+
+
+def _prefetch_partition_tiles(
+    module: ast.Module,
+    schedule: SplitKWorkspaceSchedule,
+    proof: SplitKWorkspaceProof,
+    plans: list[dict[str, object]],
+) -> None:
+    """``cute_split_k_prefetch``: behind every refill of its K loop the
+    producer's load warp touches the source lines of the K tile
+    ``schedule.prefetch`` tiles past the refill's with ``prefetch.global.L2``.
+
+    The load warp's K loop refills one ring stage an iteration,
+
+        for tile_offset_3 in range(0, 8192, 64):
+            if tcgen05_tma_next_full_tile:
+                ...
+                cute.copy(tma_atom_a, tma_gA[None, tcgen05_tma_k_tile + cutlass.Int32(5)], ...)
+                cute.copy(tma_atom_b, tma_gB[None, tcgen05_tma_k_tile + cutlass.Int32(5)], ...)
+                tcgen05_ab_pipeline.producer_commit(tcgen05_ab_producer_state)
+                tcgen05_ab_producer_state.advance()
+
+    and waits for a free stage first, so whatever follows the refill keeps
+    the ring's pace. Appended to it (distance 3, a 256x256x64 tile of a
+    ``[P, 512, 8192]`` view of a row-major bf16 ``[512, 131072]`` A):
+
+                _helion_split_k_pf_k = (tcgen05_tma_k_tile + cutlass.Int32(5) + cutlass.Int32(3)) * cutlass.Int32(64)
+                if _helion_split_k_pf_k < cutlass.Int32(8192):
+                    _helion_split_k_pf_lane = cute.arch.lane_idx()
+                    _helion_split_k_pf_half = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) & cutlass.Int32(1)
+                    _helion_split_k_ptx.prefetch_global_l2(a.iterator + (<partition> * 8192 + (<M tile> * 256 + half * 128) * 131072 + pf_k + cutlass.Int64(lane) * 131072))
+                    ... (lane + 32, + 64, + 96; then B's 64 K rows, two lines each)
+
+    A CTA of the pair prefetches the half of each operand tile its own TMA
+    loads (rows of A, columns of B: ``schedule.bn`` is the producer's
+    physical N tile, an aligned width's 96 columns a CTA under
+    ``cute_split_k_tile_n=192``), one thread per run of contiguous
+    elements (``_prefetch_operand_lines``). The tile's coordinates are the
+    ones the load warp's ``cute.local_tile`` of the batch views names. A
+    producer whose K loop has no refill (every tile of a partition fits the
+    ring) is left as it is.
+
+    A 2x2 cluster (``schedule.cluster_n == 2``) runs the N tile pair of one
+    partition and M tile: its two pairs load their own B tiles and share
+    each A stage by multicast, the CTAs of ranks r and r + 2 each loading a
+    part of the same half of the A tile for both. Every CTA prefetches the
+    half of its pair's B tile as above (the half is its rank's low bit); the
+    half of the A tile is requested once for both, by the pair of the
+    cluster's first N tile:
+
+                    if cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) < cutlass.Int32(2):
+                        _helion_split_k_ptx.prefetch_global_l2(a.iterator + (...))
+    """
+    kernel_args: list[object] = []
+    operand_indices: tuple[object, object] = (None, None)
+    for plan in plans:
+        if plan.get("kind") == "tcgen05_ab_tma":
+            kernel_args = cast("list[object]", plan["kernel_args"])
+            operand_indices = (plan.get("lhs_idx"), plan.get("rhs_idx"))
+    kernels = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            ast.unparse(decorator) == "cute.kernel" for decorator in node.decorator_list
+        )
+    ]
+    if (
+        len(kernel_args) != 4
+        or len(kernels) != 1
+        or not all(type(index) is int for index in operand_indices)
+    ):
+        raise exc.BackendUnsupported(
+            "cute", "split-K producer prefetch expects the A/B TensorMap producer"
+        )
+    parameters = [argument.arg for argument in kernels[0].args.args]
+    operand_a, operand_b = (parameters[cast("int", index)] for index in operand_indices)
+    atom_a, tensor_a, _atom_b, tensor_b = (str(name) for name in kernel_args)
+
+    def tile_coordinates(statements: list[ast.stmt], tensor: str) -> ast.Tuple | None:
+        for statement in statements:
+            value = statement.value if isinstance(statement, ast.Assign) else None
+            if (
+                isinstance(value, ast.Call)
+                and ast.unparse(value.func) == "cute.local_tile"
+                and len(value.args) == 3
+                and isinstance(value.args[0], ast.Name)
+                and value.args[0].id == tensor
+                and isinstance(value.args[2], ast.Tuple)
+                and len(value.args[2].elts) == 3
+            ):
+                return value.args[2]
+        return None
+
+    def refill_index(statement: ast.stmt) -> ast.expr | None:
+        """The K tile index of a TMA refill of A, ``None`` otherwise."""
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        if not (
+            isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "cute.copy"
+            and len(call.args) >= 2
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id == atom_a
+            and isinstance(call.args[1], ast.Subscript)
+            and isinstance(call.args[1].slice, ast.Tuple)
+            and len(call.args[1].slice.elts) == 2
+        ):
+            return None
+        return call.args[1].slice.elts[1]
+
+    bm, bn, bk, chunk = schedule.bm, schedule.bn, schedule.bk, schedule.chunk
+    a_m_stride, a_k_stride = proof.lhs_strides
+    b_k_stride, b_n_stride = proof.rhs_strides
+    prefix = _PREFETCH_PREFIX
+    rank = "cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())"
+    sites = 0
+    for statements in _kernel_statement_lists(module):
+        coordinates_a = tile_coordinates(statements, tensor_a)
+        coordinates_b = tile_coordinates(statements, tensor_b)
+        loops = [
+            loop
+            for statement in statements
+            for loop in ast.walk(statement)
+            if isinstance(loop, ast.For)
+        ]
+        # (one entry per refill: a nested loop's bodies are listed with
+        # every loop around them)
+        refills = list(
+            {
+                id(statement): (body, index)
+                for loop in loops
+                for body in _kernel_statement_lists(loop)
+                for statement in body
+                if (index := refill_index(statement)) is not None
+            }.values()
+        )
+        if coordinates_a is None and coordinates_b is None:
+            continue
+        if coordinates_a is None or coordinates_b is None:
+            raise exc.BackendUnsupported(
+                "cute", "split-K producer prefetch expects one A and one B operand tile"
+            )
+        m_tile, a_k, partition = (ast.unparse(node) for node in coordinates_a.elts)
+        n_tile, b_k, b_partition = (ast.unparse(node) for node in coordinates_b.elts)
+        if a_k != "None" or b_k != "None" or partition != b_partition:
+            raise exc.BackendUnsupported(
+                "cute", "split-K producer prefetch expects whole-K operand tiles"
+            )
+        for body, index in refills:
+            k = f"{prefix}_k"
+            half = f"cutlass.Int64({prefix}_half)"
+            a_origin = (
+                f"cutlass.Int64({partition}) * {chunk * a_k_stride} + "
+                f"(cutlass.Int64({m_tile}) * {bm} + {half} * {bm // 2}) * {a_m_stride} + "
+                f"cutlass.Int64({k}) * {a_k_stride}"
+            )
+            b_origin = (
+                f"cutlass.Int64({partition}) * {chunk * b_k_stride} + "
+                f"cutlass.Int64({k}) * {b_k_stride} + "
+                f"(cutlass.Int64({n_tile}) * {bn} + {half} * {bn // 2}) * {b_n_stride}"
+            )
+            a_lines = (
+                _prefetch_operand_lines(
+                    operand_a,
+                    a_origin,
+                    ((bm // 2, a_m_stride), (bk, a_k_stride)),
+                    proof.lhs.dtype.itemsize,
+                )
+                or []
+            )
+            if a_lines and schedule.cluster_n == 2:
+                # (one request for the two CTAs that share the half by
+                # multicast: ranks r and r + 2)
+                a_lines = [
+                    f"if {rank} < cutlass.Int32(2):",
+                    *(f"    {line}" for line in a_lines),
+                ]
+            lines = [
+                *a_lines,
+                *(
+                    _prefetch_operand_lines(
+                        operand_b,
+                        b_origin,
+                        ((bk, b_k_stride), (bn // 2, b_n_stride)),
+                        proof.rhs.dtype.itemsize,
+                    )
+                    or ()
+                ),
+            ]
+            if not lines:
+                continue
+            # The tile is inside its partition, and inside K where the last
+            # partition runs past it (``k_offset``).
+            inside = f"{k} < cutlass.Int32({chunk})"
+            if schedule.k_offset:
+                inside += (
+                    f" and cutlass.Int32({partition}) * cutlass.Int32({chunk}) + {k}"
+                    f" + cutlass.Int32({bk}) <= cutlass.Int32({proof.k})"
+                )
+            source = "\n".join(
+                (
+                    f"{k} = ({ast.unparse(index)} + cutlass.Int32({schedule.prefetch})) * cutlass.Int32({bk})",
+                    f"if {inside}:",
+                    f"    {prefix}_lane = cute.arch.lane_idx()",
+                    f"    {prefix}_half = {rank} & cutlass.Int32(1)",
+                    *(f"    {line}" for line in lines),
+                )
+            )
+            body.extend(ast.parse(source).body)
+            sites += 1
+    if sites:
+        _import_ptx_module(module)
+        ast.fix_missing_locations(module)
+
+
+def _import_ptx_module(module: ast.Module) -> None:
+    """Bind the PTX helpers the producer's rewrites call
+    (``_PREFETCH_MODULE``), once."""
+    statement = f"import helion._compiler.cute.device.ptx as {_PREFETCH_MODULE}"
+    if not any(ast.unparse(node) == statement for node in module.body):
+        module.body.insert(0, statement_from_string(statement))
+
+
+_EVICT_FIRST_POLICY = "_helion_split_k_l2_first"
+
+
+def _evict_first_operand_loads(
+    module: ast.Module,
+    schedule: SplitKWorkspaceSchedule,
+    plans: list[dict[str, object]],
+) -> None:
+    """``cute_split_k_evict_first``: the producer's TMA loads of the named
+    operands carry an L2 evict-first cache policy.
+
+    Every load of an operand tile, the ring's first fills and the K loop's
+    refills alike,
+
+        cute.copy(tma_atom_a, tma_gA[None, k], tma_sA[None, stage], tma_bar_ptr=..., mcast_mask=...)
+
+    gains ``cache_policy=_helion_split_k_l2_first``, the word a
+    ``createpolicy.fractional.L2::evict_first`` at the kernel's entry makes
+    (``cp.async.bulk.tensor ... .L2::cache_hint``): the lines the load
+    brings into L2 are the first to leave it, so the operand stream displaces
+    its own lines instead of the ones that were resident. A cache hint: no
+    value changes.
+    """
+    kernel_args: list[object] = []
+    for plan in plans:
+        if plan.get("kind") == "tcgen05_ab_tma":
+            kernel_args = cast("list[object]", plan["kernel_args"])
+    kernels = [
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            ast.unparse(decorator) == "cute.kernel" for decorator in node.decorator_list
+        )
+    ]
+    if len(kernel_args) != 4 or len(kernels) != 1:
+        raise exc.BackendUnsupported(
+            "cute", "split-K producer load policy expects the A/B TensorMap producer"
+        )
+    atom_a, _tensor_a, atom_b, _tensor_b = (str(name) for name in kernel_args)
+    atoms = {
+        atom
+        for operand, atom in (("a", atom_a), ("b", atom_b))
+        if operand in schedule.evict_first
+    }
+    hinted: set[str] = set()
+    for call in ast.walk(kernels[0]):
+        if (
+            isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "cute.copy"
+            and call.args
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id in atoms
+        ):
+            if any(keyword.arg == "cache_policy" for keyword in call.keywords):
+                raise exc.BackendUnsupported(
+                    "cute", "split-K producer load already carries a cache policy"
+                )
+            call.keywords.append(
+                ast.keyword(
+                    arg="cache_policy",
+                    value=ast.Name(id=_EVICT_FIRST_POLICY, ctx=ast.Load()),
+                )
+            )
+            hinted.add(call.args[0].id)
+    if hinted != atoms:
+        raise exc.BackendUnsupported(
+            "cute", "split-K producer load policy found no TMA load of an operand"
+        )
+    kernels[0].body.insert(
+        0,
+        statement_from_string(
+            f"{_EVICT_FIRST_POLICY} = {_PREFETCH_MODULE}.l2_policy_evict_first()"
+        ),
+    )
+    _import_ptx_module(module)
+    ast.fix_missing_locations(module)
 
 
 def _offset_partition_k_coordinates(
@@ -383,8 +751,32 @@ def _reducer_grid(outputs: int) -> int:
     return -(-(outputs // 4) // REDUCER_THREADS)
 
 
+def _reducer_spread_pad(env: CompileEnvironment, outputs: int) -> int | None:
+    """The shared memory ``cute_split_k_reducer_spread`` adds to every CTA of
+    the reducer over ``outputs`` elements: the pad that holds a programmatic
+    dependent to one wave's density (``pdl_release.spread_pad_bytes``; the
+    reducer allocates no shared memory of its own). ``None`` where no pad
+    holds that density or the SM count is unknown: the reducer stays as it
+    is."""
+    num_sm = env.config_spec.num_sm
+    if not num_sm:
+        return None
+    return spread_pad_bytes(
+        _reducer_grid(outputs),
+        num_sm,
+        0,
+        0,
+        smem_per_sm=_smem_per_sm(env.device),
+        max_smem_per_block=target_facts.max_smem_per_block(
+            env.device, env.config_spec.target_device_capability
+        ),
+    )
+
+
 def _reducer_source(
-    proof: SplitKWorkspaceProof, schedule: SplitKWorkspaceSchedule
+    proof: SplitKWorkspaceProof,
+    schedule: SplitKWorkspaceSchedule,
+    spread_pad: int | None = None,
 ) -> str:
     """The reducer launch: a thread owns one 4-wide output vector, issues the
     loads of its partitions before the first addition and stores their sum in
@@ -419,7 +811,23 @@ def _reducer_source(
     partitions lane, lane + 4, ... and butterfly shuffles combining them)
     issues one load a thread on a 4608-CTA grid: [4, 768, 768] fp32 partials
     alone (L2-hot, one launch included) reduce in 3.11 us that way, 1.83 us
-    this way."""
+    this way.
+
+    ``spread_pad`` (``cute_split_k_reducer_spread``, ``_reducer_spread_pad``)
+    is a shared allocation nothing reads, behind the wait:
+
+        pdl_spread_pad = cute.arch.alloc_smem(cutlass.Uint8, 76801, alignment=128)
+        _helion_pdl_spread_keep(pdl_spread_pad.toint())
+
+    The reducer launches while the producer's CTAs hold their SMs, and its
+    CTAs allocate nothing, so the hardware packs them onto the SMs the
+    producer left idle (eight CTAs of 256 threads fit one) and they read
+    every partial from there once the producer is done. With the pad an SM
+    takes one wave's share of them, and the rest start on the producer's SMs
+    as its CTAs retire. bf16 512 x 512 x 131072 in 16 partitions on GB300
+    (64 CTA pairs, 24 SMs idle, 256 reducer CTAs; device time of both
+    kernels): 66.0-67.5 us, padded to two CTAs an SM 63.5-63.9; with the
+    reducer's loads removed 62.0-62.8."""
     bias_parameter = ", bias" if proof.bias is not None else ""
     outputs = proof.m * proof.n
     vectors = outputs // 4
@@ -438,14 +846,25 @@ def _reducer_source(
     sixteen = schedule.partial_dtype != torch.float32
     partial_type = cutlass_dtype_name(schedule.partial_dtype)
     partial_bits = schedule.partial_dtype.itemsize * 8 * 4
+    spread_import: list[str] = []
+    spread_pad_lines: list[str] = []
+    if spread_pad:
+        keep = "from helion._compiler.cute._pdl_spread_runtime import keep_smem_live"
+        spread_import = [f"{keep} as {SPREAD_KEEP_HELPER}"]
+        spread_pad_lines = [
+            f"    {SPREAD_PAD_NAME} = cute.arch.alloc_smem(cutlass.Uint8, {spread_pad}, alignment={SMEM_ALLOCATION_UNIT})",
+            f"    {SPREAD_KEEP_HELPER}({SPREAD_PAD_NAME}.toint())",
+        ]
     lines = [
         "from __future__ import annotations",
         "import cutlass",
         "import cutlass.cute as cute",
+        *spread_import,
         "@cute.kernel",
         f"def _reduce_partitions(partials, out{bias_parameter}):",
         "    cute.arch.griddepcontrol_launch_dependents()",
         "    cute.arch.griddepcontrol_wait()",
+        *spread_pad_lines,
         "    thread = cutlass.Int32(cute.arch.thread_idx()[0])",
         "    block = cutlass.Int32(cute.arch.block_idx()[0])",
         f"    load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), {partial_type}, num_bits_per_copy={partial_bits})",
@@ -1129,8 +1548,13 @@ def generate_split_k_workspace(
             "cute", "split-K workspace requires one ordered host launch"
         )
     native_source, plans = _producer_source(proof, schedule, env, capacity, config)
+    spread_pad = (
+        _reducer_spread_pad(env, proof.m * proof.n) if schedule.reducer_spread else None
+    )
     reduce_source = (
-        None if schedule.atomic_epilogue else _reducer_source(proof, schedule)
+        None
+        if schedule.atomic_epilogue
+        else _reducer_source(proof, schedule, spread_pad)
     )
     # Include the function binding and every Python parameter/local binder,
     # even unused positional-only arguments that do not appear as ast.Name.
@@ -1326,6 +1750,15 @@ def generate_split_k_workspace(
             else {}
         ),
         "epilogue": "atomic" if schedule.atomic_epilogue else "reducer",
+        # (recorded where set, so the other schedules' modules stay as they
+        # were)
+        **({"prefetch": schedule.prefetch} if schedule.prefetch else {}),
+        **({"reducer_spread_pad": spread_pad} if spread_pad else {}),
+        **(
+            {"evict_first": schedule.evict_first}
+            if schedule.evict_first != EVICT_FIRST_NONE
+            else {}
+        ),
     }
     result = ast.Module(
         body=[

@@ -2746,6 +2746,7 @@ class CuteBackend(Backend):
         from .cute_mma_dag import MMA_DAG_PASS_WARPS_OFF
         from .cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
         from .cute_mma_dag import MMA_DAG_SPLIT_KEY
+        from .cute_mma_dag import MMA_DAG_SPLIT_PAIR
         from .cute_mma_dag import MMA_DAG_TCGEN05
         from .cute_mma_dag import MMA_DAG_WARP
         from .cute_mma_dag import apply_mma_dag_cluster
@@ -2850,6 +2851,10 @@ class CuteBackend(Backend):
                 chain_groups=cast(
                     "int", config.config.get(MMA_DAG_CHAIN_GROUPS_KEY, 1)
                 ),
+                # (The pair split's ring slots are smaller than the one-CTA
+                # grid's: its deeper rings fit only under its own layout.)
+                pair=config.config.get(MMA_DAG_SPLIT_KEY) == MMA_DAG_SPLIT_PAIR
+                and config.config.get(MMA_DAG_CLUSTER_KEY, 1) != 1,
             )
             is None
         )
@@ -7591,6 +7596,21 @@ class CuteBackend(Backend):
 
         result = cute_tile_begin_expr(codegen, block_idx)
         plan = codegen.device_function.cute_state.root_plans.mma_dag_plan
+        if plan is not None:
+            from ..compile_environment import CompileEnvironment
+            from .cute_mma_dag import grid_root_axis
+            from .cute_mma_dag import mma_dag_axis_base
+
+            root = grid_root_axis(plan)
+            if root is not None and (
+                CompileEnvironment.current().canonical_block_id(block_idx)
+                == root.block_id
+            ):
+                # The fixup and pair grids: the launch index holds the row
+                # tile's N tile (and a pair's half) as well, so the tile's
+                # first row is the base the grid's emitter decodes, not
+                # that index times the block size.
+                return mma_dag_axis_base(root)
         item_group = codegen.device_function.cute_state.lanes.attention_item_group
         if (
             plan is not None
@@ -7803,7 +7823,13 @@ class CuteBackend(Backend):
             )
             layout = "off"
         statements = lower_host_sums(host, statements, layout)
-        statements = lower_host_zero_fills(host, statements, env, fn.config)
+        statements = lower_host_zero_fills(
+            host,
+            statements,
+            env,
+            fn.config,
+            kernel_written=cute_codegen_state(codegen).kernel_zero_fills,
+        )
         fill_kernels: list[ast.AST] = []
         # False in a stage of a bundle of separately launched roots, whose
         # fills are its wrapper's.  A copy kernel in such a stage (none is

@@ -101,13 +101,18 @@ from .compile_cache import (
 from .compile_cache import (
     patch_cutlass_jit_shutdown_unload as _patch_cutlass_jit_shutdown_unload,
 )
+from .exchange_workspace import ExchangeWorkspaceArg as _CuteExchangeWorkspaceArg
+from .exchange_workspace import cached_exchange_workspace as _cached_exchange_workspace
+from .exchange_workspace import hold_through_launch as _hold_through_launch
 from .fast_relaunch import HOST_CELL_ADDRESS_FLOOR as _CUTE_HOST_CELL_ADDRESS_FLOOR
 from .fast_relaunch import CuteFastRelaunch as _CuteFastRelaunch
+from .fast_relaunch import ExchangeWorkspaces as _CuteExchangeWorkspaces
 from .fast_relaunch import FastRelaunchTable as _CuteFastRelaunchTable
 from .fast_relaunch import PackedLaunch as _CutePackedLaunch
 from .fast_relaunch import cxx_tensor_guards as _cute_cxx_tensor_guards
 from .fast_relaunch import launch_key as _cute_launch_key
 from .fast_relaunch import packed_launch as _cute_packed_launch
+from .fast_relaunch import shared_exchange_workspaces as _shared_exchange_workspaces
 from .host_wrappers import HOST_WRAPPER_EMITTERS
 from .host_wrappers import HostWrapperContext
 from .host_wrappers import wrapped_grouped_descriptors
@@ -144,7 +149,6 @@ from .launch_caches import (
     GroupedStaticMetadataResult as _Tcgen05GroupedStaticMetadataResult,
 )
 from .launch_caches import LaunchArgCacheEntry as _CuteLaunchArgCacheEntry
-from .launch_caches import cached_exchange_workspace as _cached_exchange_workspace
 from .launch_caches import cuda_stream_capture_context as _cuda_stream_capture_context
 from .launch_caches import cute_cuda_graph as cute_cuda_graph
 from .launch_caches import drop_oldest
@@ -1169,7 +1173,9 @@ def _tcgen05_split_k_workspace(
     graph.  A persistent split's reducer resets its tile's counter
     instead (any split count), so the two kinds keep separate caches: a
     flat launch would leave the persistent counters at a multiple of the
-    split rather than at zero."""
+    split rather than at zero.  A captured graph of either kind adopts a
+    spare zeroed outside the capture where one waits
+    (``exchange_workspace``)."""
     partial_bytes = tiles * splits * tile_elems * 4
     counter_bytes = -(-tiles * 4 // 256) * 256
     stream_handle, capture_id = _cuda_stream_capture_context(device)
@@ -1298,6 +1304,19 @@ def _mma_dag_fixup_workspace(
         zero_from=0,
         limit=_MMA_DAG_FIXUP_WORKSPACE_CACHE_LIMIT,
     )
+
+
+def _mma_dag_fixup_resident_ctas(cute_kernel: object, plan: dict[str, object]) -> int:
+    """The CTAs that have to be on SMs together for the exchange round of
+    the fixup ``plan``: the N tiles of a row tile wait for each other, and
+    under the pair split each of them comes with the rest of its cluster."""
+    tiles = int(cast("int", plan["tiles"]))
+    cluster = _cute_cluster_shape(
+        cute_kernel, cute_launch_descriptor(cute_kernel).plans
+    )
+    if cluster is None:
+        return tiles
+    return tiles * cluster[0] * cluster[1] * cluster[2]
 
 
 def _tcgen05_grouped_dynamic_tensormap_workspace(
@@ -1440,7 +1459,9 @@ def _tcgen05_grouped_device_source_m_tile_supported(plan: dict[str, object]) -> 
             and plan.get("orientation") == "nm"
             and plan.get("bm") == 128 * cluster_m
             and plan.get("bn") == source_m_tile
-            and plan.get("cluster_n") == 1
+            # Two CTA pairs per cluster take adjacent column tiles of one
+            # source-row tile (``cute_mma._grouped_worklist_runs_column_lanes``).
+            and plan.get("cluster_n") in ((1, 2) if cluster_m == 2 else (1,))
             and plan.get("device_split_sizes") is True
             and plan.get("device_layout_kind") in ("offsets", "split_sizes")
         )
@@ -4799,6 +4820,7 @@ def _build_cute_schema_and_args(
             )
 
     owned_tensors: list[torch.Tensor] = []
+    exchange_workspaces: list[_CuteExchangeWorkspaceArg] = []
     grouped_static_metadata: list[_Tcgen05GroupedStaticMetadataCacheEntry] = []
 
     def append_wrapper_tensor(
@@ -5029,6 +5051,13 @@ def _build_cute_schema_and_args(
             persistent=persistent,
         )
         schema.append(("wrapper_host_scalar", param, "int"))
+        exchange_workspaces.append(
+            _CuteExchangeWorkspaceArg(
+                position=len(launch_args),
+                tensor=workspace,
+                zero_from=tiles * splits * tile_elems * 4,
+            )
+        )
         launch_args.append(int(workspace.data_ptr()))
         owned_tensors.append(workspace)
 
@@ -5095,6 +5124,11 @@ def _build_cute_schema_and_args(
             rows=rows,
         )
         schema.append(("wrapper_host_scalar", param, "int"))
+        exchange_workspaces.append(
+            _CuteExchangeWorkspaceArg(
+                position=len(launch_args), tensor=workspace, zero_from=0
+            )
+        )
         launch_args.append(int(workspace.data_ptr()))
         owned_tensors.append(workspace)
 
@@ -5166,6 +5200,7 @@ def _build_cute_schema_and_args(
         launch_args=tuple(launch_args),
         grouped_static_metadata=tuple(grouped_static_metadata),
         owned_tensors=tuple(owned_tensors),
+        exchange_workspaces=tuple(exchange_workspaces),
     )
 
 
@@ -5394,8 +5429,13 @@ def _cute_build_fast_relaunch(
         return None
     # Kernels with grouped-scheduler plans, dynamic tensormaps, or launcher-
     # owned side tensors have per-call state beyond (pointers, stream);
-    # leave them on the full path.
-    if launch.owned_tensors or launch.grouped_static_metadata:
+    # leave them on the full path.  An exchange workspace is the exception:
+    # its address is a function of the stream, which the relaunch tracks
+    # (``ExchangeWorkspaces``).
+    workspace_args = launch.exchange_workspaces
+    if launch.grouped_static_metadata or len(launch.owned_tensors) != len(
+        workspace_args
+    ):
         return None
     descriptor = cute_launch_descriptor(cute_kernel)
     if descriptor.grouped_static_plans:
@@ -5513,6 +5553,15 @@ def _cute_build_fast_relaunch(
                 gmem_space,
                 assumed_align=alignment,
             )
+        # The exchange workspaces' addresses travel as integer scalars: shift
+        # each by its own amount in the same probe.
+        workspace_shifts = [
+            512 * (len(tensors) + j + 1) for j in range(len(workspace_args))
+        ]
+        for workspace, shift in zip(workspace_args, workspace_shifts, strict=True):
+            if base[workspace.position] != int(workspace.tensor.data_ptr()):
+                return None
+            alt_base[workspace.position] = int(workspace.tensor.data_ptr()) + shift
         exe4, _adapted4 = execution_args.generate_execution_args(
             (*tuple(alt_base), stream_a), {}
         )
@@ -5544,6 +5593,32 @@ def _cute_build_fast_relaunch(
                 )
                 continue
             return None
+
+        # --- Exchange-workspace slots: a scalar marshals into a fresh cell
+        # on every call, so its slot is one of the unstable ones, which hold
+        # host addresses (identical arguments marshalled to different
+        # values); only those are dereferenced.  A by-value slot is matched
+        # without a dereference.
+        workspace_slots: list[tuple[int | None, object | None]] = []
+        for workspace, shift in zip(workspace_args, workspace_shifts, strict=True):
+            ptr = int(workspace.tensor.data_ptr())
+            want = ptr + shift
+            by_val = [
+                i for i, v in enumerate(n4) if stable[i] and v == want and n1[i] == ptr
+            ]
+            by_ref = [
+                i
+                for i in range(len(n4))
+                if not stable[i] and deref(n1[i]) == ptr and deref(n4[i]) == want
+            ]
+            if len(by_val) + len(by_ref) != 1:
+                return None
+            if by_val:
+                workspace_slots.append((by_val[0], None))
+            else:
+                workspace_slots.append(
+                    (None, ctypes.c_uint64.from_address(cast("int", n1[by_ref[0]])))
+                )
 
         # --- Stream slot(s): re-marshal with a different (never-launched)
         # handle.
@@ -5624,6 +5699,22 @@ def _cute_build_fast_relaunch(
                 compile_options,
                 args,
                 tuple(index for index, _tensor, _alignment in tensors),
+            ),
+            workspaces=(
+                _CuteExchangeWorkspaces(
+                    args=workspace_args,
+                    slots=tuple(workspace_slots),
+                    device_index=device_index,
+                    raw=raw0,
+                    shared=_shared_exchange_workspaces(cute_kernel),
+                    resident=(
+                        _mma_dag_fixup_resident_ctas(cute_kernel, descriptor.fixup_plan)
+                        if descriptor.fixup_plan is not None
+                        else 0
+                    ),
+                )
+                if workspace_args
+                else None
             ),
         )
     except Exception:
@@ -6027,6 +6118,19 @@ def _launch_cute_marshalled(
     cute_compile_options: str | None,
 ) -> object:
     """Launch through the last-launch cache or the schema-cached build path."""
+    fixup_plan = cute_launch_descriptor(cute_kernel).fixup_plan
+    if fixup_plan is not None:
+        # The round's CTAs spin until their row tile's peers have arrived:
+        # the launch's stream has to hold them together. Asked on every
+        # marshalled launch, ahead of the caches below: they are keyed by
+        # the stream's handle, which is the same for the default stream of
+        # another context (a green context, on fewer SMs).
+        from .cooperative_residency import require_waiting_grid_residency
+
+        require_waiting_grid_residency(
+            _cute_current_stream(),
+            _mma_dag_fixup_resident_ctas(cute_kernel, fixup_plan),
+        )
     last_launch = _cute_last_launch_cache_entry(
         cute_kernel,
         args_tuple,
@@ -6041,10 +6145,13 @@ def _launch_cute_marshalled(
             owned_tensors=last_launch.launch.owned_tensors,
         )
         _record_cute_owned_launch_tensors(last_launch.launch.owned_tensors)
-        return cast("Any", last_launch.compiled)(
+        result = cast("Any", last_launch.compiled)(
             *last_launch.launch.launch_args,
             _cute_current_stream(),
         )
+        # (the per-thread default stream: the launch holds what it owns)
+        _hold_through_launch(last_launch.launch.owned_tensors)
+        return result
 
     # A grouped schedule that reads its groups on the device is held to
     # what its plans name of the layout: its element type, or the sizes and
@@ -6072,6 +6179,8 @@ def _launch_cute_marshalled(
     # graph capture the current stream is the capture stream, so the kernel must
     # be issued there and not on a stale stream baked into the cached args.
     result = cast("Any", compiled)(*launch.launch_args, _cute_current_stream())
+    # (the per-thread default stream: the launch holds what it owns)
+    _hold_through_launch(launch.owned_tensors)
     _set_cute_last_launch_cache_entry(
         cute_kernel,
         args_tuple,

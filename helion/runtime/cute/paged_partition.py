@@ -107,6 +107,9 @@ _NON_BLOCKING = 1
 # calls a capture cannot record only by a capture of its own; "concurrent
 # capture sequences in other threads are ignored".
 _THREAD_LOCAL = 1
+# CU_STREAM_CAPTURE_MODE_RELAXED: "the local thread is not prohibited from
+# potentially unsafe API calls", whatever captures.
+_RELAXED = 2
 
 
 # Records and the bytes of each: what lays a buffer out.
@@ -228,12 +231,14 @@ def _fill_stream(
 
 
 @contextmanager
-def _other_threads_captures_ignored() -> Generator[bool, None, None]:
+def _other_threads_captures_ignored(
+    mode: int = _THREAD_LOCAL,
+) -> Generator[bool, None, None]:
     """Put the calling thread into CUDA's ``THREAD_LOCAL`` stream capture
-    interaction mode for the block and give it back the mode it had, as
-    CUDA asks of ``cuThreadExchangeStreamCaptureMode`` ("in a push-pop
-    fashion"); ``False`` where CUDA refuses the exchange, and the block
-    then runs in the mode the thread had.
+    interaction mode, or into ``mode``, for the block and give it back the
+    mode it had, as CUDA asks of ``cuThreadExchangeStreamCaptureMode`` ("in
+    a push-pop fashion"); ``False`` where CUDA refuses the exchange, and
+    the block then runs in the mode the thread had.
 
     A thread is in the ``GLOBAL`` mode unless it says otherwise, and CUDA
     then refuses it every call a capture cannot record (an allocation, a
@@ -255,13 +260,13 @@ def _other_threads_captures_ignored() -> Generator[bool, None, None]:
     """
     exchange = cuda_driver().library.cuThreadExchangeStreamCaptureMode
     # In: the mode to set. Out: the mode the thread had.
-    mode = ctypes.c_int(_THREAD_LOCAL)
-    exchanged = not exchange(ctypes.byref(mode))
+    value = ctypes.c_int(mode)
+    exchanged = not exchange(ctypes.byref(value))
     try:
         yield exchanged
     finally:
         if exchanged:
-            exchange(ctypes.byref(mode))
+            exchange(ctypes.byref(value))
 
 
 def _restore_spare(

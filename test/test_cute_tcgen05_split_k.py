@@ -5,13 +5,15 @@ partial to the launcher-owned workspace and the last arriver reduces them in
 its TMEM accumulator before the unchanged epilogue runs. These tests pin the
 knob over full, ragged and K-tail shapes, uneven partitions, 64-row tiles,
 fused epilogues and repeated launches (the arrival counters only grow; a
-captured graph records its workspace's counter zeroing), and check that
-configs the pipeline cannot split are rejected.
+raw capture records its workspace's counter zeroing unless a spare waits,
+``exchange_workspace``), and check that configs the pipeline cannot split
+are rejected.
 """
 
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -24,6 +26,7 @@ from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 import helion.language as hl
+from helion.runtime.cute import launcher as cute_launcher
 
 
 @helion.kernel(static_shapes=True)
@@ -192,6 +195,9 @@ class TestCuteTcgen05SplitK(RefEagerTestDisabled, TestCase):
         # capture): a graph captured after eager launches must not reuse the
         # eager workspace pointer, and its replays re-run the counter reset
         # the capture recorded (the arrival tickets then restart cleanly).
+        # Where a ``cute_cuda_graph`` capture left a spare of this size in
+        # the process, this raw capture adopts it instead and its replays
+        # count on from one another's tickets (``exchange_workspace``).
         a = torch.randn(256, 16384, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(16384, 256, device=DEVICE, dtype=torch.bfloat16)
         expected = (a.float() @ b.float()).to(a.dtype)
@@ -232,6 +238,56 @@ class TestCuteTcgen05SplitK(RefEagerTestDisabled, TestCase):
             bound(a, b, out)
         torch.cuda.synchronize()
         torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+    def test_the_fast_relaunch_keeps_a_workspace_per_eager_stream(self) -> None:
+        # The workspace's address follows the stream: relaunches skip the
+        # marshalled path on every eager stream, each with its own workspace,
+        # and a capturing stream takes the marshalled path for the graph's.
+        a = torch.randn(256, 16384, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(16384, 256, device=DEVICE, dtype=torch.bfloat16)
+        expected = (a.float() @ b.float()).to(a.dtype)
+        bound = _gemm.bind((a, b))
+        bound.set_config(_config([128, 128, 64], 4))
+        torch.testing.assert_close(bound(a, b), expected, rtol=1e-2, atol=1e-1)
+        run = bound._run
+        assert run is not None
+        fastpath = run.__globals__[f"_helion_{bound.kernel.name}"]._helion_cute_fastpath
+        self.assertIsInstance(fastpath, cute_launcher._CuteFastRelaunch)
+        workspaces = fastpath.workspaces
+        self.assertIsNotNone(workspaces)
+        marshalled: list[bool] = []
+        original = cute_launcher._launch_cute_marshalled
+
+        def counting(*launch: object) -> object:
+            marshalled.append(torch.cuda.is_current_stream_capturing())
+            return original(*launch)
+
+        with patch.object(cute_launcher, "_launch_cute_marshalled", counting):
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            for stream in (torch.cuda.current_stream(), side, side):
+                with torch.cuda.stream(stream):
+                    out = bound(a, b)
+                    stream.synchronize()
+                torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+            self.assertEqual(marshalled, [])
+            # (The compiled kernel, and its relaunch state, is shared with
+            # the other tests of this shape and config.)
+            mine = [
+                workspaces.streams[stream.cuda_stream][1]
+                for stream in (torch.cuda.current_stream(), side)
+            ]
+            self.assertNotEqual(mine[0], mine[1])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = bound(a, b)
+            self.assertEqual(marshalled, [True])
+            captured.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(captured, expected, rtol=1e-2, atol=1e-1)
+            torch.testing.assert_close(bound(a, b), expected, rtol=1e-2, atol=1e-1)
+            self.assertEqual(marshalled, [True])
 
     def test_fp8_operands(self) -> None:
         a = torch.randn(512, 16384, device=DEVICE).to(torch.float8_e4m3fn)

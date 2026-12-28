@@ -172,6 +172,28 @@ def test_source128_launcher_rejects_other_metadata_and_geometry(
     assert not _tcgen05_grouped_device_source_m_tile_supported(plan | updates)
 
 
+@pytest.mark.cpu_only
+def test_source128_launcher_takes_two_cta_pairs_per_cluster() -> None:
+    # What the config layer admits, the launch must take: the search samples
+    # two pairs per cluster (``tcgen05_cluster_n=2`` with the pair fallback)
+    # on every source-row tile of the CTA pair.
+    plan = {
+        "kind": "tcgen05_grouped_static_persistent",
+        "scheduler_mode": "device_group_search",
+        "orientation": "nm",
+        "source_m_tile": 128,
+        "bm": 256,
+        "bn": 128,
+        "cluster_m": 2,
+        "cluster_n": 2,
+        "device_split_sizes": True,
+        "device_layout_kind": "offsets",
+    }
+    assert _tcgen05_grouped_device_source_m_tile_supported(plan)
+    assert _tcgen05_grouped_device_source_m_tile_supported(plan | {"cluster_n": 1})
+    assert not _tcgen05_grouped_device_source_m_tile_supported(plan | {"cluster_n": 3})
+
+
 @pytest.mark.parametrize("metadata_kind", ["offsets", "split_sizes"])
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("isolated_cute_requirement_cache")

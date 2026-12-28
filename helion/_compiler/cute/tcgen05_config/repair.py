@@ -304,6 +304,7 @@ from ..tcgen05_constants import tcgen05_cluster_split_k
 from ..tcgen05_constants import tcgen05_cluster_split_k_one_cta
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
+from ..tcgen05_constants import tcgen05_fallback_cluster_shape
 from ..tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ..tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ..tcgen05_constants import tcgen05_one_cta_cluster_split_k_config_thread_owned
@@ -2921,7 +2922,9 @@ def _fallback_cluster_refusal(
     with no region split-K and every persistent region on a 256- or 512-row
     pair tile), over an unbatched GEMM without an operand prologue (or an SMEM
     side K-reduction) whose epilogue loads no exact-shape 2-D auxiliary tensor
-    (``surface.fallback_cluster_search_enabled``;
+    (``surface.fallback_cluster_search_enabled``), or over a grouped worklist
+    whose pairs take two column tiles
+    (``grouped_worklist_fallback_cluster_admitted``;
     ``cute_mma._fallback_cluster_refusal`` judges the rendered plan)."""
     if not (
         config.get("tcgen05_cluster_m", 1) == 2
@@ -2933,6 +2936,7 @@ def _fallback_cluster_refusal(
             "a CtaGroup.TWO 4-CTA cluster (tcgen05_cluster_m=2, "
             "tcgen05_cluster_n=2) whose pairs take two N tiles (no tcgen05_split_k)"
         )
+    grouped = config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) is not None
     region_pid_types = (
         surface._region_pid_types(state, config)
         if state.materialized_matmul_block_ids and config.get("pid_type") == "flat"
@@ -2980,9 +2984,16 @@ def _fallback_cluster_refusal(
     if config.get("pid_type") not in (
         "persistent_blocked",
         "persistent_interleaved",
-    ) or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent") not in (
-        Tcgen05PersistenceModel.STATIC_PERSISTENT.value,
-        Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+    ) or (
+        # (A grouped config's model follows its pid type unless it names
+        # CLC, which ``grouped_worklist_fallback_cluster_admitted`` refuses:
+        # a sampled one still holds the flat default here.)
+        not grouped
+        and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY, "static_persistent")
+        not in (
+            Tcgen05PersistenceModel.STATIC_PERSISTENT.value,
+            Tcgen05PersistenceModel.CLC_PERSISTENT.value,
+        )
     ):
         return "the persistent pipeline on the static or CLC scheduler"
     if (
@@ -2990,20 +3001,96 @@ def _fallback_cluster_refusal(
         and config.get(TCGEN05_A_SOURCE_CONFIG_KEY) == TCGEN05_A_SOURCE_TMEM
     ):
         return "a kernel without a TMEM-A operand prologue"
-    if (
+    view = facts._matmul_config_view(state, config)
+    if grouped:
+        if not grouped_worklist_fallback_cluster_admitted(state, config):
+            return (
+                "the device-table N,M worklist of CTA pairs on the static "
+                "scheduler (no runtime-direct, full-coverage, row-union, "
+                "balanced-worker, D-shift or resident-multiplier schedule)"
+            )
+    elif (
         not surface.fallback_cluster_search_enabled(state)
         or config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) != 0
     ):
         return (
             "an unbatched GEMM whose epilogue loads no exact-shape 2-D auxiliary tensor"
         )
-    view = facts._matmul_config_view(state, config)
     if view is None or view[0][view[1]] not in (
-        TCGEN05_TWO_CTA_BLOCK_M,
-        2 * TCGEN05_TWO_CTA_BLOCK_M,
+        # (a grouped worklist's pairs run the 256-row carrier alone:
+        # ``grouped_column_lanes_supported``)
+        (TCGEN05_TWO_CTA_BLOCK_M,)
+        if grouped
+        else (TCGEN05_TWO_CTA_BLOCK_M, 2 * TCGEN05_TWO_CTA_BLOCK_M)
     ):
-        return "the 256- or 512-row CTA pair tile (block_m in (256, 512))"
+        return (
+            "the 256-row CTA pair tile (block_m=256)"
+            if grouped
+            else "the 256- or 512-row CTA pair tile (block_m in (256, 512))"
+        )
     return None
+
+
+def grouped_worklist_fallback_cluster_admitted(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> bool:
+    """Whether a grouped worklist config may run two CTA pairs per cluster
+    (``tcgen05_cluster_n=2`` with ``tcgen05_fallback_cluster``): the N,M
+    worklist of CTA pairs that searches the device table on the static
+    scheduler, with one weight matrix for every group and an even count of
+    output column tiles (``grouped_column_lanes_supported``).  A cluster's pairs take adjacent
+    column tiles of one source-row tile and share that tile's packed rows
+    by multicast; the kernels of the other grouped schedules (a host tile
+    table, the full-coverage fold, the row union, balanced workers, the
+    bounded D shift, more than one resident cluster per SM pair) address
+    one pair per scheduler unit."""
+    view = facts._matmul_config_view(state, config)
+    profile = (
+        None
+        if view is None
+        else resolve_tcgen05_grouped_worklist_mma_profile(
+            config, block_k=view[0][view[3]]
+        )
+    )
+    return (
+        config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
+        and state.grouped_column_lanes_supported
+        and profile is not None
+        and profile.cluster_m == 2
+        and not _is_grouped_clc_config(config)
+        and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY, False) is False
+        and config.get(
+            TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY, TCGEN05_GROUPED_FULL_COVERAGE_OFF
+        )
+        == TCGEN05_GROUPED_FULL_COVERAGE_OFF
+        and config.get(GROUPED_ROW_UNION_KEY, False) is False
+        and config.get(TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY, False) is False
+        and config.get(TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY, False) is False
+        and config.get(TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY, False) is False
+        and config.get("num_sm_multiplier", 1) == 1
+    )
+
+
+def _fix_grouped_worklist_cluster_n(
+    state: CuteTcgen05Config, config: dict[str, object]
+) -> None:
+    """A sample of a grouped kernel whose pairs can run two to a cluster
+    keeps ``tcgen05_cluster_n=2`` only as the preferred cluster of a pair
+    fallback (``_fallback_cluster_refusal``) or on an M,N worklist, which
+    pairs N tiles itself: the search carries the coordinate for the
+    fallback's sake (``grouped_column_lanes_supported``), and no other
+    grouped schedule of such a kernel has a tile for the second pair. A
+    grouped kernel without that flag has no such coordinate to repair: its
+    samples keep what its own surface drew."""
+    if (
+        state.grouped_worklist_smem_facts is not None
+        and state.grouped_column_lanes_supported
+        and config.get("tcgen05_cluster_n", 1) != 1
+        and config.get(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY) is not True
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") != "mn"
+    ):
+        config["tcgen05_cluster_n"] = 1
 
 
 def _standalone_clc_launched_clusters(
@@ -3180,7 +3267,7 @@ def _normalize_fallback_cluster(
         raise InvalidConfig(
             f"{TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY}=True needs {refusal}"
         )
-    if state.search_enabled and surface.fallback_cluster_search_enabled(state):
+    if state.search_enabled and surface.fallback_cluster_searched(state):
         config[TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY] = False
     else:
         config.pop(TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY, None)
@@ -3930,6 +4017,9 @@ def _fix_cluster_m2_search_config(
             == TCGEN05_GROUPED_MODE_WORKLIST_NM
             and (
                 config.get("tcgen05_cluster_n", 1) == 1
+                # (the 4-CTA cluster with its pair fallback: judged by
+                # ``_normalize_fallback_cluster`` once the tile is final)
+                or tcgen05_fallback_cluster_shape(config) is not None
                 or (
                     config.get("tcgen05_cluster_n", 1) == 2
                     and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
@@ -13458,6 +13548,7 @@ def fix_search_config(state: CuteTcgen05Config, config: dict[str, object]) -> No
     _normalize_split_k(state, config, fix_invalid=True)
     _normalize_split_k_exchange(state, config, fix_invalid=True)
     _normalize_fallback_cluster(state, config, fix_invalid=True)
+    _fix_grouped_worklist_cluster_n(state, config)
     _normalize_swap_ab_knob(state, config, fix_invalid=True)
     _fix_persistent_grid_cap_search_config(state, config)
     _fix_split_k_workspace_search_config(state, config)
@@ -14267,6 +14358,7 @@ def normalize_strategy(
     _normalize_standalone_clc_grid_z(state, config, fix_invalid=fix_invalid)
     _normalize_fallback_cluster(state, config, fix_invalid=fix_invalid)
     if fix_invalid:
+        _fix_grouped_worklist_cluster_n(state, config)
         # ``_validate_cluster_n_pairs_n_tiles`` above may have dropped a
         # sampled N cluster whose tile count is odd; the persistent grid
         # cap ``fix_search_config`` judged live on that cluster is inert

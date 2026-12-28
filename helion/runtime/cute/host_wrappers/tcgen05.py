@@ -541,6 +541,20 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     )
 
 
+def tcgen05_physical_cluster(plan: dict[str, object]) -> tuple[int, int, int]:
+    """The launch cluster of a wrapper plan: ``(cluster_m, cluster_n, 1)``,
+    or ``(cluster_m * cluster_n, 1, 1)`` where the plan's ``cluster_axis`` is
+    ``"m"``.  An N,M grouped worklist's output column tiles lie along the
+    physical M axis, so the two pairs of its 4-CTA cluster sit side by side
+    along M and multicast the packed rows, physical operand B."""
+    cluster_m = plan.get("cluster_m", 1)
+    cluster_n = plan.get("cluster_n", 1)
+    assert type(cluster_m) is int and type(cluster_n) is int
+    if plan.get("cluster_axis") == "m":
+        return (cluster_m * cluster_n, 1, 1)
+    return (cluster_m, cluster_n, 1)
+
+
 def emit_grouped_static_persistent(
     ctx: HostWrapperContext, plan: dict[str, object]
 ) -> None:
@@ -607,6 +621,12 @@ def emit_grouped_static_persistent(
             "a CLC request grid launches a cluster per work item, which the "
             "device does not hold at once",
         )
+    # The CLC request grids are (cluster_m, cluster_n, 1) clusters: the
+    # cluster whose pairs sit along M (``tcgen05_physical_cluster``) is the
+    # static scheduler's (``cute_mma._grouped_worklist_runs_column_lanes``).
+    assert not (
+        (runtime_direct_clc or grouped_mailbox_clc) and plan.get("cluster_axis") == "m"
+    )
     if runtime_direct_clc:
         # The host table is exact: one real output record per z cluster, with
         # no padded/phantom tail. Launching the full request grid lets CLC
@@ -637,10 +657,13 @@ def emit_grouped_static_persistent(
         )
         ctx.call_args.append(sched_params_arg)
     else:
+        # (the physical cluster: an N,M worklist's pairs sit along M,
+        # ``tcgen05_physical_cluster``)
+        physical_m, physical_n, _ = tcgen05_physical_cluster(plan)
         ctx.body.append(
             f"    {sched_params_arg} = cutlass.utils.PersistentTileSchedulerParams("
-            f"({cluster_m}, {cluster_n}, {total_clusters_arg}), "
-            f"({cluster_m}, {cluster_n}, 1))"
+            f"({physical_m}, {physical_n}, {total_clusters_arg}), "
+            f"({physical_m}, {physical_n}, 1))"
         )
         ctx.body.extend(
             (
@@ -1221,7 +1244,10 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         if use_2cta_instrs
         else "cute.nvgpu.tcgen05.CtaGroup.ONE"
     )
-    cluster_shape = f"({cluster_m}, {cluster_n}, 1)"
+    cluster_shape = repr(tcgen05_physical_cluster(plan))
+    # The cluster's lanes multicast A along N; along M (``cluster_axis``)
+    # they multicast B, and A's atom is a pair's.
+    a_multicast = cluster_n > 1 and plan.get("cluster_axis") != "m"
     tiled_mma = f"{tma_atom_a}_tiled_mma"
     cluster_layout_vmnk = f"{tma_atom_a}_cluster_layout_vmnk"
     smem_a_layout = f"{tma_atom_a}_smem_layout"
@@ -1680,7 +1706,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f", cute.tiled_divide(cute.make_layout({row_profile.producer_cluster!r}), ({tiled_mma}.thr_id.shape,)).shape"
                 if row_profile is not None
                 else f", {cluster_layout_vmnk}.shape"
-                if cluster_n > 1
+                if a_multicast
                 else ""
             )
             + tma_internal_type_arg
@@ -1899,7 +1925,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"{cluster_shape}, {tiled_mma}.thr_id), {lhs}, "
                 f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
                 f"({bm}, {bn}, {bk}), {tiled_mma}"
-                + (f", {cluster_layout_vmnk}.shape" if cluster_n > 1 else "")
+                + (f", {cluster_layout_vmnk}.shape" if a_multicast else "")
                 + f"{tma_internal_type_arg})"
             )
         b_stage_expr = tcgen05_smem_stage_expr(
@@ -1973,7 +1999,7 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 f"{cluster_shape}, {tiled_mma}.thr_id), {lhs}, "
                 f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
                 f"({bm}, {bn}, {bk}), {tiled_mma}"
-                + (f", {cluster_layout_vmnk}.shape" if cluster_n > 1 else "")
+                + (f", {cluster_layout_vmnk}.shape" if a_multicast else "")
                 + f"{tma_internal_type_arg})"
             )
     ctx.call_args.extend(kernel_args)

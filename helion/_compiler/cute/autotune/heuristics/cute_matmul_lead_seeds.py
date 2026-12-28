@@ -84,8 +84,8 @@ from ...cute_fx_walk import build_inner_outputs_index_from_graphs
 from ...cute_fx_walk import reach_matmul_anchors
 from ...cute_fx_walk import walk_carrier_to_tcgen05_matmul
 from ...matmul_utils import strip_new_vars
-from ...split_k_workspace_config import ATOMIC_EPILOGUE_KEY
 from ...split_k_workspace_config import WORKSPACE_KEY
+from ...split_k_workspace_config import reducer_free_twin
 from ...state import cute_env_state
 from .cute import CuteCollectiveMatmulHeuristic
 from .cute_materialized_operand import CuteMaterializedOperandHeuristic
@@ -238,11 +238,13 @@ def _gathered_matmul_leads(
 
 def _split_k_workspace_leads(seeds: Sequence[Config]) -> list[Config]:
     """The workspace schedule the heuristic ranks first with the producer
-    reducing into the output itself, then with its reducer."""
+    reducing into the output itself, then with its reducer.  The twin is
+    spelled as ``CuteSplitKWorkspaceHeuristic`` seeds it
+    (``reducer_free_twin``)."""
     first = next((seed for seed in seeds if seed.config.get(WORKSPACE_KEY)), None)
     if first is None:
         return []
-    twin = Config.from_dict({**first.config, ATOMIC_EPILOGUE_KEY: True})
+    twin = Config.from_dict(reducer_free_twin(first.config))
     return [twin, first] if twin != first and twin in seeds else []
 
 

@@ -289,9 +289,21 @@ def test_original_shapes_cover_output_ring_and_preserve_seed_prefix(
         *legacy,
         *added,
     ]
-    assert [seed for seed in seeds if seed not in added] == previous
-    assert [seed for seed in seed_tail if seed not in added] == previous_tail
-    assert len(seeds) == len(previous) + 4
+    # Where the worklist admits two pairs per cluster, every pair seed has
+    # its 4-CTA twin behind the palette (``_tcgen05_grouped_column_lane_seeds``):
+    # the added ring seeds bring theirs.
+    twins = []
+    if bound.config_spec.tcgen05.grouped_column_lanes_supported:
+        for seed in added:
+            twin = copy.deepcopy(seed)
+            twin.config["tcgen05_cluster_n"] = 2
+            twin.config["tcgen05_fallback_cluster"] = True
+            twins.append(twin)
+    assert all(twin in seeds and twin not in previous for twin in twins)
+    extra = [*added, *twins]
+    assert [seed for seed in seeds if seed not in extra] == previous
+    assert [seed for seed in seed_tail if seed not in extra] == previous_tail
+    assert len(seeds) == len(previous) + 4 + len(twins)
     assert len(added) == 4
     assert {
         (

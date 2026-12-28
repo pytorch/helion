@@ -83,6 +83,8 @@ from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_CHOICES
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
+from ..cute_mma_dag import MMA_DAG_RING_PREFETCH_CHOICES
+from ..cute_mma_dag import MMA_DAG_RING_PREFETCH_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
 from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_CHOICES
@@ -90,7 +92,9 @@ from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_CHOICES
 from ..cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from ..cute_mma_dag import MMA_DAG_SPLIT_FIXUP
+from ..cute_mma_dag import MMA_DAG_SPLIT_GRID
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
+from ..cute_mma_dag import MMA_DAG_SPLIT_PAIR
 from ..cute_mma_dag import MMA_DAG_STAGE_CHOICES
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_ACCEPTED
@@ -121,6 +125,7 @@ from ..cute_mma_dag import mma_dag_lowers_some_config
 from ..cute_mma_dag import mma_dag_pass_warps_reason
 from ..cute_mma_dag import mma_dag_persistent_reason
 from ..cute_mma_dag import mma_dag_ragged_ceilings
+from ..cute_mma_dag import mma_dag_ring_prefetch_reason
 from ..cute_mma_dag import mma_dag_seed_configs
 from ..cute_mma_dag import paged_attention_clipped_page_lead_choices
 from ..cute_mma_dag import paged_attention_early_retirement_default
@@ -134,6 +139,7 @@ from ..cute_mma_dag import paged_attention_register_quota_choices
 from ..cute_mma_dag import paged_attention_release_lead_renders
 from ..cute_mma_dag import paged_attention_value_ring_choices
 from ..cute_mma_dag import paged_attention_value_ring_tiles_choices
+from ..cute_mma_dag import pair_admitted
 from ..cute_register_subblocks import COLSIDE_CHOICES as RSB_COLSIDE_CHOICES
 from ..cute_register_subblocks import COLSIDE_KEY as RSB_COLSIDE_KEY
 from ..cute_register_subblocks import COLSIDE_RMW as RSB_COLSIDE_RMW
@@ -780,6 +786,14 @@ def enable_cute_mma_dag_search(
         config_spec.cute_mma_dag_persistent = EnumFragment(
             choices=MMA_DAG_PERSISTENT_CHOICES
         )
+    # The plain K loop's L2 prefetch distance, where the program has such a
+    # loop.
+    config_spec.cute_mma_dag_ring_prefetch = (
+        EnumFragment(choices=MMA_DAG_RING_PREFETCH_CHOICES)
+        if not ordered_phase
+        and mma_dag_ring_prefetch_reason(facts, MMA_DAG_TCGEN05) is None
+        else None
+    )
     if (
         not ordered_phase
         and facts.tcgen05 is not None
@@ -787,7 +801,8 @@ def enable_cute_mma_dag_search(
         and facts.split_axis >= 0
     ):
         # The split count: a portable cluster's (<= 8), and the fixup
-        # grid's wider ones where the program admits the fixup form.
+        # grid's wider ones where the program admits the fixup form (and
+        # the grid of two-CTA pairs where it admits that).
         admitted = fixup_admitted(facts)
         config_spec.cute_mma_dag_cluster = EnumFragment(
             choices=tuple(
@@ -797,7 +812,15 @@ def enable_cute_mma_dag_search(
             )
         )
         config_spec.cute_mma_dag_split = (
-            EnumFragment(choices=MMA_DAG_SPLIT_CHOICES) if admitted else None
+            EnumFragment(
+                choices=tuple(
+                    choice
+                    for choice in MMA_DAG_SPLIT_CHOICES
+                    if choice != MMA_DAG_SPLIT_PAIR or pair_admitted(facts)
+                )
+            )
+            if admitted
+            else None
         )
 
 
@@ -1924,6 +1947,18 @@ def _normalize_cute_mma_dag(
         if not fix_invalid:
             raise InvalidConfig(f"{MMA_DAG_PERSISTENT_KEY} needs the tcgen05 mode")
         config[MMA_DAG_PERSISTENT_KEY] = 0
+    prefetch_fragment = config_spec.cute_mma_dag_ring_prefetch
+    prefetch = config.setdefault(MMA_DAG_RING_PREFETCH_KEY, 0)
+    allowed = (0,) if prefetch_fragment is None else prefetch_fragment.choices
+    if prefetch not in allowed or type(prefetch) is not int:
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{MMA_DAG_RING_PREFETCH_KEY} must be one of {allowed!r}, got {prefetch!r}"
+            )
+        config[MMA_DAG_RING_PREFETCH_KEY] = 0
+    if config[MMA_DAG_KEY] != MMA_DAG_TCGEN05:
+        # (The warp mode's ring is filled by every warp: inert there.)
+        config[MMA_DAG_RING_PREFETCH_KEY] = 0
     cluster_fragment = config_spec.cute_mma_dag_cluster
     cluster = config.setdefault(MMA_DAG_CLUSTER_KEY, 1)
     allowed = (1,) if cluster_fragment is None else cluster_fragment.choices
@@ -2127,10 +2162,24 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_CLUSTER_KEY],
         config[MMA_DAG_SPLIT_KEY],
     )
+    if reason is not None and config[MMA_DAG_SPLIT_KEY] == MMA_DAG_SPLIT_PAIR:
+        # The row tiles do not pair up (an odd count), or TMA cannot stage
+        # a tile of the bound tensors (``pair_bind_reason``): the one-CTA
+        # grid runs the same tiles.
+        if not fix_invalid:
+            raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
+        config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_FIXUP
+        reason = apply_mma_dag_cluster(
+            facts, sizes_by_block, config[MMA_DAG_CLUSTER_KEY], MMA_DAG_SPLIT_FIXUP
+        )
     if reason is not None:
         if not fix_invalid:
             raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
         config[MMA_DAG_CLUSTER_KEY] = 1
+    pair = (
+        cast("int", config[MMA_DAG_CLUSTER_KEY]) > 1
+        and config[MMA_DAG_SPLIT_KEY] == MMA_DAG_SPLIT_PAIR
+    )
     # The MMA warp (``cute_mma_dag_pass_warps='mma'``) has a subject
     # only in the tensor-memory region programs with a streamed K loop
     # whose operand tiles take a pass (a pass chain's under the pass
@@ -2153,11 +2202,19 @@ def _normalize_cute_mma_dag(
     if pass_warps != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED:
         _pin_paired_knobs(config)
     # The split epilogue has a subject only in the tensor-memory region
-    # programs without reductions, at eight warps; elsewhere the knob is
-    # inert and pinned to the row layout.
+    # programs without reductions (or, on the fixup grid, with row
+    # reductions along the split axis), at eight warps; elsewhere the knob
+    # is inert and pinned to the row layout.
     if (
         config[MMA_DAG_EPILOGUE_KEY] == MMA_DAG_EPILOGUE_SPLIT
-        and mma_dag_epilogue_reason(facts, warps, mode) is not None
+        and mma_dag_epilogue_reason(
+            facts,
+            warps,
+            mode,
+            fixup=cast("int", config[MMA_DAG_CLUSTER_KEY]) > 1
+            and config[MMA_DAG_SPLIT_KEY] in MMA_DAG_SPLIT_GRID,
+        )
+        is not None
     ):
         config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
     if config[MMA_DAG_EPILOGUE_KEY] == MMA_DAG_EPILOGUE_CHAIN and (
@@ -2241,6 +2298,7 @@ def _normalize_cute_mma_dag(
         exchange=exchange,
         store=store,
         loads=loads,
+        pair=pair,
     )
     # A refused tile sheds knobs before the tile itself is repaired
     # (``_MMA_DAG_KNOB_DROPS``): the first knob whose probe admits the
@@ -2273,6 +2331,7 @@ def _normalize_cute_mma_dag(
             exchange=cast("str", values[MMA_DAG_EXCHANGE_KEY]),
             store=store,
             loads=loads,
+            pair=pair,
         )
 
     for key, on_value, dropped, resets in _MMA_DAG_KNOB_DROPS:
@@ -2312,6 +2371,55 @@ def _normalize_cute_mma_dag(
                     config.update(earlier_resets)
         reason = None
     derived = cast("str", config[MMA_DAG_DERIVED_KEY])
+    if reason is not None and pair:
+        # The pair split refuses the tile under the knobs left: a ring
+        # deeper than its shared memory sheds stages (the pair's slots are
+        # smaller than the one-CTA grid's, so the tile repair below would
+        # shed more than it has to); anything else falls back to the
+        # one-CTA grid over the same tile, which the repair then judges.
+        if not fix_invalid:
+            raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
+        settled = {
+            "derived": derived,
+            "epilogue": cast("str", config[MMA_DAG_EPILOGUE_KEY]),
+            "lookahead": cast("str", config[MMA_DAG_LOOKAHEAD_KEY]),
+            "aux": cast("str", config[MMA_DAG_AUX_KEY]),
+            "persistent": cast("int", config[MMA_DAG_PERSISTENT_KEY]) > 0,
+            "pass_warps": cast("str", config[MMA_DAG_PASS_WARPS_KEY]),
+        }
+        if reason.knob == MMA_DAG_STAGES_KEY and type(stages) is int:
+            for fewer in sorted(
+                (choice for choice in MMA_DAG_STAGE_CHOICES if choice < stages),
+                reverse=True,
+            ):
+                if (
+                    mma_dag_config_reason(
+                        facts,
+                        sizes_by_block,
+                        warps,
+                        fewer,
+                        mode,
+                        chain_groups=chain_groups,
+                        pair=True,
+                        **settled,
+                    )
+                    is None
+                ):
+                    config[MMA_DAG_STAGES_KEY] = stages = fewer
+                    reason = None
+                    break
+        if reason is not None:
+            config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_FIXUP
+            pair = False
+            reason = mma_dag_config_reason(
+                facts,
+                sizes_by_block,
+                warps,
+                stages,
+                mode,
+                chain_groups=chain_groups,
+                **settled,
+            )
     if reason is not None:
         if not fix_invalid:
             raise InvalidConfig(f"{MMA_DAG_KEY}={mode!r}: {reason}")
@@ -2371,6 +2479,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
             config[MMA_DAG_LOOKAHEAD_KEY] = MMA_DAG_LOOKAHEAD_OFF
             config[MMA_DAG_PERSISTENT_KEY] = 0
+            config[MMA_DAG_RING_PREFETCH_KEY] = 0
             config[MMA_DAG_CLUSTER_KEY] = 1
             config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_CLUSTER
             return
@@ -2438,12 +2547,12 @@ def _normalize_cute_mma_dag(
         # The whole axis in one CTA: the combine mode has no subject.
         config[MMA_DAG_SPLIT_KEY] = MMA_DAG_SPLIT_CLUSTER
     elif (
-        config[MMA_DAG_SPLIT_KEY] == MMA_DAG_SPLIT_FIXUP
+        config[MMA_DAG_SPLIT_KEY] in MMA_DAG_SPLIT_GRID
         and apply_mma_dag_cluster(
             facts,
             {},
             config[MMA_DAG_CLUSTER_KEY],
-            MMA_DAG_SPLIT_FIXUP,
+            config[MMA_DAG_SPLIT_KEY],
         )
         is not None
     ):
@@ -2549,6 +2658,9 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_PERSISTENT_KEY] = 0
             config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
             config[MMA_DAG_UNROLL_KEY] = 1
+            # (The region renderer's ring prefetch as well; the planner
+            # declines a prefetch under the chain.)
+            config[MMA_DAG_RING_PREFETCH_KEY] = 0
     else:
         # The epilogue form is the tensor-memory region renderer's.
         config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -2556,6 +2668,9 @@ def _normalize_cute_mma_dag(
     # autotune identity (the occupancy hint stays searchable).  The
     # persistent tcgen05 launch is the generic persistent_interleaved
     # program ids at its CTAs per SM.
+    if config.get(MMA_DAG_KEY) != MMA_DAG_TCGEN05:
+        # (A repair that left the tensor-memory mode: no plain K loop.)
+        config[MMA_DAG_RING_PREFETCH_KEY] = 0
     if config.get(MMA_DAG_KEY) == MMA_DAG_TCGEN05 and config[MMA_DAG_PERSISTENT_KEY]:
         config["pid_type"] = "persistent_interleaved"
         config["num_sm_multiplier"] = config[MMA_DAG_PERSISTENT_KEY]

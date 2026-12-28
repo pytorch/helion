@@ -22,6 +22,7 @@ from .device.ptx import fence_acq_rel_gpu
 from .device.ptx import ld_acquire_gpu_u32
 from .device.ptx import ldcg_f32
 from .device.ptx import lds_v4_f32  # noqa: F401
+from .device.ptx import lds_volatile_s32
 from .device.ptx import sts_v4_f32
 from .device.sync import ASM_KW
 from .device.sync import mbar_wait
@@ -31,6 +32,7 @@ from .device.sync import st_async_remote_f32
 
 __all__ = [
     "atom_add_release_gpu_u32",
+    "cta2_mbar",
     "cuda",
     "fence_acq_rel_gpu",
     "ld_acquire_gpu_u32",
@@ -42,6 +44,7 @@ __all__ = [
     "pack_relu_bf16x2",
     "pack_relu_f16x2",
     "prims",
+    "spin_until_progress",
     "spin_until_reached_acquire_gpu_u32",
     "st_async_remote_f32",
     "sts_v4_f32",
@@ -132,6 +135,42 @@ def make_tensor_map(
         stride_order=tuple(range(len(dims))),
         swizzle=tma_swizzle(swizzle),
     )
+
+
+# -- the pair split's ring (``cute_mma_dag_split = "pair"``) --------------------
+
+
+class cta2_mbar:
+    """The barrier operand of a ``cta_group::2`` TMA load
+    (``prims.cp_async_bulk_tensor_shared_cluster_global(..., group=CTA_2)``):
+    the leader's copy of the shared-memory barrier ``pointer``.  The
+    primitive takes the operand's ``data_ptr()`` and clears the address bit
+    holding the CTA's rank in the pair itself; it wants the result as a
+    shared-memory pointer, which a plain ``cutlass.Pointer`` operand does
+    not give."""
+
+    def __init__(self, pointer) -> None:
+        self.pointer = pointer
+
+    def data_ptr(self) -> cta2_mbar:
+        return self
+
+    def __and__(self, mask) -> object:
+        return cutlass.inttoptr(
+            cutlass.Int32(self.pointer.toint()) & mask, 3, cutlass.Int64
+        )
+
+
+@cute.jit
+def spin_until_progress(smem_address, count) -> object:
+    """Spin until the int32 progress word at ``smem_address`` reached
+    ``count``; the word's value then (``cute_mma_dag_ring_prefetch``: the
+    producer's running count; the word only grows, so a waiter that is late
+    passes at once and sees by how much)."""
+    progress = lds_volatile_s32(smem_address)
+    while progress < count:
+        progress = lds_volatile_s32(smem_address)
+    return progress
 
 
 # -- the fixup split's global exchange (``emit_fixup_allreduce``) ---------------

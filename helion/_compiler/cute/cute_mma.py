@@ -164,6 +164,8 @@ from .grouped_row_union import physical_schedule
 from .grouped_row_union import resident_ctas_supported
 from .grouped_row_union import schedule_supported as row_union_schedule_supported
 from .grouped_static_tail import analyze_grouped_static_tail
+from .grouped_uncovered_rows import GroupedUncoveredRowsPlan
+from .grouped_uncovered_rows import uncovered_rows_plan
 from .loop_nesting import k_loop_branches
 from .loop_nesting import k_loop_in_a_loop
 from .matmul_utils import _cute_matmul_reread_unsafe
@@ -1186,6 +1188,9 @@ class Tcgen05GroupedWorklistAnalysis:
     index_reach_proven: bool = True
     # Only reopening a masked offset row tile may use this extra scalar key.
     scalar_offset_pair: bool = False
+    # The layout is cumulative offsets without their leading zero (length
+    # ``G``): the first group's start is implicit.
+    offsets_implicit_zero: bool = False
     retire_idle_supported: bool = False
     # True when the worklist's root loop holds nothing but the contraction
     # and its store (``_shared_rhs_region_is_exclusive``) and its output is
@@ -11968,10 +11973,12 @@ def _prove_rank3_rhs_grouped_mma(
     return proof
 
 
-def _grouped_full_coverage_semantics(
+def _grouped_rows_follow_their_interval(
     cg: GenerateAST, node: Node, proof: _Rank3RhsGroupedProof
 ) -> bool:
-    """Require group-invariant operands and an identity store of the contraction.
+    """Whether a row's result depends on its group through the group's row
+    interval alone: group-invariant operands and an identity store of the
+    contraction.
 
     The existing grouped proof establishes zero initialization, original row
     addressing and an exclusive fresh-output region. Check the complete store
@@ -11980,26 +11987,109 @@ def _grouped_full_coverage_semantics(
     """
     if not (
         proof.rhs.rhs_shared_group_count is not None
-        and proof.lhs.source_fake.dtype is torch.bfloat16
-        and proof.rhs.source_fake.dtype is torch.bfloat16
-        and proof.layout_tensor.dtype is torch.int32
         and proof.packed_split is not None
-        and proof.packed_split.layout_kind == "offsets"
-        and proof.packed_split.clipped_negative_start
-        and not proof.packed_split.offsets_implicit_zero
         and proof.k_mask is None
         and proof.tail_epilogue is None
         and proof.worklist_store is not None
     ):
         return False
     stores = analyze_tcgen05_matmul_store_chains(cg.codegen_graphs, node)
-    if (
+    return not (
         stores is None
         or len(stores) != 1
         or stores[0][0] is not proof.worklist_store.store_node
         or stores[0][1].steps
+    )
+
+
+def _grouped_table_holds_the_stored_rows(
+    grouped: CuteTcgen05GroupedPlan, proof: _Rank3RhsGroupedProof
+) -> bool:
+    """Whether the device table of a worklist under
+    ``_grouped_rows_follow_their_interval`` may be rewritten in the kernel
+    (``CuteTcgen05GroupedPlan.merge_adjacent_rows``) and read as the rows
+    the kernel stores (``zero_uncovered_rows``).
+
+    Both were written for the plain device worklist: its table holds each
+    group's rows of the packed operand, the product alone is stored, into
+    those rows, and every CTA of the launch runs.  The worklist forms that
+    read the table another way keep it as their prologue builds it:
+
+    * rows placed through a table, a program and a pointwise epilogue of
+      the accumulator (their stores are not the product's rows: the table
+      keeps rows outside the operand, ``keep_all_rows``, and a program's
+      window keeps each group's own start, ``source_starts``);
+    * a gathered or prologued A and a second B, whose producers read a
+      group's rows through the group;
+    * offsets without their leading zero, which no run of either has read;
+    * the hardware CLC over the table (``mailbox_clc``), which no run of
+      the merge has read either, and under which a cluster whose work
+      another one takes is cancelled before it starts: the CTAs that zero
+      the uncovered rows between them do not all run.
+    """
+    store = proof.worklist_store
+    return (
+        store is not None
+        and store.row_placement is None
+        and store.program is None
+        and store.grouped_epilogue is None
+        and proof.dual_b is None
+        and (proof.worklist_lhs is None or proof.worklist_lhs.a_producer is None)
+        and grouped.a_producer_plan is None
+        and grouped.source_starts is None
+        and not grouped.offsets_implicit_zero
+        and not grouped.mailbox_clc
+    )
+
+
+def _grouped_uncovered_rows_plan(
+    cg: GenerateAST, proof: _Rank3RhsGroupedProof, *, rows: int, columns: int
+) -> GroupedUncoveredRowsPlan | None:
+    """The plan by which the worklist kernel zeroes the rows of its output
+    that no group covers, when that output is a host zero fill whose
+    elision this makes sound: under ``_grouped_rows_follow_their_interval``
+    (the caller's proof) every row of a table interval is stored over all
+    ``columns`` and no other row is, and the fill must be one the host
+    leaves alone and the worklist store alone touches
+    (``kernel_written_zero_fill``)."""
+    # ``host_zero_fills`` imports the device IR, which imports this package.
+    from .host_zero_fills import kernel_written_zero_fill
+
+    assert proof.worklist_store is not None
+    store = proof.worklist_store.store_node
+    output_node = store.args[0]
+    output = output_node.meta.get("val") if isinstance(output_node, Node) else None
+    if not isinstance(output, torch.Tensor):
+        return None
+    env = CompileEnvironment.current()
+    df = cg.device_function
+    fill = kernel_written_zero_fill(
+        HostFunction.current(), env, df.config, output, cg.codegen_graphs, store
+    )
+    if fill is None:
+        return None
+    return uncovered_rows_plan(
+        output, df.tensor_arg(output).name, fill, rows=rows, columns=columns, env=env
+    )
+
+
+def _grouped_full_coverage_semantics(
+    cg: GenerateAST, node: Node, proof: _Rank3RhsGroupedProof
+) -> bool:
+    """``_grouped_rows_follow_their_interval`` on the operand types the
+    full-coverage and row-union schedules are written for."""
+    if not (
+        proof.lhs.source_fake.dtype is torch.bfloat16
+        and proof.rhs.source_fake.dtype is torch.bfloat16
+        and proof.layout_tensor.dtype is torch.int32
+        and proof.packed_split is not None
+        and proof.packed_split.layout_kind == "offsets"
+        and proof.packed_split.clipped_negative_start
+        and not proof.packed_split.offsets_implicit_zero
+        and _grouped_rows_follow_their_interval(cg, node, proof)
     ):
         return False
+    assert proof.worklist_store is not None
     output_node = proof.worklist_store.store_node.args[0]
     output = output_node.meta.get("val") if isinstance(output_node, Node) else None
     return (
@@ -12871,6 +12961,10 @@ def analyze_tcgen05_grouped_worklist(
                         static_k=fact.static_k,
                     ),
                     operand_row_view=proof.rhs.rhs_row_view is not None,
+                    offsets_implicit_zero=(
+                        proof.packed_split is not None
+                        and proof.packed_split.offsets_implicit_zero
+                    ),
                     d_shift_supported=k64_worklist_proof
                     and not program
                     and not scatter_add
@@ -19973,6 +20067,61 @@ def _tcgen05_grouped_b_rank3_index_domain(
     )
 
 
+def _tcgen05_merge_adjacent_segments(
+    df: DeviceFunction, grouped: CuteTcgen05GroupedPlan
+) -> list[ast.AST]:
+    """Fold every device segment that starts where the one before it ends
+    into that one (``CuteTcgen05GroupedPlan.merge_adjacent_rows``).
+
+    One thread walks the table the CTA has just built: the head of a run of
+    adjacent segments takes the run's rows and the others are left empty, as
+    a group without rows is.  The scheduler then tiles the run as one
+    interval, so only the run's last tile is padded, where every group's
+    last tile was.  Segments that are not adjacent in table order (gaps,
+    overlaps, another order) keep their own tiles.
+    """
+    rows = 1 if grouped.orientation is Tcgen05Orientation.NM else 0
+    head = df.new_var("tcgen05_grouped_merge_head")
+    end = df.new_var("tcgen05_grouped_merge_end")
+    group = df.new_var("tcgen05_grouped_merge_group")
+    start = df.new_var("tcgen05_grouped_merge_start")
+    extent = df.new_var("tcgen05_grouped_merge_extent")
+
+    def size(index: str) -> str:
+        return f"{grouped.problem_sizes}[{index}, cutlass.Int32({rows})]"
+
+    merge = statement_from_string(
+        "\n".join(
+            [
+                (
+                    "if (cute.arch.thread_idx()[0] == 0) and "
+                    "(cute.arch.thread_idx()[1] == 0) and "
+                    "(cute.arch.thread_idx()[2] == 0):"
+                ),
+                f"    {head} = cutlass.Int32(0)",
+                (
+                    f"    {end} = cutlass.Int32({grouped.starts}[cutlass.Int32(0)]) + "
+                    f"cutlass.Int32({size('cutlass.Int32(0)')})"
+                ),
+                (
+                    f"    for {group} in cutlass.range("
+                    f"cutlass.Int32(1), cutlass.Int32({int(grouped.count)}), unroll=1):"
+                ),
+                f"        {start} = cutlass.Int32({grouped.starts}[{group}])",
+                f"        {extent} = cutlass.Int32({size(group)})",
+                f"        if {start} == {end}:",
+                (f"            {size(head)} = cutlass.Int32({size(head)}) + {extent}"),
+                f"            {size(group)} = cutlass.Int32(0)",
+                f"            {end} = {end} + {extent}",
+                "        else:",
+                f"            {head} = cutlass.Int32({group})",
+                f"            {end} = {start} + {extent}",
+            ]
+        )
+    )
+    return [merge, statement_from_string("cute.arch.sync_threads()")]
+
+
 def _emit_tcgen05_device_segments_setup(
     prefix: list[ast.AST],
     df: DeviceFunction,
@@ -20439,6 +20588,23 @@ def _emit_tcgen05_device_segments_setup(
         assert isinstance(initializer, ast.If)
         initializer.body.extend(full_row_union_statements(df, grouped))
     prefix.extend([initializer, statement_from_string("cute.arch.sync_threads()")])
+    if grouped.merge_adjacent_rows:
+        prefix.extend(_tcgen05_merge_adjacent_segments(df, grouped))
+    if grouped.zero_uncovered_rows is not None:
+        prefix.extend(
+            grouped.zero_uncovered_rows.statements(
+                starts=grouped.starts,
+                problem_sizes=grouped.problem_sizes,
+                rows_column=1 if grouped.orientation is Tcgen05Orientation.NM else 0,
+                groups=group_count,
+                new_var=df.new_var,
+            )
+        )
+        # Recorded with the statements that make it true: the host fill of
+        # this output is dropped only for a kernel that holds them.
+        cute_codegen_state(df.codegen).kernel_zero_fills.append(
+            grouped.zero_uncovered_rows.fill
+        )
     if grouped.worker_balance is not None:
         prefix.extend(
             grouped.worker_balance.setup_statements(
@@ -24587,11 +24753,14 @@ def plan_tcgen05_pipeline(
         )
     )
     # (A K-split cluster covers one N tile: its scheduler counts two virtual
-    # N tiles per tile, an even count for any N.)
+    # N tiles per tile, an even count for any N.  An N,M worklist's cluster
+    # pairs its 256-column tiles, whose last may be ragged:
+    # ``_grouped_worklist_runs_column_lanes`` judges their count.)
     if (
         tcgen05_cluster_n > 1
         and tcgen05_cluster_split_k == 1
         and cluster_n_tiles % tcgen05_cluster_n != 0
+        and not (tcgen05_nm_orientation and row_profile is None)
     ):
         # The CUTLASS persistent scheduler builds its cluster grid with
         # ceil_div and reports work validity at CLUSTER granularity, so
@@ -26403,7 +26572,13 @@ def plan_tcgen05_pipeline(
             tcgen05_grouped_worklist_persistent
             and tcgen05_is_two_cta
             and tcgen05_cluster_m == 2
-            and (tcgen05_cluster_n == 1 or requested_schedule is Tcgen05Orientation.MN)
+            and (
+                tcgen05_cluster_n == 1
+                or requested_schedule is Tcgen05Orientation.MN
+                # two output column tiles per cluster: the preferred
+                # cluster of a pair fallback (``_fallback_cluster_refusal``)
+                or tcgen05_fallback_cluster
+            )
             and bm == carrier_bm_plan
             and bn in (carrier_bn_plan, 128)
             and bk in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
@@ -26460,7 +26635,8 @@ def plan_tcgen05_pipeline(
                 tcgen05_cluster_m == 1 or grouped_worklist_supported
             ),
             "cluster_n_1": tcgen05_cluster_n == 1
-            or (requested_schedule is Tcgen05Orientation.MN and tcgen05_cluster_n == 2),
+            or (requested_schedule is Tcgen05Orientation.MN and tcgen05_cluster_n == 2)
+            or (grouped_worklist_two_cta and tcgen05_fallback_cluster),
             "cta_group_one_or_supported_worklist": (
                 not tcgen05_is_two_cta or grouped_worklist_supported
             ),
@@ -27712,6 +27888,45 @@ def plan_tcgen05_pipeline(
                 "tcgen05_grouped_a_producer requires a gathered-A grouped worklist",
             )
         )
+    if (
+        tcgen05_grouped_plan is not None
+        and tcgen05_grouped_plan.device_split_sizes
+        and tcgen05_grouped_plan.worker_balance is None
+        and not tcgen05_grouped_plan.bounded_output_shift
+        and row_union_plan is None
+        and rhs_rank3_grouped_proof is not None
+        and fx_node is not None
+        # (after the worklist forms above are planned: the forms that read
+        # the table another way keep it)
+        and _grouped_table_holds_the_stored_rows(
+            tcgen05_grouped_plan, rhs_rank3_grouped_proof
+        )
+        and _grouped_rows_follow_their_interval(cg, fx_node, rhs_rank3_grouped_proof)
+    ):
+        if int(tcgen05_grouped_plan.count) > 1:
+            # Every consumer of the device table (the group search, the
+            # per-group descriptors, the tile's row origin) reads the merged
+            # intervals.  A full-coverage fold has run on the table by then,
+            # and the merge leaves its result (one interval over every row)
+            # as it is.  The schedules excluded here read the table per
+            # group on their own.
+            tcgen05_grouped_plan = replace(
+                tcgen05_grouped_plan, merge_adjacent_rows=True
+            )
+        if tcgen05_grouped_plan.full_coverage is None:
+            # The table's intervals are the rows the kernel stores, over
+            # every column: an output that is a host zero fill needs its
+            # zeros in the other rows alone, and the kernel writes them.
+            assert tcgen05_grouped_plan.m_size is not None
+            tcgen05_grouped_plan = replace(
+                tcgen05_grouped_plan,
+                zero_uncovered_rows=_grouped_uncovered_rows_plan(
+                    cg,
+                    rhs_rank3_grouped_proof,
+                    rows=tcgen05_grouped_plan.m_size,
+                    columns=n_size,
+                ),
+            )
     tcgen05_grouped_d_tensormap_tail_store = (
         tcgen05_grouped_d_mode is Tcgen05GroupedDMode.EDGE_ONLY
     )
@@ -28635,6 +28850,12 @@ def _grouped_static_persistent_wrapper_plan(
         ),
         "group_count": int(grouped_plan.count),
         **({"shared_rhs": True} if plan.tcgen05_shared_rhs else {}),
+        **({"merge_adjacent_rows": True} if grouped_plan.merge_adjacent_rows else {}),
+        **(
+            {"zero_uncovered_rows": True}
+            if grouped_plan.zero_uncovered_rows is not None
+            else {}
+        ),
         **(
             {"static_problem_shapes": (grouped_plan.static_problem_shapes)}
             if grouped_plan.static_problem_shapes is not None
@@ -28655,6 +28876,7 @@ def _grouped_static_persistent_wrapper_plan(
         **source64_profile,
         "cluster_m": plan.tcgen05_cluster_m,
         "cluster_n": plan.tcgen05_cluster_n,
+        **_cluster_axis_wrapper_fact(plan),
         **({RESIDENT_GRID_PLAN_KEY: True} if plan.grouped_a_coop else {}),
         "l2_swizzle_size": l2_swizzle_size,
         **(
@@ -28853,6 +29075,91 @@ def _grouped_static_persistent_wrapper_plan(
             else {}
         ),
     }
+
+
+def _grouped_worklist_runs_column_lanes(
+    plan: Tcgen05PipelinePlan, grouped: CuteTcgen05GroupedPlan
+) -> bool:
+    """Whether a grouped worklist can give the second CTA pair of a 4-CTA
+    cluster (``tcgen05_cluster_n=2``) a tile of its own: the N,M worklist
+    that searches the device table, over an even count of output column
+    tiles.  A cluster then takes two adjacent column tiles of one source-row
+    tile, and its pairs share that tile's packed rows by multicast.  The
+    column tiles are the physical M axis of this orientation, so the launch
+    cluster is ``(4, 1, 1)`` (``_tcgen05_physical_cluster_shape``).  Every
+    group has the same columns: no lane is ever without a tile, and a
+    group's ragged last row tile is the same tail for both.  The schedules
+    with a tile table, a balanced grid, the full-coverage fold or the
+    bounded D shift address one pair per scheduler unit, and the cluster
+    has not been run on per-group weights (each pair programs its own
+    weight descriptor there), off the 256-row carrier, on weights read
+    through a view of their rows, under the hardware CLC over the table,
+    with a gathered or prologued A, a second B, paired subtiles, per-group
+    source starts, offsets without their leading zero, or with a store that
+    is not the product's (placed rows, a program, a pointwise epilogue):
+    the worklists the search is offered the cluster on
+    (``CuteTcgen05Config.grouped_column_lanes_supported``).  Every form
+    that keeps its table as the prologue builds it
+    (``_grouped_table_holds_the_stored_rows``) is among them."""
+    store = plan.rhs_rank3_worklist_store_info
+    return (
+        grouped.orientation is Tcgen05Orientation.NM
+        and plan.row_profile is None
+        and plan.tcgen05_shared_rhs
+        and plan.bm == TCGEN05_TWO_CTA_BLOCK_M
+        and plan.rhs_operand.rhs_row_view is None
+        and grouped.scheduler_mode is Tcgen05GroupedSchedulerMode.DEVICE_GROUP_SEARCH
+        and grouped.device_split_sizes
+        and grouped.static_problem_shapes is None
+        and grouped.real_groups is None
+        and grouped.direct_pointers is None
+        and not grouped.fixed_tensormaps
+        and not grouped.bounded_output_shift
+        and grouped.worker_balance is None
+        and grouped.full_coverage is None
+        and grouped.d_tensormap is not None
+        and not grouped.mailbox_clc
+        and grouped.a_producer_plan is None
+        and grouped.source_starts is None
+        and not grouped.offsets_implicit_zero
+        and not plan.tcgen05_grouped_dual_b
+        and plan.tcgen05_subtile_count == 1
+        and (
+            store is None
+            or (
+                store.row_placement is None
+                and store.program is None
+                and store.grouped_epilogue is None
+            )
+        )
+        and -(-plan.n_size // plan.tcgen05_mma_bm) % plan.tcgen05_cluster_n == 0
+    )
+
+
+def _tcgen05_physical_cluster_shape(plan: Tcgen05PipelinePlan) -> tuple[int, int, int]:
+    """The cluster a kernel launches with: ``(cluster_m, cluster_n, 1)``,
+    whose N lanes multicast the A operand.  An N,M worklist computes
+    ``C.T = B @ A.T``: its output column tiles lie along the physical M axis
+    and the packed rows are physical operand B, so the pairs of its 4-CTA
+    cluster sit side by side along M, ``(cluster_m * cluster_n, 1, 1)``, and
+    multicast B (``_grouped_worklist_runs_column_lanes``)."""
+    if (
+        plan.tcgen05_nm_orientation
+        and plan.row_profile is None
+        and plan.tcgen05_cluster_n > 1
+    ):
+        return (plan.tcgen05_cluster_m * plan.tcgen05_cluster_n, 1, 1)
+    return (plan.tcgen05_cluster_m, plan.tcgen05_cluster_n, 1)
+
+
+def _cluster_axis_wrapper_fact(plan: Tcgen05PipelinePlan) -> dict[str, object]:
+    """``{"cluster_axis": "m"}`` in the wrapper plans of a kernel whose
+    cluster's pairs sit along the physical M axis
+    (``_tcgen05_physical_cluster_shape``): the host builds the scheduler's
+    parameters and the multicast TMA atoms for that cluster."""
+    if _tcgen05_physical_cluster_shape(plan)[1] != plan.tcgen05_cluster_n:
+        return {"cluster_axis": "m"}
+    return {}
 
 
 def _host_tensor_loads_and_stores(
@@ -29155,7 +29462,9 @@ def _fallback_cluster_refusal(
     role-local persistent CtaGroup.TWO pipeline of a plain, ``c_input_warps=0``
     aux GEMM (SIMT/rowvec aux or ``epi_tma``), or SMEM side K-reduction on a
     4-CTA cluster, static or CLC, TMA-loading one or two 256-row A subtiles per
-    stage.  Its fallback body differs from the preferred one in
+    stage, or of the device-table N,M worklist whose cluster runs two column
+    lanes (``_grouped_worklist_runs_column_lanes``).  Its fallback
+    body differs from the preferred one in
     the physical cluster only (``fallback_cluster``):
     the cluster layout behind the pipelines and multicast masks, the CTA rank
     mask, the A/B ring's release count, the CLC mailbox fan-out and its
@@ -29178,12 +29487,19 @@ def _fallback_cluster_refusal(
         )
     ):
         return "the role-local persistent pipeline on the static or CLC scheduler"
+    grouped = matmul_plan.grouped
     if (
-        matmul_plan.grouped is not None
-        or matmul_plan.row_union is not None
-        or plan.row_profile is not None
+        grouped is not None and not _grouped_worklist_runs_column_lanes(plan, grouped)
+    ) or (matmul_plan.row_union is not None or plan.row_profile is not None):
+        return (
+            "a plain GEMM schedule, or the device-table N,M worklist on the "
+            "static scheduler over an even count of output column tiles (no "
+            "other grouped or row-union worklist)"
+        )
+    if grouped is not None and (
+        matmul_plan.persistence_model != Tcgen05PersistenceModel.STATIC_PERSISTENT.value
     ):
-        return "a plain GEMM schedule (no grouped or row-union worklist)"
+        return "the static scheduler under a grouped worklist"
     if (
         plan.tcgen05_cp_async_a
         or matmul_plan.m_subtile_count not in (1, 2)
@@ -29260,6 +29576,7 @@ def _ab_tma_wrapper_plan(
             if plan.tcgen05_cluster_split_k_one_cta
             else plan.tcgen05_cluster_n // plan.tcgen05_cluster_split_k
         ),
+        **_cluster_axis_wrapper_fact(plan),
         "ab_stage_count": plan.tcgen05_ab_stage_count_value,
         "input_dtype": plan.input_dtype_str,
         "acc_dtype": plan.acc_dtype_str,
@@ -30562,11 +30879,7 @@ def _emit_mma_pipeline(
         plan.mma_impl == "tcgen05"
         and plan.tcgen05_cluster_m * plan.tcgen05_cluster_n > 1
     ):
-        df.cute_state.tcgen05.cluster_shape = (
-            plan.tcgen05_cluster_m,
-            plan.tcgen05_cluster_n,
-            1,
-        )
+        df.cute_state.tcgen05.cluster_shape = _tcgen05_physical_cluster_shape(plan)
     elif plan.tcgen05_cluster_split_k_one_cta:
         # The one-CTA K-split cluster: its S CTAs run one output tile's K
         # splits (``tcgen05_cluster_split_k_one_cta``); everything but the
@@ -33294,7 +33607,7 @@ def _emit_mma_pipeline(
         # masks' CTA layout; both bodies keep the (2, 2, 1) schedule.
         tcgen05_physical_cluster = fallback_cluster_select(
             df,
-            (plan.tcgen05_cluster_m, plan.tcgen05_cluster_n, 1),
+            _tcgen05_physical_cluster_shape(plan),
             df.cute_state.tcgen05.fallback_cluster_shape,
         )
         prefix.append(
@@ -36008,6 +36321,7 @@ def _emit_mma_pipeline(
                 fallback_ab_plan = dict(ab_wrapper_plan)
                 fallback_ab_plan["kernel_args"] = fallback_ab_args
                 fallback_ab_plan["cluster_n"] = 1
+                fallback_ab_plan.pop("cluster_axis", None)
                 if side_k_red is not None:
                     twin_map = dict(zip(ab_kernel_args, fallback_ab_args, strict=True))
                     for pk in (

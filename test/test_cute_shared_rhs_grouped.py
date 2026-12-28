@@ -5,6 +5,7 @@ from copy import deepcopy
 import dataclasses
 import inspect
 import itertools
+import operator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -15,12 +16,17 @@ import torch
 from torch._inductor.codecache import PyCodeCache
 
 from test._cute_grouped_gemm_split_sizes import _device_offsets_kernel
+from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 from test._cute_grouped_gemm_split_sizes import _selected_config
 from test.cute_population_contracts import _target
 
 import helion
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
+from helion._compiler.cute.cute_mma import _grouped_table_holds_the_stored_rows
 from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
+from helion._compiler.cute.grouped_uncovered_rows import GroupedUncoveredRowsPlan
+from helion._compiler.cute.grouped_uncovered_rows import uncovered_rows_plan
+from helion._compiler.cute.host_zero_fills import kernel_written_zero_fill
 from helion._testing import import_example
 from helion._testing.cute_codegen import compile_reference
 from helion._testing.cute_codegen import load_generated_module
@@ -33,6 +39,8 @@ from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion._testing.cute_structural_kernels import _offset_mm
 from helion.exc import BackendUnsupported
 import helion.language as hl
+from helion.language import _tracing_ops
+from helion.language import memory_ops
 from helion.runtime.cute import launcher
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 from helion.runtime.cute.launcher import _validate_tcgen05_grouped_dynamic_ab_tensormaps
@@ -49,6 +57,10 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from torch.fx import Node
+
+    from helion._compiler.cute.host_zero_fills import ZeroFill
+    from helion._compiler.device_ir import GraphInfo
     from helion.runtime.kernel import BoundKernel
 
 
@@ -1175,6 +1187,468 @@ def test_emitted_device_metadata_preserves_clipped_signed_ranges(
             assert sizes[0].tolist() == [352, 0, 128, 1]
 
 
+def _kernel_function(tree: ast.Module) -> ast.FunctionDef:
+    return next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("_helion_")
+    )
+
+
+def _merge_statements(function: ast.FunctionDef) -> list[ast.If]:
+    return [
+        node
+        for node in function.body
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(child, ast.Assign)
+            and ast.unparse(child.targets[0]) == "tcgen05_grouped_merge_head"
+            for child in node.body
+        )
+    ]
+
+
+@pytest.mark.parametrize("kernel", ["offsets", "persistent"])
+def test_adjacent_segments_merge_in_the_device_table(kernel: str) -> None:
+    # A group whose rows start where the previous group's end is the same
+    # interval of the packed rows (shared weights, identity store): one
+    # thread folds it into the head of its run after the table is built, so
+    # the scheduler tiles the run once and pads only its end.  Run on the
+    # emitted statements: the rows covered, and how often, stay the same,
+    # the starts stay, and no tile is added.
+    function = _offset_mm if kernel == "offsets" else grouped_gemm_jagged_persistent.fn
+    with _target():
+        bound = _bind(function, _inputs())
+        source = bound.to_code(_selected_config(64))
+    assert _plans(source)[0]["merge_adjacent_rows"] is True
+    body = _kernel_function(ast.parse(source)).body
+    (merge,) = _merge_statements(_kernel_function(ast.parse(source)))
+    position = next(
+        index for index, node in enumerate(body) if ast.dump(node) == ast.dump(merge)
+    )
+    # Behind the barrier of the table's writers, ahead of one of its own.
+    assert ast.unparse(body[position - 1]) == "cute.arch.sync_threads()"
+    assert ast.unparse(body[position + 1]) == "cute.arch.sync_threads()"
+    code = compile(
+        ast.fix_missing_locations(ast.Module(body=[deepcopy(merge)], type_ignores=[])),
+        "<device-merge>",
+        "exec",
+    )
+
+    def as_int32(value: object) -> torch.Tensor:
+        # A load is a value: no view of the table it was read from.
+        return torch.as_tensor(value).to(torch.int32).clone()
+
+    def run(table: list[tuple[int, int]], thread: tuple[int, int, int]) -> list[int]:
+        starts = torch.tensor([start for start, _rows in table], dtype=torch.int32)
+        sizes = torch.tensor(
+            [[352, rows, 128, 1] for _start, rows in table], dtype=torch.int32
+        )
+        namespace = {
+            "cutlass": SimpleNamespace(
+                Int32=as_int32,
+                range=lambda first, last, unroll: range(int(first), int(last)),
+            ),
+            "cute": SimpleNamespace(arch=SimpleNamespace(thread_idx=lambda: thread)),
+            "tcgen05_grouped_starts": starts,
+            "tcgen05_grouped_problem_sizes": sizes,
+        }
+        exec(code, namespace)
+        assert starts.tolist() == [start for start, _rows in table]
+        assert sizes[:, [0, 2, 3]].tolist() == [[352, 128, 1]] * len(table)
+        return sizes[:, 1].tolist()
+
+    def cover(table: list[tuple[int, int]]) -> list[int]:
+        counts = [0] * 640
+        for start, rows in table:
+            for row in range(start, start + rows):
+                counts[row] += 1
+        return counts
+
+    def tiles(table: list[tuple[int, int]], tile: int) -> int:
+        return sum(-(-rows // tile) for _start, rows in table)
+
+    for table, merged in (
+        # A prefix sum with an empty group: one interval.
+        ([(0, 0), (0, 1), (1, 128), (129, 511)], [640, 0, 0, 0]),
+        # A gap, then an adjacent pair.
+        ([(0, 100), (120, 80), (200, 0), (200, 440)], [100, 520, 0, 0]),
+        # An overlap and a group behind its predecessor keep their tiles.
+        ([(5, 166), (171, 0), (9, 278), (287, 300)], [166, 0, 578, 0]),
+        ([(0, 200), (150, 100), (250, 50), (0, 0)], [200, 150, 0, 0]),
+        # Nothing to do.
+        ([(7, 0), (7, 0), (7, 0), (7, 0)], [0, 0, 0, 0]),
+        ([(0, 64), (128, 64), (256, 64), (384, 64)], [64, 64, 64, 64]),
+    ):
+        rows = run(table, (0, 0, 0))
+        assert rows == merged, table
+        after = [
+            (start, count) for (start, _rows), count in zip(table, rows, strict=True)
+        ]
+        assert cover(after) == cover(table)
+        for tile in (64, 128, 256):
+            assert tiles(after, tile) <= tiles(table, tile)
+        # Only one thread of the block merges.
+        for thread in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+            assert run(table, thread) == [count for _start, count in table]
+
+
+def test_per_group_weights_keep_their_segments() -> None:
+    # A row's product depends on its group's weight: adjacent groups are not
+    # one interval.
+    args = (
+        torch.empty((640, 128), dtype=torch.bfloat16),
+        torch.empty((8, 352, 128), dtype=torch.bfloat16),
+        torch.full((8,), 80, dtype=torch.int32),
+    )
+    with _target():
+        bound = _device_split_sizes_kernel._bind_isolated(args)
+        source = bound.to_code(_selected_config(64))
+    assert "tcgen05_grouped_starts" in source
+    assert "merge_adjacent_rows" not in _plans(source)[0]
+    assert not _merge_statements(_kernel_function(ast.parse(source)))
+
+
+def test_only_the_plain_device_worklist_rewrites_its_table() -> None:
+    # The merge of adjacent intervals and the kernel's zeros over the rows
+    # no group covers rewrite and read the device table of the plain
+    # worklist. The worklist forms that read the table another way keep it
+    # as their prologue builds it, and under the hardware CLC a cluster
+    # whose work another one takes is cancelled before it starts: its share
+    # of the uncovered rows would keep what ``torch.empty`` left.
+    def holds(
+        *,
+        grouped: dict[str, object] | None = None,
+        store: dict[str, object] | None = None,
+        proof: dict[str, object] | None = None,
+    ) -> bool:
+        plan = SimpleNamespace(
+            a_producer_plan=None,
+            source_starts=None,
+            offsets_implicit_zero=False,
+            mailbox_clc=False,
+        )
+        vars(plan).update(grouped or {})
+        worklist_store = SimpleNamespace(
+            row_placement=None, program=None, grouped_epilogue=None
+        )
+        vars(worklist_store).update(store or {})
+        grouped_proof = SimpleNamespace(
+            worklist_store=worklist_store,
+            dual_b=None,
+            worklist_lhs=SimpleNamespace(a_producer=None),
+        )
+        vars(grouped_proof).update(proof or {})
+        return _grouped_table_holds_the_stored_rows(
+            cast("Any", plan), cast("Any", grouped_proof)
+        )
+
+    assert holds()
+    assert holds(proof={"worklist_lhs": None})
+    for form in (
+        {"mailbox_clc": True},
+        {"offsets_implicit_zero": True},
+        {"source_starts": "tcgen05_grouped_source_starts"},
+        {"a_producer_plan": object()},
+    ):
+        assert not holds(grouped=form), form
+    for form in (
+        {"row_placement": object()},
+        {"program": object()},
+        {"grouped_epilogue": object()},
+    ):
+        assert not holds(store=form), form
+    for form in (
+        {"dual_b": object()},
+        {"worklist_lhs": SimpleNamespace(a_producer=object())},
+        {"worklist_store": None},
+    ):
+        assert not holds(proof=form), form
+
+
+def _zero_statements(function: ast.FunctionDef) -> list[ast.stmt]:
+    """The statements by which the kernel zeroes the rows no group covers."""
+    prefix = "tcgen05_grouped_zero_"
+    return [
+        node
+        for node in function.body
+        if (
+            isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]).startswith(prefix)
+        )
+        or (isinstance(node, ast.If) and prefix in ast.unparse(node.test))
+    ]
+
+
+def _host_function_source(source: str) -> str:
+    return ast.unparse(
+        next(
+            node
+            for node in ast.parse(source).body
+            if isinstance(node, ast.FunctionDef)
+            and not node.name.startswith("_helion_")
+        )
+    )
+
+
+@pytest.mark.parametrize("kernel", ["offsets", "persistent"])
+def test_the_kernel_zeroes_the_rows_no_group_covers(kernel: str) -> None:
+    # ``out = torch.zeros(...)`` keeps the rows outside every group at zero.
+    # The worklist stores every row a group covers, so the kernel zeroes the
+    # others itself and the host fill (a fill kernel over the whole output
+    # ahead of the product) becomes ``empty``.  Run on the emitted
+    # statements, for every CTA and thread of a launch: each element of an
+    # uncovered row is zeroed once, in whole aligned packets, and no covered
+    # row is touched.
+    function = _offset_mm if kernel == "offsets" else grouped_gemm_jagged_persistent.fn
+    with _target():
+        bound = _bind(function, _inputs())
+        source = bound.to_code(_selected_config(64))
+    assert _plans(source)[0]["zero_uncovered_rows"] is True
+    host = _host_function_source(source)
+    assert "torch.zeros" not in host and "torch.empty(" in host
+    assert "_helion_zero_fill" not in source
+    body = _kernel_function(ast.parse(source)).body
+    statements = _zero_statements(_kernel_function(ast.parse(source)))
+    (merge,) = _merge_statements(_kernel_function(ast.parse(source)))
+    position = next(
+        index for index, node in enumerate(body) if ast.dump(node) == ast.dump(merge)
+    )
+    # Behind the merge's barrier: the walk reads the final table.
+    assert ast.unparse(body[position + 1]) == "cute.arch.sync_threads()"
+    assert [ast.dump(node) for node in body[position + 2 :][: len(statements)]] == [
+        ast.dump(node) for node in statements
+    ]
+    code = compile(
+        ast.fix_missing_locations(
+            ast.Module(body=deepcopy(statements), type_ignores=[])
+        ),
+        "<device-zero-uncovered>",
+        "exec",
+    )
+    rows, columns, width = 640, 352, 8
+
+    class Pointer:
+        def __init__(self, offset: int) -> None:
+            self.offset = offset
+
+        def __add__(self, offset: object) -> Pointer:
+            return Pointer(self.offset + int(cast("int", offset)))
+
+    def run(
+        table: list[tuple[int, int]],
+        grid: tuple[int, int, int],
+        dim: tuple[int, int, int],
+    ) -> torch.Tensor:
+        written = torch.zeros(rows * columns, dtype=torch.int32)
+
+        def assume(value: int, divby: int) -> int:
+            assert value % divby == 0 and divby == width
+            return value
+
+        def copy(atom: object, packet: object, target: tuple[Pointer, int]) -> None:
+            pointer, count = target
+            assert count == width
+            written[pointer.offset : pointer.offset + count] += 1
+
+        namespace = {
+            "tcgen05_grouped_starts": torch.tensor(
+                [start for start, _rows in table], dtype=torch.int32
+            ),
+            "tcgen05_grouped_problem_sizes": torch.tensor(
+                [[columns, count, 128, 1] for _start, count in table],
+                dtype=torch.int32,
+            ),
+            "out": SimpleNamespace(
+                iterator=Pointer(0), layout=SimpleNamespace(stride=(columns, 1))
+            ),
+        }
+        blocks = itertools.product(*(range(extent) for extent in reversed(grid)))
+        for block in blocks:
+            threads = itertools.product(*(range(extent) for extent in reversed(dim)))
+            for thread in threads:
+                arch = SimpleNamespace(
+                    grid_dim=lambda: grid,
+                    block_dim=lambda: dim,
+                    block_idx=lambda block=block: block[::-1],
+                    thread_idx=lambda thread=thread: thread[::-1],
+                )
+                cute = SimpleNamespace(
+                    arch=arch,
+                    assume=assume,
+                    copy=copy,
+                    make_tensor=lambda pointer, layout: (pointer, layout),
+                    make_layout=lambda shape, stride: shape[0],
+                    make_rmem_tensor=lambda shape, element: SimpleNamespace(
+                        fill=lambda value: None
+                    ),
+                    make_copy_atom=lambda *args, **kwargs: None,
+                    nvgpu=SimpleNamespace(CopyUniversalOp=lambda: None),
+                )
+                cutlass = SimpleNamespace(
+                    Int32=int,
+                    Boolean=bool,
+                    BFloat16=float,
+                    range=lambda first, last, step=1, unroll=1: range(
+                        first, last, step
+                    ),
+                )
+                exec(code, {**namespace, "cute": cute, "cutlass": cutlass})
+        return written.view(rows, columns)
+
+    for table in (
+        # Merged tables.  One interval over every row: nothing to zero.
+        [(0, 640), (0, 0), (1, 0), (129, 0)],
+        # Uncovered rows ahead of, between and behind the intervals.
+        [(5, 95), (120, 400), (200, 0), (200, 0)],
+        # Another order, an overlap, an interval that is not the head.
+        [(300, 340), (0, 100), (50, 150), (0, 0)],
+        # No group has a row: every row is zeroed.
+        [(7, 0), (7, 0), (7, 0), (7, 0)],
+    ):
+        covered = torch.zeros(rows, dtype=torch.bool)
+        for start, count in table:
+            covered[start : start + count] = True
+        expected = (~covered).to(torch.int32)[:, None].expand(rows, columns)
+        # CTA pairs of 8-warp blocks, one CTA whose second warp is half a
+        # warp, and more CTAs than rows on blocks narrower than a warp.
+        for grid, dim in (
+            ((2, 1, 3), (32, 8, 1)),
+            ((1, 1, 1), (48, 1, 1)),
+            ((2, 1, 400), (4, 2, 1)),
+        ):
+            assert torch.equal(run(table, grid, dim), expected), (table, grid)
+
+
+def test_an_output_the_kernel_does_not_own_keeps_its_fill() -> None:
+    # No zeros to write (``torch.empty``) and rows that depend on their group
+    # (per-group weights): the kernel leaves the output's other rows alone.
+    with _target():
+        source = _bind(grouped_gemm_jagged.fn, _inputs()).to_code(_selected_config(64))
+    assert "zero_uncovered_rows" not in _plans(source)[0]
+    assert not _zero_statements(_kernel_function(ast.parse(source)))
+
+    args = (
+        torch.empty((640, 128), dtype=torch.bfloat16),
+        torch.empty((8, 352, 128), dtype=torch.bfloat16),
+        torch.full((8,), 80, dtype=torch.int32),
+    )
+    with _target():
+        source = _device_split_sizes_kernel._bind_isolated(args).to_code(
+            _selected_config(64)
+        )
+    assert "zero_uncovered_rows" not in _plans(source)[0]
+    assert not _zero_statements(_kernel_function(ast.parse(source)))
+
+
+def test_a_kernel_written_fill_is_touched_by_the_worklist_store_alone() -> None:
+    # The kernel's zeros replace the host fill only where the worklist store
+    # is the device's one access to the filled storage: a second reader, or
+    # another name for the storage, could see the rows before they are
+    # written.  (The host side, a fill bound once that no host statement
+    # reads ahead of the kernel, is ``prove_host_zero_fills``'s own rule.)
+    bound = _bind(_offset_mm, _inputs())
+    host = bound.host_function
+    assert host is not None
+    config = bound.config_spec.default_config()
+
+    def proof(graphs: list[GraphInfo], store: Node) -> ZeroFill | None:
+        output = cast("Node", store.args[0]).meta["val"]
+        return kernel_written_zero_fill(host, bound.env, config, output, graphs, store)
+
+    def copies() -> tuple[list[GraphInfo], Node]:
+        graphs = [info.copy() for info in host.device_ir.graphs]
+        (store,) = (
+            node
+            for info in graphs
+            for node in info.graph.nodes
+            if node.target is memory_ops.store
+        )
+        return graphs, store
+
+    graphs, store = copies()
+    fill = proof(graphs, store)
+    assert fill is not None
+    assert (fill.target, fill.factory) == ("out", "zeros")
+    assert fill.statement.startswith("out = torch.zeros(")
+    tensor = cast("Node", store.args[0])
+
+    # Another device user of the filled tensor.
+    graphs, store = copies()
+    tensor = cast("Node", store.args[0])
+    with tensor.graph.inserting_after(tensor):
+        tensor.graph.call_function(torch.sum, (tensor,))
+    assert proof(graphs, store) is None
+
+    # Another name for the storage.
+    graphs, store = copies()
+    tensor = cast("Node", store.args[0])
+    with tensor.graph.inserting_after(tensor):
+        alias = tensor.graph.call_function(_tracing_ops._host_tensor, ("alias",))
+    alias.meta["val"] = tensor.meta["val"].view(-1)
+    assert proof(graphs, store) is None
+
+    # The store is not in the graphs being generated.
+    graphs, _store = copies()
+    _other, store = copies()
+    assert proof(graphs, store) is None
+
+    # A tensor the host does not fill: an operand.
+    graphs, store = copies()
+    operand = next(
+        node
+        for info in graphs
+        for node in info.graph.nodes
+        if node.target is _tracing_ops._host_tensor and node is not store.args[0]
+    )
+    assert (
+        kernel_written_zero_fill(
+            host, bound.env, config, operand.meta["val"], graphs, store
+        )
+        is None
+    )
+
+
+def test_the_uncovered_rows_walk_needs_whole_aligned_packets() -> None:
+    env = cast(
+        "Any", SimpleNamespace(device=torch.device("cpu"), known_equal=operator.eq)
+    )
+    fill = cast("Any", object())
+
+    def plan(
+        output: torch.Tensor, rows: int = 640, columns: int = 352
+    ) -> GroupedUncoveredRowsPlan | None:
+        return uncovered_rows_plan(
+            output, "out", fill, rows=rows, columns=columns, env=env
+        )
+
+    found = plan(torch.empty((640, 352), dtype=torch.bfloat16))
+    assert found is not None
+    assert (found.element, found.width) == ("cutlass.BFloat16", 8)
+    wide = plan(torch.empty((640, 352), dtype=torch.float32))
+    assert wide is not None and wide.width == 4
+    # A row that is not a whole number of 16-byte stores.
+    assert plan(torch.empty((640, 356), dtype=torch.bfloat16), columns=356) is None
+    assert plan(torch.empty((640, 354), dtype=torch.float32), columns=354) is None
+    # Another shape than the product's, a view, a dtype without a packet.
+    assert plan(torch.empty((640, 704), dtype=torch.bfloat16)) is None
+    assert plan(torch.empty((640, 704), dtype=torch.bfloat16)[:, ::2]) is None
+    assert plan(torch.empty((641, 352), dtype=torch.bfloat16)[1:]) is None
+    assert plan(torch.empty((640, 352), dtype=torch.int8)) is None
+    # Int32 counts the elements.
+    big = SimpleNamespace(
+        dtype=torch.bfloat16,
+        ndim=2,
+        layout=torch.strided,
+        device=torch.device("cpu"),
+        is_contiguous=lambda: True,
+        storage_offset=lambda: 0,
+        shape=(1 << 16, 1 << 15),
+    )
+    assert plan(cast("Any", big), rows=1 << 16, columns=1 << 15) is None
+    assert plan(cast("Any", big), rows=(1 << 16) - 8, columns=1 << 15) is None
+
+
 @pytest.mark.parametrize("column_major", [False, True])
 def test_shared_rhs_runtime_validation_checks_rank_stride_and_alignment(
     column_major: bool,
@@ -1509,6 +1983,12 @@ def test_shared_rhs_device_offsets_and_graph_replay(
     config.config["tcgen05_ab_stages"] = 6
     source = bound.to_code(config)
     assert "'shared_rhs': True" in source
+    assert "'merge_adjacent_rows': True" in source
+    # ``out = torch.zeros(...)``: the kernel zeroes the rows no group covers
+    # (the replays below leave other rows uncovered each time, over the
+    # products of the replay before).
+    assert "'zero_uncovered_rows': True" in source
+    assert "_helion_zero_fill" not in source
     assert "cute.gemm(" in source
     bound.set_config(config)
 
@@ -1531,6 +2011,12 @@ def test_shared_rhs_device_offsets_and_graph_replay(
         [5, 171, 171, 9, 287],  # Empty, overlapping, and uncovered intervals.
         [-50, 363, 380, 380, 400],  # Negative prefix and an extent larger than M.
         [7, 7, 7, 7, 7],  # No work remains, including the final epilogue.
+        # Adjacent groups merge into one interval: a run whose members end
+        # inside a tile, one that starts behind uncovered rows, and one that
+        # an offset out of order splits in two (rows 100 to 139 stored twice).
+        [0, 100, 100, 201, 313],
+        [13, 50, 120, 120, 300],
+        [0, 70, 140, 100, 313],
     ):
         a.normal_(generator=generator)
         b.normal_(generator=generator)
@@ -1568,7 +2054,21 @@ def test_persistent_example_takes_the_shared_rhs_worklist() -> None:
     config = _selected_config(64)
     source = bound.to_code(config)
     assert "'shared_rhs': True" in source
+    assert "'zero_uncovered_rows': True" in source
+    assert "_helion_zero_fill" not in source
     assert "cute.gemm(" in source
     bound.set_config(config)
-    expected = (a.float() @ b.float()).to(torch.bfloat16)
-    torch.testing.assert_close(bound(*args), expected, rtol=3e-2, atol=3e-2)
+    product = (a.float() @ b.float()).to(torch.bfloat16)
+    torch.testing.assert_close(bound(*args), product, rtol=3e-2, atol=3e-2)
+    # Its output is ``torch.zeros``: rows that a later call leaves uncovered
+    # read zero over the products an earlier replay stored there.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = bound(*args)
+    for routing in ([0, 0, 1, 129, 313], [9, 40, 40, 200, 250], [7, 7, 7, 7, 7]):
+        offsets.copy_(offsets.new_tensor(routing))
+        graph.replay()
+        expected = torch.zeros_like(product)
+        for start, end in itertools.pairwise(routing):
+            expected[start:end] = product[start:end]
+        torch.testing.assert_close(captured, expected, rtol=3e-2, atol=3e-2)

@@ -315,7 +315,8 @@ def test_complete_source_inverse_fallback_and_host_contract(
         if isinstance(node, ast.Call)
     ]
     assert not any(name.startswith("tcgen05_sched_pipeline.") for name in calls)
-    assert calls.count("cute.arch.sync_threads") == 3
+    # (One of them is the barrier of the adjacent-segment merge.)
+    assert calls.count("cute.arch.sync_threads") == 4
     # Allocation publication is CTA-wide even when worklist metadata stays
     # role-local. All TMEM consumers then enter one common named-barrier wait.
     assert calls.count("tcgen05_tmem_allocator.wait_for_alloc") == 1

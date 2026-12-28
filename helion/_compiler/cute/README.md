@@ -756,6 +756,28 @@ A server that keeps one captured graph per batch size therefore holds one
 workspace per graph (about 0.6 GB for fifty graphs at 40 columns), beside
 those of its eager streams.
 
+The launcher's exchange workspaces (the partial slabs and arrival counters of
+the `cute_mma_dag` fixup split and of tcgen05 split-K, and the sync counters
+of merged barrier phases and the cached row statistics of a tcgen05 side
+K-reduction, zeroed once and kept per stream and capture on the kernel:
+`helion.runtime.cute.exchange_workspace`)
+keep spares by the same procedure, one per device and size and 64 MiB in
+all, but make them in one place only: at the start of a `cute_cuda_graph`
+capture, ahead of its count and begin, for the sizes in use. Those are the
+sizes of the eager workspaces that marshalled launches allocated last and
+of the captures that found no spare (so the second of two captures in a row
+begins with one); of these the newest that fit the 64 MiB together get a
+spare, the missing ones are made, and spares of other sizes make room. A
+launch, eager or relaunched, makes none and waits for none. A capture that adopts one replays no fill
+(1.2 us ahead of a 26 us matmul + layernorm kernel on GB300). The launcher
+does not see a raw `torch.cuda.graph` begin: it adopts a spare where a
+`cute_cuda_graph` capture left one and otherwise zeroes its counters inside
+its graph, as before. These workspaces are not leased: one that a raw
+capture took stays on its kernel for the kernel's life. No spare is made
+while PyTorch flags synchronizing calls (`torch.cuda.set_sync_debug_mode`),
+since the fill is waited for, and a device's spares are given back before
+an eager workspace's allocation on it fails for memory.
+
 The search weighs `item` against `balanced` wherever a bind offers both
 (`ConfigSpec.cute_mma_dag_partition`). A step onto the partition from a
 config without the query TMA, or with the value-metadata transport, takes

@@ -54,11 +54,17 @@ from .pipeline_smem import Tcgen05PipelineSmemFacts
 from .pipeline_smem import max_pipeline_ab_stages
 from .split_k_workspace_config import ATOMIC_EPILOGUE_KEY
 from .split_k_workspace_config import CLUSTER_N_KEY
+from .split_k_workspace_config import EVICT_FIRST_CHOICES
+from .split_k_workspace_config import EVICT_FIRST_KEY
+from .split_k_workspace_config import EVICT_FIRST_NONE
 from .split_k_workspace_config import PARTIALS_ACCUMULATOR
 from .split_k_workspace_config import PARTIALS_KEY
 from .split_k_workspace_config import PARTIALS_OUTPUT
 from .split_k_workspace_config import PARTITION_CHOICES
 from .split_k_workspace_config import PARTITIONS_KEY
+from .split_k_workspace_config import PREFETCH_CHOICES
+from .split_k_workspace_config import PREFETCH_KEY
+from .split_k_workspace_config import REDUCER_SPREAD_KEY
 from .split_k_workspace_config import STAGES_KEY
 from .split_k_workspace_config import TILE_N_KEY
 from .split_k_workspace_config import WORKSPACE_CONFIG_KEYS as WORKSPACE_CONFIG_KEYS
@@ -178,6 +184,16 @@ class SplitKWorkspaceSchedule:
     # The producer's CTA pairs per cluster along N (``cute_split_k_cluster_n``:
     # 2 shares each A stage between an N tile pair by multicast).
     cluster_n: int = 1
+    # K tiles past its refill's that the producer's load warp prefetches into
+    # L2 (``cute_split_k_prefetch``; 0: none).
+    prefetch: int = 0
+    # The reducer's CTAs carry the one-wave shared-memory pad
+    # (``cute_split_k_reducer_spread``).
+    reducer_spread: bool = False
+    # The operands whose tiles the producer's TMA loads read under an L2
+    # evict-first cache policy (``cute_split_k_evict_first``: "none", "a",
+    # "b" or "ab").
+    evict_first: str = EVICT_FIRST_NONE
 
 
 def _is_call(node: object, target: object) -> bool:
@@ -1800,6 +1816,17 @@ def workspace_schedule(
     )
     if maximum is None or type(stages) is not int or not 1 <= stages <= maximum:
         return None
+    prefetch = config.get(PREFETCH_KEY, 0)
+    reducer_spread = config.get(REDUCER_SPREAD_KEY, False)
+    evict_first = config.get(EVICT_FIRST_KEY, EVICT_FIRST_NONE)
+    if (
+        type(prefetch) is not int
+        or prefetch not in PREFETCH_CHOICES
+        or type(reducer_spread) is not bool
+        or (reducer_spread and atomic_epilogue)
+        or evict_first not in EVICT_FIRST_CHOICES
+    ):
+        return None
     return SplitKWorkspaceSchedule(
         partitions,
         chunk,
@@ -1811,6 +1838,9 @@ def workspace_schedule(
         k_offset=k_offset,
         partial_dtype=partial_dtype,
         cluster_n=cast("int", cluster_n),
+        prefetch=prefetch,
+        reducer_spread=reducer_spread,
+        evict_first=cast("str", evict_first),
     )
 
 
