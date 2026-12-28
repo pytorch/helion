@@ -298,6 +298,24 @@ def test_dual_b_rope_codegen_and_seeds(
             assert "tcgen05_split_k_last" in src_sk
 
 
+def test_the_rope_reads_an_x_stored_by_columns() -> None:
+    # All heads read one x. By columns, no config compiled: the plan loads the two
+    # products by TMA, and only an x with a batch of its own had a TensorMap.
+    m, h, j, k = 512, 16, 64, 1024
+    x = torch.empty(k, m, dtype=torch.bfloat16)
+    args = [torch.empty(s, dtype=x.dtype) for s in ((h, j, 2, k), (m, j), (m, j))]
+    out = torch.empty(m, h, j, 2, dtype=x.dtype)
+    with gb300_target(), forbid_cuda_work():
+        bound = _qk_proj_rope._bind_isolated((x.T, *args, out))
+        rows = _qk_proj_rope._bind_isolated((x.view(m, k), *args, out))
+        seeds = bound.config_spec.compiler_seed_configs
+        assert seeds == rows.config_spec.compiler_seed_configs
+        for config in (bound.config_spec.default_config(), seeds[0], seeds[-1]):
+            source = bound.to_code(config)
+            assert "'a_k_major': False" in source
+            assert "dot_acc" not in source
+
+
 def test_dual_b_rope_partial_m_2cta_predicates_aux_loads() -> None:
     """When M % 256 != 0 (e.g. M=384, where M % 128 == 0), CTA 1 of the final
     2-CTA pair sits past M, so aux loads must stay predicated (no autovec_copy)."""
@@ -513,9 +531,10 @@ def test_dual_b_rope_2cta_sm100() -> None:
         assert "'rhs_slot_axis': 2" in src
         if bm == 128:
             assert "'use_2cta_instrs': True" in src
-        kern(*args)
         ref = _ref_rope(x, w, cos, sin, d)
-        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+        for stored in (x, x.T.contiguous().T):
+            kern(stored, *args[1:])
+            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.cuda
@@ -557,9 +576,11 @@ def test_dual_b_rope_1cta_edge_split_k_and_misaligned_fallback_sm100() -> None:
         assert "'rhs_slot_axis': 2" in src_1cta
         assert "'rhs_member_idxs':" in src_1cta
         assert "tcgen05_member_sB_m0" in src_1cta
-        kern(*args)
         ref = _ref_rope(x, w, cos, sin, d)
-        torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+        # x by rows and by columns
+        for stored in (x, x.T.contiguous().T):
+            kern(stored, *args[1:])
+            torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
     # Misaligned output view (offset by 1 bf16 = 2B) must decline dual-B TMA
     # and run cleanly on the fallback path instead of failing at launch.

@@ -6053,25 +6053,17 @@ class _MmaOperandAnalysis:
 
         A K-major (row-major) A always can; an M-major A (``x.T``) in a plain
         rank-2 GEMM, or in a batched one, whose (M, K, L) TensorMap view
-        (``lhs_tma_order``) carries A's own strides. ``_emit_mma_pipeline``
+        (``lhs_tma_order``) carries A's own strides. One matrix that all of a batch
+        reads, x.T @ w[h], has the TensorMap of a rank-2 GEMM. ``_emit_mma_pipeline``
         stages A through TMA on this predicate (outside the grouped and
         row-union schedules, which stage A K-major).
         """
         return self.lhs.matrix_major == "row" or (
             self.lhs.matrix_major == "col"
             and (
-                # A rank-3 or rank-4 A, or (for hierarchical-K contractions) a
-                # shared rank-2 M-major A beside a batched rank-3 B.
-                (
-                    self.lhs.logical_fake.ndim in (3, 4)
-                    or (
-                        self.has_hier_k
-                        and not self.lhs.is_leading_passthrough
-                        and self.rhs.is_leading_passthrough
-                        and self.lhs.logical_fake.ndim == 2
-                        and self.rhs.logical_fake.ndim == 3
-                    )
-                )
+                # The rank-2 A of a grouped GEMM has the axis of the groups, too.
+                self.lhs.logical_fake.ndim in (3, 4)
+                or not self.lhs.is_leading_passthrough
                 if self.has_leading_passthrough
                 else self.lhs.logical_fake.ndim == 2 and self.rhs.logical_fake.ndim == 2
             )
@@ -22765,7 +22757,8 @@ def plan_tcgen05_pipeline(
     # whose (M, K, L) TensorMap view (``lhs_tma_order``) carries A's own
     # strides: ``bmm(q.transpose(1, 2), k)`` loads ``q``'s M-contiguous
     # [B, K, M] storage as an MN-major A, as the rank-2 ``x.T @ w`` does.
-    # The grouped and row-union schedules stage A K-major.
+    # The one x that all of a batch reads, ``x.T @ w[h]``, has the rank-2
+    # TensorMap. The grouped and row-union schedules stage A K-major.
     a_own_order_schedule = grouped_mode is None and not row_union_requested
     plain_gemm = (
         a_own_order_schedule
