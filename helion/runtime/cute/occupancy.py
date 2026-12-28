@@ -25,6 +25,7 @@ from typing import cast
 import torch
 
 from ..triton.launcher import get_num_sm
+from .driver_access import check_driver_access
 
 _MAX_ACTIVE_CLUSTERS_CACHE: dict[tuple[int, int], int] = {}
 
@@ -50,6 +51,7 @@ def get_max_active_clusters(
     key = (index, cluster_size)
     clusters = _MAX_ACTIVE_CLUSTERS_CACHE.get(key)
     if clusters is None:
+        check_driver_access("the number of resident clusters")
         import cutlass.utils as cutlass_utils
 
         from .launcher import _ensure_cute_dsl_arch_env

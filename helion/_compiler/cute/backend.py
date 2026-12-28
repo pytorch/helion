@@ -4016,10 +4016,26 @@ class CuteBackend(Backend):
     def supports_parallel_render(self) -> bool:
         # Code generation only reads the device facts the render pool
         # captures (the MMA-support probe's current device, device properties
-        # for shared-memory and SM budgets); the DSL JIT runs at first call in
-        # the parent. A forked worker renders the source the parent would at
+        # for shared-memory and SM budgets). The DSL's compile runs in the worker
+        # too (``compile_in_render_worker``), else at the first call in the
+        # parent. A forked worker renders the source the parent would at
         # the moment of the fork.
         return True
+
+    def compile_in_render_worker(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        code: str,
+        args: Sequence[object],
+    ) -> None:
+        # The DSL compile (tracing, NVVM, ptxas) is most of a candidate's time in a
+        # search, and it is serial in the process that times the candidates. Here
+        # it goes to the disk cache that process looks in first.
+        from ...runtime.cute.compile_ahead import compile_launches
+
+        bound.prime_rendered_code(config, code)
+        compile_launches(bound.compile_config(config, allow_print=False), args)
 
     def setup_compile_cache_dir(self, device_index: int) -> None:
         if "CUTE_DSL_CACHE_DIR" not in os.environ:

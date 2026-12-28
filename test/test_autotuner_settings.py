@@ -4,6 +4,7 @@ import contextlib
 import copy
 import csv
 import functools
+import itertools
 import json
 import logging
 import math
@@ -67,6 +68,7 @@ from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterator
 
 
@@ -199,6 +201,15 @@ class _WorkerRenders:
                     start_time=None if status == "cached" else 0.0,
                 )
             )
+
+    def completion_order(
+        self, stop: Callable[[], bool], last: Collection[int] = ()
+    ) -> Iterator[int]:
+        waiting = list(range(len(self.futures)))
+        while waiting:
+            wanted = [index for index in waiting if index in last]
+            waiting.remove(index := wanted[0] if wanted and stop() else waiting[0])
+            yield index
 
     def take(self, index: int) -> RenderFuture:
         future = self.futures[index]
@@ -976,6 +987,132 @@ class TestAutotuneBudget(TestCase):
 
         provider._render_ahead = render_ahead  # type: ignore[method-assign]
         return provider, events, pools
+
+    @pytest.mark.cpu_only
+    def test_a_failure_that_comes_last_in_the_batch_and_first_in_time(self) -> None:
+        """The configs start in the order in which their workers finish.  A failure
+        of the batch's last config is no failure of the batch when others follow it,
+        and the rows that a search must have are counted from the front."""
+        provider, _events, _pools = self._rendering_provider(
+            {1: "a", 2: "b", 3: "c"},
+            statuses={},
+            clock=[0.0],
+            elapsed=dict.fromkeys((1, 2, 3), 1.0),
+            render_seconds={},
+        )
+        compile_config = provider.kernel.compile_config
+
+        def compile_all_but_the_last(
+            config: helion.Config, allow_print: bool
+        ) -> object:
+            if config.block_sizes[0] == 3:
+                raise exc.InvalidConfig("refused")
+            return compile_config(config, allow_print)
+
+        provider.kernel.compile_config = compile_all_but_the_last
+        leading = []
+
+        def time_candidate(*args: object, **kwargs: object) -> float:
+            leading.append(provider.batch_leading_configs_started)
+            return 1.0
+
+        provider._benchmark_function.side_effect = time_candidate
+        with patch.object(
+            _WorkerRenders,
+            "completion_order",
+            lambda self, stop, last: iter(reversed(range(len(self.futures)))),
+        ):
+            results = provider.benchmark(
+                [helion.Config(block_sizes=[size]) for size in (1, 2, 3)]
+            )
+        self.assertEqual([r.status for r in results], ["ok", "ok", "error"])
+        self.assertIsNone(provider._no_viable_config_error)
+        self.assertEqual(leading, [0, 3])
+
+    @pytest.mark.cpu_only
+    def test_a_spent_budget_leaves_one_attempt_at_the_untuned_config(self) -> None:
+        sizes = [*range(1, 21), 17]
+        for last_answer in (2, 3):
+            with self.subTest(last_answer=last_answer):
+                provider, events, _pools = self._rendering_provider(
+                    {size: str(size) for size in sizes},
+                    statuses={},
+                    clock=[0.0],
+                    elapsed=dict.fromkeys(sizes, 1.0),
+                    render_seconds={},
+                )
+                provider._benchmark_function.side_effect = None
+                provider._benchmark_function.return_value = 1.0
+                answers = itertools.count()
+                # The budget ends as a config is picked, or between that and its
+                # compile (the hook is asked at both); the 17th is the untuned
+                # kernel's, and is there twice.
+                provider.set_budget_exceeded_fn(
+                    lambda answers=answers, end=last_answer: next(answers) > end
+                )
+                provider.last_attempts = [helion.Config(block_sizes=[17])]
+                results = provider.benchmark(
+                    [helion.Config(block_sizes=[size]) for size in sizes]
+                )
+                timed = [r.config.block_sizes[0] for r in results if r.status == "ok"]
+                self.assertEqual(timed[-1], 17)
+                self.assertEqual(timed.count(17), 1)
+                self.assertLessEqual(len(timed), 3)
+                loaded = [size for kind, size in events if kind == "load"]
+                self.assertEqual(sorted(loaded), timed)
+                self.assertEqual(results[-1].status, "skipped")
+
+    @pytest.mark.cpu_only
+    def test_a_last_attempt_is_at_the_very_config(self) -> None:
+        """Python takes 0.0 and -0.0 for equal; they can be two kernels."""
+        provider, _events, _pools = self._rendering_provider(
+            {17: "a"},
+            statuses={},
+            clock=[0.0],
+            elapsed={17: 1.0},
+            render_seconds={},
+        )
+        provider._benchmark_function.side_effect = None
+        provider._benchmark_function.return_value = 1.0
+        batch = [
+            helion.Config(block_sizes=[17], selected=selected)
+            for selected in (0.0, -0.0)
+        ]
+        provider.last_attempts = batch[1:]
+        provider.set_budget_exceeded_fn(lambda: True)
+        # (With nothing measured, a spent budget allows a few attempts by itself.)
+        provider._autotune_metrics.num_successful_candidate_measurements = 1
+        results = provider.benchmark(batch)
+        self.assertEqual([r.status for r in results], ["skipped", "ok"])
+
+    @pytest.mark.cpu_only
+    def test_a_render_here_moves_the_deadline_that_picks_the_next_config(self) -> None:
+        """A worker past the old deadline and not past the new one must not be
+        picked: the consumer would wait for it by the new one."""
+        provider, _events, _pools = self._rendering_provider(
+            {1: "a", 2: "b"},
+            statuses={1: "error"},
+            clock=(clock := [0.0]),
+            elapsed={2: 1.0},
+            render_seconds={1: 10.0},
+        )
+        provider._benchmark_function.side_effect = None
+        provider._benchmark_function.return_value = 1.0
+        longest = []
+
+        def completion_order(
+            pool: _WorkerRenders, stop: Callable[[], bool], last: Collection[int]
+        ) -> Iterator[int]:
+            for index in range(len(pool.futures)):
+                longest.append(pool.longest_render)
+                yield index
+
+        with (
+            patch("time.perf_counter", lambda: clock[0]),
+            patch.object(_WorkerRenders, "completion_order", completion_order),
+        ):
+            provider.benchmark([helion.Config(block_sizes=[size]) for size in (1, 2)])
+        self.assertEqual(longest, [0.0, 10.5])
 
     @pytest.mark.cpu_only
     def test_renders_set_the_render_workers_deadline(self) -> None:
@@ -3416,6 +3553,26 @@ class TestBudgetedInitialPopulation(TestCase):
                 # Checked before every compile once the budget is out, logged once.
                 self.assertEqual(len(exceeded), 1)
                 self.assertIn("returning best-so-far", exceeded[0])
+
+    def test_the_configs_of_an_untuned_kernel_are_the_last_attempts(self) -> None:
+        bound, args = self._make_bound(autotune_budget_seconds=100)
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        search._autotune_budget_start = time.perf_counter()
+        default = search.config_gen.unflatten(search.config_gen.default_flat())
+        size = default.config["block_sizes"][0]
+        promoted = helion.Config(**{**default.config, "block_sizes": [size // 2]})
+        with (
+            patch.object(search.config_spec, "default_config", return_value=promoted),
+            search._initial_population_budget([Mock()] * 12),
+        ):
+            self.assertEqual(
+                [config.config["block_sizes"] for config in provider.last_attempts],
+                [[size], [size // 2]],
+            )
+        self.assertEqual(provider.last_attempts, ())
+        provider.cleanup()
 
     def test_initial_population_is_sized_to_the_measured_per_config_cost(
         self,

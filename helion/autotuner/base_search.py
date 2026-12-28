@@ -4015,6 +4015,15 @@ class PopulationBasedSearch(BaseSearch):
             total, self.config_gen.extension.structural_qualification_prefix_count()
         )
 
+    def _untuned_configs(self) -> list[Config]:
+        """The search's default config and the one the kernel runs with untuned (a
+        promoted seed's, say), as the search's members hold them."""
+        pairs = (
+            self.config_gen.default_flat_config_pair(),
+            self.config_gen.transfer_seed(self.config_spec.default_config()),
+        )
+        return [pair[1] for pair in pairs if pair is not None]
+
     @contextlib.contextmanager
     def _initial_population_budget(
         self, members: Sequence[PopulationMember]
@@ -4022,9 +4031,10 @@ class PopulationBasedSearch(BaseSearch):
         """Cut the initial population to what its share of the budget affords.
 
         Only under ``autotune_budget_seconds``, and only without a precompile
-        pool: there configs compile and run one at a time, so the cost per
-        config is known after the first few and a cut wastes nothing compiled
-        ahead (with a pool the whole batch is precompiled first and keeps the
+        pool: there the configs are loaded and timed one at a time, so the cost per
+        config is known after the first few and a cut wastes no more than what
+        render workers have compiled ahead (with a pool the whole batch is
+        precompiled first and keeps the
         global budget check with its first-measurement exemption). The
         provider asks the installed budget hook before each config; this hook
         adds the population's own limit to the global one. Once two configs
@@ -4038,6 +4048,12 @@ class PopulationBasedSearch(BaseSearch):
         configs never attempted come back ``skipped`` and the caller drops
         them. A population that fits its share is untouched, so cheap kernels
         keep their full population and search trajectory.
+
+        Where the configs are timed in the order in which their workers finish,
+        those that compile sooner can overtake the ones an untuned kernel would run
+        (``_untuned_configs``), and a search that skips them can end on a slower one.
+        So the provider makes one attempt at each of those that still wait when the
+        share or the whole budget is spent, and at no other (``last_attempts``).
         """
         budget = self.settings.autotune_budget_seconds
         start = self._autotune_budget_start
@@ -4071,7 +4087,8 @@ class PopulationBasedSearch(BaseSearch):
             # measured the provider would attempt a few more anyway, and
             # the message below is only logged when it stops the batch.
             if (
-                attempted < max(2, floor)
+                attempted < 2
+                or provider.batch_leading_configs_started < floor
                 or metrics.num_successful_candidate_measurements == 0
             ):
                 return False
@@ -4091,10 +4108,12 @@ class PopulationBasedSearch(BaseSearch):
 
         previous = provider.budget_exceeded_fn
         provider.set_budget_exceeded_fn(exceeded)
+        provider.last_attempts = self._untuned_configs()
         try:
             yield
         finally:
             provider.set_budget_exceeded_fn(previous)
+            provider.last_attempts = ()
 
     def _benchmark_initial_batch(
         self,
