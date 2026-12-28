@@ -4584,7 +4584,21 @@ these labelled lines.
      sums the `None` axis in the forward and all of `t` in the backward,
      so with ones for `x` and five zero thresholds the gradient of `x` is
      1 where autograd gives 5 (in eager reference mode on CPU, on `main`
-     at 44d8a87be and with #4494).
+     at 44d8a87be and with #4494). A whole load with an axis after a
+     sliced one is refused where the backward reads the input's values,
+     and goes through where it reads none of them:
+
+     ```python
+     for tile in hl.tile(x.size(0)):
+         out[tile] = (x[tile].unsqueeze(0) + t[:, None]).sum(0)
+     ```
+
+     With an integer `t` of 64 elements the forward sums 64 copies of
+     `x` and the backward's replay one, so the gradient of `x` is
+     `grad_out` where autograd gives 64 times that; the bool
+     `t[:, None] < x[tile].unsqueeze(0)` in place of `t[:, None]` gives
+     the same (in eager reference mode on CPU, on upstream main at
+     00bdb9ca8 and at the commit that adds this paragraph).
   2. `IndexError: tuple index out of range` out of `backward()`.
      `GraphAnalyzer._subscript_tile_dim` returns the position of the
      scanned tile, and `_emit_scan_form_reshape` reads the host's shape
@@ -4692,7 +4706,12 @@ these labelled lines.
   backward's one tile loop cannot give: a fix keeps the whole read whole in
   the backward and adds a pass over the input before the loop, or an
   accumulation across tiles. For an input that a 1-D tile loop reads whole
-  only, a gradient that would need that sum is refused instead.
+  only, a gradient that would need that sum is refused instead. Mixed reads
+  are not refused either: the backward of `x[tile] + x[:].sum()` reads no
+  value of `x` and still needs the sum of `grad_out` over every tile,
+  while `x[tile] + (x[:] > 0).sum()` is right on `main`, so a refusal has
+  to tell the whole reads that carry a gradient from the others, the
+  analysis that the fix needs as well.
 - Pinned by: none.
 
 ## cute-free-range-matched-to-a-tile-by-size

@@ -122,6 +122,9 @@ class GraphAnalyzer:
         self.kernel_input_names = kernel_input_names or []
         self.init_specs: list[InitSpec] = []
         self.scan_combines: list[torch.fx.GraphModule] = []
+        # Loads of the forward graph that read an input placeholder; a load
+        # after a store to the same tensor reads the stored value instead.
+        self.input_loads: set[Node] = set()
 
     def _get_tensor_name(self, host_tensor_node: Node) -> str:
         target = host_tensor_node.target
@@ -225,8 +228,10 @@ class GraphAnalyzer:
                     stored_value_node = tensor_current_value[tensor_name]
                     node_map[node] = node_map[stored_value_node]
                 elif tensor_name in tensor_to_placeholder:
+                    self.input_loads.add(node)
                     node_map[node] = tensor_to_placeholder[tensor_name]
                 else:
+                    self.input_loads.add(node)
                     ph_name = f"tile_{tensor_name}"
                     ph = compute_graph.placeholder(ph_name)
                     tensor_to_placeholder[tensor_name] = ph
@@ -3288,6 +3293,7 @@ class FXToHelionConverter:
         forward_full_slice_dims: tuple[int, ...] = (),
         forward_untiled_inputs: frozenset[str] = frozenset(),
         forward_whole_inputs: Mapping[str, int] | None = None,
+        forward_misread_inputs: frozenset[str] = frozenset(),
         has_root_matmul: bool = False,
         bw_module: torch.fx.GraphModule | None = None,
         init_specs: list | None = None,
@@ -3305,6 +3311,18 @@ class FXToHelionConverter:
         self.primal_to_name = {
             i + 1: m.tensor_name for i, m in enumerate(input_mappings)
         }
+        # The backward reads such an input without the axis its load inserts
+        # (_extract_forward_whole_inputs); a backward that reads none of its
+        # values does not replay the misread value.
+        for node in backward_graph.find_nodes(op="placeholder"):
+            if not (node.users and node.name.startswith("primals_")):
+                continue
+            name = self.primal_to_name.get(int(node.name.split("_")[1]))
+            if name in forward_misread_inputs:
+                raise exc.AutodiffNotSupported(
+                    f"{name!r}, which the forward loads whole, has an axis "
+                    "inserted after a sliced one"
+                )
 
         self.tensor_shapes: dict[str, tuple[int, ...]] = {
             m.tensor_name: tuple(input_tensors[i].shape)
@@ -5784,7 +5802,12 @@ def _node_ndim(node: object) -> int | None:
 # ``None`` axes of its subscript. A value computed from whole loads alone maps
 # to the kinds of its axes in the forward and in that replay, ``True`` for an
 # extent other than 1; the wider axes of the two correspond one to one, in
-# order.
+# order. ``t[:, None]`` of a ``t`` as long as ``x`` maps to
+# ``((True, False), (True,))``: padded on the left, the replay reads
+# ``(False, True)``, so beside ``x[tile].unsqueeze(0)`` it pairs each element
+# of ``t`` with one of ``x`` where the forward compares every pair.
+# ``w[None, :, None].squeeze(-1)`` maps to ``((False, True), (True,))``, which
+# pads to the forward's kinds.
 _WholeAxes = tuple[tuple[bool, ...], tuple[bool, ...]]
 
 _AXIS_REDUCTIONS = (
@@ -5818,6 +5841,7 @@ def _axis_indices(dims: object, ndim: int) -> set[int] | None:
     valid = [d for d in named if isinstance(d, int) and -bound <= d < bound]
     if len(valid) < len(named):
         return None
+    # A rank-0 value accepts dim 0 or -1 and has no axis to name.
     return {d % bound for d in valid} if ndim else set()
 
 
@@ -6003,20 +6027,31 @@ def _load_meeting(
     return combined, misread
 
 
-def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, int]:
+def _extract_forward_whole_inputs(
+    forward_graph: torch.fx.Graph, input_loads: set[Node]
+) -> tuple[dict[str, int], frozenset[str]]:
     """Input tensors whose every load subscript is only ``:`` and ``None``.
 
-    Maps each such input name to the highest rank of a value where one of its
-    loads, or a value computed from whole loads alone, first meets another
-    tensor, at most the subscript's length (``_load_meeting``):
-    ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every iteration reads all of
-    such a tensor. Unlike ``_extract_forward_untiled_inputs``, a
-    scalar index such as an ``hl.grid`` index keeps a tensor out. A ``None``
-    after a sliced axis is rejected where the backward, which reads the
-    tensor without it, would read the value otherwise, as for ``t[:, None]``
-    compared with ``x[tile]``.
+    Only ``input_loads`` count, the loads that read an input placeholder
+    (``GraphAnalyzer.input_loads``): the replay reads a load after a store
+    as the stored value. Maps each such input name to the highest rank of a
+    value where one of its loads, or a value computed from whole loads
+    alone, first meets another tensor, at most the subscript's length
+    (``_load_meeting``): ``t[None, :]`` has rank 2, ``w[:]`` rank 1. Every
+    iteration reads all of such a tensor. Unlike
+    ``_extract_forward_untiled_inputs``, a scalar index such as an
+    ``hl.grid`` index keeps a tensor out.
+
+    Also returns the inputs with a ``None`` after a sliced axis where the
+    backward, which reads the tensor without it, would read the value
+    otherwise, as for ``t[:, None]`` compared with ``x[tile]``.
+    ``FXToHelionConverter`` refuses them if the backward reads their values.
     """
-    loads = list(_forward_input_loads(forward_graph))
+    loads = [
+        (name, sub_list, load)
+        for name, sub_list, load in _forward_input_loads(forward_graph)
+        if load in input_loads
+    ]
     whole_loads: dict[Node, _WholeAxes] = {}
     for _, sub_list, load in loads:
         host = load.args[0]
@@ -6030,6 +6065,7 @@ def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, in
     axes, mismatched = _whole_value_axes(forward_graph, whole_loads)
     whole: dict[str, bool] = {}
     max_load_ndim: dict[str, int] = {}
+    misread_inputs: set[str] = set()
     for name, sub_list, load in loads:
         whole[name] = whole.get(name, True) and load in whole_loads
         if load not in whole_loads:
@@ -6039,14 +6075,14 @@ def _extract_forward_whole_inputs(forward_graph: torch.fx.Graph) -> dict[str, in
         )
         sliced = [i for i, idx in enumerate(sub_list) if idx is not None]
         if misread and sliced and None in sub_list[sliced[0] :]:
-            raise exc.AutodiffNotSupported(
-                f"{name!r}, which the forward loads whole, has an axis inserted "
-                "after a sliced one"
-            )
+            misread_inputs.add(name)
+        # A load that meets no other tensor gives rank 0: none of its axes
+        # lies outside the loop.
         max_load_ndim[name] = max(
             max_load_ndim.get(name, 0), min(len(sub_list), combined)
         )
-    return {name: max_load_ndim[name] for name, full in whole.items() if full}
+    ranks = {name: max_load_ndim[name] for name, full in whole.items() if full}
+    return ranks, frozenset(misread_inputs)
 
 
 def _validate_supported_reductions(forward_graph: torch.fx.Graph) -> None:
@@ -7161,7 +7197,6 @@ def backward(
         forward_reduce_dims = _extract_forward_reduce_dims(fwd_graph)
         forward_full_slice_dims = _extract_forward_full_slice_dims(fwd_graph)
         forward_untiled_inputs = _extract_forward_untiled_inputs(fwd_graph)
-        forward_whole_inputs = _extract_forward_whole_inputs(fwd_graph)
         has_root_matmul = _forward_has_root_matmul(fwd_graph)
 
         kernel_tensor_input_names = [
@@ -7232,6 +7267,9 @@ def backward(
         )
         compute_graph, input_mappings, compute_output_shapes, host_output_shapes = (
             analyzer.extract_computation_graph()
+        )
+        forward_whole_inputs, forward_misread_inputs = _extract_forward_whole_inputs(
+            fwd_graph, analyzer.input_loads
         )
 
         target_ndims = tuple(len(s) for s in compute_output_shapes)
@@ -7409,6 +7447,7 @@ def backward(
             forward_full_slice_dims=forward_full_slice_dims,
             forward_untiled_inputs=forward_untiled_inputs,
             forward_whole_inputs=forward_whole_inputs,
+            forward_misread_inputs=forward_misread_inputs,
             has_root_matmul=has_root_matmul,
             bw_module=bw_module,
             init_specs=analyzer.init_specs,

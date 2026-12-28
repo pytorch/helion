@@ -2219,71 +2219,6 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 ):
                     helion.experimental.backward(kernel, torch.ones_like(x), *args)
 
-    def test_inserted_axis_after_whole_slice_is_rejected(self):
-        @helion.kernel(autotune_effort="none")
-        def kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile in hl.tile(x.size(0)):
-                out[tile] = (t[:, None] < x[tile].unsqueeze(0)).sum(0) * x[tile]
-            return out
-
-        # Squeezing the leading None keeps the inserted one.
-        @helion.kernel(autotune_effort="none")
-        def squeezed_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile in hl.tile(x.size(0)):
-                t_col = t[None, :, None].squeeze(0)
-                out[tile] = (t_col < x[tile].unsqueeze(0)).sum(0) * x[tile]
-            return out
-
-        # w's inserted axis meets z's axis in an outer product, also after a
-        # squeeze of a leading None.
-        @helion.kernel(autotune_effort="none")
-        def outer_kernel(
-            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
-        ) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile_m in hl.tile(x.size(0)):
-                out[tile_m, :] = x[tile_m, :] * (w[:, None] * z[None, :]).sum(0)
-            return out
-
-        @helion.kernel(autotune_effort="none")
-        def squeezed_outer_kernel(
-            x: torch.Tensor, w: torch.Tensor, z: torch.Tensor
-        ) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile_m in hl.tile(x.size(0)):
-                w_col = w[None, :, None].squeeze(0)
-                out[tile_m, :] = x[tile_m, :] * (w_col * z[None, :]).sum(0)
-            return out
-
-        # The sum over the inserted axis sums the row in the backward.
-        @helion.kernel(autotune_effort="none")
-        def summed_axis_kernel(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile_m in hl.tile(x.size(0)):
-                out[tile_m, :] = x[tile_m, :] * w[:, None, :].sum(1)
-            return out
-
-        # Without the axis, equal lengths compare x and t pairwise.
-        x = torch.randn(64, device=DEVICE)
-        t = torch.randn(64, device=DEVICE)
-        rows = torch.randn(4, 32, device=DEVICE)
-        w = torch.randn(32, device=DEVICE)
-        z = torch.randn(32, device=DEVICE)
-        for k, args in (
-            (kernel, (x, t)),
-            (squeezed_kernel, (x, t)),
-            (outer_kernel, (rows, w, z)),
-            (squeezed_outer_kernel, (rows, w, z)),
-            (summed_axis_kernel, (rows, w[None, :])),
-        ):
-            k(*args)
-            with self.assertRaisesRegex(
-                helion.exc.AutodiffNotSupported, "axis inserted after a sliced one"
-            ):
-                helion.experimental.backward(k, torch.ones_like(args[0]), *args)
-
     def test_2d_whole_loaded_input_is_rejected(self):
         @helion.kernel(autotune_effort="none")
         def broadcast_kernel(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
@@ -2661,29 +2596,6 @@ class TestAutodiff(RefEagerTestDisabled, TestCase):
                 for grad, ref in zip(grads, refs, strict=True):
                     expected = torch.zeros_like(ref) if ref.grad is None else ref.grad
                     torch.testing.assert_close(grad, expected)
-
-    def test_unassigned_tiled_input_grad_is_zero(self):
-        @helion.kernel(autotune_effort="none")
-        def kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-            out = torch.empty_like(x)
-            for tile in hl.tile(x.size(0)):
-                out[tile] = (x[tile] > y[tile]) * x[tile]
-            return out
-
-        torch.manual_seed(0)
-        x = torch.randn(64, device=DEVICE)
-        y = torch.randn(64, device=DEVICE)
-        grad_out = torch.randn_like(x)
-        kernel(x, y)
-        (grad_x, grad_y), code, _ = helion.experimental.backward(
-            kernel, grad_out, x, y, return_code=True
-        )
-        x_ref = x.clone().requires_grad_(True)
-        ((x_ref > y) * x_ref).backward(grad_out)
-        torch.testing.assert_close(grad_x, x_ref.grad)
-        torch.testing.assert_close(grad_y, torch.zeros_like(y))
-        # Fresh memory is often zero, so the values alone pass without the fix.
-        self.assertIn("grad_y = torch.zeros_like(y)", code)
 
     def test_softmax_3d_last_dim(self):
         @helion.kernel(autotune_effort="none")

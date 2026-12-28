@@ -1,0 +1,145 @@
+"""CPU checks of the backward of inputs that a tile loop reads whole."""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+import torch
+
+import helion
+from helion._testing import cpu_render_target
+from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessBackends
+import helion.language as hl
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import Kernel
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["triton", "cute"])]
+
+
+def _backward(
+    kernel: Kernel[object], grad_out: torch.Tensor, *args: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """``helion.experimental.backward`` without a GPU.
+
+    The forward binds against a modelled device, which gives the backward its
+    graph, and the generated backward runs in eager reference mode.
+    """
+    with cpu_render_target():
+        kernel.bind(args)
+        with patch.dict(os.environ, {"HELION_INTERPRET": "1"}):
+            grads = helion.experimental.backward(kernel, grad_out, *args)
+    return grads if isinstance(grads, tuple) else (grads,)
+
+
+@helion.kernel(autotune_effort="none")
+def _count_added(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + (t[:, None] < x[tile].unsqueeze(0)).sum(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _reload_doubled(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile, None] = x[tile].unsqueeze(1)
+        out[tile, None] = out[:, None] * 2
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _count_scaled(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = (t[:, None] < x[tile].unsqueeze(0)).sum(0) * x[tile]
+    return out
+
+
+# Squeezing the leading None keeps the inserted one.
+@helion.kernel(autotune_effort="none")
+def _squeezed_count_scaled(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        t_col = t[None, :, None].squeeze(0)
+        out[tile] = (t_col < x[tile].unsqueeze(0)).sum(0) * x[tile]
+    return out
+
+
+# w's inserted axis meets z's axis in an outer product, also after a squeeze
+# of a leading None.
+@helion.kernel(autotune_effort="none")
+def _outer(x: torch.Tensor, w: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = x[tile_m, :] * (w[:, None] * z[None, :]).sum(0)
+    return out
+
+
+@helion.kernel(autotune_effort="none")
+def _squeezed_outer(x: torch.Tensor, w: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        w_col = w[None, :, None].squeeze(0)
+        out[tile_m, :] = x[tile_m, :] * (w_col * z[None, :]).sum(0)
+    return out
+
+
+# The sum over the inserted axis sums the row in the backward.
+@helion.kernel(autotune_effort="none")
+def _summed_axis(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_m in hl.tile(x.size(0)):
+        out[tile_m, :] = x[tile_m, :] * w[:, None, :].sum(1)
+    return out
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_inserted_axis_after_whole_slice_is_rejected() -> None:
+    # Without the axis, equal lengths compare x and t pairwise, and the
+    # backward reads t to recompute the count.
+    x = torch.randn(64)
+    t = torch.randn(64)
+    rows = torch.randn(4, 32)
+    w = torch.randn(32)
+    z = torch.randn(32)
+    for kernel, args in (
+        (_count_scaled, (x, t)),
+        (_squeezed_count_scaled, (x, t)),
+        (_outer, (rows, w, z)),
+        (_squeezed_outer, (rows, w, z)),
+        (_summed_axis, (rows, w[None, :])),
+    ):
+        with pytest.raises(
+            helion.exc.AutodiffNotSupported, match="axis inserted after a sliced one"
+        ):
+            _backward(kernel, torch.ones_like(args[0]), *args)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_inserted_axis_without_a_read_in_the_backward() -> None:
+    # The count carries no gradient, so the backward reads no value of t and
+    # does not replay the comparison it would misread.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    t = torch.randn(64)
+    grad_out = torch.randn(64)
+    grad_x, grad_t = _backward(_count_added, grad_out, x, t)
+    torch.testing.assert_close(grad_x, grad_out)
+    torch.testing.assert_close(grad_t, torch.zeros_like(t))
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_reload_of_a_stored_value_is_not_a_whole_input() -> None:
+    # The reload reads the stored x[tile].unsqueeze(1), which has the axis
+    # that out[:, None] inserts.
+    torch.manual_seed(0)
+    x = torch.randn(64)
+    grad_out = torch.randn(64)
+    (grad_x,) = _backward(_reload_doubled, grad_out, x)
+    torch.testing.assert_close(grad_x, 2 * grad_out)
