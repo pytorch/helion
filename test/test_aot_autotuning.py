@@ -1837,6 +1837,84 @@ def test_standalone_constexpr_observes_the_bound_literal(
 
 @skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
+def test_kernel_names_do_not_capture_device_or_dispatcher_globals(
+    tmp_path: Path,
+) -> None:
+    def tl_math(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = torch.sin(x[tile])
+        return out
+
+    def getattr(x):  # noqa: A001 - shadow a builtin read by a user snippet
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            value = x[tile]
+            out[tile] = hl.inline_triton(
+                "{0}.to(getattr({0}, 'dtype'))", [value], value
+            )
+        return out
+
+    def tuple(x):  # noqa: A001 - shadow the dispatcher's builtin
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + 1
+        return out
+
+    def tensor_descriptor(x):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] - 1
+        return out
+
+    x = torch.linspace(-1, 1, 64)
+    for fn, expected in (
+        (tl_math, x.sin()),
+        (getattr, x),
+        (tuple, x + 1),
+        (tensor_descriptor, x - 1),
+    ):
+        name = fn.__name__
+        with cpu_render_target():
+            bound = cpu_bind(helion.kernel(fn, static_shapes=True), (x,))
+            config = bound.config_spec.default_config()
+            ordinary = bound.to_code(config)
+            if fn is tl_math:
+                assert "tl_math.sin(" in ordinary
+                other = bound.to_code(Config(block_sizes=[32]))
+                dynamic = generate_standalone_file(
+                    name, [ordinary, other], "def key_tl_math(x): return 1\n", tmp_path
+                )
+                dispatch = load_generated_module(dynamic).tl_math
+                torch.testing.assert_close(
+                    dispatch(x=x, _launcher=interpret_triton_kernel), expected
+                )
+            standalone = bound.to_code(
+                config, options=helion.OutputCodeOptions(allow_helion_deps=False)
+            )
+        aot = generate_standalone_file(
+            name, [ordinary], "", tmp_path, dispatch_keys=[_standalone_call_key((x,))]
+        )
+        for kind, source in (
+            ("ordinary", ordinary),
+            ("standalone", standalone),
+            ("aot", aot.read_text()),
+        ):
+            path = tmp_path / f"{name}_{kind}.py"
+            path.write_text(source)
+            module = load_generated_module(path)
+            entry = vars(module)[name]
+            assert entry.__name__ == name
+            if kind != "aot":
+                device = vars(module)[f"_helion_{name}"]
+                assert device is entry.__globals__[f"_helion_{name}"]
+                assert "x" in inspect.signature(entry).parameters
+            actual = entry(x=x, _launcher=interpret_triton_kernel)
+            torch.testing.assert_close(actual, expected)
+
+
+@skipIfRefEager("generates code, which ref mode does not build")
+@onlyBackends(["triton"])
 def test_standalone_shifted_tile_inlines_its_host_grid_length(tmp_path: Path) -> None:
     @helion.kernel(backend="triton", static_shapes=False)
     def max(x, out):  # noqa: A001 - test the exported name

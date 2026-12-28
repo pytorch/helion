@@ -880,6 +880,18 @@ def test_bad_model_and_unrelocatable_user_key_do_not_replace_export(
         assert path.read_text() == "prior artifact"
 
 
+def test_structural_dispatch_uses_builtin_index_type(tmp_path: Path) -> None:
+    policy = CuteStructuralPolicy()
+    path = generate_standalone_file(
+        "int",
+        ["def int(x): return x + 1"],
+        _one_config_model("int", helion.Config(), policy),
+        tmp_path,
+        structural_policy=policy,
+    )
+    assert _module(path).int(x=4) == 5
+
+
 def test_a_rewritten_structural_file_is_imported_as_written(tmp_path: Path) -> None:
     # The structural writer removes the bytecode of the file it replaces, as
     # the plain one does: a file of the same size, written within the second

@@ -38,7 +38,9 @@ from .helper_function import CodegenInterface
 from .inductor_lowering import CodegenState
 from .inductor_lowering import codegen_call_with_graph
 from .loop_dependency_checker import mark_intra_loop_raw_barriers
+from .output_header import HOST_SOURCE_CALL_ATTR
 from .output_header import get_needed_import_lines
+from .output_header import protect_kernel_names
 from .program_id import ForEachProgramID
 from .scratch_tensors import drop_unused_scratch_arguments
 from .scratch_tensors import is_allocation_call
@@ -1521,7 +1523,12 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             )
         if not self.on_device and self._needs_device_kwarg(node):
             node = self._inject_device_kwarg(node)
-        return self.generic_visit(node)
+        call = self.generic_visit(node)
+        if not self.on_device and isinstance(func_node, ast.Name):
+            # Keep a user's call distinct from a generated builtin call even
+            # in a branch type propagation skipped.
+            setattr(call, HOST_SOURCE_CALL_ATTR, True)
+        return call
 
     def _needs_device_kwarg(self, node: ast.Call) -> bool:
         """Check if a host-level torch factory call is missing device=."""
@@ -1683,6 +1690,7 @@ def generate_ast(
                 with func:
                     refuse_replaced_power_scalars(func.device_ir)
                 CompileEnvironment.current().report_descriptor_refusals()
+                protect_kernel_names(module, func.name)
                 return module
             except policy.signals as signal:
                 # ``NO_RETRY`` has no signals: ``except ()`` catches nothing

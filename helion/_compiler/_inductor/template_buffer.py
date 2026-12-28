@@ -82,6 +82,8 @@ from ..compile_environment import tensor_input_sources
 from ..generate_ast import generate_ast
 from ..host_tensor_placeholders import namespace_inductor_record
 from ..indexing_strategy import SubscriptIndexing
+from ..output_code_utils import needs_kernel_scope
+from ..output_code_utils import scope_kernel_globals
 from ..output_header import _active_library_imports
 from ..type_info import CallableType
 from ..type_info import SequenceType
@@ -744,7 +746,7 @@ class HelionTemplateBuffer(TemplateBuffer):
         def _compile_for_config(
             config: Config,
         ) -> tuple[Callable[..., object], str | None]:
-            _root, source = self._build_and_unparse(config)
+            root, source = self._build_and_unparse(config)
 
             def _const(v: str) -> Callable[[], str]:
                 return lambda: v
@@ -753,6 +755,12 @@ class HelionTemplateBuffer(TemplateBuffer):
                 k: _const(v) for k, v in hook_outputs.items()
             }
             finalized = PartialRender(source, hooks).finalize_all()
+            # Only the benchmark keeps the user's name. Apply scoping once
+            # the fusion hooks have filled in the Python source.
+            if needs_kernel_scope(root, kernel_name):
+                finalized = ast.unparse(
+                    scope_kernel_globals(ast.parse(finalized), kernel_name)
+                )
             # Import all active library imports unconditionally — the benchmark
             # kernel is ephemeral and never shown to users, so unused imports
             # are harmless.
