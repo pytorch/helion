@@ -523,6 +523,70 @@ def test_an_entry_is_served_for_the_tensors_it_was_built_from(
     assert kv_full_counts(strided) == [1, 1]
 
 
+def test_the_derived_walk_tables_follow_the_item_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tables of a derived KV walk (``flex_derived_tables``, a collapsed
+    kernel's mask evaluated on the host) are kept like the item tables that
+    are built from them.  The device of the launch's tensors is asked
+    whether it captures: while device 1 captures and device 0 is current, a
+    predicate that reads a tensor is evaluated at every call for device 1,
+    with no guard (a replay computes it again), and kept for device 0.  And
+    a stream is its queue: two threads on the per-thread stream get tables
+    each and find them again, two threads on another stream share them."""
+    built: list[object] = []
+
+    def build(
+        mask_fn: object, aux: object, scalars: object, **geometry: object
+    ) -> tuple[torch.Tensor, ...]:
+        built.append(mask_fn)
+        return tuple(torch.zeros(1, dtype=torch.int32) for _ in range(4))
+
+    def predicate(*coordinates: object) -> torch.Tensor:
+        raise AssertionError("the build is a stand-in")
+
+    monkeypatch.setattr(flash_flex, "_build_flex_derived_tables", build)
+    monkeypatch.setattr(flash_flex, "_FLEX_DERIVED_CACHE", {})
+    read = torch.zeros(4, dtype=torch.int32)
+
+    def lookup(index: int) -> tuple[Any, ...]:
+        like: Any = _OnDevice(index)
+        return flash_flex.flex_derived_tables(
+            like, predicate, (read,), key="mask", q_seq=128, kv_seq=128, batch=1
+        )
+
+    with _devices(current=0, streams={0: 5, 1: 7}, capturing={1}) as asked:
+        captured = lookup(1)
+        assert lookup(1)[0] is not captured[0] and captured[4] is None
+        assert asked == [1, 1]
+        # (One build inside the capture; outside, the tables and the
+        # all-partial ones that a guard falls back to.)
+        assert built == [predicate, predicate]
+        eager = lookup(0)
+        assert built[2:] == [predicate, None] and eager[4] is None
+        again = lookup(0)
+        assert again[0] is eager[0] and again[4] is not None
+        assert len(built) == 4 and asked == [1, 1, 0, 0]
+    with _devices(current=0, streams={0: 5, 1: 7}, capturing={0}) as asked:
+        kept = lookup(1)
+        assert lookup(1)[0] is kept[0]
+        assert asked == [1, 1]
+    streams = {0: 2}
+    with (
+        _devices(current=0, streams=streams, capturing=set()),
+        ThreadPoolExecutor(max_workers=1) as worker,
+    ):
+        mine = lookup(0)
+        theirs = worker.submit(lookup, 0).result()
+        assert theirs[0] is not mine[0]
+        assert lookup(0)[0] is mine[0]
+        assert worker.submit(lookup, 0).result()[0] is theirs[0]
+        streams[0] = 9
+        shared = lookup(0)
+        assert shared[0] is not mine[0] and shared[0] is not theirs[0]
+        assert worker.submit(lookup, 0).result()[0] is shared[0]
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_a_launch_on_another_stream_reads_tables_built_on_its_own() -> None:

@@ -7716,7 +7716,10 @@ inputs with two seeds, six element layouts and three loop layouts.
 
 - Area: CuTe fused flash attention forward
   (`_attention_loop_starts_fused`) for kernels whose running max starts at
-  a finite sentinel such as `-1e30`.
+  a finite sentinel such as `-1e30`. Not a collapsed kernel whose stage is
+  captured as flex regions (`collapsed_flex_match.py`): its plan carries
+  the start (`AttentionScorePlan.sentinel_start`) and its bodies finish
+  each row with it.
 - What is wrong: Fused bodies start rows from `(m, l, acc) = (-inf, 0, 0)`
   but are taken for a sentinel start `m0` at or below about -2.5e9 (fp32).
   Results differ on rows that see no score above `m0`. Each case compares
@@ -7738,6 +7741,65 @@ inputs with two seeds, six element layouts and three loop layouts.
 - Pinned by: `test/test_cute_flash_start_values.py`,
   `test_a_running_max_from_minus_infinity_or_a_sentinel_is_fused[sentinel-max]`,
   holds that the sentinel start is fused. None holds the three results.
+
+## cute-flash-exponent-centring-at-large-scores
+
+- Area: CuTe backend, the fused flash attention forward, the dedicated
+  plans and the FlexAttention kernel (the bodies' exp2 packets in
+  `helion/_compiler/cute/_flash_runtime.py`, for example
+  `fa4_disc_exp_convert_store_pipe`), for scores so large that an fp32 ulp
+  of the scaled row max is a visible part of a base-2 exponent.
+- What is wrong: the bodies compute each probability as
+  `exp2(fma(score, scale, -(row_max * scale)))`. The product inside the
+  FMA is exact; the subtracted `row_max * scale` was rounded to fp32. The
+  kernel as written rounds `score * scale` for every element (the scale is
+  on Q, or a multiply of the scores) and subtracts the rounded max, so the
+  largest score of a row sits at exactly 0 and its probability is 1. In
+  the body the exponent of the row max is the rounding error of
+  `row_max * scale`, up to half an ulp: nothing at a softmax's usual
+  scores, up to 256 at a scaled max of 4.6e9, where every probability of
+  the row flushes to 0 or overflows.
+
+  ```python
+  # examples/attention.py's forward, the output alone
+  qk = torch.bmm(q * qk_scale, k.transpose(1, 2), torch.float32)
+  m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+  p = torch.exp2(qk - m_ij[:, :, None])
+  ```
+
+  On fp16 operands of shape (1, 2, 256, 64) with `q = 16384`, `k = -24576`
+  and `v = 1`, every score is `-3 * 2**33 * log2(e) / 8`, about -4.6e9.
+  The statements give the softmax of equal scores, an output of 1; the
+  fused body at `block_sizes=[1, 128, 128]` stores NaN (every probability
+  is 0 and so is the row sum). Measured on a GB300 on `main` at
+  `377b8f286` with the dedicated dense plan; the FlexAttention plan runs
+  the same bodies. A plan whose multiplier is 1 is exact: `row_max * 1`
+  is not rounded. That is a collapsed kernel whose stage has a score
+  region (`helion/_compiler/cute/collapsed_flex_match.py`, which gives the
+  region every multiply). A collapsed kernel with a mask-only stage does
+  not have the gap either: its plan subtracts the row max before it
+  scales (`AttentionScorePlan.centre_before_scale`, the `centre_first`
+  form of `_flash_runtime.centred_exponent_pair`), so a row's largest
+  score is at exactly 0 at any size, as on the generic lowering it had
+  before it was captured as flex regions. The gap is the dedicated plans'
+  and the FlexAttention kernel's.
+- Since: on `main` when the entry was added.
+- Why deferred: the fix is to subtract the row max before the scale is
+  applied, one more packed operation per pair of scores in the hot loop
+  of every fused attention kernel. With every exp2 packet centring that
+  way and the autotuned configs pinned, six attention kernels with
+  dedicated plans ran 1.8% to 13.9% slower on a GB300 (alibi 2.534 to
+  2.735 ms, softcap 3.672 to 3.738, prefix-LM 2.168 to 2.470, sliding
+  window 0.764 to 0.799, gemma2 0.348 to 0.372, GQA causal 1.460 to
+  1.501). Taking that for scores no softmax has is the user's decision;
+  the form exists as a plan flag for the bodies a flex plan resolves to
+  (the fa4 pair body's chunked softmax and the pair-hosted walk), and
+  the dedicated plans' other bodies (the causal resident and stateful
+  softmaxes, the one-pass and row programs, the alternating family)
+  would need it first.
+- Pinned by: `test/test_cute_collapsed_flex_gpu.py`,
+  `test_scores_of_billions_are_centred_like_the_kernel`, holds the form
+  that centres first; none holds the dedicated plans' result.
 
 ## tile-index-traced-narrower-than-widened-root
 

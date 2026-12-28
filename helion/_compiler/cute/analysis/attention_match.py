@@ -340,9 +340,18 @@ def _attention_arg_scaled_q_factor(
     return scale_arg
 
 
-def _attention_pv_p_arg_base(node: torch.fx.Node) -> torch.fx.Node:
+def _attention_pv_p_arg_base(
+    node: torch.fx.Node, v_dtype: torch.dtype | None
+) -> torch.fx.Node | None:
+    """The probabilities behind the P operand of a PV matmul: ``node``
+    under its tile masks and at most one conversion, which has to be to the
+    V operand's dtype (the fused bodies convert the fp32 probabilities to
+    that dtype once). None for any other conversion: ``p.to(torch.bool)``
+    or a detour through a narrower dtype changes the values the kernel
+    multiplies with V."""
     from ....language._tracing_ops import _mask_to
 
+    converted = False
     while (
         node.op == "call_function"
         and node.target
@@ -353,6 +362,10 @@ def _attention_pv_p_arg_base(node: torch.fx.Node) -> torch.fx.Node:
         and node.args
         and isinstance(node.args[0], torch.fx.Node)
     ):
+        if node.target is torch.ops.prims.convert_element_type.default:
+            if converted or len(node.args) < 2 or node.args[1] != v_dtype:
+                return None
+            converted = True
         node = node.args[0]
     return node
 
@@ -559,7 +572,8 @@ def _attention_index_linear_coeffs(
     if _attention_is_kv_tile_index(node, kv_block_id):
         return _AttentionLinearIndex(0.0, 1.0, 0.0)
     if node.target in (torch.ops.aten.sub.Tensor, torch.ops.aten.add.Tensor):
-        if len(node.args) < 2:
+        # (``torch.sub(q, k, alpha=2)`` is ``q - 2 * k``: not this sum.)
+        if len(node.args) < 2 or node.kwargs.get("alpha", 1) != 1:
             return None
         lhs = _attention_index_linear_coeffs(
             node.args[0],
@@ -1592,7 +1606,12 @@ def _attention_pv_operands(
     from ....language import matmul_ops
 
     if pv_node.target is torch.ops.aten.baddbmm.default:
-        if len(pv_node.args) < 3:
+        # ``beta`` / ``alpha`` scale the accumulator and the product; the
+        # fused bodies compute ``acc + p @ v``. (No kernel reaches this
+        # today: a ``baddbmm`` with keyword arguments does not bind,
+        # ``aten_lowering.apply_dot_requirements``. The matcher does not
+        # rest on that.)
+        if len(pv_node.args) != 3 or pv_node.kwargs:
             return None
         acc, p, v = pv_node.args[:3]
     elif pv_node.target is matmul_ops.dot:
@@ -1785,6 +1804,12 @@ def _attention_exact_online_softmax_chain(
             and dim == -1
         )
 
+    def plain_sum(node: torch.fx.Node) -> bool:
+        """``a + b`` / ``a - b`` as the fused bodies compute them: no
+        ``alpha`` on the second operand (``torch.sub(a, b, alpha=2)`` is
+        ``a - 2 * b``)."""
+        return bool(node.kwargs.get("alpha", 1) == 1)
+
     def binary_node_has_args(
         node: torch.fx.Node,
         target: object,
@@ -1795,7 +1820,7 @@ def _attention_exact_online_softmax_chain(
     ) -> bool:
         if node.op != "call_function" or node.target is not target:
             return False
-        if len(node.args) < 2:
+        if len(node.args) < 2 or not plain_sum(node):
             return False
         if ordered:
             return node.args[0] is lhs and node.args[1] is rhs
@@ -1840,7 +1865,7 @@ def _attention_exact_online_softmax_chain(
         for user in score_node.users
         if user.op == "call_function" and user.target is torch.ops.aten.sub.Tensor
     ]
-    if len(qk_sub_users) != 1:
+    if len(qk_sub_users) != 1 or not plain_sum(qk_sub_users[0]):
         return None
     if deferred_max is None:
         qk_mask_users = [
@@ -1951,6 +1976,17 @@ def _attention_exact_online_softmax_chain(
     if len(p_sum_users) != 1:
         return None
     l_ij = p_sum_users[0]
+    # The fused bodies add the fp32 probabilities of a row: a sum that keeps
+    # its dimension or converts them first (``torch.sum(p, -1,
+    # dtype=torch.int32)`` truncates each one) is another value.  (A
+    # ``dtype`` that is the probabilities' own converts nothing.)
+    p_value = p_node.meta.get("val")
+    p_dtype = p_value.dtype if isinstance(p_value, torch.Tensor) else None
+    if (len(l_ij.args) >= 3 and bool(l_ij.args[2])) or any(
+        value is not None and not (key == "dtype" and value == p_dtype)
+        for key, value in l_ij.kwargs.items()
+    ):
+        return None
 
     alpha_sub_users = [
         user
@@ -2028,10 +2064,12 @@ def _attention_exact_online_softmax_chain(
     pv_operands = _attention_pv_operands(pv_node)
     if pv_operands is None:
         return None
-    acc_arg, p_arg, _ = pv_operands
+    acc_arg, p_arg, v_arg = pv_operands
     if acc_arg is not acc_rescaled:
         return None
-    if _attention_pv_p_arg_base(p_arg) is not p_node:
+    v_value = v_arg.meta.get("val")
+    v_dtype = v_value.dtype if isinstance(v_value, torch.Tensor) else None
+    if _attention_pv_p_arg_base(p_arg, v_dtype) is not p_node:
         return None
     if not loop_body_returns(
         {
@@ -2067,30 +2105,49 @@ def _attention_online_softmax_exp_base(score_node: torch.fx.Node) -> str | None:
     return None
 
 
-def _attention_softmax_pattern_head_dim(
+class AttentionBodyOperands(NamedTuple):
+    """The operand half of a matched attention body: the two matmuls, the
+    Q/K/V tiles they read and the softmax scale, before anything is said
+    about the score transform between the QK matmul and the softmax
+    (``attention_body_operands``)."""
+
+    qk_node: torch.fx.Node
+    pv_node: torch.fx.Node
+    score_rank: int
+    io_dtype: torch.dtype
+    head_dim: int
+    # The Q/K width that K's host tensor proves; None when ``head_dim`` is
+    # the symmetric reading of the V/O width (a K load without a host
+    # tensor), which no custom literal scale is admitted on.
+    head_dim_from_k: int | None
+    head_dim_v: int
+    k_indices: _AttentionKVLoadIndices
+    v_indices: _AttentionKVLoadIndices
+    q_placeholder: torch.fx.Node
+    # The scaled QK scores (the ``bmm`` itself when the scale is on Q, the
+    # ``qk * scale`` multiply of the post-dot form) and the scale; for
+    # scores no multiply scales, the ``bmm`` and an implicit 1.0.
+    score_root: torch.fx.Node
+    q_scale: float | sympy.Expr
+    # Whether the kernel multiplies Q by the scale (``(q * scale) @ k^T``).
+    # False for the post-dot form and for the unscaled one, which has the
+    # ``bmm`` as its ``score_root`` too.
+    pre_dot_scale: bool
+    # The post-dot form's deferred row max (``_attention_post_dot_scale``).
+    deferred_max: torch.fx.Node | None
+
+
+def attention_body_operands(
     graph: torch.fx.Graph,
     *,
     kv_block_id: int | None = None,
-) -> AttentionSoftmaxPattern | None:
-    """Config-independent online-softmax attention detector.
-
-    Returns the score plan (head dim, scale, modifiers, operand layout) and the
-    operand dtype when ``graph`` is a flash body: a QK matmul + PV matmul
-    feeding an ``amax``/``exp2``/``sum`` online softmax with either no score
-    masking or exactly ``where(tile_m.index >= tile_n.index, qk, -inf)``. Two
-    source forms are read: the 3-D ``bmm`` + ``baddbmm`` pair over
-    ``q[tile_b, tile_m, :]`` tiles, and the 2-D ``hl.dot`` pair over
-    ``q[bh, tile_m, :]`` tiles with a scalar batch-head index. The softmax
-    scale is either on Q (``(q * scale) @ k^T``) or on the scores
-    (``(q @ k^T) * scale``); V is either the canonical ``v[b, tile_n, :]``
-    tile or the pre-transposed ``v[b, :, tile_n]`` one (recorded as
-    ``AttentionScorePlan.v_k_major``). Operands are fp16, bf16 or fp8 (e4m3);
-    which of these facts a fused body hosts, and whether the 2-D form's
-    scalar batch block is the root's, is the surface's question
-    (``_attention_pattern_fits_root``), not the matcher's. Shared by
-    ``_attention_loop_shape`` (the codegen detector) and the autotuner flash
-    seed heuristic so the two never diverge on what counts as a flash kernel.
-    """
+) -> AttentionBodyOperands | None:
+    """The operands of a flash body in ``graph`` (see
+    ``_attention_softmax_pattern_head_dim`` for the source forms read): one
+    QK and one PV matmul over Q/K/V tiles of one dtype, K and V read at the
+    same KV tile and (grouped) batch head, and the softmax scale on Q, on
+    the scores or on neither (raw ``q @ k^T`` scores: an implicit scale of
+    1.0).  None when the graph is not that."""
     from ..cute_flash import FLASH_MATCHED_IO_DTYPES
 
     qk_nodes: list[torch.fx.Node] = []
@@ -2227,6 +2284,65 @@ def _attention_softmax_pattern_head_dim(
             score_root, q_scale, deferred_max = qk_node, 1.0, None
         else:
             score_root, q_scale, deferred_max = peeled
+    assert operand_dtype is not None
+    return AttentionBodyOperands(
+        qk_node=qk_node,
+        pv_node=pv_node,
+        score_rank=score_rank,
+        io_dtype=operand_dtype,
+        head_dim=head_dim,
+        head_dim_from_k=head_dim_from_k,
+        head_dim_v=head_dim_v,
+        k_indices=k_indices,
+        v_indices=v_indices,
+        q_placeholder=q_placeholder,
+        score_root=score_root,
+        q_scale=q_scale,
+        pre_dot_scale=pre_dot_scale,
+        deferred_max=deferred_max,
+    )
+
+
+def _attention_softmax_pattern_head_dim(
+    graph: torch.fx.Graph,
+    *,
+    kv_block_id: int | None = None,
+) -> AttentionSoftmaxPattern | None:
+    """Config-independent online-softmax attention detector.
+
+    Returns the score plan (head dim, scale, modifiers, operand layout) and the
+    operand dtype when ``graph`` is a flash body: a QK matmul + PV matmul
+    feeding an ``amax``/``exp2``/``sum`` online softmax with either no score
+    masking or exactly ``where(tile_m.index >= tile_n.index, qk, -inf)``. Two
+    source forms are read: the 3-D ``bmm`` + ``baddbmm`` pair over
+    ``q[tile_b, tile_m, :]`` tiles, and the 2-D ``hl.dot`` pair over
+    ``q[bh, tile_m, :]`` tiles with a scalar batch-head index. The softmax
+    scale is either on Q (``(q * scale) @ k^T``) or on the scores
+    (``(q @ k^T) * scale``); V is either the canonical ``v[b, tile_n, :]``
+    tile or the pre-transposed ``v[b, :, tile_n]`` one (recorded as
+    ``AttentionScorePlan.v_k_major``). Operands are fp16, bf16 or fp8 (e4m3);
+    which of these facts a fused body hosts, and whether the 2-D form's
+    scalar batch block is the root's, is the surface's question
+    (``_attention_pattern_fits_root``), not the matcher's. Shared by
+    ``_attention_loop_shape`` (the codegen detector) and the autotuner flash
+    seed heuristic so the two never diverge on what counts as a flash kernel.
+    """
+    operands = attention_body_operands(graph, kv_block_id=kv_block_id)
+    if operands is None:
+        return None
+    pv_node = operands.pv_node
+    score_rank = operands.score_rank
+    operand_dtype = operands.io_dtype
+    head_dim = operands.head_dim
+    head_dim_from_k = operands.head_dim_from_k
+    head_dim_v = operands.head_dim_v
+    k_indices = operands.k_indices
+    v_indices = operands.v_indices
+    q_placeholder = operands.q_placeholder
+    score_root = operands.score_root
+    q_scale = operands.q_scale
+    pre_dot_scale = operands.pre_dot_scale
+    deferred_max = operands.deferred_max
     modifiers_result = _attention_score_modifiers(
         score_root,
         q_placeholder,
@@ -2350,7 +2466,6 @@ def _attention_softmax_pattern_head_dim(
     )
     if not score_plan.has_lowering():
         return None
-    assert operand_dtype is not None
     return AttentionSoftmaxPattern(
         score_plan=score_plan,
         io_dtype=operand_dtype,
@@ -2543,6 +2658,8 @@ def _attention_loop_starts_fused(
     pattern: AttentionSoftmaxPattern,
     graphs: Iterable[GraphInfo],
     kv_graph_id: int,
+    *,
+    sentinel_reproduced: bool = False,
 ) -> bool:
     """Whether the KV loop ``kv_graph_id`` enters with statistics the fused
     flash bodies reproduce. The bodies start every row from ``(m, l, acc) =
@@ -2584,6 +2701,13 @@ def _attention_loop_starts_fused(
     which is the one the bound is taken for. ``graphs`` are the ones the
     pattern was matched on. Shared by the search surface and the codegen
     detector so the two never diverge.
+
+    A plan with a custom literal scale takes no finite sentinel: the known
+    gap stays with the standard and runtime scales that had it.
+    ``sentinel_reproduced`` lifts that for a caller whose plan does not take
+    the sentinel for ``-inf``: the collapsed flex plans carry the kernel's
+    start and finish every row with it (``AttentionScorePlan.sentinel_start``,
+    ``collapsed_flex_match``), so the gap is not theirs at any scale.
     """
     starts = _attention_loop_start_values(pattern, graphs, kv_graph_id)
     if starts is None:
@@ -2611,7 +2735,7 @@ def _attention_loop_starts_fused(
             abs_tol=1e-7,
         )
         if (
-            not standard_or_runtime
+            not (standard_or_runtime or sentinel_reproduced)
             or m_start > -_running_max_sentinel_bound(m_dtype)
             or acc_start != 0
             or l_start == 0
@@ -2936,7 +3060,7 @@ def _detect_flex_search_surface(
     ):
         from ..autotune.flash_surface import enable_cute_attention_generic_fallback
 
-        fallback_targets = {match.q_block_id: 64, match.kv_block_id: 64}
+        fallback_targets = _flex_block_size_targets(match, tile=64)
         enable_cute_attention_generic_fallback(
             env.config_spec,
             block_size_targets=(
@@ -2949,6 +3073,18 @@ def _detect_flex_search_surface(
         )
         return None
     return flex_search_surface(match, env)
+
+
+def _flex_block_size_targets(match: FlexMatch, *, tile: int) -> dict[int, int]:
+    """The block sizes a flex body runs: ``tile``-row query and KV tiles
+    over the unit b/h axes, which have no searchable fragment; the collapsed
+    envelope's batch-head tile is autotuned and targeted at 1
+    (``_attention_flash_block_size_targets``)."""
+    if match.collapsed:
+        return _attention_flash_block_size_targets(
+            (match.b_block_id, match.q_block_id), match.kv_block_id, tile=tile
+        )
+    return {match.q_block_id: tile, match.kv_block_id: tile}
 
 
 def flex_search_surface(
@@ -2976,7 +3112,7 @@ def flex_search_surface(
     # LSE uses a direct layout with signed Int32 element coordinates.
     if match.lse_name is not None and num_bh * match.q_seq > 1 << 31:
         return None
-    block_size_targets = {match.q_block_id: 128, match.kv_block_id: 128}
+    block_size_targets = _flex_block_size_targets(match, tile=128)
     if not _flash_block_sizes_reachable(
         env, block_size_targets, overshoot_dimension=True
     ):

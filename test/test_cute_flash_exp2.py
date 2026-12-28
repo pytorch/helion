@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 import math
+import operator
 import os
 import re
 from typing import TYPE_CHECKING
@@ -1327,9 +1328,19 @@ def test_disc_degree_calls_match_runtime_signatures(
     assert ("degree1" in degree_keywords) == (packet == _HYBRID_PACKET)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("centre_first", (None, True))
 @pytest.mark.parametrize("degree2", (None, False, True))
-def test_serial_disc_forwards_degree2_to_chunk_math(degree2: bool | None) -> None:
-    controls = {} if degree2 is None else {"degree2": degree2}
+def test_serial_disc_forwards_degree2_to_chunk_math(
+    degree2: bool | None, centre_first: bool | None
+) -> None:
+    """The packet hands its chunk math the polynomial degree and how the
+    exponent is centred (``centre_first``), each off unless asked for."""
+    controls = {
+        name: value
+        for name, value in (("degree2", degree2), ("centre_first", centre_first))
+        if value is not None
+    }
     first_arrival, final_arrival = object(), object()
     with (
         patch.object(_flash_runtime.cutlass, "Float32", side_effect=float),
@@ -1372,11 +1383,91 @@ def test_serial_disc_forwards_degree2_to_chunk_math(degree2: bool | None) -> Non
     ]
     for call in chunk_exp.call_args_list:
         assert call.args[7:9] == (8, 3)
-        assert call.kwargs == {"degree2": bool(degree2)}
+        assert call.kwargs == {
+            "degree2": bool(degree2),
+            "centre_first": bool(centre_first),
+        }
     assert [call.args[0] for call in arrive.call_args_list] == [
         first_arrival,
         final_arrival,
     ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pair_batch", (1, 4))
+def test_chunk_math_centres_before_it_scales_when_asked(pair_batch: int) -> None:
+    """``centre_first``: the exp2 argument is ``(score + minus_max) * scale``
+    (the unscaled negative row max, a packed add and a packed multiply),
+    which is exactly 0 for the row's largest score at any magnitude; the
+    default folds a scaled max into one FMA, whose rounding leaves that
+    score off 0 (here at -128, where exp2 flushes to 0)."""
+    scale = math.log2(math.e) / 8
+    largest = -3.0 * 2.0**33
+    fragment_scores = [largest] * 16 + [largest - 2.0**10 * i for i in range(16)]
+
+    def f32(value: float) -> float:
+        return float(torch.tensor(value, dtype=torch.float32))
+
+    def packed(op):
+        def apply(a, b, rnd="rn"):
+            return f32(op(a[0], b[0])), f32(op(a[1], b[1]))
+
+        return apply
+
+    def fma(values, scales, offsets):
+        return tuple(
+            float(
+                torch.tensor(value, dtype=torch.float64)
+                .mul(scale_)
+                .add(offset)
+                .to(torch.float32)
+            )
+            for value, scale_, offset in zip(values, scales, offsets, strict=True)
+        )
+
+    def run(centre_first: bool, minus_max: float) -> list[float]:
+        fragment = list(fragment_scores)
+        with (
+            patch.object(_flash_runtime.cute, "size", side_effect=len),
+            patch.object(_flash_runtime.cute.arch, "fma_packed_f32x2", side_effect=fma),
+            patch.object(
+                _flash_runtime.cute.arch,
+                "add_packed_f32x2",
+                side_effect=packed(operator.add),
+            ),
+            patch.object(
+                _flash_runtime.cute.arch,
+                "mul_packed_f32x2",
+                side_effect=packed(operator.mul),
+            ),
+            patch.object(_flash_runtime.cute.arch, "exp2", side_effect=lambda x: x),
+        ):
+            _flash_runtime._disc_chunk_exp(
+                fragment,
+                f32(scale),
+                minus_max,
+                16,
+                0,
+                0,
+                False,
+                pair_batch=pair_batch,
+                centre_first=centre_first,
+            )
+            if pair_batch == 1:
+                split = list(fragment_scores)
+                _flash_runtime.exp2_split_inplace(
+                    split, f32(scale), minus_max, 16, 0, centre_first=centre_first
+                )
+                assert split == fragment
+        return fragment
+
+    centred = run(True, -largest)
+    assert centred[:16] == [0.0] * 16
+    assert centred[16:] == [
+        f32(f32(score - largest) * f32(scale)) for score in fragment_scores[16:]
+    ]
+    folded = run(False, f32(-largest * f32(scale)))
+    assert folded[0] == -128.0
 
 
 def test_sm103_packed_f16x2_rewrite_follows_the_schedule_not_the_seed() -> None:

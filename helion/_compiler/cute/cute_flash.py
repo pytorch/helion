@@ -58,6 +58,7 @@ from ..compile_environment import CompileEnvironment
 from ..device_function import SymbolArgument
 from ..device_function import TensorArg
 from ..emitter_protocols import statements_adapter
+from ..fx_side_effects import is_impure_node
 from ..utils import is_full_slice
 from .attention_plan import ALIBI_BIAS_KIND
 from .attention_plan import CAUSAL_MASK_KIND
@@ -311,6 +312,7 @@ from .flash_template_runs import flash_ws_step_tail
 from .flash_tuning import FLASH_FLOAT16_MAX_LOG2
 from .flash_tuning import FlashPackedExp2Mode
 from .flash_tuning import FlashSoftmaxLowering
+from .math_templates import float_literal
 from .state import cute_codegen_state
 
 _T = TypeVar("_T")
@@ -1651,6 +1653,27 @@ def _flash_host_tensor_stores(
     return stores
 
 
+def _flash_graphs_have_dropped_effect(graphs: Iterable[GraphInfo]) -> bool:
+    """Whether a graph of the kernel holds an effect a fused body would
+    drop: the bodies compute the softmax and store what the output plan
+    reads, so of the kernel's effects only its stores (which the plan
+    checks one by one), its tile loops and the values they carry are
+    theirs. An atomic, a device print, an impure inline program or a
+    conditional (``if`` / ``while``: the body would run its statements
+    whatever the condition) is not."""
+    from ...language import _tracing_ops
+    from ...language import memory_ops
+
+    kept = (memory_ops.store, _tracing_ops._for_loop, _tracing_ops._phi)
+    return any(
+        node.op == "call_function"
+        and is_impure_node(node)
+        and not any(node.target is target for target in kept)
+        for graph_info in graphs
+        for node in graph_info.graph.nodes
+    )
+
+
 def _flash_graph_host_tensors(graphs: Iterable[GraphInfo]) -> dict[str, torch.Tensor]:
     from ...language._tracing_ops import _host_tensor
 
@@ -1707,12 +1730,20 @@ def _flash_graph_output_plan_from_graphs(
     root_block_ids: Sequence[int] | None = None,
     kv_block_id: int | None = None,
     score_plan: AttentionScorePlan | None = None,
+    kv_seq: int | None = None,
+    region_aux_names: Sequence[str] = (),
 ) -> FlashGraphOutputPlan | None:
+    """``kv_seq`` and ``region_aux_names`` are the collapsed flex envelope's
+    (``collapsed_flex_match``): a K/V length of its own (None: the query
+    length) and the host tensors its regions read, which join the closed
+    world of the kernel's tensors."""
     graphs = tuple(graphs)
     if score_plan is not None and score_plan.is_flex:
         # The flex envelope is matched over the whole graph set (3-axis grid,
         # two list walks); its output plan comes from that match.
         return _flash_flex_graph_output_plan_from_graphs(graphs, root_block_ids)
+    if _flash_graphs_have_dropped_effect(graphs):
+        return None
     host_tensors = _flash_graph_host_tensors(graphs)
     operands = _flash_attention_operand_names(
         graphs,
@@ -1926,6 +1957,21 @@ def _flash_graph_output_plan_from_graphs(
     head_dim = int(flash_operand_tensors[q_name].shape[-1])
     if batch <= 0 or seq <= 0:
         return None
+    if root_block_ids is not None:
+        # The fused body covers every batch head and query row of the
+        # tensors: a root that iterates part of them, or whose extents are
+        # not known to be theirs, is not this plan. The (batch, query) root
+        # iterates both; the flattened-rows root their product.
+        extents = (batch * seq,) if flattened is not None else (batch, seq)
+        if len(root_block_ids) != len(extents):
+            return None
+        env = CompileEnvironment.current()
+        for block_id, extent in zip(root_block_ids, extents, strict=True):
+            size = env.block_sizes[int(block_id)].size
+            if not isinstance(size, (int, torch.SymInt)) or not env.known_equal(
+                size, extent
+            ):
+                return None
     if not flash_head_dims_supported(head_dim, head_dim_v):
         return None
     if seq % 128 != 0:
@@ -1965,6 +2011,8 @@ def _flash_graph_output_plan_from_graphs(
             expected_shape = (expected_batch * seq, expected_head_dim)
         elif name == v_name and v_k_major:
             expected_shape = (expected_batch, expected_head_dim, seq)
+        elif name != q_name and kv_seq is not None:
+            expected_shape = (expected_batch, kv_seq, expected_head_dim)
         else:
             expected_shape = (expected_batch, seq, expected_head_dim)
         if (
@@ -2086,6 +2134,7 @@ def _flash_graph_output_plan_from_graphs(
         *document_names,
         *row_kv_begin_names,
         *aux_names,
+        *region_aux_names,
     }
     if lse_name is not None:
         allowed_host_names.add(lse_name)
@@ -12947,9 +12996,27 @@ def emit_flash_flex_flags_module_statements(cg: GenerateAST) -> None:
         cg.module_statements.append(line_stmt)
 
 
+def _flash_flex_walk_tables(walk_args: Sequence[TensorArg]) -> str:
+    """The host expressions of a list walk's four tables, as the item
+    tables' builders take them (``tables`` of ``_flash_flex_item_arg``,
+    ``_flash_flex_words_arg``, ``_flash_flex_flags_arg``): the tables as
+    the caller or ``flex_derived_tables`` holds them, on which the
+    builders' caches key."""
+    assert len(walk_args) == 4
+    return ", ".join(arg.host_str() for arg in walk_args)
+
+
+def _flash_flex_guard_kwarg(guarded: bool) -> str:
+    """The ``guard`` argument of a guarded derived walk's item words and
+    host flags (``flex_item_words``, ``flex_item_flags``): the guard of the
+    launch's ``flex_derived_tables`` value.  The item order takes none: it
+    is an order, correct for whichever words the device reads."""
+    return f", guard={_FLASH_FLEX_DERIVED}[4]" if guarded else ""
+
+
 def _flash_flex_flags_arg(
     df: DeviceFunction,
-    walk_args: Sequence[TensorArg],
+    tables: str,
     *,
     q_block: int,
     batch: int,
@@ -12957,6 +13024,7 @@ def _flash_flex_flags_arg(
     num_pairs: int,
     num_kv: int,
     group: int = 0,
+    guarded: bool = False,
 ) -> SymbolArgument:
     """Bind the host flags of the flex list walk's tables
     (``flex_item_flags``): a runtime ``int`` kernel scalar whose bit 0 says
@@ -12965,14 +13033,12 @@ def _flash_flex_flags_arg(
     is the identity (the device decodes the item from its work-item id, no
     table load).  Built and cached with the tables; a plain scalar argument
     changes no compiled code, the kernel branches on it (warp-uniform)."""
-    assert len(walk_args) == 4
-    tables = ", ".join(arg.host_str() for arg in walk_args)
     group_kwarg = f", group={group}" if group > 0 else ""
     arg = SymbolArgument(
         df.new_var("flash_flex_host_flags"),
         f"_helion_flash_flex_item_flags({tables}, q_block={q_block}, "
         f"batch={batch}, heads={heads}, num_pairs={num_pairs}, num_kv={num_kv}"
-        f"{group_kwarg})",
+        f"{group_kwarg}{_flash_flex_guard_kwarg(guarded)})",
     )
     df.arguments.append(arg)
     return arg
@@ -13019,7 +13085,7 @@ def _flash_flex_split_arg(
 
 def _flash_flex_item_arg(
     df: DeviceFunction,
-    walk_args: Sequence[TensorArg],
+    tables: str,
     *,
     q_block: int,
     batch: int,
@@ -13037,13 +13103,11 @@ def _flash_flex_item_arg(
     unconditionally under CUDA-graph capture), like the document id-bounds
     and row-bound work tables.
     """
-    assert len(walk_args) == 4
     env = CompileEnvironment.current()
     with env.fake_mode:
         fake = torch.empty(
             (batch * heads * num_pairs,), dtype=torch.int32, device=env.device
         )
-    tables = ", ".join(arg.host_str() for arg in walk_args)
     group_kwarg = f", group={group}" if group > 0 else ""
     arg = TensorArg(
         df.new_var("flash_flex_items"),
@@ -13059,13 +13123,14 @@ def _flash_flex_item_arg(
 
 def _flash_flex_words_arg(
     df: DeviceFunction,
-    walk_args: Sequence[TensorArg],
+    tables: str,
     *,
     q_block: int,
     batch: int,
     heads: int,
     num_pairs: int,
     num_kv: int,
+    guarded: bool = False,
 ) -> TensorArg:
     """Bind the host-built per-item tile bitmask words of the flex list walk
     (``flex_item_words``): a flat int32 table of ``batch * heads * num_pairs``
@@ -13077,7 +13142,6 @@ def _flash_flex_words_arg(
     launch on every call and is cached per BlockMask behind the tables'
     version counters (rebuilt unconditionally under CUDA-graph capture).
     """
-    assert len(walk_args) == 4
     lists = 2 if q_block == 256 else 4
     words = _flash_flex_mask_words(num_kv)
     row = flex_words_header(num_kv) + lists * words
@@ -13088,12 +13152,12 @@ def _flash_flex_words_arg(
             dtype=torch.int32,
             device=env.device,
         )
-    tables = ", ".join(arg.host_str() for arg in walk_args)
     arg = TensorArg(
         df.new_var("flash_flex_words"),
         fake,
         f"_helion_flash_flex_item_words({tables}, q_block={q_block}, "
-        f"batch={batch}, heads={heads}, num_pairs={num_pairs}, num_kv={num_kv})",
+        f"batch={batch}, heads={heads}, num_pairs={num_pairs}, num_kv={num_kv}"
+        f"{_flash_flex_guard_kwarg(guarded)})",
     )
     df.arguments.append(arg)
     df._tensor_args[fake] = arg
@@ -13880,6 +13944,16 @@ def _flash_ws_inv_sum_source(score_plan: AttentionScorePlan) -> str:
     single-warpgroup body dedents it).  A per-row KV lower bound or a
     BlockMask / mask region may leave a row with no visible key (row sum 0):
     such rows produce 0 like FlexAttention/FA4 instead of ``0 * inf``."""
+    if score_plan.sentinel_start is not None:
+        # A sentinel start: the kernel's row sum for a row that saw no score
+        # above the sentinel (0, hence a 0 output row, below it).
+        return (
+            "        flash_row_sum = "
+            f"{_flash_sentinel_row_sum(score_plan, 'flash_row_sum', 'flash_row_max')}\n"
+            "        flash_inv_sum = cutlass.Float32(cutlass.select_(\n"
+            "            flash_row_sum == cutlass.Float32(0.0), cutlass.Float32(0.0),\n"
+            "            cutlass.Float32(1.0) / flash_row_sum))"
+        )
     if score_plan.row_kv_begin_masks or score_plan.flex_envelope:
         return (
             "        flash_inv_sum = cutlass.Float32(cutlass.select_(\n"
@@ -13887,6 +13961,21 @@ def _flash_ws_inv_sum_source(score_plan: AttentionScorePlan) -> str:
             "            cutlass.Float32(1.0) / flash_row_sum))"
         )
     return "        flash_inv_sum = cutlass.Float32(1.0) / flash_row_sum"
+
+
+def _flash_sentinel_row_sum(
+    score_plan: AttentionScorePlan, row_sum: str, row_max: str
+) -> str:
+    """The final row sum of a sentinel-start plan
+    (``AttentionScorePlan.sentinel_start``) from a body's final row sum and
+    row max (``_flash_runtime.sentinel_row_sum``; the bodies carry the row
+    max in the units ``_flash_scale_log2`` turns into log2 ones)."""
+    assert score_plan.sentinel_start is not None
+    start_max, start_sum = score_plan.sentinel_start
+    return (
+        f"_helion_flash_rt.sentinel_row_sum({row_sum}, {row_max} * _flash_scale_log2, "
+        f"{float_literal(start_max)}, {float_literal(start_sum)})"
+    )
 
 
 def _flash_fa4_runtime_disc_score_plan_supported(
@@ -15807,14 +15896,21 @@ def _flash_ws_consumer_body(
             flash_reg.store(flash_reg.load() * flash_inv_sum){relu_store}
             flash_rego.store(flash_reg.load().to({io_dtype}))
             {o_gmem_copy}"""
+    minus_max_scale = _flash_minus_max_scale_source(score_plan)
     if cfg.exp2_impl == "split":
+        centre_first = ", centre_first=True" if score_plan.centre_before_scale else ""
         exp2_block = f"""            _helion_flash_rt.exp2_split_inplace(
-                tLDrS, _flash_scale_log2, flash_minus_max_scale, {cfg.e2e_freq}, {cfg.e2e_res})"""
+                tLDrS, _flash_scale_log2, flash_minus_max_scale, {cfg.e2e_freq}, {cfg.e2e_res}{centre_first})"""
     else:
-        exp2_block = """            flash_n = cute.size(tLDrS)
+        exp2_argument = (
+            "(tLDrS[flash_j] + flash_minus_max_scale) * _flash_scale_log2"
+            if score_plan.centre_before_scale
+            else "tLDrS[flash_j] * _flash_scale_log2 + flash_minus_max_scale"
+        )
+        exp2_block = f"""            flash_n = cute.size(tLDrS)
             for flash_j in cutlass.range_constexpr(flash_n):
                 tLDrS[flash_j] = cute.math.exp2(
-                    tLDrS[flash_j] * _flash_scale_log2 + flash_minus_max_scale, fastmath=True)"""
+                    {exp2_argument}, fastmath=True)"""
     # FA4-faithful multi-accumulator packed reductions. The naive
     # ``tLDrS.load().reduce(MAX/ADD)`` lowers to a SINGLE-accumulator serial
     # FADD/FMNMX chain over the 128-wide row; the packed helpers fold with 4
@@ -15885,7 +15981,7 @@ def _flash_ws_consumer_body(
                 flash_row_max = flash_old_row_max
                 flash_row_max_safe = flash_old_row_max
                 flash_alpha = cutlass.Float32(1.0)
-            flash_minus_max_scale = (0.0 - flash_row_max_safe) * _flash_scale_log2"""
+            flash_minus_max_scale = {minus_max_scale}"""
         alpha_post = ""
         rescale_block = f"""            if {has_previous_o}:
                 flash_o_full = flash_mma_o_cons.wait_and_advance()
@@ -15895,10 +15991,7 @@ def _flash_ws_consumer_body(
                     cute.arch.fence_view_async_tmem_store()
                 flash_o_full.release()"""
     else:
-        alpha_pre = (
-            "            flash_minus_max_scale ="
-            " (0.0 - flash_row_max_safe) * _flash_scale_log2"
-        )
+        alpha_pre = f"            flash_minus_max_scale = {minus_max_scale}"
         alpha_post = """            flash_alpha = cute.math.exp2(
                 _flash_scale_log2 * (flash_old_row_max - flash_row_max_safe), fastmath=True)"""
         rescale_block = f"""            if {has_previous_o}:
@@ -19707,6 +19800,62 @@ def _mma_commit_o_ready(ctx: FlashBodyContext, stage: str) -> str:
     )
 
 
+def _flash_minus_max_scale_source(score_plan: AttentionScorePlan) -> str:
+    """What the exp2 pass adds to every score of a row
+    (``flash_minus_max_scale``): the negative row max times the softmax
+    multiplier, folded into the pass's FMA, or, for a plan that centres
+    before it scales (``AttentionScorePlan.centre_before_scale``), the
+    negative row max alone; the pass's packets are then told so
+    (``centre_first=True``)."""
+    if score_plan.centre_before_scale:
+        return "(0.0 - flash_row_max_safe)"
+    return "(0.0 - flash_row_max_safe) * _flash_scale_log2"
+
+
+def _flash_check_centred_body(body: Sequence[ast.AST]) -> None:
+    """Hold a rendered body to ``AttentionScorePlan.centre_before_scale``.
+
+    The bodies that host such a plan (the fa4 pair body's chunked softmax
+    and the pair-hosted list walk, the two a flex plan resolves to) render
+    the unscaled row max and tell their exp2 packets (``centre_first``).
+    A body that was not taught would pass a scaled max, or an unscaled one
+    to a packet that folds it into its FMA, and compute another softmax;
+    so the rendered statements are checked instead of the list of bodies:
+    no ``flash_minus_max_scale`` is assigned an expression of the
+    multiplier, every runtime call that takes one says
+    ``centre_first=True``, and none is added to a scaled score."""
+
+    def centre(node: ast.AST) -> bool:
+        return isinstance(node, ast.Name) and node.id.startswith(
+            "flash_minus_max_scale"
+        )
+
+    def scaled(node: ast.AST) -> bool:
+        return any(
+            isinstance(name, ast.Name) and name.id == "_flash_scale_log2"
+            for name in ast.walk(node)
+        )
+
+    for node in itertools.chain.from_iterable(map(ast.walk, body)):
+        if isinstance(node, ast.Assign):
+            if any(map(centre, node.targets)):
+                assert not scaled(node.value), ast.unparse(node)
+        elif isinstance(node, ast.Call):
+            if any(map(centre, node.args)):
+                callee = ast.unparse(node.func)
+                assert callee.startswith("_helion_flash"), ast.unparse(node)
+                assert callee.endswith(".row_minus_max_scale") or any(
+                    keyword.arg == "centre_first"
+                    and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value is True
+                    for keyword in node.keywords
+                ), ast.unparse(node)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            for term, other in ((node.left, node.right), (node.right, node.left)):
+                if centre(term):
+                    assert not scaled(other), ast.unparse(node)
+
+
 # FA4 rescale_threshold (alpha-pin) softmax block. When the running max grows by
 # less than the threshold (scale_log2*(old-new) >= -thresh), keep the OLD max and
 # pin alpha=1.0 so the correction warp's vote_ballot(alpha<1.0) is false for the
@@ -19724,6 +19873,7 @@ def _disc_alpha_blocks_for(
     known_not_first: bool = False,
     last_step: tuple[str, str] | None = None,
 ) -> tuple[str, str]:
+    minus_max_scale = _flash_minus_max_scale_source(ctx.score_plan)
     if ctx.cfg.rescale_threshold > 0.0:
         pin_condition = (
             f"flash_acc_log >= -{ctx.cfg.rescale_threshold}"
@@ -19755,7 +19905,7 @@ def _disc_alpha_blocks_for(
                 flash_row_max = flash_old_row_max
                 flash_row_max_safe = flash_old_row_max
                 flash_alpha = cutlass.Float32(1.0)""",
-                "            flash_minus_max_scale = (0.0 - flash_row_max_safe) * _flash_scale_log2",
+                f"            flash_minus_max_scale = {minus_max_scale}",
             )
         return (
             f"""{true_max}            flash_acc_log = _flash_scale_log2 * (flash_old_row_max - flash_row_max_safe)
@@ -19764,12 +19914,12 @@ def _disc_alpha_blocks_for(
                 flash_row_max = flash_old_row_max
                 flash_row_max_safe = flash_old_row_max
                 flash_alpha = cutlass.Float32(1.0)
-            flash_minus_max_scale = (0.0 - flash_row_max_safe) * _flash_scale_log2""",
+            flash_minus_max_scale = {minus_max_scale}""",
             "",
         )
 
     return (
-        """            flash_minus_max_scale = (0.0 - flash_row_max_safe) * _flash_scale_log2
+        f"""            flash_minus_max_scale = {minus_max_scale}
             flash_alpha = cute.math.exp2(
                 _flash_scale_log2 * (flash_old_row_max - flash_row_max_safe), fastmath=True)""",
         "",
@@ -19852,6 +20002,9 @@ def _published_row_sum(ctx: FlashBodyContext) -> str:
     if ctx.use_causal_stateful_softmax:
         assert not ctx.empty_row_normalizer
         return "flash_softmax.row_sum[0]"
+    if ctx.score_plan.sentinel_start is not None:
+        assert ctx.empty_row_normalizer
+        return _flash_sentinel_row_sum(ctx.score_plan, "flash_row_sum", "flash_row_max")
     if ctx.empty_row_normalizer:
         return "_helion_flash_rt.row_kv_begin_row_sum(flash_row_sum, flash_row_max)"
     return "flash_row_sum"
@@ -20732,6 +20885,8 @@ def _softmax_inner(
             args.append("degree1=True")
         elif disc_exp2_codegen.degree2:
             args.append("degree2=True")
+        if ctx.score_plan.centre_before_scale:
+            args.append("centre_first=True")
         if ctx.cfg.p_chunk_arrive and not causal:
             assert ctx.split_p_arrive and not ctx.mixed_p_store
             args.append(f"pforc_ptr_stage=flash_pforc_ptr + {pforc_off}")
@@ -20842,6 +20997,8 @@ def _softmax_inner(
             exp2_args.append("degree1=True")
         elif disc_exp2_codegen.degree2:
             exp2_args.append("degree2=True")
+        if ctx.score_plan.centre_before_scale:
+            exp2_args.append("centre_first=True")
         if ctx.mixed_p_store:
             # FA4's 3/4 staged-P release with Rep32 stores: the mixed
             # Rep32/Rep16 publication over the resident chunks, every
@@ -20986,6 +21143,8 @@ def _softmax_inner(
             ctx.cfg.exp2_packet, ctx.cfg.e2e_freq, ctx.cfg.e2e_res
         )
         assert not disc_exp2_codegen.degree1_unmasked
+        # (The dedicated causal plan's packet: FMA centring only.)
+        assert not ctx.score_plan.centre_before_scale
         e2e_offset = str(ctx.cfg.e2e_offset0 if stage == "0" else ctx.cfg.e2e_offset)
         resident_layout = (0, 1, 3)
         args = [
@@ -25507,6 +25666,10 @@ def emit_flash_fa4_device_body(
     ctx.flex_dead_split = (
         ctx.flex_skip_absent
         and ctx.cfg.flex_dead_stage_split
+        # The merges combine partial statistics that each started from
+        # ``-inf``; a sentinel start is reproduced by the unsplit normalizer
+        # alone (``_published_row_sum``), so such a plan renders unsplit.
+        and ctx.score_plan.sentinel_start is None
         and ctx.score_plan.kv_walk is not None
         and ctx.score_plan.kv_walk.q_block == 128
         and (ctx.cfg.epi_tma or ctx.cfg.epi_stg)
@@ -27855,6 +28018,10 @@ class FlashTensorPlan(NamedTuple):
     # (``plan.host_scalars`` order, ``cutlass.Int32(...)`` /
     # ``cutlass.Float32(...)``).
     kv_walk_args: tuple[TensorArg, ...] = ()
+    # A derived walk whose predicate loads tensors
+    # (``_flash_flex_derived_walk_args``): what the device reads of the
+    # walk's tables goes through the launch's guard.
+    kv_walk_guarded: bool = False
     aux_args: tuple[TensorArg, ...] = ()
     q_seq: int | None = None
     kv_seq: int | None = None
@@ -27876,6 +28043,196 @@ class FlashTensorPlan(NamedTuple):
         return self.head_dim if self.head_dim_v is None else self.head_dim_v
 
 
+# Only derived KV walks import the table builder and render their predicate.
+_FLASH_FLEX_DERIVED_PREAMBLE_IMPORTS = """\
+from helion.runtime.cute.flash_flex import flex_derived_tables as _helion_flash_flex_derived_tables
+"""
+
+# Only derived walks whose device body reads the four tables under a guard.
+_FLASH_FLEX_GUARDED_PREAMBLE_IMPORTS = """\
+from helion.runtime.cute.flash_flex import flex_guarded_table as _helion_flash_flex_guarded_table
+"""
+
+# The host value of a derived walk: its four tables and its guard
+# (``flex_derived_tables``).
+_FLASH_FLEX_DERIVED = "_flash_flex_derived"
+
+
+def _flash_flex_derived_walk_args(
+    df: DeviceFunction,
+    plan: AttentionScorePlan,
+    q_arg: TensorArg,
+    aux_args: Sequence[TensorArg],
+    scalar_host_exprs: Sequence[str],
+) -> tuple[tuple[TensorArg, ...], bool]:
+    """Bind the four tables of a derived KV walk (``FlexKvWalk.derived``)
+    as kernel parameters: BlockMask-format counts and tile ids the host
+    builds from the plan's mask region (``flex_derived_tables``; the region
+    is rendered beside the kernel as a host function,
+    ``flex_host_mask_source``).  One host statement ahead of the launch binds
+    the four tables; every consumer (the device walk, the item order, the
+    words, the flags) reads them from it like a BlockMask's own tables.
+
+    Also returns whether the walk is guarded: its predicate loads tensors,
+    so a launch that takes cached tables reads them through the guard the
+    host value carries (``FlexDerivedGuard``)."""
+    from .flex_host_mask import flex_host_mask_source
+
+    walk = plan.kv_walk
+    assert walk is not None and walk.derived and not walk.trivial
+    assert plan.q_seq is not None and plan.kv_seq is not None
+    codegen = df.codegen
+    codegen.ensure_module_statements(_FLASH_FLEX_DERIVED_PREAMBLE_IMPORTS)
+    rendered = flex_host_mask_source(plan, "_helion_flash_flex_mask")
+    guarded = False
+    if rendered is None:
+        # The host cannot evaluate the predicate: every tile is partial,
+        # whatever the tensors and scalars hold, so the call passes none
+        # (the lists of a geometry are then one cache entry that no launch
+        # replaces, which a CUDA-graph capture may record).
+        mask_fn, key = "None", "all-partial"
+        aux = scalars = ""
+    else:
+        mask_fn, key = rendered.name, rendered.key
+        codegen.ensure_module_statements(rendered.source)
+        # The tensors and scalars the predicate reads: a table of the score
+        # region alone neither rebuilds the walk nor is compared.
+        aux = "".join(f"{aux_args[index].host_str()}, " for index in rendered.aux)
+        scalars = "".join(f"{scalar_host_exprs[index]}, " for index in rendered.scalars)
+        guarded = bool(rendered.aux)
+    tables = df.host_constexpr_def(
+        _FLASH_FLEX_DERIVED,
+        f"_helion_flash_flex_derived_tables({q_arg.host_str()}, {mask_fn}, "
+        f"({aux}), ({scalars}), key={key!r}, q_seq={plan.q_seq}, "
+        f"kv_seq={plan.kv_seq}, batch={walk.table_batch})",
+    )
+    env = CompileEnvironment.current()
+    rows = -(-plan.q_seq // walk.q_block)
+    num_kv = -(-plan.kv_seq // walk.kv_block)
+    count_shape = (walk.table_batch, walk.table_heads, rows)
+    args: list[TensorArg] = []
+    names = (
+        walk.part_cnt_name,
+        walk.part_idx_name,
+        walk.full_cnt_name,
+        walk.full_idx_name,
+    )
+    for index, name in enumerate(names):
+        shape = count_shape if index % 2 == 0 else (*count_shape, num_kv)
+        with env.fake_mode:
+            fake = torch.empty(shape, dtype=torch.int32, device=env.device)
+        arg = TensorArg(df.new_var(name), fake, f"{tables}[{index}]")
+        df.arguments.append(arg)
+        df._tensor_args[fake] = arg
+        args.append(arg)
+    return tuple(args), guarded
+
+
+def _flash_collapsed_flex_tensor_plan(
+    df: DeviceFunction, match: FlexMatch
+) -> FlashTensorPlan | None:
+    """Bind the operands of a matched collapsed flex kernel
+    (``collapsed_flex_match``): contiguous ``[B*H, M, D]`` Q/O and
+    ``[B*H // g, N, D]`` K/V views (the rank-3 TMA maps), the regions' aux
+    tensors exactly as the plan captured them and, for a mask region, the
+    derived walk's tables."""
+    from ..host_function import HostFunction
+    from .flex_match import flex_host_scalar_device_name
+    from .flex_match import flex_host_scalar_symbol
+
+    plan = match.plan
+    walk = plan.kv_walk
+    assert walk is not None and walk.derived
+    required = [
+        match.q_name,
+        match.k_name,
+        match.v_name,
+        match.o_name,
+        *match.aux_names,
+    ]
+    host_tensors = _flash_graph_host_tensors(df.codegen.codegen_graphs)
+    if any(name not in host_tensors for name in required):
+        return None
+    args: dict[str, TensorArg] = {}
+    for name in dict.fromkeys(required):
+        prefer_name = name if name.isidentifier() else None
+        args[name] = df.tensor_arg(host_tensors[name], prefer_name=prefer_name)
+    batch = match.batch
+    kv_batch = batch // plan.kv_group
+    for name, expected_shape in (
+        (match.q_name, (batch, match.q_seq, match.head_dim)),
+        (match.k_name, (kv_batch, match.kv_seq, match.head_dim)),
+        (match.v_name, (kv_batch, match.kv_seq, match.head_dim_v)),
+        (match.o_name, (batch, match.q_seq, match.head_dim_v)),
+    ):
+        value = args[name].fake_value
+        if (
+            tuple(int(size) for size in value.shape) != expected_shape
+            or value.dtype != match.io_dtype
+            or not value.is_contiguous()
+        ):
+            return None
+    for buffer in plan.aux_buffers:
+        value = args[buffer.name].fake_value
+        if (
+            value.dtype != buffer.dtype
+            or tuple(int(size) for size in value.shape) != buffer.shape
+            or tuple(int(stride) for stride in value.stride()) != buffer.strides
+        ):
+            return None
+    host_function = HostFunction.current()
+    scalar_exprs: list[str] = []
+    scalar_arg_names: list[str] = []
+    scalar_host_exprs: list[str] = []
+    for name in plan.host_scalars:
+        symbol = flex_host_scalar_symbol(host_function, name)
+        arg_name = flex_host_scalar_device_name(df, host_function, name)
+        if symbol is None or arg_name is None:
+            return None
+        kind = "Int32" if symbol.is_integer else "Float32"  # pyrefly: ignore[missing-attribute]
+        scalar_exprs.append(f"cutlass.{kind}({arg_name})")
+        scalar_arg_names.append(arg_name)
+        scalar_host_exprs.append(host_function.sympy_expr(symbol, df.config))
+    aux_args = tuple(args[name] for name in match.aux_names)
+    walk_args: tuple[TensorArg, ...] = ()
+    walk_guarded = False
+    if not walk.trivial:
+        walk_args, walk_guarded = _flash_flex_derived_walk_args(
+            df, plan, args[match.q_name], aux_args, scalar_host_exprs
+        )
+    return FlashTensorPlan(
+        args[match.q_name],
+        args[match.k_name],
+        args[match.v_name],
+        args[match.o_name],
+        _FLASH_OUTPUT_EPILOGUE_IDENTITY,
+        None,
+        None,
+        (),
+        (),
+        (),
+        batch,
+        match.q_seq,
+        match.head_dim,
+        match.io_dtype,
+        batch,
+        1,
+        None,
+        (),
+        (),
+        plan.kv_group,
+        row_kv_begin_args=(),
+        head_dim_v=plan.head_dim_v,
+        kv_walk_args=walk_args,
+        kv_walk_guarded=walk_guarded,
+        aux_args=aux_args,
+        q_seq=match.q_seq,
+        kv_seq=match.kv_seq,
+        flex_scalar_exprs=tuple(scalar_exprs),
+        flex_scalar_arg_names=tuple(scalar_arg_names),
+    )
+
+
 def _flash_flex_tensor_plan(
     df: DeviceFunction, match: FlexMatch
 ) -> FlashTensorPlan | None:
@@ -27895,6 +28252,8 @@ def _flash_flex_tensor_plan(
     plan = match.plan
     walk = plan.kv_walk
     assert walk is not None
+    if match.collapsed:
+        return _flash_collapsed_flex_tensor_plan(df, match)
     graph_plan = _flash_flex_graph_output_plan(match)
     required = [
         match.q_name,
@@ -29018,6 +29377,24 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
     flex_words_pairs: int | None = None
     flex_host_flags: str | None = None
     flex_words_wanted = score_plan.has_list_walk and cfg.flex_item_words
+    # The tables as built, which the item tables' builders below take
+    # (their caches key on them); read before the kernel parameters of a
+    # guarded walk are redirected.
+    flex_walk_tables = (
+        _flash_flex_walk_tables(plan.kv_walk_args)
+        if len(plan.kv_walk_args) == 4
+        else ""
+    )
+    if plan.kv_walk_guarded and score_plan.has_list_walk and not flex_words_wanted:
+        # The device builds its register bitmasks from the walk's four
+        # tables themselves (``cute_flash_flex_item_words=False``): its
+        # kernel parameters are the tables as the launch's guard selects
+        # them.
+        cg.ensure_module_statements(_FLASH_FLEX_GUARDED_PREAMBLE_IMPORTS)
+        for index, walk_arg in enumerate(plan.kv_walk_args):
+            walk_arg._host_str = (
+                f"_helion_flash_flex_guarded_table({_FLASH_FLEX_DERIVED}, {index})"
+            )
     # The cooperative pair's list walk runs the host item order of the
     # persistent walk, grouped by launch group (``_flash_pair_walk_item_group``).
     pair_walk_items = (
@@ -29051,7 +29428,7 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         if cfg.persistent or pair_walk_items:
             item_arg = _flash_flex_item_arg(
                 df,
-                plan.kv_walk_args,
+                flex_walk_tables,
                 **flex_table_geometry,
                 group=_flash_pair_walk_item_group(
                     cfg,
@@ -29067,7 +29444,10 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
             flex_item_table = item_arg.name
         if flex_words_wanted:
             words_arg = _flash_flex_words_arg(
-                df, plan.kv_walk_args, **flex_table_geometry
+                df,
+                flex_walk_tables,
+                **flex_table_geometry,
+                guarded=plan.kv_walk_guarded,
             )
             df.placeholder_args.add(words_arg.name)
             flex_words_table = words_arg.name
@@ -29090,7 +29470,10 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         ):
             emit_flash_flex_flags_module_statements(cg)
             flags_arg = _flash_flex_flags_arg(
-                df, plan.kv_walk_args, **flex_table_geometry
+                df,
+                flex_walk_tables,
+                **flex_table_geometry,
+                guarded=plan.kv_walk_guarded,
             )
             df.placeholder_args.add(flags_arg.name)
             flex_host_flags = flags_arg.name
@@ -29102,7 +29485,12 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
     # (``HELION_CUTE_FLASH_KV_SPLIT_WORKSPACE_MB``, default 256).
     kv_split = 1
     flex_split_arg: str | None = None
-    if score_plan.has_list_walk and cfg.topology == "fa4" and cfg.kv_split > 1:
+    # A sentinel-start plan renders unsplit too (here and for the tail
+    # split below): the merges of the split renders fold partial statistics
+    # that each started from ``-inf``, which the sentinel's normalizer
+    # (``_published_row_sum``) does not see.
+    splits_render = score_plan.has_list_walk and score_plan.sentinel_start is None
+    if splits_render and cfg.topology == "fa4" and cfg.kv_split > 1:
         split_items = total_tiles
         if _flash_kv_split_fits(
             cfg.kv_split,
@@ -29129,7 +29517,7 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
     # tail unsplit), the first tail unit is a runtime kernel argument.
     flex_tail_split = 0
     flex_tail_items_ws = 0
-    if score_plan.has_list_walk and cfg.topology == "fa4" and cfg.flex_tail_split > 1:
+    if splits_render and cfg.topology == "fa4" and cfg.flex_tail_split > 1:
         flex_tail_items_ws = min(total_tiles, FLASH_FLEX_TAIL_ITEMS_MAX)
         if kv_split == 1 and _flash_kv_split_fits(
             cfg.flex_tail_split,
@@ -29352,6 +29740,8 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         ).statements
     else:
         raise ValueError(f"unknown flash attention topology: {cfg.topology!r}")
+    if score_plan.centre_before_scale:
+        _flash_check_centred_body(df.body)
 
     df.preamble = []
     return True

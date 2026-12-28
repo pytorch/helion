@@ -5,10 +5,10 @@ import math
 from typing import TYPE_CHECKING
 
 import torch
+import torch.fx
 
 if TYPE_CHECKING:
     import sympy
-    import torch.fx
 
 DENSE_SCORE_KIND = "dense"
 CAUSAL_MASK_KIND = "causal_mask"
@@ -162,6 +162,41 @@ class FlexKvWalk:
     # ``kv_block >= kv_seq``: every KV tile is in one block, the walk is dense
     # and the tables are never read (torch's trivial-mask case).
     trivial: bool = False
+    # The tables are not kernel arguments: the host derives them from the
+    # plan's mask region (``helion.runtime.cute.flash_flex.flex_derived_tables``
+    # evaluates the predicate over every 128 x 128 tile pair, cached behind
+    # the tensors the region reads and read by the device through a guard
+    # that compares those tensors). The four names are then the kernel
+    # parameters the derived tables are bound to. A kernel in the collapsed
+    # envelope (one static KV loop under a ``where(pred, score, -inf)``
+    # stage) walks its KV tiles this way; without a mask region the walk is
+    # the trivial one.
+    derived: bool = False
+
+
+_INTEGER_BITS = {
+    torch.int8: 8,
+    torch.uint8: 8,
+    torch.int16: 16,
+    torch.int32: 32,
+    torch.int64: 64,
+}
+
+
+def integer_cast_keeps_value(
+    source: torch.dtype | None, target: torch.dtype | None
+) -> bool:
+    """Whether converting an integer of dtype ``source`` to ``target`` keeps
+    every value: a conversion to int32 or int64 from a dtype that is no
+    wider. Any other integer conversion can wrap (``kv_idx.to(torch.uint8)``
+    maps key 256 to 0), so an affine form of the region coordinates does not
+    survive it."""
+    if source is None or target is None:
+        return False
+    if target not in (torch.int32, torch.int64):
+        return False
+    bits = _INTEGER_BITS.get(source)
+    return bits is not None and bits <= _INTEGER_BITS[target]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -272,6 +307,42 @@ class AttentionScorePlan:
     # value (1.0 for the kernel's own base-2 ``m``, ``ln 2`` for natural
     # units); ``None`` when the kernel stores no row max.
     row_max_scale: float | None = None
+    # A flex plan whose kernel starts its running max at a finite sentinel
+    # ``m0`` with a row sum ``l0 > 0`` (and a zero accumulator) instead of at
+    # ``-inf``: ``(m0 in log2 units, l0)``. The bodies start every row from
+    # ``(-inf, 0, 0)`` and finish it with the sentinel's normalizer
+    # (``_flash_runtime.sentinel_row_sum``): a row whose largest score is
+    # above ``m0`` gets its softmax, as in the kernel (the first such score
+    # wipes the start); a row that sees no score above ``m0`` stores what
+    # the kernel's start leaves of it (0 below ``m0``, ``acc / (l0 + l)`` at
+    # ``m0`` itself). None for a start of ``-inf``.
+    sentinel_start: tuple[float, float] | None = None
+    # The exp2 pass subtracts the row max from the scores before it applies
+    # ``qk_scale_log2`` (``(score - max) * scale``) instead of folding the
+    # scaled max into one FMA (``fma(score, scale, -(max * scale))``,
+    # ``_flash_runtime.centred_exponent_pair``).  The FMA's subtrahend was
+    # rounded, so a row's largest score sits at that rounding error, which
+    # grows with the scores (``KNOWN_GAPS.md``,
+    # cute-flash-exponent-centring-at-large-scores); subtracting first puts
+    # it at exactly 0, as the kernel's ``qk - m`` does, for one more packed
+    # operation per pair of scores.  The other scores' exponents are the
+    # differences of the raw scores, scaled once: not the kernel's bits
+    # (it subtracts two products that it rounded separately), and no less
+    # accurate at any size.  Set for a collapsed kernel with a mask-only
+    # stage (``collapsed_flex_match``), whose rows had their largest score
+    # at 0 on the lowering it had before it was captured.  The dedicated
+    # plans keep the FMA.
+    centre_before_scale: bool = False
+    # The regions' float math is lowered as the kernel's own statements are
+    # (the backend's pointwise lowering: libdevice forms outside
+    # ``fast_math``), without the hook's tuned identities.  The one there
+    # is: fp32 ``tanh`` as ``1 - 2 / (exp2(2 log2(e) y) + 1)``
+    # (``flex_score_mod_runtime.tanh_f32``), accurate to an fp32 ulp of 1
+    # and so to nothing near 0 (``tanh(2**-30)`` is 0), which a stage can
+    # magnify (``qk + 2**32 * tanh(x)``).  Set for a collapsed kernel
+    # (``collapsed_flex_match``), whose stage had that lowering before it
+    # was captured.
+    kernel_math: bool = False
 
     @property
     def is_flex(self) -> bool:

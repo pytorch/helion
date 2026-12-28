@@ -227,6 +227,11 @@ def _to_int(value: object) -> int:
     return int(value)  # pyrefly: ignore [bad-argument-type]
 
 
+def _wrap_int32(value: object) -> int:
+    """``value`` as the ``Int32`` its low 32 bits are."""
+    return (int(value) + (1 << 31)) % (1 << 32) - (1 << 31)  # pyrefly: ignore [bad-argument-type]
+
+
 _INT = _Dtype(_to_int)
 _FLOAT = _Dtype(float)  # pyrefly: ignore [bad-argument-type]
 _BOOL = _Dtype(bool)  # pyrefly: ignore [bad-argument-type]
@@ -435,9 +440,13 @@ def _namespace() -> dict[str, object]:
         "_cute_flex_coop_issue": _coop_issue,
         # The staging buffers: an address the stubs only carry along.
         "_flash_flex_coop_smem": _Ptr([], 0),
+        # ``lane_below`` narrows its limit to ``Int32`` before it clamps
+        # (the emulation's integers are unbounded, so the wrap is made
+        # here); ``lane_limit`` clamps an ``Int64`` limit first.
         "_cute_flex_lane_below": lambda limit, width: (
-            (1 << max(0, min(int(limit), width))) - 1
+            (1 << max(0, min(_wrap_int32(limit), width))) - 1
         ),
+        "_cute_flex_lane_limit": lambda limit, width: max(0, min(int(limit), width)),
         "_helion_flash_rt": types.SimpleNamespace(mask_r2p_sm100_rank1=_mask_tail),
     }
 
@@ -777,6 +786,17 @@ def mask_shared_prefix(score, b, h, q_idx, kv_idx, doc_start, prefix_start, pref
     return same_doc_causal | prefix
 
 
+def mask_row_bounds(score, b, h, q_idx, kv_idx, begin, end):
+    """Per-row key bounds, inclusive, whose "no bound" entries are the int32
+    limits."""
+    return (kv_idx >= hl.load(begin, [q_idx])) & (kv_idx <= hl.load(end, [q_idx]))
+
+
+def mask_abs_equal_row_value(score, b, h, q_idx, kv_idx, distance):
+    """The keys at a per-row distance, which a row may hold negative."""
+    return torch.abs(q_idx - kv_idx) == hl.load(distance, [q_idx])
+
+
 def mask_global_sw(score, b, h, q_idx, kv_idx, is_global):
     window = torch.abs(q_idx - kv_idx) <= 128
     return window | hl.load(is_global, [q_idx]) | hl.load(is_global, [kv_idx])
@@ -943,6 +963,27 @@ def _shared_prefix_tables(gen: torch.Generator) -> list[torch.Tensor]:
     return [doc_start, prefix_start, prefix_end]
 
 
+def _row_bound_tables(gen: torch.Generator) -> list[torch.Tensor]:
+    """Rows by ``q % 4``: no lower bound (``INT32_MIN``), no upper bound
+    (``INT32_MAX``), neither, and an empty row (the limits swapped)."""
+    rows = torch.arange(1024)
+    limits = torch.iinfo(torch.int32)
+    kind = rows % 4
+    begin = torch.where(kind == 0, limits.min, rows - 100)
+    begin = torch.where(kind == 2, limits.min, begin)
+    begin = torch.where(kind == 3, limits.max, begin)
+    end = torch.where(kind == 1, limits.max, rows + 3)
+    end = torch.where(kind == 2, limits.max, end)
+    end = torch.where(kind == 3, limits.min, end)
+    return [begin.to(torch.int32), end.to(torch.int32)]
+
+
+def _row_distance_tables(gen: torch.Generator) -> list[torch.Tensor]:
+    rows = torch.arange(1024)
+    distance = torch.tensor([3, -3, 0, 40], dtype=torch.int32)[rows % 4]
+    return [distance]
+
+
 def _global_tables(gen: torch.Generator) -> list[torch.Tensor]:
     S = 1024
     is_global = (torch.arange(S) < 8) | (torch.arange(S) % 256 == 0)
@@ -1054,6 +1095,18 @@ _CASES = [
         mask=mask_shared_prefix,
         tables=_shared_prefix_tables,
         table_names=("doc_start", "prefix_start", "prefix_end"),
+    ),
+    _Case(
+        "row_bounds",
+        mask=mask_row_bounds,
+        tables=_row_bound_tables,
+        table_names=("begin", "end"),
+    ),
+    _Case(
+        "abs_equal_row_value",
+        mask=mask_abs_equal_row_value,
+        tables=_row_distance_tables,
+        table_names=("distance",),
     ),
     _Case(
         "global_sw",
@@ -2922,15 +2975,61 @@ class TestCuteFlexScoreMod(TestCase):
         self.assertEqual(len(element), 1)
 
     def test_bitmask_runtime_thresholds_from_row_tables(self) -> None:
+        """A bound read from a table can be any ``Int32``: its lane limit
+        (the bound minus the chunk base) is computed in ``Int64`` and
+        clamped before it is narrowed.  The causal bound's limit (``q``
+        minus the chunk base, plus one) stays in ``Int32``."""
         case = next(c for c in _CASES if c.name == "shared_prefix")
         code, _plan_, _tables, _values = _render_case(case, with_tail=False)
         self.assertIn(
-            "_cute_flex_lane_below(cutlass.Int32(flash_flex0m_load) - flash_flex0_cbase, 32)",
+            "_cute_flex_lane_below(_cute_flex_lane_limit("
+            "cutlass.Int64(cutlass.Int32(flash_flex0m_load)) - "
+            "cutlass.Int64(flash_flex0_cbase), 32), 32)",
+            code.chunk_body,
+        )
+        self.assertIn(
+            "_cute_flex_lane_below(cutlass.Int32(flash_flex0_q) - flash_flex0_cbase"
+            " + cutlass.Int32(1), 32)",
             code.chunk_body,
         )
         _words, element = self._bitmask_lines(code)
         self.assertEqual(len(element), 1)
         self.assertEqual(code.chunk_body.count("_cute_flex_lane_below"), 4)
+        self.assertEqual(code.chunk_body.count("_cute_flex_lane_limit"), 3)
+
+    def test_bitmask_row_bounds_at_the_int32_limits(self) -> None:
+        """``kv_idx <= end[q]`` with ``end = INT32_MAX`` has the lane limit
+        ``2**31 - cbase``, which is no ``Int32``; ``kv_idx >= begin[q]``
+        with ``begin = INT32_MIN`` has ``-2**31 - cbase``.  Both limits are
+        the wide form (the emulation matrix runs the case, with a
+        ``lane_below`` that narrows its limit as the device's does)."""
+        case = next(c for c in _CASES if c.name == "row_bounds")
+        code, _plan_, _tables, _values = _render_case(case, with_tail=False)
+        self.assertIn(
+            "_cute_flex_lane_limit(cutlass.Int64(cutlass.Int32(flash_flex0m_load_1))"
+            " - cutlass.Int64(flash_flex0_cbase) + cutlass.Int64(1), 32)",
+            code.chunk_body,
+        )
+        self.assertEqual(code.chunk_body.count("_cute_flex_lane_below"), 2)
+        self.assertEqual(code.chunk_body.count("_cute_flex_lane_limit"), 2)
+        _words, element = self._bitmask_lines(code)
+        self.assertEqual(len(element), 1)
+
+    def test_bitmask_declines_abs_equal_to_a_bound_that_can_be_negative(self) -> None:
+        """``abs(x) == y`` is ``x == y`` or ``x == -y`` only for ``y >= 0``:
+        against a table entry the comparison stays per element, against a
+        literal distance it is a word."""
+        case = next(c for c in _CASES if c.name == "abs_equal_row_value")
+        code, _plan_, _tables, _values = _render_case(case, with_tail=False)
+        self.assertNotIn("_cute_flex_lane_below", code.chunk_body)
+        self.assertIn("abs(", code.chunk_body)
+        literal = _Case(
+            "abs_equal_literal",
+            mask=lambda score, b, h, q_idx, kv_idx: torch.abs(q_idx - kv_idx) == 3,
+        )
+        code, _plan_, _tables, _values = _render_case(literal, with_tail=False)
+        self.assertIn("_cute_flex_lane_below", code.chunk_body)
+        self.assertNotIn("abs(", code.chunk_body)
 
     def test_bitmask_mixed_with_per_element_table_term(self) -> None:
         """global-sw: the window interval and the row's flag fold into a word;

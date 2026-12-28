@@ -1627,7 +1627,12 @@ def _detect_flex_attention_loop(
     if len(device_ir.grid_block_ids) != 1:
         return False
     root_grid_ids = device_ir.grid_block_ids[0]
-    if len(root_grid_ids) != 3 or len(block_ids) != 1 or block_ids[0] in root_grid_ids:
+    # Three root axes (b, h, m), or the collapsed envelope's two (b, m).
+    if (
+        len(root_grid_ids) not in (2, 3)
+        or len(block_ids) != 1
+        or block_ids[0] in root_grid_ids
+    ):
         return False
     env = CompileEnvironment.current()
     state = fn.cute_state
@@ -1648,6 +1653,7 @@ def _detect_flex_attention_loop(
     if any(
         env.block_sizes[block_id].from_config(config) != 1
         for block_id in (match.b_block_id, match.h_block_id)
+        if block_id is not None
     ):
         return False
     # (The matcher admits the widths above the pair body's only where the
@@ -4817,8 +4823,9 @@ class CuteBackend(Backend):
             "_cute_flex_coop_lane": "from helion._compiler.cute.flex_score_mod_runtime import coop_lane_map as _cute_flex_coop_lane",
             "_cute_flex_coop_issue": "from helion._compiler.cute.flex_score_mod_runtime import coop_issue as _cute_flex_coop_issue",
             "_cute_flex_lane_below": "from helion._compiler.cute.flex_score_mod_runtime import lane_below as _cute_flex_lane_below",
+            "_cute_flex_lane_limit": "from helion._compiler.cute.flex_score_mod_runtime import lane_limit as _cute_flex_lane_limit",
             "_cute_flex_fmod": "from helion._compiler.cute.flex_score_mod_runtime import fmod as _cute_flex_fmod",
-            "_cute_flex_remainder": "from helion._compiler.cute.flex_score_mod_runtime import remainder_f32 as _cute_flex_remainder",
+            "_cute_flex_remainder": "from helion._compiler.cute.flex_score_mod_runtime import remainder_float as _cute_flex_remainder",
             "_cute_inline_asm_elementwise": "from helion._compiler.cute.inline_asm_helpers import inline_asm_elementwise as _cute_inline_asm_elementwise",
             "_cute_fp8e4m3fn_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_to_float32 as _cute_fp8e4m3fn_to_float32",
             "_cute_fp8e4m3fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_x2_to_float32 as _cute_fp8e4m3fn_x2_to_float32",

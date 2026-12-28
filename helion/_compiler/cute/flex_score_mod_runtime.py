@@ -8,8 +8,8 @@ The renderer (``flash_score_mod.py``) emits calls to these helpers through the
 backend's library-import table (``_cute_flex_tanh``, ``_cute_flex_load_vec``,
 ``_cute_flex_load_run``, ``_cute_flex_load_window``, ``_cute_flex_coop_lane``,
 ``_cute_flex_coop_issue``, ``_cute_flex_lane_below``,
-``_cute_flex_fmod``, ``_cute_flex_remainder``); everything else in a rendered
-hook is plain CuTe DSL scalar code.
+``_cute_flex_lane_limit``, ``_cute_flex_fmod``, ``_cute_flex_remainder``);
+everything else in a rendered hook is plain CuTe DSL scalar code.
 """
 
 from typing import Any
@@ -242,6 +242,15 @@ def lane_below(limit: object, width: int) -> cutlass.Int32:
     return cutlass.Int32(cutlass.select_(full, cutlass.Int32(-1), partial))
 
 
+def lane_limit(limit: object, width: int) -> cutlass.Int32:
+    """An ``Int64`` lane limit clamped to ``[0, width]``, as ``Int32``: the
+    argument of ``lane_below`` for a limit that can leave ``Int32`` (a bound
+    of ``INT32_MAX`` plus one, a bound of ``INT32_MIN`` negated), which
+    narrowing first would wrap."""
+    t = cutlass.max(cutlass.Int64(limit), cutlass.Int64(0))
+    return cutlass.Int32(cutlass.min(t, cutlass.Int64(width)))
+
+
 def fmod(a: object, b: object) -> object:
     """C ``fmod`` / ``torch.fmod``: the remainder takes the dividend's sign.
 
@@ -252,14 +261,17 @@ def fmod(a: object, b: object) -> object:
     return cast("Any", a) % b
 
 
-def remainder_f32(a: Float32, b: Float32) -> Float32:
-    """``torch.remainder`` on fp32: the remainder takes the divisor's sign.
+def remainder_float(a: object, b: object) -> object:
+    """``torch.remainder`` on floats: the remainder takes the divisor's sign.
 
     ``fmod`` then one sign correction, the same recipe as the integer
     ``python_mod`` helper; ``a - floor(a / b) * b`` would lose up to a few
-    ulps through the rounded quotient.
+    ulps through the rounded quotient.  Computed in fp64 for fp64 operands
+    (narrowed to fp32, ``2**24 + 1`` is even) and in fp32 for every
+    narrower dtype, whose values and remainders fp32 holds exactly.
     """
-    r = cutlass.Float32(a) % cutlass.Float32(b)
-    zero = cutlass.Float32(0.0)
-    correct = (r != zero) & ((r < zero) != (cutlass.Float32(b) < zero))
-    return cutlass.Float32(cutlass.select_(correct, r + cutlass.Float32(b), r))
+    kind = cutlass.Float64 if isinstance(a, cutlass.Float64) else cutlass.Float32
+    r = kind(a) % kind(b)
+    zero = kind(0.0)
+    correct = (r != zero) & ((r < zero) != (kind(b) < zero))
+    return kind(cutlass.select_(correct, r + kind(b), r))
