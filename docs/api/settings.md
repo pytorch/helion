@@ -423,7 +423,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
    Timeout in seconds for one precompile subprocess during autotuning (and how long after a render worker's start the
    autotuner waits for it before generating that config's code itself, or twice the longest render of the kernel it
-   has seen where that is longer), and the benchmark worker's deadline for a
+   has seen where that is longer; a CuTe worker still compiling by then has left the code, which is used), and the benchmark worker's deadline for a
    candidate's compile and first call (never below ``autotune_benchmark_timeout``; a candidate past it is recorded as
    failed to compile and the search goes on). The worker's deadline is armed once the worker is ready, so a fresh
    worker's start is not the candidate's, and ``autotune_adaptive_timeout`` lowers it along with the setting. With a
@@ -449,7 +449,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    disables precompile checks altogether. Controlled by
    ``HELION_AUTOTUNE_PRECOMPILE``. In ``"fork"`` mode the CuTe and Triton
    backends also generate candidate code in forked render workers (Triton
-   for kernels on NVIDIA GPUs), ahead of the compiles, and where they rendered
+   for kernels on NVIDIA GPUs), ahead of the compiles, the CuTe workers compile
+   it too, and where they rendered
    candidates of a search without an ``autotune_config_filter``, the workers
    render the simpler configs the search tries in place of its selection after
    it (CuTe: without the load-eviction policies the selected code does not

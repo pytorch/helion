@@ -7,6 +7,7 @@
  "test/test_autodiff.py": 71.7,
  "test/test_autotune_handoff_backends.py": 5.3,
  "test/test_autotuner_accuracy.py": 35.7,
+ "test/test_autotuner_compile_ahead.py": 20.0,
  "test/test_autotuner_configs.py": 1.1,
  "test/test_autotuner_cute_flash.py": 18.1,
  "test/test_autotuner_final_selection.py": 0.3,

@@ -5175,8 +5175,7 @@ def _ensure_cute_dsl_arch_env(args: tuple[object, ...]) -> None:
     desired = _CUTE_DSL_ARCH_CACHE.get(device_index)
     if desired is None:
         if tensor_args:
-            with torch.cuda.device(tensor_args[0].device):
-                major, minor = torch.cuda.get_device_capability(tensor_args[0].device)
+            major, minor = torch.cuda.get_device_capability(tensor_args[0].device)
         else:
             major, minor = torch.cuda.get_device_capability()
         # CUTLASS DSL distinguishes post-Hopper arch variants such as
@@ -5779,20 +5778,11 @@ def _cute_record_raw_launch(
         fastpath.raw_grid = grid
 
 
-def _default_cute_launcher_normalized(
-    cute_kernel: object,
-    grid: tuple[int, ...],
-    args: tuple[object, ...],
-    kwargs: dict[str, object],
-    raw_kwargs: dict[str, object],
-    tried: object = None,
-    context: int | None = None,
-) -> object:
-    """The launch after the entry's relaunch of ``tried`` (the kernel's
-    current fast relaunch state when the entry ran) missed: the current
-    state on the normalized launch, the kernel's other states, else the
-    marshalled path.  ``context`` is the current CUDA context: a state of
-    another one is not tried."""
+def _launch_extents(
+    grid: tuple[int, ...], kwargs: dict[str, object]
+) -> tuple[tuple[int, int, int], tuple[int, int, int], str | None]:
+    """The grid and block of a launch in three dims, and its compile options,
+    which this takes out of the launch's ``kwargs``."""
     block = kwargs.pop("block", (256, 1, 1))
     cute_compile_options = kwargs.pop("cute_compile_options", None)
     if cute_compile_options is not None and not isinstance(cute_compile_options, str):
@@ -5814,7 +5804,61 @@ def _default_cute_launcher_normalized(
         int(block[1]) if len(block) > 1 else 1,
         int(block[2]) if len(block) > 2 else 1,
     )
+    return grid_xyz, block_xyz, cute_compile_options
 
+
+def compile_only_launcher(stream: object) -> Callable[..., None]:
+    """A ``_launcher`` for a generated kernel that compiles what its launch would
+    compile into the disk cache, and launches nothing.
+
+    For a process that must not call the driver (``compile_ahead``).  ``stream``
+    stands for the launch's stream, of which the compile takes the type.  A launch
+    whose operands are copied to aligned ones first is left out: it compiles for
+    the copies.
+    """
+
+    def compile_launch(
+        cute_kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
+    ) -> None:
+        grid_xyz, block_xyz, compile_options = _launch_extents(grid, dict(kwargs))
+        if min(grid_xyz) <= 0:
+            return
+        _cute_refuse_negative_views(args)
+        if _cute_stage_under_aligned_operands(cute_kernel, args) is not None:
+            return
+        _validate_held_layouts(cute_kernel, args)
+        _validate_index_reach(cute_kernel, args)
+        signature = _cute_arg_signature(cute_kernel, args)
+        launch = _build_cached_cute_schema_and_args(
+            cute_kernel, args, grid_xyz, signature=signature
+        )
+        compiled = _get_compiled_cute_launcher(
+            cute_kernel,
+            launch.schema,
+            block_xyz,
+            compile_options=compile_options,
+            arch_args=args,
+        )
+        cast("Any", compiled).compile_to_disk((*launch.launch_args, stream))
+
+    return compile_launch
+
+
+def _default_cute_launcher_normalized(
+    cute_kernel: object,
+    grid: tuple[int, ...],
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    raw_kwargs: dict[str, object],
+    tried: object = None,
+    context: int | None = None,
+) -> object:
+    """The launch after the entry's relaunch of ``tried`` (the kernel's
+    current fast relaunch state when the entry ran) missed: the current
+    state on the normalized launch, the kernel's other states, else the
+    marshalled path.  ``context`` is the current CUDA context: a state of
+    another one is not tried."""
+    grid_xyz, block_xyz, cute_compile_options = _launch_extents(grid, kwargs)
     if grid_xyz[0] <= 0 or grid_xyz[1] <= 0 or grid_xyz[2] <= 0:
         return None
 

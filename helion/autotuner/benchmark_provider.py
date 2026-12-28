@@ -161,6 +161,8 @@ from helion._dist_utils import sync_object
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import MutableMapping
@@ -1014,6 +1016,10 @@ class BenchmarkProvider(abc.ABC):
     # not tell them from other failures, and for a kernel of a process
     # group, whose ranks must count alike and need not decline alike.
     batch_declined_configs: Sequence[Config] = ()
+    # The configs of the batch in progress that are attempted, once each, when the
+    # hook above has said that the budget is spent and they still wait for a turn
+    # because others compiled sooner.
+    last_attempts: Sequence[Config] = ()
 
     @abc.abstractmethod
     def __init__(
@@ -1519,6 +1525,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
         # installs to price the initial population.
         self.batch_configs_started: int = 0
+        # Of those, how many lead the batch with none before them left out: the
+        # configs start in the order in which their render workers finish.
+        self.batch_leading_configs_started: int = 0
         # With a pool, whether a config of the batch in progress has compiled
         # on every rank, as its budget steps learn it (``_budget_step_synced``).
         self._batch_compiled_on_every_rank: bool = False
@@ -4482,7 +4491,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
 
         Returns ``(exceeded, stop)``. ``exceeded`` is whether any rank's hook
         reports the budget exhausted; ``stop`` is whether this step stops for
-        it. A ``protected`` step runs past an exhausted budget: it is one of
+        it. A ``protected`` step runs past an exhausted budget: it is an attempt at
+        one of ``last_attempts``, or one of
         the few attempts the batch still makes while the search has no
         successful measurement (see :meth:`benchmark`), so a budget that runs
         out inside the first batch still yields a measured config instead of
@@ -4652,6 +4662,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             ],
             shape_state=shape_env_state if keeps_loaded_kernels else None,
             longest_render=self._longest_render_seconds,
+            launch_args=self.args,
         )
 
     def comparison_render_jobs(self) -> int:
@@ -4782,6 +4793,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         else:
             self.log.warning(message)
 
+    def _units_as_workers_finish(
+        self, renders: RenderAhead, last: Collection[int]
+    ) -> Iterator[list[int]]:
+        """The batch's configs, one at a time, as the workers of ``renders`` are done
+        with them; those of ``last`` next once the budget is spent."""
+        for index in renders.completion_order(lambda: self.budget_exceeded_fn(), last):
+            yield [index]
+            # What this process rendered meanwhile, the config or an accuracy
+            # baseline, moves the workers' deadline before the next one is picked.
+            renders.note_render(self._longest_render_seconds)
+
     def render_state(self) -> object:
         """The kernel's shape state now (``render_pool.shape_env_state``): a
         source :meth:`render_for_comparison` handed out is the one this
@@ -4801,14 +4823,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         With a precompile pool (``autotune_precompile`` set on a backend that
         supports it) the whole batch is generated first, precompiled in
         parallel, then timed. Without one (CuTe, or precompile disabled)
-        nothing is gained by compiling ahead, so each config is compiled and
-        timed in turn ("streaming"): results exist as soon as the first
+        the configs are compiled and timed one at a time ("streaming"):
+        results exist as soon as the first
         config finishes, and a budget that runs out mid-batch leaves at most
-        one compiled-but-untimed config. A backend whose code generation is
+        one config untimed that this process has compiled or loaded. A backend whose code generation is
         fork-safe (``supports_parallel_render``: CuTe, Triton) renders the
         configs in forked workers ahead of their turn in fork mode (see
         :mod:`helion.autotuner.render_pool`); the parent then only loads the
-        source (and, streaming, JIT-compiles at first call and times). With a
+        source (and, streaming, times it, in the order in which the workers
+        finish outside a process group; a CuTe worker has also compiled it,
+        and what it could not is compiled at the first call here). With a
         pool the batch's precompiles start once every source is loaded.
         Whatever a worker's outcome (source, error, timeout past its
         deadline, no worker at all) the parent compiles the config
@@ -4828,8 +4852,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         check. Once the hook says stop, no further config is compiled or
         timed, and the configs the batch never got to come back as
         ``perf=inf, status="skipped"`` in positional order, so the caller
-        still receives one ``BenchmarkResult`` per input config. The one
-        exception: while the search has no successful measurement, the
+        still receives one ``BenchmarkResult`` per input config. There are two
+        exceptions. Each of ``last_attempts`` that still waits because others
+        compiled sooner is attempted, whatever has been measured. And while the search has no successful measurement, the
         batch still attempts up to ``_BUDGET_EXEMPT_CANDIDATES`` more
         candidates (compiles; with a pool also that many timings of already
         compiled configs, and no further compile once something in the batch
@@ -4875,6 +4900,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
+        self.batch_leading_configs_started = 0
+        started: set[int] = set()
         self._batch_compiled_on_every_rank = False
         self.batch_first_compile_error = None
         declined: list[Config] = []
@@ -4920,13 +4947,25 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         invalid_sources = self._invalid_effective_source_hashes
 
         streaming = not self._precompile_pool_enabled()
-        units: list[list[int]] = (
+        units: Iterable[list[int]] = (
             [[i] for i in range(len(all_configs))]
             if streaming
             else [list(range(len(all_configs)))]
         )
         # Forked workers render the configs ahead of their compile.
         renders = self._render_ahead(all_configs)
+        # The ``last_attempts`` that have not started, by index, the first of each.
+        last: set[int] = set()
+        if streaming and renders is not None and not dist.is_initialized():
+            # Each config is timed when its worker is done with it: a slow compile
+            # does not hold up the ones behind it.  (The ranks of a process group
+            # pair their collectives config by config, in one order.)
+            waiting = ConfigSet(self.last_attempts)
+            for i, config in enumerate(all_configs):
+                if config in waiting:
+                    waiting.discard(config)
+                    last.add(i)
+            units = self._units_as_workers_finish(renders, last)
 
         def record_final_result(
             index: int,
@@ -5027,8 +5066,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 # the search has no successful measurement (streaming times
                 # each at once; with a pool, only while nothing in the batch
                 # has compiled on every rank yet, since compiled configs are
-                # timed first).
-                protected = (
+                # timed first). And so do ``last_attempts``, whatever was measured.
+                protected = i in last or (
                     metrics.num_successful_candidate_measurements == 0
                     and exemptions["compile"] < _BUDGET_EXEMPT_CANDIDATES
                 )
@@ -5040,10 +5079,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 if stop:
                     return False
-                if exceeded:
+                if exceeded and i not in last:
                     exemptions["compile"] += 1
+                last.discard(i)
                 attempted.append(i)
                 self.batch_configs_started += 1
+                started.add(i)
+                while self.batch_leading_configs_started in started:
+                    self.batch_leading_configs_started += 1
                 config = all_configs[i]
                 # Whatever the worker's outcome, the config is compiled here
                 # (its source loaded when the worker produced one, generated
@@ -5154,7 +5197,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     results[i] = results[i]._replace(completed_at=time.perf_counter())
                     no_viable_config = (
                         not compiled
-                        and i == len(all_configs) - 1
+                        and self.batch_configs_started == len(all_configs)
                         and metrics.num_successful_candidate_measurements == 0
                     )
                     self._record_compile_failure(config, e)
@@ -5593,7 +5636,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # ends.
         unit_progress = iter_with_progress(
             units,
-            total=len(units),
+            total=len(all_configs) if streaming else 1,
             description=f"{desc} exploring neighbors",
             enabled=self.settings.autotune_progress_bar and streaming,
         )
@@ -5605,6 +5648,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     renders.close()
                 benchmark_unit(deduplicate_unit(unit))
                 if streaming and not any(results[i].completed_at is None for i in unit):
+                    continue
+                if last:
+                    # The budget ended as this config was picked; those come next.
                     continue
                 # The budget stopped this unit short (nothing is compiled
                 # ahead when streaming, so the rest of the batch is skipped

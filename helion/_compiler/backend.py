@@ -3997,6 +3997,22 @@ class Backend(abc.ABC):
         ``adopt_render_record`` takes it in the searching process."""
         return None
 
+    def compile_in_render_worker(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        code: str,
+        args: Sequence[object],
+    ) -> None:
+        """Runs in a render worker (``autotuner.render_pool``) once the source
+        ``code`` of ``config`` is on its way to the searching process: whatever of
+        the config's compile the worker can leave in a cache that the process
+        which times the config reads.  ``args`` are the search's arguments: the
+        worker reads their types and layouts, not their values, and does not call
+        the driver.  Where this raises, the timing process compiles as without
+        it."""
+        return
+
     def adopt_render_record(
         self, bound: BoundKernel[Any], config: Config, record: object
     ) -> None:
