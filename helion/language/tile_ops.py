@@ -214,13 +214,17 @@ def tile_block_size(tile: TileInterface) -> int:
     raise exc.NotInsideKernel
 
 
+_EXPLICIT_BLOCK_SIZE = "_helion_explicit_block_size"
+
+
 @_decorators.register_fake(tile_block_size)
 def _(tile: torch.SymInt) -> torch.SymInt:
-    return tile
-
-
-# since we return tile above, no codegen is needed for this function.
-# codegen is handled in _get_symnode()
+    # FX keys symbols by SymNode, so this still lowers via _get_symnode.
+    # Mark only the fresh wrapper. The tile and x[tile].size(0) share the
+    # node but describe live lanes when used as factory sizes.
+    size = torch.SymInt(tile.node)
+    setattr(size, _EXPLICIT_BLOCK_SIZE, True)
+    return size
 
 
 @_decorators.ref(tile_block_size)
