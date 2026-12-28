@@ -1147,10 +1147,8 @@ def _capped_bfloat16_minimum(left, right):
     return torch.minimum(torch.minimum(left[0], right[0]), cap), cap
 
 
-# Without dtype asserts: they cast the reduction's fp32 slot to its bf16
-# eager dtype, and the Triton interpreter's fp32-to-bf16 cast flushes the
-# subnormal that compiled code keeps (on the GPU the kernel stores
-# 0x80400000 with or without them).
+# Keep the reduction's fp32 slot. Dtype asserts would insert a cast to
+# its eager bf16 dtype before the store.
 @helion.kernel(
     static_shapes=True,
     autotune_effort="none",
@@ -1412,6 +1410,48 @@ def _select_singleton(a, b):
 
 def _maximum_through_singletons(a, b):
     return torch.where(a.unsqueeze(0) > b, a, b).squeeze(0)
+
+
+def _where_greater(a, b):
+    return torch.where(a > b, a, b)
+
+
+def _add_and_increment(a, b):
+    return a + b + 1.0
+
+
+@onlyBackends(["triton"])
+@helion._testing.skipIfRefEager("interprets the generated combines")
+def test_interpreted_bfloat16_custom_comparison_and_constant(tmp_path, monkeypatch):
+    from triton.runtime.interpreter import InterpreterBuilder
+    from triton.runtime.interpreter import interpreter_builder
+
+    @helion.kernel(static_shapes=True, autotune_effort="none", fast_math=False)
+    def combines(x, high, sums, maximum):
+        for tile in hl.tile(3, block_size=4):
+            high[tile] = hl.associative_scan(_where_greater, x[tile], 0, reverse=True)
+            sums[tile] = hl.associative_scan(
+                _add_and_increment, x[tile], 0, reverse=True
+            )
+        for tile in hl.tile(4, block_size=4):
+            maximum[tile] = hl.reduce(
+                _maximum_through_singletons, x[tile], dim=0, other=-float("inf")
+            )
+        return high, sums, maximum
+
+    x = torch.tensor([-1, -2, -3, -4], dtype=torch.bfloat16)
+    args = (x, torch.empty_like(x[:3]), torch.empty_like(x[:3]), torch.empty_like(x))
+    with cpu_render_target():
+        bound = cpu_bind(combines, args)
+        source = bound.to_code(bound.config_spec.default_config())
+    monkeypatch.delattr(InterpreterBuilder, "get_bf16", raising=False)
+    high, sums, maximum = interpret_triton_selection(
+        source, args, tmp_path / "combines.py", monkeypatch
+    )
+    assert not hasattr(interpreter_builder, "get_bf16")
+    assert high.tolist() == [-1, -2, -3]
+    assert sums.tolist() == [-4, -4, -3]
+    assert maximum.tolist() == [-1] * 4
 
 
 def _mixed_product_through_singletons(a, b):
