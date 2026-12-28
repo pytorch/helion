@@ -50,6 +50,7 @@ from ..compile_environment import CompileEnvironment
 from ..host_function import HostFunction
 from ..output_code_utils import inlined_module_body
 from ..output_header import SOURCE_MODULE
+from .loop_starts import is_arithmetic
 
 if TYPE_CHECKING:
     from triton.runtime.jit import JITFunction
@@ -973,12 +974,13 @@ def _(state: CodegenState) -> ast.AST | list[ast.AST]:
     )
 
     module = _parse_inline_module(formatted, "triton_source")
-    state.device_function.codegen.device_function._raw_inline_names.update(
-        _inline_source_names(module)
-    )
+    function = state.device_function.codegen.device_function
+    function._raw_inline_names.update(_inline_source_names(module))
     statements, result_expr = _parse_triton_source(
         module, require_expression=output_like is not None
     )
+    if statements or not is_arithmetic(cast("ast.expr", result_expr)):
+        function.has_snippet_beyond_arithmetic = True
     for stmt in statements:
         state.add_statement(stmt)
 

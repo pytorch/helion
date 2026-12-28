@@ -20,6 +20,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import xfailIfPallas
 from helion._testing.constant_membership import filtered_collection_predicate
 from helion._testing.constant_membership import filtered_collection_reduction
+from helion.autotuner import BooleanFragment
 import helion.language as hl
 
 
@@ -928,6 +929,95 @@ class TestControlFlowJoins(RefEagerTestBase, TestCase):
             flags = torch.tensor([flag], device=DEVICE, dtype=torch.int32)
             _, result = code_and_output(fn, (x, flags))
             torch.testing.assert_close(result, expected)
+
+    def test_a_loop_hands_one_name_the_value_of_another(self):
+        # Two names start from one value, and the loop gives one of them what
+        # the other holds. Triton took it for unchanged, and it kept its first
+        # value (``helion/_compiler/triton/loop_starts.py``).
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor, flag: int, scale: float) -> torch.Tensor:
+            out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                value = x[tile]
+                last = value
+                for _i in range(3):
+                    last = value
+                    value = value + 1
+                older = x[tile]
+                newer = older
+                for _i in range(4):
+                    older, newer = newer, older + newer
+                # The change is in a branch, in a loop inside the loop.
+                left = x[tile]
+                right = left
+                for _i in range(2):
+                    for _j in range(2):
+                        if flag > 0:
+                            left, right = right, left + right
+                for row, result in enumerate((last, value, older, newer, left, right)):
+                    out[row, tile] = result
+                # Two scalars of one number are one value for Triton.
+                power = hl.full([], scale, dtype=x.dtype)
+                before = hl.full([], scale, dtype=x.dtype)
+                for _i in range(3):
+                    before = power
+                    power = power * 2
+                out[6, tile] = x[tile] + before
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for flag in (0, 1):
+            _, result = code_and_output(fn, (x, flag, 1.5))
+            rows = [x + 2, x + 3, 5 * x, 8 * x, x + 4 * flag * x, x + 7 * flag * x]
+            rows.append(x + 6)
+            torch.testing.assert_close(result, torch.stack(rows), rtol=0, atol=0)
+
+    @skipIfRefEager("the config of a tunable")
+    def test_a_loop_behind_a_branch_that_the_config_decides(self):
+        # Triton decides ``if use_add`` while it compiles: with the tunable the
+        # two names start from one value, and without it they do not.
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            use_add = hl.register_tunable("use_add", BooleanFragment())
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                value = x[tile]
+                last = value + 1
+                if use_add:
+                    last = value
+                for _i in range(3):
+                    last = value
+                    value = value + 1
+                out[tile] = last
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        for use_add in (True, False):
+            code, result = code_and_output(fn, (x,), block_size=32, use_add=use_add)
+            torch.testing.assert_close(result, x + 2, rtol=0, atol=0)
+            if _get_backend() == "triton":
+                self.assertEqual("= tl.where(True, " in code, use_add)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("hl.inline_triton")
+    def test_a_snippet_reads_a_loop_variable(self):
+        @helion.kernel(static_shapes=False)
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                value = x[tile]
+                last = value
+                for _i in range(3):
+                    last = value
+                    value = value + 1
+                out[tile] = hl.inline_triton(
+                    "{0} + 1.0", args=(last,), output_like=last
+                )
+            return out
+
+        x = torch.arange(300, dtype=torch.float32, device=DEVICE)
+        _, result = code_and_output(fn, (x,))
+        torch.testing.assert_close(result, x + 3, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
