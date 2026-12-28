@@ -23,7 +23,9 @@ from ...ast_extension import create
 from ...ast_extension import expr_from_string
 from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
+from ...compile_environment import _is_supported_tensor_input_source
 from ..cutedsl_compat import emit_pipeline_advance
+from ..state import cute_env_state
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -227,8 +229,8 @@ def plan_aux_producer_body(
     # per-CTA aux tile shape is ``(bm/2, bn)`` and the per-CTA
     # M tile coord is the global M tile (without the cluster
     # ``// 2`` reduction — each CTA in the cluster handles its
-    # own row stripe). The N coord is shared across cluster
-    # (cluster_n=1 is the only validated runtime).
+    # own row stripe). The N coord is the CTA's own: a 2x2 cluster
+    # (cluster_n=2) pairs two N tiles of one tile stream.
     #
     # Critical correctness invariant: the consumer-side per-CTA
     # subtile count is
@@ -302,12 +304,12 @@ def plan_aux_producer_body(
         tile_n_expr = n_source
 
     # Cooperative-copy thread layout. Single C-input warp has
-    # 32 lanes; lay them out row-major as (M_threads, N_threads)
-    # = (4, 8) so each lane reads a contiguous N chunk
-    # (innermost dim) and 8 lanes cover the N axis. The val
-    # layout pulls 128 bits per copy atom — the largest power
-    # of two that divides both ``bn * dtype_bits`` and 128. For
-    # bf16 with bn=256 that's 128 bits = 8 elements.
+    # 32 lanes; lay them out row-major as (M_threads, N_threads),
+    # (4, 8) where the subtile admits it, so each lane reads a
+    # contiguous N chunk (innermost dim) and the N lanes cover the
+    # N axis. The val layout pulls up to 128 bits per copy atom,
+    # 8 bf16 elements: the layout and the width are chosen per
+    # operand below (``_cute_aux_copy_layout``).
     # ``make_tiled_copy_tv`` lifts the per-lane chunk to a
     # ``(thr_layout × val_layout)`` partition and ``cute.copy``
     # iterates the tile under the lane's get_slice(lane_idx).
@@ -492,14 +494,67 @@ def plan_aux_producer_body(
             # implied stride alignment cannot satisfy at IR-build
             # time (the host pointer is 16-byte aligned, but the
             # minimum row stride is 1 element = 16 bits for bf16).
-            # ``CopyUniversalOp`` lowers to a SIMT ld/st pair whose
-            # vectorization is driven at runtime by the host
-            # pointer's actual alignment.
+            # ``CopyUniversalOp`` lowers to a SIMT ld/st pair of the
+            # width chosen below.
             # Use the actual shared epilogue subtile, not (bm, bn): a
             # fixed 4x64 BF16 copy over a 128x32 subtile aliases shared
             # destinations and reads beyond the final global N tile.
             # Resolve each descriptor independently because its dtype
             # determines the number of contiguous values in 128 bits.
+            # A vector is a contiguous run along the operand's last
+            # dimension: a strided or column-major view takes single
+            # elements (the 128-bit atom read its neighbours in memory
+            # instead), and so does an operand whose traced strides do not
+            # hold for the code being generated. For contiguous rows the
+            # width comes from the launch tensor when CuTe compiles the
+            # kernel, which verifies the atom against a row's pointer ("S
+            # ptr alignment (16 bits) does not meet requirement (128 bits)
+            # of atom universal_copy<f16, 128 b>"): ``launch_row_copy_bits``.
+            # A layout CuTe gets at run time is not verified, and the
+            # kernel compiled for it serves every later launch: it copies
+            # 128 bits only for an operand that is itself an argument,
+            # whose strides the dispatch holds to the trace's, with a
+            # storage that arguments alone own, in a kernel whose host
+            # code is all on the list of what the key holds
+            # (``unlisted_host_code``: no call that could restride the
+            # argument in place behind the dispatch). Any other operand
+            # takes single elements there: a view that the host code
+            # makes, whose strides can come from a value no key holds
+            # (``as_strided`` by a global's strides); a module global,
+            # which the generated code reads at each launch at whatever
+            # strides it has then; a tensor that an epilogue callable
+            # captures, which has no replayable input source here (the
+            # callable's key holds its strides only for a plain function
+            # of a static-shape kernel); an allocation of the kernel's own.
+            env = CompileEnvironment.current()
+            operand = desc.host_tensor_val
+            strides = tuple(operand.stride())
+            if (
+                type(strides[-1]) is int
+                and strides[-1] == 1
+                and env.traced_strides_hold(operand)
+                and (
+                    env.dispatch_guards_enforced
+                    or all(type(stride) is int for stride in strides)
+                )
+            ):
+                storage = operand.untyped_storage()
+                is_argument = (
+                    operand in env.input_sources
+                    and cute_env_state(env).unlisted_host_code is None
+                    and all(
+                        _is_supported_tensor_input_source(source)
+                        for tensor, source in env.input_sources.items()
+                        if tensor.untyped_storage() == storage
+                    )
+                )
+                runtime_copy_bits = 128 if is_argument else dtype_bits
+                max_copy_bits = (
+                    f"_cute_aux_launch_copy_bits({gmem_aux_tile_var}, "
+                    f"{dtype_bits}, {runtime_copy_bits})"
+                )
+            else:
+                max_copy_bits = str(dtype_bits)
             m_threads = device_function.new_var(
                 f"tcgen05_aux_copy_m_threads_{desc_idx}"
             )
@@ -509,8 +564,6 @@ def plan_aux_producer_body(
             num_copy_elems = device_function.new_var(
                 f"tcgen05_aux_copy_values_{desc_idx}"
             )
-            # The rows of a column-major input are not adjacent in memory.
-            adjacent = env.known_equal(desc.host_tensor_val.stride(-1), 1)
             setup.extend(
                 [
                     statement_from_string(
@@ -518,7 +571,7 @@ def plan_aux_producer_body(
                         "cutlass.const_expr(_cute_aux_copy_layout("
                         f"cute.size({aux_epi_tile_var}[0]), "
                         f"cute.size({aux_epi_tile_var}[1]), "
-                        f"{dtype_bits}{'' if adjacent else ', adjacent=False'}))"
+                        f"{dtype_bits}, {max_copy_bits}))"
                     ),
                     statement_from_string(
                         f"{tiled_copy_var} = cute.make_tiled_copy_tv("

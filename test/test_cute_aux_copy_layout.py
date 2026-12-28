@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ pytest.importorskip("cutlass")
 pytest.importorskip("cutlass.cute")
 
 
+from helion._compiler.cute.aux_copy_layout import launch_row_copy_bits
 from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout
 from helion._compiler.cute.mma_support import get_cute_mma_support
 from helion._testing import DEVICE
@@ -58,6 +60,44 @@ def test_aux_copy_layout_narrow_vectors_and_mixed_dtypes() -> None:
     assert select_aux_copy_layout(8, 4, 16) == (8, 4, 1)
 
 
+@pytest.mark.cpu_only
+def test_aux_copy_layout_caps_the_vector_at_the_pointer_alignment() -> None:
+    # (a base 2, 4 or 8 bytes off a 16-byte boundary)
+    assert select_aux_copy_layout(128, 64, 16, 16) == (4, 8, 1)
+    assert select_aux_copy_layout(128, 64, 16, 32) == (4, 8, 2)
+    assert select_aux_copy_layout(128, 64, 16, 64) == (4, 8, 4)
+    assert select_aux_copy_layout(128, 64, 16, 128) == (4, 8, 8)
+    for max_copy_bits in (8, 24):
+        with pytest.raises(ValueError):
+            select_aux_copy_layout(128, 64, 16, max_copy_bits)
+
+
+@pytest.mark.cpu_only
+def test_launch_row_copy_bits_reads_the_launch_tensors_rows() -> None:
+    def tile(alignment: int, *stride: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            stride=stride, iterator=SimpleNamespace(alignment=alignment)
+        )
+
+    assert launch_row_copy_bits(tile(16, 1024, 1), 16) == 128
+    # a base 2 bytes off
+    assert launch_row_copy_bits(tile(2, 1032, 1), 16) == 16
+    # an aligned base, rows 2056 and 2058 bytes apart
+    assert launch_row_copy_bits(tile(16, 1028, 1), 16) == 64
+    assert launch_row_copy_bits(tile(8, 1029, 1), 16) == 16
+    # a row vector viewed with a zero M stride
+    assert launch_row_copy_bits(tile(16, 0, 1), 16) == 128
+    # a layout CuTe gets at run time is copied without the check, at the
+    # width the caller holds for it: an operand whose strides no key of the
+    # binding holds takes single elements
+    assert launch_row_copy_bits(tile(2, object(), 1), 16) == 128
+    assert launch_row_copy_bits(tile(2, object(), 1), 16, 16) == 16
+    assert launch_row_copy_bits(tile(16, 1024, 1), 16, 16) == 128
+    # no contiguous run, static or beside a runtime row pitch
+    assert launch_row_copy_bits(tile(16, 2048, 2), 16) == 16
+    assert launch_row_copy_bits(tile(16, object(), 2), 16) == 16
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -90,7 +130,7 @@ def test_aux_copy_layout_last_row_last_subtile_bounds() -> None:
 
 def test_aux_copy_layout_of_separate_columns_takes_one_value() -> None:
     for dtype_bits in (8, 16, 32, 64):
-        assert select_aux_copy_layout(128, 32, dtype_bits, adjacent=False) == (4, 8, 1)
+        assert select_aux_copy_layout(128, 32, dtype_bits, dtype_bits) == (4, 8, 1)
 
 
 @pytest.mark.parametrize("mixed", [False, True])
