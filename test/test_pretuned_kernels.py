@@ -2693,6 +2693,37 @@ def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
     )
 
 
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "glm5_4_attn_front_tp4",
+        "glm5_4_attn_out_tp4",
+        "glm5_4_indexer_tp4",
+        "glm5_4_dense_tp4",
+        "glm5_4_draft_tp4",
+        "glm5_4_draft_moe_tp4",
+        "glm5_4_embed_tp4",
+        "glm5_4_lm_head_tp4",
+    ],
+)
+def test_glm5_4_megakernels_check_on_four_ranks(name: str) -> None:
+    # GLM-5.4 (GlmLoop) on GLM-5.3's kernels: the Hadamard index keys and
+    # queries, and a later loop cycle's dual bank (cycle 0's top-k picks with
+    # the layer's own window in one softmax). Each check compares every rank
+    # with its torch reference up to 256K keys, and a second launch bitwise.
+    # The dense layers' MLP, the step's embedding and the MTP draft's MKs (eh +
+    # LM head, MoE) check against their torch references at the verify / draft
+    # windows; the verify's vocab-shard LM head against Flash's gathered logits.
+    _run_on_four_ranks(
+        name, "--check", directory=PRETUNED_KERNELS_DIR / "megakernels" / "glm5_4_tp4"
+    )
+
+
 MISTRAL5_FLASH_MKS = (
     "m5f_gdp_tp4",
     "m5f_attn_front_tp4",
