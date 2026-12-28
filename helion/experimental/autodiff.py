@@ -3311,11 +3311,25 @@ class FXToHelionConverter:
         self.primal_to_name = {
             i + 1: m.tensor_name for i, m in enumerate(input_mappings)
         }
-        # The inputs whose values the backward reads.
-        self._read_inputs = frozenset(
-            self.primal_to_name.get(int(node.name.split("_")[1]))
+        # The inputs whose values the backward reads. primals_N numbers every
+        # placeholder of the compute graph, init_* placeholders included.
+        names = {m.placeholder_name: m.tensor_name for m in input_mappings}
+        primal_names = (
+            [names.get(ph.name) for ph in compute_graph.find_nodes(op="placeholder")]
+            if compute_graph is not None
+            else list(names.values())
+        )
+        live = [
+            int(node.name.split("_")[1])
             for node in backward_graph.find_nodes(op="placeholder")
             if node.users and node.name.startswith("primals_")
+        ]
+        self._read_inputs = (
+            frozenset(names.values())
+            if any(i > len(primal_names) for i in live)
+            else frozenset(
+                name for i in live if (name := primal_names[i - 1]) is not None
+            )
         )
         # The backward would read such an input otherwise than the forward
         # (_extract_forward_whole_inputs); a backward that reads none of its

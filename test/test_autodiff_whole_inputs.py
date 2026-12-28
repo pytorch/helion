@@ -175,6 +175,20 @@ def _grid_rows_weighted(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _summed_rows_and_count(
+    x: torch.Tensor, t: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        acc = hl.zeros([tile_m], dtype=torch.float32)
+        for tile_k in hl.tile(x.size(1)):
+            acc = acc + x[tile_m, tile_k].sum(-1)
+        counts = (t[:, None] < y[tile_m].unsqueeze(0)).sum(0)
+        out[tile_m] = acc + counts * y[tile_m]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
     for tile in hl.tile(x.size(0), block_size=64):
@@ -248,6 +262,19 @@ def test_inserted_axis_after_whole_slice_is_rejected() -> None:
             helion.exc.AutodiffNotSupported, match="axis inserted after a sliced one"
         ):
             _backward(kernel, torch.ones_like(args[0]), *args)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_inserted_axis_read_beside_an_init_is_rejected() -> None:
+    # The zeros of acc come first among the compute graph's placeholders,
+    # so the backward's read of t is primals_3, not the second input's.
+    x = torch.randn(64, 32)
+    t = torch.randn(64)
+    y = torch.randn(64)
+    with pytest.raises(
+        helion.exc.AutodiffNotSupported, match="axis inserted after a sliced one"
+    ):
+        _backward(_summed_rows_and_count, torch.ones(64), x, t, y)
 
 
 @skipIfRefEager("reads compiler state, which ref mode does not build")
