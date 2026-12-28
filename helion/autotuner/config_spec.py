@@ -717,7 +717,7 @@ class MemoryOpFact(NamedTuple):
     # ``table[ids[tile], :]``, k for k ids per token. Such an op is addressed once per index
     # element, however long the gathered axis is, so its footprint is this, not
     # ``subscript_extents`` or ``accessed_numel``. A scalar subscript selects one element, a
-    # grid index included (``subscript_extents`` charges other ops a grid index's whole axis).
+    # grid index included.
     # ``None`` for any other op, and for a region without such a numel: one that is not linear
     # in a tunable block size (a size of ``tile // 2``, or two index tensors over one tile), or
     # one that depends on a registered tunable.
@@ -773,6 +773,9 @@ class MemoryOpFact(NamedTuple):
     #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
     #   one element broadcasts, and is no such dim.
     relied_block_ids: tuple[int, ...] = ()
+    # For a region sized by registered tunables, the initial width for
+    # warp selection. Other widths must still fit the register budget.
+    default_gather_numel: int | None = None
 
 
 class AccumulatorFact(NamedTuple):
