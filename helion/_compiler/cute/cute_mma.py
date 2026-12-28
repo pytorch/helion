@@ -217,6 +217,7 @@ from .tcgen05.dual_b import DualBMatch
 from .tcgen05.dual_b import match_dual_b_pair
 from .tcgen05.epilogue_dag import Tcgen05StagedEpilogue
 from .tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
+from .tcgen05.epilogue_dag import staged_store_extents
 from .tcgen05.fixed_n import Tcgen05FixedNInfo
 from .tcgen05.fixed_n import analyze_fixed_n_rhs
 from .tcgen05.k_parts import KPartsMatch
@@ -25566,6 +25567,17 @@ def plan_tcgen05_pipeline(
     tcgen05_sinks_only_value = fx_node is not None and tcgen05_sinks_only(
         cg.codegen_graphs, fx_node
     )
+    # The threads of a staged epilogue store a tile that TMA cannot.
+    staged = (
+        None
+        if fx_node is None
+        else analyze_tcgen05_staged_epilogue(cg.codegen_graphs, fx_node)
+    )
+    tcgen05_staged_thread_store = (
+        staged is not None
+        and staged.has_tile_store
+        and not staged_store_extents(env, staged, tcgen05_mma_bn).tma_columns
+    )
     tcgen05_skinny_tma_store_ok = False
     if (
         tcgen05_skinny_swap_ab
@@ -25619,6 +25631,7 @@ def plan_tcgen05_pipeline(
         and (not tcgen05_skinny_swap_ab or tcgen05_skinny_tma_store_ok)
         and not tcgen05_dual_b_swapped
         and tcgen05_output_tma_store_proven
+        and not tcgen05_staged_thread_store
         and (
             not tcgen05_merged_shapes
             or all(env.config_spec._cute_tcgen05_config.materialized_output_tma_legal)

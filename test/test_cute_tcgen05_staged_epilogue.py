@@ -14,6 +14,8 @@ Covers all multi-stage and sub-group regimes lowered through one shared
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -26,6 +28,11 @@ from helion._compiler.cute.tcgen05_config import seeds
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import grouped_config
+from helion._testing.cute_row_reduction import grouped_rotary
+from helion._testing.cute_row_reduction import packed_fp4_pairs
+from helion._testing.cute_row_reduction import packed_signs
+from helion._testing.cute_row_reduction import paired_unit_rows
 from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
@@ -261,6 +268,107 @@ def test_staged_store_view(strides: tuple[int, int]) -> None:
         else:
             assert "'kind': 'tcgen05_d_tma'" not in code
             assert "_helion_cute_compiled_dtypes = {2: 'cutlass.BFloat16'}" in code
+
+
+def _staged_store_code(
+    kernel: helion.Kernel, args: tuple[torch.Tensor, ...], config: helion.Config | None
+) -> str:
+    bk = kernel._bind_isolated(args)
+    code = bk.to_code(config or bk.config_spec.default_config())
+    # Without a TMA store no wrapper passes the descriptor of the output that
+    # the kernel prefetches on entry: "name 'tcgen05_tma_store_atom' is not
+    # defined".
+    body = code.split("@cute.kernel\ndef ")[1]
+    parameters = body.split("):", 1)[0]
+    for atom in re.findall(r"prefetch_descriptor\((\w+)\)", body):
+        assert atom in parameters
+    return code
+
+
+@pytest.mark.parametrize("rows, n", [(1023, 128), (640, 97)])
+def test_staged_store_into_fewer_rows(rows: int, n: int) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 64), dtype=torch.bfloat16)
+        w = torch.empty((n, 64), dtype=x.dtype)
+        out = torch.empty((1024, 128), dtype=x.dtype)[:rows, :n]
+        code = _staged_store_code(staged_row_sum_into, (x, w, out), None)
+    assert "'kind': 'tcgen05_d_tma'" in code
+    # The map stops at the output's rows, and the tiles keep their positions.
+    assert f"'d_extents': [{rows}, {n}]" in code
+    assert f"'d_grid_extents': [1024, {n}]" in code
+
+
+_PACKED = helion.Config(block_sizes=[128, 64], pid_type="flat")
+
+
+def _fp4_config(factor: int | None) -> helion.Config:
+    if factor is None:
+        return _PACKED
+    return helion.Config(**{**_PACKED.config, "tcgen05_tile_factor": factor})
+
+
+def test_packed_store_ends_its_map_on_a_packet() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((256, 144), dtype=x.dtype)
+        out = torch.empty((1024, 128), dtype=torch.uint8)
+        scale = torch.empty(1024, 9)
+        code = _staged_store_code(packed_signs, (x, w, out[:1000, :72], scale), _PACKED)
+        # A row of 8 bytes has no whole packet. Threads store all of it.
+        narrow = _staged_store_code(packed_signs, (x, w, out[:, :8], scale), _PACKED)
+    # TMA writes whole packets, so bytes 64 to 71 of a row are stored directly.
+    assert "'d_extents': [1000, 72], 'd_tma_extents': [1000, 64]" in code
+    assert "'d_grid_extents': [1024, 72]" in code
+    assert ">= cutlass.Int32(64):" in code
+    assert "'kind': 'tcgen05_d_tma'" not in narrow
+    assert "[1] // cutlass.Int32(2)), (1024, 8)) and cute.elem_less(" in narrow
+
+
+@pytest.mark.parametrize(
+    "rows, n, pitch, factor, tma",
+    [
+        (512, 128, 128, 4, True),
+        (100, 128, 128, 4, True),
+        # Rows that start in the middle of a packet.
+        (512, 128, 136, 4, False),
+        # Tiles of 16 columns, the default, hold eight bytes in each row.
+        (512, 128, 128, None, False),
+        (512, 120, 128, None, False),
+    ],
+)
+def test_fp4_pairs_store_whole_packets(
+    rows: int, n: int, pitch: int, factor: int | None, tma: bool
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 64), dtype=torch.bfloat16)
+        w = torch.empty((n, 2, 64), dtype=x.dtype)
+        out = torch.empty((520, pitch), dtype=torch.uint8)[:rows, :n]
+        args = x, w, out, torch.empty(512, n // 8)
+        code = _staged_store_code(packed_fp4_pairs, args, _fp4_config(factor))
+    assert ("'d_fp4_storage': True" in code) == tma
+    stored = re.search(r"\bout\[.*\] = tcgen05_st_fp4_u8\w*\[_st_d\]", code)
+    assert (stored is not None) == (not tma)
+    # Each later tile of the product would write over the one tile of 100 rows.
+    assert ("'d_extents': [100, 128]" in code) == (rows == 100)
+    assert ("'d_grid_extents': [512, 128]" in code) == (rows == 100)
+
+
+def test_head_view_with_fewer_rows() -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((1024, 256), dtype=torch.bfloat16)
+        w = torch.empty((4, 64, 2, 256), dtype=x.dtype)
+        cos = torch.empty(1024, 64)
+        out = torch.empty((1024, 4, 64, 2), dtype=x.dtype)[:1000]
+        config = grouped_config(256, 2)
+        code = _staged_store_code(grouped_rotary, (x, w, cos, cos, out), config)
+        # One group, out[row, pair, 0:2].
+        args = x, w[0], out[:, 0]
+        single = _staged_store_code(paired_unit_rows, args, _PACKED)
+    # The view of out[:1000] had 1024 rows, and TMA wrote rows 1000 to 1023.
+    assert "'d_flat_view': {'rank': 4, 'shape': [1000, 512]" in code
+    assert "'d_grid_extents': [1024, 512]" in code
+    assert "'d_flat_view': {'rank': 3, 'shape': [1000, 128]" in single
+    assert "'d_grid_extents': [1024, 128]" in single
 
 
 def test_staged_warp_pair_uses_same_tile_for_tmem_and_tma() -> None:

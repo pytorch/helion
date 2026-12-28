@@ -170,9 +170,10 @@ class Tcgen05StaticTensorMap:
 
     A map takes its extents from the launch's tensor and clips at them, but
     for two kinds whose extents are the plan's whatever tensor a launch
-    brings, so that the tensor has to hold them.  Over a destination larger
-    than the GEMM the map stops at the GEMM's rows and columns: ``extents``
-    are those, the fewest elements of the tensor's last two dimensions.  A
+    brings, so that the tensor has to hold them.  Over a destination of another
+    size than the GEMM the map stops at the rows and columns that both have:
+    ``extents`` are those, the fewest elements of the tensor's last two
+    dimensions.  A
     radix store's map is the hierarchical layout of the plan, which the bind
     proved over its destination: ``radix_store`` gives each dimension of the
     tensor the fewest elements that hold the store and, in bytes, the stride
@@ -835,8 +836,8 @@ def tcgen05_static_tensor_maps(
         else:
             view = (0, 1)
         along_m = nm or bool(plan.get("d_column_major"))
-        # A destination larger than the GEMM, which the plan records in the
-        # M,N orientation: the view stops at the GEMM's rows and columns.
+        # A destination of another size than the GEMM, which the plan records in
+        # the M,N orientation: the view stops at the rows and columns of both.
         extents = cast("tuple[int, int] | None", _plan_order(plan, "d_extents"))
         extent_dims = (
             (0, 2)

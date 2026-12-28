@@ -40,8 +40,8 @@ from ..state import cute_codegen_state
 from ..strategies import tcgen05_two_cta_m128_epilogue_tile_expr
 from ..tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 from ..tcgen05_constants import tcgen05_default_epilogue_tile_size
-from ..tcgen05_constants import tcgen05_tma_store_extent
 from .epilogue_dag import stage2_safe_for_vector_s1b
+from .epilogue_dag import staged_store_extents
 from .pointwise_epilogue import _TENSORSSA_DTYPE_STR
 from .pointwise_epilogue import LoweredFxDag
 from .pointwise_epilogue import emit_fx_dag
@@ -565,14 +565,7 @@ def codegen_tcgen05_staged_epilogue(
     if plan.is_subgroup_only:
         df.cute_state.tcgen05.tile_factor_applied = True
 
-    tile_store = next(
-        (
-            s
-            for s in plan.stores
-            if s.kind in ("tile_tma", "tile_tma_nibble_pack", "paired_tile_tma")
-        ),
-        None,
-    )
+    tile_store = next(iter(plan.tile_stores), None)
     has_tile_store = tile_store is not None
     is_nibble_pack = (
         tile_store is not None and tile_store.kind == "tile_tma_nibble_pack"
@@ -596,9 +589,7 @@ def codegen_tcgen05_staged_epilogue(
         )
     )
     epi_tile_m = cta_m
-    is_half_width_store = is_nibble_pack or (
-        plan.paired_even_odd and plan.is_subgroup_only and not is_fp4_e2m1
-    )
+    is_half_width_store = plan.stores_packed_pairs and not is_fp4_e2m1
     if ownership == "warp_pair":
         if value.has_explicit_epilogue_tile or is_half_width_store:
             raise exc.BackendUnsupported(
@@ -673,33 +664,13 @@ def codegen_tcgen05_staged_epilogue(
     tma_d_tensor = ""
     d_flat_head_dim0 = False
     d_name = ""
-    tma_n = logical_full_n
-    different_rows = False
+    full_n = plan.store_columns
+    store_m, store_n, tma_n, different_size = plan.m_size, full_n, 0, False
     if tile_store is not None:
-        dest = tile_store.tensor
-        d_name = df.tensor_arg(dest).name
+        d_name = df.tensor_arg(tile_store.tensor).name
         df.placeholder_args.add(d_name)
-        # An ordinary matrix has one output per accumulator coordinate. Packed
-        # pairs and head views use their own map of those coordinates below.
-        if dest.ndim == 2 and not is_half_width_store and not is_fp4_e2m1:
-            from ..cute_mma import _tcgen05_tma_matrix_major
-            from .store_epilogue import tcgen05_tma_store_destination_problems
-
-            # out[tile_m, :] binds the width, but the destination may have
-            # fewer or more rows than the GEMM. Clip to their intersection.
-            rows = dest.shape[0]
-            different_rows = not env.known_equal(rows, plan.m_size)
-            tma_n = (
-                tcgen05_tma_store_extent(logical_full_n, dest.element_size())
-                if _tcgen05_tma_matrix_major(dest) == "row"
-                and not tcgen05_tma_store_destination_problems(env, dest)
-                and (
-                    not different_rows
-                    or (isinstance(rows, int) and rows >= plan.m_size)
-                )
-                else 0
-            )
-    use_tma = has_tile_store and tma_n > 0
+        store_m, store_n, tma_n, different_size = staged_store_extents(env, plan, bn)
+    use_tma = tma_n > 0
     if use_tma:
         assert tile_store is not None
         tma_d_atom = value.tma_store_atom or df.new_var("tcgen05_st_tma_atom")
@@ -722,10 +693,10 @@ def codegen_tcgen05_staged_epilogue(
                 epi_tile_n=store_epi_tile_n,
                 d_store_box_n=store_epi_tile_n,
             )
-        if tma_n < logical_full_n or different_rows:
-            d_plan["d_extents"] = [plan.m_size, logical_full_n]
-        if tma_n < logical_full_n:
-            d_plan["d_tma_extents"] = [plan.m_size, tma_n]
+        if tma_n < store_n or different_size:
+            d_plan["d_extents"] = [store_m, store_n]
+        if tma_n < store_n:
+            d_plan["d_tma_extents"] = [store_m, tma_n]
         if is_fp4_e2m1:
             d_plan["d_fp4_storage"] = True
         if plan.head_block_id is not None and tile_store.tensor.ndim >= 3:
@@ -763,7 +734,7 @@ def codegen_tcgen05_staged_epilogue(
                     checks = [[1, 2, int(tile_store.tensor.shape[2])]]
                 d_plan["d_flat_view"] = {
                     "rank": tile_store.tensor.ndim,
-                    "shape": [plan.m_size, plan.head_count * logical_full_n],
+                    "shape": [store_m, plan.head_count * full_n],
                     "min_sizes": min_sizes,
                     "stride_dims": [0, last_dim],
                     "contig_checks": checks,
@@ -772,16 +743,24 @@ def codegen_tcgen05_staged_epilogue(
             # Headless rank-3 paired output ``[M, J, 2]`` -> flat ``[M, 2 * J]``.
             d_plan["d_flat_view"] = {
                 "rank": 3,
-                "shape": [plan.m_size, logical_full_n],
+                "shape": [store_m, full_n],
                 "min_sizes": [int(s) for s in tile_store.tensor.shape],
                 "stride_dims": [0, 2],
                 "contig_checks": [[1, 2, int(tile_store.tensor.shape[2])]],
             }
+        if (store_m, store_n) != (plan.m_size, full_n):
+            # With 100 rows and tiles of 128 the coordinates of the output
+            # would hold one tile with stride zero, and tile 1 would write
+            # over it. Give them the tiles of the product.
+            d_plan["d_grid_extents"] = [plan.m_size, plan.head_count * full_n]
         cute_codegen_state(state.codegen).wrapper_plans.append(d_plan)
     elif tile_store is not None:
         # Without a D descriptor the launch still has to check the cast in
         # rD.store(y.to(cutlass.BFloat16)) against the output's dtype.
-        df.cute_state.tcgen05.compiled_dtypes[d_name] = tile_dtype_str
+        # Threads store FP4 pairs as the bytes of the output.
+        df.cute_state.tcgen05.compiled_dtypes[d_name] = (
+            "cutlass.Uint8" if is_fp4_e2m1 else tile_dtype_str
+        )
 
     # 1. Kernel-scope SMEM allocations (sD, c_pipe, exchange buffer for warp_pair).
     prefix_lines: list[str] = []
@@ -1052,9 +1031,20 @@ def codegen_tcgen05_staged_epilogue(
         # On a BF16 view of 97 columns with a 128-element pitch, TMA writes
         # columns 0..95. Each thread stores its value at column 96 only. If
         # the pitch or base cannot be encoded, the same loop starts at 0.
-        if tma_n < logical_full_n:
+        # A row of 72 bytes, q[row, col // 2], ends in the middle of a packet
+        # as well: TMA writes bytes 0..63 and each thread the other eight.
+        if tma_n < store_n:
             coord = f"{sub_coords_var}[_st_d]"
-            guard = f"cute.elem_less({coord}, ({plan.m_size}, {logical_full_n}))"
+            stored = ttr_rout
+            if plan.stores_packed_pairs:
+                pair = f"{sub_coords_var}[2 * _st_d]"
+                coord = f"({pair}[0], {pair}[1] // cutlass.Int32(2))"
+            if is_fp4_e2m1:
+                stored = df.new_var("tcgen05_st_fp4_u8")
+                lines.append(
+                    f"{stored} = cute.recast_tensor({ttr_rout}, cutlass.Uint8)"
+                )
+            guard = f"cute.elem_less({coord}, ({store_m}, {store_n}))"
             if tma_n:
                 guard += f" and {coord}[1] >= cutlass.Int32({tma_n})"
             else:
@@ -1062,13 +1052,14 @@ def codegen_tcgen05_staged_epilogue(
                 # can have fewer rows or columns than the compiled product.
                 guard += f" and cute.elem_less({coord}, {d_name}.shape)"
             direct = (
-                f"for _st_d in cutlass.range_constexpr(cute.size({ttr_rout})):\n"
+                f"for _st_d in cutlass.range_constexpr(cute.size({stored})):\n"
                 f"    if {guard}:\n"
-                f"        {d_name}[{coord}[0], {coord}[1]] = {ttr_rout}[_st_d]"
+                f"        {d_name}[{coord}[0], {coord}[1]] = {stored}[_st_d]"
             )
+            tile_n = bn // 2 if plan.stores_packed_pairs else bn
             if tma_n and logical_full_n > bn:
                 direct = (
-                    f"if {n_tile_coord_expr} == cutlass.Int32({tma_n // bn}):\n"
+                    f"if {n_tile_coord_expr} == cutlass.Int32({tma_n // tile_n}):\n"
                     + textwrap.indent(direct, "    ")
                 )
             lines.append(direct)

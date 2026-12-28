@@ -9,7 +9,13 @@ import torch
 import helion
 from helion._compiler.cute.tcgen05_config import repair
 from helion._testing import DEVICE
+from helion._testing.cute_row_reduction import e2m1_code
 from helion._testing.cute_row_reduction import full_width_store
+from helion._testing.cute_row_reduction import grouped_config
+from helion._testing.cute_row_reduction import grouped_rotary
+from helion._testing.cute_row_reduction import packed_fp4_pairs
+from helion._testing.cute_row_reduction import packed_signs
+from helion._testing.cute_row_reduction import paired_unit_rows
 from helion._testing.cute_row_reduction import scale_by_row_sum
 from helion._testing.cute_row_reduction import staged_pair_config
 from helion._testing.cute_row_reduction import staged_rounded_row_sum
@@ -56,6 +62,105 @@ def test_staged_store_view(pitch: int | None) -> None:
             )
             assert (buf[rows:] == torch.inf).all()
             assert (buf[:, columns:] == torch.inf).all()
+
+
+@pytest.mark.parametrize("rows, n", [(1023, 128), (100, 64), (640, 97)])
+def test_staged_store_into_fewer_rows(rows: int, n: int) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (1024, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-3, 4, (n, 256), device=DEVICE).bfloat16()
+    buf = torch.full((1024, 128), torch.inf, dtype=x.dtype, device=DEVICE)
+    args = x, w, buf[:rows, :n]
+    config = helion.Config(block_sizes=[128, 64], pid_type="flat")
+    staged_row_sum_into.bind(args).compile_config(config)(*args)
+    y = (x.float() @ w.float().T).bfloat16().float()
+    expected = (y - y.sum(1, keepdim=True)).bfloat16()[:rows]
+    torch.testing.assert_close(buf[:rows, :n], expected, atol=0, rtol=0)
+    assert (buf[rows:] == torch.inf).all()
+    assert (buf[:, n:] == torch.inf).all()
+
+
+@pytest.mark.parametrize(
+    "rows, columns", [(512, 72), (500, 72), (100, 72), (512, 96), (512, 8)]
+)
+def test_packed_store_keeps_the_bytes_beside_it(rows: int, columns: int) -> None:
+    _requires_sm100()
+    # 144 columns pack into 72 bytes, eight past a whole packet.
+    x = torch.randint(-3, 4, (512, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-3, 4, (256, 144), device=DEVICE).bfloat16()
+    buf = torch.full((520, 128), 0xAA, dtype=torch.uint8, device=DEVICE)
+    scale = torch.empty((512, 9), device=DEVICE)
+    args = x, w, buf[:rows, :columns], scale
+    config = helion.Config(block_sizes=[128, 64], pid_type="flat")
+    packed_signs.bind(args).compile_config(config)(*args)
+    y = x.float() @ w.float()
+    peak = y.abs().view(512, 9, 16).amax(-1)
+    code = torch.where(y / (peak.repeat_interleave(16, 1) + 1e-6) > 0, 3, 1)
+    packed = (code[:, ::2] | (code[:, 1::2] << 4)).to(torch.uint8)
+    torch.testing.assert_close(scale, peak, atol=0, rtol=0)
+    expected = torch.full_like(buf, 0xAA)
+    columns = min(columns, 72)
+    expected[:rows, :columns] = packed[:rows, :columns]
+    torch.testing.assert_close(buf, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("factor", [None, 4])
+@pytest.mark.parametrize(
+    "rows, n, pitch",
+    [(512, 128, 128), (100, 128, 128), (512, 120, 128), (512, 128, 136)],
+)
+def test_fp4_pairs_keep_the_bytes_beside_them(
+    rows: int, n: int, pitch: int, factor: int | None
+) -> None:
+    _requires_sm100()
+    if factor is not None and n % 128:
+        pytest.skip("no wider tile for 120 pairs of columns")
+    x = torch.randint(-1, 2, (512, 64), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (n, 2, 64), device=DEVICE).bfloat16()
+    buf = torch.full((520, pitch), 0xEE, dtype=torch.uint8, device=DEVICE)
+    args = x, w, buf[:rows, :n], torch.empty((512, n // 8), device=DEVICE)
+    config = helion.Config(block_sizes=[128, 64], pid_type="flat")
+    if factor is not None:
+        config = helion.Config(**{**config.config, "tcgen05_tile_factor": factor})
+    packed_fp4_pairs.bind(args).compile_config(config)(*args)
+    even, odd = (0.5 * (x.float() @ w[:, i].float().T) for i in range(2))
+    pairs = (e2m1_code(even) | (e2m1_code(odd) << 4)).to(torch.uint8)
+    expected = torch.full_like(buf, 0xEE)
+    expected[:rows, :n] = pairs[:rows]
+    torch.testing.assert_close(buf, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows", [1024, 1000, 100, 1])
+def test_grouped_store_into_fewer_rows(rows: int) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (1024, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-3, 4, (4, 64, 2, 256), device=DEVICE).bfloat16()
+    cos = torch.ones((1024, 64), device=DEVICE)
+    buf = torch.full((1032, 4, 64, 2), torch.inf, dtype=x.dtype, device=DEVICE)
+    args = x, w, cos, torch.zeros_like(cos), buf[:rows]
+    config = grouped_config(256, 2, ab_stages=4)
+    grouped_rotary.bind(args).compile_config(config)(*args)
+    y = (x.float() @ w.flatten(0, 2).float().T).view(1024, 4, 128)
+    y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-5)
+    expected = y.view(1024, 4, 64, 2)[:rows].bfloat16()
+    torch.testing.assert_close(buf[:rows], expected, atol=2e-2, rtol=2e-2)
+    assert (buf[rows:] == torch.inf).all()
+
+
+@pytest.mark.parametrize("rows", [1024, 1000, 100])
+def test_paired_store_into_fewer_rows(rows: int) -> None:
+    _requires_sm100()
+    x = torch.randint(-3, 4, (1024, 256), device=DEVICE).bfloat16()
+    w = torch.randint(-3, 4, (64, 2, 256), device=DEVICE).bfloat16()
+    # out[row, pair, 0:2] is contiguous, so its rows are 128 elements apart.
+    buf = torch.full((1032, 64, 2), torch.inf, dtype=x.dtype, device=DEVICE)
+    args = x, w, buf[:rows]
+    config = helion.Config(block_sizes=[128, 64], pid_type="flat")
+    paired_unit_rows.bind(args).compile_config(config)(*args)
+    y = x.float() @ w.flatten(0, 1).float().T
+    expected = (y / y.abs().amax(1, keepdim=True)).view(1024, 64, 2).bfloat16()
+    torch.testing.assert_close(buf[:rows], expected[:rows], atol=1e-2, rtol=0)
+    assert (buf[rows:] == torch.inf).all()
 
 
 def test_staged_paired_ctas_preserve_rounded_sum() -> None:
