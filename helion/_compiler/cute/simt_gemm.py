@@ -41,6 +41,7 @@ import torch
 
 from ... import exc
 from ..ast_extension import expr_from_string
+from ..indexing_strategy import _loop_starts_below_zero
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -49,8 +50,10 @@ if TYPE_CHECKING:
 
     from torch.fx import Node
 
+    from ..compile_environment import CompileEnvironment
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
+    from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopState
 
 SIMT_MMA_KEY = "cute_simt_mma"
@@ -144,8 +147,6 @@ class SimtGemmSite:
     rm: int
     rn: int
     total_threads: int
-    m_size: int
-    n_size: int
     m_offset_var: str
     n_offset_var: str
     k_offset_var: str
@@ -175,6 +176,50 @@ class SimtGemmSite:
     base_b: str
     tid_var: str
     layout: str
+    # The comparisons that keep a row, a column and a k step inside the operands
+    # (``>= 0``, ``< size``), without those that every tile is known to pass.
+    m_tests: tuple[str, ...]
+    n_tests: tuple[str, ...]
+    k_tests: tuple[str, ...]
+
+
+def _inside_tests(
+    size: int, *, below: bool = True, past: bool = True
+) -> tuple[str, ...]:
+    return (
+        *([">= cutlass.Int32(0)"] if below else []),
+        *([f"< cutlass.Int32({size})"] if past else []),
+    )
+
+
+def _tile_tests(
+    grid: DeviceGridState, block_id: int, extent: int, size: int
+) -> tuple[str, ...]:
+    """The comparisons for the rows of a grid axis's tiles, ``extent`` rows each of
+    an operand with ``size``.  The grid can start at any row and end past the
+    last one."""
+    info = grid.block_id_to_info[block_id]
+    begin, end = (
+        int(bound) if bound is not None and bound.is_Integer else None
+        for bound in (info.begin_expr, info.end_expr)
+    )
+    return _inside_tests(
+        size,
+        below=_loop_starts_below_zero(block_id, frozenset()),
+        past=begin is None or end is None or end > size or (end - begin) % extent != 0,
+    )
+
+
+def k_step_tests(
+    env: CompileEnvironment, block_id: int, size: int | torch.SymInt
+) -> tuple[str, ...]:
+    """The comparisons for the k steps of a loop, or of a grid axis, over
+    ``block_id``, which is as long as the operands' K (``size``): it is inside
+    where it starts at 0."""
+    starts = env.loop_starts.get(block_id)
+    if starts and all(type(begin) is int and begin == 0 for begin, _step in starts):
+        return ()
+    return _inside_tests(int(size))
 
 
 def mark_simt_gemm(
@@ -199,6 +244,9 @@ def mark_simt_gemm(
     rhs_arg_name: str,
     lhs_load: Node,
     rhs_load: Node,
+    lhs_source: torch.Tensor,
+    rhs_source: torch.Tensor,
+    k_tests: tuple[str, ...],
     m_local: str,
     n_local: str,
 ) -> ast.AST:
@@ -247,6 +295,12 @@ def mark_simt_gemm(
         )
         or "cutlass.Int32(0)"
     )
+    if any(
+        isinstance(size, int) and size >= 1 << 31
+        for source in (lhs_source, rhs_source)
+        for size in source.shape
+    ):
+        raise _reject("rows and k steps are counted in 32 bits")
     sites = df.cute_state.lanes.simt_gemm_sites
     site = SimtGemmSite(
         identity=len(sites),
@@ -256,8 +310,6 @@ def mark_simt_gemm(
         rm=rm,
         rn=rn,
         total_threads=total_threads,
-        m_size=m_size,
-        n_size=n_size,
         m_offset_var=m_offset_var,
         n_offset_var=n_offset_var,
         k_offset_var=k_offset_var,
@@ -287,6 +339,9 @@ def mark_simt_gemm(
         base_b=df.new_var("simt_base_b"),
         tid_var=df.new_var("simt_tid"),
         layout=simt_mma_layout(df.config),
+        m_tests=_tile_tests(grid, m_block_id, bm, m_size),
+        n_tests=_tile_tests(grid, n_block_id, bn, n_size),
+        k_tests=k_tests,
     )
     sites.append(site)
     if site.layout == "blocked" and (rm % 4 == 0 or rn % 4 == 0):
@@ -518,7 +573,7 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
     def stage_load(
         frag: str,
         extent: int,
-        size: int,
+        row_tests: tuple[str, ...],
         offset_var: str,
         access: Callable[[str, str], str],
         k_fastest: bool,
@@ -526,9 +581,11 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
     ) -> str:
         """Each thread's share of one operand tile, from global to registers."""
         count = extent * bk
-        guards = [f"_simt_gk < cutlass.Int32({site.k_end_expr})"]
-        if size % extent:
-            guards.append(f"_simt_g < cutlass.Int32({size})")
+        guards = [
+            f"_simt_gk < cutlass.Int32({site.k_end_expr})",
+            *(f"_simt_gk {test}" for test in site.k_tests),
+            *(f"_simt_g {test}" for test in row_tests),
+        ]
         if count % total:
             guards.append(f"_simt_idx < cutlass.Int32({count})")
         return (
@@ -563,7 +620,7 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
             site.stage_a,
             site.s_a,
             bm,
-            site.m_size,
+            site.m_tests,
             site.m_offset_var,
             site.lhs_access,
             site.lhs_k_contiguous,
@@ -572,7 +629,7 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
             site.stage_b,
             site.s_b,
             bn,
-            site.n_size,
+            site.n_tests,
             site.n_offset_var,
             rhs_access,
             site.rhs_k_contiguous,
@@ -596,27 +653,27 @@ def _program(site: SimtGemmSite, k_iter: ast.expr) -> list[ast.stmt]:
         f"{site.base_a} = cutlass.Int32({site.smem_a}.toint())\n"
         f"{site.base_b} = cutlass.Int32({site.smem_b}.toint())\n"
         + "".join(
-            stage_load(frag, extent, size, offset, access, k_fastest, k_begin)
-            for frag, _tile, extent, size, offset, access, k_fastest in operands
+            stage_load(frag, extent, tests, offset, access, k_fastest, k_begin)
+            for frag, _tile, extent, tests, offset, access, k_fastest in operands
         )
     )
     k_body = _statements(
         "".join(
             stage_store(frag, tile, extent, k_fastest)
-            for frag, tile, extent, _size, _offset, _access, k_fastest in operands
+            for frag, tile, extent, _tests, _offset, _access, k_fastest in operands
         )
         + "cute.arch.sync_threads()\n"
         + "".join(
             stage_load(
                 frag,
                 extent,
-                size,
+                tests,
                 offset,
                 access,
                 k_fastest,
                 f"{site.k_offset_var} + cutlass.Int32({bk})",
             )
-            for frag, _tile, extent, size, offset, access, k_fastest in operands
+            for frag, _tile, extent, tests, offset, access, k_fastest in operands
         )
         + f"for _simt_kk in cutlass.range_constexpr({bk}):\n"
         + fragment_reads(site.frag_a, site.s_a, site.base_a, bm, rm, site.tm_id)

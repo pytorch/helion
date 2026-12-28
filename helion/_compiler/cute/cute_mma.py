@@ -182,6 +182,7 @@ from .radix_store import accept_radix_store_layout
 from .radix_store import proven_radix_store_layout
 from .radix_store import radix_store_layout
 from .register_loads import host_storages_may_alias
+from .simt_gemm import k_step_tests
 from .simt_gemm import mark_simt_gemm
 from .simt_gemm import simt_mma_requested
 from .simt_gemm import simt_owned_loop_declined
@@ -6730,7 +6731,9 @@ def _loop_subrange_parent_block_id(
 
     Such a loop's block size is ``tile_end(parent) - tile_begin(parent)``; both
     symbols carry their tile origin, so the parent is recovered without any
-    shape reasoning.  Returns ``None`` for every other block.
+    shape reasoning.  Returns ``None`` for every other block, one as long as a
+    tile that begins elsewhere (``hl.tile(1, 1 + parent.end - parent.begin)``)
+    among them.
     """
     size = env.block_sizes[block_id].size
     if not isinstance(size, torch.SymInt):
@@ -6753,6 +6756,19 @@ def _loop_subrange_parent_block_id(
         else:
             return None
     if begin_block is None or begin_block != end_block:
+        return None
+
+    def is_begin(value: object) -> bool:
+        symbol = value._sympy_() if isinstance(value, torch.SymInt) else None
+        info = None if symbol is None else origins.get(symbol)
+        return (
+            info is not None
+            and isinstance(info.origin, TileBeginOrigin)
+            and info.origin.block_id == begin_block
+        )
+
+    starts = env.loop_starts.get(block_id)
+    if not starts or not all(is_begin(begin) for begin, _step in starts):
         return None
     return begin_block
 
@@ -13250,11 +13266,12 @@ def _local_mma_coord_expr(
     Same as ``_physical_mma_coord_expr`` plus a lane offset when the grid
     strategy has registered a per-block lane var (the lane-loop fast path
     serializes `elements_per_thread` consecutive elements per physical
-    thread).
+    thread).  An axis of one thread has no thread axis; its lanes cover the
+    whole tile.
     """
     coord = _physical_mma_coord_expr(cg, block_id)
     grid_state = cg.current_grid_state
-    if grid_state is None or grid_state.block_thread_axes.get(block_id) is None:
+    if grid_state is None:
         return coord
 
     strategy = grid_state.strategy
@@ -20710,6 +20727,9 @@ class SimtGemmPlan:
     rhs_arg_name: str
     lhs_load: Node
     rhs_load: Node
+    lhs_source: torch.Tensor
+    rhs_source: torch.Tensor
+    k_tests: tuple[str, ...]
     m_local: str
     n_local: str
 
@@ -20736,6 +20756,9 @@ class SimtGemmPlan:
             rhs_arg_name=self.rhs_arg_name,
             lhs_load=self.lhs_load,
             rhs_load=self.rhs_load,
+            lhs_source=self.lhs_source,
+            rhs_source=self.rhs_source,
+            k_tests=self.k_tests,
             m_local=self.m_local,
             n_local=self.n_local,
         )
@@ -23628,6 +23651,13 @@ def plan_tcgen05_pipeline(
             rhs_arg_name=rhs_arg_name,
             lhs_load=lhs_info.load,
             rhs_load=rhs_info.load,
+            lhs_source=lhs_operand.source_fake,
+            rhs_source=rhs_operand.source_fake,
+            k_tests=k_step_tests(
+                env,
+                k_block_id if k_subrange_parent is None else k_subrange_parent,
+                lhs_operand.matrix_cols,
+            ),
             m_local=m_local,
             n_local=n_local,
         )
