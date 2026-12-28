@@ -92,6 +92,10 @@ from ..tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_SKIP_EPILOGUE_STORE
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_AUTO
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_ROLLED
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_UNROLLED
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_MODULE_HELPER_ACC_T2R
 from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_MODULE_HELPER_STORE_TAIL
@@ -8011,10 +8015,38 @@ def _codegen_cute_store_tcgen05_tile(
             "the standard role-local TMA-store subtile loop (no store or producer "
             "warps, staged rows, diagnostic placements or edge tiles)"
         )
-    # The subtile loop: CuTe's unrolled dynamic loop, or -- for the ring and
-    # the warp groups -- a trace-time loop whose index selects ring buffers;
-    # with several groups the body walks ``_tcgen05_subtile = G * local +
-    # group`` under a guard where the subtile count does not split evenly.
+    # ``tcgen05_epi_subtile_loop``: ``rolled`` and ``unrolled`` name the form
+    # of the default per-subtile loop; ``auto``, the default, leaves it to
+    # the weight of the chain (``epilogue_chain_prefers_rolled_subtile_loop``
+    # below).
+    subtile_loop_form = state.device_function.config.get(
+        TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY, TCGEN05_EPI_SUBTILE_LOOP_AUTO
+    )
+    rolled_subtile_loop = subtile_loop_form == TCGEN05_EPI_SUBTILE_LOOP_ROLLED
+    if rolled_subtile_loop and (
+        static_subtile_loop
+        # (a TMEM-A ring that overlaps the accumulator walks its subtiles
+        # in an order it picks at run time, always unrolled)
+        or acc_overlap_active
+        or tcgen05_epi_round_subtiles > 1
+        or diagnose_split_first_t2r
+        or diagnose_split_acc_t2r_store_tail
+        or diagnose_module_helper_acc_t2r
+        or diagnose_module_helper_store_tail
+    ):
+        raise exc.InvalidConfig(
+            f"{TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY}="
+            f"{TCGEN05_EPI_SUBTILE_LOOP_ROLLED!r} needs the default per-subtile "
+            "loop of the TMA-store epilogue (one epilogue warp group, no "
+            "auxiliary prefetch ring, no store rounds, the normal layout, no "
+            "TMEM-A operand ring)"
+        )
+    # The subtile loop: CuTe's dynamic loop (unrolled by LLVM, or one runtime
+    # body: the chain's weight or ``tcgen05_epi_subtile_loop`` decides), or
+    # -- for the ring and the warp groups -- a trace-time loop whose index
+    # selects ring buffers; with several groups the body walks
+    # ``_tcgen05_subtile = G * local + group`` under a guard where the
+    # subtile count does not split evenly.
     if grouped_epilogue:
         tma_store_subtile_loop_header = (
             f"{tcgen05_local_count} = ({subtile_count} + {tcgen05_epi_groups - 1}) // "
@@ -8036,6 +8068,13 @@ def _codegen_cute_store_tcgen05_tile(
         tma_store_subtile_body_extra_indent = ""
     else:
         subtile_unroll_arg = "unroll=1" if rolls_subtiles else "unroll_full=True"
+        # ``tcgen05_epi_subtile_loop`` names the form over that choice: one
+        # runtime body every subtile runs (``rolled``), or LLVM's copy of
+        # the body per subtile (``unrolled``).
+        if rolled_subtile_loop:
+            subtile_unroll_arg = "unroll=1"
+        elif subtile_loop_form == TCGEN05_EPI_SUBTILE_LOOP_UNROLLED:
+            subtile_unroll_arg = "unroll_full=True"
         tma_store_subtile_loop_header = (
             (
                 f"assert cutlass.const_expr(({subtile_count} * {acc_overlap_cols}) % {acc_total_cols} == 0 "

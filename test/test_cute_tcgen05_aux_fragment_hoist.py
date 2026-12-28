@@ -255,6 +255,8 @@ def test_facts_distinguish_aux_on_every_store() -> None:
         exact_aux_itemsizes=(2,),
         ring_aux_itemsizes=(2,),
         producer_ring_aux_itemsizes=(2,),
+        # (the sigmoid)
+        transcendental_ops=1,
     )
     assert repair.pre_acc_wait_admissible_via_fanout(gated)
 

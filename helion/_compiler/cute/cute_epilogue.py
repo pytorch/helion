@@ -2629,6 +2629,31 @@ def hoistable_rowvec_subexprs(
     return tuple(found)
 
 
+def hoisted_transcendental_op_count(
+    chain: Tcgen05UnaryEpilogueChain, hoisted: Sequence[_TensorExpr]
+) -> int:
+    """How many of ``chain.transcendental_op_count`` sit under ``hoisted``
+    (``hoistable_rowvec_subexprs``) alone: those run once per column of a
+    tile, ahead of the store's subtile loop, and no element computes them.
+    A subtree the chain also reads outside the hoisted expressions stays
+    counted for the loop."""
+    hoisted_ids = {id(expr) for expr in hoisted}
+    in_loop = 0
+    seen: set[int] = set()
+    pending: list[_TensorExpr] = [step.expr for step in reversed(chain.steps)]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen or id(node) in hoisted_ids:
+            continue
+        seen.add(id(node))
+        if isinstance(node, _UnaryTensorExpr) and node.step.transcendental:
+            in_loop += 1
+        elif isinstance(node, _PointwiseTensorExpr):
+            in_loop += node.transcendental_count
+        pending.extend(reversed(_tensor_expr_children(node)))
+    return chain.transcendental_op_count - in_loop
+
+
 def hoistable_rowvec_exclusive_leaves(
     chain: Tcgen05UnaryEpilogueChain,
     *,

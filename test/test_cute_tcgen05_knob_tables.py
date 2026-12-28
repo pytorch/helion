@@ -79,6 +79,7 @@ _FORMER_SURFACE = frozenset(
         "tcgen05_cta_group",
         "tcgen05_cubin_lineinfo",
         "tcgen05_diagnostic_invalid_output",
+        "tcgen05_epi_subtile_loop",
         "tcgen05_epi_subtile_n",
         "tcgen05_epi_round_subtiles",
         "tcgen05_epi_warp_groups",

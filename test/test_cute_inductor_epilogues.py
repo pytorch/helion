@@ -24,6 +24,8 @@ from helion._compiler.cute import cute_epilogue
 from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
     CuteTcgen05DefaultTileHeuristic,
 )
+from helion._compiler.cute.tcgen05_config import surface
+from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
 
 
 CPU_DEVICE = "cpu"
+LOOP = TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -1274,3 +1277,35 @@ def test_row_scatter_sinks_keep_one_epilogue_group(
     assert repaired["tcgen05_epi_warp_groups"] == 2
     with pytest.raises(exc.InvalidConfig, match="role-local TMA-store epilogue"):
         bound.to_code(helion.Config(**two_groups))
+
+
+@pytest.mark.parametrize(
+    ("kernel", "shape"),
+    (
+        ("gelu_row_store", (8192, 768, 3072)),
+        ("gelu_row_add", (2048, 4096, 3072)),
+    ),
+    ids=("indexed_store", "atomic_add"),
+)
+def test_row_scatter_sinks_search_no_subtile_loop_form(
+    kernel: str, shape: tuple[int, int, int]
+) -> None:
+    """A row-scatter sink stores from registers: its walk is not the
+    per-subtile loop of the TMA-store epilogue, and every form of
+    ``tcgen05_epi_subtile_loop`` renders one kernel. So the knob is off the
+    search surface of such a kernel and none of its seeds carries the rolled
+    loop's stamp, which the seeds of a GELU GEMM that stores its tile do not
+    need either (the store lowering rolls an erf chain's loop by itself)."""
+    bound = _bind_activation(kernel, *shape)
+    spec = bound.config_spec
+    state = spec._cute_tcgen05_config
+    assert not surface.epilogue_subtile_loop_search_enabled(state)
+    assert LOOP not in surface.optional_fragments(state, for_search=True)
+    assert LOOP in surface.optional_fragments(state, for_search=False)
+    assert all(LOOP not in seed.config for seed in spec.compiler_seed_configs)
+    default = spec.default_config()
+    code = bound.to_code(default)
+    for form in ("rolled", "unrolled"):
+        assert bound.to_code(helion.Config(**{**default.config, LOOP: form})) == code
+    stored = _bind_activation("gelu", 2048, 4096, 3072).config_spec
+    assert surface.epilogue_subtile_loop_search_enabled(stored._cute_tcgen05_config)

@@ -239,3 +239,18 @@ def flash_env(overrides: dict[str, str] | None = None) -> Generator[None, None, 
     env = {k: v for k, v in os.environ.items() if not k.startswith("HELION_CUTE_FLASH")}
     with patch.dict(os.environ, {**env, **(overrides or {})}, clear=True):
         yield
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def epilogue_gemm(a: torch.Tensor, b: torch.Tensor, epilogue: object) -> torch.Tensor:
+    """``c = epilogue(a @ b, tile)``, as ``examples/matmul.py`` writes it: the
+    operands of the epilogue callable are closure captures, not arguments."""
+    m, k = a.size()
+    n = b.size(1)
+    c = torch.empty([m, n], dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        c[tile_m, tile_n] = epilogue(acc, (tile_m, tile_n))  # type: ignore[operator]
+    return c

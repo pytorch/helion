@@ -26,6 +26,7 @@ from helion._testing.cute_operand_prologue_kernels import k_grp_nk_b
 from helion._testing.cute_operand_prologue_kernels import k_i4_custom_b
 from helion._testing.cute_operand_prologue_kernels import k_i4sym_b
 from helion._testing.cute_operand_prologue_kernels import k_i4zp_b
+from helion._testing.cute_tmem_a_kernels import tmem_kvec_scale_mm
 import helion.language as hl
 from helion.runtime.cute.host_wrappers.tcgen05 import HostWrapperContext
 from helion.runtime.cute.host_wrappers.tcgen05 import emit_ab_tma
@@ -75,27 +76,6 @@ def _tmem_mnvec_hoisted_mm(
         for tk in hl.tile(k):
             xf = x[tm, tk].to(torch.float32)
             xg = (xf * rstd[:, None] * g[tk].to(torch.float32)[None, :]).to(x.dtype)
-            acc = torch.addmm(acc, xg, wt[tk, tn])
-        out[tm, tn] = acc.to(x.dtype)
-    return out
-
-
-@helion.kernel(
-    static_shapes=True,
-    backend="cute",
-    ignore_warnings=[helion.exc.FastMathUnused],
-)
-def _tmem_kvec_scale_mm(
-    x: torch.Tensor, g: torch.Tensor, wt: torch.Tensor
-) -> torch.Tensor:
-    m, k = x.size()
-    _, n = wt.size()
-    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
-    for tm, tn in hl.tile([m, n]):
-        acc = hl.zeros([tm, tn], dtype=torch.float32)
-        for tk in hl.tile(k):
-            xf = x[tm, tk].to(torch.float32)
-            xg = (xf * g[tk].to(torch.float32)[None, :]).to(x.dtype)
             acc = torch.addmm(acc, xg, wt[tk, tn])
         out[tm, tn] = acc.to(x.dtype)
     return out
@@ -231,7 +211,7 @@ def test_tmem_a_codegen_seeds_kvec_and_guards() -> None:
     with gb300_target():
         # 1. K-vec scaled A-prologue with aligned bf16 k_vec -> a_prologue_k_vec_count == 1
         # and TMEM-A seeds appear right after top-2 SMEM seeds (default stays "smem").
-        b_rms = cpu_bind(_tmem_kvec_scale_mm, (x, g_bf, wt))
+        b_rms = cpu_bind(tmem_kvec_scale_mm, (x, g_bf, wt))
         st = b_rms.config_spec.tcgen05
         assert st.a_prologue_k_vec_count == 1
         assert st.pipeline_smem_facts is not None
@@ -266,7 +246,7 @@ def test_tmem_a_codegen_seeds_kvec_and_guards() -> None:
         assert "shuffle_sync_bfly" not in src_cn2
 
         # 2. FP32 k_vec prices a_prologue_k_vec_count == 0 and uses GMEM fallback.
-        b_f32 = cpu_bind(_tmem_kvec_scale_mm, (x, g_f32, wt))
+        b_f32 = cpu_bind(tmem_kvec_scale_mm, (x, g_f32, wt))
         assert b_f32.config_spec.tcgen05.a_prologue_k_vec_count == 0
         assert b_f32.config_spec.tcgen05.pipeline_smem_facts is not None
         assert b_f32.config_spec.tcgen05.pipeline_smem_facts.a_prologue_k_vec_count == 0
@@ -415,7 +395,7 @@ def test_tmem_a_kvec_and_residual_sm100_parity() -> None:
     ref_reord_f32 = ((xf * g_f32[None, :]).to(bf).float() @ wt.float()).to(bf)
 
     # 1. K-vec A-prologue TMEM-A: bn=256 overlapping acc at cn=1 and cn=2
-    b_rms = _tmem_kvec_scale_mm.bind((x, g_bf, wt))
+    b_rms = tmem_kvec_scale_mm.bind((x, g_bf, wt))
     tmem_seeds = [
         s
         for s in b_rms.config_spec.compiler_seed_configs
@@ -447,7 +427,7 @@ def test_tmem_a_kvec_and_residual_sm100_parity() -> None:
         fn_cn1(x, g_unaligned, wt)
 
     # 2. FP32 non-staged k_vec fallback on TMEM-A
-    b_f32 = _tmem_kvec_scale_mm.bind((x, g_f32, wt))
+    b_f32 = tmem_kvec_scale_mm.bind((x, g_f32, wt))
     f32_seed = next(
         s
         for s in b_f32.config_spec.compiler_seed_configs
@@ -918,7 +898,7 @@ def test_tmem_a_alignment_2d_vec_kvec_pricing_and_non_tma_store_cpu() -> None:
 
         # 7. Flat fallback inside _normalize_prologue_config resets
         # tcgen05_a_source='tmem' so fix-then-strict passes.
-        b_fb = cpu_bind(_tmem_kvec_scale_mm, (x5, g_bf, wt5))
+        b_fb = cpu_bind(tmem_kvec_scale_mm, (x5, g_bf, wt5))
         assert b_fb.config_spec.tcgen05.prologue_active
         tmem_fb = next(
             s

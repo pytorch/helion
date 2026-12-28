@@ -138,6 +138,11 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     (``Tcgen05UnaryEpilogueChain.applies_erf``), for the chain of a stored
     tile: facts without an output ring (``no_output_ring``, the row-scatter
     sinks, whose chains' ops the count sums) record none.
+    ``hoisted_transcendental_ops`` of them are computed once per column of a
+    tile by the row-vector hoist (``hoisted_rowvec_expr_count``), not by the
+    store's subtile loop (``epilogue_loop_transcendental``), on the tiles
+    where the store lowering hoists (``store_epilogue``'s
+    ``can_hoist_rowvec_subexprs``: 128 rows or more per CTA).
     ``exchange_bytes`` are the row-reduction sinks' hand-off between the
     warps that share a row (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per
     sink), which only the bm=128 CTA pair allocates (``"warp_pair"``
@@ -182,11 +187,21 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     # On a clipped aligned-N tile, can the epilogue use one bounded
     # TensorMap store for the interior and the edge?
     epi_tma_can_clip: bool = False
+    hoisted_transcendental_ops: int = 0
 
     @property
     def epilogue_transcendental(self) -> bool:
         """Whether the chain applies a transcendental unary op."""
         return self.epilogue_transcendental_ops > 0
+
+    @property
+    def epilogue_loop_transcendental(self) -> bool:
+        """Whether an op that every element computes, in the store's subtile
+        loop, is transcendental on every tile, the ones where the row-vector
+        hoist runs among them: the body a seed's
+        ``tcgen05_epi_subtile_loop`` rolls
+        (``repair.epi_subtile_loop_math_bound``)."""
+        return self.epilogue_transcendental_ops > self.hoisted_transcendental_ops
 
 
 def pipeline_region_graphs(
@@ -318,6 +333,7 @@ def analyze_pipeline_smem_facts(
     from .cute_epilogue import TCGEN05_STORE_DTYPES
     from .cute_epilogue import hoistable_rowvec_exclusive_leaves
     from .cute_epilogue import hoistable_rowvec_subexprs
+    from .cute_epilogue import hoisted_transcendental_op_count
     from .cute_epilogue import tcgen05_rowvec_aux_row
     from .cute_mma import _tcgen05_tma_matrix_major
     from .radix_store import proven_radix_store_layout
@@ -714,6 +730,17 @@ def analyze_pipeline_smem_facts(
         rank2_bool_ring_aux_count=rank2_bool_ring_aux_count,
         epilogue_transcendental_ops=max(
             cur_chain.transcendental_op_count for cur_chain in all_chains
+        ),
+        # (what the fullest subtile loop computes less: the hoisted
+        # expressions are ``chain``'s nodes, so another member's chain keeps
+        # all of its ops in its loop)
+        hoisted_transcendental_ops=max(
+            cur_chain.transcendental_op_count for cur_chain in all_chains
+        )
+        - max(
+            cur_chain.transcendental_op_count
+            - hoisted_transcendental_op_count(cur_chain, hoisted_exprs)
+            for cur_chain in all_chains
         ),
         exchange_bytes=row_reduction_exchange_bytes(graphs, node),
         hoisted_rowvec_expr_count=len(hoisted_exprs),

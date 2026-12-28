@@ -1197,6 +1197,7 @@ _STAGE_PASSES: dict[DeviceIRStage, tuple[StagePass, ...]] = {
     ),
     DeviceIRStage.AFTER_KERNEL_MATMUL_FACT: (
         search_surface.register_matmul_alias_specializations,
+        search_surface.register_captured_tma_operand_specializations,
     ),
     DeviceIRStage.AFTER_POINTWISE_FACTS: (
         key_runtime_owner_pass,

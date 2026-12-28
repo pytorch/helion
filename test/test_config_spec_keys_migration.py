@@ -222,7 +222,8 @@ _BASE_VALID_KEYS = """
     tcgen05_c_acquire_placement tcgen05_c_stages tcgen05_c_store_mode
     tcgen05_clc_query_pacing tcgen05_cluster_m tcgen05_cluster_n
     tcgen05_consumer_regs tcgen05_cta_group tcgen05_cubin_lineinfo
-    tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
+    tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_loop
+    tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
     tcgen05_grouped_a_producer tcgen05_grouped_a_warps
@@ -450,7 +451,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     tcgen05_aux_stages tcgen05_batch_raster tcgen05_c_acquire_placement
     tcgen05_c_stages tcgen05_c_store_mode tcgen05_clc_query_pacing tcgen05_cluster_m
     tcgen05_cluster_n tcgen05_consumer_regs tcgen05_cta_group tcgen05_cubin_lineinfo
-    tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
+    tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_loop
+    tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
     tcgen05_grouped_a_producer tcgen05_grouped_a_warps
@@ -756,7 +758,8 @@ _BASE_CUTE_ACCEPTED = """
     tcgen05_c_acquire_placement tcgen05_c_stages tcgen05_c_store_mode
     tcgen05_clc_query_pacing tcgen05_cluster_m tcgen05_cluster_n
     tcgen05_consumer_regs tcgen05_cta_group tcgen05_cubin_lineinfo
-    tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_n tcgen05_epi_warp_groups
+    tcgen05_diagnostic_invalid_output tcgen05_epi_subtile_loop
+    tcgen05_epi_subtile_n tcgen05_epi_warp_groups
     tcgen05_epilogue_fanout tcgen05_epilogue_layout tcgen05_fallback_cluster
     tcgen05_flat_role_coordinates
     tcgen05_grouped_a_producer tcgen05_grouped_a_warps

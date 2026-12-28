@@ -45,8 +45,10 @@ from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from ..strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ..strategies import TCGEN05_NUM_EPI_WARPS_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
+from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_SIMT
+from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_TMA
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ..tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
@@ -303,6 +305,21 @@ def epi_subtile_n_knob(config: Mapping[str, object]) -> int | None:
     if type(value) is int and value > 0:
         return value
     return None
+
+
+def producer_ring_epi_subtile_n(config: Mapping[str, object]) -> int | None:
+    """``tcgen05_epi_subtile_n`` where the producer warp's ring stages it:
+    the C-input warp issuing the exact-shape operands' TensorMap loads
+    (``tcgen05_aux_load_mode='tma'``), whose SMEM stage, producer walk and
+    TensorMap box are all cut by the plan's epilogue tile; else ``None``
+    (the staged rings of every other schedule keep CuTe's with-source
+    subtile, and an explicit tile beside them is refused)."""
+    if (
+        config.get(TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY, 0) != 1
+        or aux_load_mode_knob(config) != TCGEN05_AUX_LOAD_MODE_TMA
+    ):
+        return None
+    return epi_subtile_n_knob(config)
 
 
 def epi_warps_knob(config: Mapping[str, object]) -> int:

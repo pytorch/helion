@@ -2869,6 +2869,31 @@ def register_matmul_alias_specializations(
         register_tensor_alias_specializations(env)
 
 
+def register_captured_tma_operand_specializations(
+    func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
+) -> None:
+    """Key the exact-shape auxiliary operands of a tcgen05 store chain that
+    a callable argument captures on their pointer and stride residues
+    (``memory_ops.register_captured_tma_alignment_specialization``), so the
+    bind-time aux TMA proof reads them as it reads an argument's.
+
+    In the trace, as the argument key is: the binding compares its runtime
+    input specializations with the published ones right after the trace
+    (``Kernel._runtime_specialization_extensions``).  A key that only the
+    facts hook added later was missing there, and every call with a capture
+    at a second pointer residue got a fresh, uncached binding.
+    """
+    env = CompileEnvironment.current()
+    if not env.config_spec.tcgen05.search_enabled:
+        return
+    from .aux_tensor import tcgen05_exact_shape_aux_tensors
+    from .memory_ops import register_captured_tma_alignment_specialization
+
+    register_captured_tma_alignment_specialization(
+        env, tcgen05_exact_shape_aux_tensors(device_ir.graphs)
+    )
+
+
 def restore_pointwise_flatten_choices(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:

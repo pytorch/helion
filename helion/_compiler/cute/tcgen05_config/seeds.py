@@ -38,6 +38,7 @@ from ..dense_aligned_n import merged_pair_tile_wave_cost
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..one_cta_pipeline import one_cta_pipeline_supported
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
+from ..pipeline_smem import TCGEN05_SMEM_AWARE_MAX_AB_STAGES
 from ..pipeline_smem import max_pipeline_ab_stages
 from ..pipeline_smem import paired_pipeline_max_ab_stages
 from ..strategies import TCGEN05_BATCH_RASTER_CONFIG_KEY
@@ -92,7 +93,10 @@ from ..tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN_K_TILES
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_SEED_MIN_K_TILES
 from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_ROLLED
 from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_STATIC_MAX_WAVES
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
@@ -111,6 +115,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_CTA_ODD_ROW_BULK_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
+from ..tcgen05_constants import TCGEN05_PRODUCER_PAIR_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_PROLOGUE_PRECOPY_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_PROLOGUE_SWAP_AB_MAX_M
 from ..tcgen05_constants import TCGEN05_PROLOGUE_XFORM_WARPS_CONFIG_KEY
@@ -5558,12 +5563,13 @@ def _plain_cluster_n2_seed_config(
 ) -> Config | None:
     """Autotune seed for the 4-CTA (cluster 2x2) multicast family.
 
-    B multicast on top of the 2-CTA A multicast halves B traffic, which
-    wins on B-heavy full-tile shapes (fp16 4096x4096x32768: 911 vs 824
-    TFLOP/s); cuBLAS's nvjet picks 2x2 clusters for the same shape. This
-    seeds the static-persistent monolithic family; a CLC-persistent
-    variant is layered on in ``autotune_seed_configs`` and the search's
-    terminal refinement arbitrates between them.
+    A multicast across the two CTA pairs of a cluster (B stays inside each
+    pair) halves A traffic, which wins on K-dominated full-tile shapes
+    (fp16 4096x4096x32768: 911 vs 824 TFLOP/s); cuBLAS's nvjet picks 2x2
+    clusters for the same shape. This seeds the static-persistent
+    monolithic family; a CLC-persistent variant is layered on in
+    ``autotune_seed_configs`` and the search's terminal refinement
+    arbitrates between them.
 
     ``deep`` is nvjet's ``64x6`` staging of the same tile: bk=64 with a
     six-deep AB ring (same SMEM as bk=128/ab=3). The finer stages land the
@@ -5853,6 +5859,82 @@ def _clc_aux_tma_matmul_k_range_index(state: CuteTcgen05Config) -> int | None:
     return next(iter(k_range_indices))
 
 
+def _clc_aux_tma_deep_seed_configs(
+    state: CuteTcgen05Config, clc_aux_tma_seed: Config
+) -> list[Config]:
+    """Half-depth K tile twins of the CLC + aux-TMA edge seed, on the 2x1
+    pair and on the 2x2 cluster.
+
+    The seed's 128-deep tile holds two AB stages beside the producer warp's
+    rings; the 64-deep tile holds the same bytes in twice the stages and one
+    stage more (``repair.aux_tma_edge_pair_ab_stages``), and the 2x2 cluster
+    multicasts A across its two pairs, as on the plain edge family (Quack's
+    winning shape for a ragged GEMM with a residual: 256x256 tiles, 2x2
+    clusters, CLC, five 64-deep stages).  GB300, bf16 5000x5000x5000 with a
+    bias + residual + GELU epilogue: the seed 265.8 us, its 2x2 twin 249.6,
+    the deep pair 227.8, the deep 2x2 cluster 214.0 in groups of one M tile
+    (237.8 in the seed's groups of eight), Quack 193.9.  Both twins start
+    from the plain raster; the search owns the tile order from there.
+    """
+    constraints = state.cluster_m2_search_constraints
+    fragments = facts._matmul_block_fragments(state)
+    if constraints is None or fragments is None:
+        return []
+    bk = TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
+    bk_fragment = fragments[2]
+    if not (
+        bk_fragment.low <= bk <= bk_fragment.high
+        and repair.cluster_m2_bk_is_valid(bk, constraints)
+    ):
+        return []
+    deep: dict[str, Any] = dict(clc_aux_tma_seed.config)
+    deep["block_sizes"] = facts._matmul_seed_block_sizes(
+        state, bm=TCGEN05_TWO_CTA_BLOCK_M, bn=TCGEN05_TWO_CTA_BLOCK_N, bk=bk
+    )
+    deep["l2_groupings"] = [1]
+    ab_stages = repair.aux_tma_edge_pair_ab_stages(state, deep)
+    if ab_stages is None:
+        return []
+    deep["tcgen05_ab_stages"] = ab_stages
+    twins = [Config(**deep)]
+    cluster_n2: dict[str, Any] = {**deep, "tcgen05_cluster_n": 2}
+    # A cluster pairs N tiles: an odd static N tile count refuses it, and
+    # a single ragged edge with a K tail runs on one N cluster only.
+    if repair._cluster_n2_n_tile_refusal(
+        state, cluster_n2
+    ) is None and not repair.single_edge_k_tail_cluster_n2(state, cluster_n2):
+        twins.append(Config(**cluster_n2))
+    return twins
+
+
+def _clc_aux_tma_narrow_subtile_seed_config(
+    state: CuteTcgen05Config, deep_seed: Config
+) -> Config | None:
+    """A deep CLC + aux-TMA seed (``_clc_aux_tma_deep_seed_configs``) again
+    at the (128, 32) subtile, where that buys an AB stage; else None.
+
+    The producer's ring and the C ring stage the epilogue's subtile
+    (``repair._producer_pair_subtile_refusal``): 32 KiB each at the
+    with-source (128, 64) of a 16-bit GEMM with one residual, 16 KiB at
+    (128, 32), which is the sixth 64-deep stage. GB300, bf16 5000x5000x5000
+    with a bias + residual + GELU epilogue on the deep 2x2 cluster with the
+    rolled subtile loop, pinned: five stages 196.7 us at (128, 64) and 197.3
+    at (128, 32), six stages at (128, 32) 193.3 to 194.3 (Quack 194.4).
+    """
+    narrow: dict[str, Any] = {
+        **deep_seed.config,
+        TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: TCGEN05_PRODUCER_PAIR_NARROW_SUBTILE_N,
+    }
+    if repair.epi_subtile_refusal(state, narrow) is not None:
+        return None
+    narrow_stages = repair.aux_tma_edge_pair_ab_stages(state, narrow)
+    deep_stages = cast("int", deep_seed.config["tcgen05_ab_stages"])
+    if narrow_stages is None or narrow_stages <= deep_stages:
+        return None
+    narrow["tcgen05_ab_stages"] = narrow_stages
+    return Config(**narrow)
+
+
 def _clc_aux_tma_narrow_n_seed_config(
     state: CuteTcgen05Config, clc_aux_tma_seed: Config
 ) -> Config | None:
@@ -5893,6 +5975,247 @@ def _clc_aux_tma_narrow_n_seed_config(
     seed_config["tcgen05_acc_stages"] = TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_ACC_STAGES
     seed_config["l2_groupings"] = [TCGEN05_TWO_CTA_EDGE_K_TAIL_NARROW_L2_GROUPING]
     return Config(**seed_config)
+
+
+# The widest ``l2_groupings`` choice (``L2GroupingSpec``) and the swizzle the
+# grouped seed's 2x2 form walks under.
+_EPILOGUE_GROUP_SEED_MAX_L2_GROUPING = 64
+_EPILOGUE_GROUP_SEED_L2_SWIZZLE_SIZE = 4
+
+
+def _epilogue_group_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """Two epilogue warp groups over (128, 32) subtiles on the register-read
+    256x256 pair of a whole-tile 16-bit GEMM whose epilogue is math-bound (a
+    transcendental op) and reads an exact-shape operand, on the 2x2 cluster
+    and the 2x1 pair, at the deepest AB ring the search repair keeps.
+
+    The default tile heuristic gives such an epilogue two groups, with the
+    narrow subtile only where its register prefetch ring is admitted
+    (``CuteTcgen05DefaultTileHeuristic._multi_group_epilogue_values``; a
+    row-vector operand refuses it). The groups and the subtile each take a
+    search step that loses on its own, and a search that starts beside the
+    staged families' seeds (``epi_tma``, the producer warp) settles there.
+    GB300, fp16 6144^3 with bias + residual + GELU, cold full searches (us
+    per call on the benchmark's timer, Quack 329): this point reached from
+    the register-read seeds alone 331.5; with the staged seeds beside them
+    and no seed here, the epilogue-issued ring at one group, 334.9 and
+    336.4 (the search's own readings: 0.2847 ms against 0.2894).
+
+    The 2x2 form is capped at the co-resident clusters, as the family's
+    static 2x2 seed (``_plain_cluster_n2_seed_config``), and walks the M
+    tiles as one group under an L2 swizzle of four clusters: the tile order
+    decides as much as the epilogue there. The same kernel pinned, by
+    ``l2_groupings`` / ``tcgen05_l2_swizzle_size`` (us): 4 / 1 339 to 344,
+    1 / 1 342, 16 / 1 333, 64 / 1 341, 4 / 4 337, 16 / 4 339, 64 / 2 336,
+    64 / 4 329, 64 / 8 349. Both knobs have to move, so a search that starts
+    on the family's grouping of 4 does not get there by single steps.
+    """
+    pipeline_facts = state.pipeline_smem_facts
+    rowvec_facts = state.rowvec_aux_facts
+    constraints = state.cluster_m2_search_constraints
+    fragments = facts._matmul_block_fragments(state)
+    if (
+        pipeline_facts is None
+        or not pipeline_facts.epilogue_transcendental
+        or not state.exact_shape_aux_kernel_detected
+        or rowvec_facts is None
+        or rowvec_facts.output_itemsize != 2
+        or state.matmul_has_leading_passthrough
+        or constraints is None
+        or constraints.allow_edge_k_tail_family
+        or constraints.one_wave_only
+        or TCGEN05_TWO_CTA_SEED_PID_TYPE not in state.allowed_pid_types
+        or fragments is None
+    ):
+        return []
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    bk = seed_block_k(state, TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K)
+    if not (
+        bm_fragment.low <= TCGEN05_TWO_CTA_BLOCK_M <= bm_fragment.high
+        and bn_fragment.low <= TCGEN05_TWO_CTA_BLOCK_N <= bn_fragment.high
+        and bk_fragment.low <= bk <= bk_fragment.high
+        and repair.cluster_m2_bk_is_valid(bk, constraints)
+    ):
+        return []
+    deepest = smem.max_ab_stages_that_fit(
+        state,
+        bm=TCGEN05_TWO_CTA_BLOCK_M,
+        bn=TCGEN05_TWO_CTA_BLOCK_N,
+        bk=bk,
+        cluster_m=2,
+    )
+    kept = (
+        "tcgen05_cluster_m",
+        "tcgen05_cluster_n",
+        "tcgen05_ab_stages",
+        TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY,
+        TCGEN05_EPI_SUBTILE_N_CONFIG_KEY,
+    )
+    extents = state.matmul_compile_time_static_extents
+    m_tiles = (
+        -(-extents[0] // TCGEN05_TWO_CTA_BLOCK_M)
+        if extents is not None and extents[0] is not None and extents[0] > 0
+        else None
+    )
+    seeds: list[Config] = []
+    for cluster_n in (2, 1):
+        for ab_stages in range(deepest, 1, -1):
+            candidate: dict[str, Any] = {
+                "block_sizes": facts._matmul_seed_block_sizes(
+                    state,
+                    bm=TCGEN05_TWO_CTA_BLOCK_M,
+                    bn=TCGEN05_TWO_CTA_BLOCK_N,
+                    bk=bk,
+                ),
+                "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+                "l2_groupings": [TCGEN05_TWO_CTA_SEED_L2_GROUPING],
+                "tcgen05_cluster_m": 2,
+                "tcgen05_cluster_n": cluster_n,
+                "tcgen05_num_epi_warps": 4,
+                "tcgen05_ab_stages": ab_stages,
+                "tcgen05_acc_stages": 2,
+                "tcgen05_c_stages": 2,
+                TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 2,
+                TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: 32,
+                TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_SIMT,
+            }
+            walk: tuple[str, ...] = ()
+            if cluster_n == 2:
+                # (under the pair cap the surplus clusters run as a second
+                # hardware wave: 0.358 ms on the search's timer in the
+                # search above, against 0.285)
+                candidate[TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY] = (
+                    TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS
+                )
+                walk = (TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY,)
+                if m_tiles is not None:
+                    candidate["l2_groupings"] = [
+                        min(
+                            _EPILOGUE_GROUP_SEED_MAX_L2_GROUPING,
+                            1 << (m_tiles - 1).bit_length(),
+                        )
+                    ]
+                    candidate[TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY] = (
+                        _EPILOGUE_GROUP_SEED_L2_SWIZZLE_SIZE
+                    )
+                    walk = (
+                        *walk,
+                        "l2_groupings",
+                        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY,
+                    )
+                # A cluster pairs N tiles: an odd static N tile count leaves
+                # the pair (the strict normalizer's check, which the search
+                # repair below does not run).
+                if repair._cluster_n2_n_tile_refusal(state, candidate) is not None:
+                    break
+            # (the search repair is the judge of the rings, the knobs and
+            # the 2x2 form's walk: a seed it would rewrite is no seed)
+            projected = dict(candidate)
+            projected["block_sizes"] = list(candidate["block_sizes"])
+            projected["l2_groupings"] = list(candidate["l2_groupings"])
+            repair.fix_search_config(state, projected)
+            if projected["block_sizes"] == candidate["block_sizes"] and all(
+                projected.get(key) == candidate[key] for key in (*kept, *walk)
+            ):
+                seeds.append(Config(**candidate))
+                break
+    return seeds
+
+
+def _resident_cluster_walk_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """The static 2x2 cluster of a whole-tile GEMM with an exact-shape
+    auxiliary operand, on the co-resident clusters, walking the M tiles as
+    one group under an L2 swizzle of four clusters: the 256x256 pair at its
+    deep K tile (``seed_block_k``: 64 elements of 16 bits, 32 of fp32 as
+    tf32), register reads, at the deepest AB ring the search repair keeps.
+
+    The tile order decides as much as any other knob on this cluster, and
+    its two knobs have to move together (``_epilogue_group_seed_configs``),
+    so a search that starts beside the family's raster reaches the walk by
+    luck: three cold full searches of bf16 6144^3 + residual on one surface
+    read 0.990, 1.000 and 0.992 of Quack (the 1.000 found a swizzle of four
+    in generation 13), and two of fp32 4096^3 with bias + residual + GELU,
+    which has no paired-pipeline seeds at all, 1.010 (2x2 under a swizzle,
+    from a random first-generation sample on a grouping of 1) and 0.984
+    (2x1; its 2x2 samples sat on groupings of 2 and 64 without a swizzle and
+    read 0.213 and 0.229 ms against 0.174). GB300, pinned, us per call: the
+    fp32 GEMM's 2x1 cold winner 188.6, the 2x2 cluster on this walk (one
+    group of its 16 M tiles, swizzle 4) 181.0 to 183.2, on 8 / 8 184.2, on
+    8 / 4 186.2 (Quack 185.6); the bf16 residual's 2x2 cold winner on its
+    own walk (8 / 1) 303.7, on this one 300.7 (Quack 301 to 302).
+    """
+    constraints = state.cluster_m2_search_constraints
+    fragments = facts._matmul_block_fragments(state)
+    extents = state.matmul_compile_time_static_extents
+    if (
+        not state.exact_shape_aux_kernel_detected
+        or state.matmul_has_leading_passthrough
+        or constraints is None
+        or constraints.allow_edge_k_tail_family
+        or constraints.one_wave_only
+        or TCGEN05_TWO_CTA_SEED_PID_TYPE not in state.allowed_pid_types
+        or fragments is None
+        or extents is None
+        or extents[0] is None
+        or extents[0] <= 0
+    ):
+        return []
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    bk = seed_block_k(state, TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K)
+    if not (
+        bm_fragment.low <= TCGEN05_TWO_CTA_BLOCK_M <= bm_fragment.high
+        and bn_fragment.low <= TCGEN05_TWO_CTA_BLOCK_N <= bn_fragment.high
+        and bk_fragment.low <= bk <= bk_fragment.high
+        and repair.cluster_m2_bk_is_valid(bk, constraints)
+        # (whole tiles: where the walk was measured)
+        and facts._static_full_tiles(
+            state, bm=TCGEN05_TWO_CTA_BLOCK_M, bn=TCGEN05_TWO_CTA_BLOCK_N, bk=bk
+        )
+    ):
+        return []
+    m_tiles = -(-extents[0] // TCGEN05_TWO_CTA_BLOCK_M)
+    walk: dict[str, Any] = {
+        TCGEN05_PERSISTENT_GRID_CAP_CONFIG_KEY: (
+            TCGEN05_PERSISTENT_GRID_CAP_RESIDENT_CLUSTERS
+        ),
+        "l2_groupings": [
+            min(_EPILOGUE_GROUP_SEED_MAX_L2_GROUPING, 1 << (m_tiles - 1).bit_length())
+        ],
+        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: _EPILOGUE_GROUP_SEED_L2_SWIZZLE_SIZE,
+    }
+    kept = ("tcgen05_cluster_m", "tcgen05_cluster_n", "tcgen05_ab_stages", *walk)
+    for ab_stages in range(TCGEN05_SMEM_AWARE_MAX_AB_STAGES, 1, -1):
+        candidate: dict[str, Any] = {
+            "block_sizes": facts._matmul_seed_block_sizes(
+                state,
+                bm=TCGEN05_TWO_CTA_BLOCK_M,
+                bn=TCGEN05_TWO_CTA_BLOCK_N,
+                bk=bk,
+            ),
+            "pid_type": TCGEN05_TWO_CTA_SEED_PID_TYPE,
+            "tcgen05_cluster_m": 2,
+            "tcgen05_cluster_n": 2,
+            "tcgen05_num_epi_warps": 4,
+            "tcgen05_ab_stages": ab_stages,
+            "tcgen05_acc_stages": 2,
+            "tcgen05_c_stages": 2,
+            TCGEN05_AUX_LOAD_MODE_CONFIG_KEY: TCGEN05_AUX_LOAD_MODE_SIMT,
+            **walk,
+        }
+        # A cluster pairs N tiles: an odd static N tile count refuses it.
+        if repair._cluster_n2_n_tile_refusal(state, candidate) is not None:
+            return []
+        # (the search repair is the judge of the cluster and the ring: a
+        # seed it would rewrite is no seed)
+        projected = dict(candidate)
+        projected["block_sizes"] = list(candidate["block_sizes"])
+        projected["l2_groupings"] = list(candidate["l2_groupings"])
+        repair.fix_search_config(state, projected)
+        if projected["block_sizes"] == candidate["block_sizes"] and all(
+            projected.get(key) == candidate[key] for key in kept
+        ):
+            return [Config(**candidate)]
+    return []
 
 
 def _narrow_n_stream_pair128_seed_configs(state: CuteTcgen05Config) -> list[Config]:
@@ -9357,6 +9680,29 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 )
                 if clc_aux_tma_narrow_n_seed is not None:
                     seeds.append(clc_aux_tma_narrow_n_seed)
+                # The deep twins, and the widest of them again at the narrow
+                # subtile, come after the family's other seeds: a search's
+                # initial population takes compiler seeds in list order up
+                # to its size, so one too small for every seed keeps the
+                # ones it had.
+                deep_seeds = _clc_aux_tma_deep_seed_configs(state, clc_aux_tma_seed)
+                seeds.extend(deep_seeds)
+                if deep_seeds:
+                    narrow_subtile_seed = _clc_aux_tma_narrow_subtile_seed_config(
+                        state, deep_seeds[-1]
+                    )
+                    if narrow_subtile_seed is not None:
+                        seeds.append(narrow_subtile_seed)
+    # (compact seeds of their own families, ahead of the fallback-cluster
+    # expansion below as the other 2x2 seeds are, and behind the
+    # paired-pipeline seeds: the default-tile heuristic keeps the first
+    # seed of a tie, which a grouped register-read seed would otherwise
+    # take from the paired pipeline's)
+    paired_pipeline_seeds = [
+        *paired_pipeline_seeds,
+        *_epilogue_group_seed_configs(state),
+        *_resident_cluster_walk_seed_configs(state),
+    ]
     # Omit raw tcgen05_cluster_n=2 seeds whose static N-tile count is odd
     # before fallback-cluster expansion; even-tile N-edge shapes keep their
     # seeds so ConfigGeneration normalization can lower them to cluster_n=1.
@@ -9405,6 +9751,54 @@ def _autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         # tcgen05 fragment also pins True: ``optional_fragments``), and
         # no seed list grows a twin.
         seeds = [Config.from_dict({**seed.config, "cute_pdl": True}) for seed in seeds]
+    pipeline_facts = state.pipeline_smem_facts
+    rowvec_facts = state.rowvec_aux_facts
+    if (
+        # (a staged epilogue has no such loop:
+        # ``surface.epilogue_subtile_loop_search_enabled``)
+        surface.epilogue_subtile_loop_search_enabled(state)
+        and pipeline_facts is not None
+        and pipeline_facts.epilogue_transcendental
+        # (a heavy chain's loop the store lowering rolls by itself over more
+        # than two subtiles and keeps unrolled over two: its seeds leave the
+        # knob at ``auto``, ``Tcgen05RowvecAuxFacts.chain_rolls_subtile_loop``)
+        and not (rowvec_facts is not None and rowvec_facts.chain_rolls_subtile_loop)
+    ):
+        # A math-bound epilogue whose loop the store lowering leaves
+        # unrolled (one transcendental op: a SiLU, a sigmoid): its seeds run
+        # the rolled subtile loop where their schedule has one
+        # (``repair.epi_subtile_loop_refusal``; the epilogue warp groups and
+        # the prefetch ring keep their trace-time loops) over more than two
+        # subtiles (``repair.rolled_subtile_loop_seeded`` has the
+        # measurements): it read 0.5% to 3% faster on the kernels of 4096^3
+        # and 5000^3 (``TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY``: one-output
+        # 16-bit GEMMs, the kernels the paired pipeline's facts cover), and
+        # a seed left unrolled is ranked by that handicap, not by its
+        # schedule. A seed whose CTA walks one or two subtiles keeps the
+        # unrolled loop, which is the faster one there, and so does the
+        # small-grid default that promotes it (the 128x128 pair). So does a
+        # seed of 64 rows per CTA (the 128-row pair, a 64-row tile) over
+        # four subtiles: on the 128x256 pair a sigmoid read 2% slower rolled
+        # and ``sigmoid(acc + bias[n])``, whose loop reads the row out of
+        # the registers its pre-wait copy filled, 14% slower; a SiLU and a
+        # tanh without an operand beside them read 1 to 7% faster, which
+        # the stamp, blind to the op, gives up there.
+        # The search flips the knob back where the unrolled body wins; no
+        # seed list grows a twin. Other kernels with a transcendental chain
+        # (``surface.epilogue_subtile_loop_search_enabled``) only search it.
+        # A chain whose transcendental ops are all row-vector expressions
+        # keeps the unrolled loop on every seed: where the row-vector
+        # hoist runs the body is a row-bias store's, and where the loop
+        # computes them the unrolled body measured faster
+        # (``repair.epi_subtile_loop_math_bound``).
+        rolled = {TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY: TCGEN05_EPI_SUBTILE_LOOP_ROLLED}
+        if repair.epi_subtile_loop_math_bound(state):
+            seeds = [
+                Config.from_dict({**seed.config, **rolled})
+                if repair.rolled_subtile_loop_seeded(state, seed.config)
+                else seed
+                for seed in seeds
+            ]
     return seeds
 
 

@@ -57,6 +57,7 @@ from ..tcgen05.knobs import epi_warps_knob
 from ..tcgen05.knobs import epilogue_layout_knob
 from ..tcgen05.knobs import non_bool_int_knob
 from ..tcgen05.knobs import positive_int_knob
+from ..tcgen05.knobs import producer_ring_epi_subtile_n
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_TMEM
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
@@ -1091,7 +1092,10 @@ def default_layout_smem_bytes(
             facts.output_count if facts is not None else constraints.output_stores,
         )
     # The staged aux rings take the plan's with-source subtile whatever
-    # the C ring's tile is (``cute_mma``: ``tcgen05_epi_tile``).
+    # the C ring's tile is (``cute_mma``: ``tcgen05_epi_tile``), but for a
+    # configured subtile: the epilogue-issued ring (``epi_tma``) and the
+    # producer warp's ring (``tma``, ``producer_ring_epi_subtile_n``) stage
+    # the subtile the epilogue stores.
     aux_ring_bytes = 0
     if facts is not None and aux_load_mode in TCGEN05_AUX_LOAD_MODES_STAGED:
         ring_itemsizes = (
@@ -1102,8 +1106,7 @@ def default_layout_smem_bytes(
         if ring_itemsizes:
             ring_tile_m, ring_tile_n = (
                 (epi_tile_m, epi_tile_n)
-                if aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
-                and epi_subtile_n is not None
+                if epi_subtile_n is not None
                 else tcgen05_default_epilogue_tile_size(
                     bm, bn, elem_width_d=out_bits, elem_width_c=out_bits
                 )
@@ -2066,7 +2069,10 @@ def _output_edge_epi_subtile_n(
     (128, 32) subtile when ``tcgen05_plain_narrow_subtile_covers_n`` holds over
     whole K tiles (except M-paired 512-row tiles with ``c_stages <= 2``, which
     keep CuTe's (128, 64) subtile).  Every other output-edge kernel takes
-    CuTe's with-source subtile, or a configured explicit tile when wider.
+    CuTe's with-source subtile, or a configured explicit tile when wider.  The
+    producer warp's pair renders its configured subtile on these tiles,
+    narrower ones included (``producer_ring_epi_subtile_n``), and is charged
+    at it.
     """
     facts_rowvec = state.rowvec_aux_facts
     assert facts_rowvec is not None
@@ -2106,6 +2112,9 @@ def _output_edge_epi_subtile_n(
     for configured in configured_vals:
         if configured is not None:
             subtile_n = max(subtile_n, configured)
+    producer_subtile_n = producer_ring_epi_subtile_n(config)
+    if producer_subtile_n is not None:
+        subtile_n = producer_subtile_n
     return subtile_n
 
 

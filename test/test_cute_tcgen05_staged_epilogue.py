@@ -25,6 +25,8 @@ from helion import exc
 from helion._compiler.cute.tcgen05.epilogue_dag import analyze_tcgen05_staged_epilogue
 from helion._compiler.cute.tcgen05_config import repair
 from helion._compiler.cute.tcgen05_config import seeds
+from helion._compiler.cute.tcgen05_config import surface
+from helion._compiler.cute.tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import gb300_target
@@ -45,6 +47,8 @@ from helion.autotuner.config_spec import L2GroupingSpec
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
+
+LOOP = TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -771,6 +775,39 @@ def test_lse_ce_online_single_pass_and_tail_n_codegen() -> None:
         assert "if tcgen05_warp_idx == cutlass.Int32(0):" in code
         assert "for _st_s2 in" not in code
         assert "unroll_full=True" not in code
+
+
+def test_a_staged_epilogue_keeps_the_subtile_loop_form_off_its_search() -> None:
+    """``tcgen05_epi_subtile_loop`` names the form of the store lowering's
+    per-subtile loop, which a staged epilogue does not have: every form
+    renders one kernel. The staged facts count the chain's transcendental
+    op (the LSE's exp), which searches and seeds the knob on a dense store;
+    here the search keeps its surface and no seed names a form."""
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        wt = torch.empty((256, 504), dtype=torch.bfloat16)
+        tgt = torch.empty((512,), dtype=torch.int32)
+        p = torch.empty((512, 4), dtype=torch.float32)
+        searched = helion.kernel(
+            _lse_ce_kernel.fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="full",
+        )
+        bk = searched._bind_isolated((x, wt, tgt, p, p, p))
+        state = bk.config_spec._cute_tcgen05_config
+        assert state.search_enabled and state.staged_epilogue
+        assert state.pipeline_smem_facts.epilogue_transcendental
+        assert not surface.epilogue_subtile_loop_search_enabled(state)
+        assert LOOP not in surface.optional_fragments(state, for_search=True)
+        family = seeds.autotune_seed_configs(state)
+        assert family
+        assert all(LOOP not in seed.config for seed in family)
+        # (an explicit config is still validated, and renders the same kernel)
+        config = dict(family[0].config)
+        assert bk.to_code(helion.Config(**config, **{LOOP: "rolled"})) == bk.to_code(
+            helion.Config(**config)
+        )
 
 
 def test_mxfp8_subgroup_1cta_and_2cta_codegen() -> None:

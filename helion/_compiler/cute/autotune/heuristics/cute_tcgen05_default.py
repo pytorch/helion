@@ -78,6 +78,7 @@ from ...tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
+from ...tcgen05_constants import TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
@@ -425,6 +426,10 @@ def _two_group_values(
     search fixups keep beside them; ``None`` where the fixups drop the second
     group (no role-local TMA-store epilogue to split)."""
     two = {**values, TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY: 2}
+    # (the groups walk their subtiles at trace time: the rolled subtile
+    # loop a math-bound kernel's seed asks for does not come along,
+    # ``repair.epi_subtile_loop_refusal``)
+    two.pop(TCGEN05_EPI_SUBTILE_LOOP_CONFIG_KEY, None)
     projected = _rendered_values(spec, two)
     if projected.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY) != 2:
         return None
@@ -1318,9 +1323,11 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             return []
         state = env.config_spec._cute_tcgen05_config
         bk = 64
-        if bn == TCGEN05_TWO_CTA_BLOCK_N and surface._aux_tma_full_tile_search_enabled(
-            state
-        ):
+        producer_pair = (
+            bn == TCGEN05_TWO_CTA_BLOCK_N
+            and surface._aux_tma_full_tile_search_enabled(state)
+        )
+        if producer_pair:
             # The 256x256 pair runs an exact-shape operand on its TMA producer
             # warp, beside whose rings the SMEM arena fits the AB ring
             # (``aux_producer_ring_fits``, ``_fix_aux_tma_full_tile_search_config``):
@@ -1348,6 +1355,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             bk=bk,
             min_ab_stages=2,
         )
+        if producer_pair and values is not None:
+            # (the search fixups complete a pair that asks for the producer
+            # warp's ring; register reads keep their own schedule)
+            values[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_TMA
         if bk != 64 and (
             # a registered K block size range without the shallower tile
             values is None
@@ -1362,6 +1373,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             values = cls._persistent_tile_values(
                 env, k, bm=TCGEN05_TWO_CTA_BLOCK_M, bn=bn, cluster_m=2, min_ab_stages=2
             )
+            if producer_pair and values is not None:
+                values[TCGEN05_AUX_LOAD_MODE_CONFIG_KEY] = TCGEN05_AUX_LOAD_MODE_TMA
         return [] if values is None else [Config(**values)]
 
     @classmethod

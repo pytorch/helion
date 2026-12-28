@@ -66,6 +66,7 @@ from helion._compiler.cute.tcgen05_schedule_facts import prove_full_tile_schedul
 from helion._testing import import_example
 from helion._testing import patch_target_facts
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_aux import epilogue_gemm
 from helion._testing.cute_aux import rank_two_aux
 from helion._testing.cute_aux import two_residual_aux
 from helion._testing.cute_codegen import forbid_cuda_work
@@ -1982,6 +1983,41 @@ def test_math_bound_residual_pair_default_keeps_simt_loads() -> None:
     assert config.config["tcgen05_aux_load_mode"] == "simt"
 
 
+def test_math_bound_residual_pair_default_keeps_its_groups_on_a_one_wave_grid() -> None:
+    """The same kernel on a grid that one wave of 256x256 pairs covers (64
+    tiles), whose default is the half-depth 256x256x32 pair. The search
+    repair completes only a pair that asks for the producer warp's ring, so
+    this default keeps the register reads and the two epilogue warp groups
+    that the heuristic gives a math-bound epilogue; the repair used to
+    project it onto the producer warp, with one group."""
+    m, n, k = 4096, 1024, 1024
+    with patch(
+        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+        return_value=148,
+    ):
+        bound = gelu_tanh_grad_mm_into._bind_isolated(
+            inductor_epilogue_args(
+                next(
+                    e for e in INDUCTOR_EPILOGUES if e.kernel is gelu_tanh_grad_mm_into
+                ),
+                m,
+                n,
+                k,
+                device=CPU_DEVICE,
+                random=False,
+            )
+        )
+        config = bound.config_spec.default_config()
+        # (the default generates code: two groups of epilogue warps)
+        code = bound.to_code(config)
+    assert "tcgen05_epi_group = tcgen05_warp_idx // cutlass.Int32(4)" in code
+    assert config.block_sizes == [256, 256, 32]
+    assert config.config["tcgen05_cluster_m"] == 2
+    assert config.config["tcgen05_aux_load_mode"] == "simt"
+    assert config.config["tcgen05_epi_warp_groups"] == 2
+    assert config.config["tcgen05_warp_spec_c_input_warps"] == 0
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _residual_mm_narrow_n_blocks(
     a: torch.Tensor, b: torch.Tensor, residual: torch.Tensor
@@ -2361,6 +2397,37 @@ def test_staged_residual_long_sweep_groups_eight_m_tiles() -> None:
         ).config_spec.default_config()
     assert config.config["tcgen05_aux_load_mode"] == "epi_tma"
     assert config.config["l2_groupings"] == [8]
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "mode"),
+    (
+        # an M edge: the producer warp's pair
+        (1000, 4096, 4096, "tma"),
+        # whole tiles: the epilogue-issued ring
+        (8192, 1024, 4096, "epi_tma"),
+    ),
+)
+def test_captured_residual_default_is_the_argument_forms(
+    m: int, n: int, k: int, mode: str
+) -> None:
+    """A TensorMap is provable over an exact-shape operand that the epilogue
+    callable captures, as over an argument, so the default of such a kernel
+    is the default of the kernel that takes the operand as an argument (it
+    was the default of the register reads, which no staged mode reached)."""
+    a = torch.empty((m, k), dtype=torch.bfloat16)
+    b = torch.empty((k, n), dtype=torch.bfloat16)
+    r = torch.empty((m, n), dtype=torch.bfloat16)
+    with patch(
+        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+        return_value=148,
+    ):
+        argument = rank_two_aux._bind_isolated((a, b, r)).config_spec.default_config()
+        captured = epilogue_gemm._bind_isolated(
+            (a, b, lambda acc, tile: acc + r[tile[0], tile[1]])
+        ).config_spec.default_config()
+    assert argument.config["tcgen05_aux_load_mode"] == mode
+    assert captured.config == argument.config
 
 
 @pytest.mark.parametrize(
