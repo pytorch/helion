@@ -4598,7 +4598,19 @@ these labelled lines.
      `grad_out` where autograd gives 64 times that; the bool
      `t[:, None] < x[tile].unsqueeze(0)` in place of `t[:, None]` gives
      the same (in eager reference mode on CPU, on upstream main at
-     00bdb9ca8 and at the commit that adds this paragraph).
+     00bdb9ca8 and at the commit that adds this paragraph). A bare int
+     drops an axis the same way: in
+
+     ```python
+     for tile in hl.tile(x.size(0), block_size=64):
+         out[tile] = x[:] * y[0]
+     ```
+
+     with an integer `x` of 64 elements and `y` of one, the backward
+     stores the gradient of `y` from each tile of `x` into its one
+     element, and in 16-wide tiles it keeps the sum of the first tile
+     (in eager reference mode on CPU, on upstream main at 00bdb9ca8 and
+     at the commit that adds this paragraph).
   2. `IndexError: tuple index out of range` out of `backward()`.
      `GraphAnalyzer._subscript_tile_dim` returns the position of the
      scanned tile, and `_emit_scan_form_reshape` reads the host's shape

@@ -54,6 +54,14 @@ def _reload_doubled(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(autotune_effort="none")
+def _literal_index(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(x.shape, dtype=y.dtype, device=y.device)
+    for tile in hl.tile(x.size(0), block_size=64):
+        out[tile] = x[:] * y[0]
+    return out
+
+
+@helion.kernel(autotune_effort="none")
 def _count_scaled(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
@@ -143,3 +151,15 @@ def test_reload_of_a_stored_value_is_not_a_whole_input() -> None:
     grad_out = torch.randn(64)
     (grad_x,) = _backward(_reload_doubled, grad_out, x)
     torch.testing.assert_close(grad_x, 2 * grad_out)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_literal_index_does_not_set_the_iteration() -> None:
+    # y[0] reads no tile of y, so the loop still spans x and grad_y sums
+    # every element of grad_out.
+    torch.manual_seed(0)
+    x = torch.randint(0, 5, (64,))
+    y = torch.randn(1)
+    grad_out = torch.randn(64)
+    _, grad_y = _backward(_literal_index, grad_out, x, y)
+    torch.testing.assert_close(grad_y, (grad_out * x).sum().reshape(1))
