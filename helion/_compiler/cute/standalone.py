@@ -6,6 +6,7 @@ import ast
 import copy
 from graphlib import CycleError
 from graphlib import TopologicalSorter
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -741,6 +742,10 @@ def _capture_launches(
         for node in ast.walk(wrapper):
             if isinstance(node, ast.Name) and node.id == "_kernel":
                 node.id = kernel_name
+        # The DSL names the PTX that it dumps after this function, so each export needs a
+        # name of its own. (Not of the wrapper's text, which has the kernel's id().)
+        text = repr((source, schema, block, options, num_sm))
+        wrapper.name += f"_{hashlib.sha256(text.encode()).hexdigest()[:16]}"
         wrappers.append(wrapper)
         launch_specs[kernel_name] = (
             tuple(schema),

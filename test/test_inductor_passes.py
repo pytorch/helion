@@ -831,6 +831,7 @@ class TestComplexOutputs(TestCase):
         (source,) = helion_sources(fnet, *args)
         self.assertIn("out1[tile_x, :, 0] = tmp20", source)
         self.assertIn("out1[tile_x, :, 1] = torch.zeros_like(tmp20)", source)
+        self.assertNotIn("cute_ptxas_opt_level", source)
         self.assertIn("torch.view_as_real(buf", code)
         self.assertNotIn(".copy_(", code)
 

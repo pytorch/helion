@@ -170,8 +170,8 @@ class ProvenCooperativeGrids:
 
     def __init__(self, expected_grid_x: int) -> None:
         self.width = expected_grid_x
-        # A racing first compilation can produce two distinct loaded host
-        # callables. Retain the exact object so its Python id cannot be reused.
+        # A launcher compiles again after ``unload_libraries``. Retain the exact
+        # object so its Python id cannot be reused.
         self.proven: dict[tuple[int, int, int], Callable[..., object]] = {}
 
     def check(self, compiled: Callable[..., object], args: tuple[object, ...]) -> None:

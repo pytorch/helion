@@ -9,6 +9,7 @@ import dataclasses
 import importlib.util
 import inspect
 import math
+import re
 import struct
 import sys
 import textwrap
@@ -19,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.codecache import PyCodeCache
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
@@ -863,6 +865,19 @@ def _half_power_by_a_float(x: torch.Tensor, p: float) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] ** p
     return out
+
+
+def test_each_export_names_its_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The DSL names the PTX of a launch that it dumps after the host function. The
+    launch differs by the shapes, and by the alignment of the tensors. The same export
+    has the same name in every process, whose kernels are other objects."""
+    names = []
+    for x in (torch.ones(64), torch.ones(128), torch.ones(65)[1:], torch.ones(64)):
+        monkeypatch.setattr(PyCodeCache, "modules_no_attr", {})
+        code = _export_on_the_cpu(_half_power_by_a_float, (x, 0.5))
+        names.append(re.findall(r"def (_standalone_launch_0_\w+)\(", code))
+    assert names[0] == names[3] and len(names[0]) == 1
+    assert len({name for name, *_ in names}) == 3
 
 
 def test_a_power_with_a_host_check_exports_without_helion(

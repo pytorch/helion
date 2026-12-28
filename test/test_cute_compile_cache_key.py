@@ -18,6 +18,7 @@ import helion
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import offline_dsl_arch
 from helion.autotuner.precompile_future import _load_compiled_fn
 from helion.autotuner.precompile_future import _serialize_compiled_fn
 from helion.autotuner.precompile_future import _unload_compiled_fn
@@ -142,6 +143,22 @@ def test_the_kernels_of_one_module_have_keys_of_their_own(
     ):
         assert fill._reload_from_disk() == "the fill kernel's entry"
         assert main._reload_from_disk() is None
+
+
+def test_modules_of_two_architectures_have_keys_of_their_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The DSL compiles for one architecture in a process. In one with GPUs of two, a
+    launch on the other GPU names that one in the environment all the same."""
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    kernel = SimpleNamespace(__name__=MAIN, _helion_cute_source_hash="one module")
+    keys = set()
+    for arch in ("sm_90a", "sm_100a"):
+        with offline_dsl_arch(arch):
+            keys.add(
+                launcher._cute_disk_cache_key(kernel, (), (256, 1, 1), (), None, None)
+            )
+    assert len(keys) == 2 and None not in keys
 
 
 def test_the_key_reads_the_kernels_name_without_a_default() -> None:
