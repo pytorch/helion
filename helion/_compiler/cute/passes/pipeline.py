@@ -1023,6 +1023,12 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
         )
 
 
+def _pack_lane_adds(s: _DeviceBodyState) -> None:
+    from ..atomic_packets import pack_lane_adds
+
+    s.kernel_body = pack_lane_adds(s.kernel_body, s.fn, s.ctx.constexpr_values)
+
+
 def _merge_literal_offset_loads(s: _DeviceBodyState) -> None:
     from ..literal_offset_loads import merge_literal_offset_loads
 
@@ -2600,6 +2606,7 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         _vectorize_affine_tile_lanes,
         requires=("private_fragments", LAUNCH_SHAPE),
     ),
+    DeviceBodyPass("pack_lane_adds", _always, _pack_lane_adds),
     DeviceBodyPass("merge_literal_offset_loads", _always, _merge_literal_offset_loads),
     DeviceBodyPass("fuse_fp4_pair_dot", _always, _fuse_fp4_pair_dot),
     DeviceBodyPass("merge_sibling_v_loops", _always, _merge_sibling_v_loops),
