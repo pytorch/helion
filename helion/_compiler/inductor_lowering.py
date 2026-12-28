@@ -49,6 +49,11 @@ from torch.fx.interpreter import Interpreter
 from torch.fx.node import Argument
 from torch.fx.node import Node
 from torch.fx.node import map_arg
+from torch.utils._sympy.functions import CeilToInt
+from torch.utils._sympy.functions import FloorToInt
+from torch.utils._sympy.functions import IntTrueDiv
+from torch.utils._sympy.functions import RoundToInt
+from torch.utils._sympy.functions import TruncToInt
 
 from .. import exc
 from ..exc import InductorLoweringError
@@ -82,6 +87,7 @@ from .inductor_lowering_extra import compound_sixteen_bit_dtype
 from .inductor_lowering_extra import fp32_operands
 from .inductor_lowering_extra import host_number_read_in
 from .inductor_lowering_extra import int_past_a_double
+from .inductor_lowering_extra import names_a_carried_value
 from .inductor_lowering_extra import power_keeps_eagers_steps
 from .inductor_lowering_extra import settled_by_the_config
 from .inductor_lowering_extra import wrapped_by_eagers_sub
@@ -2076,6 +2082,68 @@ _SCALAR_OPERATIONS: frozenset[object] = frozenset(
 )
 
 
+def _is_of_tunables_exactly(node: Node) -> bool:
+    """Whether ``node`` is an integer whose expression has the number that Python has:
+    integer arithmetic on tunables that the device loop declares, where a float is only
+    rounded, and only a tunable itself or a quotient of integers.  ``n // 2``,
+    ``math.ceil(g) + 5`` and ``math.ceil(n / 3)`` are such integers.
+
+    A nested loop has an integer from outside as its expression only.  Where another
+    float is rounded, as in ``math.ceil(h + 0.1 + 2.2)`` or
+    ``math.floor(n * 0.29 * 100)``, sympy combines the constants, and the integer can be
+    another one.
+
+    Each loop reads its own copy of a tunable, which counts as the tunable here.  If a
+    loop assigns the copy again, ``config_scalar_value`` has no number for the integer
+    (``names_a_carried_value``).
+    """
+    from .compile_environment import CompileEnvironment
+
+    value = node.meta.get("val")
+    if not isinstance(value, torch.SymInt):
+        return False
+    host = HostFunction.current()
+    expression = host.compiler_state.float_source_expr(value._sympy_())
+    origins = host.expr_to_origin
+    declared = {
+        symbol
+        for tunable in CompileEnvironment.current().tunable_values.values()
+        if isinstance(tunable, (torch.SymInt, torch.SymFloat))
+        and (symbol := tunable._sympy_()) not in origins
+    }
+
+    def exact(part: sympy.Basic) -> bool:
+        if isinstance(part, (CeilToInt, FloorToInt, RoundToInt, TruncToInt)):
+            (number,) = part.args
+            return number in declared or (
+                isinstance(number, IntTrueDiv) and all(map(exact, number.args))
+            )
+        # pyrefly: ignore [missing-attribute]
+        return bool(part.is_integer) and all(map(exact, part.args))
+
+    return (
+        bool(expression.free_symbols)
+        and expression.free_symbols <= declared
+        and exact(expression)
+    )
+
+
+def replays_a_config_scalar(node: Node) -> bool:
+    """Whether ``config_scalar_value`` knows the operation of ``node``."""
+    from ..language import _tracing_ops
+    from ..language.tunable_ops import _get_tunable
+
+    return (
+        node.op == "call_function"
+        and not node.kwargs
+        and (
+            node.target in _SCALAR_OPERATIONS
+            or node.target in (_get_tunable, _tracing_ops._new_var)
+            or _is_of_tunables_exactly(node)
+        )
+    )
+
+
 def config_scalar_value(
     node: object, config: Config, graph_infos: Sequence[GraphInfo]
 ) -> object:
@@ -2111,7 +2179,7 @@ def config_scalar_value(
             if not isinstance(info, NodeArgsGraphInfo):
                 raise _NoConfigScalar
             node = info.placeholder_to_outer_arg(node)
-        if node.op != "call_function" or node.kwargs:
+        if not replays_a_config_scalar(node):
             raise _NoConfigScalar
         if node.target is _get_tunable:
             (name,) = node.args
@@ -2121,7 +2189,13 @@ def config_scalar_value(
             (copied,) = node.args
             return value(copied)
         if node.target not in _SCALAR_OPERATIONS:
-            raise _NoConfigScalar
+            expression = node.meta["val"]._sympy_()
+            if names_a_carried_value(expression, graph_infos):
+                raise _NoConfigScalar
+            host = HostFunction.current()
+            expression = host.compiler_state.float_source_expr(expression)
+            assert isinstance(expression, sympy.Expr)
+            return host.resolve_tunable_expr(expression, config)
         operation = cast("Callable[..., object]", node.target)
         return operation(*map(value, node.args))
 
@@ -2170,9 +2244,13 @@ class SympyExprLowering(Lowering):
                     # A statement that takes a variable.  The expression is
                     # one where it names a copy (``q = t``, ``e = q + 0.25``):
                     # the number gets that variable.  Where it is a number
-                    # too (``e = t + 0.25``) there is none, as there was.
+                    # too (``e = t + 0.25``) there is none, as there was.  In
+                    # ``((q + 2.0) + 1.0) - 1.0`` the text of the expression is
+                    # the number that its first step got, so the symbols count.
                     expression = device_function.user_sympy_expr(self.expr)
-                    if isinstance(expr_from_string(expression), ast.Constant):
+                    if isinstance(
+                        expr_from_string(expression), ast.Constant
+                    ) and not device_function.reads_a_variable(self.expr):
                         raise backend.unsupported(
                             "a float that the device loop computes from "
                             "tunables that it declares (`e = t + 0.25`) and that "
@@ -3006,6 +3084,12 @@ class GraphInterpreter(LoweringContext, Interpreter):
         super().__init__(_LazyGraphModule({}, graph), garbage_collect_values=False)
         self.cg = cg
         self.env = self.env
+        # The first node with each expression, which names it in the code.
+        self.names: dict[object, Node] = {}
+        for node in graph.nodes:
+            value = node.meta.get("val")
+            if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+                self.names.setdefault((type(value), value.node.expr), node)
 
     def to_ast(self, value: object) -> ast.AST:
         """
@@ -3283,7 +3367,16 @@ class GraphInterpreter(LoweringContext, Interpreter):
                             val, torch.SymInt
                         ):
                             expr = val._sympy_()
-                        if isinstance(expr, sympy.Expr) and len(expr.free_symbols) > 0:
+                        # The first of the nodes that ``_dedupe_symints`` keeps
+                        # apart names their expression, as the only one would.  With
+                        # a later one's number ``n + (h + -0.0)`` in a nested loop
+                        # is ``2.0 + 0.7 + g``, and not ``2.0 + g + h_0``: the text
+                        # of an expression sorts its terms.
+                        if (
+                            isinstance(expr, sympy.Expr)
+                            and len(expr.free_symbols) > 0
+                            and self.names.get((type(val), val.node.expr), n) is n
+                        ):
                             env = CompileEnvironment.current()
                             # Keep track of what variable symints are stored in to support DeviceFunction.sympy_expr()
                             with contextlib.suppress(Exception):
