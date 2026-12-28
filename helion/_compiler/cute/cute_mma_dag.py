@@ -65,6 +65,7 @@ import functools
 import itertools
 import math
 import operator
+import sys
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
@@ -1682,17 +1683,19 @@ class RowGather:
     """How the elements along one axis of an access reach the tensor dim
     behind it: element ``r`` sits at index ``index[r]``, a one-dim integer
     value over the axis that every thread can compute by itself -- a table's
-    entries (``k[b, best[b, t, tile_j], :]``), a tile at a runtime offset
-    (``q[starts[b] + tile_r.index, :]``), or a masked read of either
+    entries (``k[b, best[b, t, tile_j], :]``), a tile at an offset
+    (``q[starts[b] + tile_r.index, :]``, ``x[tile_i.index - 1, :]``) that may
+    end past the tensor, where it reads zero, or a masked read of either
     (``ids[first + tile_i.index]``).  ``mask`` is the access's own
     ``extra_mask`` along the axis (None: every element is read): a load
     reads zero where it is false, a store writes nothing.  ``loads`` are the
     side loads the two read, ``loops`` the device loops they vary in, the
     loop that declares the access included.
 
-    Only the consumers that evaluate the recipe lower such an access: the
-    ``cp.async`` staging of an operand tile, the per-element side loads and
-    the per-lane stores of the warp mode."""
+    Only the consumers that evaluate the recipe lower such an access: in the
+    warp mode the ``cp.async`` staging of an operand tile, the per-element
+    side loads and the stores; in the tensor-memory mode the packets of an
+    operand tile (``Tcgen05MmaDagEmitter.emit_packet_pass``)."""
 
     index: Node
     mask: Node | None
@@ -6314,6 +6317,50 @@ def _resolve(node: Node, aliases: Mapping[Node, Node]) -> Node:
             return node
 
 
+def _is_whole_slice(node: Node) -> bool:
+    """Whether an ``aten.slice`` keeps every element (``v[:]``)."""
+    whole = {"start": 0, "end": sys.maxsize, "step": 1}
+    bounds = dict(zip(("dim", *whole), node.args[1:], strict=False))
+    bounds.update(node.kwargs)
+    return all(
+        bounds.get(name) is None
+        or (isinstance(bounds[name], int) and bounds[name] == value)
+        for name, value in whole.items()
+    )
+
+
+def added_dims(node: Node) -> list[object] | None:
+    """The index of a view that adds dims, None for any other node: of ``subscript``
+    as written, and of the two other ways to write ``v[:, None]`` spelled the same
+    way.  They are ``unsqueeze``, which the subscript of a computed value traces to,
+    and ``v.reshape([tile_m, 1])``, with which Inductor broadcasts a column."""
+    from ...language import view_ops
+
+    if _is_call(node, view_ops.subscript):
+        index = node.args[1] if len(node.args) > 1 else None
+        return list(index) if isinstance(index, (list, tuple)) else [index]
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return None
+    if _is_call(node, torch.ops.aten.unsqueeze.default):
+        dims: list[object] = [slice(None)] * value.ndim
+        dims[int(cast("int", node.args[1])) % value.ndim] = None
+        return dims
+    if not _is_call(node, torch.ops.aten.view.default):
+        return None
+    source = cast("Node", node.args[0]).meta["val"]
+    ones = [isinstance(size, int) and size == 1 for size in value.shape]
+    kept = [size for size, one in zip(value.shape, ones, strict=True) if not one]
+    known_equal = CompileEnvironment.current().known_equal
+    if (
+        not any(ones)
+        or len(kept) != source.ndim
+        or not all(map(known_equal, kept, source.shape))
+    ):
+        return None
+    return [None if one else slice(None) for one in ones]
+
+
 def _is_swap_permute(node: object) -> bool:
     """A permute / transpose that swaps the two trailing dims."""
     if not isinstance(node, torch.fx.Node) or node.op != "call_function":
@@ -6342,33 +6389,6 @@ def _is_pointwise(node: Node) -> bool:
         _gelu_tanh_approx,
         _gelu_erf,
     )
-
-
-def _view_index(node: Node) -> Sequence[object] | None:
-    """``[:, None]`` of ``v[:, None]``, also written ``v.reshape([tile_m, 1])``
-    (the way Inductor broadcasts a column over the tile), or None."""
-    from ...language import view_ops
-
-    if _is_call(node, view_ops.subscript):
-        index = node.args[1] if len(node.args) > 1 else None
-        return index if isinstance(index, (list, tuple)) else None
-    if not _is_call(node, torch.ops.aten.view.default):
-        return None
-    value = node.meta.get("val")
-    source = cast("Node", node.args[0]).meta.get("val")
-    if not isinstance(value, torch.Tensor) or not isinstance(source, torch.Tensor):
-        return None
-    ones = [isinstance(size, int) and size == 1 for size in value.shape]
-    kept = [size for size, one in zip(value.shape, ones, strict=True) if not one]
-    known_equal = CompileEnvironment.current().known_equal
-    # Only inserted singletons: [tile_m] -> [tile_m, 1]
-    if (
-        not any(ones)
-        or len(kept) != source.ndim
-        or not all(map(known_equal, kept, source.shape))
-    ):
-        return None
-    return [None if one else slice(None) for one in ones]
 
 
 def _uniform_input(node: Node) -> bool:
@@ -6799,6 +6819,8 @@ class _Matcher:
         self.scalar_loads: dict[Node, Access] = {}
         self.uniform_values: dict[Node, None] = {}
         self.aux_indices: dict[Node, sympy.Expr] = {}
+        # The loops whose indices the recipe of a gather under match reads.
+        self.gather_loops: set[int] | None = None
         self.index_loads: dict[Node, tuple[sympy.Symbol, Access]] = {}
         self.index_values: dict[Node, tuple[sympy.Symbol, tuple[int, ...]]] = {}
         self.index_exprs: dict[Node, sympy.Expr] = {}
@@ -8048,6 +8070,11 @@ class _Matcher:
         dims = cast("tuple[Axis, ...]", value_dims)
         if any(axis.kind == AXIS_LEAD or axis.dynamic for axis in dims):
             raise _NotMine
+        for axis in dims:
+            if axis.kind in (AXIS_ROOT, AXIS_LOOP):
+                # (The rows are picked from the tile's index, and which of them
+                # exist is read off its extent.)
+                self.bound_coordinate_axis(axis.block_id)
         strides = [self.baked_stride(fake, dim) for dim in range(fake.ndim)]
         subscripts: list[Subscript] = []
         dim_strides: list[int] = []
@@ -8072,6 +8099,14 @@ class _Matcher:
                 if is_tile_subscript(index)
                 else None
             )
+            val = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
+            if (
+                tile is not None
+                and isinstance(val, torch.Tensor)
+                and not self.env.known_equal(tile.offset, 0)
+            ):
+                # (Rows a constant away from the tile's: picked, like any.)
+                tile = None
             if tile is not None and self.canonical(tile.block_id) in (
                 *self.root_block_ids,
                 *self.loop_blocks,
@@ -8092,7 +8127,6 @@ class _Matcher:
                 continue
             if tile is not None:
                 raise _NotMine
-            val = index.meta.get("val") if isinstance(index, torch.fx.Node) else None
             if isinstance(val, torch.Tensor) and val.ndim == 1:
                 if (
                     gathered is not None
@@ -8126,7 +8160,8 @@ class _Matcher:
             raise _NotMine
         side: list[Access] = []
         seen: set[Node] = set()
-        self.aux_dag(index_node, side, seen)
+        loops: set[int] = set()
+        self.gather_recipe(index_node, side, seen, loops)
         if mask is not None:
             if not isinstance(mask, torch.fx.Node):
                 raise _NotMine
@@ -8139,8 +8174,7 @@ class _Matcher:
             ):
                 # (A mask along the columns would cut packets.)
                 raise _NotMine
-            self.aux_dag(mask, side, seen)
-        loops: set[int] = set()
+            self.gather_recipe(mask, side, seen, loops)
         for access in side:
             loops |= access.loops
         for visited in seen:
@@ -8168,6 +8202,17 @@ class _Matcher:
         )
         self.mapped_accesses[node] = access
         return access
+
+    def gather_recipe(
+        self, node: Node, side: list[Access], seen: set[Node], loops: set[int]
+    ) -> None:
+        """``aux_dag`` of a gather's index or mask, which may also read the
+        indices of the loops around it: they join ``loops``."""
+        outer, self.gather_loops = self.gather_loops, loops
+        try:
+            self.aux_dag(node, side, seen)
+        finally:
+            self.gather_loops = outer
 
     def merged_view(self, node: Node) -> Node:
         """The only reader of load ``node``: a view that merges its leading
@@ -9138,7 +9183,6 @@ class _Matcher:
         """The vector leaves under ``node`` (through pointwise ops, views,
         ``_new_var`` and aliases), in input order, each once."""
         from ...language import memory_ops
-        from ...language import view_ops
 
         result: list[Node] = []
         seen: set[Node] = set()
@@ -9156,7 +9200,7 @@ class _Matcher:
             if current.op != "call_function" or _is_call(current, memory_ops.load):
                 return
             if (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_call(current, torch.ops.aten.expand.default)
                 or _is_pointwise(current)
             ):
@@ -9193,7 +9237,6 @@ class _Matcher:
         Other register consumers evaluate vector side inputs in place.
         """
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         pending = [node]
         seen: set[Node] = set()
@@ -9210,7 +9253,7 @@ class _Matcher:
                 if (
                     _is_pointwise(user)
                     or _is_swap_permute(user)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_call(user, torch.ops.aten.expand.default)
                     or _is_call(user, _tracing_ops._new_var)
                     or _is_call(user, _tracing_ops._mask_to)
@@ -9267,7 +9310,6 @@ class _Matcher:
         from ...language import _tracing_ops
         from ...language import creation_ops
         from ...language import memory_ops
-        from ...language import view_ops
 
         if node in seen:
             return
@@ -9300,8 +9342,12 @@ class _Matcher:
             if loops and vecs is None:
                 # Operand passes can run ahead of the iteration they feed.
                 # Admit composed loop indices through the fragment recipe
-                # callers that provide a vector dependency list.
-                raise _NotMine
+                # callers that provide a vector dependency list, and for the
+                # rows a gather picks, whose recipe is evaluated at the
+                # iteration it is issued for (``_GatherEvaluator``).
+                if self.gather_loops is None:
+                    raise _NotMine
+                self.gather_loops.update(loops)
             self.aux_indices[node] = expr
             return
         if _is_call(node, torch.ops.aten.expand.default):
@@ -9360,7 +9406,11 @@ class _Matcher:
             self.shape_axes(node)
             return
         if _is_call(node, torch.ops.aten.scalar_tensor.default):
-            if not isinstance(node.args[0], (int, float)):
+            fill = node.args[0]
+            if isinstance(fill, torch.fx.Node):
+                # (A number the kernel was called with, or a size.)
+                self.aux_dag(fill, aux, seen, vecs)
+            elif not isinstance(fill, (int, float)):
                 raise _NotMine
             return
         if _is_call(node, torch.ops.aten.full.default):
@@ -9396,11 +9446,9 @@ class _Matcher:
             self.repeats[node] = repeat
             self.aux_dag(repeat[0], aux, seen, vecs)
             return
-        if _is_call(node, view_ops.subscript):
-            index = node.args[1] if len(node.args) > 1 else None
-            if not isinstance(index, (list, tuple)) or any(
-                item is not None and item != slice(None) for item in index
-            ):
+        index = added_dims(node)
+        if index is not None:
+            if any(item is not None and item != slice(None) for item in index):
                 raise _NotMine
             self.shape_axes(node)
             inner = self.resolve(cast("Node", node.args[0]))
@@ -9851,7 +9899,6 @@ class _Matcher:
         """The nodes consuming ``leaf``'s value, looked through the
         transparent nodes (``_new_var``, permutes, views, pointwise ops)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         consumers: list[Node] = []
         seen: set[Node] = set()
@@ -9871,7 +9918,7 @@ class _Matcher:
                     or _is_call(user, _tracing_ops._mask_to)
                     or user in self.aliases
                     or _is_swap_permute(user)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_pointwise(user)
                 ):
                     stack.append(user)
@@ -9984,7 +10031,6 @@ class _Matcher:
         registered), and with ``products`` every dot does."""
         from ...language import _tracing_ops
         from ...language import memory_ops
-        from ...language import view_ops
 
         result: list[Node] = []
         seen: set[Node] = set()
@@ -10011,7 +10057,7 @@ class _Matcher:
                         result.append(current)
                 return
             if (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_swap_permute(current)
                 or _is_pointwise(current)
                 or _is_call(current, _tracing_ops._new_var)
@@ -10048,7 +10094,6 @@ class _Matcher:
         every use of those values is a dot operand read through an odd number of
         permutes (None: one is not)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         parities: list[bool] = []
         partners: set[Node] = set()
@@ -10068,7 +10113,7 @@ class _Matcher:
                 elif (
                     _is_call(user, _tracing_ops._new_var)
                     or _is_call(user, _tracing_ops._mask_to)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_pointwise(user)
                 ):
                     others = [
@@ -10107,7 +10152,6 @@ class _Matcher:
         ``skip`` names users that read nothing (a loop's own carry
         placeholder and phi when ``node`` is the loop)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         stack = [leaf]
         seen: set[Node] = set()
@@ -10135,7 +10179,7 @@ class _Matcher:
                     continue
                 if (
                     _is_swap_permute(user)
-                    or _is_call(user, view_ops.subscript)
+                    or added_dims(user) is not None
                     or _is_call(user, torch.ops.aten.expand.default)
                     or _is_pointwise(user)
                 ):
@@ -10221,6 +10265,15 @@ class _Matcher:
         from .cute_mma import analyze_cute_mma_node
 
         graphs = self.graphs
+        self.aliases.update(
+            # (``v[:, None]`` of a computed value slices the whole dim first.)
+            (node, cast("Node", node.args[0]))
+            for graph in graphs
+            for node in graph.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.slice.Tensor
+            )
+            if _is_whole_slice(node)
+        )
         roots = [graph for graph in graphs if isinstance(graph, RootGraphInfo)]
         loops = [
             graph
@@ -11380,7 +11433,6 @@ class _Matcher:
         """The scalar / vector loads under a vector value beside its vector
         leaves."""
         from ...language import memory_ops
-        from ...language import view_ops
 
         aux: list[Access] = []
         seen: set[Node] = set()
@@ -11393,7 +11445,7 @@ class _Matcher:
             if _is_call(current, memory_ops.load):
                 return
             if not (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_call(current, torch.ops.aten.expand.default)
                 or _is_pointwise(current)
             ):
@@ -11730,7 +11782,6 @@ class _Matcher:
         """The permute parity between ``node`` and one of its sources (the
         path is unique: pointwise DAGs are trees over their sources)."""
         from ...language import _tracing_ops
-        from ...language import view_ops
 
         def visit(current: Node, parity: bool) -> bool | None:
             if current is source:
@@ -11745,7 +11796,7 @@ class _Matcher:
                 return None
             if _is_swap_permute(current):
                 parity = not parity
-            elif not (_is_call(current, view_ops.subscript) or _is_pointwise(current)):
+            elif not (added_dims(current) is not None or _is_pointwise(current)):
                 return None
             for inp in _node_inputs(current):
                 result = visit(inp, parity)
@@ -11763,7 +11814,6 @@ class _Matcher:
         inputs with no source go through ``aux_dag``; the program's vectors
         among them to ``vecs``)."""
         from ...language import memory_ops
-        from ...language import view_ops
 
         aux: list[Access] = []
         seen: set[Node] = set()
@@ -11776,7 +11826,7 @@ class _Matcher:
             if _is_call(current, memory_ops.load):
                 return
             if not (
-                _is_call(current, view_ops.subscript)
+                added_dims(current) is not None
                 or _is_swap_permute(current)
                 or _is_pointwise(current)
             ):

@@ -1499,9 +1499,10 @@ def test_the_persistent_launch_loops_over_tiles_around_one_setup() -> None:
     assert fixed.get("pid_type", "flat") == "flat" and "num_sm_multiplier" not in fixed
 
 
-def test_an_offset_tile_that_can_leave_the_tensor_is_not_mine() -> None:
-    # seqlen 500: the last chunk's tile reads rows 384..511 of a 500-row x,
-    # which the masked scalar lowering zero-fills.
+def test_an_offset_tile_that_can_leave_the_tensor_is_loaded_by_rows() -> None:
+    # seqlen 500: the last chunk's tile reads rows 384..511 of a 500-row x.  No
+    # tensor-map box holds such a tile: each row is a load of its own, zeros past the
+    # end as in the ordinary lowering, which only the warp mode has here.
     helion_mamba2_chunk_state_kernel = import_example(
         "mamba2_chunk_state"
     ).helion_mamba2_chunk_state_kernel
@@ -1509,7 +1510,14 @@ def test_an_offset_tile_that_can_leave_the_tensor_is_not_mine() -> None:
     bound = _bind_fn(
         helion_mamba2_chunk_state_kernel.fn, _chunk_state_inputs(seqlen=500)
     )
-    assert bound.config_spec.cute_mma_dag is None
+    spec = bound.config_spec
+    assert spec.cute_mma_dag is not None
+    config = helion.Config(
+        block_sizes=[64, 64, 64], cute_mma_dag="warp", cute_mma_dag_warps=4
+    )
+    code = bound.to_code(spec.normalized_config(config))
+    assert re.search(r"cutlass\.Int32\(16\) if md_gi\w* < 500 else", code)
+    assert "cp_async_16_zfill(" in code
 
 
 # --------------------------------------------------------------------------
