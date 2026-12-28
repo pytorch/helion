@@ -282,9 +282,10 @@ _FINAL_SELECTION_RESERVE_FRACTION = 0.25
 # the search found (``PopulationBasedSearch._shortlisted_pinned``).
 _FINAL_SELECTION_SEED_FLOOR = 4
 # Under a wall-clock budget the initial population spends at most this share
-# of the search phase (the budget minus the final-selection reserve) before it
-# is cut to the configs attempted so far, so the search generations that
-# refine the population's best keep at least as much time as it took (see
+# of what its first config leaves of the search phase (the budget minus the
+# final-selection reserve) before it is cut to the configs attempted so far, so
+# the search generations that refine the population's best keep at least as much
+# time as the rest of it took (see
 # ``PopulationBasedSearch._initial_population_budget``).
 _INITIAL_POPULATION_BUDGET_FRACTION = 0.5
 # Single-pass verification knobs the final selection does not read.
@@ -2889,6 +2890,17 @@ class PopulationBasedSearch(BaseSearch):
         budget = self.settings.autotune_budget_seconds
         if budget is None or not self._final_selection_enabled():
             return 0.0
+        most = _FINAL_SELECTION_RESERVE_FRACTION * budget
+        provider = self.benchmark_provider
+        if (
+            most < self._minimum_final_selection_seconds()
+            and isinstance(provider, LocalBenchmarkProvider)
+            and not provider.compiles_ahead
+        ):
+            # Not enough for any selection, which would then be skipped: 8 of 30
+            # seconds in which nothing ran.  (A precompile pool's batch, once
+            # started, finishes in them.)
+            return 0.0
         policy = self._final_selection_sizing_policy()
         return min(
             policy.estimated_seconds(
@@ -2897,7 +2909,7 @@ class PopulationBasedSearch(BaseSearch):
                 twins=self._twin_survivors(),
                 tiebreak_window_s=self._final_selection_tiebreak_window_s(policy),
             ),
-            _FINAL_SELECTION_RESERVE_FRACTION * budget,
+            most,
         )
 
     def _minimum_final_selection_seconds(self) -> float:
@@ -4040,14 +4052,18 @@ class PopulationBasedSearch(BaseSearch):
         adds the population's own limit to the global one. Once two configs
         (and the surface's floor, ``_initial_population_floor``) have been
         attempted and one config has been measured successfully, the average
-        wall time per config so far predicts whether the next one would push
-        the batch past ``_INITIAL_POPULATION_BUDGET_FRACTION`` of the search
-        phase (the budget minus the final-selection reserve, counted from the
-        batch's start, so a random fallback batch gets its own share); if so
-        the population stops there, logged once with the measured cost. The
-        configs never attempted come back ``skipped`` and the caller drops
-        them. A population that fits its share is untouched, so cheap kernels
-        keep their full population and search trajectory.
+        wall time per config after the first measured one predicts whether the
+        next one would push the batch past its share; if so the population stops
+        there, logged once with the measured cost. The share is
+        ``_INITIAL_POPULATION_BUDGET_FRACTION`` of what is left of the search
+        phase (the budget minus the final-selection reserve) when the first config
+        has been measured: that one also waits for the benchmark worker, which
+        takes five to ten seconds to start, and none behind it does. (A random
+        fallback batch has its own share by the same rule; where a config was
+        measured before it, its first attempt starts the count.) The configs never
+        attempted come back ``skipped`` and the caller drops them. A population that
+        fits its share is untouched, so cheap kernels keep their full population
+        and search trajectory.
 
         Where the configs are timed in the order in which their workers finish,
         those that compile sooner can overtake the ones an untuned kernel would run
@@ -4066,41 +4082,44 @@ class PopulationBasedSearch(BaseSearch):
         ):
             yield
             return
-        share = _INITIAL_POPULATION_BUDGET_FRACTION * (
-            budget - self._budget_reserve_seconds()
-        )
+        search_end = start + budget - self._budget_reserve_seconds()
         total = len(members)
         floor = self._initial_population_floor(total)
-        # Each batch of the phase (the seeds, then a random fallback) gets
-        # the share from its own start.
         phase_start = time.perf_counter()
-        deadline = phase_start + share
         metrics = self._autotune_metrics
         cut = False
+        # When the first config had been measured, and the attempts until then.
+        warm: tuple[float, int] | None = None
 
         def exceeded() -> bool:
-            nonlocal cut
+            nonlocal cut, warm
             if self._autotune_budget_exceeded() or cut:
                 return True
             attempted = provider.batch_configs_started
             # The cut only ever follows a measured config: with nothing
             # measured the provider would attempt a few more anyway, and
             # the message below is only logged when it stops the batch.
-            if (
-                attempted < 2
-                or provider.batch_leading_configs_started < floor
-                or metrics.num_successful_candidate_measurements == 0
-            ):
+            if metrics.num_successful_candidate_measurements == 0 or attempted == 0:
                 return False
             now = time.perf_counter()
-            per_config = (now - phase_start) / attempted
+            if warm is None:
+                warm = now, attempted
+            if attempted < 2 or provider.batch_leading_configs_started < floor:
+                return False
+            since, before = warm
+            if attempted == before:
+                return False
+            deadline = since + _INITIAL_POPULATION_BUDGET_FRACTION * (
+                search_end - since
+            )
+            per_config = (now - since) / (attempted - before)
             if now + per_config <= deadline:
                 return False
             cut = True
             self.log(
                 f"Initial population cut to {attempted} of {total} configs: "
                 f"{per_config:.1f}s per config (compile and benchmark) against "
-                f"the {share:.0f}s the initial population may take of the "
+                f"the {deadline - phase_start:.0f}s the initial population may take of the "
                 f"{budget}s budget; the search goes on from the configs measured "
                 "so far."
             )
