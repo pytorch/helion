@@ -2413,6 +2413,59 @@ class TestStridedInputs(InductorBackendTestCase):
 class TestInductorCute(InductorBackendTestCase):
     @pytest.mark.slow
     @needs_native_matmul
+    def test_matmul_returned_cast_and_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b, scale):
+            y = ((a @ b).float() * scale.float()).to(a.dtype)
+            return y, y.sum(0, dtype=torch.float32)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                # The product with scale is halfway between representable
+                # values. Summing it before the explicit cast changes the sum.
+                a = torch.zeros((4096, 512), device=DEVICE, dtype=dtype)
+                b = a.new_zeros((1024, 512))
+                a[:, 0] = 1.5
+                b[:, 0] = 1
+                scale = a.new_full((1024,), 1 + torch.finfo(dtype).eps)
+                args = (a, b.mT, scale)
+                dot, _ = self.compile(
+                    fn, *args, backend="cute", expected=fn(*args), tol=0
+                )
+                self.assertIn("return ws", dot)
+                # The dot itself can also round before the multiply.
+                # The value returned and summed must round after scaling.
+                self.assertIn(f".to({dtype})", dot)
+                self.assertIn("torch.sum(", dot)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_matmul_mixed_sum_rounding(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a, b, x):
+            y = (a @ b).float()
+            z = y * x
+            return y * 2, y.sum(1, True), z.sum(1), y.sum(0), z.sum(0)
+
+        # Each accumulator is exactly 1 + 2**-9. With no BF16 store,
+        # both sums use it directly. Rounding the product gives one.
+        a = torch.zeros(16384, 128, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(128, 768, dtype=a.dtype, device=DEVICE)
+        a[:, :2] = 1
+        b[0] = 1
+        b[1] = 2**-9
+        x = torch.ones(16384, 768, dtype=torch.float32, device=DEVICE)
+        x[:, 1::2] = -1
+        expected = fn(a.float(), b.float(), x)
+        sources = self.compile(fn, a, b, x, backend="cute", expected=expected, tol=0)
+        self.assertIn("return ws0, ws1, ws2, ws3", sources[0])
+
+    @pytest.mark.slow
+    @needs_native_matmul
     def test_matmul_reduction(self):
         if DeviceProperties.create(torch.device(DEVICE)).major != 10:
             self.skipTest("requires Blackwell matrix reduction scheduling")
@@ -2428,12 +2481,19 @@ class TestInductorCute(InductorBackendTestCase):
 
                 a = torch.randint(-1, 2, (m, 64), dtype=torch.bfloat16, device=DEVICE)
                 b = torch.randint(-1, 2, (64, n), dtype=a.dtype, device=DEVICE)
+                if op is torch.amax:
+                    # A zero-filled column of a padded tile must not win.
+                    a.fill_(1)
+                    b.fill_(-1)
                 sources = self.compile(
                     fn, a, b, backend="cute", expected=fn(a, b), tol=0
                 )
                 self.assertIn(f"torch.{op.__name__}(", sources[0])
-                self.assertEqual(len(sources), 1 if n == 128 else 2)
+                self.assertEqual(len(sources), 1 if n in (96, 100, 128, 200) else 2)
 
+        check(8192, 96, 1, torch.sum, False)
+        check(8192, 100, 1, torch.amax, False)
+        check(4096, 200, 1, torch.sum, True)
         check(4096, 128, 1, torch.sum, False)
         check(4096, 128, 1, torch.sum, True)
         check(4096, 1024, 1, torch.sum, False)
@@ -2600,6 +2660,112 @@ class TestInductorCute(InductorBackendTestCase):
             backend="cute",
         )
 
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_bmm_matrix_sums_and_batch_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(2), y.sum(1, dtype=torch.float32), y.sum(0)
+
+        # Integer inputs keep the comparison exact across all fold orders.
+        for m, k, n, dtype, fused in (
+            (1024, 128, 512, torch.bfloat16, True),
+            (1008, 128, 512, torch.float16, True),
+            (1024, 128, 528, torch.float16, True),
+            (1008, 128, 528, torch.float16, True),
+            (272, 128, 240, torch.float16, False),
+            (240, 128, 240, torch.bfloat16, False),
+            (272, 96, 240, torch.float16, False),
+            (960, 80, 512, torch.bfloat16, True),
+        ):
+            a = torch.randint(-1, 2, (8, m, k), device=DEVICE, dtype=dtype)
+            w = torch.randint(-1, 2, (8, n, k), device=DEVICE, dtype=dtype).mT
+            with self.subTest(m=m, n=n, dtype=dtype):
+                src = self.compile(fn, a, w, expected=fn(a, w), tol=0, backend="cute")
+                self.assertEqual("ws_x[" in src[0], fused)
+                self.assertEqual("ws_y[" in src[0], fused)
+
+    @needs_native_matmul
+    def test_bmm_returned_epilogue_and_both_sums(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, w, p, mask):
+            y = torch.bmm(a, w).float() * p.float() * mask.float()
+            return y, y.sum(1), y.sum(2), y.sum(0)
+
+        def values(*sizes):
+            return torch.randint(-1, 2, sizes, device=DEVICE, dtype=torch.bfloat16)
+
+        a = values(128, 128, 32)
+        w = values(128, 32, 128)
+        p = values(128, 128, 128)
+        mask = values(128, 128, 128) > 0
+        args = (a, w, p, mask)
+        dot, *folds = self.compile(fn, *args, expected=fn(*args), tol=0, backend="cute")
+        self.assertIn("ws_x[", dot)
+        self.assertIn("ws_y[", dot)
+        self.assertEqual(len(folds), 3)
+
+    @needs_native_matmul
+    def test_bmm_ragged_row_and_batch_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, b):
+            y = torch.bmm(a, b)
+            return y, y.float().sum(2), y.float().sum(0)
+
+        for k in (128, 96):
+            a = torch.randint(-1, 2, (8, 1008, k), device=DEVICE, dtype=torch.float16)
+            w = torch.randint(-1, 2, (8, 528, k), device=DEVICE, dtype=a.dtype).mT
+            with self.subTest(k=k):
+                dot, *_ = self.compile(
+                    fn, a, w, expected=fn(a, w), tol=0, backend="cute"
+                )
+                self.assertIn("ws_x[", dot)
+                self.assertNotIn("ws_y[", dot)
+
+    @needs_native_matmul
+    def test_bmm_partial_max_and_sentinel(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell")
+
+        def fn(a, b):
+            x = torch.bmm(a, b).float()
+            return x, x.amax(-1), x.ne(-torch.inf).any(-1)
+
+        # Rows with a sentinel, a finite maximum and a NaN exercise
+        # both sides of the predicate after folding partial maxima.
+        a = torch.zeros(128, 128, 64, dtype=torch.bfloat16, device=DEVICE)
+        b = torch.zeros(128, 64, 256, dtype=a.dtype, device=DEVICE)
+        a[:, 0, 0] = -torch.inf
+        a[:, 1, 0] = -1
+        a[:, 2, 0] = torch.nan
+        b[:, 0, :] = 1
+        dot, fold = self.compile(fn, a, b, expected=fn(a, b), backend="cute", tol=0)
+        self.assertIn("ws_x[", dot)
+        self.assertIn(" != ", fold)
+
+        def direct(a, b):
+            y = a @ b
+            return y.float(), y.float().amax(-1), y.ne(-torch.inf).any(-1)
+
+        # The first dot rounds to -inf. The next, just one BF16 step
+        # closer to zero, is finite. The wide outputs read the FP32 dot.
+        a[:, 3:5, 0] = -(2.0**127)
+        a[:, 3, 1] = -(2.0**127 - 2.0**119)
+        a[:, 4, 1] = -(2.0**127 - 2.0**120)
+        b[:, 1, :] = 1
+        wide = a.float() @ b.float()
+        expected = wide, wide.amax(-1), direct(a, b)[2]
+        dot, fold = self.compile(direct, a, b, expected=expected, backend="cute", tol=0)
+        self.assertIn("ws_x[", dot)
+        self.assertIn(".to(torch.bfloat16)", fold)
+
     @needs_native_matmul
     def test_bmm_epilogue(self):
         self.check_bmm_epilogue("cute")
@@ -2647,6 +2813,157 @@ class TestInductorCute(InductorBackendTestCase):
         )
         with config.patch({"triton.mix_order_reduction": True}):
             self.compile(fn, x, a, backend="cute", tol=0)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_dot_group_variance(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def normalize(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            var, mean = torch.var_mean(x, -1, correction=0, keepdim=True)
+            return ((x - mean) * torch.rsqrt(var + 1e-5)).bfloat16()
+
+        # Adjacent groups vary on opposite columns. Rounding 1 + 2**-8
+        # to BF16 before var_mean makes the positive rows constant.
+        a = torch.zeros(4096, 512, dtype=torch.bfloat16, device=DEVICE)
+        b = a.new_zeros(2048, 512)
+        a[:, 0] = b[:, 0] = 1
+        a[:, 1] = 2**-8
+        a[1::2, 1] = -(2**-8)
+        groups = b.view(16, 128, 512)
+        groups[::2, ::2, 1] = 1
+        groups[1::2, 1::2, 1] = 1
+        (body,) = self.compile(normalize, a, b.mT, backend="cute", tol=0)
+        self.assertEqual(body.count("torch.sum("), 3)
+
+        # Constant groups. In eight every value is 2**123, and 128 of them
+        # add up to 2**130. In the others it is 2**-126 + 2**-149, and FP32
+        # does not hold its 128th part. 2**127 keeps an error of 2**-149.
+        def center(a, b, c):
+            x = (a @ b).float().unflatten(1, (-1, 128)) + c
+            var, mean = torch.var_mean(x, -1, correction=0, keepdim=True)
+            return ((x - mean) * torch.rsqrt(var + 1) * 2.0**127).bfloat16()
+
+        a.zero_()[:, 0] = 2.0**60
+        b.zero_()[:1024, 0] = 2.0**63
+        c = torch.full((128,), 2.0**-126 + 2.0**-149, device=DEVICE)
+        expected = torch.zeros_like(center(a, b.mT, c))
+        self.compile(center, a, b.mT, c, backend="cute", expected=expected, tol=0)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_dot_group_sum(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def center(a, b, weight):
+            v = (a @ b.mT).float().unflatten(1, (-1, 128))
+            return ((v - v.mean(-1, keepdim=True)) * weight).bfloat16()
+
+        def mix(a, b, weight, c, s):
+            v = (a @ b.mT).float().unflatten(1, (-1, 128))
+            u = (v - v.mean(-1, keepdim=True)) * weight
+            even, odd = u[..., ::2], u[..., 1::2]
+            p = even * c - odd * s
+            q = odd * c + even * s
+            return torch.stack((p, q), -1).bfloat16()
+
+        def moments(a, b):
+            x = (a @ b.mT).float().unflatten(1, (-1, 128))
+            return (x - x.mean(-1, keepdim=True) + x.amin(-1, keepdim=True)).bfloat16()
+
+        def returned(a, b, weight):
+            v = (a @ b.mT).float().unflatten(1, (-1, 128))
+            total = v.sum(-1)
+            return ((v - total[..., None] / 128) * weight).bfloat16(), total
+
+        a = torch.zeros(4096, 512, dtype=torch.bfloat16, device=DEVICE)
+        b = a.new_zeros(2048, 512)
+        a[:, 0] = 1
+        a[:, 1] = 1 / 256
+        a[1::2, 0] = -1
+        b[:, 0] = 1
+        # Half a BF16 ulp on even columns shows whether the readers see
+        # the FP32 accumulator. The two output lanes are distinct.
+        b[::2, 1] = 1
+        b[1::4, 0] = 2
+        weight = torch.arange(1, 129, dtype=torch.float32, device=DEVICE)
+        c = torch.ones(4096, 1, 64, device=DEVICE)
+        c[::2] = -1
+        s = c * 2
+        # K = 96 is no multiple of 64. The dot stays in its own kernel, and
+        # the mixing kernel reads the BF16 product that it stored.
+        short_a, short_b = a[:, :96].contiguous(), b[:, :96].contiguous()
+        dot, reader = self.compile(
+            mix,
+            short_a,
+            short_b,
+            weight,
+            c,
+            s,
+            backend="cute",
+            expected=mix(short_a, short_b, weight, c, s),
+            tol=0,
+        )
+        self.assertIn("torch.addmm(", dot)
+        self.assertIn("torch.sum(", reader)
+
+        # Only the first two columns of a and b are nonzero, so K = 512 has
+        # the same products. The fused mix reads them as FP32 accumulators.
+        for fn, args in (
+            (center, (a, b, weight)),
+            (moments, (a, b)),
+            (mix, (a, b, weight, c, s)),
+            (returned, (a, b, weight)),
+        ):
+            with self.subTest(fn=fn.__name__):
+                # Without a cast of the program the product stays FP32
+                # inside the kernel. A second kernel reads it as stored.
+                x, y = (
+                    args[:2] if fn is returned else (args[0].float(), args[1].float())
+                )
+                sources = self.compile(
+                    fn, *args, backend="cute", expected=fn(x, y, *args[2:]), tol=0
+                )
+                if fn is not returned:
+                    self.assertEqual(len(sources), 1)
+                    self.assertIn("torch.sum(", sources[0])
+
+        def narrow_sum(a, b):
+            z = (a @ b.mT).float().unflatten(1, (-1, 128))
+            p = z.sum(-1, dtype=torch.bfloat16)
+            return torch.where(p[..., None] == 256, z, -z).bfloat16()
+
+        # The sum rounds 257 to 256. A comparison on the accumulator
+        # instead of the stored value would negate every row.
+        a[:, 0] = 1
+        a[:, 1] = 0
+        b.zero_()
+        b[::128, 0] = 256
+        b[1::128, 0] = 1
+        (body,) = self.compile(
+            narrow_sum, a, b, backend="cute", expected=narrow_sum(a, b), tol=0
+        )
+        self.assertIn("torch.sum(", body)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    def test_dot_group_cast(self):
+        if DeviceProperties.create(torch.device(DEVICE)).major != 10:
+            self.skipTest("requires Blackwell matrix reduction scheduling")
+
+        def fn(a):
+            x = (a @ a.mT).float().unflatten(1, (-1, 128))
+            y = (x - x.mean(-1, keepdim=True) + 1.00390625).bfloat16()
+            return y.as_strided((2048, 2048), (2048, 1)).float() - 1
+
+        # 1 + 2**-8 rounds to 1 in BF16. Reading the FP32 temporary
+        # through the view instead would leave 2**-8 in every element.
+        a = torch.zeros(2048, 512, dtype=torch.bfloat16, device=DEVICE)
+        (body,) = self.compile(fn, a, backend="cute", expected=fn(a), tol=0)
+        self.assertIn("torch.sum(", body)
 
     @needs_native_matmul
     def test_dot_keeps_k_loop(self):
@@ -3221,6 +3538,32 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertIn("for tile_y, tile_x in hl.tile([64, 1001]):", dot)
         self.assertTrue(any("torch.abs(" in s and "torch.sum(" in s for s in sources))
         self.assertNotIn("empty_strided_cuda((128, 1008)", self.code)
+
+    @pytest.mark.slow
+    @needs_native_matmul
+    @config.patch(shape_padding=True, force_shape_pad=True, inplace_buffers=True)
+    def test_independent_store_in_second_derivative(self):
+        def loss(x, w):
+            return (x @ w).square().sum()
+
+        gradient = torch.func.grad(loss, argnums=0)
+        hessian = torch.func.grad(lambda x, w: gradient(x, w).sum(), argnums=(0, 1))
+        x = randn(1025, 1024).sign()
+        w = torch.eye(512, 1024, dtype=x.dtype, device=x.device).t()
+        self.compile(hessian, x, w, backend="cute")
+
+        # Even a load with a user can be dead. The add feeds pow(0).
+        def side_store(x, w):
+            y = x @ w
+            z = x[:, : w.shape[1]].cumsum(0)
+            return (z * 2) * (y + 1).pow(0), y * 2
+
+        # A padded dot can emit a separate fill for the seven extra rows.
+        # Keep the single-kernel check about the independent store.
+        with config.patch(shape_padding=False):
+            (dot,) = self.compile(side_store, x, w, backend="cute")
+        self.assertIn("torch.addmm(", dot)
+        self.assertNotIn("in_out", dot)
 
     @needs_native_matmul
     @config.patch(shape_padding=False)

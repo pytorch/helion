@@ -15,7 +15,10 @@ from typing import Any
 
 from torch._inductor.runtime.hints import DeviceProperties
 
+from ...runtime.cute import arg_signature
+from .. import inductor_matmul
 from ..inductor_matmul import MatmulPlan
+from ..inductor_matmul import MatmulTile
 from . import cp_async_operand
 from . import cute_mma_dag
 from . import cute_warp_mma_gemm
@@ -27,7 +30,12 @@ from .dense_aligned_n import dense_aligned_n_sixteen_bit
 from .dense_aligned_n import transposed_pair_tile_orientation
 from .stage_aligned_operands import STAGED_ALIGNMENT_BYTES
 from .stage_aligned_operands import STAGING_MIN_ELEMENTS
+from .tcgen05 import epilogue_dag
+from .tcgen05 import fixed_n
+from .tcgen05 import pointwise_epilogue
+from .tcgen05 import row_operand_stage
 from .tcgen05 import search_plan
+from .tcgen05 import tile_factor
 from .tcgen05.search_plan import tcgen05_copies_n_major_b
 from .tcgen05.search_plan import tcgen05_min_n
 from .tcgen05.search_plan import tcgen05_shape_rejected
@@ -52,12 +60,19 @@ SMALL_MATRIX_WHOLE_K_MAX = 128
 
 # The modules whose code decides the plan, which rules_key() hashes.
 RULE_MODULES = (
+    arg_signature,
     cp_async_operand,
     cute_mma_dag,
     cute_warp_mma_gemm,
     dense_aligned_n,
+    epilogue_dag,
+    fixed_n,
+    inductor_matmul,
+    pointwise_epilogue,
+    row_operand_stage,
     stage_aligned_operands,
     search_plan,
+    tile_factor,
     tcgen05_constants,
     sys.modules[__name__],
 )
@@ -95,6 +110,27 @@ def _pair_transposes(
     )
 
 
+def _group_epilogue_supported(facts: MatmulFacts) -> bool:
+    # A complete row can be reread for e.g. (x - mean[:, None]).square().
+    # Its output is one tile or two interleaved column streams.
+    return (
+        facts.column_lanes in (1, 2)
+        and facts.out_dtype in epilogue_dag._DIRECT_TILE_STORE_DTYPES
+        and all(dt in epilogue_dag._FLOAT_AUX_DTYPES for dt in facts.reduction_dtypes)
+        and all(
+            op
+            in ("sum", "mean", "max", "min", "online_softmax_reduce", "welford_reduce")
+            for op in facts.reductions
+        )
+        and all(
+            pointwise_epilogue.supports_tensorssa_op(op) for op in facts.epilogue_ops
+        )
+        and all(
+            pointwise_epilogue.is_tensorssa_dtype(dt) for dt in facts.epilogue_dtypes
+        )
+    )
+
+
 def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
     sixteen_bit = dense_aligned_n_sixteen_bit(facts.dtype)
     native = sixteen_bit and facts.major == 10
@@ -110,6 +146,61 @@ def matmul_plan(facts: MatmulFacts) -> MatmulPlan:
         plan["keep_k_loop"] = not tcgen05_shape_rejected(
             m, n, k, facts.dtype, small_n_supported=small_n
         )
+        if plan["keep_k_loop"] and facts.sm_count > 0:
+            # Price a dense pair or one CTA for a narrow product. Use the
+            # same widths and edge padding as the orientation search.
+            c = tcgen05_constants
+            widths = c.TCGEN05_TWO_CTA_PAIR_BLOCK_NS
+            paired = m >= c.TCGEN05_TWO_CTA_BLOCK_M and n >= min(widths)
+            bm = c.TCGEN05_TWO_CTA_BLOCK_M if paired else c.TCGEN05_ONE_CTA_MAX_BLOCK_M
+            if facts.group_width is not None:
+                # w[group.begin, :, tile_r].T gives a single accumulator
+                # the entire reduction width. Its result stays in registers.
+                bm = c.TCGEN05_ONE_CTA_MAX_BLOCK_M
+                if (
+                    facts.group_width != n
+                    or not fixed_n.supports_group_width(n)
+                    or not _group_epilogue_supported(facts)
+                    or m % bm
+                    or k % c.TCGEN05_WHOLE_K_TILE_MIN
+                ):
+                    return MatmulPlan(**plan)
+                bn = n
+                paired = False
+                plan["column_group_macs"] = _column_group_macs(facts, m, n, k)
+            elif n >= min(widths):
+                _, bn = search_plan._pair_tile_columns(n, widths)
+            else:
+                bn = search_plan.tcgen05_n_cover(n, facts.dtype)
+            full = facts.rank == 2 and _aligned(facts, k, facts.a_offset)
+            plan["tile"] = MatmulTile(
+                m,
+                n,
+                k,
+                facts.batch or 1,
+                facts.sm_count,
+                bm,
+                bn,
+                2 if paired else 1,
+                facts.dtype.itemsize,
+                # A shorter tile has two rows per lane. The staged sum
+                # needs one row per lane or cooperative ownership.
+                partials=m >= c.TCGEN05_ONE_CTA_MAX_BLOCK_M
+                and n >= tcgen05_min_n(facts.dtype)
+                # No MMA fills the last rows or columns of a batched
+                # tile this narrow and also sums it. [8, 1000, 24] ran
+                # y, y.sum(-1) on scalar threads. A single product of these
+                # sizes keeps its sums apart as well.
+                and (
+                    facts.batch is None
+                    or n >= c.RAGGED_BATCHED_MIN_BLOCK_N
+                    or (m % c.TCGEN05_ONE_CTA_MIN_BLOCK_M == 0 and n % 8 == 0)
+                ),
+                full_width=fixed_n.full_row_width(n)
+                if full and n >= fixed_n.MIN_ROW_SUM
+                else 0,
+                partial_rows=c.TCGEN05_ONE_CTA_MAX_BLOCK_M,
+            )
         # Asked without the batch: however many small matrices a batch holds,
         # the stored product runs them.
         plan["whole_k"] = (
@@ -228,9 +319,63 @@ def _transposes(
     )
 
 
+def _column_group_macs(facts: MatmulFacts, m: int, width: int, k: int) -> float:
+    """What a normalization over groups of ``width`` columns costs a product.
+
+    For y = (x @ w).view(m, groups, width) the tile holds whole groups:
+
+        for tile_x, tile_y in hl.tile([m, groups], block_size=[None, 1]):
+            acc = torch.addmm(acc, x[tile_x, tile_r], w[tile_y.begin, :, tile_r].T)
+            tmp = torch.sum(acc * acc, -1)
+            out[tile_x, tile_y.begin, :] = acc * torch.rsqrt(tmp / width)[:, None]
+
+    The plain product takes any width in either orientation. On the 76 pairs
+    of a GB300, 5248x1024 with K = 4096 has 21 * 4 = 84 tiles of 256x256, two
+    waves of 17.5 us. The transposed product has 148 tiles of 256x144, two
+    waves of 12.4 us. In one process the fused kernel took 34.3 us and the
+    two kernels 29.4.
+    """
+    assert facts.batch is not None
+    pairs = facts.sm_count // 2
+    itemsize = facts.dtype.itemsize
+    reloads = bool(facts.column_aux_sizes) and row_operand_stage.reloads_rows(
+        row_operand_stage.RowOperandFacts(
+            columns=width // facts.column_lanes,
+            lanes=facts.column_lanes,
+            itemsizes=facts.column_aux_sizes,
+            output_itemsize=facts.out_dtype.itemsize,
+            ring=True,
+        ),
+        facts.shared_memory,
+        bn=width,
+        input_itemsize=itemsize,
+    )
+    cost = dense_aligned_n.column_group_tile_cost(
+        m,
+        width,
+        facts.batch,
+        k,
+        sm_pairs=pairs,
+        factors=tile_factor.head_pair_factors(width, facts.batch),
+        epilogue_macs=facts.epilogue_macs,
+        row_bytes=m * (width // facts.column_lanes) * sum(facts.column_aux_sizes),
+        reloads=reloads,
+    ) - dense_aligned_n.plain_pair_tile_cost(m, width * facts.batch, k, sm_pairs=pairs)
+    return (
+        cost
+        * pairs
+        * tcgen05_constants.TCGEN05_TWO_CTA_BLOCK_M
+        * dense_aligned_n.DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+    )
+
+
 def _aligned(facts: MatmulFacts, row_stride: int, offset: int | None) -> bool:
     itemsize = facts.dtype.itemsize
-    return (row_stride * itemsize) % 16 == 0 and ((offset or 0) * itemsize) % 16 == 0
+    align = tcgen05_constants.TCGEN05_TMA_ROW_ALIGN_BYTES
+    return (
+        search_plan._tma_strides_aligned((row_stride, 1), itemsize)
+        and ((offset or 0) * itemsize) % align == 0
+    )
 
 
 def _staged_row_stride(

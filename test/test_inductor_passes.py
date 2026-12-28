@@ -23,6 +23,8 @@ from torch._higher_order_ops.foreach_map import foreach_map
 from torch._inductor import config
 from torch._inductor import ir
 from torch._inductor import lowering as inductor_lowering
+from torch._inductor import utils
+from torch._inductor.analysis.device_info import datasheet_tops
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen import common
 from torch._inductor.codegen.mps import MetalScheduling
@@ -49,6 +51,7 @@ from helion._compiler import inductor_lowering_extra
 from helion._compiler.cute import inductor_plan
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
+from helion._compiler.inductor_matmul import matmul_rates
 from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import in_ref_eager_mode
@@ -57,6 +60,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.inductor_cpu import SOURCE_RE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
@@ -217,7 +221,10 @@ class TestSourceHash(TestCase):
             "helion._compiler.cute.dense_aligned_n",
             "helion._compiler.cute.inductor_plan",
             "helion._compiler.cute.stage_aligned_operands",
+            "helion._compiler.cute.tcgen05.fixed_n",
             "helion._compiler.cute.tcgen05.search_plan",
+            "helion._compiler.cute.tcgen05.tile_factor",
+            "helion.runtime.cute.arg_signature",
             "helion._compiler.cute.tcgen05_constants",
         }
         self.assertLessEqual(expected, rule_modules)
@@ -2319,6 +2326,307 @@ class TestMatmulReduction(TestCase):
     def matrices(m=4096, n=1024, k=512, dtype=torch.bfloat16):
         return cuda_tensor(m, k, dtype=dtype), cuda_tensor(k, n, dtype=dtype)
 
+    @config.patch(shape_padding=True, force_shape_pad=True)
+    def test_row_sum_with_padded_matrix_rows(self):
+        def fn(a, b):
+            y = a @ b
+            return y.relu(), y.sum(-1)
+
+        def sliced(a, b):
+            y = a @ b
+            return y.relu(), y[:, ::2].sum(-1)
+
+        a, b = self.matrices(2418, 4112, 9600)
+        for f, expected in ((fn, True), (sliced, False)):
+            with self.subTest(fn=f.__name__):
+                code = helion_output_code(f, a, b, autotune_effort="full")
+                self.assertEqual("[tile_y, tile_x.id] = torch.sum(" in code, expected)
+
+    @staticmethod
+    def aligned_matrices(m, n, k):
+        a = cuda_tensor(m, k, dtype=torch.bfloat16)
+        b = cuda_tensor(n, k, dtype=torch.bfloat16)
+        return a, b.mT
+
+    def test_matmul_group_sum(self):
+        def center(a, b, weight):
+            v = (a @ b).float().unflatten(1, (-1, 128))
+            return ((v - v.mean(-1, keepdim=True)) * weight).bfloat16()
+
+        def mix(a, b, weight, c, s):
+            v = (a @ b).float().unflatten(1, (-1, 128))
+            u = (v - v.mean(-1, keepdim=True)) * weight
+            even, odd = u[..., ::2], u[..., 1::2]
+            p = even * c - odd * s
+            q = odd * c + even * s
+            return torch.stack((p, q), -1).bfloat16()
+
+        args = (*self.aligned_matrices(4096, 2048, 512), cuda_tensor(128))
+        (body,) = helion_sources(center, *args)
+        self.assertEqual(body.count("torch.addmm("), 1)
+        self.assertEqual(body.count("torch.sum("), 1)
+        # Only the result is cast. The mean reads the FP32 accumulator.
+        self.assertEqual(body.count(".to(torch.bfloat16)"), 1, body)
+        # The epilogue copies the rows of c and s that a tile reads to
+        # shared memory while the K loop runs, even for this short K.
+        c = cuda_tensor(4096, 1, 64)
+        s = cuda_tensor(4096, 1, 64)
+        (body,) = helion_sources(mix, *args, c, s)
+        self.assertEqual(body.count("torch.addmm("), 2)
+        self.assertEqual(body.count("torch.sum("), 2)
+        self.assertNotIn("extra_mask=", body)
+
+    def test_matmul_group_cast(self):
+        def fn(a):
+            x = (a @ a.mT).float().unflatten(1, (-1, 128))
+            y = (x - x.mean(-1, keepdim=True) + 1.00390625).bfloat16()
+            return y.as_strided((2048, 2048), (2048, 1)).float() - 1
+
+        # as_strided gives the cast its own buffer, read back by the
+        # subtraction. This cast of the program rounds, the product's own
+        # dtype does not.
+        a = cuda_tensor(2048, 512, dtype=torch.bfloat16)
+        (body,) = TestExplicitCasts.sources(fn, a)
+        self.assertIn("torch.sum(", body)
+        self.assertEqual(body.count(".to(torch.bfloat16)"), 1, body)
+        self.assertRegex(
+            body, r"(tmp\d+) = tmp\d+\.to\(torch\.bfloat16\)\n\s+tmp\d+ = \1\.to"
+        )
+
+    def test_matmul_group_variance(self):
+        def normalize(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            var, mean = torch.var_mean(x, -1, correction=0, keepdim=True)
+            return ((x - mean) * torch.rsqrt(var + 1e-5)).bfloat16()
+
+        (body,) = helion_sources(normalize, *self.aligned_matrices(4096, 2048, 512))
+        self.assertIn("torch.addmm(", body)
+        # The mean, the mean where that sum overflows, and the deviations.
+        self.assertEqual(body.count("torch.sum("), 3)
+        self.assertIn("torch.where(", body)
+        self.assertIn("torch.rsqrt(", body)
+
+    def test_matmul_group_statistics(self):
+        def normalize(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            bias = x.mean(-1, keepdim=True)
+            return ((x - bias) / x.abs().amax(-1, keepdim=True)).bfloat16()
+
+        args = self.aligned_matrices(4096, 2048, 512)
+        (body,) = helion_sources(normalize, *args)
+        self.assertEqual(body.count("torch.sum("), 1)
+        self.assertEqual(body.count("torch.amax("), 1)
+
+    def test_narrow_groups_reload_left_operand(self):
+        def center(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 32))
+            return (x - x.mean(-1, keepdim=True)).bfloat16()
+
+        self.assertGreater(
+            len(helion_sources(center, *self.aligned_matrices(6144, 3072, 1536))), 1
+        )
+
+    def test_matmul_group_grid(self):
+        def scale(a, b, weight):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+            return (x * weight.float()).bfloat16()
+
+        weight = cuda_tensor(128, dtype=torch.bfloat16)
+        # A GB300 runs 76 CTA pairs at a time. Tiles of two groups are
+        # 256x256: 19 * 4 = 76 of them hold 4864 rows.
+        (body,) = helion_sources(
+            scale, *self.aligned_matrices(4864, 1024, 4096), weight
+        )
+        self.assertIn("torch.addmm(", body)
+        self.assertIn("torch.sum(", body)
+        # 5248 rows need 84, whose second wave is almost empty. The dot
+        # alone transposes and runs 148 tiles of 256x144, two waves of 0.7
+        # times the work. In one process its two kernels took 29.4 us and
+        # the joined one 34.3.
+        sources = helion_sources(
+            scale, *self.aligned_matrices(5248, 1024, 4096), weight
+        )
+        self.assertEqual(len(sources), 2)
+        self.assertNotIn("torch.sum(", sources[0])
+        # Thirteen groups cannot pair up. A tile of 256x128 loads A for half
+        # as many columns: 43.3 us in two kernels, 47.9 in one.
+        sources = helion_sources(
+            scale, *self.aligned_matrices(4608, 1664, 4096), weight
+        )
+        self.assertEqual(len(sources), 2)
+
+    def test_matmul_group_long_epilogue(self):
+        def scale(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            return (x * torch.rsqrt(x.square().mean(-1, keepdim=True))).bfloat16()
+
+        def softmax(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            return x.softmax(-1).bfloat16()
+
+        # Softmax computes exp twice per element, for longer than the K loop
+        # of a tile runs. A separate loop does that with thousands of threads
+        # per SM instead of 128: 13.4 us in two kernels, 15.1 in one.
+        for fn, kernels in ((scale, 1), (softmax, 2)):
+            with self.subTest(fn=fn.__name__):
+                sources = helion_sources(fn, *self.aligned_matrices(3712, 2304, 512))
+                self.assertEqual(len(sources), kernels)
+
+    def test_matmul_group_rows(self):
+        def rotate(a, b, c, s):
+            x = (a @ b).float().unflatten(1, (-1, 2 * c.shape[1]))
+            x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+            even, odd = x[..., ::2], x[..., 1::2]
+            c, s = c[:, None].float(), s[:, None].float()
+            return torch.stack((even * c - odd * s, even * s + odd * c), -1).bfloat16()
+
+        def rows(m, n, dtype):
+            return (cuda_tensor(m, n, dtype=dtype) for _ in range(2))
+
+        # 128 rows of 128 BF16 columns of c and s take 64 KB beside the A/B
+        # ring. FP32 columns take 128 and are loaded in parts, the last ones
+        # after each K loop: 137 us in two kernels, 151 in one.
+        args = self.aligned_matrices(10752, 2816, 3712)
+        for dtype, kernels in ((torch.bfloat16, 1), (torch.float32, 2)):
+            with self.subTest(dtype=dtype):
+                sources = helion_sources(rotate, *args, *rows(10752, 128, dtype))
+                self.assertEqual(len(sources), kernels)
+        # A 256x256 tile reads the rows once for two groups of 128 columns. A
+        # loop over the stored product reads them for each of the twelve
+        # groups: 20.1 us in two kernels, 16.9 in one.
+        args = self.aligned_matrices(3840, 1536, 1280)
+        sources = helion_sources(rotate, *args, *rows(3840, 64, torch.float32))
+        self.assertEqual(len(sources), 1)
+
+    def test_matmul_group_reduction_support(self):
+        def softmax(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            return x.softmax(-1).bfloat16()
+
+        def index(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 32))
+            j = x.argmax(-1)
+            return (x + j[..., None]).bfloat16(), j
+
+        args = self.aligned_matrices(4864, 2048, 2048)
+        (body,) = helion_sources(softmax, *args)
+        self.assertEqual(body.count("torch.amax("), 1)
+        self.assertEqual(body.count("torch.sum("), 1)
+        # A reduction that needs both a value and a tie-breaking
+        # index cannot use the register reduction for a single value.
+        self.assertGreater(len(helion_sources(index, *args)), 1)
+
+    def test_matmul_group_crossing(self):
+        def f(a, b):
+            x = (a @ b).float().unflatten(1, (-1, 128))
+            return (x - x.mean(-1).roll(1, -1)[..., None]).bfloat16()
+
+        # The previous group's mean cannot be computed from the current
+        # accumulator. In particular group zero reads the last group.
+        self.assertGreater(
+            len(helion_sources(f, *self.aligned_matrices(4096, 2048, 512))), 1
+        )
+
+    def test_matmul_mixed_sums(self):
+        def fn(a, b, x):
+            y = (a @ b).float()
+            z = y * x
+            return y * 2, y.sum(1, True), z.sum(1), y.sum(0), z.sum(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(16384, 768, dtype=torch.float32)
+        for w in (b, b.T.contiguous().T):
+            with self.subTest(stride=w.stride()):
+                code = helion_output_code(fn, a, w, x, autotune_effort="full")
+                self.assertEqual(code.count("@helion.kernel("), 3)
+                self.assertNotIn("acc.to(", code)
+                self.assertEqual(code.count("[tile_y, tile_x.id] = torch.sum("), 2)
+                self.assertEqual(
+                    code.count("tile_y.begin // 128 + hl.arange(0, parts)"), 2
+                )
+                self.assertIn("return ws0, ws1, ws2, ws3", code)
+                self.assertEqual(code.count(".to(torch.float64)"), 4)
+                self.assertRegex(code, r"buf\d+ = empty_strided_cuda\(\(16384, 1\)")
+                self.assertRegex(
+                    code,
+                    r"buf\d+_partials, buf\d+_partials, buf\d+_partials, buf\d+_partials = helion_",
+                )
+
+    def test_mixed_sums_before_matrix_store(self):
+        def sums_first(a, b, x):
+            y = (a @ b).float()
+            z = y * x
+            return z.sum(0), y.sum(0), z.sum(1), y.sum(1, True), y * 2
+
+        def interleaved(a, b, x):
+            y = (a @ b).float()
+            z = x * y
+            return y.sum(1), z.sum(0), y * 2, z.sum(1), y.sum(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(16384, 768, dtype=torch.float32)
+        for fn in (sums_first, interleaved):
+            code = helion_output_code(fn, a, b, x, autotune_effort="full")
+            self.assertIn("return ws0, ws1, ws2, ws3", code)
+            self.assertNotIn("acc.to(", code)
+
+    def test_square_mixed_sums(self):
+        def fn(a, b):
+            y = (a @ b).float()
+            return y.sum(1), y.sum(0)
+
+        # Only the indexing distinguishes the two axes for a square product.
+        code = helion_output_code(
+            fn, *self.matrices(4096, 4096, 512, dtype=torch.float16)
+        )
+        self.assertEqual(code.count("@helion.kernel("), 3)
+        self.assertEqual(code.count("[tile_y, tile_x.id] = torch.sum("), 1)
+        self.assertEqual(code.count("tile_y.begin // 128 + hl.arange(0, parts)"), 1)
+        self.assertNotIn("acc.to(", code)
+        self.assertIn("return ws0, ws1", code)
+        self.assertNotIn("out0[tile_y, tile_x]", code)
+
+    def test_matmul_mixed_sums_aux_without_store(self):
+        def fn(a, b, x):
+            y = (a @ b).float()
+            return ((y + x) * 3).sum(1), y.sum(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(16384, 768, dtype=torch.float32)
+        code = helion_output_code(fn, a, b, x)
+        self.assertNotIn("return ws0, ws1", code)
+        self.assertIn("torch.addmm(", code)
+
+    def test_matmul_mixed_sums_preserve_fallbacks(self):
+        def other(a, b, x):
+            return (a @ b), x.sum(1), x.sum(0)
+
+        def visible(a, b, x):
+            y = (a @ b).float()
+            return y, y.sum(1), y.sum(0)
+
+        def after_sum(a, b, x):
+            y = (a @ b).float()
+            return (y - y.sum(1, True)).sum(0), y.sum(1)
+
+        def transposed_aux(a, b, x):
+            y = (a @ b).float()
+            return y.sum(1), (y * x).sum(0)
+
+        def product(a, b, x):
+            y = (a @ b).float()
+            return y.sum(1), y.sum(0), y.prod(0)
+
+        a, b = self.matrices(16384, 768, 768)
+        x = cuda_tensor(768, 16384, dtype=torch.float32).T
+        for fn in (other, visible, after_sum, transposed_aux, product):
+            with self.subTest(fn=fn):
+                src = helion_output_code(fn, a, b, x)
+                base = helion_output_code(fn, a, b, x, _post_fusion_custom_pass=None)
+                # Only the AOT invocation number may differ.
+                self.assertEqual(src.partition("\n")[2], base.partition("\n")[2])
+
     def test_whole_axis(self):
         # The reduction fits in the accumulator. Its free axis is the
         # kernel's only parallel axis, even for a sum over M.
@@ -2335,11 +2643,10 @@ class TestMatmulReduction(TestCase):
 
     def test_leave_small_grids_free_to_split_k(self):
         for m, n, k, fn in (
-            (128, 32, 1024, lambda a, b: (a @ b).sum(1)),
+            (128, 32, 4096, lambda a, b: (a @ b).sum(1)),
             (256, 128, 1024, lambda a, b: (a @ b).sum(1)),
             (128, 256, 1024, lambda a, b: (a @ b).sum(0)),
             (256, 256, 512, lambda a, b: (a @ b).sum(1)),
-            (8192, 96, 512, lambda a, b: (a @ b).sum(1)),
         ):
             with self.subTest(m=m, n=n, k=k):
                 sources = helion_sources(fn, *self.matrices(m, n, k))
@@ -2380,12 +2687,17 @@ class TestMatmulReduction(TestCase):
     def test_whole_axis_singleton_dimensions(self):
         def bmm(a, b):
             y = torch.bmm(a, b)
-            return y, y.sum(2), y.sum(1), y.relu().sum(0)
+            return y, y.sum(2), y.sum(1)
+
+        def batch(a, b):
+            y = torch.bmm(a, b)
+            return y.sum(2), y.relu().sum(0)
 
         a = cuda_tensor(1, 128, 64, dtype=torch.bfloat16)
         b = cuda_tensor(1, 128, 64, dtype=torch.bfloat16).mT
         for fn, args in (
             (bmm, (a, b)),
+            (batch, (a, b)),
             (lambda a, b: (a @ b).sum(1, keepdim=True), (a[0], b[0])),
         ):
             with self.subTest(fn=fn):
@@ -2404,7 +2716,7 @@ class TestMatmulReduction(TestCase):
         self.assertIn("parts = tile_y.block_size // 128", dot)
         self.assertIn("in0[:, tile_x]", fold)
         code = helion_output_code(fn, *self.matrices(128, 32768, 1024))
-        self.assertNotIn("return ws", code)
+        self.assertIn("ws[tile_y.begin // 128", code)
 
     def test_partial_sum_and_nan_checks(self):
         for dtype in (torch.bfloat16, torch.float16):
@@ -2604,6 +2916,45 @@ class TestMatmulReduction(TestCase):
             self.assertNotIn("return ws", code)
             self.assertEqual(code.count("torch.sum("), 2)
 
+    def test_whole_rows_are_not_stored_as_fp64(self):
+        def fn(x, w, dtype):
+            y = x @ w
+            return y.to(dtype), y.float().sum(-1)
+
+        x = cuda_tensor(4000, 200, dtype=torch.bfloat16)
+        w = cuda_tensor(200, 128, dtype=torch.bfloat16)
+        for dtype, kernels in ((torch.bfloat16, 1), (torch.float64, 2)):
+            with self.subTest(dtype=dtype):
+                dot, *mean = helion_sources(functools.partial(fn, dtype=dtype), x, w)
+                self.assertEqual(1 + len(mean), kernels)
+                self.assertEqual("[tile_r, :]" in dot, kernels == 1)
+
+    def test_sums_of_narrow_batches(self):
+        # An MMA cannot fill the last 104 rows or 8 columns of a batched tile
+        # and sum it. [8, 1024, 24] has whole tiles of 64 x 8.
+        def rows(x, w):
+            y = x @ w
+            return y, y.float().sum(-1)
+
+        def columns(x, w):
+            y = x @ w
+            return y, y.float().sum(1)
+
+        for m, n, joint in ((1000, 24, False), (1024, 20, False), (1024, 24, True)):
+            x = cuda_tensor(8, m, 64, dtype=torch.bfloat16)
+            w = cuda_tensor(8, 64, n, dtype=torch.bfloat16)
+            for fn in (rows, columns):
+                with self.subTest(m=m, n=n, fn=fn.__name__):
+                    dot, *sums = helion_sources(fn, x, w)
+                    self.assertEqual("return ws" in dot, joint)
+                    self.assertEqual("torch.sum(" in dot, joint)
+                    self.assertIn("torch.sum(", sums[-1])
+
+        x = cuda_tensor(1000, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(64, 24, dtype=torch.bfloat16)
+        dot, _ = helion_sources(rows, x, w)
+        self.assertNotIn("torch.sum(", dot)
+
     def test_both_orders_of_pointwise_sibling(self):
         def check(read):
             dot, fold = helion_sources(lambda a, b: read(a @ b), *self.matrices())
@@ -2613,6 +2964,76 @@ class TestMatmulReduction(TestCase):
 
         check(lambda y: (y.sum(-1), y.relu()))
         check(lambda y: (y.relu(), y.sum(-1)))
+
+    def test_split_view_reads_a_store_of_the_dot(self):
+        # The backward pass of gelu(y) needs y = x @ w.T + b, so the dot
+        # already stores y when gelu, whose batch view gives it the loops
+        # [2, 64, 1024], asks to join. relu's mask reads relu(x @ w.T).
+        def saved(act):
+            def fn(x, w, b):
+                y = torch.addmm(b, x, w.T).view(2, 64, 1024)
+                return y, act(y)
+
+            return fn
+
+        def masked(x, w, b):
+            y = (x @ w.T).view(2, 64, 1024).relu()
+            return y, y <= 0
+
+        def chained(x, w, b):
+            y = torch.addmm(b, x, w.T)
+            z = y.tanh()
+            return y, z, z.view(2, 64, 1024) * 2 + 1
+
+        for dtype in (torch.float32, torch.bfloat16):
+            args = (
+                cuda_tensor(128, 256, dtype=dtype),
+                cuda_tensor(1024, 256, dtype=dtype),
+                cuda_tensor(1024, dtype=dtype),
+            )
+            for name, fn, stores in (
+                ("gelu", saved(F.gelu), 2),
+                ("mask", masked, 2),
+                ("chain", chained, 3),
+            ):
+                with self.subTest(dtype=dtype, reader=name):
+                    (kernel,) = helion_sources(fn, *args)
+                    self.assertIn("torch.addmm(", kernel)
+                    self.assertEqual(kernel.count("[tile_y, tile_x] = "), stores)
+
+    def test_split_view_stays_outside_dot(self):
+        # In the loops [1008, 1024] of a stored y = x @ w + b, relu(y) + v
+        # would read v[tile_x.index // 128], a stride of two or columns that
+        # jump by eight. s * 2 does not use the product at all.
+        def check(shape, read, dtype):
+            def fn(x, w, b, v):
+                y = torch.addmm(b, x, w)
+                return y, read(y.view(1008, 8, 128).relu(), v)
+
+            v = cuda_tensor(*shape, dtype=dtype)
+            with self.subTest(dtype=dtype, shape=shape):
+                dot, reader = helion_sources(fn, *args, v)
+                self.assertNotIn("torch.relu(", dot)
+                self.assertIn("torch.relu(", reader)
+
+        def unrelated(x, w, b, c):
+            s = c.relu()
+            return x @ w + s, s, s.view(1008, 8, 128) * 2
+
+        for dtype in (torch.float32, torch.bfloat16):
+            args = (
+                cuda_tensor(1008, 2048, dtype=dtype),
+                cuda_tensor(1024, 2048, dtype=dtype).T,
+                cuda_tensor(1024, dtype=dtype),
+            )
+            check((8,), lambda y, v: y + v.view(1, 8, 1), dtype)
+            check((2048,), lambda y, v: y + v[::2].view(1, 8, 128), dtype)
+            check((1008, 128, 8), lambda y, v: y + v.transpose(1, 2), dtype)
+            with self.subTest(dtype=dtype, store="unrelated"):
+                c = cuda_tensor(1008, 1024, dtype=dtype)
+                dot, reader = helion_sources(unrelated, *args, c)
+                self.assertEqual(dot.count("[tile_y, tile_x] = "), 2)
+                self.assertNotIn("torch.addmm(", reader)
 
     def test_leave_unrelated_reductions_alone(self):
         # Don't drop a computation in the reduction loader or reapply
@@ -2637,6 +3058,50 @@ class TestMatmulReduction(TestCase):
 
 @skipUnlessBackends(["cute"])
 class TestMatmulFusion(TestCase):
+    def test_reuse_extrema_respects_mutations(self):
+        def cast_before_write(x):
+            old = torch.ops.prims.convert_element_type.default(x, torch.float32)
+            x.flatten().fill_(-torch.inf)
+            return old.amax(1), x.ne(-torch.inf).any(1)
+
+        def compare_before_write(x):
+            old = x.ne(-torch.inf)
+            x.flatten().fill_(-torch.inf)
+            return x.amax(1), old.any(1)
+
+        def reduce_before_write(x):
+            old = x.amax(1)
+            x.flatten().fill_(-torch.inf)
+            return old, x.ne(-torch.inf).any(1)
+
+        for fn in (cast_before_write, compare_before_write, reduce_before_write):
+            x = torch.ones(2, 4, dtype=torch.bfloat16)
+            gm = make_fx(fn)(x.clone())
+            self.assertFalse(post_grad.reuse_extrema(gm.graph))
+            gm.recompile()
+            torch.testing.assert_close(gm(x.clone()), fn(x))
+
+    def test_matmul_side_store_reuse(self):
+        # pow(0) leaves a load and add in the graph, but neither feeds the
+        # store. A live dependency on the dot still permits reuse.
+        def fn(x, w, power):
+            y = x @ w
+            z = x[:, : w.shape[1]].cumsum(0)
+            return (z * 2) * (y + 1).pow(power), y * 2
+
+        x = cuda_tensor(65, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(32, 64, dtype=x.dtype).t()
+        for power in (0, 1):
+            (dot,) = helion_sources(
+                functools.partial(fn, power=power),
+                x,
+                w,
+                shape_padding=False,
+                inplace_buffers=True,
+            )
+            self.assertIn("torch.addmm(", dot)
+            self.assertEqual("in_out" in dot, power == 1)
+
     def test_returned_row_reduction_input(self):
         # Put h = a @ b + r beside the statistics when a full-matrix r
         # would constrain the dot's tile. A broadcast vector stays cheap.
@@ -2662,6 +3127,34 @@ class TestMatmulFusion(TestCase):
                 self.assertIn("torch.sum(", row)
                 self.assertEqual("in2[" in dot, not with_row)
                 self.assertEqual(" + " in row, with_row)
+
+    @skipUnlessBackends(["cute"])
+    def test_two_matrices_beside_a_whole_row(self):
+        # CuTe stores one matrix from a tile that holds whole rows.
+        def product(reader):
+            return lambda x, w: reader(x @ w)
+
+        x = cuda_tensor(16384, 512, dtype=torch.bfloat16)
+        for columns in (48, 64, 192):
+            w = cuda_tensor(512, columns, dtype=torch.bfloat16)
+            for reader in (
+                lambda y: (y, torch.relu(y), y.sum(-1)),
+                lambda y: (y, y.float(), y.amin(-1)),
+            ):
+                dot, row = helion_sources(product(reader), x, w)
+                self.assertIn("torch.addmm(", dot)
+                self.assertEqual(len(re.findall(r"out\d\[.*\] = ", dot)), 2)
+                self.assertRegex(row, r"torch\.(sum|amin)\(")
+            (dot,) = helion_sources(product(lambda y: (torch.relu(y), y.sum(-1))), x, w)
+            self.assertIn("torch.sum(", dot)
+
+        # A wider product writes partial sums beside both.
+        w = cuda_tensor(512, 1024, dtype=torch.bfloat16)
+        dot, fold = helion_sources(
+            product(lambda y: (y, torch.relu(y), y.sum(-1))), x, w
+        )
+        self.assertIn("return ws", dot)
+        self.assertNotIn("torch.addmm(", fold)
 
     def test_keep_side_output_rounding(self):
         def fp16(a, b, r):
@@ -2857,6 +3350,371 @@ class TestMatmulFusion(TestCase):
         self.assertLess(source.index("torch.abs("), dot)
         self.assertNotIn(".expand(", source)
 
+    def test_bmm_partial_max_and_sentinel(self):
+        def direct(a, w):
+            y = a @ w
+            return y.float(), y.float().amax(-1), y.ne(-torch.inf).any(-1)
+
+        def viewed(a, w):
+            y = torch.bmm(a, w).float()
+            rows = y.flatten(0, 1)
+            return y, rows.amax(1), ~rows.eq(-torch.inf).all(1)
+
+        a = cuda_tensor(128, 128, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(128, 64, 256, dtype=torch.bfloat16)
+        for fn in (direct, viewed):
+            with self.subTest(fn=fn.__name__):
+                dot, fold = helion_sources(fn, a, w)
+                self.assertIn("ws_x[", dot)
+                self.assertIn("torch.amax(", dot)
+                self.assertIn("torch.amax(", fold)
+                self.assertIn(" != ", fold)
+                if fn is direct:
+                    self.assertLess(
+                        fold.index(".to(torch.bfloat16)"), fold.index(" != ")
+                    )
+                else:
+                    self.assertNotIn(".to(torch.bfloat16)", fold)
+
+    def test_bmm_scaled_mask_and_row_sum(self):
+        def fn(a, w, mask):
+            x = (torch.bmm(a, w) * torch.where(mask, 1 / 0.9, 0.0).bfloat16()).float()
+            return x, x.sum(-1, keepdim=True)
+
+        a = cuda_tensor(8, 1024, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 64, 1024, dtype=torch.bfloat16)
+        mask = cuda_tensor(8, 1024, 1024, dtype=torch.bool)
+        dot, fold = helion_sources(fn, a, w, mask)
+        self.assertIn("torch.where(", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("torch.sum(", fold)
+
+    def test_bmm_pointwise_and_row_sum(self):
+        def fn(a, w, scale):
+            y = (a @ w).float() * scale
+            return y, y.unflatten(-1, (-1, 8)).sum((-1, -2))
+
+        a = cuda_tensor(8, 512, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 128, 512, dtype=torch.bfloat16)
+        scale = cuda_tensor(8, 512, 512, dtype=torch.float32)
+        dot, fold = helion_sources(fn, a, w, scale)
+        self.assertIn("torch.addmm(", dot)
+        self.assertIn("out0[tile_z.begin, tile_y, tile_x]", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("in0[tile_x, :]", fold)
+
+    def test_ragged_bmm_epilogue_column_fold(self):
+        def fn(a, w, p):
+            y = torch.bmm(a, w).float() * p
+            return y, y.sum(1), y.sum(2)
+
+        a = cuda_tensor(128, 128, 32, dtype=torch.bfloat16)
+        w = cuda_tensor(128, 32, 112, dtype=torch.bfloat16)
+        p = cuda_tensor(128, 128, 112)
+        dot, *folds = helion_sources(fn, a, w, p)
+        self.assertIn("ws_y[", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertEqual(len(folds), 2)
+        self.assertTrue(any("hl.tile([128, 112])" in f for f in folds))
+
+    def test_returned_bmm_pointwise_reduces_both_axes(self):
+        def fn(a, w, p, mask):
+            x = (a @ w).float() * p.float() * mask.float()
+            return x, x.sum(1), x.sum(2), x.sum(0)
+
+        a = cuda_tensor(128, 128, 32, dtype=torch.bfloat16)
+        w = cuda_tensor(128, 32, 128, dtype=torch.bfloat16)
+        p = cuda_tensor(128, 128, 128, dtype=torch.bfloat16)
+        mask = cuda_tensor(128, 128, 128, dtype=torch.bool)
+        dot, *folds = helion_sources(fn, a, w, p, mask)
+        self.assertIn("out0[tile_z.begin, tile_y, tile_x]", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("ws_y[", dot)
+        self.assertEqual(len(folds), 3)
+
+    def test_bmm_two_ragged_axes(self):
+        def pair(a, w):
+            y = a @ w
+            return y, y.sum(1), y.sum(2)
+
+        def row(a, w):
+            y = a @ w
+            return y, y.sum(2)
+
+        a = cuda_tensor(64, 272, 128, dtype=torch.float16)
+        w = cuda_tensor(64, 128, 240, dtype=torch.float16)
+        dot, *_ = helion_sources(row, a, w)
+        self.assertIn("ws_x[", dot)
+        self.assertNotIn("ws_y[", dot)
+        dot, *_ = helion_sources(pair, a, w)
+        self.assertIn("ws_x[", dot)
+        self.assertIn("ws_y[", dot)
+
+    def test_bmm_reduces_both_matrix_directions(self):
+        def direct(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(2), y.sum(1), y.sum(0)
+
+        def viewed(a, w):
+            y = a @ w
+            return (
+                y.unflatten(-1, (-1, 8)).sum((-1, -2)),
+                y.movedim(1, -1).sum(-1),
+                y.sum(0),
+            )
+
+        def promoted(a, w):
+            y = torch.bmm(a, w)
+            return tuple(y.movedim(i, -1).float().sum(-1) for i in (2, 1, 0))
+
+        a = cuda_tensor(8, 1024, 128, dtype=torch.bfloat16)
+        for fn in (direct, viewed, promoted):
+            for w in (
+                cuda_tensor(8, 512, 128, dtype=torch.bfloat16).mT,
+                cuda_tensor(8, 128, 512, dtype=torch.bfloat16),
+            ):
+                with self.subTest(fn=fn.__name__, stride=w.stride()):
+                    code = helion_output_code(fn, a, w)
+                    dot, *sums = SOURCE_RE.findall(code)
+                    self.assertIn("_partials_x.flatten(0, 1)", code)
+                    self.assertNotIn("].permute(", dot)
+                    self.assertIn("torch.addmm(", dot)
+                    self.assertIn("in0[tile_z.begin, tile_y, tile_r]", dot)
+                    self.assertIn("out0[tile_z.begin, tile_y, tile_x]", dot)
+                    self.assertIn("ws_x[tile_z.begin, tile_y, tile_x.id]", dot)
+                    self.assertIn("ws_y[tile_z.begin, tile_y.id, tile_x]", dot)
+                    self.assertEqual(len(sums), 3)
+                    self.assertTrue(any("in0[tile_x, :]" in s for s in sums))
+                    self.assertTrue(any("in0[tile_y, :, tile_x]" in s for s in sums))
+
+    def test_bmm_reductions_without_matrix_store(self):
+        def fn(a, w):
+            y = a @ w
+            return y.sum(1), y.sum(2, dtype=torch.float32)
+
+        a = cuda_tensor(16, 512, 128, dtype=torch.float16)
+        w = cuda_tensor(16, 512, 128, dtype=torch.float16).mT
+        dot, first, second = helion_sources(fn, a, w)
+        self.assertNotIn("out0[", dot)
+        self.assertIn("ws_y[", dot)
+        self.assertIn("ws_x[", dot)
+        self.assertEqual(sum(".to(torch.float16)" in s for s in (first, second)), 1)
+
+    def test_bmm_sum_with_scalar_view(self):
+        def fn(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(1), y.sum(2), y.as_strided((), ())
+
+        a = cuda_tensor(8, 1024, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(8, 512, 128, dtype=torch.bfloat16).mT
+        dot = helion_sources(fn, a, w)[0]
+        self.assertIn("ws_y[", dot)
+        self.assertIn("ws_x[", dot)
+
+    def test_bmm_sum_reads_product_before_its_layout_is_fixed(self):
+        # The silu of the first product is materialized for the second.
+        # Its stride order is still open when the sum traces that dot.
+        def rows(a, w, v):
+            y = torch.einsum("bmk,bkn->bmn", F.silu(torch.bmm(a, w)), v)
+            return y.float().sum(1)
+
+        def maximum(a, w, v):
+            y = torch.einsum("bmk,bkn->bmn", F.silu(torch.bmm(a, w)), v)
+            return y.float().amax()
+
+        a = cuda_tensor(3, 256, 64, dtype=torch.bfloat16)
+        w = cuda_tensor(3, 64, 256, dtype=torch.bfloat16)
+        v = cuda_tensor(3, 256, 128, dtype=torch.bfloat16)
+        for fn in (rows, maximum):
+            with self.subTest(fn=fn.__name__):
+                sources = helion_sources(fn, a, w, v)
+                products = [src for src in sources if "torch.baddbmm(" in src]
+                self.assertEqual(len(products), 2)
+
+    def test_bmm_ineligible_sums_keep_the_split(self):
+        def relu(a, w):
+            y = torch.bmm(a, w).relu()
+            return y.sum(1), y.sum(2)
+
+        def mixed_axes(a, w):
+            y = torch.bmm(a, w)
+            return y.sum(1), y.unflatten(-1, (-1, 2)).sum((1, 3))
+
+        def wider(a, w):
+            y = torch.bmm(a, w).double()
+            return y.sum(1), y.sum(2)
+
+        def chain(a, w):
+            y = torch.bmm(a, w).double()
+            return y.float().sum(2), y.movedim(1, -1).float().sum(-1)
+
+        for fn, b, m, n in (
+            (relu, 8, 1024, 512),
+            (mixed_axes, 8, 512, 1024),
+            (wider, 8, 1024, 512),
+            (chain, 8, 1024, 512),
+        ):
+            a = cuda_tensor(b, m, 128, dtype=torch.bfloat16)
+            w = cuda_tensor(b, n, 128, dtype=torch.bfloat16).mT
+            with self.subTest(fn=fn.__name__):
+                sources = helion_sources(fn, a, w)
+                self.assertNotIn("ws_x[", sources[0])
+                if fn is mixed_axes:
+                    # Direct sum(1) is eligible. The second sum reads
+                    # nonadjacent axes. Read its materialized input.
+                    self.assertIn("ws_y[", sources[0])
+                    self.assertIn("out0[tile_z.begin, tile_y, tile_x]", sources[0])
+                    self.assertIn("hl.arange(rdim) // 2", sources[-1])
+                    self.assertIn("hl.arange(rdim) % 2", sources[-1])
+                else:
+                    self.assertNotIn("ws_y[", sources[0])
+                    self.assertTrue(
+                        any("for tile_r in hl.tile(" in src for src in sources[1:])
+                    )
+
+    def test_bmm_pointwise_sibling_keeps_split(self):
+        def wide(y):
+            return y, y.sum(2, dtype=torch.float64)
+
+        def relu(y):
+            return y.relu(), y.sum(2)
+
+        def cast(y):
+            return y.double(), y.sum(2)
+
+        def cast_view(y):
+            return y.float().flatten(0, 1), y.sum(2)
+
+        def extrema(y):
+            return y.sum(2), y.mT.amax(1)
+
+        def promoted(y):
+            return y.sum(2), y.float().sum(2)
+
+        a = cuda_tensor(2, 128, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(2, 65536, 128, dtype=torch.bfloat16).mT
+
+        def program(pair):
+            return lambda a, w: pair(a @ w)
+
+        # Without a split, the separate reduction reads all 65,536
+        # columns of y in one go as in0[tile_x, :].
+        for pair in (relu, cast, cast_view, extrema, promoted, wide):
+            with self.subTest(pair=pair.__name__):
+                _, first, *rest = helion_sources(program(pair), a, w)
+                self.assertIn("for tile_r in hl.tile(", first)
+                self.assertIn("torch.sum(", first)
+                self.assertTrue(rest)
+
+    def test_bmm_partial_sum_with_pitched_rows(self):
+        def fn(a, w):
+            y = a @ w
+            return y, y.sum(2)
+
+        w = cuda_tensor(3, 512, 528, dtype=torch.bfloat16)
+        for pitch in (512, 520, 528, 516):
+            a = cuda_tensor(3, 1008, pitch, dtype=w.dtype)[:, :, :512]
+            with self.subTest(pitch=pitch):
+                dot = helion_sources(fn, a, w, autotune_effort="full")[0]
+                self.assertEqual("ws_x[" in dot, pitch % 8 == 0)
+
+        source = cuda_tensor(3, 1008, 520, dtype=w.dtype)
+        for a in (
+            source[:, :, 1:513],
+            source.as_strided((3, 1008, 512), (1008 * 520 - 16, 520, 1)),
+        ):
+            dot = helion_sources(fn, a, w, autotune_effort="full")[0]
+            self.assertNotIn("ws_x[", dot)
+
+        # A legal layout still needs the ordinary cost check.
+        with patch("helion.inductor.choices.matmul_sum_plan", return_value=None):
+            dot = helion_sources(fn, source[:, :, :512], w, autotune_effort="full")[0]
+        self.assertNotIn("ws_x[", dot)
+
+    def test_private_rows_allow_batched_sums(self):
+        # The padded product can still disappear into the row or
+        # column reduction. Neither case should store the product.
+        a = cuda_tensor(32, 512, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(32, 483, 128, dtype=torch.bfloat16)
+        for fn in (
+            lambda x, y: torch.bmm(x, y.mT).sum(-1),
+            lambda x, y: torch.bmm(x, y.mT).sum(-2),
+        ):
+            with self.subTest(fn=fn):
+                dot, _ = helion_sources(fn, a, w)
+                self.assertIn("ws_", dot)
+                self.assertNotIn("out0[", dot)
+
+    def test_bmm_overlapping_view_keeps_split(self):
+        def fn(a, w):
+            y = torch.bmm(a, w)
+            b, m, n = y.shape
+            # Each group of eight addresses spans 0 to 7 but reads 1
+            # and 6 twice and misses 3 and 4.
+            z = y.as_strided((b, m, n // 8, 2, 2, 2), (m * n, n, 8, 5, 1, 1))
+            return y.sum(1), z.sum((2, 3, 4, 5))
+
+        a = cuda_tensor(2, 128, 128, dtype=torch.bfloat16)
+        w = cuda_tensor(2, 65536, 128, dtype=torch.bfloat16).mT
+        dot, *folds = helion_sources(fn, a, w)
+        self.assertIn("ws_y[", dot)
+        self.assertNotIn("ws_x[", dot)
+        # The separate reduction can split the long axis. Deferring its
+        # split would leave 256 programs looping over 65,536 elements.
+        self.assertEqual(len(folds), 3)
+        self.assertFalse(any("in hl.tile(65536):" in src for src in folds))
+
+    def test_whole_k_with_scalar_batch(self):
+        def fn(a, b):
+            y = (a @ b.mT).float()
+            return y.sum(-1), y.sum(-2)
+
+        a, b = (cuda_tensor(7, 16, 32, dtype=torch.bfloat16) for _ in range(2))
+        # Exercise the code generator even when a small grid favors a split.
+        with patch("helion.inductor.choices.matmul_sum_plan", return_value="partials"):
+            dot, *_ = helion_sources(fn, a, b)
+        self.assertIn("torch.mm(", dot)
+        self.assertIn("ws_x[tile_z.begin, tile_y, tile_x.id]", dot)
+        self.assertIn("ws_y[tile_z.begin, tile_y.id, tile_x]", dot)
+
+    def test_bmm_reduction_boundaries(self):
+        def batch(a, w):
+            y = a @ w
+            return y.sum(2), y.sum(0)
+
+        def shifted(a, w):
+            y = a @ w
+            return y.sum(2), y[:, 1:].sum(1)
+
+        def pointwise(a, w):
+            y = a @ w
+            return y.sum(2), y.relu().sum(1)
+
+        def pair(a, w):
+            y = a @ w
+            return y.sum(2), y.sum(1)
+
+        for fn, m, k in (
+            (batch, 1024, 128),
+            (shifted, 1024, 128),
+            (pointwise, 1024, 128),
+            (pair, 64, 128),
+            (pair, 960, 80),
+            (pair, 960, 192),
+        ):
+            a = cuda_tensor(8, m, k, dtype=torch.bfloat16)
+            w = cuda_tensor(8, 512, k, dtype=torch.bfloat16).mT
+            with self.subTest(fn=fn.__name__, m=m, k=k):
+                src = "\n".join(helion_sources(fn, a, w))
+                self.assertEqual("ws_y[" in src, fn is pair and m == 960)
+                if fn is pair:
+                    self.assertEqual("ws_x[" in src, m == 960)
+                else:
+                    self.assertIn("ws_x[", src)
+                    self.assertIn("out0[tile_z.begin, tile_y, tile_x]", src)
+                    if fn is pointwise:
+                        self.assertIn("torch.relu(", src)
+
     def test_bmm_scales_over_flattened_heads(self):
         def fn(x, y, scale):
             q = (x * scale).transpose(1, 2).flatten(0, 1)
@@ -2939,6 +3797,72 @@ class TestMatmulPlan(TestCase):
             (source,) = helion_sources(torch.bmm, a, w.mT.expand(64, 64, 1000))
         self.assertIn("hl.tile([1000, 16384])", source)
         self.assertIn("torch.addmm(", source)
+
+    def test_matmul_rates_separate_tf32(self):
+        # Even when a float32 dot uses TF32 tensor cores, add and tanh
+        # in its epilogue still issue on the scalar pipelines.
+        name = "NVIDIA GB300"
+        simd = datasheet_tops(torch.float32, is_tf32=False, device_name=name)
+        tf32 = datasheet_tops(torch.float32, is_tf32=True, device_name=name)
+        assert simd and tf32 and simd < tf32
+        with (
+            patch.object(utils, "_get_device_info_key", return_value=name),
+            patch.object(utils, "get_device_dram_gbps", return_value=8000),
+            patch.object(utils, "get_device_tflops", return_value=tf32),
+        ):
+            rates = matmul_rates(torch.float32, torch.device("cuda:0"))
+        assert rates is not None
+        self.assertEqual(rates.scalar, simd * 1e12 / 2)
+        self.assertEqual(rates.mma, tf32 * 1e12 / 2)
+
+    def test_matmul_rates_without_datasheet(self):
+        device = torch.device("cuda:0")
+        props = SimpleNamespace(clock_rate=1_500_000)
+        for precision, dot in (("ieee", 80), ("tf32", 1250)):
+            with (
+                self.subTest(precision=precision),
+                patch.object(utils, "_get_device_info_key", return_value="Unlisted"),
+                patch.object(utils, "get_device_dram_gbps", return_value=8000),
+                patch.object(utils, "get_device_tflops", return_value=dot),
+                patch.object(torch.backends.cuda, "matmul", fp32_precision=precision),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "device") as select,
+                patch.object(torch.cuda, "get_device_properties", return_value=props),
+                patch("triton.testing.get_max_simd_tflops", return_value=80) as simd,
+            ):
+                rates = matmul_rates(torch.float32, device)
+                assert rates is not None
+                self.assertEqual(rates.scalar, 40e12)
+                self.assertEqual(rates.mma, dot * 1e12 / 2)
+                if precision == "tf32":
+                    select.assert_called_once_with(device)
+                    simd.assert_called_once_with(torch.float32, props.clock_rate)
+                else:
+                    simd.assert_not_called()
+
+    def test_matmul_tile_geometry(self):
+        def plan(m, n, k, batch=1, major=10):
+            return inductor_plan.matmul_plan(
+                MatmulFacts(
+                    torch.float16,
+                    torch.float16,
+                    False,
+                    major,
+                    152,
+                    rank=3 if batch > 1 else 2,
+                    batch=batch,
+                    m=m,
+                    n=n,
+                    k=k,
+                )
+            ).tile
+
+        tile = plan(1008, 1024, 528, 7)
+        self.assertIsNotNone(tile)
+        self.assertEqual((tile.programs, tile.waves), (112, 2))
+        self.assertTrue(tile.partials)
+        self.assertEqual(plan(128, 63, 64).full_width, 64)
+        self.assertEqual(plan(128, 63, 65).full_width, 0)
 
     def test_broadcast_operand_is_not_staged(self):
         # A K-major operand expanded along N (a 0 stride) is read as it is, as

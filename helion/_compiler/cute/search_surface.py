@@ -1509,6 +1509,12 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             config_spec._cute_tcgen05_config.staged_epilogue = (
                 candidate.staged_epilogue is not None
             )
+            if candidate.staged_epilogue is not None:
+                from .tcgen05.staged_epilogue import row_operand_facts
+
+                config_spec._cute_tcgen05_config.row_operands = row_operand_facts(
+                    candidate.staged_epilogue
+                )
             config_spec._cute_tcgen05_config.k_parts_count = (
                 len(candidate.k_parts.parts) if candidate.k_parts is not None else 1
             )

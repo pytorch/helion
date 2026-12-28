@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING
+from typing import Any
 
 import torch
 
@@ -224,6 +225,110 @@ def staged_rounded_row_sum(
     return y
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def full_width_variance(
+    x: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.size()
+    n = wt.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    variance = torch.empty([m], dtype=torch.float32, device=x.device)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], wt[t, :])
+        centered = acc - acc.mean(1, keepdim=True)
+        var = (centered * centered).mean(1)
+        variance[i] = var
+        out[i, :] = (centered * torch.rsqrt(var[:, None] + 1e-6)).to(x.dtype)
+    return out, variance
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def weighted_variance(
+    x: torch.Tensor, wt: torch.Tensor, weights: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """full_width_variance() with a variance that reads a matrix by row."""
+    m, k = x.size()
+    n = wt.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    variance = torch.empty([m], dtype=torch.float32, device=x.device)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], wt[t, :])
+        centered = acc - acc.mean(1, keepdim=True)
+        var = (centered * centered * weights[i, :]).mean(1)
+        variance[i] = var
+        out[i, :] = (centered * torch.rsqrt(var[:, None] + 1e-6)).to(x.dtype)
+    return out, variance
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def grouped_layer_norm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+    """(x @ w.flatten(0, 1).T).view(m, groups, d), normalized over d."""
+    m, k = x.size()
+    d = w.size(1)
+    for group, i in hl.tile([w.size(0), m], block_size=[1, None]):
+        acc = hl.zeros([i, d], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, x[i, t], w[group.begin, :, t].T)
+        centered = acc - acc.mean(1, keepdim=True)
+        var = (centered * centered).mean(1, keepdim=True)
+        out[i, group.begin, :] = (centered * torch.rsqrt(var + 1e-5)).to(out.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def grouped_rotary(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Every group's pairs of columns, normalized and rotated by an angle per row.
+
+    w[group, pair, 2, k] and out[m, group, pair, 2] keep a pair together."""
+    m, k = x.size()
+    pairs = w.size(1)
+    for group, i in hl.tile([w.size(0), m], block_size=[1, None]):
+        even = hl.zeros([i, pairs], dtype=torch.float32)
+        odd = hl.zeros([i, pairs], dtype=torch.float32)
+        for t in hl.tile(k):
+            row = x[i, t]
+            even = torch.addmm(even, row, w[group.begin, :, 0, t].T)
+            odd = torch.addmm(odd, row, w[group.begin, :, 1, t].T)
+        square = torch.sum(even * even, -1) + torch.sum(odd * odd, -1)
+        # pyrefly: ignore [no-matching-overload]
+        scale = torch.rsqrt(square / (2 * pairs) + 1e-5).reshape([i, 1])
+        a, b = even * scale, odd * scale
+        c, s = cos[i, :].to(torch.float32), sin[i, :].to(torch.float32)
+        out[i, group.begin, :, 0] = (c * a - s * b).to(out.dtype)
+        out[i, group.begin, :, 1] = (s * a + c * b).to(out.dtype)
+
+
+def grouped_config(
+    block_m: int, factor: int, *, ab_stages: int | None = None
+) -> helion.Config:
+    """One CTA of 128 rows or a pair of 256, over ``factor`` groups of columns."""
+    paired = block_m == 256
+    stages: dict[str, Any] = (
+        {} if ab_stages is None else {"tcgen05_ab_stages": ab_stages}
+    )
+    return helion.Config(
+        block_sizes=[block_m, 64],
+        tcgen05_tile_factor=factor,
+        pid_type="persistent_blocked",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_strategy="role_local_monolithic",
+        tcgen05_layout_strategy="default",
+        tcgen05_cta_group="two" if paired else "auto",
+        tcgen05_cluster_m=2 if paired else 1,
+        tcgen05_c_stages=2,
+        **stages,
+    )
+
+
 def staged_pair_config() -> helion.Config:
     return helion.Config(
         block_sizes=[128, 64],
@@ -237,6 +342,21 @@ def staged_pair_config() -> helion.Config:
         tcgen05_ab_stages=4,
         tcgen05_c_stages=2,
     )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def full_width_stats(
+    a: torch.Tensor, b: torch.Tensor, y: torch.Tensor, sums: torch.Tensor
+) -> None:
+    m, k = a.size()
+    n = b.size(1)
+    for i in hl.tile(m):
+        acc = hl.zeros([i, n], dtype=torch.float32)
+        for t in hl.tile(k):
+            acc = torch.addmm(acc, a[i, t], b[t, :])
+        v = acc.to(a.dtype)
+        y[i, :] = v
+        sums[i] = torch.sum(v.float(), -1)
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

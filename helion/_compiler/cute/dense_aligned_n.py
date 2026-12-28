@@ -422,6 +422,106 @@ def _batched_pair_tile_terms(
     )
 
 
+PAIR_TILE_FIXED_WORK = TCGEN05_PAIR_TILE_FIXED_KBLOCKS * TCGEN05_TWO_CTA_BLOCK_N
+# Cycles per instruction of a normalization's epilogue. Its 128 threads are
+# one warp per scheduler, so nothing else issues while a warp waits for a
+# result. With one K block per tile, the epilogues of softmax, log_softmax,
+# LayerNorm, tanh and GELU (6 to 24 instructions per element) take 2.1 to 3.7
+# cycles per instruction on GB300.
+EPILOGUE_ISSUE_CYCLES = 2.5
+
+
+def plain_pair_tile_cost(m: int, n: int, k: int, *, sm_pairs: int) -> float:
+    """The least ``pair_tile_wave_cost`` of a K-major product that can take
+    every width in either orientation."""
+    return min(
+        pair_tile_wave_cost(
+            rows,
+            cols,
+            k,
+            width=width,
+            block_m=TCGEN05_TWO_CTA_BLOCK_M,
+            sm_pairs=sm_pairs,
+        )
+        for rows, cols in ((m, n), (n, m))
+        for width in (64, 128, TCGEN05_TWO_CTA_BLOCK_N, *ALIGNED_N_CHOICES)
+    )
+
+
+def column_group_tile_cost(
+    m: int,
+    width: int,
+    groups: int,
+    k: int,
+    *,
+    sm_pairs: int,
+    factors: tuple[int, ...],
+    epilogue_macs: float,
+    row_bytes: int,
+    reloads: bool,
+) -> float:
+    """The least time, in ``pair_tile_wave_cost``'s units, of a product whose
+    tiles hold ``factors`` whole groups of ``width`` columns and reduce each
+    group before they store it.
+
+    One CTA per tile halves the rows and doubles the K loops an SM pair runs
+    at a time. Each loads its own 128 rows of A and all of B:
+
+        256 x 128 pair:           128 columns of MMA, 0.44 * (256 + 128) = 169
+        two CTAs of 128 x 128:    128 columns of MMA, 2 * 0.44 * (128 + 128) = 225
+
+    The reduction and the store of a tile run beside the K loop of the next
+    one. They take one pipeline fill/drain or, if longer, the time of their
+    instructions, given as the ``epilogue_macs`` that an MMA does per element
+    while all 128 lanes of an SM issue one per cycle. The longer of the two
+    stages sets the time of a wave and the shorter one shows once:
+
+        K loop    | 1 | 2 | 3 |            K loop    | 1 || 2 |
+        epilogue      |1| |2| |3|          epilogue      |  1  |  2  |
+
+    A store that ``reloads`` part of a matrix after the K loop adds a fill to
+    every tile.
+
+    Each group reads the same ``row_bytes`` of cos[row, :] and sin[row, :]. A
+    kernel of its own reads them for every group, a tile of two groups once.
+    """
+    half = TCGEN05_TWO_CTA_BLOCK_M // 2
+    # TCGEN05_PAIR_TILE_HBM_RATIO counts rows of a K block, 64 16-bit items.
+    row_reads = (
+        TCGEN05_PAIR_TILE_HBM_RATIO
+        * row_bytes
+        / (2 * DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K)
+        / sm_pairs
+    )
+    costs = []
+    for factor in factors:
+        columns = factor * width
+        # Both CTAs of a pair hold 128 rows of the accumulator.
+        epilogue = max(
+            PAIR_TILE_FIXED_WORK,
+            EPILOGUE_ISSUE_CYCLES
+            * epilogue_macs
+            * columns
+            / DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K,
+        )
+        for rows, slots in (
+            (TCGEN05_TWO_CTA_BLOCK_M, sm_pairs),
+            (half, 2 * sm_pairs),
+        ):
+            loop = _pair_tile_pipeline(k, width=columns, block_m=rows)
+            if rows == half:
+                loop += loop - PAIR_TILE_FIXED_WORK
+            columns_of_tiles = -(-groups // factor)
+            waves = -(-(-(-m // rows) * columns_of_tiles) // slots)
+            wave = max(loop, epilogue) + PAIR_TILE_FIXED_WORK * reloads
+            costs.append(
+                waves * wave
+                + min(loop, epilogue)
+                - (groups - columns_of_tiles) * row_reads
+            )
+    return min(costs)
+
+
 def _pair_tile_pipeline(
     k: int, *, width: int, block_m: int, stream_cost: float = 1.0
 ) -> float:

@@ -17213,6 +17213,38 @@ these labelled lines.
   for working kernels and change finite results and performance.
 - Pinned by: none.
 
+## inductor-persistent-welford-sum-overflows
+
+- Area: the mean and variance that `torch.var_mean` and `layer_norm` take
+  over a short rdim on CUDA, in stock Inductor and helion.inductor. Their
+  persistent Welford reductions add up the values of a block and divide the
+  sum by its length (`HelionKernel.block_moments`).
+- What is wrong: the sum can overflow where the mean does not. With BF16
+  `a` of [4096, 512] and `b` of [512, 2048], every product below is
+  `2.0**123` and every sum of 128 of them is `2.0**130`:
+
+  ```python
+  def norm(a, b):
+      x = (a @ b).float().unflatten(1, (-1, 128))
+      var, mean = torch.var_mean(x, -1, correction=0, keepdim=True)
+      return (x - mean) * torch.rsqrt(var + 1e-5)
+
+  a.zero_()[:, 0] = 2.0**60
+  b.zero_()[0] = 2.0**63
+  ```
+
+  The mean is inf and the result NaN with helion.inductor on CuTe and with
+  stock Inductor, on GB300 with PyTorch 2.16. Eager gives `2.0**123` and
+  zeros. `var_mean` over whole rows of 2048 values, which loops over
+  blocks, matches eager in both. So do groups of columns that the kernel of
+  a matmul normalizes itself (`ColumnValues.reduction`): where the sum is not
+  finite, it takes the mean from the sum of the values over the width.
+- Since: on `main` when the entry was added, at `ebd2f0080`.
+- Why deferred: that second sum costs two operations for each element of
+  every short `layer_norm` and `var_mean`, which work today, and needs
+  timings of its own on each backend.
+- Pinned by: none.
+
 ## inductor-div-by-constant-reciprocal
 
 - Area: helion.inductor on every backend, and stock Inductor alike: a

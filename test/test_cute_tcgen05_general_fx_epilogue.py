@@ -25,6 +25,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import tcgen05_target
+from helion._testing.cute_dense_tcgen05 import gb300_target
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -757,3 +758,47 @@ def test_trunc_float_div_declined_and_bool_ordered_compare_avoids_signed_i1() ->
         assert "== False" in code_bool
         assert " | " in code_bool
         assert " & " in code_bool
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _group_constant(
+    x: torch.Tensor, w: torch.Tensor, dtype: hl.constexpr, power: hl.constexpr
+) -> torch.Tensor:
+    m, k = x.shape
+    h, d, _ = w.shape
+    y = torch.empty((m, h, d), dtype=x.dtype, device=x.device)
+    for i, j in hl.tile([m, h], block_size=[None, 1]):
+        acc = hl.zeros([i, d], dtype=torch.float32)
+        for r in hl.tile(k):
+            acc = torch.addmm(acc, x[i, r], w[j.begin, :, r].T)
+        z = acc - acc.mean(-1)[:, None]
+        if power:
+            v = torch.pow(z, hl.full([], 1.5, dtype=dtype))
+        else:
+            v = torch.maximum(z, hl.full([], 1.00390625, dtype=dtype))
+        y[i, j.begin, :] = v.to(x.dtype)
+    return y
+
+
+@pytest.mark.parametrize(
+    "dtype,power,expression",
+    [
+        (torch.float32, True, ", 1.5, cutlass.Float32)"),
+        (torch.float32, False, "< 1.00390625, 1.00390625,"),
+        (torch.bfloat16, False, "< 1.0, 1.0,"),
+        (torch.float64, False, None),
+    ],
+)
+def test_group_constant(
+    dtype: torch.dtype, power: bool, expression: str | None
+) -> None:
+    with gb300_target(), forbid_cuda_work():
+        x = torch.empty((512, 256), dtype=torch.bfloat16)
+        w = torch.empty((16, 128, 256), dtype=x.dtype)
+        bound = _group_constant._bind_isolated((x, w, dtype, power))
+        spec = bound.config_spec
+        if expression is None:
+            assert not spec.tcgen05.staged_epilogue
+        else:
+            assert spec.tcgen05.staged_epilogue
+            assert expression in bound.to_code(spec.compiler_seed_configs[0])

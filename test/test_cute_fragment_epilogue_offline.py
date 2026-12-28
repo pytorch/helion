@@ -17,6 +17,7 @@ from helion._compiler.cute import cutedsl_compat
 from helion._compiler.cute import fragment_epilogue
 from helion._testing import cute_epilogue
 from helion._testing import cute_offline
+from helion._testing import cute_row_reduction
 from helion._testing import cute_sass
 from helion.runtime.cute import sass_check
 
@@ -61,6 +62,73 @@ def _global_stores(
         for text in sass_check.instructions(sass_check.disassemble(cubin))
         if text.startswith("STG")
     ]
+
+
+def _grouped_cubin(
+    tmp_path: Path,
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    config: helion.Config,
+) -> bytes:
+    with cute_epilogue.gb300_render_target():
+        code = kernel._bind_isolated(args).to_code(config)
+    source = tmp_path / f"{kernel.name}.py"
+    source.write_text(code)
+    (cubin,) = cute_offline.offline_cubins(
+        source,
+        kernel.name,
+        args,
+        target=cute_epilogue.gb300_render_target,
+        arch="sm_103a",
+        num_sm=152,
+    )
+    return cubin
+
+
+@pytest.mark.parametrize("factor, ab_stages", [(1, 8), (2, 6)])
+def test_two_row_scans_stay_in_registers(
+    tmp_path: Path, factor: int, ab_stages: int
+) -> None:
+    # The mean and the variance read the accumulator one after the other.
+    # Unrolled, the two scans keep 128 columns of each group: 472 bytes of
+    # stack for one group and 3824 for two.
+    x = torch.empty([2816, 1664], dtype=torch.bfloat16)
+    w = torch.empty([22, 128, 1664], dtype=torch.bfloat16)
+    out = torch.empty([2816, 22, 128], dtype=torch.bfloat16)
+    cubin = _grouped_cubin(
+        tmp_path,
+        cute_row_reduction.grouped_layer_norm,
+        (x, w, out),
+        cute_row_reduction.grouped_config(256, factor, ab_stages=ab_stages),
+    )
+    assert set(cute_sass.cubin_frame_sizes(cubin).values()) == {0}
+
+
+# 6272 rows end with half a tile of 256.
+@pytest.mark.parametrize("m", [6144, 6272])
+def test_row_operand_loads_16_byte_packets(tmp_path: Path, m: int) -> None:
+    # Every thread reads 32 columns of cos and sin per subtile as eight
+    # packets each. With strides known only at the launch these were 32
+    # loads of 4 bytes on the clipped tiles.
+    if cutedsl_compat.nvdisasm_path() is None:
+        pytest.skip("nvdisasm is not installed")
+    x = torch.empty([m, 1152], dtype=torch.bfloat16)
+    w = torch.empty([4, 64, 2, 1152], dtype=torch.bfloat16)
+    cos, sin = torch.empty([m, 64]), torch.empty([m, 64])
+    out = torch.empty([m, 4, 64, 2], dtype=torch.bfloat16)
+    cubin = _grouped_cubin(
+        tmp_path,
+        cute_row_reduction.grouped_rotary,
+        (x, w, cos, sin, out),
+        cute_row_reduction.grouped_config(256, 2, ab_stages=6),
+    )
+    loads = [
+        text.split()[0]
+        for text in sass_check.instructions(sass_check.disassemble(cubin))
+        if text.startswith("LDG.E")
+    ]
+    assert loads
+    assert set(loads) == {"LDG.E.128"}
 
 
 def test_masked_epilogue_stores_16_byte_packets(tmp_path: Path) -> None:

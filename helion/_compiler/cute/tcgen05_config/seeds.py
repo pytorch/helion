@@ -12,6 +12,7 @@ normalized like any other config.
 from __future__ import annotations
 
 import heapq
+import itertools
 from itertools import starmap
 from typing import TYPE_CHECKING
 from typing import Any
@@ -21,6 +22,7 @@ import torch
 
 from ....exc import InvalidConfig
 from ....runtime.config import Config
+from .. import target_facts
 from ..cute_simt_gemv import simt_gemv_bm_for_m
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_SIMT_GEMV
 from ..cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
@@ -63,6 +65,7 @@ from ..strategies import Tcgen05PersistenceModel
 from ..strategies import Tcgen05Strategy
 from ..target_facts import resident_clusters
 from ..tcgen05.knobs import epi_subtile_n_knob
+from ..tcgen05.row_operand_stage import row_stage_rings
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_A_SIDE_K_STATS_CACHE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_A_SOURCE_CONFIG_KEY
@@ -8485,6 +8488,34 @@ def _best_ab_stages_for_seed(
     return min(maximum, 12)
 
 
+def _staged_ab_stages(
+    state: CuteTcgen05Config,
+    *,
+    bm: int,
+    bn: int,
+    bk: int,
+    cluster_m: int,
+) -> list[int]:
+    """The rings to seed for one tile of a staged epilogue, deepest last."""
+    deepest = _best_ab_stages_for_seed(state, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m)
+    if deepest is None:
+        return []
+    dtype, device = state.matmul_input_dtype, state.config_spec.device
+    if state.row_operands is None or dtype is None or device is None:
+        return [deepest]
+    rings = row_stage_rings(
+        state.row_operands,
+        target_facts.per_cta_smem_capacity_bytes(device),
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        input_itemsize=dtype.itemsize,
+        two_ctas=cluster_m == 2,
+        deepest=deepest,
+    )
+    return [*rings, *([] if deepest in rings else [deepest])]
+
+
 def _tile_factor_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Formula-driven persistent seeds with deep SMEM-fitted AB staging for
     IR-widened ``tcgen05_tile_factor`` kernels."""
@@ -8608,12 +8639,10 @@ def _tile_factor_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                                     }
                                 )
                             )
-                ab = _best_ab_stages_for_seed(
+                rings = _staged_ab_stages(
                     state, bm=bm, bn=bn, bk=bk, cluster_m=(2 if use_two_cta else 1)
                 )
-                if ab is None:
-                    continue
-                for cn in cn_choices:
+                for ab, cn in itertools.product(rings, cn_choices):
                     cfg: dict[str, object] = {
                         "block_sizes": blocks,
                         TCGEN05_TILE_FACTOR_CONFIG_KEY: factor,
@@ -8639,6 +8668,8 @@ def _tile_factor_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     seeds.append(Config.from_dict(cfg))
                     if (
                         use_two_cta
+                        # The scheduler's pipeline leaves no room for rows.
+                        and ab == rings[-1]
                         and cn
                         in ((1,) if state.matmul_has_leading_passthrough else (1, 2))
                         and bk in (64, 128)
@@ -8683,10 +8714,15 @@ def _tile_factor_seed_configs(state: CuteTcgen05Config) -> list[Config]:
 def _staged_epilogue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     """Persistent deep-AB tcgen05 seeds for fixed-N or tiled staged epilogues
     (e.g. ``lse_ce``, ``qk_norm``, ``router_topk``)."""
+    tf = state.tile_factor
     if (
         not state.staged_epilogue
         or not state.search_enabled
-        or state.tile_factor is not None
+        # Two groups per tile are not always the best. 5248 rows of eight
+        # groups of 128 columns are 84 tiles of 256 x 256, eight more than
+        # the 76 pairs of a GB300: the kernel takes 39.5 us instead of the
+        # 34.4 us of 168 tiles of 256 x 128 (K = 4096).
+        or (tf is not None and tf.mode != "head_pair")
     ):
         return []
     extents = state.matmul_compile_time_static_extents
@@ -8714,9 +8750,6 @@ def _staged_epilogue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     modes.append((TCGEN05_ONE_CTA_MAX_BLOCK_M, 1, "auto"))
     for bm, cm, cta_grp in modes:
         for bk in bk_choices:
-            ab = _best_ab_stages_for_seed(state, bm=bm, bn=bn, bk=bk, cluster_m=cm)
-            if ab is None:
-                continue
             blocks = list(base_blocks)
             if state.matmul_block_ids is not None:
                 m_idx = facts._config_block_index(state, state.matmul_block_ids[0])
@@ -8728,20 +8761,23 @@ def _staged_epilogue_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                     blocks[n_idx] = 128
                 if k_idx is not None and k_idx < len(blocks):
                     blocks[k_idx] = bk
-            cfg: dict[str, object] = {
-                "block_sizes": blocks,
-                "pid_type": "persistent_blocked",
-                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "static_persistent",
-                TCGEN05_STRATEGY_CONFIG_KEY: "role_local_monolithic",
-                TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: "default",
-                "tcgen05_ab_stages": ab,
-                "tcgen05_c_stages": 2,
-            }
-            if cm == 2:
-                cfg[TCGEN05_CTA_GROUP_CONFIG_KEY] = cta_grp
-                cfg["tcgen05_cluster_m"] = 2
-                cfg["tcgen05_cluster_n"] = 1
-            seeds.append(Config.from_dict(cfg))
+            for ab in _staged_ab_stages(state, bm=bm, bn=bn, bk=bk, cluster_m=cm):
+                cfg: dict[str, object] = {
+                    "block_sizes": blocks,
+                    "pid_type": "persistent_blocked",
+                    TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: "static_persistent",
+                    TCGEN05_STRATEGY_CONFIG_KEY: "role_local_monolithic",
+                    TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY: "default",
+                    "tcgen05_ab_stages": ab,
+                    "tcgen05_c_stages": 2,
+                }
+                if tf is not None:
+                    cfg[TCGEN05_TILE_FACTOR_CONFIG_KEY] = 1
+                if cm == 2:
+                    cfg[TCGEN05_CTA_GROUP_CONFIG_KEY] = cta_grp
+                    cfg["tcgen05_cluster_m"] = 2
+                    cfg["tcgen05_cluster_n"] = 1
+                seeds.append(Config.from_dict(cfg))
     return seeds
 
 

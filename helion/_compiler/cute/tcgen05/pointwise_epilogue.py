@@ -35,6 +35,7 @@ from torch._inductor.virtualized import V
 from .... import exc
 from ....language import _gelu_tanh_approx as _gelu_ops
 from ....language import _tracing_ops
+from ....language import creation_ops
 from ....language import memory_ops
 from ....language import view_ops
 from ....language._gelu_tanh_approx import _gelu_erf
@@ -154,6 +155,15 @@ class _Val:
     is_tensor: bool
     const: float | int | bool | None = None
     rounded_dtype: torch.dtype | None = None
+
+
+def supports_tensorssa_op(name: str) -> bool:
+    """Operations implemented by the register handler, including its unary tables."""
+    return (
+        name in _UNARY_TRANSCENDENTAL_MATH_OPS
+        or name in _UNARY_ROUNDING_MATH_OPS
+        or (not name.startswith("_") and name in vars(_TensorSSAOpsHandler))
+    )
 
 
 def is_tensorssa_dtype(dtype: torch.dtype) -> bool:
@@ -1616,7 +1626,9 @@ def lower_fx_dag_to_tensorssa(
 
             # Materialized scalar constants (0-D ``scalar_tensor`` or ``full`` /
             # ``full_like`` of any shape with a Python scalar fill value):
-            # round to declared 16-bit/fp8 dtype.
+            # Round to the declared dtype before widening. For example,
+            # torch.maximum(x, hl.full([], 1.00390625, dtype=torch.bfloat16))
+            # must compare x with 1.0 even if x is FP32.
             if (
                 tgt is torch.ops.aten.scalar_tensor.default
                 and len(node.args) == 1
@@ -1626,9 +1638,11 @@ def lower_fx_dag_to_tensorssa(
                 in (
                     torch.ops.aten.full.default,
                     torch.ops.aten.full_like.default,
+                    creation_ops.full,
                 )
                 and len(node.args) >= 2
                 and isinstance(node.args[1], (int, float, bool))
+                and (tgt is not creation_ops.full or node.args[0] == [])
             ):
                 val = node.meta.get("val")
                 if not isinstance(val, torch.Tensor):

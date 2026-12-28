@@ -4,10 +4,8 @@ the backend answers with (``Backend.inductor_matmul_plan``)."""
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import torch
+import torch
 
 
 @dataclasses.dataclass(frozen=True)
@@ -34,6 +32,49 @@ class MatmulFacts:
     b_strides: tuple[int, ...] | None = None
     a_offset: int | None = None
     b_offset: int | None = None
+    # Width of a column group with private reductions, e.g.
+    # y[i, j] = x[i, j] - mean[i, group(j)].
+    group_width: int | None = None
+    epilogue_ops: frozenset[str] = frozenset()
+    epilogue_dtypes: frozenset[torch.dtype] = frozenset()
+    reductions: tuple[str, ...] = ()
+    reduction_dtypes: tuple[torch.dtype, ...] = ()
+    # Number of adjacent columns that share a logical index in the reader.
+    column_lanes: int = 1
+    # Instructions of the readers per element of the product, as the
+    # multiply-adds an MMA does in that time.
+    epilogue_macs: float = 0
+    # Item sizes of the t[row, column] matrices the readers load.
+    column_aux_sizes: tuple[int, ...] = ()
+    # Shared memory one block can request, for that query.
+    shared_memory: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class MatmulTile:
+    """Representative geometry for costing a dot. Does not constrain tuning."""
+
+    m: int
+    n: int
+    k: int
+    batch: int
+    sm_count: int
+    bm: int
+    bn: int
+    ctas: int
+    itemsize: int
+    full_width: int
+    partial_rows: int
+    partials: bool = False
+    rates: MatmulRates | None = None
+
+    @property
+    def programs(self) -> int:
+        return self.batch * (-(-self.m // self.bm)) * (-(-self.n // self.bn))
+
+    @property
+    def waves(self) -> int:
+        return -(-self.programs * self.ctas // self.sm_count)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,3 +97,57 @@ class MatmulPlan:
     # A kernel's dot keeps its K loop however short K is, or reads K whole.
     keep_k_loop: bool = False
     whole_k: bool = False
+    tile: MatmulTile | None = None
+    # Equivalent multiply-adds that tiles of whole column groups add to the
+    # plain product. Reported for queries with a group_width.
+    column_group_macs: float = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class MatmulRates:
+    scalar: float  # FP32 instructions/s
+    bandwidth: float  # bytes/s
+    mma: float  # multiply-adds/s
+    launch: float = 1.05e-6  # seconds per launch, measured with one-warp kernels
+
+    def split_seconds(self, intermediate_bytes: int) -> float:
+        """Launching another kernel and writing and rereading the live result."""
+        return self.launch + 2 * intermediate_bytes / self.bandwidth
+
+
+def matmul_rates(dtype: torch.dtype, device: torch.device) -> MatmulRates | None:
+    try:
+        from torch._inductor.analysis.device_info import datasheet_tops
+        from torch._inductor.utils import _get_device_info_key
+        from torch._inductor.utils import get_device_dram_gbps
+        from torch._inductor.utils import get_device_tflops
+    except ImportError:
+        # Autotuning can also run on older versions of torch.
+        return None
+
+    # get_device_tflops(float32) can price a TF32 tensor-core dot.
+    # An FP32 instruction after the dot still uses the scalar pipes.
+    name = _get_device_info_key(device)
+    if name is None:
+        return None
+    scalar = datasheet_tops(torch.float32, is_tf32=False, device_name=name)
+    if scalar is None and device.type == "cuda":
+        if torch.backends.cuda.matmul.fp32_precision != "tf32":
+            scalar = get_device_tflops(torch.float32, device)
+        elif torch.cuda.is_available():
+            from triton.testing import get_max_simd_tflops
+
+            # Triton's SIMD fallback reads the current device's capability
+            # and takes the SM clock in kHz, as reported by CUDA.
+            with torch.cuda.device(device):
+                clock = torch.cuda.get_device_properties(device).clock_rate
+                scalar = get_max_simd_tflops(torch.float32, clock)
+    if not scalar:
+        return None
+    bandwidth = get_device_dram_gbps(device)
+    mma = get_device_tflops(dtype, device)
+    if not bandwidth or not mma:
+        return None
+    # FLOPs count an FMA twice. Rotating BF16 and FP32 copies on GB300
+    # sustained 7.1 TB/s of the nominal 8 TB/s (140 fs per byte).
+    return MatmulRates(scalar * 1e12 / 2, bandwidth * 1e9 * (7.1 / 8), mma * 1e12 / 2)

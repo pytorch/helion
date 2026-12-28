@@ -46,6 +46,19 @@ if TYPE_CHECKING:
 
 _FIXED_N_WIDTHS: tuple[int, ...] = (16, 32, 64, 128, 256)
 _MAX_FIXED_N = 256
+MIN_ROW_SUM = 16
+
+
+def supports_group_width(width: int) -> bool:
+    """The fixed width in w[group.begin, :, tile_r].T."""
+    return width in _FIXED_N_WIDTHS
+
+
+def full_row_width(n: int) -> int:
+    """Physical width used by fixed-N search, or zero for a tiled RHS."""
+    if not 2 <= n <= _MAX_FIXED_N:
+        return 0
+    return 8 if n <= 8 else ((n + 15) // 16) * 16
 
 
 @dataclass(frozen=True)
@@ -320,7 +333,7 @@ def analyze_fixed_n_rhs(
             if (
                 d is not None
                 and k_bid is not None
-                and 2 <= d <= _MAX_FIXED_N
+                and (bn := full_row_width(d))
                 and s_k is not None
                 # b[t, :] may broadcast a column across N. Require the K
                 # tile to advance even when N has unit stride.
@@ -328,7 +341,6 @@ def analyze_fixed_n_rhs(
                 and (perm is None or s_k == 1)
                 and _tma_strides_aligned((s_n, s_k), source_fake.element_size())
             ):
-                bn = 8 if d <= 8 else ((d + 15) // 16) * 16
                 return (
                     load_node,
                     source_fake,
@@ -368,7 +380,7 @@ def analyze_fixed_n_rhs(
                 and env.known_equal(h_size, h)
                 and d is not None
                 and k_bid is not None
-                and d in _FIXED_N_WIDTHS
+                and supports_group_width(d)
                 and s_k == 1
                 and (h == 1 or _check_contig_triple(source_fake, 0, 1, d))
             ):
