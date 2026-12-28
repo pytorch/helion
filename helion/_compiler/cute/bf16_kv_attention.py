@@ -1,4 +1,4 @@
-"""SM120 prefill attention over a BF16 KV pool: proof of the Helion source and the whole-root plan.
+"""CuTe prefill attention over a BF16 KV pool: proof of the Helion source and the whole-root plan.
 
 Proves the GQA-packed prefill attention of a packed step of sequences over a KV pool in the batched-sequence layout of
 ExecuTorch's off-graph KV cache, the kernel ``helion._testing.bf16_kv_attention.bf16_kv_prefill_attention`` (one
@@ -134,6 +134,7 @@ from .bf16_kv_attention_config import NVFP4_ROW_BYTES
 from .bf16_kv_attention_config import NVFP4_SCALES_BYTES
 from .bf16_kv_attention_config import Q4_PAIRS_BYTES
 from .bf16_kv_attention_config import Q4_ROW_BYTES
+from .bf16_kv_attention_config import SM10X_POOL_CAPABILITIES
 from .bf16_kv_attention_config import bf16_kv_attention_knobs
 from .block_scaled_mma import _metadata_resolver
 from .fx_matcher import node_calling
@@ -168,11 +169,13 @@ log = logging.getLogger(__name__)
 _aten = torch.ops.aten
 
 BF16_KV_ATTENTION_KIND = "bf16_kv_attention"
-# The compute capabilities the plan matches a BF16 pool on (``kv_attention_candidate``): SM120 and, from the same
-# runtime (cp.async, bf16 mma.sync, cvt.rn.bf16x2: sm_80 instructions), SM89.  The packed pools' spellings stay
-# SM120's: their chunk decodes use sm_100 instructions (the q4_gs32_zpf16 decode's ``add.f32.f16``, the NVFP4
-# decode's ``cvt.rn.f16x2.e2m1x2``).
-PLAN_CAPABILITIES = ((12, 0), (8, 9))
+# Targets advertised to export callers. kv_attention_candidate also accepts the
+# entire SM12x family. SM89 can run the BF16 pool's sm_80 instructions (cp.async,
+# bf16 mma.sync and cvt.rn.bf16x2). The NVFP4 decode needs cvt.rn.f16x2.e2m1x2
+# from sm_100. Keep q4_gs32_zpf16 on SM12x until its distinct packed layout and
+# add.f32.f16 decode have native SM10x binding and numerical coverage.
+NVFP4_POOL_CAPABILITIES = ((12, 0), *SM10X_POOL_CAPABILITIES)
+PLAN_CAPABILITIES = (*NVFP4_POOL_CAPABILITIES, (8, 9))
 _ROLES = ("k", "v", "q", "info", "out")
 # Host tensors of the q4_gs32_zpf16 pool's spelling (``q4_kv_attention``): the codes, scales and offsets views of
 # the K and V storage in place of the BF16 pool's K and V; and of the NVFP4 pool's (``nvfp4_pool_attention``):
@@ -715,7 +718,7 @@ def match_bf16_kv_attention(
     device_ir: DeviceIR,
 ) -> Bf16KvAttentionMatch | None:
     env = CompileEnvironment.current()
-    if not kv_attention_candidate(device_ir, allow_sm89=True):
+    if not kv_attention_candidate(device_ir, pool_capabilities=PLAN_CAPABILITIES):
         return None
     kv_format = KV_FORMAT_BF16
     roles: tuple[str, ...] = _ROLES
@@ -742,9 +745,14 @@ def match_bf16_kv_attention(
         packed_proof, kv_format, roles = proved
         proof, sliding = packed_proof, False
         capability = env.config_spec.target_device_capability
-        if capability is None or capability[0] != 12:
+        if capability is None or (
+            capability[0] != 12
+            and not (
+                kv_format == KV_FORMAT_NVFP4 and capability in SM10X_POOL_CAPABILITIES
+            )
+        ):
             log.debug(
-                "the %s KV attention source on capability %s: the plan's chunk decode needs sm_100 instructions",
+                "the %s KV attention source is unsupported on capability %s",
                 "q4_gs32_zpf16" if kv_format == KV_FORMAT_Q4_GS32_ZPF16 else "NVFP4",
                 capability,
             )
@@ -1165,7 +1173,11 @@ def plan_bf16_kv_attention(
     if len(roots) != 1:
         return None
     # the config's knobs, and those it omits as normalization fills them (it drops the ones it did not receive)
-    knobs = bf16_kv_attention_knobs(df.config, kv_format=match.kv_format)
+    knobs = bf16_kv_attention_knobs(
+        df.config,
+        kv_format=match.kv_format,
+        capability=env.config_spec.target_device_capability,
+    )
     return Bf16KvAttentionPlan(
         roots[0].graph_id,
         match,
@@ -1265,6 +1277,11 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
     wrapper.update(window=m.window, lk=m.lk, columns=m.columns, hkv=m.hkv, lq=m.lq, segments=m.segments,
                    segmented=m.segmented, bn=plan.bn, rev=plan.rev, warps=plan.warps, ctas=plan.ctas, tail=plan.tail,
                    fast_math=plan.fast_math, kv_format=m.kv_format)  # fmt: skip
+    # Offline assembly has no launch device. Record the target that justified
+    # the larger shared memory budget, leaving existing plans unchanged.
+    capability = CompileEnvironment.current().config_spec.target_device_capability
+    if capability in SM10X_POOL_CAPABILITIES:
+        wrapper["target_sm"] = 10 * capability[0] + capability[1]
     if m.varlen:
         # the varlen spelling: lk the ring's slots (0: none), no columns (the launch reads the row stride), and the
         # position vectors' element strides in the launch's field order

@@ -22,7 +22,7 @@ exactly (``cvt.rn.f16x2.e2m1x2``), the scale too (``cvt.rn.f16x2.e4m3x2``), thei
 (``mul.rn.f16x2``: at most 6 significant bits, within fp16's normal range), and it widens to fp32 and rounds to BF16
 exactly: the PyTorch definition's value, bit for bit, signed zeros included, for every code and every scale byte but
 the two E4M3 NaN encodings (``0x7F``, ``0xFF``; a NaN product's payload may differ), which ExecuTorch's store never
-writes (its scales are non-negative and at most 448).  ``cvt.rn.f16x2.e2m1x2`` needs SM100 or SM120.
+writes (its scales are non-negative and at most 448).  ``cvt.rn.f16x2.e2m1x2`` needs SM100, SM103 or SM12x.
 
 The proof of the Helion source's spelling of a tile's decode is host analysis, in ``nvfp4_pool_proof``: this module is
 device code, which imports cutlass, and the plans' analysis runs without it.

@@ -860,14 +860,16 @@ class KvAttentionProof:
         return None
 
 
-def kv_attention_candidate(device_ir: DeviceIR, *, allow_sm89: bool = False) -> bool:
-    """``device_ir`` may be a KV-cache prefill attention source for SM120: the target is SM120 (or, with
-    ``allow_sm89``, SM89) and the device IR is one root over a two-axis grid (kv heads x query positions), or a
-    three-axis one (kv heads x segments x query positions: the segmented form), and one more graph (the KV loop)."""
+def kv_attention_candidate(
+    device_ir: DeviceIR, *, pool_capabilities: tuple[tuple[int, int], ...] = ()
+) -> bool:
+    """Check for a CUDA SM12x target or a capability supported by this pool.
+    The device IR must have one root over a two-axis grid (kv heads x query positions) or a three-axis grid
+    (kv heads x segments x query positions) and one more graph for the KV loop."""
     capability = CompileEnvironment.current().config_spec.target_device_capability
     return not (
         capability is None
-        or (capability[0] != 12 and not (allow_sm89 and capability == (8, 9)))
+        or (capability[0] != 12 and capability not in pool_capabilities)
         or len(device_ir.root_ids) != 1
         or len(device_ir.grid_block_ids) != 1
         or len(device_ir.grid_block_ids[0]) not in (2, 3)

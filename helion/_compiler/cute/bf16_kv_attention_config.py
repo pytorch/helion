@@ -15,6 +15,9 @@ from ...exc import InvalidConfig
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+# Additional targets for BF16 and NVFP4 pool attention with 228 KiB per SM.
+SM10X_POOL_CAPABILITIES = ((10, 0), (10, 3))
+
 # The knobs and their choices, the default first:
 # - ``cute_bf16_kv_attn_bn``: keys per block. Each CTA stages two blocks of K and V rows, ``bn`` KiB of static shared
 #   memory, so at most 48 keys: the CuTe DSL's CUDA 12 assembler refuses more than 48 KiB of static shared memory per
@@ -24,7 +27,7 @@ if TYPE_CHECKING:
 # - ``cute_bf16_kv_attn_ctas``: the CTAs per SM the launch declares to ptxas (``min_blocks_per_mp``), which caps the
 #   registers per thread at the register file over ``ctas * 32 * warps`` threads: 3 CTAs of 4 warps (12 warps per
 #   SM) at 168 registers, where the runtime would use more without a cap and hold 8 warps per SM. At most
-#   ``MAX_WARPS_PER_SM // warps`` and ``MAX_SHARED_KIB_PER_SM // bf16_kv_attention_shared_kib(bn, tail, kv_format)``
+#   ``MAX_WARPS_PER_SM // warps`` and ``shared_kib // bf16_kv_attention_shared_kib(bn, tail, kv_format)``
 #   (``normalize_bf16_kv_attention_config``);
 # - ``cute_bf16_kv_attn_tail``: the last position groups of each kv head (the lightest positions, scheduled last) that
 #   run as one-position CTAs whose 4 warps split the position's keys and merge their softmax states, so the grid's
@@ -40,7 +43,7 @@ BF16_KV_ATTENTION_CONFIG_KEYS = frozenset(BF16_KV_ATTENTION_CHOICES)
 # The warps per SM ``cute_bf16_kv_attn_ctas`` may declare: beyond 12 the register cap (at most 128 per thread at 16
 # warps) is below what the runtime's accumulators, query fragments and scores need.
 MAX_WARPS_PER_SM = 12
-# The shared memory per SM ``cute_bf16_kv_attn_ctas`` may declare: each CTA takes
+# The default shared memory budget per SM: each CTA takes
 # ``bf16_kv_attention_shared_kib(bn, tail, kv_format)`` KiB (two blocks of K and V rows, ``4 * bn * 256`` bytes, or the
 # tail-split CTAs' slots; more over packed storage, whose rows are staged beside their BF16 decode), and an SM120 SM
 # holds at most 100 KiB of shared memory (99 KiB per block).
@@ -63,6 +66,18 @@ Q4_PAIRS_BYTES = 64
 NVFP4_ROW_BYTES = 72
 # The byte offset of such a row's scales (``nvfp4_pool.scales_offset``).
 NVFP4_SCALES_BYTES = 64
+
+
+def attention_shared_budget_kib(
+    capability: tuple[int, int] | None, kv_format: int
+) -> int:
+    """Reserve 4 KiB per SM for CTA overhead on the supported targets."""
+    if capability in SM10X_POOL_CAPABILITIES and kv_format in (
+        KV_FORMAT_BF16,
+        KV_FORMAT_NVFP4,
+    ):
+        return 224
+    return MAX_SHARED_KIB_PER_SM
 
 
 def packed_row_bytes(kv_format: int) -> int:
@@ -103,6 +118,7 @@ def normalize_bf16_kv_attention_config(
     available: bool,
     fix_invalid: bool,
     kv_format: int = KV_FORMAT_BF16,
+    capability: tuple[int, int] | None = None,
 ) -> None:
     """Fill the knobs ``config`` omits with their defaults and check the ones it sets.  A knob that depends on others
     (``cute_bf16_kv_attn_tail``, ``cute_bf16_kv_attn_ctas``) and that ``config`` omits takes the best value the others
@@ -136,16 +152,17 @@ def normalize_bf16_kv_attention_config(
         config["cute_bf16_kv_attn_tail"] = 0
     tail = cast("int", config["cute_bf16_kv_attn_tail"])
     ctas = cast("int", config["cute_bf16_kv_attn_ctas"])
+    shared_kib = attention_shared_budget_kib(capability, kv_format)
     most = min(
         MAX_WARPS_PER_SM // warps,
-        MAX_SHARED_KIB_PER_SM // bf16_kv_attention_shared_kib(bn, tail, kv_format),
+        shared_kib // bf16_kv_attention_shared_kib(bn, tail, kv_format),
     )
     if ctas > most:
         if not fix_invalid and "cute_bf16_kv_attn_ctas" not in omitted:
             raise InvalidConfig(
                 f"cute_bf16_kv_attn_ctas={ctas} with cute_bf16_kv_attn_warps={warps}, cute_bf16_kv_attn_bn={bn} and "
                 f"cute_bf16_kv_attn_tail={tail} declares more than {MAX_WARPS_PER_SM} warps or "
-                f"{MAX_SHARED_KIB_PER_SM} KiB of shared memory per SM"
+                f"{shared_kib} KiB of shared memory per SM"
             )
         config["cute_bf16_kv_attn_ctas"] = max(
             cast("int", choice)
@@ -155,11 +172,17 @@ def normalize_bf16_kv_attention_config(
 
 
 def bf16_kv_attention_knobs(
-    config: Mapping[str, object], kv_format: int = KV_FORMAT_BF16
+    config: Mapping[str, object],
+    kv_format: int = KV_FORMAT_BF16,
+    capability: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     """The plan's knobs under ``config``: the values it sets, and those it omits as normalization fills them."""
     knobs = {key: config[key] for key in BF16_KV_ATTENTION_CONFIG_KEYS if key in config}
     normalize_bf16_kv_attention_config(
-        knobs, available=True, fix_invalid=True, kv_format=kv_format
+        knobs,
+        available=True,
+        fix_invalid=True,
+        kv_format=kv_format,
+        capability=capability,
     )
     return knobs
