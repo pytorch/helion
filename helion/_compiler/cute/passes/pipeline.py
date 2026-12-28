@@ -2194,16 +2194,22 @@ def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
 
 
 def _stage_cta_loads(s: _KernelDefState) -> None:
+    from ..promote_output_axis import traced_base_test
     from ..staged_loads import stage_cta_loads
 
     renamed = s.ctx.rename_groups
+    env = s.ctx.env
+    arguments = _staged_pass_arguments(s)
     stage_cta_loads(
         s.definition.body,
+        # (An unversioned AOT bundle launches the code for inputs at any address.)
+        addresses_are_traced=not env.config_spec.unversioned_aot_code
+        and all(map(traced_base_test(env), arguments["tensors"].values())),
         packet_policies={
             renamed.get(name, name): policy
             for name, policy in s.fn.cute_state.element_packet_policies.items()
         },
-        **_staged_pass_arguments(s),
+        **arguments,
     )
 
 

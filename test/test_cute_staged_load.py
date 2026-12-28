@@ -31,14 +31,19 @@ from helion._compiler.cute.staged_loads import _thread_index_subscripted_only
 from helion._compiler.cute.staged_stores import _Affine
 from helion._compiler.cute.staged_stores import _Grid
 from helion._compiler.cute.staged_stores import _Symbol
+from helion._hardware import HardwareInfo
 from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
+from helion.autotuner import LFBOTreeSearch
+from helion.autotuner.aot_cache import AOTAutotuneCache
 import helion.language as hl
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from typing import Any
 
     from helion.runtime.kernel import BoundKernel
+    from helion.runtime.kernel import Kernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -85,6 +90,612 @@ def _code(kernel: Any, args: tuple[object, ...], config: dict[str, object]) -> s
         return bound.to_code(
             bound.config_spec.normalized_config(helion.Config.from_dict(config))
         )
+
+
+# A warp along 32 x and two along y, whose threads hold 16 neighbouring y each.
+_STRIPS = {
+    "block_sizes": [1, 32, 32],
+    "num_threads": [1, 2, 32],
+    "cute_lane_layouts": ["blocked"] * 3,
+    "cute_staged_load": True,
+}
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.int16, torch.float32, torch.int32]
+)
+def test_a_thread_reads_its_strip_of_the_image_in_packets(dtype: torch.dtype) -> None:
+    # The last tile of y and of x is cut: the masks stay on the elements.
+    args = _transposed(y=56, x=67, dtype=dtype)
+    code = _code(copy3d, args, _STRIPS)
+    body = code[code.index("sync_threads()") :]
+    # 16 values are two packets of 16 bits, or four of 32.
+    assert body.count("cute.arch.load(_cta_image +") == dtype.itemsize
+    # Four packets a row for 16 bits, eight for 32: eight rows, or four, of a warp's
+    # packets are on different banks.
+    assert (" >> 1 & 3) * 8)" in body) is (dtype.itemsize == 2)
+    assert (" >> 0 & 7) * 4)" in body) is (dtype.itemsize == 4)
+    assert "x.iterator" not in body
+    assert "(_cta_image + (" not in body.partition("_cta_strip[")[2]
+    # The 16 y of a thread are every second one: no strip, one load an element.
+    strided = {**_STRIPS, "cute_lane_layouts": ["blocked", "strided", "blocked"]}
+    code = _code(copy3d, args, strided)
+    assert "_cta_image" in code
+    assert "_cta_strip" not in code
+
+
+def _staged_body(source: str, threads: tuple[int, int, int]) -> str:
+    """``source``, a body that copies bf16 rows 64 elements apart from ``x``
+    to ``out``, as ``stage_cta_loads`` leaves it."""
+    body = ast.parse(source).body
+    names = itertools.count()
+    tensors = {name: torch.empty(64, 64, dtype=torch.bfloat16) for name in ("x", "out")}
+    assert staged_loads.stage_cta_loads(
+        body,
+        tensors=tensors,
+        parameters=set(tensors),
+        base_aligned=lambda tensor: True,
+        addresses_are_traced=True,
+        proven_disjoint_tensor_pairs={frozenset(tensors)},
+        proven_tensor_stride_values={},
+        constexpr_values={},
+        thread_block_dims=threads,
+        block_grid_dims=(1, 1, 1),
+        index_type="cutlass.Int32",
+        dtype_str=lambda dtype: "cutlass.BFloat16",
+        smem_budget=4096,
+        new_var=lambda name: f"{name}_{next(names)}",
+        packet_policies={},
+    )
+    return ast.unparse(ast.Module(body=body, type_ignores=[]))
+
+
+@pytest.mark.parametrize(
+    ("nest", "col", "threads", "strip"),
+    [
+        ("pass", "i", 2, True),
+        # i is 1 at every load, and the counter k takes the address on.
+        ("for i in range(2):\n        pass", "k", 2, False),
+        # Six packets a row: no power of two for the image's XOR.
+        ("pass", "i", 3, False),
+    ],
+    ids=["own-trip", "bound-again", "six-packets"],
+)
+def test_a_strip_lane_is_the_one_its_loop_variable_picks(
+    nest: str, col: str, threads: int, strip: bool
+) -> None:
+    """32 threads along x copy 16 columns each for every thread along y, which are
+    the lanes of two 16-byte packets."""
+    source = f"""
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+y_t = cutlass.Int32(cute.arch.thread_idx()[1])
+k = 0
+for i in range(16):
+    {nest}
+    col = y_t * 16 + {col}
+    value = (x.iterator + x_t * 64 + col).load()
+    (out.iterator + col * 64 + x_t).store(value)
+    k = k + 1
+"""
+    code = _staged_body(source, (32, threads, 1))
+    assert ("_cta_strip_" in code) is strip
+    assert ("value = (_cta_image_" in code) is not strip
+
+
+def test_a_strip_has_no_packet_beyond_the_image() -> None:
+    # Eight of the 16 trips load, one packet of the image's eight columns: the other
+    # packet of the last thread would lie behind the allocation.
+    code = _staged_body(
+        """
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+for i in range(16):
+    if i < 8:
+        value = (x.iterator + x_t * 64 + i).load()
+        (out.iterator + i * 64 + x_t).store(value)
+""",
+        (32, 1, 1),
+    )
+    assert "cute.arch.alloc_smem(cutlass.BFloat16, 256," in code
+    assert "_cta_strip_" not in code
+
+
+@pytest.mark.parametrize("stride", ["cutlass.Int32(8)", "operator.neg(8)"])
+def test_only_a_cast_around_a_stride_leaves_its_value(stride: str) -> None:
+    # Eight threads read 32 rows of 8 values, from the first row up or, with a
+    # negated stride, from the last one down, which no proof here follows.
+    source = f"""
+i = cutlass.Int32(cute.arch.thread_idx()[0])
+t = cutlass.Int32(cute.arch.thread_idx()[1])
+value = (x.iterator + 256 + t * {stride} + i).load()
+(out.iterator + i * 64 + t).store(value)
+"""
+    code = _staged_body(source, (8, 32, 1))
+    # (the pass stages the store of the other)
+    assert ("value = (_cta_image_" in code) is stride.startswith("cutlass")
+
+
+@pytest.mark.parametrize(
+    ("blocks", "threads"),
+    [
+        # Half a packet of y a thread.
+        ([1, 8, 32], [1, 2, 32]),
+        # 64 y a thread, which would hold 32 registers behind the barrier.
+        ([1, 64, 32], [1, 1, 32]),
+        # Sixteen z a thread, staged a z at a time: the outer loop is not y's.
+        ([16, 32, 32], [1, 2, 32]),
+    ],
+    ids=["half-a-packet", "64-values", "z-loop"],
+)
+def test_other_tiles_read_the_image_value_by_value(
+    blocks: list[int], threads: list[int]
+) -> None:
+    config = {**_STRIPS, "block_sizes": blocks, "num_threads": threads}
+    code = _code(copy3d, _transposed(z=16, y=64, x=64), config)
+    assert "_cta_image" in code
+    assert "_cta_strip" not in code
+
+
+def test_a_tile_of_whole_rows_is_an_image_of_rows() -> None:
+    # The tile takes y whole, which is one run of memory: still 32 rows of 64, a
+    # strip of one for each thread.
+    config = {**_STRIPS, "block_sizes": [1, 64, 32], "num_threads": [1, 4, 32]}
+    code = _code(copy3d, _transposed(y=64, x=64), config)
+    assert "cute.arch.alloc_smem(cutlass.BFloat16, 2048, alignment=16)" in code
+    assert code.count("cute.arch.load(_cta_image +") == 2
+
+
+@pytest.mark.parametrize(
+    ("y", "x", "blocks", "threads", "vector", "staged"),
+    [
+        (64, 110, [1, 64, 64], [1, 8, 32], 2, True),
+        # Rows of 32 bytes, which a warp loads whole: 1 KB in one piece.
+        (16, 110, [1, 16, 64], [1, 8, 32], 2, False),
+        # A loop over 16 z.
+        (64, 110, [16, 64, 32], [1, 4, 32], 1, False),
+        # A warp reads along y already: 16 of its threads share a cache line.
+        (64, 110, [1, 64, 64], [1, 16, 2], 2, False),
+    ],
+    ids=["one-batch", "rows-of-a-sector", "loop-over-batches", "along-the-rows"],
+)
+@pytest.mark.parametrize("order", [[0, 1, 2], [0, 2, 1]])
+def test_a_cut_tile_of_whole_rows_is_staged_where_that_pays(
+    y: int,
+    x: int,
+    blocks: list[int],
+    threads: list[int],
+    vector: int,
+    staged: bool,
+    order: list[int],
+) -> None:
+    config = {
+        "block_sizes": blocks,
+        "num_threads": threads,
+        "cute_vector_widths": [1, 1, vector],
+        "loop_orders": [order],
+        "cute_staged_load": True,
+    }
+    code = _code(copy3d, _transposed(z=64, y=y, x=x), config)
+    assert ("_cta_image" in code) is staged
+
+
+def test_a_row_length_is_tried_once() -> None:
+    # A thread runs 512 loads, all with the stride 64: the one row length to try.
+    source = """
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+for k in range(8):
+    for i in range(64):
+        value = (x.iterator + x_t * 64 + i).load()
+        (out.iterator + i * 64 + x_t).store(value)
+"""
+    holds_rows = staged_loads._holds_rows
+    with patch.object(staged_loads, "_holds_rows", wraps=holds_rows) as tried:
+        assert "_cta_image" in _staged_body(source, (32, 1, 1))
+    assert tried.call_count == 1
+
+
+def test_a_run_whose_mask_never_cuts_it_keeps_its_image() -> None:
+    # The mask of the flat loop is ``True``.  A block of it reads 16 values of b.
+    x, out = _transposed(z=2, y=64, x=64)
+    config = {
+        "block_sizes": [2, 32, 32],
+        "loop_orders": [[2, 1, 0]],
+        "flatten_loops": [True],
+        "num_threads": [1, 8, 16],
+        "cute_proven_bounds": True,
+        "cute_staged_load": True,
+    }
+    code = _code(scaled_copy3d, (x, torch.empty(64), out), config)
+    assert "cute.arch.alloc_smem(cutlass.Float32, 16, alignment=16)" in code
+
+
+def test_a_tile_of_rows_of_two_values_keeps_its_wide_packets() -> None:
+    # 32 w by 2 c for each of 64 h: rows of 64 values, not 2,048 rows of two, which
+    # would be filled in packets of 4 bytes.
+    x = torch.empty(8, 3136, 32, 2, dtype=torch.bfloat16)
+    out = torch.empty(8, 2, 32, 3136, dtype=torch.bfloat16).permute(0, 3, 2, 1)
+    config = {
+        "block_sizes": [1, 64, 32, 2],
+        "num_threads": [1, 8, 16, 1],
+        "cute_vector_widths": [1, 8, 1, 1],
+        "loop_orders": [[0, 2, 3, 1]],
+        "cute_staged_load": True,
+    }
+    code = _code(copy4d, (x, out), config)
+    fills = re.findall(r"load\(x\.iterator .*VectorType\.get\(\[(\d+)\]", code)
+    # (4,096 values on 128 threads)
+    assert fills == ["8"] * 4
+
+
+def test_a_tile_of_overlapping_rows_is_one_run() -> None:
+    # 32 rows of 64 values, one every 32: 1,056 values, and no box of rows of 32.
+    x = torch.empty(4095 * 32 + 64, dtype=torch.bfloat16).unfold(0, 64, 32)
+    out = torch.empty(64, 4096, dtype=torch.bfloat16).t()
+    config = {"block_sizes": [32, 64], "num_threads": [32, 4], "cute_staged_load": True}
+    code = _code(copy2d, (x, out), config)
+    assert "cute.arch.alloc_smem(cutlass.BFloat16, 1056, alignment=16)" in code
+
+
+def test_a_tile_of_rows_of_no_whole_packets_is_one_run() -> None:
+    # Rows of 20 bf16, that is 40 bytes: 32 of them are filled as one run in packets of
+    # 16 bytes, and as rows it would be 8.
+    source = """
+x_t = cutlass.Int32(cute.arch.thread_idx()[0])
+for i in range(20):
+    value = (x.iterator + x_t * 20 + i).load()
+    (out.iterator + i * 64 + x_t).store(value)
+"""
+    code = _staged_body(source, (32, 1, 1))
+    assert "cute.arch.alloc_smem(cutlass.BFloat16, 640," in code
+    fills = re.findall(r"load\(x\.iterator .*VectorType\.get\(\[(\d+)\]", code)
+    assert set(fills) == {"8"}
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add2d(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_y, tile_x in hl.tile(out.size()):
+        out[tile_y, tile_x] = x[tile_y, tile_x] + y[tile_y, tile_x]
+
+
+@pytest.mark.parametrize(
+    ("lies", "threads", "images"),
+    [
+        # Rows of y are rows of the output: 8 or 16 threads read from one cache line.
+        ("yx", [16, 8], 1),
+        ("yx", [2, 16], 1),
+        # Both inputs lie across the output.  A warp reads 32, 16 or 8 lines of y.
+        ("xx", [4, 32], 2),
+        ("xx", [8, 16], 2),
+        ("xx", [16, 8], 1),
+        # The first input may be the one that lies like the output.
+        ("xy", [8, 16], 2),
+    ],
+)
+def test_a_second_input_is_staged_where_two_threads_share_a_line_at_most(
+    lies: str, threads: list[int], images: int
+) -> None:
+    def tensor(across: bool) -> torch.Tensor:
+        t = torch.empty(64, 64, dtype=torch.bfloat16)
+        return t.t() if across else t
+
+    # "yx": x lies across the output, y like it.
+    across = {"yx": (True, False), "xx": (True, True), "xy": (False, True)}[lies]
+    config = {"block_sizes": [64, 64], "num_threads": threads, "cute_staged_load": True}
+    code = _code(_add2d, (*map(tensor, across), tensor(False)), config)
+    assert len(re.findall(r"_cta_image\w* = cute\.arch\.alloc_smem", code)) == images
+    assert ("= (y.iterator +" in code) is (images == 1)
+    assert "= (x.iterator +" not in code
+
+
+def test_no_second_image_of_one_row() -> None:
+    # Rows of 16 bf16 are 32 bytes, so y's tile stays one row of 1,024 values.  A thread
+    # loads two x, 64 bytes apart: two threads of a warp share a line.
+    x = torch.empty(4096, 32, dtype=torch.bfloat16)[:, :16].t()
+    y = torch.empty(4096, 16, dtype=torch.bfloat16).t()
+    out = torch.empty(16, 4096, dtype=torch.bfloat16)
+    config = {
+        "block_sizes": [16, 64],
+        "num_threads": [4, 32],
+        "cute_vector_widths": [1, 2],
+        "cute_staged_load": True,
+    }
+    code = _code(_add2d, (x, y, out), config)
+    assert "_cta_image = cute.arch.alloc_smem(cutlass.BFloat16, 1024," in code
+    assert "= (y.iterator +" in code
+
+
+def test_two_cut_tiles_share_the_budget() -> None:
+    # Images of 64 y by 64 x of fp32 take 16 KB each, and of 128 x 32 KB: of these the
+    # budget of 48 KB holds one.
+    a, out = _transposed(y=64, x=200, dtype=torch.float32)
+    b = torch.empty(2, 200, 64).transpose(1, 2)
+    for block, images in ((64, 2), (128, 1)):
+        config = {
+            "block_sizes": [1, 64, block],
+            "num_threads": [1, 8, 16],
+            "cute_vector_widths": [1, 1, 4],
+            "cute_staged_load": True,
+        }
+        code = _code(_add3d, (a, b, out), config)
+        assert code.count("cute.arch.alloc_smem(") == images
+
+
+def test_a_cut_tile_read_in_packets_is_staged_beside_staged_stores() -> None:
+    # 196 x, no multiple of the block's 32.
+    config = {**_STRIPS, "block_sizes": [1, 64, 32], "num_threads": [1, 2, 32]}
+    code = _code(copy3d, _transposed(z=64, y=64, x=196), config)
+    assert "_cta_store = cute.arch.alloc_smem(" in code
+    assert "_cta_image = cute.arch.alloc_smem(" in code
+    assert "_cta_strip" in code
+
+
+def test_a_cut_tile_beside_staged_stores_loads_directly() -> None:
+    config = {
+        "block_sizes": [1, 32, 64],
+        "num_threads": [1, 8, 32],
+        "cute_vector_widths": [1, 1, 2],
+        "loop_orders": [[0, 2, 1]],
+        "cute_staged_load": True,
+    }
+    args = _transposed(z=64, y=32, x=110, dtype=torch.float32)
+    code = _code(copy3d, args, config)
+    assert "_cta_store = cute.arch.alloc_smem(" in code
+    assert "_cta_image = " not in code
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _copy_of_a_view(buf: torch.Tensor, pitch: hl.constexpr, y: hl.constexpr) -> Any:
+    a = buf.as_strided((3, y, 67), (pitch, 1, 64), 5)
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    for tile_z, tile_y, tile_x in hl.tile(a.shape):
+        out[tile_z, tile_y, tile_x] = a[tile_z, tile_y, tile_x]
+    return out
+
+
+@pytest.mark.parametrize(
+    ("pitch", "y", "tile"),
+    [
+        # A tile whose y are cut off, and whose next batch starts inside a row.
+        (67 * 64 + 8, 56, 32),
+        # One that takes the rows whole.
+        (67 * 64, 64, 64),
+    ],
+    ids=["gap", "whole-rows"],
+)
+def test_a_view_that_the_wrapper_places_loads_as_before(
+    pitch: int, y: int, tile: int
+) -> None:
+    """``buf`` starts 3 values into its storage and the view 5 into the same one,
+    which is 10 bytes, where the trace has 16: a load of 16 bytes would stop the GPU."""
+    config = {**_STRIPS, "block_sizes": [1, tile, 32]}
+    whole = torch.empty(3 * pitch, dtype=torch.bfloat16)
+    x = whole.as_strided((3, y, 67), (pitch, 1, 64))
+    out = torch.empty(3, y, 67, dtype=torch.bfloat16)
+    assert "_cta_image" in _code(copy3d, (x, out), config)
+    buf = torch.empty(3 * pitch + 8, dtype=torch.bfloat16)[3:]
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(_copy_of_a_view, (buf, pitch, y))
+        spec = bound.config_spec
+        assert not any(
+            "blocked" in seed.config.get("cute_lane_layouts", ())
+            and seed.config.get("cute_staged_load")
+            for seed in spec.compiler_seed_configs
+        )
+        code = bound.to_code(spec.normalized_config(helion.Config.from_dict(config)))
+    assert "_cta_image" not in code
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _add_a_view(a: torch.Tensor, buf: torch.Tensor) -> torch.Tensor:
+    b = buf.as_strided((2, 64, 33), (2112, 1, 64), 5)
+    out = torch.empty(2, 64, 33, dtype=a.dtype, device=a.device)
+    for z, y, x in hl.tile(out.shape):
+        out[z, y, x] = a[z, y, x] + b[z, y, x]
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _copy_a_moved_input(a: torch.Tensor) -> torch.Tensor:
+    a.as_strided_(a.shape, a.stride(), a.storage_offset() // 4)
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    for z, y, x in hl.tile(out.shape):
+        out[z, y, x] = a[z, y, x]
+    return out
+
+
+def _staged_seeds(bound: BoundKernel[Any]) -> list[helion.Config]:
+    seeds = bound.config_spec.compiler_seed_configs
+    return [seed for seed in seeds if seed.config.get("cute_staged_load")]
+
+
+def _rendered(bound: BoundKernel[Any], config: dict[str, object]) -> str:
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        return bound.to_code(
+            bound.config_spec.normalized_config(helion.Config.from_dict(config))
+        )
+
+
+def test_no_tile_of_an_input_that_a_launch_may_have_elsewhere() -> None:
+    # a starts at byte 16, and the wrapper moves it to byte 4.  The trace has it at
+    # byte 0 before and after.  Main loads this tile, whose x are cut off, directly.
+    a = torch.empty(2 * 33 * 32 + 4, dtype=torch.int32)[4:]
+    a = a.view(2, 33, 32).transpose(1, 2)
+    moved = _bound(_copy_a_moved_input, (a,))
+    assert not _staged_seeds(moved)
+    assert "_cta_image" not in _rendered(moved, _STRIPS)
+    copied = _bound(copy3d, (a, torch.empty(2, 32, 33, dtype=torch.int32)))
+    assert "_cta_image" in _rendered(copied, _STRIPS)
+    # An unversioned AOT bundle launches the code for inputs at any address.
+    copied.config_spec.unversioned_aot_owner = True
+    assert "_cta_image" not in _rendered(copied, _STRIPS)
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _copy_both_ways(
+    a: torch.Tensor, buf: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    same = buf.as_strided(a.shape, (3752, 1, 56), 5)
+    for z, y, x in hl.tile(a.shape):
+        value = a[z, y, x]
+        out[z, y, x] = value
+        same[z, y, x] = value
+    return out, same
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy_into_both(a: torch.Tensor, out: torch.Tensor, same: torch.Tensor) -> None:
+    for z, y, x in hl.tile(a.shape):
+        value = a[z, y, x]
+        out[z, y, x] = value
+        same[z, y, x] = value
+
+
+def test_no_image_of_an_input_beside_a_view_that_the_wrapper_places() -> None:
+    # The next batch of a starts inside a row, which main loads directly.  An image of
+    # a would order the threads by the stores alone, and same would then be flushed in
+    # packets: from byte 10 on, where the trace has byte 16.
+    a = torch.empty(3 * 4296, dtype=torch.bfloat16)
+    a = a.as_strided((3, 56, 67), (4296, 1, 64))
+    buf = torch.empty(3 * 3752 + 8, dtype=torch.bfloat16)
+    config = {"block_sizes": [1, 32, 8], "num_threads": [1, 8, 8]}
+    config = {**config, "cute_staged_load": True}
+    code = _code(_copy_both_ways, (a, buf[3:]), config)
+    assert "_cta_image" not in code
+    assert "_cta_store" not in code
+    # An argument is where the trace has it.
+    same = buf.as_strided(a.shape, (3752, 1, 56), 8)
+    out = torch.empty(a.shape, dtype=a.dtype)
+    code = _code(_copy_into_both, (a, out, same), config)
+    assert "_cta_image" in code
+    assert "_cta_store" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _maximum_past_a_tile(a: torch.Tensor, out: torch.Tensor) -> None:
+    for z, y, x in hl.tile(out.shape):
+        value = a[z, y, x].to(torch.float32)
+        out[z, y, x] = torch.maximum(value, value - z.begin)
+
+
+@pytest.mark.parametrize("kernel", [copy3d, _maximum_past_a_tile])
+def test_no_seed_of_a_tile_for_an_aot_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kernel: Kernel[Any]
+) -> None:
+    # Half a row of a, which main stages in a bundle too where a config asks for it.
+    a = torch.empty(2, 33, 64, dtype=torch.int32).transpose(1, 2)
+    dtype = torch.int32 if kernel is copy3d else torch.float32
+    args = (a, torch.empty(2, 64, 33, dtype=dtype))
+    bound = _bound(kernel, args)
+    assert _staged_seeds(bound)
+    fields = bound.config_spec.structural_fingerprint()
+    # A cache that takes the binding after its seeds were ranked has them ranked again.
+    monkeypatch.setenv("HELION_AOT_DATA_DIR", str(tmp_path / "aot"))
+    hardware = HardwareInfo("cuda", "NVIDIA B200", "13.0", "sm100")
+    with patch("helion.autotuner.aot_cache.get_hardware_info", return_value=hardware):
+        AOTAutotuneCache(LFBOTreeSearch(bound, args))
+    assert bound.config_spec.unversioned_aot_owner
+    assert bound.config_spec.structural_fingerprint() == fields
+    # The kernel's own cache is known when they are ranked.
+    monkeypatch.setattr(kernel.settings, "autotune_cache", "AOTAutotuneCache")
+    bundled = _bound(kernel, args)
+    late, early = bound.config_spec, bundled.config_spec
+    assert early.unversioned_aot_bundle
+    assert early.structural_fingerprint() == fields
+    assert not _staged_seeds(bundled)
+    groups = early.compiler_coverage_groups
+    witnesses = [witness for group in groups for witness in group.witnesses]
+    assert not any(w.carrier.config.get("cute_staged_load") for w in witnesses)
+    # Main's one seed of the second kernel, which the tiles replace.
+    assert bool(early.autotuner_lead_seeds) is (kernel is not copy3d)
+    assert late.compiler_seed_configs == early.compiler_seed_configs
+    assert late.autotuner_lead_seeds == early.autotuner_lead_seeds
+    assert late.compiler_coverage_groups == groups
+
+
+def test_no_tile_beside_a_view_that_the_wrapper_places() -> None:
+    # b starts 5 values into the storage, at byte 20, and the trace has it at byte 32.
+    # The pass would fill an image of it as well, in packets of 16 bytes.
+    a = torch.empty(2, 33, 64, dtype=torch.int32).transpose(1, 2)
+    buf = torch.empty(2 * 2112 + 8, dtype=torch.int32)
+    seeds = _bound(_add_a_view, (a, buf[3:])).config_spec.compiler_seed_configs
+    assert not any(seed.config.get("cute_staged_load") for seed in seeds)
+    b = torch.empty(2, 33, 64, dtype=torch.int32).transpose(1, 2)
+    out = torch.empty(2, 64, 33, dtype=torch.int32)
+    seeds = _bound(_add3d, (a, b, out)).config_spec.compiler_seed_configs
+    assert any(seed.config.get("cute_staged_load") for seed in seeds)
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _copy_into_a_view(a: torch.Tensor, buf: torch.Tensor) -> torch.Tensor:
+    out = buf.as_strided((2, 64, 64), (4096, 64, 1), 5)
+    for z, y, x in hl.tile(out.shape):
+        out[z, y, x] = a[z, y, x]
+    return out
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    ignore_warnings=[helion.exc.TensorOperationInWrapper],
+)
+def _copy_into_a_view_of_a_clone(a: torch.Tensor, buf: torch.Tensor) -> torch.Tensor:
+    out = buf.clone().as_strided((2, 64, 64), (4096, 64, 1), buf.storage_offset())
+    for z, y, x in hl.tile(out.shape):
+        out[z, y, x] = a[z, y, x]
+    return out
+
+
+@pytest.mark.parametrize("kernel", [_copy_into_a_view, _copy_into_a_view_of_a_clone])
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
+def test_no_tile_into_a_view_that_the_wrapper_places(kernel: Any, mode: Any) -> None:
+    # As above, for the output: the pass would flush an image of the stores to it.  A
+    # view that is made in inference mode does not say that it is one.
+    with mode():
+        a = torch.empty(2, 64, 64, dtype=torch.int32).transpose(1, 2)
+        buf = torch.empty(2 * 4096 + 8, dtype=torch.int32)
+        seeds = _bound(kernel, (a, buf[3:])).config_spec.compiler_seed_configs
+        assert not any(seed.config.get("cute_staged_load") for seed in seeds)
+        out = torch.empty(2, 64, 64, dtype=torch.int32)
+        seeds = _bound(copy3d, (a, out)).config_spec.compiler_seed_configs
+        assert any(seed.config.get("cute_staged_load") for seed in seeds)
+
+
+def test_a_cut_tile_is_staged_where_the_next_batch_starts_inside_a_row() -> None:
+    # z starts every 67 rows of 64 and 8 values: z's stride is no multiple of x's.
+    pitch = 67 * 64 + 8
+    x = torch.empty(3 * pitch, dtype=torch.bfloat16).as_strided(
+        (3, 56, 67), (pitch, 1, 64)
+    )
+    out = torch.empty(3, 56, 67, dtype=torch.bfloat16)
+    code = _code(copy3d, (x, out), _STRIPS)
+    assert code.count("cute.arch.load(_cta_image +") == 2
+    assert "_cute_load_v16b_if(x.iterator +" in code
 
 
 def test_a_transposing_copy_reads_its_footprint_through_a_swizzled_image() -> None:
@@ -270,16 +881,138 @@ def test_the_transposed_store_seeds_plant_a_staged_load() -> None:
                 bound.env, bound.host_function.device_ir
             )
         staged = [seed for seed in seeds if seed.config.get("cute_staged_load")]
-        assert [dict(seed.config) for seed in staged] == [
-            {
-                "block_sizes": [1, 64, 64],
-                "num_threads": [1, 16, 8],
-                "cute_vector_widths": [1, 1, 8],
-                "cute_staged_load": True,
-            }
-        ]
+        # (behind it the tiles of a cache line)
+        assert dict(staged[0].config) == {
+            "block_sizes": [1, 64, 64],
+            "num_threads": [1, 16, 8],
+            "cute_vector_widths": [1, 1, 8],
+            "cute_staged_load": True,
+        }
         code = bound.to_code(bound.config_spec.normalized_config(staged[0]))
     assert "_cta_image" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _flat_from(a: torch.Tensor, start: hl.constexpr, out: torch.Tensor) -> None:
+    n, h, w = a.shape
+    for z, y, x in hl.tile([n, h, w]):
+        rows = z.index.reshape([z, 1, 1]) * (h * w) + y.index.reshape([y, 1]) * w
+        out[rows + x.index + start] = a[z, y, x]
+
+
+@pytest.mark.parametrize(("start", "packet"), [(16, 16), (8, 8), (1, 1)])
+def test_a_flat_output_gets_the_packets_that_its_rows_start_on(
+    start: int, packet: int
+) -> None:
+    a = torch.empty(128, 784, 64, dtype=torch.bfloat16).transpose(1, 2)
+    out = torch.empty(a.numel() + start, dtype=torch.bfloat16)
+    spec = _bound(_flat_from, (a, start, out)).config_spec
+    seeds = [
+        seed.config
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_staged_load")
+        and "loop_orders" not in seed.config
+        and "blocked" in seed.config.get("cute_lane_layouts", ())
+    ]
+    assert [seed["cute_vector_widths"][-1] for seed in seeds] == [packet] * 3
+
+
+@pytest.mark.parametrize(
+    ("dtype", "y", "x", "tiles", "rendered"),
+    [
+        # Rows of whole packets: 32-byte stores.  The y of a thread are as far apart as
+        # there are threads along y.
+        (
+            torch.bfloat16,
+            256,
+            192,
+            [([64, 32], [32, 2]), ([64, 32], [64, 2]), ([16, 64], [16, 4])],
+            0,
+        ),
+        (
+            torch.float32,
+            256,
+            192,
+            [([32, 32], [16, 4]), ([32, 32], [32, 4]), ([8, 64], [8, 8])],
+            2,
+        ),
+        # An odd row takes none: single values, a warp along x.
+        (
+            torch.bfloat16,
+            256,
+            517,
+            [([64, 32], [2, 32]), ([64, 32], [4, 32]), ([16, 64], [1, 64])],
+            1,
+        ),
+        (
+            torch.int32,
+            256,
+            517,
+            [([32, 32], [2, 32]), ([32, 32], [4, 32]), ([8, 64], [1, 64])],
+            2,
+        ),
+        # Fewer than a warp of threads in every tile.
+        (torch.bfloat16, 2, 8, [], None),
+        # Never more y than lie between two x of the source, 13 here.  Its image is
+        # filled value by value and has no packets to read.
+        (
+            torch.bfloat16,
+            13,
+            517,
+            [([8, 32], [2, 32]), ([8, 32], [4, 32]), ([8, 64], [1, 64])],
+            0,
+        ),
+    ],
+    ids=["bf16", "fp32", "odd-bf16", "odd-int32", "few", "short"],
+)
+def test_the_tiles_of_a_layout_change_follow_from_the_item_size(
+    dtype: torch.dtype,
+    y: int,
+    x: int,
+    tiles: list[tuple[list[int], list[int]]],
+    rendered: int | None,
+) -> None:
+    bound = _bound(copy3d, _transposed(2048, y, x, dtype))
+    spec = bound.config_spec
+    seeds = [
+        seed.config
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_staged_load")
+        and "blocked" in seed.config.get("cute_lane_layouts", ())
+    ]
+    assert [(seed["block_sizes"], seed["num_threads"]) for seed in seeds] == [
+        ([1, *blocks], [1, *threads]) for blocks, threads in tiles
+    ]
+    if rendered is None:
+        return
+    seed = seeds[rendered]
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        code = bound.to_code(
+            spec.normalized_config(helion.Config.from_dict(dict(seed)))
+        )
+    assert "_cta_image" in code
+    # The threads that store single values read their strip in packets.
+    single = seed["cute_vector_widths"][-1] == 1
+    assert (seed["cute_lane_layouts"][1] == "blocked") is single
+    assert ("_cta_strip" in code) is (single and y % 8 == 0)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _add3d(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    for z, y, x in hl.tile(out.size()):
+        out[z, y, x] = a[z, y, x] + b[z, y, x]
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_no_tile_runs_the_y_of_a_store_that_another_load_reads(overlap: bool) -> None:
+    # A thread has 16 y in a row.  With ``b = buf[:, :-1]`` and ``out = buf[:, 1:]``
+    # each would add up what the one before has stored.
+    a = torch.empty(2, 31, 33, dtype=torch.int32)[:, :, :32].transpose(1, 2)
+    buf = torch.empty(2, 33, 31, dtype=torch.int32)
+    b = buf[:, :-1] if overlap else torch.empty(2, 32, 31, dtype=torch.int32)
+    seeds = _bound(_add3d, (a, b, buf[:, 1:])).config_spec.compiler_seed_configs
+    staged = [seed for seed in seeds if seed.config.get("cute_staged_load")]
+    assert bool(staged) is not overlap
 
 
 @pytest.mark.parametrize(
@@ -570,7 +1303,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
     staged3 = [
         dict(s.config)
         for s in bound3.config_spec.compiler_seed_configs
-        if s.config.get("cute_staged_load")
+        if s.config.get("cute_staged_load") and "cute_lane_layouts" not in s.config
     ]
     assert len(staged3) == 1
     assert staged3[0]["block_sizes"][1] == 32
@@ -588,7 +1321,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
         staged4 = [
             dict(s.config)
             for s in bound4.config_spec.compiler_seed_configs
-            if s.config.get("cute_staged_load")
+            if s.config.get("cute_staged_load") and "cute_lane_layouts" not in s.config
         ]
         assert len(staged4) == 1
         assert staged4[0]["block_sizes"][1:] == [32, 32, 2]
@@ -613,7 +1346,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
         staged5 = [
             dict(s.config)
             for s in bound5.config_spec.compiler_seed_configs
-            if s.config.get("cute_staged_load")
+            if s.config.get("cute_staged_load") and "cute_lane_layouts" not in s.config
         ]
         assert len(staged5) == 1
         assert staged5[0]["block_sizes"] == [1, 32, 64]
@@ -635,7 +1368,7 @@ def test_staged_load_seed_caps_extent_and_handles_4d_channel_shuffle() -> None:
         staged6 = [
             dict(s.config)
             for s in bound6.config_spec.compiler_seed_configs
-            if s.config.get("cute_staged_load")
+            if s.config.get("cute_staged_load") and "cute_lane_layouts" not in s.config
         ]
         assert floor0 > 1 and len(staged6) == 1
         assert staged6[0]["block_sizes"][0] == floor0
@@ -815,7 +1548,7 @@ def test_flat_row_shifted_disjoint_stores_vectorize_and_stage_transposed_load() 
         staged = [
             s
             for s in bound.config_spec.compiler_seed_configs
-            if s.config.get("cute_staged_load")
+            if s.config.get("cute_staged_load") and "cute_lane_layouts" not in s.config
         ]
         assert len(staged) == 1
         code = bound.to_code(bound.config_spec.normalized_config(staged[0]))

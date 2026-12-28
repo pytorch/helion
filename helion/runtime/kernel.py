@@ -6805,8 +6805,25 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 if seed_config not in seeds.compiler_seed_configs:
                     seeds.compiler_seed_configs.append(seed_config)
 
+    def _rank_compiler_seeds_again(self, args: Sequence[object]) -> None:
+        """Rank the seeds of this binding once more, on ``args``, and declare the
+        coverage, whose witnesses are copies of seeds, again: what some of the
+        seeds rest on no longer holds (``ConfigSpec.seeds_rest_on_addresses``)."""
+        self.env.config_spec.seeds_rest_on_addresses = False
+        args = self.kernel.normalize_args(*args) if args else ()
+        values = dict(zip(self.kernel.signature.parameters, args, strict=False))
+        assert self.host_function is not None
+        with self.env.use_runtime_arg_values(values):
+            self._rank_deferred_compiler_seeds(
+                self.host_function.device_ir, values, again=True
+            )
+
     def _rank_deferred_compiler_seeds(
-        self, device_ir: DeviceIR, other_args: dict[str, object]
+        self,
+        device_ir: DeviceIR,
+        other_args: dict[str, object],
+        *,
+        again: bool = False,
     ) -> None:
         """The seeds a binding deferred (``ConfigSpec.defer_compiler_seeds``),
         ranked on the arguments it was bound with: ``other_args``, those
@@ -6814,7 +6831,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         own while they live (as code generation reads them,
         ``_runtime_arg_values_for_codegen``).  It runs in this binding's
         environment, wherever the first read is, and keys the input-size
-        guards it records, if any, as code generation does."""
+        guards it records, if any, as code generation does.  ``again``: the seeds
+        were ranked before, and the coverage declared."""
         with contextlib.ExitStack() as stack:
             active = (
                 CompileEnvironment.current()
@@ -6834,7 +6852,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 len(shape_env.replacements),
                 len(self.env.keyed_size_equalities),
             )
+            if again:
+                self.env.config_spec.forget_compiler_coverage_groups()
             self._rank_compiler_seeds(device_ir)
+            if again:
+                register_compiler_coverage_groups(self.env, device_ir)
             if guards != (
                 len(shape_env.guards),
                 len(shape_env.replacements),

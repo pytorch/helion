@@ -34,6 +34,83 @@ def _scaled(x: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         out[tile_z, tile_y, tile_x] = x[tile_z, tile_y, tile_x] * 2.0 + b[tile_x]
 
 
+def _padded_batched_copy(x: torch.Tensor, out: torch.Tensor) -> None:
+    for z, y, k in hl.tile(out.size()):
+        t = hl.load(x, [z, y, k], extra_mask=k.index[None, None, :] < x.size(2))
+        out[z, y, k] = t.float() * 2.0 - 3.0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_strips_of_a_padded_batch_keep_their_masks(dtype: torch.dtype) -> None:
+    # What the kernel must not read is NaN: the source's gap between two batches,
+    # which start inside a row, and its rows beyond the 67th x.  What it must not
+    # write stays NaN.
+    pitch = 96 * 64 + 8
+    source = torch.full((3, pitch), torch.nan, device=DEVICE, dtype=dtype)
+    x = source.as_strided((3, 56, 67), (pitch, 1, 64))
+    x.normal_()
+    storage = torch.full((3, 56, 112), torch.nan, device=DEVICE, dtype=dtype)
+    out = storage[:, :, 16:96]
+    kernel = helion.kernel(
+        _padded_batched_copy,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config(
+            block_sizes=[1, 32, 32],
+            num_threads=[1, 2, 32],
+            cute_lane_layouts=["blocked"] * 3,
+            cute_staged_load=True,
+        ),
+    )
+    bound = kernel.bind((x, out))
+    code = bound.to_code(bound.config_spec.normalized_config(kernel.configs[0]))
+    assert "_cta_strip" in code
+    kernel(x, out)
+    expected = (torch.nn.functional.pad(x.float(), (0, 13)) * 2 - 3).to(dtype)
+    assert torch.equal(out, expected)
+    assert storage[:, :, :16].isnan().all()
+    assert storage[:, :, 96:].isnan().all()
+
+
+@pytest.mark.parametrize(
+    ("dtype", "shape", "crop", "tile"),
+    [
+        (torch.bfloat16, (40, 100, 72), 0, 0),
+        # y ends inside a packet of the image.
+        (torch.bfloat16, (40, 250, 24), 6, 1),
+        # Rows that take no packets, of 2 and of 4 bytes a value.
+        (torch.bfloat16, (40, 96, 133), 0, 2),
+        (torch.int32, (40, 96, 133), 0, 0),
+        # ... from a source whose rows are no whole packets either.
+        (torch.bfloat16, (40, 91, 45), 6, 1),
+        (torch.float32, (40, 13, 133), 0, 2),
+    ],
+)
+def test_a_tile_through_shared_memory_copies_every_element(
+    dtype: torch.dtype, shape: tuple[int, int, int], crop: int, tile: int
+) -> None:
+    z, y, x = shape
+    source = torch.randint(-99, 99, (z, x, y + crop), device=DEVICE).to(dtype)
+    src = source[:, :, :y].transpose(1, 2)
+    storage = torch.full((z + 2, y, x), 111, device=DEVICE, dtype=dtype)
+    out = storage[1:-1]
+    untuned = helion.kernel(
+        _copy, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    spec = untuned.bind((src, out)).config_spec
+    staged = [
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.get("cute_staged_load") and "loop_orders" not in seed
+    ]
+    # (the last three: ``_staged_tile_seeds``)
+    seed = staged[-3:][tile]
+    helion.kernel(_copy, backend="cute", static_shapes=True, config=seed)(src, out)
+    assert torch.equal(out, src)
+    assert (storage[0] == 111).all()
+    assert (storage[-1] == 111).all()
+
+
 def _config(dtype: torch.dtype) -> dict[str, object]:
     # 16-byte stores along x: 8 bf16 or 4 fp32 per thread.
     vec = 16 // dtype.itemsize

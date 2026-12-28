@@ -1443,7 +1443,9 @@ def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
     code would only be compiled again."""
     bound = SimpleNamespace(
         config_spec=SimpleNamespace(
-            unversioned_aot_code=False, unversioned_aot_owner=False
+            unversioned_aot_code=False,
+            unversioned_aot_owner=False,
+            seeds_rest_on_addresses=False,
         ),
         settings=SimpleNamespace(static_shapes=False),
         env=SimpleNamespace(
