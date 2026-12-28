@@ -345,6 +345,9 @@ class KernelDefinition:
     args: ast.arguments
     body: list[ast.stmt]
     params: inspect.BoundArguments
+    function_locals: dict[tuple[str, int], frozenset[str]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 @dataclasses.dataclass

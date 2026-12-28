@@ -1338,44 +1338,49 @@ inputs with two seeds, six element layouts and three loop layouts.
   Measured in Triton's CPU interpreter, 42 of 454 nested kernels and 126
   of 384 kernels with maybe-empty loops or `else` blocks compute another
   value than Python.
+
+  A conditional assignment can also leave a name unbound. With
+  `x = torch.tensor([1.] * 4 + [-2.] * 4)`, the first tile below returns
+  four 3s where Python raises `UnboundLocalError` (Triton interpreter,
+  `161507efc`).
+
+  ```python
+  if x.sum() > 0:
+      scale = 3
+  out = torch.empty_like(x)
+  for t in hl.tile(x.size(0), block_size=4):
+      a = x[t]
+      if a.sum() > 0:
+          a = a * scale
+      out[t] = a
+  ```
+
 - Since: on `main` when this entry was added.
 - Why deferred: closing the scope alone was measured to break 18 of the
   384 kernels that are right today. The fix also needs a join with the
   earlier bindings, which changes what kernels with nested host control
-  flow compile to.
+  flow compile to. The host cannot tell which tiles will use an
+  unbound name. Checking unconditionally rejects skipped branches,
+  while reporting only executed reads needs a device error signal
+  and a way to observe it across asynchronous backends.
 - Pinned by: none.
 
-## name-bound-only-by-skipped-code-reads-a-global
+## mutable-global-predicate-keeps-the-binding-call-value
 
-- Area: name lookup in type propagation (`LocalScope.get`,
-  `GlobalScope.get`), every backend, for names bound only in skipped
-  code or lost by `host-control-flow-binds-as-if-it-ran`.
-- What is wrong: a name the kernel binds anywhere is a local, and Python
-  raises `UnboundLocalError` for a read no binding reaches. The kernel
-  reads the module global or builtin of that name instead.
-
-  ```python
-  GLOBAL_FACTOR = 3
-
-  def kernel(x):
-      out = torch.empty_like(x)
-      if False:
-          GLOBAL_FACTOR = 5
-      for tile in hl.tile(x.size(0)):
-          out[tile] = x[tile] * GLOBAL_FACTOR
-      return out
-  ```
-
-  computes `x * 3` where Python and reference mode raise. So does
-  `for GLOBAL_FACTOR in (): pass`. After `if False: len = 5`,
-  `x[tile] * len((1, 2))` computes `x * 2`. Without such a global or
-  builtin the read is refused with `UndefinedVariable`. Measured in
-  Triton's CPU interpreter.
-- Since: on `main` when this entry was added.
-- Why deferred: `TypePropagation.visit_Name` would need the kernel's
-  locals from `symtable` to refuse such reads. That rejects kernels
-  that compile today, so it needs a census of the suite and examples
-  first.
+- Area: host expressions used in launch bounds and device constants,
+  shared type propagation and binding cache.
+- What is wrong: bind with module global `host_mode = "scale"`, set it
+  to `"copy"`, then call the same binding on eight ones. With
+  `static_shapes=True`, `hl.tile(8 if host_mode == "copy" else 4,
+  block_size=4)` still launches one program, leaving the last four
+  outputs of a copy untouched. In a full eight-element loop,
+  `x[t] + pair[0]` with `pair = (4.0 if host_mode == "copy" else 2.0,)`
+  returns 3 instead of 5. Both reproduced in the Triton CPU interpreter.
+- Since: reproduced on `main` at `161507efc`.
+- Why deferred: the binding key does not guard module globals.
+  Making dependent scalars runtime arguments broke compile-time uses
+  and paged attention. A fix needs consistent specialization of host
+  expressions, grid bounds and device values across cached calls.
 - Pinned by: none.
 
 ## in-place-update-of-a-tensor-with-two-names
