@@ -9,8 +9,9 @@ a single JSON the dashboard's Pretuned tab renders with no client-side
 computation. Supports incremental updates via --existing-url.
 
 Scheduled runs (GitHub event == "schedule") are treated as the nightly trend;
-manual workflow_dispatch runs stay in per-kernel history for context but never
-drive the headline numbers.
+manual runs of the matrix stay in per-kernel history for context but never
+drive the headline numbers. An optional, independently authenticated M5 feed
+carries nightly measurements from a Mac outside the GitHub runner fleet.
 """
 
 import argparse
@@ -196,6 +197,8 @@ def download_artifacts(repo, run_id, dest, platform_starts=None):
         if not name.startswith("pretuned-results-"):
             continue
         ps = name.removeprefix("pretuned-results-")
+        if ps == "m5":  # Only the separate, authenticated feed can supply this alias.
+            continue
         start = (platform_starts or {}).get(ps)
         if ps in outcomes or (start and art["created_at"] < start):
             continue
@@ -247,11 +250,14 @@ def _checked_metrics(record):
     return clean
 
 
-def parse_run(run_dir, active_platforms=None, reported_platforms=None):
+def parse_run(run_dir, active_platforms=None, reported_platforms=None, *, m5_only=False):
     """Parse pretuned-bench.json files in a run directory into kernel entries."""
     kernels = []
     for bench_dir in sorted(glob.glob(os.path.join(run_dir, "pretuned-results-*"))):
         platform_short = os.path.basename(bench_dir).replace("pretuned-results-", "")
+        # Reserve the external alias: ordinary dispatches cannot supply M5 data.
+        if (platform_short == "m5") != m5_only:
+            continue
         if active_platforms and platform_short not in active_platforms:
             continue
         bench_file = os.path.join(bench_dir, "pretuned-bench.json")
@@ -391,7 +397,10 @@ def build_dashboard_data(cache_dir, runs_meta, existing_data=None, active_platfo
         reported[meta["run_id"]] = set()
         run_dir = run_cache_dir(cache_dir, meta)
         kernels = (
-            parse_run(run_dir, active_platforms, reported[meta["run_id"]])
+            parse_run(
+                run_dir, active_platforms, reported[meta["run_id"]],
+                m5_only=meta.get("source") == "m5-nightly-v1",
+            )
             if not meta.get("_reuse_published") and os.path.isdir(run_dir) and os.listdir(run_dir)
             else []
         )
@@ -603,7 +612,8 @@ def main():
     runs = fetch_runs(args.repo, args.workflow_name, RETENTION_DAYS, published)
     print(f"Found {len(runs)} runs in last {RETENTION_DAYS} days")
 
-    if not runs and existing.get("runs"):
+    # Do not let the external feed mask a failure of ordinary run discovery.
+    if not runs and any(r.get("source") != "m5-nightly-v1" for r in existing.get("runs", [])):
         print(
             f"ERROR: fetch_runs returned 0 but existing data has "
             f"{len(existing['runs'])} runs. Likely a transient API failure; "
@@ -614,7 +624,8 @@ def main():
         except ValueError:
             # Validate legacy samples before deriving their status and aggregates.
             cached = [{**r, "_reuse_published": True} for r in existing["runs"]]
-            recovered = build_dashboard_data(".", cached, existing, active_platforms)
+            allowed = active_platforms | {"m5"} if active_platforms else None
+            recovered = build_dashboard_data(".", cached, existing, allowed)
             encoded = json.dumps(recovered, indent=2, allow_nan=False)
         with open(args.output, "w") as f:
             f.write(encoded)
@@ -669,7 +680,17 @@ def main():
             # missing reports so even an older run is retried next time.
             ready.append({**r, "pending_reports": sorted(pending)})
 
-    data = build_dashboard_data(cache_dir, ready, existing, active_platforms)
+    # Separate discovery, same history/delta/retention machinery. Do not add
+    # an M5 job to the ordinary matrix or touch its pending/failed reports.
+    publisher = os.getenv("M5_PUBLISHER_ID", "")
+    allowed = active_platforms
+    if publisher or any(r.get("source") == "m5-nightly-v1" for r in existing.get("runs", [])):
+        import m5_source
+
+        reports = m5_source.discover(args.repo, publisher, existing, gh_api)
+        m5_source.extend(ready, existing, cache_dir, reports)
+        allowed = active_platforms | {"m5"} if active_platforms else None
+    data = build_dashboard_data(cache_dir, ready, existing, allowed)
     with open(args.output, "w") as f:
         json.dump(data, f, indent=2, allow_nan=False)
 

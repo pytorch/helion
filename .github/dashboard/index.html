@@ -164,8 +164,8 @@ a:hover{text-decoration:underline}
 <script>
 const REPO = 'pytorch/helion';
 let DATA = typeof EMBEDDED_DATA !== 'undefined' ? EMBEDDED_DATA : null;
-const PLAT_COLORS = { h100: '#3fb950', b200: '#58a6ff', b200_cute: '#39c5cf', mi325x: '#f0883e', mi350x: '#bc8cff', tpu: '#d29922' };
-const PLAT_NAMES = { h100: 'H100', b200: 'B200', b200_cute: 'B200 CuTe', mi325x: 'MI325X', mi350x: 'MI350X', tpu: 'TPU v7' };
+const PLAT_COLORS = { m5: '#f778ba', h100: '#3fb950', b200: '#58a6ff', b200_cute: '#39c5cf', mi325x: '#f0883e', mi350x: '#bc8cff', tpu: '#d29922' };
+const PLAT_NAMES = { m5: 'Apple M5 Max', h100: 'H100', b200: 'B200', b200_cute: 'B200 CuTe', mi325x: 'MI325X', mi350x: 'MI350X', tpu: 'TPU v7' };
 const plotlyDark = {
   paper_bgcolor: '#0d1117', plot_bgcolor: '#0d1117',
   font: { color: '#e6edf3', size: 11 },
@@ -1140,6 +1140,7 @@ function pretunedReportMissing(run, platform, history) {
   return Number.isInteger(reported) && Number.isInteger(job) && reported < job;
 }
 function pretunedRunForPlatform(run, platform, history) {
+  if (run.expected_platforms && !run.expected_platforms.includes(platform)) return false;
   return history.has(run.run_id) || (run.reported_platforms || []).includes(platform) || pretunedReportMissing(run, platform, history);
 }
 function pretunedRunUrl(run, platform, linkJob = false) {
@@ -1190,6 +1191,7 @@ function renderPretuned() {
     const history = pretunedValuesByRun(summary.filter(e => e.platform_short === ps));
     const latest = nightlyRuns.find(r => pretunedRunForPlatform(r, ps, history));
     if (pretunedPlatform !== 'all') lr = latest || {};
+    if (ps === 'm5') continue; // The Mac has its own status, not a matrix job.
     if (latest && pretunedReportMissing(latest, ps, history)) missingReports.push([ps, latest]);
     else if (latest && !history.has(latest.run_id)) skippedPlatforms.add(ps);
   }
@@ -1200,12 +1202,15 @@ function renderPretuned() {
   const overallGM = geomean(gmVals, null);
   const wins = successfulEntries.filter(e => e.geomean > 1.0).length;
   const sub = `${successfulEntries.length} successful kernel/platform combos`;
-  const failedEntries = entries.filter(e => e.failed && !missingReports.some(([ps]) => ps === e.platform_short));
+  const ciEntries = entries.filter(e => e.platform_short !== 'm5');
+  const failedEntries = ciEntries.filter(e => e.failed && !missingReports.some(([ps]) => ps === e.platform_short));
   const ciPass = failedEntries.length === 0 && missingReports.length === 0;
-  const allSkipped = skippedPlatforms.size > 0 && !entries.length && ciPass;
+  const allSkipped = skippedPlatforms.size > 0 && !ciEntries.length && ciPass;
   let html = '';
   html += '<h2 style="margin-bottom:4px">Pretuned Kernels vs Best Baseline</h2>';
-  html += '<p style="font-size:13px;color:var(--text-dim);margin-bottom:16px">Nightly run of every kernel under <code>pretuned_kernels/</code> with its checked-in heuristic and reference baselines. Speedup is geomean over each kernel\'s shape sweep; higher = faster than the fastest available baseline.</p>';
+  const mac = nightlyRuns.find(r => r.source === 'm5-nightly-v1');
+  const intro = mac ? 'Nightly <code>pretuned_kernels/</code> results and independent Apple M5 Max measurements against PyTorch.' : 'Nightly run of every kernel under <code>pretuned_kernels/</code> with its checked-in heuristic and reference baselines.';
+  html += `<p style="font-size:13px;color:var(--text-dim);margin-bottom:16px">${intro} Speedup is geomean over each kernel's shape sweep; higher = faster than the fastest available baseline.</p>`;
   html += '<div class="filter-bar"><select id="pt-plat-filter"><option value="all">All Platforms</option>';
   shorts.forEach(p => { html += `<option value="${p}"${p === pretunedPlatform ? ' selected' : ''}>${platName(p)}</option>`; });
   html += '</select></div>';
@@ -1214,7 +1219,12 @@ function renderPretuned() {
     lr.sha ? `<a href="${commitUrl(lr.full_sha)}" target="_blank">${escHtml(lr.sha)}</a>` : '--',
     lr.date ? formatDate(lr.date) : 'No nightly run',
     { extraHtml: lr.run_id ? `<div class="sub">Run <a href="${pretunedRunUrl(lr, pretunedPlatform)}" target="_blank">#${lr.run_id}</a></div>` : '' });
-  html += statusCard('CI Status',
+  if (mac && (pretunedPlatform === 'm5' || pretunedPlatform === 'all')) {
+    html += statusCard('Mac report', escHtml(mac.measurement_status.toUpperCase()),
+      `${formatDate(mac.date)} · Kernel digest: ${escHtml(mac.source_sha.slice(0, 8))}`,
+      {valueColor: mac.measurement_status === 'regression' ? 'var(--red)' : mac.measurement_status === 'pass' ? 'var(--green)' : 'var(--text-dim)'});
+  }
+  if (pretunedPlatform !== 'm5' && shorts.some(ps => ps !== 'm5')) html += statusCard('CI Status',
     missingReports.length ? 'NO REPORT' : (allSkipped ? 'N/A' : ciPass ? 'PASS' : failedEntries.length + ' FAIL'),
     allSkipped ? 'No applicable measurements' : failedEntries.length ? 'Click for details' : (ciPass ? 'All kernels ran successfully' : 'Missing benchmark results'),
     { id: 'pt-ci-status-card', clickable: failedEntries.length > 0, valueColor: allSkipped ? 'var(--text-dim)' : ciPass ? 'var(--green)' : 'var(--red)',
@@ -1246,7 +1256,7 @@ function renderPretuned() {
       : escHtml(e.kernel);
     html += `<tr>
       <td>${kernelCell}</td>
-      <td>${cudagraphBadge(e.cudagraph)}</td>
+      <td>${e.platform_short === 'm5' ? 'Metal' : cudagraphBadge(e.cudagraph)}</td>
       <td>${platBadge(e.platform_short)}</td>
       <td>${commitLink}</td>
       ${e.failed
