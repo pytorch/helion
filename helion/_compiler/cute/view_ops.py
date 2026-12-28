@@ -35,6 +35,7 @@ from .dtypes import CUTLASS_DTYPE_NAME
 from .dtypes import CUTLASS_UNSIGNED_DTYPE_NAMES
 from .handler_ops import promoted_stack_operands
 from .target_facts import static_smem_budget
+from .tile_packing import refuse_packed_staging
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1337,6 +1338,7 @@ def _(state: CodegenState) -> list[ast.AST]:
         [lo_flat, hi_flat],
     )
     dtype_str = _tile_smem_storage(input_val.dtype)
+    refuse_packed_staging(df, "a split that exchanges elements between threads")
     smem_ptr = df.new_var("split_smem_ptr")
     smem = df.new_var("split_smem")
 

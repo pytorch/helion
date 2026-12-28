@@ -2461,8 +2461,12 @@ class CuteBackend(Backend):
             ALTERNATE_PROLOGUE_IMPORT,
             STATIC_AOT_GUARD_IMPORT,
         ]
-        if allocate := imports.get("_cute_select_small_alloc_class"):
-            helpers.append(allocate)
+        # The grouped worklist's allocation class, and the atom by which the
+        # last CTA of a flat grid's split-K exchange writes the reduced
+        # total back into TMEM.
+        for name in ("_cute_select_small_alloc_class", "_cute_tmem_store_atom"):
+            if helper := imports.get(name):
+                helpers.append(helper)
         return launcher, tuple(helpers)
 
     @property

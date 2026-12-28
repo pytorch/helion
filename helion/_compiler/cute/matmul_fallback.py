@@ -33,6 +33,7 @@ from .matmul_utils import CuteAtomicLaneRoute
 from .matmul_utils import cute_accumulate_product
 from .matmul_utils import cute_atomic_consumer_lane_route
 from .matmul_utils import cute_cast_from
+from .matmul_utils import cute_has_synthetic_lane_k
 from .matmul_utils import cute_narrowed_product_dtype
 from .matmul_utils import cute_per_lane_atomic_consumer
 from .matmul_utils import cute_scalar_reduction_dtype
@@ -746,7 +747,11 @@ def _emit_cute_matmul_n_collapse(
         # does not emit - reject it rather than silently summing one lane.
         if loop_state is not None:
             lane_vars = getattr(loop_state.strategy, "_lane_var_by_block", None)
-            if isinstance(lane_vars, dict) and k_block_id in lane_vars:
+            # (a tile loop's lanes; the lanes of a full slice are the
+            # strategy's synthetic ones)
+            if (
+                isinstance(lane_vars, dict) and k_block_id in lane_vars
+            ) or cute_has_synthetic_lane_k(cg, k_block_id):
                 raise exc.BackendUnsupported(
                     "cute",
                     "CuTe static-MN-collapse baddbmm requires the contraction "
@@ -1181,6 +1186,16 @@ def _emit_cute_matmul(
                 "matmul contraction over a flattened tile split across a lane "
                 "loop (fewer threads than tile elements)",
             )
+    if cute_has_synthetic_lane_k(cg, k_block_id):
+        # The statements below run once per lane of that loop and reduce K
+        # across the tile's threads alone: each trip would store one lane's
+        # products where the sum over K belongs.  A caller that can read
+        # the whole K again per thread has done so before it comes here
+        # (``emit_cute_synthetic_lane_fold_mm``, which needs a static K).
+        raise exc.BackendUnsupported(
+            "cute",
+            "CuTe scalar matmul cannot reduce a K axis split across synthetic lanes",
+        )
     reduction_base_acc = acc
     product_lane: str | None = None
     # An atomic adds the partial sum of each lane, not the whole sum.

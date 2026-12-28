@@ -829,6 +829,7 @@ class _FakeDeviceFunction:
         self.block_size_var_cache: dict[tuple[int, ...], str] = {}
         self.cute_state = CuteDeviceFunctionState()
         self.lane_contexts: dict[int, LaneLoopContext] = {}
+        self.pid = None
 
     def new_var(self, prefix: str, **kwargs: object) -> str:
         self._counts[prefix] = self._counts.get(prefix, 0) + 1

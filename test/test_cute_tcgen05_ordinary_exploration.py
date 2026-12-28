@@ -17,6 +17,8 @@ from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._testing import cpu_render_target
 from helion._testing.cute_mma_dag import _ordinary_gemm
+from helion.autotuner.aot_compile import _standalone_call_key
+from helion.autotuner.aot_compile import generate_standalone_file
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
@@ -30,6 +32,7 @@ CPU_DEVICE = "cpu"
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from pathlib import Path
 
     from helion.runtime.kernel import BoundKernel
 
@@ -394,3 +397,42 @@ def test_plain_gemm_prefetches_every_tma_descriptor_once(
     assert ab_prefetch < source.index("cute.copy(tma_atom_a")
     d_prefetch = source.index(f"{_PREFETCH}tcgen05_tma_store_atom")
     assert d_prefetch < source.index("cute.copy(tcgen05_tma_store_atom")
+
+
+def test_a_split_k_default_is_exported_with_its_exchanges_store_atom(
+    tmp_path: Path,
+) -> None:
+    """The default config of bf16 ``[8, 4096] @ [4096, 4096]`` splits K
+    across four CTAs of a flat grid, and the last CTA of their exchange
+    writes the reduced total back into TMEM through
+    ``_cute_tmem_store_atom``.  An exact static export keeps that import
+    beside the launcher's, as it keeps the prologue runtime's
+    (``CuteBackend.aot_runtime_imports``): it was refused as an unsupported
+    Helion import, so this GEMM's default could not be exported.  A dynamic
+    dispatcher keeps its helper restrictions and refuses the atom."""
+    m, k, n = 8, 4096, 4096
+    bound = _bind(torch.bfloat16, (m, n, k))
+    with bound.env:
+        default = bound.config_spec.default_config()
+    assert default.config["pid_type"] == "flat"
+    assert default.config["tcgen05_split_k"] == 4
+    code = bound.to_code(default)
+    (atom,) = (
+        line
+        for line in code.splitlines()
+        if line.startswith("from ") and line.endswith(" as _cute_tmem_store_atom")
+    )
+    args = (
+        torch.empty((m, k), dtype=torch.bfloat16),
+        torch.empty((k, n), dtype=torch.bfloat16),
+    )
+    exported = generate_standalone_file(
+        "_ordinary_gemm",
+        [code],
+        "",
+        tmp_path / "exact",
+        dispatch_keys=[_standalone_call_key(args)],
+    )
+    assert atom in exported.read_text().splitlines()
+    with pytest.raises(ValueError, match="_cute_tmem_store_atom"):
+        generate_standalone_file("_ordinary_gemm", [code], "", tmp_path / "dynamic")
