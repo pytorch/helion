@@ -1357,6 +1357,26 @@ def _chunk_state_inputs(seqlen: int = 512) -> tuple[torch.Tensor, ...]:
     )
 
 
+def test_tiles_at_an_offset_keep_the_choice_of_their_loads() -> None:
+    # Both ring tiles walk a chunk of a longer dim.  A tensor map can fetch them, so a
+    # saved config that names the packets keeps them.
+    helion_mamba2_chunk_state_kernel = import_example(
+        "mamba2_chunk_state"
+    ).helion_mamba2_chunk_state_kernel
+    bound = _bind_fn(helion_mamba2_chunk_state_kernel.fn, _chunk_state_inputs())
+    config = helion.Config(
+        block_sizes=[64, 64, 64],
+        cute_mma_dag="warp",
+        cute_mma_dag_warps=4,
+        cute_mma_dag_stages=2,
+        cute_mma_dag_loads="lane",
+    )
+    with bound.env:
+        assert bound.config_spec.cute_mma_dag_facts.tma_ring
+        kept = bound.config_spec.normalized_config(config)
+    assert kept["cute_mma_dag_loads"] == "lane"
+
+
 def test_chunk_offset_tiles_and_lead_tile_begins_are_admitted() -> None:
     # ``x[tile_b.begin, tile_k.index + tile_c.begin * chunk, tile_h.begin,
     # tile_m]``: the leading tiles' begins are scalar coordinates and the
