@@ -344,16 +344,27 @@ def emit_split_adds(
     ]
 
 
-def split_range(start: str, step: str, simdgroups: int) -> tuple[str, str]:
+def split_range(
+    start: str, step: str, simdgroups: int, *, wide: bool
+) -> tuple[str, str]:
     """A split K loop's start and step: each SIMD group starts at its own
     tile and steps over the others'."""
 
     def paren(text: str) -> str:
         return text if text.isidentifier() or text.isdigit() else f"({text})"
 
-    first = f"{SIMDGROUP} * {paren(step)}"
+    if wide:
+        # Widen before scaling either the initial offset or the stride.
+        step = f"long({step})"
+    delta = first = f"{SIMDGROUP} * {paren(step)}"
     if start != "0":
-        first = f"{paren(start)} + {first}"
+        first = f"{paren(start)} + {delta}"
+        if wide:
+            # Even with a small static stop, an empty K loop can start
+            # at LONG_MAX. K tiles advance by a positive block size, so a
+            # group whose first offset overflows has no work.
+            limit = "metal::numeric_limits<long>::max()"
+            first = f"({paren(start)} > {limit} - {delta} ? {limit} : {first})"
     return first, f"{simdgroups} * {paren(step)}"
 
 

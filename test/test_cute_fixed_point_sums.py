@@ -1785,9 +1785,19 @@ def _families(
     return {name: value.to(dtype) for name, value in families.items()}
 
 
-def _exact(x: torch.Tensor, pivot: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    """The sums of the deviations and of their squares over dim 1, exact and
-    rounded once to fp64 (the elements are finite)."""
+def _exact(
+    x: torch.Tensor, pivot: bool, *, four_threads: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Round the exact deviation sums once, or once per thread before the butterfly."""
+
+    def total(terms: list[Fraction]) -> float:
+        if not four_threads:
+            return float(sum(terms))
+        # two_cells assigns row i to thread i % 4. CuTe's warp_reduction_sum
+        # halves the shuffle distance at each step, starting at two.
+        a, b, c, d = (float(sum(terms[i::4])) for i in range(4))
+        return (a + c) + (b + d)
+
     values = x.to(torch.float64)
     splits, rows, channels = values.shape
     first = torch.empty(splits, channels, dtype=torch.float64)
@@ -1797,8 +1807,8 @@ def _exact(x: torch.Tensor, pivot: bool) -> tuple[torch.Tensor, torch.Tensor]:
             column = [Fraction(v) for v in values[s, :, c].tolist()]
             base = column[0] if pivot else Fraction(0)
             deviations = [v - base for v in column]
-            first[s, c] = float(sum(deviations))
-            second[s, c] = float(sum(d * d for d in deviations))
+            first[s, c] = total(deviations)
+            second[s, c] = total([d * d for d in deviations])
     return first, second
 
 
@@ -1842,6 +1852,10 @@ _NEVER_FOLDED = ("tiny_pivot", "top", "subnormal")
 # sums take every element exactly without it.  The fold is held to the
 # fp64 statements there, not to the limb sums.
 _BELOW_THE_FOLD = ("below_fold",)
+# This family spans both windows and extends beyond both. Different
+# elements escape to fp64 with the fold's higher window. Hold both
+# versions to the plain fp64 statements.
+_MIXED_WINDOWS = ("wide",)
 
 
 def _check(
@@ -1875,8 +1889,8 @@ def _check(
         cleaned = torch.where(torch.isfinite(x.float()), x.float(), torch.zeros(())).to(
             dtype
         )
-        for value, ref, exact, other in zip(
-            got, reference, _exact(cleaned, pivot), without, strict=True
+        for moment, (value, ref, exact, other) in enumerate(
+            zip(got, reference, _exact(cleaned, pivot), without, strict=True)
         ):
             error = float(_ulps(value, exact)[finite].max())
             worst = float(_ulps(ref, exact)[finite].max())
@@ -1891,6 +1905,12 @@ def _check(
                 elif name in _FOLDED_MOSTLY:
                     assert float(once) >= 0.9, (name, float(once))
                 before = _ulps(other, exact)[finite]
+                if name in _MIXED_WINDOWS:
+                    statements = _ulps(ref, exact)[finite]
+                    for candidate in (before, errors):
+                        assert float(candidate.max()) <= max(worst, 1.0), name
+                        assert float(candidate.mean()) <= float(statements.mean()), name
+                    continue
                 if name in _BELOW_THE_FOLD:
                     # The limb sums alone hold every element on their
                     # grid (each thread rounds its sums once, and their
@@ -1924,11 +1944,18 @@ def _check(
                 continue
             if wide:
                 if name in _ONE_WIDE_WINDOW and layout != "one_thread":
-                    # One window, no drain, two threads a cell: each thread
-                    # rounds its exact sums once (a sum of squares of 24-bit
-                    # elements has more bits than fp64 keeps) and their one
-                    # add rounds again.
-                    assert error <= 1.5, (name, error)
+                    # Two threads round their exact partials and then add.
+                    # two_cells uses four threads, so an extra level of
+                    # additions can put a column two ulps away. Check every
+                    # such result against the actual tree, rounded at each
+                    # step. Keep the original check for the rest, including
+                    # cells where an element escaped the sampled window.
+                    if layout == "two_cells" and error > 1.5:
+                        tree = _exact(cleaned, pivot, four_threads=True)[moment]
+                        outside = finite & (_ulps(value, exact) > 1.5)
+                        assert torch.equal(value[outside], tree[outside]), name
+                    else:
+                        assert error <= 1.5, (name, error)
             elif name in _ONE_WINDOW and layout != "one_thread":
                 # One window, no drain, two threads a cell: each thread's
                 # sums are exact and their one add rounds once.

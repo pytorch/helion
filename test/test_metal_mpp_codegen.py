@@ -36,6 +36,8 @@ from helion._testing.metal import bits_scaled_products
 from helion._testing.metal import chained_addmm
 from helion._testing.metal import chained_addmm_scaled
 from helion._testing.metal import chained_around_another
+from helion._testing.metal import int_row_sums
+from helion._testing.metal import msl_renderer
 from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 import helion.language as hl
@@ -103,6 +105,20 @@ def per_tile_dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         for tile_k in hl.tile(k):
             acc = acc + hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], out_dtype=dtype)
         out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def seeded_int_acc(
+    x: torch.Tensor, y: torch.Tensor, seed: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    out = torch.empty_like(seed)
+    for tm, tn in hl.tile([m, y.size(1)]):
+        acc = seed[tm, tn]
+        for tk in hl.tile(k):
+            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
+        out[tm, tn] = acc
     return out
 
 
@@ -428,6 +444,46 @@ def dot_transposed_accumulator(
 
 
 class TestMppCodegen(unittest.TestCase):
+    def test_int8_carry_exact_past_float_precision(self) -> None:
+        config = helion.Config(block_sizes=[32, 16], num_warps=4, metal_matmul="mpp")
+
+        def args(k: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+            return (
+                torch.empty(32, k, dtype=torch.int8),
+                torch.empty(k, 128, dtype=torch.int8),
+                1 << 24,
+            )
+
+        # Even -128 times -128 cannot exceed 2**24 at K=1024.
+        safe = render_msl(int_row_sums, args(1024), config)
+        self.assertNotIn("_mpp_hi_", safe)
+        inputs = args(1072)
+        _, render = msl_renderer(int_row_sums, inputs, config)
+        split = render(inputs)
+        self.assertIn(
+            "auto _mpp_hi_0 = _mpp_op_0.get_destination_cooperative_tensor", split
+        )
+        run = split.index("_mpp_op_0.run(")
+        carry = split.index("uint(_mpp_hi_0[_e]) << 16", run)
+        self.assertIn("int(_mpp_bits & 65535u)", split[carry:])
+        self.assertIn("_mpp_hi_0[_e] = int(_mpp_bits >> 16)", split[carry:])
+        self.assertIn(
+            "auto _fv = as_type<int>((uint(_mpp_hi_0[_ei]) << 16) | uint((*_it)));",
+            split,
+        )
+        with patch.object(coop_layout, "exact_int8_accumulation", return_value=True):
+            direct = render(inputs)
+        self.assertIn("_mpp_op_0.run(", direct)
+        self.assertNotIn("_mpp_hi_", direct)
+
+    def test_int8_staged_seed_needs_both_halves_even_for_short_k(self) -> None:
+        config = helion.Config(block_sizes=[16, 16, 16], metal_matmul="mpp")
+        args = (*_int8_args(), torch.empty(32, 32, dtype=I32))
+        msl = render_msl(seeded_int_acc, args, config)
+        self.assertIn("uint _mpp_bits = uint(_mpp_seed", msl)
+        self.assertIn("_mpp_hi_0[_ei] = int(_mpp_bits >> 16)", msl)
+        self.assertIn("as_type<int>((uint(_mpp_hi_0[_ei]) << 16) | uint((*_it)))", msl)
+
     def test_transposed_accumulator_refused_at_the_matmul(self) -> None:
         """The accumulator meets the product, whose dims are its operands':
         hl.dot's result has the accumulator's own shape, so the check doesn't

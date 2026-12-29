@@ -302,7 +302,11 @@ def _partner_reads(state: EmitState, loop: ast.For) -> dict[str, str]:
     """The partners' names an element-level loop reads at its slot
     ``_ei``."""
     partners = partners_of(loop)
-    return {name: f"{r}[_ei]" for name, r in state.coop.items() if r in partners}
+    return {
+        name: state.coop_element(r, f"{r}[_ei]")
+        for name, r in state.coop.items()
+        if r in partners
+    }
 
 
 def _fenced(loop: ast.For) -> bool:
@@ -413,8 +417,7 @@ def emit_line_reduce(
     layout, elements = found
     block_m, block_n = state.coop_tile[root]
     rounded = root in state.coop_rounded
-    bits = state.coop_bits.get(root)
-    element = "(*_it)" if bits is None else f"as_type<{bits[0]}>(*_it)"
+    element = state.coop_element(root)
     fast = state.fast_folds and op in _TREE
     combine = _TREE[op] if fast else COMBINE[op]
     tie = (FAST_LANE_COMBINE if fast else LANE_COMBINE).get(op)
@@ -627,8 +630,7 @@ def emit_hold_loop(
     _, elements = found
     pad = " " * indent
     parts.append(f"{pad}{state.slot_types[target]} {target}[{elements.capacity}];")
-    bits = state.coop_bits.get(root)
-    element = "(*_it)" if bits is None else f"as_type<{bits[0]}>(*_it)"
+    element = state.coop_element(root)
     subs = {
         **element_reads(state, root, stmt),
         **_partner_reads(state, stmt),

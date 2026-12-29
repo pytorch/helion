@@ -435,6 +435,47 @@ def test_two_tiles_pipeline_the_copy(kernel: str) -> None:
     assert after.lstrip().startswith("threadgroup_barrier")
 
 
+@pytest.mark.parametrize("form", [2, 3])
+@forbid_cuda_work()
+def test_prefetch_preserves_wide_k_offsets(form: int) -> None:
+    # The last tile starts at 2**31. Keep the span of each MPP handle
+    # small by overlapping the activation rows. Meta tensors avoid
+    # allocating the full storage.
+    k = 2**31 + 256
+    meta = torch.device("meta")
+    args = (
+        torch.empty_strided((64, k), (256, 1), dtype=torch.int8, device=meta),
+        torch.empty(k // 256, 64, 128, dtype=torch.uint8, device=meta),
+        torch.empty(k // 256, 64, device=meta),
+    )
+    config = helion.Config(
+        block_sizes=[64, 64],
+        num_warps=4,
+        metal_matmul="mpp",
+        metal_mpp_stage_nibbles=form,
+        metal_mpp_stage_buffers=2,
+    )
+    msl = render_msl(with_index_type(w4a8_steps, torch.int64), args, config)
+    before, loop = msl.split(f"for (long offset_2 = 0; offset_2 < {k};", 1)
+    assert "const long _nx = 0;" in before
+    if form == 2:
+        assert f"if (offset_2 + _BLOCK_SIZE_2 < {k})" in loop
+        assert "const long _nx = offset_2 + _BLOCK_SIZE_2;" in loop
+    else:
+        assert "const long _ax = 0;" in before
+        assert (
+            "const long _nxt = (_g0h) + 1 == 2 ? offset_2 + _BLOCK_SIZE_2 : offset_2;"
+            in loop
+        )
+        assert f"if (_nxt < {k})" in loop
+        assert "const long _nx = _nxt;" in loop
+    assert (
+        "auto _nx_floordiv = c10::metal::floor_divide(static_cast<long>(_nx), 256);"
+        in loop
+    )
+    assert "long _mpp_b_x0 = (long)(_nx_floordiv);" in loop
+
+
 @functools.cache
 def _stepped_msl(buffers: int) -> str:
     """``w4a8_steps``' stepped form at 128 rows over ``buffers`` tiles,

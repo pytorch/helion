@@ -119,7 +119,7 @@ class MetalGridRowReductionHeuristic(AutotunerHeuristic):
                 (f := blocks[b]._fragment(spec)).low <= size <= f.high
                 for b, size in [*rows.items(), *((b, width) for b in pass_ids)]
             )
-            # A pass loop's counter is a signed int: no step past INT_MAX.
+            # Prefer seeds that keep each pass's counter in 32 bits.
             or not steps_fit_int(device_ir, dict.fromkeys(pass_ids, width))
         ):
             return []

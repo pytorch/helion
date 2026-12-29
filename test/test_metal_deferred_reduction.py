@@ -19,10 +19,12 @@ from helion._compiler.metal import metal_jit
 from helion._compiler.metal._constants import MAX_THREADGROUP_MEMORY_BYTES
 from helion._compiler.metal.deferred_reduction import compensate_private_sums
 from helion._compiler.metal.deferred_reduction import defer_group_reductions
+from helion._compiler.metal.export import record_launches
 from helion._compiler.metal.metal_jit import _MetalKernel
 from helion._compiler.metal.metal_jit import _threadgroup_buffers
 from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.metal import _load
 from helion._testing.metal import explicit_row_max
 from helion._testing.metal import render_msl
@@ -126,10 +128,10 @@ def row_sums_named(x: torch.Tensor, lane_sum_carry: torch.Tensor) -> torch.Tenso
     return out
 
 
-def _sums_in_k_loop(msl: str) -> tuple[int, int]:
+def _sums_in_k_loop(msl: str, counter: str = "int") -> tuple[int, int]:
     """(group sums inside the K loop, group sums after it)."""
     lines = msl.splitlines()
-    start = next(i for i, line in enumerate(lines) if "for (int offset_" in line)
+    start = next(i for i, line in enumerate(lines) if f"for ({counter} offset_" in line)
     indent = len(lines[start]) - len(lines[start].lstrip())
     end = next(
         i
@@ -802,14 +804,26 @@ gemv_dynamic = helion.kernel(gemv.fn, backend="metal", static_shapes=False)
 def test_sums_after_a_loop_that_may_not_run_are_guarded():
     """With K not a constant, the loop may run no iteration: the sums after
     it are added only when it ran, so a ``-0.0`` accumulator stays."""
-    msl = render_msl(gemv_dynamic, _args(False), GEMV_CONFIG)
-    inside, after = _sums_in_k_loop(msl)
+    module, _, args = _load(with_index_type(gemv_dynamic), _args(False), GEMV_CONFIG)
+    # A capture must keep the by-value stop wide. The native launch
+    # guards K and can use an int even through the stop's long cast.
+    (launch,) = record_launches(module.gemv, args)
+    msl = launch.source
+    sources, shaders = _shaders(lambda source: False)
+    with shaders:
+        module.gemv(*args)
+    (native,) = sources
+    assert "for (int offset_2 = 0; offset_2 < static_cast<long>(k);" in native
+    assert "auto indices_2 = ((offset_2 + (tid[1] * 8)) + lane_2);" in native
+    assert _sums_in_k_loop(native)[0] == 0
+    inside, after = _sums_in_k_loop(msl, "long")
     assert inside == 0 and after > 0
     lines = msl.splitlines()
     first = next(
         i
         for i, line in enumerate(lines)
-        if "group_sum(" in line and i > msl[: msl.index("for (int offset_")].count("\n")
+        if "group_sum(" in line
+        and i > msl[: msl.index("for (long offset_")].count("\n")
     )
     assert lines[first - 1].strip().startswith("if ((0 < "), lines[first - 1]
     static = render_msl(gemv, _args(False), GEMV_CONFIG)

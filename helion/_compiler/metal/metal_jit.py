@@ -99,6 +99,7 @@ from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
 from .lane_index_fold import fold_lane_loops
 from .lane_reduction import ALIAS_CHECKS_PREFIX
+from .lane_reduction import INDEPENDENT_BUFFERS_PREFIX
 from .lane_vectors import RUN_LOAD_AT
 from .lane_vectors import RUN_LOADS
 from .lane_vectors import RUN_PREAMBLE
@@ -111,6 +112,8 @@ from .lane_vectors import VECTOR_STORE
 from .lane_vectors import run_buffer
 from .lane_vectors import vector_lane_accesses
 from .lane_vectors import vector_straight_runs
+from .loop_counter import COUNTER_STOPS_PREFIX
+from .loop_counter import SMALL_STOP
 from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
 from .mpp_lines import EXCHANGE_BYTES_GLOBAL
@@ -274,6 +277,7 @@ class _MetalKernel:
         #: (``MSLKernel.straight_runs``): its plans key on the facts the runs
         #: rest on from then on (:meth:`_run_facts`), the first one too.
         self._keys_runs = False
+        self._keys_masked = False
         self._keys_tiles: bool | None = None
         #: The threadgroup's ``(x, y, z)`` layout where the launch dispatches
         #: its threads as one row (:meth:`lay_out`), else None.
@@ -378,14 +382,17 @@ class _MetalKernel:
             # One tuple, so that a concurrent launch reads a whole entry.
             self._dims = (grid, block_dims, threads)
         keys_runs = self._keys_runs
+        keys_masked = self._keys_masked
         key = self._launch_key(block_dims, args, by_value, keys_runs=keys_runs)
         plan = self._plans.get(key)
         if plan is None:
             plan = self._plan(block_dims, args, by_value)
-            if self._keys_runs and not keys_runs:
-                # The first shader with runs: stored under the facts it rests
-                # on, never under the key that lacks them.
-                key = self._launch_key(block_dims, args, by_value, keys_runs=True)
+            if self._keys_runs != keys_runs or self._keys_masked != keys_masked:
+                # The first shader that needs extra facts is itself stored
+                # under those facts. Both flags only ever turn on.
+                key = self._launch_key(
+                    block_dims, args, by_value, keys_runs=self._keys_runs
+                )
             self._plans[key] = plan
         fn, dispatched, _ = plan
         # The dispatched positions ascend, so as many as there are arguments
@@ -408,7 +415,7 @@ class _MetalKernel:
         :func:`_launch_facts` where it covers the call and from the walks of
         the arguments otherwise; ``keys_runs`` adds the facts of shaders
         with straight-line runs (:meth:`_run_facts`)."""
-        relations = self._plan_keys_relations
+        relations = self._plan_keys_relations or self._keys_masked
         atomic = self._has_atomic_add
         owned = relations or atomic or keys_runs
         overlaps = self._overlaps_matter()
@@ -445,6 +452,8 @@ class _MetalKernel:
             key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         if self._keys_spans:
             key = (*key, _spans_fit(args))
+        if by_value and self._counter_stops:
+            key = (*key, self._small_stops(args, by_value))
         # Straight-line runs move accesses only between buffers apart and read
         # vectors only of buffers wide enough (``_generate_msl_kernel``).
         if keys_runs:
@@ -458,6 +467,26 @@ class _MetalKernel:
                     _wide(names, args),
                 )
         return key
+
+    @functools.cached_property
+    def _counter_stops(self) -> tuple[int, ...]:
+        return cast(
+            "tuple[int, ...]",
+            self._metadata.get(f"{COUNTER_STOPS_PREFIX}{self._name}", ()),
+        )
+
+    def _small_stops(
+        self, args: tuple[object, ...], by_value: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        """Only native launches can guard a scalar stop. Captures can be
+        exported with different runtime sizes and keep the general loop."""
+        return tuple(
+            i
+            for i in self._counter_stops
+            if i in by_value
+            and type(value := args[i]) is int
+            and 0 <= value <= SMALL_STOP
+        )
 
     @functools.cached_property
     def _lane_alias_checks(self) -> tuple[tuple[str, str, bool], ...]:
@@ -501,8 +530,8 @@ class _MetalKernel:
     def _plan_keys_relations(self) -> bool:
         """Whether a launch plan keys on which buffers the call proves apart
         (``buffer_overlap.lane_arg_relations``), so the shader may depend on
-        them: its scalar masked loads, too, then select only buffers apart
-        from every written one (``_generate_msl_kernel``). A kernel that
+        them. Scalar masked loads that need the same facts add them from
+        the first such shader on (``_keys_masked``). A kernel that
         keeps a masked load's slice positions (``INSIDE_SLICE_GLOBAL``)
         keys on them too: a masked-off lane reads along its slice, not
         only at element 0."""
@@ -512,9 +541,7 @@ class _MetalKernel:
             or self._has_lane_loops
             or bool(_read_inside_slices(self._metadata))
             # The tile stash keeps a tensor's loads only where the call
-            # proves it apart (``tile_stash``); keyed, the masked loads of a
-            # buffer that may overlap a written one stay under their masks
-            # too (KNOWN_GAPS.md, metal-selected-loads-unproven-storage).
+            # proves it apart (``tile_stash``).
             or self._metadata.get(TILE_STASH_GLOBAL) is True
         )
 
@@ -651,7 +678,15 @@ class _MetalKernel:
 
         Returns the library and its source, which this launch reads rather
         than ``msl_source``: another launch's plan may replace that."""
-        msl = self._msl(args, by_value, block_dims, compensate_sums=compensate_sums)
+        msl = self._msl(
+            args,
+            by_value,
+            block_dims,
+            compensate_sums=compensate_sums,
+            small_stops=frozenset(
+                self._param_names[i] for i in self._small_stops(args, by_value)
+            ),
+        )
         # Exports such as MLX bind no runtime scalar; only enforce the full
         # binding count for a native launch.
         if len(msl.params) > MAX_DIRECT_BUFFER_SLOTS:
@@ -665,6 +700,8 @@ class _MetalKernel:
         if msl.straight_runs:
             # Only ever set: a concurrent compile without runs can't clear it.
             self._keys_runs = True
+        if msl.checks_masked and not self._plan_keys_relations:
+            self._keys_masked = True
         source = msl.render()
         self.msl_source = source
         return torch.mps.compile_shader(source), source  # type: ignore[attr-defined]
@@ -676,12 +713,14 @@ class _MetalKernel:
         block_dims: tuple[int, int, int],
         *,
         compensate_sums: bool = True,
+        small_stops: frozenset[str] = frozenset(),
     ) -> MSLKernel:
         """Translate the function body to MSL for ``args``; without
         ``compensate_sums``, without the (high, low) pair carries and their
         collectives (a proved row scan's exp-sum keeps its Kahan carry)."""
         param_names = self._param_names
         apart: dict[str, frozenset[str]] = {}
+        repeated: set[frozenset[str]] = set()
         if self._keys_lane_relations:
             # The relation binding and the plan key use: a pair the call
             # proves apart is absent, one whose bytes overlap maps to True,
@@ -713,6 +752,10 @@ class _MetalKernel:
                             "PyTorch's allocator owns"
                         ),
                     )
+                if proven is False:
+                    # A repeated store loop on unclassified buffers. Restore
+                    # statement order across its lanes wherever LaneJam can.
+                    repeated.add(frozenset((written, other)))
             tensors = [
                 name
                 for name, arg in zip(param_names, args, strict=True)
@@ -740,7 +783,8 @@ class _MetalKernel:
                     for i in by_value
                 },
                 apart=apart,
-                keyed_on_relations=self._plan_keys_relations,
+                repeated=frozenset(repeated),
+                small_stops=small_stops,
                 compensate_sums=compensate_sums,
                 layout=self._layout,
             )
@@ -896,6 +940,8 @@ class MSLKernel:
     #: Whether the body moves straight-line runs or stages byte stores, which
     #: rest on the arguments' overlaps and sizes (``_MetalKernel._keys_runs``).
     straight_runs: bool = False
+    #: Whether selecting a scalar masked load depends on launch-time aliasing.
+    checks_masked: bool = False
     #: The baked integer arguments the vector passes read the values of,
     #: each with the modulus its value keeps at every size the kernel runs
     #: at: 0 where a step of a moved access, or of another access of a moved
@@ -1130,7 +1176,8 @@ def _generate_msl_kernel(
     by_value: Mapping[str, str] = _NO_SCALARS,
     apart: Mapping[str, frozenset[str]] = _NOTHING_APART,
     *,
-    keyed_on_relations: bool = False,
+    repeated: frozenset[frozenset[str]] = frozenset(),
+    small_stops: frozenset[str] = frozenset(),
     compensate_sums: bool = True,
     layout: tuple[int, int, int] | None = None,
 ) -> MSLKernel:
@@ -1140,10 +1187,8 @@ def _generate_msl_kernel(
     the args, apart from the ``by_value`` parameters: runtime scalars, each
     mapped to the MSL type it binds as.  Reads block sizes from fn_globals.
     ``apart`` maps each tensor parameter to those the call's buffers prove
-    apart from it (:meth:`_MetalKernel._msl`); ``keyed_on_relations``, whether
-    the launch plan keys on ``lane_arg_relations``
-    (:attr:`_MetalKernel._plan_keys_relations`), so the shader may depend on
-    which buffers the call proves apart.
+    apart from it (:meth:`_MetalKernel._msl`). ``repeated`` holds the pairs
+    that a repeated store loop needs apart but the launch cannot classify.
     """
     from .lane_fold import BF16_CAST
     from .lane_fold import round_bf16_scalar_casts
@@ -1452,6 +1497,8 @@ def _generate_msl_kernel(
             unroll_lane_folds(body_stmts, names_read, taken),
             selections=topk_inits,
             taken=taken,
+            repeated=repeated,
+            constants=bound_constants,
         )
     )
     # The lane loops' index arithmetic, over what their positions are known
@@ -1600,22 +1647,25 @@ def _generate_msl_kernel(
         )
     # A masked-off lane of a selected load reads element 0
     # (``select_masked_loads``), which another thread may meanwhile write
-    # through a storage the call can't prove apart. Where the plan keys on
-    # those relations, a buffer that may overlap a written one loads under its
-    # mask instead; other kernels keep selecting (KNOWN_GAPS.md,
-    # metal-selected-loads-unproven-storage).
-    selectable = loadable
-    if keyed_on_relations:
-        written = _buffer_access(body_stmts, param_names)[0]
-        selectable = loadable - {
-            param_names[k]
-            for i, j, _ in relations
-            if param_names[i] in written or param_names[j] in written
-            for k in (i, j)
-        }
-    body_stmts = select_masked_loads(
+    # through another storage. Only pairs the wrapper cannot already
+    # prove apart need a launch check, and only if a load can select.
+    independent = set(
+        cast(
+            "tuple[str, ...]",
+            fn_globals.get(f"{INDEPENDENT_BUFFERS_PREFIX}{kernel_name}", ()),
+        )
+    )
+    written = _buffer_access(body_stmts, param_names)[0] - independent
+    blocked = {
+        param_names[k]
+        for i, j, _ in relations
+        if param_names[i] in written or param_names[j] in written
+        for k in (i, j)
+    } - independent
+    body_stmts, checked = select_masked_loads(
         body_stmts,
-        selectable,
+        loadable,
+        blocked=blocked,
         uniform=frozenset({*param_names, *fn_globals, *LAUNCH_DIM_VARS}),
         inside_slices=_read_inside_slices(fn_globals),
         lane_copies=lane_copies,
@@ -1903,7 +1953,16 @@ def _generate_msl_kernel(
         fast_folds=fast_math,
         quotients=index_quotients(body_stmts) if index32 else {},
         index32=index32,
-        block_sizes=block_sizes,
+        block_sizes={
+            **block_sizes,
+            **{
+                k: v
+                for k, v in baked.items()
+                if k == "_NUM_SM" or k.startswith("_REDUCTION_BLOCK_")
+            },
+        },
+        baked_ints=frozenset(baked),
+        small_stops=small_stops,
         taken=frozenset(param_names)
         | {
             node.id
@@ -1974,6 +2033,7 @@ def _generate_msl_kernel(
         aligned=frozenset(state.vector_tiles)
         | (frozenset() if stage_tile is None else frozenset({stage_tile[1]})),
         straight_runs=bool(helpers & {*RUN_LOADS, RUN_STORE, *STAGE_HELPERS}),
+        checks_masked=bool(written and checked - independent),
         baked_reads=tuple(sorted(baked_reads.items())),
         vector_reads=frozenset(
             node.args[0].id

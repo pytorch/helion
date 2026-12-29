@@ -56,6 +56,7 @@ from helion._testing import skipIfRefEager
 from helion._testing.inline_asm_kernels import store_between_reductions
 from helion._testing.metal import LAUNCH_KEY_BY_VALUE
 from helion._testing.metal import LAUNCH_KEY_DIMS
+from helion._testing.metal import MPS_PROVES_BUFFERS_APART
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import direct_argument
@@ -11534,7 +11535,14 @@ class TestMetalMaskedLoads(unittest.TestCase):
                 expected = src + y
                 module.add_into(src, y, dst)
                 assert jit.msl_source is not None
-                self.assertEqual("_helion_masked(x[" in jit.msl_source, not aliased)
+                self.assertEqual(
+                    "_helion_masked(x[" in jit.msl_source,
+                    MPS_PROVES_BUFFERS_APART and not aliased,
+                )
+                self.assertEqual(
+                    "? x[indices_0] :" in jit.msl_source,
+                    aliased or not MPS_PROVES_BUFFERS_APART,
+                )
                 torch.testing.assert_close(dst, expected, atol=0, rtol=0)
 
     def test_empty_tensor_loads_conditionally(self) -> None:

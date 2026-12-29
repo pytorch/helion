@@ -1207,6 +1207,8 @@ class MetalBackend(Backend):
         renamed_globals: Mapping[str, str],
     ) -> None:
         from .lane_reduction import ALIAS_CHECKS_PREFIX
+        from .lane_reduction import INDEPENDENT_BUFFERS_PREFIX
+        from .loop_counter import COUNTER_STOPS_PREFIX
         from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
 
         # The MSL translator reads the device body as data. Keep its symbols
@@ -1218,7 +1220,9 @@ class MetalBackend(Backend):
                 if isinstance(node, ast.Name) and node.id in original:
                     node.id = original[node.id]
         remapped = {
+            f"{COUNTER_STOPS_PREFIX}{original_name}": f"{COUNTER_STOPS_PREFIX}{fn.name}",
             f"{ALIAS_CHECKS_PREFIX}{original_name}": f"{ALIAS_CHECKS_PREFIX}{fn.name}",
+            f"{INDEPENDENT_BUFFERS_PREFIX}{original_name}": f"{INDEPENDENT_BUFFERS_PREFIX}{fn.name}",
             f"{MATERIALIZED_DOTS_PREFIX}{original_name}": f"{MATERIALIZED_DOTS_PREFIX}{fn.name}",
         }
         metadata = {remapped.get(k, k): v for k, v in renamed_globals.items()}
@@ -1292,6 +1296,17 @@ class MetalBackend(Backend):
 
     def index_type_str(self, index_dtype: torch.dtype) -> str:
         return "uint"
+
+    # Signed overflow is undefined in MSL. The lane mask compares the
+    # wrapped coordinate as a long, like the endpoints of the range.
+    unsigned_lane_offset_type = "ulong"
+
+    def ast_to_dtype_expr(self, expr_str: str, dtype_str: str) -> str:
+        # TileStrategy._to_ast converts device-computed range bounds for
+        # both the counter and the tile masks. Widen the original value:
+        # going through the unsigned thread index type loses negative
+        # bounds and truncates int64 loads.
+        return self.cast_expr(expr_str, "long" if dtype_str == "uint" else dtype_str)
 
     def inline_constexpr(self, name: str, value: str) -> str:
         return f"{name} = {value}"
@@ -1973,11 +1988,8 @@ class MetalBackend(Backend):
 
     def rolls_topk(self) -> bool:
         # metal/topk.py keeps each thread's selection across a rolled loop's
-        # chunks and merges it after the loop.  Only at static shapes: the
-        # loop's int counter passes INT_MAX on rows near 2**31 elements
-        # (KNOWN_GAPS.md, metal-loop-counter-overflows-int), which the
-        # lowering checks against a static extent and could not against a
-        # run-time one, so a symbolic dim stays persistent.
+        # chunks and merges it after the loop. Only a static extent proves
+        # each position fits the selection's uint index below its sentinel.
         from ..compile_environment import CompileEnvironment
 
         return CompileEnvironment.current().settings.static_shapes
@@ -2081,6 +2093,8 @@ class MetalBackend(Backend):
         (``RUNTIME_STRIDES_GLOBAL``), for the refusals that staging causes."""
         from ..device_function import TensorArg
         from .lane_reduction import record_alias_checks
+        from .loop_counter import mark_persistent_range
+        from .loop_counter import record_counter_stops
         from .metal_jit import assembled_buffers_fit
         from .metal_jit import check_materialized_dot_body
         from .metal_jit import fragment_tile_bytes
@@ -2089,9 +2103,14 @@ class MetalBackend(Backend):
         from .mpp_matmul import MATERIALIZED_DOTS_PREFIX
         from .mpp_matmul import RUNTIME_STRIDES_GLOBAL
         from .mpp_matmul import metal_unsupported
+        from .repeated_loop import register_independent_buffers
         from .repeated_loop import register_repeated_stores
 
-        register_repeated_stores(ctx.device_function, fn_def)
+        mark_persistent_range(ctx.device_function.pid, fn_def)
+        record_counter_stops(ctx.device_function, fn_def)
+        disjoint = ctx.device_function.proven_disjoint_tensor_pairs()
+        register_independent_buffers(ctx.device_function, fn_def, disjoint)
+        register_repeated_stores(ctx.device_function, fn_def, disjoint)
         record_alias_checks(ctx.device_function, fn_def)
         plan = self.mpp_plan
         if plan is None:

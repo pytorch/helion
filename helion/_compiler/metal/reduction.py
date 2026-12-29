@@ -144,12 +144,14 @@ class ReductionGroup:
 
     axis: int
     span: int
+    rolled_block: int | None = None
 
 
 def resolve_group(
     device_fn: DeviceFunction, block_size_var: str | None
 ) -> ReductionGroup | None:
     """Locate the reduction strategy owning *block_size_var* and describe it."""
+    from ..reduction_strategy import LoopedReductionStrategy
     from ..reduction_strategy import ReductionStrategy
     from ..tile_strategy import BlockSizeTileStrategy
 
@@ -160,7 +162,14 @@ def resolve_group(
         if strategy.block_size_var(strategy.block_index) != block_size_var:
             continue
         span = strategy._reduction_thread_count()
-        return ReductionGroup(strategy._get_thread_axis(), span) if span > 0 else None
+        if span <= 0:
+            return None
+        rolled = (
+            strategy.block_index
+            if isinstance(strategy, LoopedReductionStrategy)
+            else None
+        )
+        return ReductionGroup(strategy._get_thread_axis(), span, rolled)
 
     # ``BlockReductionStrategy`` reduces over a user tile, so the block size var
     # belongs to the tile strategy that owns the axis instead.
@@ -719,17 +728,23 @@ def argreduce_result_expr(
     if index_dtype is None:
         raise exc.BackendUnsupported("metal", "missing index_dtype for argreduce")
 
-    backend = CompileEnvironment.current().backend
+    env = CompileEnvironment.current()
+    backend = env.backend
     group = resolve_group(DeviceFunction.current(), block_size_var)
     value, value_type = _cast(input_name, dtype)
-    index_type = backend.index_type_str(index_dtype)
-    index = cast_source(index_type, index_value)
-    out_type = backend.dtype_str(output_dtype)
-
     if group is None:
         raise exc.BackendUnsupported(
             "metal", f"unresolved thread group for reduction {reduction_type!r}"
         )
+    # Only a rolled position can exceed the threadgroup's span. Keep the
+    # uint collective for small rows even in kernels with wide addresses.
+    index_type = "uint"
+    if group.rolled_block is not None and torch.iinfo(index_dtype).bits > 32:
+        extent = env.specialize_expr(env.block_sizes[group.rolled_block].numel)
+        if not extent.is_Integer or int(extent) >= 2**32:
+            index_type = "long"
+    index = cast_source(index_type, index_value)
+    out_type = backend.dtype_str(output_dtype)
     span = group.span
     if span <= 1:
         return cast_source(out_type, index)

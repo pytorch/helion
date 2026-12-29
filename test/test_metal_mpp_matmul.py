@@ -11192,6 +11192,22 @@ class TestMppInt8(_MppCase):
                 self.assertEqual(out.dtype, torch.int32)
                 self._exact(out, _mm(x, y))
 
+    def test_large_signed_int_acc(self) -> None:
+        # The products of opposite signs must carry or borrow across the
+        # low 16 bits. The last tile adds one past float32's exact range.
+        x = torch.full((32, 1040), -128, dtype=torch.int8)
+        y = torch.full((1040, 32), -128, dtype=torch.int8)
+        y[:, 16:] = 127
+        x[:, -16:] = 0
+        x[:, -1] = 1
+        y[-1] = 1
+        config = helion.Config(
+            block_sizes=[32, 32, 16], num_warps=4, metal_matmul="mpp"
+        )
+        out, code, _ = _run(i8_int_acc, (x.to(DEVICE), y.to(DEVICE)), config)
+        self._assert_mpp(code)
+        self._exact(out, x.double() @ y.double())
+
     def test_group_products(self) -> None:
         """Each group's product scaled into a float carry, also with M's
         rows on lanes.  Where the GPU's int32 tensors keep a float's bits,

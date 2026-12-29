@@ -143,7 +143,7 @@ class MetalStridedReductionHeuristic(AutotunerHeuristic):
                     sizes[axis] = min(
                         rows, 1 << (blocks[axis].size_hint - 1).bit_length()
                     )
-                # A loop's counter is a signed int: no step past INT_MAX.
+                # Prefer seeds that keep each loop's counter in 32 bits.
                 if all(
                     (bounds := blocks[axis]._fragment(spec)).low
                     <= sizes[axis]

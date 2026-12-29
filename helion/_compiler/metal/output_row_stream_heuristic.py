@@ -75,8 +75,8 @@ class MetalOutputRowStreamHeuristic(MetalRowReductionHeuristic):
         rows, extent = blocks[outer].size_hint, blocks[final].size_hint
         # Use the existing wide-stream tile-count threshold at the proposed
         # width. Choose the widest of a half and a quarter threadgroup that
-        # still leaves 128 full streaming tiles per row and keeps each pass's
-        # ``int`` loop counter within INT_MAX.
+        # still leaves 128 full streaming tiles per row and lets each pass
+        # use a 32-bit counter.
 
         def fits(width: int) -> bool:
             return extent >= 128 * width and steps_fit_int(

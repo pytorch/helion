@@ -20,7 +20,9 @@ from helion._compiler.metal.affine_fold import render
 from helion._compiler.metal.affine_fold import renders_within_int
 from helion._compiler.metal.fragment_mma import _assigned_from
 from helion._compiler.metal.fragment_mma import _early_load
+from helion._compiler.metal.msl_ast_walker import EmitState
 from helion._compiler.metal.msl_ast_walker import _aligned_steps
+from helion._compiler.metal.msl_ast_walker import _emit_stmts
 from helion._compiler.metal.msl_ast_walker import index_quotients
 from helion._compiler.metal.operand_elements import kernel_constants
 from helion._testing import skipUnlessBackends
@@ -435,6 +437,25 @@ class TestIndexQuotients(unittest.TestCase):
 
     def test_read_as_indices(self) -> None:
         self.assertEqual(self.quotients(), {"floordiv": ("offset_2", 256)})
+
+    def test_wide_counter_with_narrow_indices(self) -> None:
+        # The quotient is a valid 32-bit index even at 2**31 // 256.
+        # Its dividend, the loop counter, no longer fits at that tile.
+        stmts = ast.parse(
+            "for k in tl.range(0, 2147483904, 256):\n"
+            "    group = static_cast(long, k) // 256\n"
+            "    value = tl.load(s + group, None)\n"
+        ).body
+        state = EmitState(index32=True, quotients=index_quotients(stmts))
+        self.assertEqual(state.quotients, {"group": ("k", 256)})
+        lines: list[str] = []
+        _emit_stmts(stmts, lines, indent=0, state=state)
+        source = "\n".join(lines)
+        self.assertIn("for (long k = 0; k < 2147483904; k += 256)", source)
+        self.assertIn(
+            "auto group = c10::metal::floor_divide(static_cast<long>(k), 256);",
+            source,
+        )
 
     def test_read_as_a_value(self) -> None:
         """A store of the quotient, or arithmetic on it, reads it as a

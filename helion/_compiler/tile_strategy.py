@@ -3891,6 +3891,70 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             state.fx_node, block_sizes, CompileEnvironment.current().index_dtype
         )
 
+    def _device_loop_offset(
+        self,
+        block_idx: int,
+        begin: object,
+        end: object,
+        block_size: SymIntLike,
+        *,
+        thread_axis: int | None,
+        lanes: int | None = None,
+    ) -> tuple[str, bool]:
+        """Origin for thread and lane arithmetic, and whether the sum must
+        be converted back to a signed coordinate before masking. The serial
+        lane strategy passes its element count per thread in ``lanes``."""
+        env = CompileEnvironment.current()
+        offset = self.offset_var(block_idx)
+        unsigned = env.backend.unsigned_lane_offset_type
+        if unsigned is not None and (thread_axis is not None or lanes is not None):
+            wrap = _tile_padding_can_wrap(begin, end, block_size, torch.int64)
+            if (
+                not wrap
+                and thread_axis is not None
+                and env.backend.launches_surplus_tile_threads()
+            ):
+                # A wider sibling can launch threads past even an aligned
+                # tile. They form their indices before checking the mask.
+                # Allow for a full uint thread ID. With a dynamic bound,
+                # avoid recording a mask-elision constraint on the launch:
+                # a wider sibling must not force a retry with all masks.
+                width = lanes or 1
+                if isinstance(end, (int, sympy.Integer)):
+                    wrap = int(end) > 2**63 - 2**32 * width
+                else:
+                    # The launch takes the largest extent on each emitted
+                    # axis, which can differ from the planned one. Only use
+                    # the signed sum if no axis can exceed this tile.
+                    wrap = (
+                        env.backend.force_tile_mask()
+                        or not isinstance(block_size, int)
+                        or any(
+                            extent > block_size // width
+                            for strategy in self.fn.tile_strategy.strategies
+                            for extent in strategy.thread_block_sizes()
+                        )
+                    )
+            if wrap:
+                return env.backend.cast_expr(offset, unsigned), True
+            # A narrow signed counter plus an unsigned thread ID would
+            # convert a negative tile origin to a large positive index.
+            if (
+                thread_axis is not None
+                and isinstance(begin, (int, sympy.Integer))
+                and begin < 0
+            ):
+                return env.backend.ast_to_dtype_expr(offset, env.index_type()), False
+        if (
+            lanes is not None
+            and torch.iinfo(env.backend.tile_index_dtype(env.index_dtype)).bits == 64
+            and _tile_padding_can_wrap(begin, end, block_size, torch.int32)
+        ):
+            # A range can produce an Int32 induction variable. Widen as for
+            # its bounds before adding the serial lane or cluster slice.
+            return env.backend.ast_to_dtype_expr(offset, env.index_type()), False
+        return offset, False
+
     def codegen_device_loop(self, state: CodegenState) -> DeviceLoopState:
         # TODO(jansel): refactor this to share code with codegen_grid
         block_ids = self.block_ids
@@ -3999,7 +4063,16 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
             ) and self._uses_thread_axis_for_block(block_idx, block_size)
             axis = thread_axis_offset + thread_axis_map[block_idx]
             bs = block_size_var if uses_thread_axis else "1"
-            idx_expr = env.backend.loop_index_expr(offset_var, bs, dtype, axis=axis)
+            base, wrap_lane = self._device_loop_offset(
+                block_idx,
+                begin,
+                end,
+                block_size,
+                thread_axis=axis if uses_thread_axis else None,
+            )
+            idx_expr = env.backend.loop_index_expr(base, bs, dtype, axis=axis)
+            if wrap_lane:
+                idx_expr = env.backend.ast_to_dtype_expr(idx_expr, dtype)
             if uses_thread_axis and isinstance(block_size, int):
                 tracker.record(block_idx, axis, block_size)
             elif uses_thread_axis:
@@ -5217,19 +5290,19 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             # Keep the unsliced tile start for the padding check: a cluster
             # slice can already wrap before the first thread adds its lane.
             loop_origin = offset_var
-            if torch.iinfo(
-                env.backend.tile_index_dtype(env.index_dtype)
-            ).bits == 64 and _tile_padding_can_wrap(
-                begin, end, block_size, torch.int32
-            ):
-                # The backend's range may produce an Int32 induction variable.
-                # Widen before adding the serial lane or cluster slice.
-                offset_var = env.backend.cast_expr(offset_var, dtype)
             elements_per_thread = self._elements_per_thread_for_block(block_idx)
             uses_thread_axis = _unit_grid_step(
                 step
             ) and self._uses_thread_axis_for_block(block_idx, block_size)
             axis = thread_axis_offset + thread_axis_map[block_idx]
+            offset_var, wrap_lane = self._device_loop_offset(
+                block_idx,
+                begin,
+                end,
+                block_size,
+                thread_axis=axis if uses_thread_axis else None,
+                lanes=elements_per_thread,
+            )
             static_extent: int | None = None
             if uses_thread_axis:
                 idx_expr = env.backend.lane_index_expr(
@@ -5340,6 +5413,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
                     )
                 else:
                     idx_expr = f"{idx_expr} + {env.backend.lane_offset_expr(lane_var)}"
+            if wrap_lane:
+                # Recover the signed coordinate before the lower-bound check.
+                idx_expr = env.backend.ast_to_dtype_expr(idx_expr, dtype)
             index_setup.append(statement_from_string(f"{index_var} = {idx_expr}"))
             # Same thread-extent bound as the grid lane path: a device loop is
             # equally able to be launched wider than the tile it indexes.

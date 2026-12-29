@@ -785,6 +785,16 @@ def gpu_family() -> str | None:
     return match.group(1) if match else None
 
 
+# The M5 Max accumulates int8 exactly past 2**24. Assume this also holds
+# for the rest of the M5 family and for M6.
+EXACT_INT8_FAMILIES = ("M5", "M6")
+
+
+def exact_int8_accumulation(on_gpu: bool) -> bool:
+    """CPU renders and unknown devices use the portable two-part carry."""
+    return on_gpu and gpu_family() in EXACT_INT8_FAMILIES
+
+
 def fast_half_inputs() -> bool:
     """Whether this process's Metal GPU runs ``matmul2d`` on half inputs
     over twice as fast as on float (:data:`FAST_HALF_FAMILIES`), on macOS

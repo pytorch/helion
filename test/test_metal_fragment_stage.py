@@ -149,6 +149,22 @@ class TestFragmentStage(TestCase):
         self.assertIn("simdgroup_matrix<half, 8, 8> _frag_a[2];", msl)
         self.assertNotIn("x[", msl)
 
+    def test_wide_k_prefetch(self) -> None:
+        meta = torch.device("meta")
+        k = 2**31 + 16
+        args = (
+            torch.empty(16, k, dtype=torch.float16, device=meta),
+            torch.empty(k, 16, dtype=torch.float16, device=meta),
+            torch.empty(16, dtype=torch.float16, device=meta),
+        )
+        msl = render_msl(
+            views_epilogue, args, _stage([16, 16, 16], range_num_stages=[2])
+        )
+        self.assertIn("for (long offset_2", msl)
+        self.assertIn("const long _pipe_next = offset_2 + _BLOCK_SIZE_2;", msl)
+        self.assertIn("const long offset_2 = _pipe_next;", msl)
+        self.assertNotIn("const int offset_2 =", msl)
+
     def test_groups(self) -> None:
         """Two runs of one K loop body copy their three float tiles, 2
         elements at a time, between one barrier pair."""

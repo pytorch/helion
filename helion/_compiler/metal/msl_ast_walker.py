@@ -34,6 +34,7 @@ from typing import Iterator
 from typing import cast
 
 from ... import exc
+from . import coop_layout
 from . import mpp_lines
 from ._constants import SIMD_WIDTH
 from .coop_layout import DestinationOp
@@ -70,6 +71,7 @@ from .lane_vectors import VECTOR_ALIGNED
 from .lane_vectors import VECTOR_LOADS
 from .lane_vectors import is_alignment_version
 from .lane_vectors import run_buffer
+from .loop_counter import counter_type
 from .mpp_matmul import ACC_SEED
 from .mpp_matmul import FRAG_HOIST_LOOP
 from .mpp_matmul import FRAG_RUN
@@ -156,6 +158,10 @@ class EmitState:
     #: element loops read each element as that type and write it back as its
     #: bits.
     coop_bits: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
+    #: An int8 op that can round a large carry holds the low 16 bits and
+    #: a second cooperative tensor of the same layout holds the high 16.
+    coop_hi: dict[str, str] = dataclasses.field(default_factory=dict)
+    put_hi: str | None = None
     #: Each MPP root's op M and N, which bound its elements per thread.
     coop_dims: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     #: Each fragment group's accumulator root to its fragment grid ``(rows,
@@ -337,8 +343,12 @@ class EmitState:
     #: form's views then offset their pointers in 32 bits
     #: (:func:`_view_bounds`' ``narrow``).
     index32: bool = False
-    #: The kernel's block sizes (``_BLOCK_SIZE_*``), by name.
+    #: The kernel's fixed steps, including reduction blocks and the core count.
     block_sizes: dict[str, int] = dataclasses.field(default_factory=dict)
+    #: Integer parameters declared int, also when computed by an export.
+    baked_ints: frozenset[str] = frozenset()
+    #: Direct scalar stops bounded by the native launch key.
+    small_stops: frozenset[str] = frozenset()
     #: Whether the range loop being emitted is versioned on its views'
     #: alignment (:func:`_emit_for`): the stepped form's gather and prefetch
     #: then write both versions of their reads (:data:`_PLAIN`).
@@ -355,6 +365,28 @@ class EmitState:
     #: M's tile offset and loop end: the stepped gather loads those rows
     #: unmasked where its view's rows are the tile's (:class:`_StepGather`).
     coop_rows: dict[str, tuple[str, int]] = dataclasses.field(default_factory=dict)
+
+    def coop_element(self, root: str, value: str = "(*_it)", slot: str = "_ei") -> str:
+        """Read the full accumulator at a cooperative element slot."""
+        if (high := self.coop_hi.get(root)) is not None:
+            return f"as_type<int>((uint({high}[{slot}]) << 16) | uint({value}))"
+        bits = self.coop_bits.get(root)
+        if bits is None:
+            return value
+        inner = "*_it" if value == "(*_it)" else value
+        return f"as_type<{bits[0]}>({inner})"
+
+    def put_element(
+        self, dest: str, high: str | None, value: str, slot: str = "_ei"
+    ) -> str:
+        """Store one slot, evaluating the source before changing either half."""
+        if high is None:
+            return f"{dest} = {value};"
+        tmp = self.fresh("_mpp_bits")
+        return (
+            f"{{ uint {tmp} = uint({value}); {dest} = int({tmp} & 65535u); "
+            f"{high}[{slot}] = int({tmp} >> 16); }}"
+        )
 
     def fresh(self, root: str) -> str:
         """``root``, with an underscore added until none of the kernel's
@@ -608,7 +640,7 @@ def _cast_type(value: ast.expr) -> str | None:
 
 def _is_range(it: ast.expr) -> bool:
     """Whether a loop's iterator is ``range(...)`` or ``tl.range(...)``, the
-    loops :func:`_emit_for` writes with an ``int`` offset."""
+    loops :func:`_emit_for` writes with a signed offset."""
     if not isinstance(it, ast.Call):
         return False
     func = it.func
@@ -625,13 +657,13 @@ def _is_range(it: ast.expr) -> bool:
 def index_quotients(stmts: list[ast.stmt]) -> dict[str, tuple[str, int]]:
     """The quotients a kernel indexed in 32 bits divides in 32 bits: names
     assigned once to ``static_cast(long, x) // d``, the 64-bit floor
-    division of a range loop's ``int`` offset ``x`` by a positive literal
+    division of a range loop's offset ``x`` by a positive literal
     ``d`` (``tk.begin // 256``, a K tile's group), and read only as indices:
     in a load's arguments, a store's address and mask, or an MPP run's
-    views.  Such a quotient fits in 32 bits as ``x`` does, and so do the
-    indices it enters under the kernel's 32-bit indexing, whose arithmetic
-    stays in 32 bits once the quotient is an ``int`` (the per-element group
-    loads of a K tile's fold)."""
+    views.  :func:`_emit_for` keeps these candidates only for ``int`` counters.
+    The quotient then fits in 32 bits as ``x`` does, and the indices it
+    enters (the per-element group loads of a K tile's fold) can use
+    32-bit arithmetic throughout."""
     tree = ast.Module(body=list(stmts), type_ignores=[])
     loops = {
         node.target.id
@@ -885,7 +917,7 @@ def _emit_stmts(
                     value = f"as_type<ushort>({value})"
                 elif state.put_type is not None:
                     value = f"static_cast<{state.put_type}>({value})"
-                parts.append(f"{pad}{state.put} = {value};")
+                parts.append(pad + state.put_element(state.put, state.put_hi, value))
             elif _is_call_to(call, LINE_ACC):
                 # A line reduction's fold of its element (fragment_lines).
                 assert isinstance(call, ast.Call) and state.line_acc is not None
@@ -1046,6 +1078,7 @@ def _emit_coop_acc(
         _, _, offset, end = ast.literal_eval(rows_kw)
         dead_rows = (offset, end)
     atom = register_atom(call)
+    high = None
     if atom is not None:
         # An op on register operands (``mpp_registers``): one SIMD group's,
         # its destination typed by its cooperative and device inputs.
@@ -1065,6 +1098,7 @@ def _emit_coop_acc(
         )
     else:
         state.coop_ops[name] = dest_op
+        destination = f"_mpp_op_{gid}.get_destination_cooperative_tensor<{lhs}, {rhs}, {acc_dtype}>()"
         parts.extend(
             [
                 (
@@ -1073,12 +1107,15 @@ def _emit_coop_acc(
                     f"matmul2d_descriptor::mode::{mode});"
                 ),
                 f"{pad}matmul2d<{desc}, execution_simdgroups<{scope}>> _mpp_op_{gid};",
-                (
-                    f"{pad}auto {name} = _mpp_op_{gid}.get_destination_cooperative_"
-                    f"tensor<{lhs}, {rhs}, {acc_dtype}>();"
-                ),
+                f"{pad}auto {name} = {destination};",
             ]
         )
+        if any(
+            k.arg == "split_int" for k in call.keywords
+        ) and not coop_layout.exact_int8_accumulation(state.on_gpu):
+            high = state.fresh(f"_mpp_hi_{gid}")
+            state.coop_hi[name] = high
+            parts.append(f"{pad}auto {high} = {destination};")
     bits = next(
         (ast.literal_eval(k.value) for k in call.keywords if k.arg == "bits"), None
     )
@@ -1103,11 +1140,12 @@ def _emit_coop_acc(
             and carry_src in state.coop_ops
             and state.coop_ops[name] == state.coop_ops[carry_src]
         ), (name, carry_src)
+        value = state.coop_element(carry_src, f"{carry_src}[_e]", "_e")
         parts += [
             f"{pad}#pragma clang loop unroll(full)",
             (
                 f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
-                f"{name}[_e] = {carry_src}[_e];"
+                + state.put_element(f"{name}[_e]", high, value, "_e")
             ),
         ]
     elif seed is None:
@@ -1130,15 +1168,23 @@ def _emit_coop_acc(
                 f"{pad}#pragma clang loop unroll(full)",
                 (
                     f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
-                    f"{name}[_e] = {value};"
+                    + state.put_element(f"{name}[_e]", high, value, "_e")
                 ),
             ]
     else:
         # The staged seed (``mpp_matmul``'s ``_mpp_coop``): every thread's
         # writes are visible before any element reads them, and every element
         # has read the tile before any thread writes it again, as the next
-        # tile of an enclosing loop does.  Elements past a rounded block are
-        # never read, so they keep no value.
+        # tile of an enclosing loop does. A split accumulator propagates
+        # the carry even in rounded slots. Initialize those slots too.
+        if high is not None and name in state.coop_rounded:
+            parts += [
+                f"{pad}#pragma clang loop unroll(full)",
+                (
+                    f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
+                    f"{{ {name}[_e] = 0; {high}[_e] = 0; }}"
+                ),
+            ]
         state.barrier(parts, pad)
         parts.extend(
             _unrolled_elements(
@@ -1146,7 +1192,12 @@ def _emit_coop_acc(
                 name,
                 pad,
                 state,
-                lambda ind: [f"{' ' * ind}*_it = {seed}[_e_m * {block_n} + _e_n];"],
+                lambda ind: [
+                    " " * ind
+                    + state.put_element(
+                        "*_it", high, f"{seed}[_e_m * {block_n} + _e_n]"
+                    )
+                ],
                 clip=True,
             )
         )
@@ -1171,8 +1222,7 @@ def _emit_coop_materialize(
     cols = ast.literal_eval(call.args[2])
     root = state.coop[coop]
     assert state.coop_tile[root][1] == cols
-    bits = state.coop_bits.get(root)
-    element = "*_it" if bits is None else f"as_type<{bits[0]}>(*_it)"
+    element = state.coop_element(root, "*_it")
     state.barrier(parts, pad)
     parts.extend(
         _unrolled_elements(
@@ -1420,7 +1470,6 @@ class _NibbleStage:
             if self.span % per_row == 0:
                 self.per_row = per_row
         self.var, self.pitch = var, pitch
-        self.loop_var, self.step, self.end = "", "", ""
 
     def _bounds(
         self, subs: dict[str, str] | None
@@ -1645,19 +1694,18 @@ class _NibbleStage:
 
     def prefetch(
         self,
-        regs: str,
+        pipe: NibblePipe,
         at: str,
-        defs: list[tuple[str, ast.expr]],
         half: str | None = None,
     ) -> list[str]:
         """Each thread's chunks of the K tile at loop offset ``at``, or of
-        its half ``half``, read into the registers ``regs``: the body's
-        definitions ``defs`` the view reads, and its bounds, computed at
+        its half ``half``, read into the registers ``pipe.regs``: the body's
+        definitions the view reads, and its bounds, computed at
         that offset."""
-        loop_var, nx = self.loop_var, self.nx
+        loop_var, nx, regs = pipe.loop_var, self.nx, pipe.regs
         subs = {loop_var: nx}
-        lines = [f"const int {nx} = {at};"]
-        for name, value in defs:
+        lines = [f"const {pipe.counter} {nx} = {at};"]
+        for name, value in pipe.defs:
             quotient = self.quotients.get(name)
             text = (
                 f"c10::metal::floor_divide(static_cast<int>({nx}), {quotient[1]})"
@@ -1684,15 +1732,12 @@ class _NibbleStage:
             "}",
         ]
 
-    def pipelined(
-        self, regs: str, tile: str, defs: list[tuple[str, ast.expr]]
-    ) -> list[str]:
-        """Every thread writes the chunks it read into ``regs`` a K tile ago
+    def pipelined(self, pipe: NibblePipe, tile: str) -> list[str]:
+        """Every thread writes the chunks it read into ``pipe.regs`` a K tile ago
         into ``tile``, then reads the next K tile's (where the loop has
         one), whose loads are in flight across this tile's barrier and
         run."""
-        inner = [*self.chunk("_q"), *self.store(f"{regs}[_i]", tile)]
-        nxt = f"{self.loop_var} + {self.step}"
+        inner = [*self.chunk("_q"), *self.store(f"{pipe.regs}[_i]", tile)]
         return [
             "#pragma clang loop unroll(full)",
             f"for (uint _i = 0; _i < {self.per_thread()}; _i++) {{",
@@ -1700,26 +1745,24 @@ class _NibbleStage:
             f"    if (_q >= {self.total}u) break;",
             *(f"    {line}" for line in inner),
             "}",
-            f"if ({nxt} < {self.end}) {{",
-            *(f"    {line}" for line in self.prefetch(regs, nxt, defs)),
+            f"if ({pipe.next_offset} < {pipe.end}) {{",
+            *(f"    {line}" for line in self.prefetch(pipe, pipe.next_offset)),
             "}",
         ]
 
-    def write_half(
-        self, regs: str, tile: str, defs: list[tuple[str, ast.expr]], half: str
-    ) -> list[str]:
+    def write_half(self, pipe: NibblePipe, tile: str, half: str) -> list[str]:
         """Every thread writes the chunks of the half ``half`` it read into
-        ``regs`` into ``tile``, then reads the next half's: the K tile's
+        ``pipe.regs`` into ``tile``, then reads the next half's: the K tile's
         next, or the next K tile's first (where the loop has one), whose
         loads are in flight across this half's barrier and steps."""
-        nxt = f"{self.loop_var} + {self.step}"
-        lines = self._half_chunks(half, self.store(f"{regs}[_i]", tile))
+        nxt = pipe.next_offset
+        lines = self._half_chunks(half, self.store(f"{pipe.regs}[_i]", tile))
         halves = self.chunks // self.span
         if halves == 1:
             return [
                 *lines,
-                f"if ({nxt} < {self.end}) {{",
-                *(f"    {line}" for line in self.prefetch(regs, nxt, defs, "0")),
+                f"if ({nxt} < {pipe.end}) {{",
+                *(f"    {line}" for line in self.prefetch(pipe, nxt, "0")),
                 "}",
             ]
         # After the write, load the K tile's next half from device memory
@@ -1732,10 +1775,10 @@ class _NibbleStage:
         at, at_half = f"{self.nx}t", f"{self.nx}h"
         return [
             *lines,
-            f"const int {at} = {last} ? {nxt} : {self.loop_var};",
+            f"const {pipe.counter} {at} = {last} ? {nxt} : {pipe.loop_var};",
             f"const int {at_half} = {last} ? 0 : ({half}) + 1;",
-            f"if ({at} < {self.end}) {{",
-            *(f"    {line}" for line in self.prefetch(regs, at, defs, at_half)),
+            f"if ({at} < {pipe.end}) {{",
+            *(f"    {line}" for line in self.prefetch(pipe, at, at_half)),
             "}",
         ]
 
@@ -1827,12 +1870,17 @@ class NibblePipe:
     """A K loop's pipelined copy of a 4-bit view into two alternating tiles
     (:func:`_pipeline_nibble_stages`): the registers each thread reads its
     chunks of the next K tile into, the loop body's definitions the view
-    reads, the loop's variable, step and end, and its start."""
+    reads, and the loop's counter and bounds. The prefetch takes the same
+    next offset as the loop, including a saturating final increment."""
 
     regs: str
     defs: list[tuple[str, ast.expr]]
-    loop: tuple[str, str, str]
+    loop_var: str
     start: str
+    end: str
+    step: str
+    counter: str
+    next_offset: str
     #: Whether the loop carries the stepped form's activation words across
     #: its K tiles (:func:`_emit_step_run`), read before the loop for the
     #: first.
@@ -1945,8 +1993,12 @@ def _aligned_steps(
 
 def _pipeline_nibble_stages(
     body: list[ast.stmt],
-    loop: tuple[str, str, str],
+    loop_var: str,
     start: str,
+    end: str,
+    step: str,
+    counter: str,
+    next_offset: str,
     pad: str,
     state: EmitState,
 ) -> list[str]:
@@ -1960,12 +2012,7 @@ def _pipeline_nibble_stages(
     next tile's offset: each must be assigned once, at the top of the body
     before the run, from names and constants (:func:`_pure`); a run whose
     view reads another copies its tile at the run, into one tile."""
-    loop_var, _, end = loop
-    assigned: dict[str, int] = {}
-    for stmt in body:
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                assigned[node.id] = assigned.get(node.id, 0) + 1
+    assigned = None
     before: list[str] = []
     for at, stmt in enumerate(body):
         if not (
@@ -1977,6 +2024,14 @@ def _pipeline_nibble_stages(
         nibble = _nibble_run(stmt.value, state)
         if nibble is None or nibble.buffers != 2:
             continue
+        if assigned is None:
+            # Only a pipelined copy needs the whole loop's definitions.
+            assigned = Counter(
+                node.id
+                for child in body
+                for node in ast.walk(child)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            )
         top = {
             s.targets[0].id: s.value
             for s in body[:at]
@@ -1989,12 +2044,13 @@ def _pipeline_nibble_stages(
         defs = _loop_defs(sorted(reads), loop_var, assigned, top)
         if defs is None:
             continue
-        stage.loop_var, stage.step, stage.end = loop
         root = state.fresh(f"{nibble.tile}_")
         regs = f"{root}pf"
         half = "0" if stage.halves else None
-        pipe = state.nibble_pipes[nibble.tile] = NibblePipe(regs, defs, loop, start)
-        first = stage.prefetch(regs, start, defs, half)
+        pipe = state.nibble_pipes[nibble.tile] = NibblePipe(
+            regs, defs, loop_var, start, end, step, counter, next_offset
+        )
+        first = stage.prefetch(pipe, start, half)
         terms = [(stage.args[1 + 4 * d], stage.args[4 + 4 * d]) for d in range(2)]
         terms += [
             (e.elts[0], e.elts[2]) for e in stage.outer if isinstance(e, ast.Tuple)
@@ -2007,7 +2063,7 @@ def _pipeline_nibble_stages(
             nibble.form == 3
             and all(stage.whole)
             and _aligned_steps(
-                terms, loop_var, _loop_step(loop[1], state), {loop_var, *assigned}, 32
+                terms, loop_var, _loop_step(step, state), {loop_var, *assigned}, 32
             )
         ):
             before.append(f"{pad}bool {test} = false;")
@@ -2108,7 +2164,7 @@ def _carry_step_words(
         )
         idle_sg = _idle_sg_cond(m0, block_m, grid_dims[0], atom.m, dead_rows)
     view = _step_view(call)
-    loop_var = pipe.loop[0]
+    loop_var = pipe.loop_var
     # The view's every argument but K's origin and extent, and its outer
     # indices, are the same at every K tile where none reads the loop's
     # names: the next tile's first step then reads the same rows.
@@ -2123,7 +2179,7 @@ def _carry_step_words(
         return []
     ax = state.fresh("_ax")
     subs = {loop_var: ax}
-    lines = [f"const int {ax} = {pipe.start};"]
+    lines = [f"const {pipe.counter} {ax} = {pipe.start};"]
     gather = _StepGather(
         state,
         atom,
@@ -2145,7 +2201,7 @@ def _carry_step_words(
     if gather.width > 1 and _aligned_steps(
         [(view[0][5], view[0][8])],
         loop_var,
-        _loop_step(pipe.loop[1], state),
+        _loop_step(pipe.step, state),
         {loop_var},
         gather.width,
     ):
@@ -2155,7 +2211,7 @@ def _carry_step_words(
         pipe.aligned["gather"] = test
     return [
         *(f"{pad}{line}" for line in declared),
-        f"{pad}if ({pipe.start} < {pipe.loop[2]}) {{",
+        f"{pad}if ({pipe.start} < {pipe.end}) {{",
         *(f"{pad}    {line}" for line in lines),
         *(f"{pad}    {line}" for line in setup),
         *(f"{pad}    {line}" for line in _guarded(gather.live, first)),
@@ -2608,10 +2664,9 @@ def _emit_step_run(
         last = stage.codes - STEP_K
         if carried:
             assert pipe is not None
-            loop_var, step_k, end = pipe.loop
             following = (
                 f"({p}kk + {STEP_K} < {stage.codes}) ? {p}kk + {STEP_K} : "
-                f"(({loop_var}) + ({step_k}) < ({end}) ? {stage.codes} : {p}kk)"
+                f"({pipe.next_offset} < {pipe.end} ? {stage.codes} : {p}kk)"
             )
         else:
             following = f"metal::min({p}kk + {STEP_K}, {last})"
@@ -2686,7 +2741,6 @@ def _emit_step_run(
             barrier,
         ]
     else:
-        stage.loop_var, stage.step, stage.end = pipe.loop
         stage.versioned = state.versioning and "stage" in pipe.aligned
         halves = stage.codes // STEP_HALF
         # The tiles alternate by half, over the K tiles' halves in turn: an
@@ -2695,17 +2749,14 @@ def _emit_step_run(
         h, cur = f"{p}h", f"{p}cur"
         parity = f"({h} & 1)"
         if halves % 2:
-            tile_index = f"((({stage.loop_var}) - ({pipe.start})) / ({stage.step}))"
+            tile_index = f"((({pipe.loop_var}) - ({pipe.start})) / ({pipe.step}))"
             parity = f"(({tile_index} * {halves} + {h}) & 1)"
         lines += [
             "#pragma clang loop unroll(disable)",
             f"for (int {h} = 0; {h} < {halves}; {h}++) {{",
             f"    threadgroup uint* {cur} = {tile} + {parity} * {stage.slots()}u;",
             "    {",
-            *(
-                f"        {line}"
-                for line in stage.write_half(pipe.regs, cur, pipe.defs, h)
-            ),
+            *(f"        {line}" for line in stage.write_half(pipe, cur, h)),
             "    }",
             f"    {barrier}",
             *(f"    {line}" for line in steps(f"{h} * {STEP_HALF}", cur)),
@@ -2771,14 +2822,12 @@ def _emit_coop_run(
                 # The two tiles alternate by K tile: each run writes one from
                 # the registers its copy loaded a K tile ago and then reads it,
                 # the other tile's reads being the previous run's.
-                stage.loop_var, stage.step, stage.end = pipe.loop
-                start = pipe.start
                 cur = f"{state.fresh(f'{tile_name}_')}cur"
-                parity = f"(((({stage.loop_var}) - ({start})) / ({stage.step})) & 1)"
+                parity = f"(((({pipe.loop_var}) - ({pipe.start})) / ({pipe.step})) & 1)"
                 current.append(
                     f"threadgroup uint* {cur} = {tile_name} + {parity} * {stage.slots()}u;"
                 )
-                stage_lines = stage.pipelined(pipe.regs, cur, pipe.defs)
+                stage_lines = stage.pipelined(pipe, cur)
                 handles.append((bound_decls, [], stage.handle(cur)))
         else:
             tile = (tile_dims[2 * i], tile_dims[2 * i + 1])
@@ -2803,6 +2852,19 @@ def _emit_coop_run(
         b_handle,
         f"_mpp_op_{gid}.run({operands[0]}, {operands[1]}, {src.id});",
     ]
+    if (high := state.coop_hi.get(root)) is not None:
+        # Before M5 matmul2d rounds an int8 sum through float. Starting
+        # with just the low bits bounds every partial sum in this tile by
+        # 65535 + 256 * 128**2 < 2**24. Carry into the high bits in uint
+        # after each run, including the borrow for a negative product.
+        low = f"{src.id}[_e]"
+        total = f"(uint({high}[_e]) << 16) + uint({low})"
+        body += [
+            "#pragma clang loop unroll(full)",
+            f"for (ushort _e = 0; _e < {src.id}.get_capacity(); _e++) "
+            f"if ({src.id}.is_valid_element(_e)) "
+            + state.put_element(low, high, total, "_e"),
+        ]
     # An op whose staged tiles are all staged before its loop
     # (``mpp_matmul._hoist_invariant``) reads tiles nothing writes in the
     # loop: the barriers around the loop (:func:`_emit_for`) order them.
@@ -2863,20 +2925,15 @@ def _emit_coop_run(
         state.declare(name)
 
 
-def _range_condition(var: str, end: str, step: ast.expr | None) -> str:
-    """The C condition of a ``range(start, end, step)`` loop over ``var``, as
-    Python's: ``var > end`` for a negative literal step (a descending
-    ``hl.grid``), else ``var < end`` (a tile loop steps by its block size,
-    which is positive)."""
-    if (
+def _descending(step: ast.expr | None) -> bool:
+    """Only a descending ``hl.grid`` takes a negative literal step."""
+    return (
         isinstance(step, ast.UnaryOp)
         and isinstance(step.op, ast.USub)
         and isinstance(step.operand, ast.Constant)
         and type(step.operand.value) is int
         and step.operand.value > 0
-    ):
-        return f"{var} > {end}"
-    return f"{var} < {end}"
+    ) or (isinstance(step, ast.Constant) and type(step.value) is int and step.value < 0)
 
 
 def _emit_for(
@@ -2888,7 +2945,7 @@ def _emit_for(
 ) -> None:
     """Emit MSL for a for-loop.  Supports two iterator shapes:
 
-    - ``range(...)`` / ``tl.range(...)`` → C-style ``for (int v = ..; ...)``
+    - ``range(...)`` / ``tl.range(...)`` → signed C-style for loop
     - ``_helion_mpp_elements(coop, ...)``
       → a loop over a cooperative tensor's elements unrolled over the
       thread's slots (:func:`_unrolled_elements`), with the tensor's names
@@ -2979,7 +3036,7 @@ def _emit_for(
         root = state.coop[coop]
         # A fragment element is read once, as ``_fv``, and written through
         # ``state.put``.
-        element = "_fv" if root in state.fragments else _element_value(root, state)
+        element = "_fv" if root in state.fragments else state.coop_element(root)
         element_subs = {
             **(subs or {}),
             **{name: element for name, r in state.coop.items() if r == root},
@@ -2997,7 +3054,9 @@ def _emit_for(
         partners = mpp_lines.partners_of(stmt)
         if partners and root not in state.fragments:
             element_subs |= {
-                name: f"{r}[_ei]" for name, r in state.coop.items() if r in partners
+                name: state.coop_element(r, f"{r}[_ei]")
+                for name, r in state.coop.items()
+                if r in partners
             }
             # And their held values (``mpp_lines``), at the same slot.
             element_subs |= {
@@ -3040,6 +3099,7 @@ def _emit_for(
             lines: list[str] = []
             # The update's write puts the value back as its bits.
             saved, state.put_bits = state.put_bits, state.coop_bits.get(root)
+            saved_hi, state.put_hi = state.put_hi, state.coop_hi.get(root)
             with state.isolated_scope():
                 own = stmts[:-1] if captured else stmts
                 _emit_stmts(own, lines, indent=ind, state=state, subs=element_subs)
@@ -3049,6 +3109,7 @@ def _emit_for(
                 if tile_store is not None:
                     lines.append(tile_store.put(" " * ind, element_subs))
             state.put_bits = saved
+            state.put_hi = saved_hi
             return lines
 
         if root in state.fragments:
@@ -3107,13 +3168,48 @@ def _emit_for(
         for k in node.iter.keywords
         if k.arg == "steps"
     )
+    counter, saturate = counter_type(
+        args,
+        state.block_sizes,
+        state.split if runs or register_runs else 1,
+        state.baked_ints,
+        it.keywords,
+        state.small_stops,
+    )
+    if counter == "long" and state.quotients:
+        # index_quotients requires a unique definition of the offset. Keep
+        # its original long division in both the body and the prefetch.
+        state.quotients = {
+            name: q for name, q in state.quotients.items() if q[0] != loop_var
+        }
     if runs or register_runs:
-        start, step = split_range(start, step, state.split)
+        start, step = split_range(start, step, state.split, wide=counter == "long")
         state.split_loops.append(loop_var)
+    descending = _descending(args[2] if len(args) >= 3 else None)
+    cond = f"{loop_var} {'>' if descending else '<'} {end}"
+    next_offset = f"{loop_var} + {step}"
+    increment = f"{loop_var} += {step}"
+    if saturate:
+        if counter == "int":
+            next_offset = f"metal::addsat({loop_var}, int({step}))"
+        else:
+            # The unsigned distance is exact even across zero. Avoid
+            # evaluating an overflowing final signed addition.
+            distance = f"ulong({end}) - ulong({loop_var})"
+            stride = f"ulong({step})"
+            if descending:
+                distance = f"ulong({loop_var}) - ulong({end})"
+                stride = f"(0ul - ulong({step}))"
+            next_offset = (
+                f"({distance} <= {stride} ? long({end}) : {loop_var} + ({step}))"
+            )
+        increment = f"{loop_var} = {next_offset}"
     before, top = prefetch_loads(
         stmt.body,
         loop_var,
         end,
+        counter,
+        next_offset if saturate else None,
         pad,
         state,
         lambda body, out, ind, st, extra: _emit_stmts(
@@ -3127,7 +3223,8 @@ def _emit_for(
         loop_var,
         start,
         end,
-        step,
+        counter,
+        next_offset,
         pad,
         state,
         lambda e: _ast_expr_to_msl(e, subs=subs),
@@ -3135,7 +3232,7 @@ def _emit_for(
     piped_nibbles = set(state.nibble_pipes)
     parts += before + tile_before
     parts += _pipeline_nibble_stages(
-        stmt.body, (loop_var, step, end), start, pad, state
+        stmt.body, loop_var, start, end, step, counter, next_offset, pad, state
     )
     # The tiles of the loop's ops that are staged before it are written
     # before the first barrier, and read until the one after it.
@@ -3147,8 +3244,7 @@ def _emit_for(
     )
     if invariant:
         state.barrier(parts, pad)
-    cond = _range_condition(loop_var, end, args[2] if len(args) >= 3 else None)
-    header = f"for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
+    header = f"for ({counter} {loop_var} = {start}; {cond}; {increment}) {{"
     # A loop the tile stash reads its array across (``tile_stash``), and every
     # lane loop inside one (``range``; a device loop's ``tl.range`` keeps its
     # trips): unrolled whole, the array's indices are constants and it stays
@@ -3295,6 +3391,10 @@ def _coop_tile_store(stmt: ast.For, root: str, state: EmitState) -> _TileStore |
     assert isinstance(tile, ast.Tuple)
     *dims, outer, dtype, block_m, block_n = tile.elts
     dtype_name = ast.literal_eval(dtype)
+    # A full-width int may round even on assignment to a cooperative
+    # tensor on older systems. Write it directly from the rejoined slots.
+    if root in state.coop_hi and dtype_name == "int":
+        return None
     if not same_destination_layout(
         op, dtype_name, state.threads // SIMD_WIDTH, state.on_gpu
     ):
@@ -3432,14 +3532,6 @@ def _run_store(
     return _RunStore(
         base, state.tensor_types[base], ptr.right, call.args[1], mask, state.split
     )
-
-
-def _element_value(root: str, state: EmitState) -> str:
-    """An element loop's current element of ``root``, as the value it holds:
-    ``(*_it)``, or for a tensor holding another type's bits, that type's
-    value of them."""
-    bits = state.coop_bits.get(root)
-    return "(*_it)" if bits is None else f"as_type<{bits[0]}>(*_it)"
 
 
 def _element_head(
@@ -3998,10 +4090,11 @@ def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
 def select_masked_loads(
     stmts: list[ast.stmt],
     candidates: frozenset[str],
+    blocked: set[str],
     uniform: frozenset[str],
     inside_slices: Mapping[str, frozenset[str]],
     lane_copies: frozenset[str],
-) -> list[ast.stmt]:
+) -> tuple[list[ast.stmt], set[str]]:
     """Rewrite each masked ``tl.load(buf + offset, mask, other)`` of a buffer
     in *candidates* to ``_helion_masked(tl.load(buf + (offset if mask else
     0)), mask, other)``: load unconditionally, at element 0 when masked off,
@@ -4018,6 +4111,10 @@ def select_masked_loads(
     consecutive elements along ``e`` then keep consecutive addresses, which
     Metal loads together, where a select of the whole offset makes each
     element's address its own.
+
+    Return the statements and the buffers whose selection consulted
+    *blocked*, including those whose possible alias with a writer prevented
+    the selection. The launch plan keys on those decisions.
 
     *candidates* are the buffers with an element 0 that no other parameter
     shares storage with; *uniform* names what every thread of the launch
@@ -4039,6 +4136,7 @@ def select_masked_loads(
     does a load beside its masked use."""
     read_only = read_only_buffers(stmts, candidates)
     alone = standalone_loads(stmts)
+    checked: set[str] = set()
 
     class Select(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -4061,6 +4159,9 @@ def select_masked_loads(
                 and isinstance(ptr.left, ast.Name)
                 and ptr.left.id in read_only
             ):
+                return node
+            checked.add(ptr.left.id)
+            if ptr.left.id in blocked:
                 return node
             if inside is not None:
                 # The load's own in-bounds pointer (``INSIDE_LOAD``): each
@@ -4096,7 +4197,7 @@ def select_masked_loads(
                 keywords=[],
             )
 
-    return [Select().visit(stmt) for stmt in stmts]
+    return [Select().visit(stmt) for stmt in stmts], checked
 
 
 def _inside_term(

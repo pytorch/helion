@@ -132,6 +132,34 @@ def test_configured_free_reduction_reaches_free_axis_refusal(block_size: int) ->
         bound.to_code(helion.Config(block_sizes=[block_size]))
 
 
+@pytest.mark.parametrize(
+    ("extent", "static", "index_type"),
+    [(2**32 + 1, True, "long"), (1024, False, "long"), (1024, True, "uint")],
+)
+def test_wide_rolled_argreduction(extent: int, static: bool, index_type: str) -> None:
+    @helion.kernel(backend="metal", static_shapes=static, index_dtype=torch.int64)
+    def row_extrema(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+        low = torch.empty_like(out)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].argmax(-1)
+            low[rows] = x[rows, :].argmin(-1)
+        return out, low
+
+    # A winning position in the last chunk must survive the collective,
+    # including when a dynamic binding serves both short and long rows.
+    x = torch.empty(1, 1).expand(1, extent)
+    config = helion.Config(block_sizes=[1], reduction_loops=[128])
+    msl = render_msl(row_extrema, (x,), config)
+    body = msl[msl.index("kernel void") :]
+    assert body.count(f"threadgroup {index_type} _red_scratch") == 2
+    for op in ("argmax", "argmin"):
+        assert f"static_cast<{index_type}>({op}_acc_index)" in body
+    if index_type == "long":
+        # The 64-bit SIMD fallback lives in the headers.
+        assert "#include <c10/metal/reduction_utils.h>" in msl
+
+
 def test_runtime_persistent_reduction_remains_refused() -> None:
     @helion.kernel(backend="metal", static_shapes=False)
     def row_sum(x: torch.Tensor) -> torch.Tensor:
