@@ -2896,6 +2896,33 @@ class TestStridedInputs(InductorBackendTestCase):
                 fn, one, two, i, expected=fn(one, two, i), backend=_get_backend()
             )
 
+    def test_a_part_of_a_computed_value(self):
+        # The views count from the start of the value's storage, not of the part.
+        def fn(x, a, wide, w, v):
+            y, z = x * 2, a + 1
+            return (
+                y[512:].as_strided((8,), (1,), 0) + 1,
+                y[::2].as_strided((8,), (3,), 520) + 1,
+                y[512:].as_strided((8,), (1,)) + 1,
+                y.split(256)[1][2:].as_strided((8,), (1,), 0) + 1,
+                y.view(2, 512).unbind(0)[1].as_strided((8,), (3,), 520) + 1,
+                torch.as_strided_copy(z.t()[5:9], (6, 3), (2, 7), 1) + 1,
+                (a[:, :1] - 1).expand(16, 16).as_strided((6,), (2,), 1) + 1,
+                # Inductor pads rows of this length in buffers of its own choice.
+                (wide * 2)[8:].as_strided((2, 1031), (1031, 1), 0) + 1,
+                torch.as_strided_copy((wide * 3)[8:], (2, 1031), (1031, 1), 0) + 1,
+                torch.as_strided_copy(wide * 5, (2, 1031), (1031, 1), 0) + 1,
+                # The view counts elements of half the size.
+                (x * 7)[512:].view(torch.int16).as_strided((8,), (1,), 1) + 1,
+                torch.mv(w, v)[6:].as_strided((4,), (1,), 0) + 1,
+            )
+
+        args = [
+            torch.randint(-8, 9, size, device=DEVICE).float()
+            for size in ((1024,), (16, 16), (16, 1031), (16, 64), (64,))
+        ]
+        self.compile(fn, *args, expected=fn(*args), backend=_get_backend(), tol=0)
+
     def test_a_dynamic_input_shorter_than_its_view(self):
         def fn(x):
             return x.as_strided((3,), (1,)).flip(0) + 1
