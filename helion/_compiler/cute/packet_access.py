@@ -75,6 +75,11 @@ _VECTOR_TYPE = ("ir", "VectorType", "get")
 # ``STORE(block, width, dtype, PTR, value, mask)``.
 PERSISTENT_BRANCH_VEC_LOAD = "_helion_persistent_branch_vec_load"
 PERSISTENT_BRANCH_VEC_STORE = "_helion_persistent_branch_vec_store"
+# The prefix of the trace-time lists that hand the values of an unrolled
+# sweep on (``carry_unrolled_sweeps``).  One loop fills each, so a pass that
+# moves the loop moves its lists with it, and one that keeps the loop's
+# statements in order keeps their contents.
+SWEEP_LIST_PREFIX = "_swept_"
 # Calls that write no tensor besides those the relocation proofs accept:
 # the loops' iterators, a thread's fresh register tensor, the vectorizer's
 # load marker, the register conversions of packed bf16 and fp4, warp

@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import collections
 import operator
+import re
 import textwrap
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -30,6 +31,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.cute import half_extremum_folds
 from helion._compiler.cute import pair_lane_math
 from helion._compiler.cute.autotune.heuristics import _has_lanes_to_pair
@@ -85,8 +87,12 @@ def _run(
     constants: dict[str, int] | None = None,
     parameters: frozenset[str] | None = None,
     constexpr_parameters: frozenset[str] = frozenset(),
+    generated: bool = False,
 ) -> str:
     body = ast.parse(textwrap.dedent(source)).body
+    if generated:
+        # With the nodes that codegen builds: subclasses of ``ast``'s.
+        body = [statement_from_string(ast.unparse(each)) for each in body]
     names = [node for statement in body for node in ast.walk(statement)]
     names = [node for node in names if isinstance(node, ast.Name)]
     bound = {node.id for node in names if isinstance(node.ctx, ast.Store)}
@@ -1169,6 +1175,260 @@ def test_a_widened_bf16_lane_stays_in_its_scalar_add() -> None:
         """
     code = _run(source, tensor_dtypes={"scores": "cutlass.BFloat16"})
     assert code.count(SUB_PAIR) == 1 and "f, f_b = " in code, code
+
+
+_HALVES = """\
+    held = cute.make_rmem_tensor(2, cutlass.Float32)
+    kept = cute.make_rmem_tensor(2, cutlass.Float32)
+    mixed = cute.make_rmem_tensor(2, cutlass.Float32)
+    for v in cutlass.range_constexpr(2):
+        held[v] = cutlass.Float32(cutlass.Uint16(packet[v]).bitcast(HALF))
+        kept[v] = cutlass.Float32((scores.iterator + v).load())
+        mixed[v] = cutlass.Float32(cutlass.Uint16(packet[v]).bitcast(HALF))
+        mixed[v] = cutlass.Float32(cutlass.Uint16(packet[v]).bitcast(OTHER))
+    m = cutlass.Float32(cutlass.Uint16(row[0]).bitcast(HALF))
+    vals = []
+    for v in cutlass.range_constexpr(2):
+        load = cutlass.Uint16(packet[v]).bitcast(HALF)
+        x = cutlass.Float32(load)
+        y = cutlass.Float32(cutlass.Uint16(packet[v + 2]).bitcast(HALF))
+        z = cutlass.Float32(cutlass.Uint16(packet[v + 4]).bitcast(OTHER))
+        r = cutlass.Float32(frag[v])
+"""
+
+
+def _packed(statements: str, half: str = "Float16") -> set[str]:
+    """The names of ``statements`` that pair, beside ``x``, ``y``, ``held[v]``
+    and ``kept[v]``, lanes of type ``half`` widened to fp32, ``z``, one of the
+    other 16-bit type, ``mixed[v]``, one of either, the fp32 lane ``r`` and
+    ``m``, a widened value that all lanes share."""
+    lines = [line.strip() for line in statements.strip().splitlines()]
+    lines += [f"vals.append({line.split(' = ')[0]})" for line in lines]
+    source = _HALVES + "".join(f"        {line}\n" for line in lines)
+    other = "Float16" if half == "BFloat16" else "BFloat16"
+    source = source.replace("HALF", f"cutlass.{half}")
+    code = _run(
+        source.replace("OTHER", f"cutlass.{other}"),
+        tensor_dtypes={"scores": f"cutlass.{half}"},
+        generated=True,
+    )
+    return set(re.findall(r"(\w+), \1_b = cute\.arch\.\w+_packed_f32x2\(", code))
+
+
+def test_a_sum_of_an_fp16_lane_pairs() -> None:
+    # Its scalar form reads the lane from its half of a register (FHADD), but
+    # which of the two is faster depends on the kernel.
+    lines = ["a = x + r", "b = x - r", "c = x + y", "d = r - x", "e = held[v] + m"]
+    assert _packed("\n".join(lines)) == set("abcde")
+
+
+def test_a_long_chain_to_a_half_is_followed_once() -> None:
+    # Longer than Python's stack, and each link is read, by the extrema that
+    # widen ``x``: it takes what the one before it was decided to be.
+    links = 1200
+    lines = ["a = cute.math.fma(x, x, r)", "w0 = x"]
+    for i in range(1, links):
+        lines += [
+            f"w{i} = cutlass.Float32(w{i - 1}) * 1.0",
+            f"b{i} = cute.arch.fmax(w{i}, r)",
+        ]
+    folds = pair_lane_math._folds_to_operand
+    with patch.object(pair_lane_math, "_folds_to_operand", wraps=folds) as steps:
+        assert _packed("\n".join(lines), "BFloat16") == {"a"}
+    assert steps.call_count < 6 * links
+
+
+def test_the_lanes_change_no_answer_that_decides_what_may_pair() -> None:
+    # ``x`` and ``t`` read each other, so what they are typed as depends on the
+    # one asked for first: ``x`` has no type here, and ``a`` stays scalar.
+    source = """\
+t = cutlass.Float32(mp)
+x = t
+t = cute.arch.fmax(x, cutlass.Float32(cp))
+z = cutlass.Float32((cute.arch.thread_idx()[0] * 2) & 1)
+vals = []
+for v in cutlass.range_constexpr(2):
+    u = t
+    r = cutlass.Float32(frag[v])
+    q = r * r - z
+    a = q - x
+    vals.append(cutlass.Float32(a))
+    vals.append(cutlass.Float32(u))
+"""
+    assert SUB_PAIR not in _run(source, parameters=frozenset({"mp", "cp"}))
+
+
+@pytest.mark.parametrize(("saved", "pairs"), [("s", True), ("1.0", False)])
+def test_a_factor_set_ahead_of_the_loop_is_no_constant_of_the_loop(
+    saved: str, pairs: bool
+) -> None:
+    # The loop assigns 1 to ``s``, but ``saved`` is the ``s`` before, and so
+    # ``x * saved`` is an fp32 value; by 1.0 it would be the lane ``x``.
+    source = f"""\
+s = cutlass.Float32(mp)
+saved = {saved}
+vals = []
+for v in cutlass.range_constexpr(2):
+    s = cutlass.Float32(1.0)
+    x = cutlass.Float32(cutlass.Uint16(packet[v]).bitcast(cutlass.BFloat16))
+    a = cute.math.fma(x * saved, x, 0.5)
+    vals.append(a)
+    vals.append(s)
+"""
+    code = _run(source, parameters=frozenset({"mp"}))
+    assert ("cute.arch.fma_packed_f32x2(" in code) is pairs
+
+
+def test_a_sum_of_a_widened_bf16_lane_never_pairs() -> None:
+    # Not even where its scalar form widens the lane first (``r - x`` and
+    # ``x + 0.5``): only fmas depend on what else widens a lane.
+    assert _packed("a = r - x\nb = x + 0.5\nc = x + r", "BFloat16") == set()
+
+
+# Both types: each has an instruction of its own (FHFMA, FHFMA.BF16), and a sum
+# of a bf16 lane never pairs, so that no other test covers the lanes of one.
+@pytest.mark.parametrize("half", ["BFloat16", "Float16"])
+@pytest.mark.parametrize(
+    ("statement", "pairs"),
+    [
+        ("a = cute.math.fma(x, y, r)", False),
+        ("a = cute.math.fma(x, y, 0.5)", False),
+        ("a = cute.math.fma(x, y, -0.5)", False),
+        ("a = cute.math.fma(held[v], kept[v], x)", False),
+        # The scalar form of these widens every lane it reads first as well.
+        ("a = cute.math.fma(x, y, -r)", True),
+        ("a = cute.math.fma(x, r, m)", True),
+        ("a = cute.math.fma(x, z, r)", True),
+        ("a = cute.math.fma(x, mixed[v], r)", True),
+        ("a = cute.math.fma(r, m, x)", True),
+    ],
+)
+def test_an_fma_that_reads_two_lanes_from_their_halves_stays_scalar(
+    statement: str, pairs: bool, half: str
+) -> None:
+    assert _packed(statement, half) == ({"a"} if pairs else set())
+
+
+def test_the_square_of_an_fp16_lane_pairs() -> None:
+    # Its packed fma widens one lane, not two, with one instruction (two for
+    # bf16, where the scalar one is faster).
+    assert _packed("a = cute.math.fma(x, x, r)") == {"a"}
+    assert _packed("a = cute.math.fma(x, x, r)", "BFloat16") == set()
+
+
+@pytest.mark.parametrize(
+    ("other", "pairs"),
+    [
+        # A scalar operation that widens ``x``.
+        ("b = r - x", True),
+        ("b = cute.math.exp2(x)", True),
+        ("b = cute.arch.fmax(x, r)", True),
+        ("b = r - cutlass.Float32(load)", True),
+        ("b = x * v", True),
+        ("b = x + 0.5", True),
+        ("b = x - cutlass.Int32(-2147483648).bitcast(cutlass.Float32)", True),
+        # A sum contracts ``x * r`` or takes ``x`` as its addend (FFMA), and so
+        # does a difference with ``x * y``: only a sum reads that from halves.
+        ("b = x * r + m", True),
+        ("b = r * r + x", True),
+        ("b = x * y - r", True),
+        ("t = x * y\nb = r - t", True),
+        ("b = cute.arch.fmax(x * y, r)", True),
+        ("t = x * y\nb = t + r\nc = t - m", True),
+        ("t = x * y\nb = t + r", False),
+        ("t = x * y\nb = cutlass.Float32(t) + r", False),
+        ("t = x * y\nw = t * 1.0\nb = w + r", False),
+        ("n = -r\nb = cute.math.fma(x, y, n)", True),
+        # One operand of an instruction may read the half, and another not.
+        ("b = cute.math.fma(x, y, x)", True),
+        # NVVM folds these to ``x``, which is a half still, but not to ``-x``.
+        ("w = 1 * x", False),
+        ("w = x / 1", False),
+        ("w = x - 0.0", False),
+        ("w = x + -0.0", False),
+        ("w = -0.0 + x", False),
+        ("w = x + -1e-50", False),
+        ("w = x * -1.0", True),
+        ("w = -0.0 - x", True),
+        # (a negation, no product that the sum could contract)
+        ("b = x + r * -1.0", False),
+        ("b = x + -1.00000001 * r", False),
+        # Other readers of the half widen nothing.
+        ("b = x + r", False),
+        ("b = r + x", False),
+        ("b = x - m", False),
+        ("b = cute.math.fma(x, y, r)", False),
+        ("b = x * y + r", False),
+        ("b = cutlass.BFloat16(x)", False),
+        ("b = x if m > 0 else r", False),
+        ("b = operator.gt(x, m)", False),
+    ],
+)
+def test_an_fma_of_halves_pairs_where_other_arithmetic_widens_them(
+    other: str, pairs: bool
+) -> None:
+    # The square reads one lane, ``x``, and no sum of a bf16 lane pairs.
+    code = _packed(f"a = cute.math.fma(x, x, r)\n{other}", "BFloat16")
+    assert ("a" in code) is pairs
+
+
+def test_an_fma_of_halves_pairs_where_other_pairs_widen_them() -> None:
+    fma = "a = cute.math.fma(x, y, r)"
+    # Packed sums widen what they read, and the scalar ones of bf16 lanes not.
+    assert _packed(f"{fma}\nb = x + r\nc = y - r") == {"a", "b", "c"}
+    assert _packed(f"{fma}\nb = x + r\nc = y - r", "BFloat16") == set()
+    # ``y`` alone would be widened for the fma.
+    assert _packed(f"{fma}\nb = x + r") == {"b"}
+    # Sums that read a running value stay scalar, and read the halves.
+    running = "b = x + acc\nc = y + acc\nacc = cutlass.Float32(frag[v])"
+    assert _packed(f"{fma}\n{running}") == set()
+    assert _packed(f"one = 1.0\nw = y * one\n{fma.replace('y', 'w')}") == set()
+
+
+@pytest.mark.parametrize(
+    ("element", "pairs"),
+    [
+        ("cutlass.Uint16(packet[v]).bitcast(cutlass.BFloat16)", False),
+        ("cutlass.Uint16(packet[v]).bitcast(cutlass.Float16)", True),
+        ("cutlass.Float32(frag[v])", True),
+    ],
+)
+def test_a_list_of_a_sweep_has_the_type_of_its_elements(
+    element: str, pairs: bool
+) -> None:
+    # What ``carry_unrolled_sweeps`` hands on: a widened bf16 lane stays in its
+    # scalar add here too.
+    source = f"""\
+        _swept_x = []
+        for v in cutlass.range_constexpr(2):
+            _swept_x.append({element})
+        m = cutlass.Float32(frag[0])
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(_swept_x[v])
+            d = x - m
+            vals.append(cutlass.BFloat16(d))
+        """
+    assert (SUB_PAIR in _run(source)) is pairs
+
+
+@pytest.mark.parametrize("half", ["BFloat16", "Float16"])
+def test_an_fma_of_halves_that_a_sweep_hands_on_stays_scalar(half: str) -> None:
+    source = f"""\
+        _swept_x = []
+        _swept_y = []
+        for v in cutlass.range_constexpr(2):
+            _swept_x.append(cutlass.Uint16(packet[v]).bitcast(cutlass.{half}))
+            _swept_y.append(cutlass.Uint16(packet[v + 2]).bitcast(cutlass.{half}))
+        vals = []
+        for v in cutlass.range_constexpr(2):
+            x = cutlass.Float32(_swept_x[v])
+            y = cutlass.Float32(_swept_y[v])
+            r = cutlass.Float32(frag[v])
+            a = cute.math.fma(x, y, r)
+            vals.append(cutlass.BFloat16(a))
+        """
+    assert "_packed_f32x2(" not in _run(source)
 
 
 def test_a_quotient_by_a_constant_may_be_a_product() -> None:

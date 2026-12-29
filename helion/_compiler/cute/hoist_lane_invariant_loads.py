@@ -155,7 +155,7 @@ from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .fuse_two_pass_loads import _is_store_call
 from .fuse_two_pass_loads import _tensor_arg_roots
 from .hoist_lane_invariant_reductions import _is_atomic_call
-from .hoist_lane_invariant_reductions import _is_private_store_staging_append
+from .hoist_lane_invariant_reductions import _is_private_append
 from .hoist_lane_invariant_reductions import _mutation_roots
 from .hoist_lane_invariant_reductions import _rmem_declaration
 from .packet_access import call_write_roots
@@ -457,7 +457,7 @@ def _loop_admits_hoisting(
                     node, allow_load=True, allow_reduction=tables
                 )
                 or (tables and _policy_load(node) is not None)
-                or _is_private_store_staging_append(node)
+                or _is_private_append(node)
                 or path in _LOOP_CALLS
                 or _trace_list_append(node, lists) is not None
             ):
@@ -692,7 +692,7 @@ def _loop_invariant_names(
                 stores.append((where, values, node))
             else:
                 stores.extend((where, [arg], node) for arg in node.args)
-        elif isinstance(node, ast.Call) and _is_private_store_staging_append(node):
+        elif isinstance(node, ast.Call) and _is_private_append(node):
             stores.append((None, node.args, node))
         elif (
             isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))

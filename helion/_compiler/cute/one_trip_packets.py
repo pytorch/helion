@@ -109,9 +109,9 @@ from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import PACKET_LOAD_HELPERS
 from .fold_lane_reductions import _exits_lane
-from .fuse_two_pass_loads import _CuteFuseTwoPassLoads
 from .fuse_two_pass_loads import _range_bounds
 from .fuse_two_pass_loads import _tensor_arg_roots
+from .fuse_two_pass_loads import reduction_block_id
 from .lane_loops.tile_trips import _static_int
 from .packet_access import call_write_roots
 from .packet_access import match_packet_access
@@ -841,7 +841,7 @@ def _lane_loops(
             # A reduction loop over an rdim (``roffset_N``) keeps its packets
             # as ``cute_reduction_reloads`` asks (``fuse_two_pass_loads``,
             # ``prefetch_reduction_packets``): "gmem" reloads on purpose.
-            or _CuteFuseTwoPassLoads._reduction_block_id(tile) is not None
+            or reduction_block_id(tile) is not None
         ):
             continue
         bounds = _range(tile, constexpr_values)

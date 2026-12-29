@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 from itertools import starmap
+import logging
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
@@ -50,6 +51,7 @@ from helion._compiler.cute.persistent_branch_vec import (
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import tcgen05_target
 from helion._testing.cute_codegen import without_wide_row_reload_seed
 from helion._testing.cute_row_seed_kernels import argmax_rows
 import helion.language as hl
@@ -1178,21 +1180,90 @@ def test_a_wide_padded_row_gets_the_unrolled_seeds_after_the_others() -> None:
 
 
 @pytest.mark.parametrize(
-    ("width", "vec"),
+    ("width", "vecs"),
     [
-        (192, 8),
+        # A packet of bf16 loads, and one of the fp32 values they become.
+        (192, (8, 4)),
         # 48 elements at 8 or 4 would leave most of the warp without a chunk.
-        (48, 2),
+        (48, (2,)),
     ],
 )
-def test_a_short_padded_row_gets_one_warp_rows(width: int, vec: int) -> None:
-    # One chunk per thread on a warp, four rows per CTA on four warps.
+def test_a_short_padded_row_gets_one_warp_rows(
+    width: int, vecs: tuple[int, ...]
+) -> None:
+    # Chunks on each thread of a warp, four rows per CTA on four warps.
     bound, _args = _rms_bound(width)
-    (seed,) = _family_seeds(bound)
-    assert _layout_of(bound, seed) == ([4], 32, vec, "register")
-    code = bound.to_code(bound.config_spec.normalized_config(seed))
+    seeds = _family_seeds(bound)
+    assert [_layout_of(bound, seed) for seed in seeds] == [
+        ([4], 32, vec, "register") for vec in vecs
+    ]
+    code = bound.to_code(bound.config_spec.normalized_config(seeds[0]))
     assert "block=(32, 4, 1)" in code
-    assert set(_lane_loops(code)) == {f"cutlass.range_constexpr({vec})"}
+    assert set(_lane_loops(code)) == {f"cutlass.range_constexpr({vecs[0]})"}
+
+
+def test_a_full_row_below_the_occupancy_floor_gets_one_warp_rows() -> None:
+    # 768,000 rows of 256: the floor of the outer axis is above one row, so
+    # the older row families decline the kernel.  On [4, 128, 256] they seed it.
+    for batch, layouts in (
+        (6000, [([1, 4], 32, 8, "register"), ([1, 4], 32, 4, "register")]),
+        (4, []),
+    ):
+        x = torch.empty(1, dtype=torch.bfloat16).expand(batch, 128, 256)
+        weight = torch.empty(256, dtype=x.dtype)
+        bound = cpu_bind(_rows_of_two_tile_axes, (x, weight))
+        seeds = bound.config_spec.compiler_seed_configs
+        assert seeds
+        family = [seed for seed in seeds if seed in _family_seeds(bound)]
+        assert [_layout_of(bound, seed) for seed in family] == layouts
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _scanned_rows(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_b, tile_s in hl.tile([x.size(0), x.size(1)]):
+        row = x[tile_b, tile_s, :].to(torch.float32)
+        out[tile_b, tile_s, :] = hl.associative_scan(torch.maximum, row, dim=-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _rows_of_two_loops(x: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
+    for tile_b, tile_s in hl.tile([x.size(0), x.size(1)]):
+        out0[tile_b, tile_s] = x[tile_b, tile_s, :].to(torch.float32).sum(-1)
+    for tile_b, tile_s in hl.tile([x.size(0), x.size(1)]):
+        out1[tile_b, tile_s] = x[tile_b, tile_s, :].to(torch.float32).amax(-1)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "outputs"),
+    [(_scanned_rows, [(6000, 128, 256)]), (_rows_of_two_loops, [(6000, 128)] * 2)],
+)
+def test_a_full_row_whose_emitter_keeps_its_layout_gets_no_seed(
+    kernel: helion.Kernel, outputs: list[tuple[int, ...]]
+) -> None:
+    # row_keeps_requested_threads turns a scanned row and a kernel of several
+    # root loops away, as it does for a padded row.
+    x = torch.empty(1, dtype=torch.bfloat16).expand(6000, 128, 256)
+    args = (x, *(torch.empty(1).expand(shape) for shape in outputs))
+    assert _family_seeds(cpu_bind(kernel, args)) == []
+
+
+def test_a_tile_a_fused_lowering_pins_gets_no_row_seed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Flash attention's backward takes 128 x 128 tiles only: a seed of one row
+    # per CTA would normalize onto them, warning of a config nobody provided.
+    q, k, v, o, do = (
+        torch.empty(1, 2, 256, 64, dtype=torch.bfloat16) for _ in range(5)
+    )
+    lse, delta = (torch.empty(1, 2, 256) for _ in range(2))
+    fn = import_example("attention").attention_backward.fn
+    kernel = helion.kernel(fn, backend="cute", static_shapes=True)
+    with tcgen05_target(), caplog.at_level(logging.WARNING):
+        bound = cpu_bind(kernel, (q, k, v, o, lse, do, delta, 0.125))
+        spec = bound.config_spec
+        assert [item.structural_pin for item in spec.block_sizes] == [128, 128]
+        assert not _family_seeds(bound)
+    assert not [r for r in caplog.records if "normalized onto" in r.getMessage()]
 
 
 def test_a_row_past_256_threads_takes_the_fewest_whole_warps_that_fit() -> None:
@@ -1300,6 +1371,7 @@ def test_a_row_no_seed_holds_unpadded_keeps_its_masked_seeds() -> None:
         ([1, 1], 256, 4, "register"),
         ([1, 1], 256, 1, "register"),
         ([1, 4], 32, 8, "register"),
+        ([1, 4], 32, 4, "register"),
     ]
     assert spec.compiler_seed_configs[-len(seeds) :] == seeds
 

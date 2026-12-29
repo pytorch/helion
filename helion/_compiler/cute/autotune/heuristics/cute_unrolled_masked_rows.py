@@ -15,13 +15,23 @@ register budget) with a 16-byte packet per chunk (DenseNet's BatchNorm over
 a cat of 3136-element channel rows), with half a packet (a 288-channel cat)
 and with scalar lanes, which a row whose index admits no packet takes (a
 [96, 320, 7, 7] BatchNorm's runs of 49 elements); and a short row on one
-warp with a packet per chunk, four rows per CTA on four warps (a 192-wide
-LayerNorm over a cat).  The commits that added them hold the timings.
+warp with a packet or half a packet per chunk, four rows per CTA on four
+warps (a 192-wide LayerNorm over a cat).  The commits that added them hold
+the timings.
+
+A row of a power of two elements holds no masked lane, and the older row
+families seed it, except below the occupancy floor of a large grid
+(``ConfigSpec.raise_grid_block_minimums``): a LayerNorm of [6000, 128, 256]
+has 768,000 rows, its tile axes a floor above one row, and those families
+decline it, so its search started from random configs alone.  Where no
+older family seeds such a row it gets the short row's seeds, which put its
+values in registers on whole warps (``_full_row_layouts``).
 
 Seeds only, appended after every older family (``postprocess_seed_configs``),
 so no default changes.  A seed whose normalized config does not keep the
 row persistent in that layout, on its threads and at its width
-(``cute_config_forms_unrolled_masked_row``: a row an argmin, an
+(``cute_config_forms_unrolled_masked_row``, for a row of a power of two
+elements its gates, ``row_keeps_requested_threads``: a row an argmin, an
 ``hl.reduce`` or a scan reduces, a kernel of several root loops, a row whose
 kernel needs an order across threads beside a tile axis walking lanes) is
 dropped.  Every seed asks for ``register`` reloads: the layout's point is
@@ -61,10 +71,12 @@ from ....._utils import next_power_of_2
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ...reduction_lanes import MAX_VECTOR_ROW_LANES
 from ...reduction_lanes import WARP_THREADS
 from ...reduction_lanes import unrolled_masked_row_lanes
 from ...unpadded_rows import unpadded_row_layout
 from ..search_surface import cute_config_forms_unrolled_masked_row
+from ..search_surface import row_keeps_requested_threads
 from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
 from .cute import _seq_config_list
@@ -135,7 +147,9 @@ def _layouts(extent: int, packet: int) -> list[tuple[int, int, int]]:
     chunk; and a short row on one warp, four rows per CTA, at the
     widest of a packet and its halves down to two elements that divides the
     row and gives more than half the warp a chunk (196 bf16 elements: 4; 48:
-    2; 24: none)."""
+    2; 24: none), and at half that width: the fp32 values of a bf16 row fill
+    a 16-byte packet at four elements (one RMSNorm of 700,000 bf16 rows of 192
+    on a B200: 398 us at eight, 241 at four; eight norms: 210 and 241)."""
     layouts: list[tuple[int, int, int]] = []
     for vec in dict.fromkeys((packet, packet // 2, 1)):
         threads = next(
@@ -153,11 +167,27 @@ def _layouts(extent: int, packet: int) -> list[tuple[int, int, int]]:
         while vec > 2 and (extent % vec or 2 * extent <= WARP_THREADS * vec):
             vec //= 2
         if 2 * extent > WARP_THREADS * vec:
-            layouts.append((WARP_THREADS, vec, SHORT_ROW_WARPS))
+            layouts += [
+                (WARP_THREADS, width, SHORT_ROW_WARPS)
+                for width in (vec, vec // 2)
+                if width > 1
+            ]
     return [
         (threads, vec, rows)
         for threads, vec, rows in layouts
         if unrolled_masked_row_lanes(extent, threads, vec) is not None
+    ]
+
+
+def _full_row_layouts(extent: int, packet: int) -> list[tuple[int, int, int]]:
+    """``_layouts``'s short row for a row of a power of two elements: one
+    warp a row, at the widest packet that gives every thread one, and at
+    half of it."""
+    vec = min(packet, extent // WARP_THREADS)
+    if extent // WARP_THREADS > MAX_VECTOR_ROW_LANES:
+        return []
+    return [
+        (WARP_THREADS, width, SHORT_ROW_WARPS) for width in (vec, vec // 2) if width > 1
     ]
 
 
@@ -230,18 +260,24 @@ def row_seed(
     **knobs: object,
 ) -> tuple[Config, Config] | None:
     """A persistent row family's seed and its normalized config, None where
-    normalization rejects it: ``row`` on ``threads`` threads of
-    ``vec``-element lanes, ``chunk`` in its ``reduction_loops`` slot and
-    ``reloads`` in its ``cute_reduction_reloads`` slot where it has them,
-    ``rows`` the threads and block size of tile blocks (one row per CTA on
-    the others) and the ``knobs``."""
+    normalization rejects it, or where a fused lowering pins a tile block to another
+    size (flash attention's 128 x 128 tile: the seed would normalize onto the pin,
+    warning of a config nobody provided): ``row`` on ``threads`` threads of
+    ``vec``-element lanes, ``chunk`` in its ``reduction_loops`` slot and ``reloads`` in
+    its ``cute_reduction_reloads`` slot where it has them, ``rows`` the threads and
+    block size of tile blocks (one row per CTA on the others) and the ``knobs``."""
     sizes = {
-        item.block_id: 1
+        item.block_id: rows.get(item.block_id, 1)
         for item in spec.block_sizes
         if item.block_id not in spec.reduction_block_ids
     }
+    if any(
+        item.structural_pin not in (None, sizes.get(item.block_id))
+        for item in spec.block_sizes
+    ):
+        return None
     values: dict[str, Any] = {
-        "block_sizes": _seq_config_list(spec.block_sizes, sizes | rows),
+        "block_sizes": _seq_config_list(spec.block_sizes, sizes),
         "num_threads": _seq_config_list(spec.num_threads, {row: threads, **rows}),
         "cute_vector_widths": _seq_config_list(spec.cute_vector_widths, {row: vec}),
         **knobs,
@@ -356,7 +392,8 @@ def unrolled_masked_row_seed_configs(
 
     The unrolled masked row's seeds of the kernel's sole padded
     persistent row (``_layouts``), none where a seed of ``configs`` already
-    holds the row unpadded (``_unpadded_row_seeded``), each kept when its
+    holds the row unpadded (``_unpadded_row_seeded``), or of a row of a
+    power of two elements that ``configs`` does not seed, each kept when its
     normalized config keeps the row persistent in that layout, on the seed's
     threads and at its width, and no seed of ``configs`` equals it.  The
     other blocks take one element each, but a short row's seed puts its four
@@ -368,7 +405,8 @@ def unrolled_masked_row_seed_configs(
         return []
     block_id, extent = row
     stores = _short_store_seeds(env, device_ir, block_id, extent, configs)
-    if extent & (extent - 1) == 0:
+    full = extent & (extent - 1) == 0
+    if full and configs:
         return stores
     packet = _packet_width(env, device_ir, block_id)
     if _unpadded_row_seeded(spec, block_id, extent, packet, configs):
@@ -376,7 +414,8 @@ def unrolled_masked_row_seed_configs(
     choices = spec.cute_vector_widths.block_id_lookup(block_id)._fragment(spec).choices
     looped = block_id in spec.reduction_loops.valid_block_ids()
     seeds: list[Config] = []
-    for threads, vec, rows in _layouts(extent, packet):
+    layouts = _full_row_layouts if full else _layouts
+    for threads, vec, rows in layouts(extent, packet):
         inner = short_row_block(spec, rows) if rows > 1 else None
         found = (
             row_seed(
@@ -398,16 +437,20 @@ def unrolled_masked_row_seed_configs(
         # threads and at its width.  Without this check a row that
         # ``cute_config_forms_unrolled_masked_row`` declines gets seeds that
         # normalize to a rolled loop: three for 64 x 3136 bf16 argmax rows (a
-        # loop of 32) and for two root loops of 3136-wide sums (a loop of
-        # 1024).  No train or carried kernel has such a row;
-        # test_a_padded_row_that_normalization_rolls_gets_no_seed pins the
-        # argmax rows.
+        # loop of 32, test_a_padded_row_that_normalization_rolls_gets_no_seed)
+        # and for two root loops of 3136-wide sums (a loop of 1024).
         if (
             looped
             and spec.reduction_loops.config_get(normalized.reduction_loops, block_id, 0)
             is not None
-        ) or not cute_config_forms_unrolled_masked_row(
-            spec, normalized.config, block_id
+        ) or not (
+            row_keeps_requested_threads(
+                spec, normalized.config, block_id, threads, None
+            )
+            if full
+            else cute_config_forms_unrolled_masked_row(
+                spec, normalized.config, block_id
+            )
         ):
             continue
         if (
