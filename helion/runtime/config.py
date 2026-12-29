@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+from keyword import iskeyword
+import math
 import os
 from pathlib import Path
 import struct
@@ -103,6 +105,77 @@ def _copy_config_structure(value: _ConfigValue) -> _ConfigValue:
             "_ConfigValue", tuple(_copy_config_structure(item) for item in value)
         )
     return value
+
+
+# The key of a float that JSON has no number for (``exact_config_json``).
+_FLOAT_BITS = "float64 bits"
+
+
+def _with_float_bits(value: object) -> object:
+    """``value`` with every NaN and infinity in it as its bits, ``{"float64 bits":
+    "7ff8000000000001"}``.  A dict of that one key goes into another one, so that no
+    two values become the same."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return {_FLOAT_BITS: struct.pack("!d", value).hex()}
+    if isinstance(value, dict):
+        items = {key: _with_float_bits(item) for key, item in value.items()}
+        return {_FLOAT_BITS: items} if items.keys() == {_FLOAT_BITS} else items
+    if isinstance(value, list):
+        return [_with_float_bits(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_with_float_bits(item) for item in value)
+    return value
+
+
+def _from_float_bits(value: object) -> object:
+    """The value that ``_with_float_bits`` wrote as ``value``, a tuple as a list."""
+    if isinstance(value, (list, tuple)):
+        return [_from_float_bits(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    items = value[_FLOAT_BITS] if value.keys() == {_FLOAT_BITS} else value
+    if isinstance(items, str):
+        return struct.unpack("!d", bytes.fromhex(items))[0]
+    return {key: _from_float_bits(item) for key, item in items.items()}
+
+
+def same_config_values(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
+    """Whether ``left == right``, where a NaN equals one of the same bits:
+    ``read_exact_config`` makes a new NaN each time, unequal to all others."""
+    return _with_float_bits(dict(left)) == _with_float_bits(dict(right))
+
+
+def exact_config_json(config: Mapping[str, object]) -> str:
+    """``config`` as JSON, whose value ``read_exact_config`` reads as the same options.
+
+    A tunable can take a NaN or an infinity, for which JSON has no number, and two NaNs
+    of other bits are two kernels.  They are written by their bits, ``{"factor":
+    {"float64 bits": "7ff8000000000001"}}``."""
+    options = {name: _with_float_bits(value) for name, value in config.items()}
+    return json.dumps(options, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def read_exact_config(options: Mapping[str, object]) -> dict[str, object]:
+    """The options of a config from the value of its ``exact_config_json``."""
+    return {name: _from_float_bits(value) for name, value in options.items()}
+
+
+def _python_text(value: object) -> str:
+    """``repr(value)``, but a NaN or an infinity in it as Python reads it back,
+    ``float('inf')``: a search prints its winner to be pasted into a kernel.  Of the
+    bits of a NaN it keeps the sign."""
+    if isinstance(value, float) and not math.isfinite(value):
+        sign = "-" if math.copysign(1.0, value) < 0 else ""
+        return f"float('{sign}{'nan' if math.isnan(value) else 'inf'}')"
+    if type(value) is dict:
+        items = (f"{key!r}: {_python_text(item)}" for key, item in value.items())
+        return f"{{{', '.join(items)}}}"
+    if type(value) is list:
+        return f"[{', '.join(map(_python_text, value))}]"
+    if type(value) is tuple:
+        items = ", ".join(map(_python_text, value))
+        return f"({items},)" if len(value) == 1 else f"({items})"
+    return repr(value)
 
 
 IndexingLiteral = Literal["pointer", "tensor_descriptor", "block_ptr"]
@@ -1494,7 +1567,14 @@ class Config(Mapping[str, object]):
         return f"helion.{self.__str__()}"
 
     def __str__(self) -> str:
-        args = [f"{key}={value!r}" for key, value in sorted(self.config.items())]
+        if not all(name.isidentifier() and not iskeyword(name) for name in self.config):
+            # ``Config(lambda=1)`` is a syntax error.
+            return (
+                f"Config.from_dict({_python_text(dict(sorted(self.config.items())))})"
+            )
+        args = [
+            f"{key}={_python_text(value)}" for key, value in sorted(self.config.items())
+        ]
         return f"Config({', '.join(args)})"
 
     def __eq__(self, other: object) -> bool:
