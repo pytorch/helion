@@ -325,6 +325,7 @@ class CuteTcgen05Config:
         self.prologue_paired_k: bool = False
         self.prologue_paired_half_k: int = 0
         self.contraction_under_device_if: bool = False
+        self.product_in_a_loop: bool = False
         self.prologue_min_bn: int = 8
         self.prologue_side_2d_modes: tuple[str, ...] = ()
         self.prologue_side_2d_itemsizes: tuple[int, ...] = ()

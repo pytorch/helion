@@ -7,6 +7,8 @@ The CPU side, which pins the rendered subtiles, is
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 import torch
 
@@ -15,10 +17,16 @@ from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_mixed_stores import bmm_three_stores
 from helion._testing.cute_mixed_stores import bmm_three_stores_args
+from helion._testing.cute_mixed_stores import mm_add_in_a_loop
 from helion._testing.cute_mixed_stores import mm_and_copy
 from helion._testing.cute_mixed_stores import mm_and_copy_args
 from helion._testing.cute_mixed_stores import mm_mixed_stores
 from helion._testing.cute_mixed_stores import mm_mixed_stores_args
+from helion._testing.cute_mixed_stores import mm_two_stores_in_a_branch
+from helion._testing.cute_mixed_stores import mm_two_stores_in_a_loop
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 pytestmark = [
     skipUnlessBackends(["cute"]),
@@ -131,3 +139,29 @@ def test_aux_only_store_on_other_epilogue_paths_matches_torch(config_kind: str) 
     bound(*args, False)
     torch.testing.assert_close(acc_out, a.float() @ b.float(), atol=1e-2, rtol=1e-3)
     torch.testing.assert_close(aux_out, aux.float() * 2.0, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "rows"),
+    [(mm_two_stores_in_a_branch, 128), (mm_two_stores_in_a_loop, 256)],
+)
+def test_two_stores_in_a_branch_or_a_loop_finish(
+    kernel: Callable[..., None], rows: int
+) -> None:
+    a = torch.randint(-1, 2, (256, 128), device=DEVICE).bfloat16()
+    b = torch.randint(-1, 2, (128, 128), device=DEVICE).bfloat16()
+    acc_out, twice_out = torch.zeros((2, 256, 128), device=DEVICE)
+    kernel(a, b, acc_out, twice_out)
+    expected = a.float() @ b.float()
+    expected[rows:] = 0
+    torch.testing.assert_close(acc_out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(twice_out, expected * 2, atol=0, rtol=0)
+
+
+def test_a_pass_of_a_loop_reads_what_the_last_one_stored() -> None:
+    a = torch.randint(-1, 2, (256, 128), device=DEVICE).bfloat16()
+    b = torch.randint(-1, 2, (128, 128), device=DEVICE).bfloat16()
+    out = torch.ones((256, 128), device=DEVICE)
+    mm_add_in_a_loop(a, b, out)
+    expected = 1 + 3 * (a.float() @ b.float())
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)

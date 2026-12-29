@@ -813,6 +813,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import tcgen05_member_major_offered
         from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
         from .cute_mma import tcgen05_swap_ab_preferred
+        from .loop_nesting import k_loop_in_a_loop
         from .mma_support import cute_fp32_dot_uses_tf32
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
@@ -825,6 +826,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             tuple(block_ids) for block_ids in device_ir.grid_block_ids
         }
         mma_candidates = []
+
+        def runs_again(candidate: _CuteMmaNode, node: torch.fx.Node) -> bool:
+            """Whether a loop of the tile loop runs the product, K loop and all."""
+            return not candidate.operands.has_hier_k and k_loop_in_a_loop(
+                device_ir.graphs, node.graph
+            )
+
         # Candidates whose operand is an in-register integer cast
         # (``_MmaOperandInfo.cast_dtype``): only the register-MMA
         # family lowers them, and it replaces the whole body of ONE
@@ -838,6 +846,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     node, device_ir=device_ir, allow_integer_casts=True
                 )
                 if candidate is None:
+                    continue
+                if candidate.operands.prologue is not None and runs_again(
+                    candidate, node
+                ):
+                    # Only a persistent pipeline has an operand prologue.
                     continue
                 is_k_parts_anchor = (
                     candidate.k_parts is not None
@@ -995,6 +1008,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             ]
             cast_candidates = []
             gemm_body = one_gemm_body()
+        config_spec.tcgen05.product_in_a_loop = any(
+            runs_again(candidate, node)
+            for candidate, _lhs, _rhs, node in mma_candidates
+        )
         # A contraction under an ``if`` the device decides compiles on the
         # flat one-CTA tile alone (KNOWN_GAPS.md,
         # cute-persistent-tcgen05-contraction-under-an-if): the planner's
@@ -2391,34 +2408,20 @@ def restrict_tcgen05_multi_root_search(
 ) -> None:
     """Multi-root kernels after the shared-pid ``xyz`` disallow: tcgen05
     search keeps persistent pid types out, and an ``hl.barrier()`` chain
-    publishes the plain phases' layout knobs."""
+    publishes the plain phases' layout knobs. A kernel with a product in a loop
+    of the tile loop has no persistent pid types either."""
     env = CompileEnvironment.current()
     config_spec = env.config_spec
     if len(device_ir.root_ids) > 1 and cute_env_state(env).fission_plan is None:
-        if config_spec.tcgen05.search_enabled:
-            # The tcgen05 persistent launch grid is derived from a single
-            # root's PID space today. Keep persistent pid types out of
-            # multi-root autotune until the scheduler/grid spans all cases.
-            non_persistent_pid_types = tuple(
-                pid_type
-                for pid_type in config_spec.allowed_pid_types
-                if pid_type not in ("persistent_blocked", "persistent_interleaved")
-            )
-            if not non_persistent_pid_types:
-                raise exc.InvalidConfig(
-                    "CuTe tcgen05 multi-root kernels do not support "
-                    "persistent pid types yet, and no non-persistent "
-                    "pid type is available. Disable forced/distributed "
-                    "persistent-only mode or use a single root loop."
-                )
-            for pid_type in config_spec.allowed_pid_types:
-                if pid_type not in non_persistent_pid_types:
-                    config_spec.disallowed_pid_type_reasons.setdefault(
-                        pid_type,
-                        "CuTe tcgen05 multi-root kernels do not support "
-                        "persistent pid types yet (single-root launch grid)",
-                    )
-            config_spec.allowed_pid_types = non_persistent_pid_types
+        # The tcgen05 persistent launch grid is derived from a single
+        # root's PID space today. Keep persistent pid types out of
+        # multi-root autotune until the scheduler/grid spans all cases.
+        _keep_persistent_pid_types_out(
+            config_spec,
+            "multi-root kernels",
+            why="single-root launch grid",
+            instead="use a single root loop",
+        )
         if config_spec.tcgen05.search_enabled and env.has_barrier:
             # The flat chain launches every ``hl.barrier()`` phase on its
             # own; a phase without a matmul keeps the SIMT layout knobs
@@ -2427,6 +2430,42 @@ def restrict_tcgen05_multi_root_search(
             from .materialized_mma import register_plain_barrier_phases
 
             register_plain_barrier_phases(env, device_ir)
+    if config_spec.tcgen05.product_in_a_loop:
+        # The warps of a persistent launch each walk the tiles on their own,
+        # and the K loop has to be a statement of the tile loop there.
+        _keep_persistent_pid_types_out(
+            config_spec,
+            "kernels with a product in a loop of the tile loop",
+            why="each warp walks the tiles",
+            instead="take the product out of the loop",
+        )
+
+
+def _keep_persistent_pid_types_out(
+    config_spec: ConfigSpec, kernels: str, *, why: str, instead: str
+) -> None:
+    if not config_spec.tcgen05.search_enabled:
+        return
+    non_persistent_pid_types = tuple(
+        pid_type
+        for pid_type in config_spec.allowed_pid_types
+        if pid_type not in ("persistent_blocked", "persistent_interleaved")
+    )
+    if not non_persistent_pid_types:
+        raise exc.InvalidConfig(
+            f"CuTe tcgen05 {kernels} do not support "
+            "persistent pid types yet, and no non-persistent "
+            "pid type is available. Disable forced/distributed "
+            f"persistent-only mode or {instead}."
+        )
+    for pid_type in config_spec.allowed_pid_types:
+        if pid_type not in non_persistent_pid_types:
+            config_spec.disallowed_pid_type_reasons.setdefault(
+                pid_type,
+                f"CuTe tcgen05 {kernels} do not support "
+                f"persistent pid types yet ({why})",
+            )
+    config_spec.allowed_pid_types = non_persistent_pid_types
 
 
 def record_tile_loop_facts(

@@ -10,6 +10,7 @@ instead of reading a collective-matmul placeholder. The GPU side is
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -26,15 +27,20 @@ from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_mixed_stores import bmm_three_stores
 from helion._testing.cute_mixed_stores import bmm_three_stores_args
+from helion._testing.cute_mixed_stores import mm_add_in_a_loop
 from helion._testing.cute_mixed_stores import mm_and_copy
 from helion._testing.cute_mixed_stores import mm_and_copy_args
 from helion._testing.cute_mixed_stores import mm_mixed_stores
 from helion._testing.cute_mixed_stores import mm_mixed_stores_args
 from helion._testing.cute_mixed_stores import mm_reread_output
+from helion._testing.cute_mixed_stores import mm_two_stores_in_a_branch
+from helion._testing.cute_mixed_stores import mm_two_stores_in_a_loop
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from helion.runtime.kernel import BoundKernel
 
 CPU_DEVICE = "cpu"
 
@@ -363,3 +369,97 @@ def test_copy_loaded_before_the_k_loop_is_not_an_epilogue_store() -> None:
     facts = tcgen05.rowvec_aux_facts
     assert facts is not None and facts.output_count == 1
     assert not tcgen05.aux_kernel_detected
+
+
+@functools.cache
+def _default_render(kernel: helion.Kernel) -> tuple[BoundKernel, str]:
+    a = torch.empty((256, 128), dtype=torch.bfloat16)
+    b = torch.empty((128, 128), dtype=torch.bfloat16)
+    outputs = torch.empty((len(kernel.signature.parameters) - 2, 256, 128)).unbind()
+    bound = kernel._bind_isolated((a, b, *outputs))
+    return bound, bound.to_code(bound.config_spec.default_config())
+
+
+@pytest.mark.parametrize("kernel", [mm_two_stores_in_a_branch, mm_two_stores_in_a_loop])
+def test_a_block_frees_the_accumulator_behind_its_last_store(
+    kernel: helion.Kernel,
+) -> None:
+    """The loop of the second store loaded TMEM that was free already. The GPU
+    never finished it."""
+    _, code = _default_render(kernel)
+    loads = [
+        found.start()
+        for found in re.finditer(r"cute\.copy\(tcgen05_tiled_copy_t2r", code)
+    ]
+    assert len(loads) == 2
+    assert loads[-1] < code.index("tcgen05_tmem_allocator.free(")
+
+
+@pytest.mark.parametrize("scheduler_warps", [0, 1])
+def test_a_pass_of_a_loop_invalidates_the_barriers_that_it_sets_up(
+    scheduler_warps: int,
+) -> None:
+    """The next pass sets them up again. PTX leaves that undefined for a valid
+    barrier, and the GPU never finished it."""
+    bound, code = _default_render(mm_two_stores_in_a_loop)
+    if scheduler_warps:
+        config = bound.config_spec.default_config().config
+        config["tcgen05_strategy"] = "role_local_with_scheduler"
+        config["tcgen05_warp_spec_scheduler_warps"] = scheduler_warps
+        code = bound.to_code(helion.Config.from_dict(config))
+    set_up = re.findall(r"(\w+) = \S+\.create\(.*barrier_storage=", code)
+    assert len(set_up) == 2 + scheduler_warps
+    (ended,) = re.findall(r"\.end_pass\((.*), tma=True\)", code)
+    assert sorted(ended.split(", ")) == sorted(set_up)
+
+
+def test_a_pass_without_tma_has_no_store_to_wait_for() -> None:
+    """The threads load and store the tiles of a size that TMA cannot read in
+    whole tiles. The wait cost 10 of 53 us there."""
+    a = torch.empty((200, 100), dtype=torch.bfloat16)
+    b = torch.empty((100, 72), dtype=torch.bfloat16)
+    bound = mm_add_in_a_loop._bind_isolated((a, b, torch.empty((200, 72))))
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "tcgen05" in code and "tma_" not in code.replace("tma_warp", "")
+    assert ", tma=False)" in code
+
+
+def test_a_product_in_a_loop_has_no_persistent_launch() -> None:
+    """The warps of one walk the tiles on their own, and the K loop has to be a
+    statement of the tile loop."""
+    for kernel, persistent in (
+        (mm_two_stores_in_a_branch, True),
+        (mm_two_stores_in_a_loop, False),
+    ):
+        pid_types = _default_render(kernel)[0].config_spec.allowed_pid_types
+        assert any(p.startswith("persistent") for p in pid_types) is persistent
+
+
+def test_a_product_in_a_loop_has_no_split_k() -> None:
+    """The CTAs of a tile do not wait for each other between passes, so one
+    would write its next partial sum over one that is not added up yet."""
+    tcgen05 = _default_render(mm_add_in_a_loop)[0].config_spec.tcgen05
+    assert tcgen05.product_in_a_loop
+    assert not tcgen05.split_k_plain_body
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _relu_mm_in_a_loop(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        for _ in hl.tile(3, block_size=1):
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                left = torch.relu(a[tile_m, tile_k])
+                acc = torch.addmm(acc, left, b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc
+
+
+def test_a_product_with_a_prologue_keeps_its_tensor_cores_in_a_loop() -> None:
+    """Only a persistent launch has a pipeline with an operand prologue. The
+    search took the product for one, had no such launch to offer, and left it to
+    scalar loops, 4x slower."""
+    bound, code = _default_render(_relu_mm_in_a_loop)
+    assert not bound.config_spec.tcgen05.product_in_a_loop
+    assert "tcgen05" in code

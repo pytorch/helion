@@ -1309,9 +1309,10 @@ def _codegen_cute_store_tcgen05_tile(
         df.cute_state.tcgen05.emitted_row_reduction_stores.update(
             sink.store for sink in riders
         )
-    # The first store of an accumulator owns the matmul's one-shot teardown
-    # (the drain and the TMEM free).
-    owns_matmul_teardown = not is_secondary_store
+    # The matmul's one-shot teardown: the drain and the TMEM free.
+    owns_matmul_teardown = df.cute_state.owns_tcgen05_teardown(
+        tcgen05_value, is_secondary=is_secondary_store, is_final=is_final_store
+    )
     if tcgen05_value.member_major:
         # Member-major tiles run one member's store per tile (guarded by the
         # tile's member index), so each store waits for the accumulator and
@@ -10110,8 +10111,8 @@ def _codegen_cute_store_tcgen05_tile(
         # The lifecycle teardown places the tail against the TMEM dealloc.
         tma_store_post_loop_tail = tma_store_pipeline_tail
     if not owns_matmul_teardown:
-        # The matmul drain + TMEM-free teardown is one-shot and owned by the
-        # primary store. Each separately hoisted output pipeline still needs
+        # The matmul drain + TMEM-free teardown is one-shot and owned by
+        # another store. Each separately hoisted output pipeline still needs
         # its own drain before the kernel returns.
         post_loop_stmts = (
             [statement_from_string(tma_store_post_loop_tail)]
