@@ -1784,6 +1784,84 @@ def channel_cat_case():
     return fn, (x, y, w, b)
 
 
+def check_rdim_parts(test: InductorBackendTestCase, backend: str) -> None:
+    def stats(a, b):
+        t = torch.cat((a, b), -1).float()
+        return t.amin(-1), t.amax(-1), t.sum(-1)
+
+    # A gap between neighboring rdims, with offsets into the allocations.
+    # The finite terms cancel across the cut, exactly in fp32. A NaN in
+    # either half must reach both extrema, even in the combining step.
+    a = torch.randint(1, 64, (37, 112), device=DEVICE, dtype=torch.float16)
+    b = -a
+    a[0, 8] = float("nan")
+    b[1, 103] = float("nan")
+    (source,) = test.compile(stats, a[:, 8:104], b[:, 8:104], backend=backend, tol=0)
+    test.assertNotIn("extra_mask=", source)
+    test.assertIn("torch.maximum(", source)
+    test.assertIn("torch.minimum(", source)
+
+    # Powers of two, whose products are exact in any order, and a bit in the one
+    # half, in the other, or in none.
+    def reduced(reduce, a, b):
+        return reduce(torch.cat((a, b), -1), -1)
+
+    exponents = torch.randint(0, 2, (37, 96), device=DEVICE)
+    bits = torch.eye(37, 96, device=DEVICE, dtype=torch.bool)
+    bits[:20] = False
+    for reduce, part in ((torch.prod, exponents.float().exp2()), (torch.any, bits)):
+        fn = functools.partial(reduced, reduce)
+        (source,) = test.compile(fn, part, part.flip(0), backend=backend, tol=0)
+        test.assertNotIn("extra_mask=", source)
+
+    # An rdim of only -inf is nan, one with one finite part is that part's softmax.
+    scores = torch.randn(37, 192, device=DEVICE)
+    scores[0], scores[1, :96], scores[2, 96:] = (-math.inf,) * 3
+    softmax = lambda a, b: torch.cat((a, b), -1).softmax(-1)  # noqa: E731
+    halves = scores[:, :96].contiguous(), scores[:, 96:].contiguous()
+    (source,) = test.compile(softmax, *halves, backend=backend, tol=1e-6)
+    test.assertNotIn("extra_mask=", source)
+
+    # A cat of a cat, and a result that takes over the buffer of the variance.
+    def spread(a, b, c):
+        return torch.cat((torch.cat((a, b), -1), c), -1).std(-1)
+
+    thirds = [
+        part.contiguous() for part in torch.randn(37, 96, device=DEVICE).split(32, 1)
+    ]
+    (source,) = test.compile(spread, *thirds, backend=backend, tol=1e-5)
+    test.assertNotIn("extra_mask=", source)
+
+    def norm(a, b):
+        t = torch.cat((a, b), -1).float()
+        var, mean = torch.var_mean(t, -1, correction=0, keepdim=True)
+        return (t - mean) * torch.rsqrt(var + 1e-5)
+
+    # Each part is constant along r. The global variance is nonzero;
+    # summing deviations from each part's own mean would give zero.
+    a = torch.zeros(37, 96, device=DEVICE, dtype=torch.bfloat16)
+    b = torch.ones_like(a)
+    (source,) = test.compile(norm, a, b, backend=backend, tol=1e-5)
+    test.assertNotIn("extra_mask=", source)
+    test.assertIn("out0[tile_x, :] =", source)
+    test.assertIn("out1[tile_x, :] =", source)
+
+    def affine_norm(a, b, w, bias):
+        return F.layer_norm(torch.cat((a, b), -1).float(), (192,), w, bias)
+
+    # Each sweep of 32 must advance within the right half of w and bias: the view
+    # of w[96:192], in4[:], alongside b[tile_x, :].
+    w = torch.arange(192, device=DEVICE, dtype=torch.float32) / 128
+    pinned = helion.Config(block_sizes=[1], reduction_loops=[32])
+    with patch("helion.kernel", functools.partial(helion.kernel, config=pinned)):
+        (affine,) = test.compile(
+            affine_norm, a, b, w, w.flip(0), backend=backend, tol=1e-5
+        )
+    test.assertNotIn("extra_mask=", affine)
+    for i in range(2, 6):
+        test.assertEqual(affine.count(f" = in{i}[:]\n"), 1)
+
+
 def check_channel_cat_segments(test: InductorBackendTestCase, backend: str) -> None:
     """The cat's two parts are emitted as segments of the channel axis
     (HelionKernel.pointwise_segment()): the kernel tiles 32 channels, and
@@ -3805,6 +3883,23 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         (source,) = self.compile(fn, *args, tol=1e-4, backend="cute")
         self.assertIn("out0[tile_y, tile_x, 0:128] = ", source)
         self.assertIn("out0[tile_y, tile_x, 128:256] = ", source)
+
+    def test_rdim_parts(self):
+        check_rdim_parts(self, "cute")
+
+    def test_a_very_long_variance_over_parts(self):
+        # w names the rdim of 24576, so the parts are one block, past the length
+        # that stock keeps one: its sums take both parts, for a scaled mean and a
+        # corrected two-pass. A constant rdim normalizes to 0, as in eager.
+        def norm(a, b, w):
+            return F.layer_norm(torch.cat((a, b), -1), w.shape, w, eps=1e-12)
+
+        part = (1 + torch.rand(37, 1, device=DEVICE)).expand(-1, 12288).contiguous()
+        w = torch.ones(24576, device=DEVICE)
+        with config.patch(split_reductions=False):
+            (source,) = self.compile(norm, part, part.clone(), w, backend="cute", tol=0)
+        self.assertNotIn("extra_mask=", source)
+        self.assertEqual(source.count("torch.sum("), 4)
 
     def test_channel_cat_segments(self):
         check_channel_cat_segments(self, "cute")
@@ -7298,6 +7393,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertIn("out0[tile_y, tile_x, 0:128] = ", source)
         self.assertIn("out0[tile_y, tile_x, 128:256] = ", source)
         self.assertNotIn("rdim", source)
+
+    def test_rdim_parts(self):
+        check_rdim_parts(self, "triton")
 
     def test_channel_cat_segments(self):
         check_channel_cat_segments(self, "triton")
