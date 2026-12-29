@@ -48,6 +48,7 @@ from ....language import _tracing_ops
 from ....language import memory_ops
 from ....language import scan_ops
 from ....runtime.config import Config
+from ....runtime.config import same_config_values
 from ...autotuner_heuristics.registry import AutotunerHeuristic
 from ...compile_environment import FixedBlockSizeSource
 from ..fragment_dot_support import fragment_half_dot_supported
@@ -690,11 +691,11 @@ def _widest_inner_tile(spec: ConfigSpec, carrier: Config) -> Config | None:
             _, normalized = generation.strict_config_pair(Config.from_dict(candidate))
         except InvalidConfig:
             break
+        others = (set(normalized.config) | set(carrier.config)) - {"block_sizes"}
         if (
-            any(
-                normalized.config.get(key) != carrier.config.get(key)
-                for key in set(normalized.config) | set(carrier.config)
-                if key != "block_sizes"
+            not same_config_values(
+                {key: normalized.config.get(key) for key in others},
+                {key: carrier.config.get(key) for key in others},
             )
             or cast("list[int]", normalized.config["block_sizes"])[-1] != size
         ):
