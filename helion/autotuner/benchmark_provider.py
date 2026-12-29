@@ -1248,36 +1248,58 @@ class _FaultedKernels:
     configs: ConfigSet = dataclasses.field(default_factory=ConfigSet)
     functions: dict[int, object] = dataclasses.field(default_factory=dict)
     sources: set[str] = dataclasses.field(default_factory=set)
-    # Trials must release their callables and device allocations. Only
-    # reference a function weakly from the shared record of a larger run.
+    # Trials must release their callables and device allocations. Share
+    # functions weakly except when neither a weakref nor a source exists.
     shared_functions: weakref.WeakValueDictionary[int, object] = dataclasses.field(
         default_factory=weakref.WeakValueDictionary
     )
+    _opaque_functions: dict[int, object] = dataclasses.field(default_factory=dict)
+    _is_stage: bool = False
 
     def next_stage(self) -> _FaultedKernels:
-        """Share config and source identities, with fresh local strong refs."""
+        """Share fault identities with a trial or a nested search stage."""
         return _FaultedKernels(
             configs=self.configs,
             sources=self.sources,
             shared_functions=self.shared_functions,
+            _opaque_functions=self._opaque_functions,
+            _is_stage=True,
         )
 
+    def release_opaque_functions(self) -> None:
+        """Only the outer search can release identities needed by later stages."""
+        if self._is_stage or not self._opaque_functions:
+            return
+        # Handoff confirmation runs fresh providers even after an early stop.
+        if (session := _active_handoff.get()) is not None:
+            session.fault_cleanup.callback(self._opaque_functions.clear)
+        else:
+            self._opaque_functions.clear()
+
     def remember(self, fn: object, backend: Backend) -> None:
-        self.functions[id(fn)] = fn
+        key = id(fn)
         source = backend.generated_source_hash(fn)
         if source is not None:
             self.sources.add(source)
-        # Some callable objects have no weak-reference slot.
-        with contextlib.suppress(TypeError):
-            self.shared_functions[id(fn)] = fn
+        try:
+            self.shared_functions[key] = fn
+        except TypeError:
+            if source is None:
+                # An id alone can be reused. Keep this reference only in
+                # the shared table so one clear releases it for every stage.
+                self._opaque_functions[key] = fn
+                return
+        self.functions[key] = fn
 
     def matches(self, config: Config, fn: object, backend: Backend) -> bool:
         """Check an identity and remember any newly recognized config alias."""
         if config in self.configs:
             return True
+        key = id(fn)
         if (
-            id(fn) in self.functions
-            or (fn is not None and self.shared_functions.get(id(fn)) is fn)
+            key in self.functions
+            or key in self._opaque_functions
+            or (fn is not None and self.shared_functions.get(key) is fn)
             or (self.sources and backend.generated_source_hash(fn) in self.sources)
         ):
             # This alias can also appear in a later config-only fallback.
