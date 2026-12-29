@@ -209,7 +209,8 @@ def _standalone_validate_one_device(
 def _standalone_validate_mma_dag_aliases(
     args: Sequence[object], indices: tuple[int, ...], stored: tuple[bool, ...]
 ) -> None:
-    """The cute_mma_dag alias guard: the byte span of every tensor argument
+    """The cute_mma_dag alias guard, without its proof for columns of one matrix
+    (``MmaDagAliasGuard``), which an export refuses: the byte span of every tensor argument
     the kernel stores to is disjoint from every other tensor argument's
     (the kernel was compiled against distinct storages and reads them as
     such; two loads may alias)."""

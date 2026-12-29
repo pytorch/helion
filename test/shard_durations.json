@@ -276,6 +276,7 @@
  "test/test_cute_mma_batch_scalars.py": 60.6,
  "test/test_cute_mma_dag.py": 227.5,
  "test/test_cute_mma_dag_byte_operands_gpu.py": 6.2,
+ "test/test_cute_mma_dag_column_views.py": 2.8,
  "test/test_cute_mma_dag_dynamic_extent.py": 14.0,
  "test/test_cute_mma_dag_gathered_rows.py": 286.3,
  "test/test_cute_mma_dag_grouped_aux.py": 13.2,

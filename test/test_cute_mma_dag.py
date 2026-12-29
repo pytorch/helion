@@ -6338,7 +6338,8 @@ def test_the_alias_guard_refuses_a_stored_argument_that_overlaps_another() -> No
     strided = torch.empty((2, 8, 64, 128), dtype=torch.bfloat16)
     guard.check((strided[..., :64], strided[..., 64:], h, s, s2))
     # Spans follow the view: a strided stored view whose span covers a
-    # loaded tensor's bytes is refused even where no element coincides.
+    # loaded tensor's bytes is refused even where no element coincides (this
+    # plan names no ``column_layouts``).
     both = torch.empty((2, 128), dtype=torch.float32)
     with pytest.raises(BackendUnsupported, match="'s_in' and 's_out' alias"):
         guard.check((k, v, h, both[:, 1::2], both[:, 0::2]))
