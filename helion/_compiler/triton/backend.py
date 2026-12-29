@@ -36,6 +36,8 @@ from ..output_code_utils import compiled_scopes
 from ..output_code_utils import global_name_accesses
 from ..output_code_utils import inlined_module_statements
 from ..output_code_utils import private_module_statements
+from .loop_starts import name_loop_starts_apart
+from .loop_starts import surroundings
 from .online_softmax import fold_online_softmax
 from .spin_loops import pin_spin_loops_of
 
@@ -298,6 +300,7 @@ class TritonBackend(Backend):
     def pipeline_loops(
         self, body: list[ast.stmt], device_function: DeviceFunction
     ) -> list[ast.stmt]:
+        body = name_loop_starts_apart(body, lambda: surroundings(device_function))
         # Keep Triton's pipeliner off loops holding a wait it would move
         # loads across.
         if not self.compiler_pipelines_ranges:
@@ -583,6 +586,12 @@ class TritonBackend(Backend):
     def dynamo_inline_capture_loses_view_writes(self) -> bool:
         return True
 
+    @property
+    def lowers_device_assertions(self) -> bool:
+        # Triton's own assertion: other backends that derive from this one have
+        # compilers of their own.
+        return self.name == "triton"
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         if node.meta.get("singleton_combine_view"):
             from ..aten_lowering import alias_lowering
@@ -594,6 +603,13 @@ class TritonBackend(Backend):
             from .aten_lowering import cat_lowering
 
             return cat_lowering
+        if (
+            node.target is torch.ops.aten._assert_async.msg
+            and self.lowers_device_assertions
+        ):
+            from .aten_lowering import DeviceAssertionLowering
+
+            return DeviceAssertionLowering(node)
         if node.target is torch.ops.aten.sort.stable:
             from ..aten_lowering import sort_lowering
             from ..indexing_strategy import may_hold_padding_lanes
@@ -1522,9 +1538,7 @@ class TritonBackend(Backend):
         Helion's wrappers of Inductor's helpers, which run as compiled
         Triton does there and are Inductor's when compiled.  Gluon and
         TileIR kernels, which it does not run, call Inductor's, as before
-        the wrappers.  A kernel in which ``helion_triton_helpers`` can be
-        another binding (KNOWN_GAPS.md,
-        kernel-named-like-a-triton-import-breaks-its-device-code) calls
+        the wrappers. A kernel that reserves ``helion_triton_helpers`` calls
         copies of the wrappers in its own module
         (``_copied_argreduce_helpers``): the kernel's host or device
         function takes the name, its host code binds or reads it (a
@@ -2069,6 +2083,7 @@ class GluonBackend(TritonBackend):
     ) -> list[ast.stmt]:
         from .gluon_pipeline import software_pipeline
 
+        body = name_loop_starts_apart(body, lambda: surroundings(device_function))
         return software_pipeline(body, device_function)
 
     def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:

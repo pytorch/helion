@@ -37,7 +37,7 @@ DEFAULT_OPTIONS: dict[str, object] = {
     #                    autotuner_fn=helion.inductor.tuner.autotuner_fn)
     #     def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     "cuda_backend": "helion",
-    # No device assert of an indirect index, which a Helion kernel cannot emit.
+    # No device assert of an indirect index: a Helion kernel checks no index of a lane.
     # Without it, x[i] fails the compile with "Unsupported: check_bounds", for
     # the check Inductor's Triton kernel makes of i:
     #     tl.device_assert(((0 <= tmp4) & (tmp4 < 64)) | ~(xmask), "index out ...")

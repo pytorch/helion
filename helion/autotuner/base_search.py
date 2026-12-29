@@ -282,9 +282,10 @@ _FINAL_SELECTION_RESERVE_FRACTION = 0.25
 # the search found (``PopulationBasedSearch._shortlisted_pinned``).
 _FINAL_SELECTION_SEED_FLOOR = 4
 # Under a wall-clock budget the initial population spends at most this share
-# of the search phase (the budget minus the final-selection reserve) before it
-# is cut to the configs attempted so far, so the search generations that
-# refine the population's best keep at least as much time as it took (see
+# of what its first config leaves of the search phase (the budget minus the
+# final-selection reserve) before it is cut to the configs attempted so far, so
+# the search generations that refine the population's best keep at least as much
+# time as the rest of it took (see
 # ``PopulationBasedSearch._initial_population_budget``).
 _INITIAL_POPULATION_BUDGET_FRACTION = 0.5
 # Single-pass verification knobs the final selection does not read.
@@ -401,6 +402,23 @@ class _AutotunableKernel(Protocol):
     def is_cacheable(self) -> bool:
         """Whether this kernel supports the autotuning disk cache."""
         ...
+
+    def written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """The positions among the flattened ``args`` that a run of any config may
+        write, as far as the kernel's code tells: an external kernel's says
+        nothing."""
+        return frozenset()
+
+    def possibly_written_arg_indices(self, args: Sequence[object]) -> frozenset[int]:
+        """All of the positions that such a run may write. Every one if the code does
+        not tell."""
+        return frozenset(range(len(tree_flatten(args)[0])))
+
+    @property
+    def takes_other_tensor_objects(self) -> bool:
+        """Whether a run may get other tensor objects on the memory of the caller's. Not
+        an external kernel, which may need those themselves."""
+        return False
 
 
 # A code object's text in a key: as Python prints it (with its address, its
@@ -932,8 +950,8 @@ class BaseSearch(BaseAutotuner):
         if self._prepared:
             if self._caller_random_state is None:
                 # Prepared before, with the caller's stream put back since
-                # (AOT ``measure`` mode prepares the search to time its
-                # stored configs, and searches when it has none): seeded
+                # (AOT ``measure`` mode prepares the search, and searches
+                # when it has no stored config to time): seeded
                 # again, so a search draws its seed's stream whatever ran
                 # on it before.
                 self._seed_random()
@@ -1069,6 +1087,9 @@ class BaseSearch(BaseAutotuner):
                 log=self.log,
                 autotune_metrics=self._autotune_metrics,
             )
+        if isinstance(self.benchmark_provider, LocalBenchmarkProvider):
+            # The tensors that a candidate of this process may write (ArgsSnapshot).
+            self.args = self.benchmark_provider.args
         if self.config_spec.compiler_seed_timeout_retry_repetitions is not None:
             seed_config_gen = self.config_spec.create_config_generation(
                 overrides=self.settings.autotune_config_overrides or None,
@@ -1523,6 +1544,8 @@ class BaseSearch(BaseAutotuner):
             try:
                 return self._autotune_and_log(skip_cache=skip_cache)
             finally:
+                if self._faulted is not None:
+                    self._faulted.release_opaque_functions()
                 self._restore_caller_random_state()
 
     @property
@@ -2869,6 +2892,17 @@ class PopulationBasedSearch(BaseSearch):
         budget = self.settings.autotune_budget_seconds
         if budget is None or not self._final_selection_enabled():
             return 0.0
+        most = _FINAL_SELECTION_RESERVE_FRACTION * budget
+        provider = self.benchmark_provider
+        if (
+            most < self._minimum_final_selection_seconds()
+            and isinstance(provider, LocalBenchmarkProvider)
+            and not provider.compiles_ahead
+        ):
+            # Not enough for any selection, which would then be skipped: 8 of 30
+            # seconds in which nothing ran.  (A precompile pool's batch, once
+            # started, finishes in them.)
+            return 0.0
         policy = self._final_selection_sizing_policy()
         return min(
             policy.estimated_seconds(
@@ -2877,7 +2911,7 @@ class PopulationBasedSearch(BaseSearch):
                 twins=self._twin_survivors(),
                 tiebreak_window_s=self._final_selection_tiebreak_window_s(policy),
             ),
-            _FINAL_SELECTION_RESERVE_FRACTION * budget,
+            most,
         )
 
     def _minimum_final_selection_seconds(self) -> float:
@@ -3995,6 +4029,15 @@ class PopulationBasedSearch(BaseSearch):
             total, self.config_gen.extension.structural_qualification_prefix_count()
         )
 
+    def _untuned_configs(self) -> list[Config]:
+        """The search's default config and the one the kernel runs with untuned (a
+        promoted seed's, say), as the search's members hold them."""
+        pairs = (
+            self.config_gen.default_flat_config_pair(),
+            self.config_gen.transfer_seed(self.config_spec.default_config()),
+        )
+        return [pair[1] for pair in pairs if pair is not None]
+
     @contextlib.contextmanager
     def _initial_population_budget(
         self, members: Sequence[PopulationMember]
@@ -4002,22 +4045,33 @@ class PopulationBasedSearch(BaseSearch):
         """Cut the initial population to what its share of the budget affords.
 
         Only under ``autotune_budget_seconds``, and only without a precompile
-        pool: there configs compile and run one at a time, so the cost per
-        config is known after the first few and a cut wastes nothing compiled
-        ahead (with a pool the whole batch is precompiled first and keeps the
+        pool: there the configs are loaded and timed one at a time, so the cost per
+        config is known after the first few and a cut wastes no more than what
+        render workers have compiled ahead (with a pool the whole batch is
+        precompiled first and keeps the
         global budget check with its first-measurement exemption). The
         provider asks the installed budget hook before each config; this hook
         adds the population's own limit to the global one. Once two configs
         (and the surface's floor, ``_initial_population_floor``) have been
         attempted and one config has been measured successfully, the average
-        wall time per config so far predicts whether the next one would push
-        the batch past ``_INITIAL_POPULATION_BUDGET_FRACTION`` of the search
-        phase (the budget minus the final-selection reserve, counted from the
-        batch's start, so a random fallback batch gets its own share); if so
-        the population stops there, logged once with the measured cost. The
-        configs never attempted come back ``skipped`` and the caller drops
-        them. A population that fits its share is untouched, so cheap kernels
-        keep their full population and search trajectory.
+        wall time per config after the first measured one predicts whether the
+        next one would push the batch past its share; if so the population stops
+        there, logged once with the measured cost. The share is
+        ``_INITIAL_POPULATION_BUDGET_FRACTION`` of what is left of the search
+        phase (the budget minus the final-selection reserve) when the first config
+        has been measured: that one also waits for the benchmark worker, which
+        takes five to ten seconds to start, and none behind it does. (A random
+        fallback batch has its own share by the same rule; where a config was
+        measured before it, its first attempt starts the count.) The configs never
+        attempted come back ``skipped`` and the caller drops them. A population that
+        fits its share is untouched, so cheap kernels keep their full population
+        and search trajectory.
+
+        Where the configs are timed in the order in which their workers finish,
+        those that compile sooner can overtake the ones an untuned kernel would run
+        (``_untuned_configs``), and a search that skips them can end on a slower one.
+        So the provider makes one attempt at each of those that still wait when the
+        share or the whole budget is spent, and at no other (``last_attempts``).
         """
         budget = self.settings.autotune_budget_seconds
         start = self._autotune_budget_start
@@ -4030,40 +4084,44 @@ class PopulationBasedSearch(BaseSearch):
         ):
             yield
             return
-        share = _INITIAL_POPULATION_BUDGET_FRACTION * (
-            budget - self._budget_reserve_seconds()
-        )
+        search_end = start + budget - self._budget_reserve_seconds()
         total = len(members)
         floor = self._initial_population_floor(total)
-        # Each batch of the phase (the seeds, then a random fallback) gets
-        # the share from its own start.
         phase_start = time.perf_counter()
-        deadline = phase_start + share
         metrics = self._autotune_metrics
         cut = False
+        # When the first config had been measured, and the attempts until then.
+        warm: tuple[float, int] | None = None
 
         def exceeded() -> bool:
-            nonlocal cut
+            nonlocal cut, warm
             if self._autotune_budget_exceeded() or cut:
                 return True
             attempted = provider.batch_configs_started
             # The cut only ever follows a measured config: with nothing
             # measured the provider would attempt a few more anyway, and
             # the message below is only logged when it stops the batch.
-            if (
-                attempted < max(2, floor)
-                or metrics.num_successful_candidate_measurements == 0
-            ):
+            if metrics.num_successful_candidate_measurements == 0 or attempted == 0:
                 return False
             now = time.perf_counter()
-            per_config = (now - phase_start) / attempted
+            if warm is None:
+                warm = now, attempted
+            if attempted < 2 or provider.batch_leading_configs_started < floor:
+                return False
+            since, before = warm
+            if attempted == before:
+                return False
+            deadline = since + _INITIAL_POPULATION_BUDGET_FRACTION * (
+                search_end - since
+            )
+            per_config = (now - since) / (attempted - before)
             if now + per_config <= deadline:
                 return False
             cut = True
             self.log(
                 f"Initial population cut to {attempted} of {total} configs: "
                 f"{per_config:.1f}s per config (compile and benchmark) against "
-                f"the {share:.0f}s the initial population may take of the "
+                f"the {deadline - phase_start:.0f}s the initial population may take of the "
                 f"{budget}s budget; the search goes on from the configs measured "
                 "so far."
             )
@@ -4071,10 +4129,12 @@ class PopulationBasedSearch(BaseSearch):
 
         previous = provider.budget_exceeded_fn
         provider.set_budget_exceeded_fn(exceeded)
+        provider.last_attempts = self._untuned_configs()
         try:
             yield
         finally:
             provider.set_budget_exceeded_fn(previous)
+            provider.last_attempts = ()
 
     def _benchmark_initial_batch(
         self,
@@ -4216,6 +4276,9 @@ class PopulationBasedSearch(BaseSearch):
             # Nothing to fall back to: surface the real compile error rather
             # than letting the search end in a generic NoConfigFound.
             if compile_error is not None:
+                if self.benchmark_provider.prelude_failure_cascade() is not None:
+                    # (Alone, a config may run.)
+                    raise exc.NoConfigFound from compile_error
                 raise compile_error
             return members
         if ran:

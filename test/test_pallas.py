@@ -3516,18 +3516,9 @@ class TestPallas(TestCase):
                 # Two tiles cover [4, 12), and each reports a count of two.
                 torch.testing.assert_close(out, torch.full_like(out, 4.0))
 
-    @unittest.expectedFailure  # KNOWN_GAPS.md: pallas-nested-dma-scratch-binds-outer
-    def test_fori_loop_nested_same_tensor_scratch_miscompiles(self) -> None:
-        """Nested fori_loops that scratch-route the same tensor miscompile.
-
-        ``out`` is DMA-routed by both the outer ``tile_m`` loop (full row) and
-        the inner ``tile_n`` loop (column slice).  The inner RMW's load/store
-        bind to the *first* matching scratch (the outer loop's) via
-        ``_find_dma_scratch_loop``, while its DMA uses the inner loop's scratch,
-        so each inner iteration adds to the whole-row buffer -- producing a wrong
-        result (x + 5 instead of x + 3) with no error.  See ``KNOWN_GAPS.md``,
-        ``pallas-nested-dma-scratch-binds-outer``.
-        """
+    @parametrize("loop_type", ["fori_loop", "emit_pipeline"])
+    def test_nested_same_tensor_scratch(self, loop_type: str) -> None:
+        """The inner update must read and change only the selected columns."""
 
         @helion.kernel(backend="pallas", static_shapes=True)
         def nested_same_output(x: torch.Tensor) -> torch.Tensor:
@@ -3545,7 +3536,7 @@ class TestPallas(TestCase):
             nested_same_output,
             (x,),
             block_sizes=[128, 128],
-            pallas_loop_type="fori_loop",
+            pallas_loop_type=loop_type,
         )
         torch.testing.assert_close(out, x + 3.0)
 
@@ -3734,6 +3725,46 @@ class TestPallas(TestCase):
         )
         self.assertNotIn("in_specs=", code_sib)
         torch.testing.assert_close(out_sib, (x * 2.0).sum(-1), rtol=0.0, atol=0.0)
+
+    @parametrize("loop_type", ["fori_loop", "emit_pipeline"])
+    def test_loop_shares_windows_with_conditional_accesses(
+        self, loop_type: str
+    ) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def publish(
+            x: torch.Tensor,
+            out: torch.Tensor,
+            y: torch.Tensor,
+            flag: int,
+            read_first: hl.constexpr,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            for tm in hl.tile(out.size(0)):
+                for tn in hl.tile(out.size(1)):
+                    if read_first:
+                        if flag > 0:
+                            y[tm, tn] = out[tm, tn] * 2.0
+                        out[tm, tn] = x[tm, tn]
+                    else:
+                        y[tm, tn] = out[tm, tn] + x[tm, tn]
+                        if flag > 0:
+                            out[tm, tn] = y[tm, tn] + 1.0
+            return out, y
+
+        for read_first in (True, False):
+            out = torch.full((128, 256), 3.0, device=DEVICE)
+            x = torch.full_like(out, 5.0)
+            _, (result, saved) = code_and_output(
+                publish,
+                (x, out, torch.zeros_like(x), 1, read_first),
+                block_sizes=[128, 128],
+                pallas_loop_type=loop_type,
+            )
+            torch.testing.assert_close(
+                result, torch.full_like(result, 5 if read_first else 9)
+            )
+            torch.testing.assert_close(
+                saved, torch.full_like(saved, 6 if read_first else 8)
+            )
 
     def test_emit_pipeline_branch_read_write(self) -> None:
         """If-branch loads before a store exclude out_specs, while loads after

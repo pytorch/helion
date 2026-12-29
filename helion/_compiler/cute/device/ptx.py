@@ -359,6 +359,18 @@ ldmatrix_x2_trans = ptx_op(
     ),
 )
 
+end_thread = ptx_op(
+    "end_thread",
+    "exit;",
+    (),
+    side_effects=True,
+    memory=False,
+    doc=(
+        "End the calling thread.  No barrier waits for a thread that has ended, "
+        "so a block may end some of its threads or all of them."
+    ),
+)
+
 ldmatrix_x4 = ptx_op(
     "ldmatrix_x4",
     "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0, $1, $2, $3}, [$4];",
@@ -828,6 +840,19 @@ cp_async_4 = ptx_op(
     doc=(
         "``cp.async.ca.shared.global`` of one 4-byte word (a side-load "
         "element or a pair of 16-bit ones) into a per-thread shared slot."
+    ),
+)
+
+cp_async_4_zfill = ptx_op(
+    "cp_async_4_zfill",
+    "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+    (cutlass.Int32, cutlass.Int64, cutlass.Int32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``cp.async.ca.shared.global`` of one 4-byte word reading "
+        "``src_bytes`` (4 or 0) bytes from global memory: at 0 the word is "
+        "zero-filled and nothing is read."
     ),
 )
 

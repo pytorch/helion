@@ -3209,8 +3209,8 @@ class TestFragmentRegisterEffectsCPU(unittest.TestCase):
 
         from test.cute_population_contracts import _target
 
-        from helion._compiler.cute.local_atomic import _reachable_graphs
         from helion._compiler.cute.register_loads import host_load_is_readonly
+        from helion._compiler.device_ir import reachable_graphs
         from helion.language import memory_ops
 
         kernel = helion.kernel(
@@ -3242,7 +3242,7 @@ class TestFragmentRegisterEffectsCPU(unittest.TestCase):
                     self.assertIs(kernel.bind((x, y, z, "dependent_store")), disjoint)
                     for bound, expected in ((disjoint, True), (overlapping, False)):
                         host = bound.host_function
-                        graphs = _reachable_graphs(host.device_ir.graphs)
+                        graphs = reachable_graphs(host.device_ir.graphs)
                         loads = [
                             n
                             for graph in graphs
@@ -3259,7 +3259,7 @@ class TestFragmentRegisterEffectsCPU(unittest.TestCase):
                     # Even a previously safe plan cannot consume missing or
                     # contradictory alias facts during later code generation.
                     host = disjoint.host_function
-                    graphs = _reachable_graphs(host.device_ir.graphs)
+                    graphs = reachable_graphs(host.device_ir.graphs)
                     load = next(
                         n
                         for g in graphs
@@ -9609,6 +9609,7 @@ class TestFragmentThreadCoverageCompatibilityCPU(unittest.TestCase):
         from test.cute_population_contracts import checked_initial_population
 
         from helion._compiler.cute.autotune.heuristics import cute_fragment_threads
+        from helion._compiler.cute.autotune.heuristics import cute_fragment_wide_cta
         from helion.autotuner.pattern_search import InitialPopulationStrategy
         from helion.autotuner.pattern_search import PatternSearch
 
@@ -9633,6 +9634,14 @@ class TestFragmentThreadCoverageCompatibilityCPU(unittest.TestCase):
 
         def capture(kernel, args, key, legacy):
             with ExitStack() as stack:
+                # (Its seeds name 1024 threads, which the previous domain lacks.)
+                stack.enter_context(
+                    patch.object(
+                        cute_fragment_wide_cta.CuteFragmentWideCtaHeuristic,
+                        "is_eligible",
+                        return_value=False,
+                    )
+                )
                 if legacy:
                     # The knob table reads the worker domain through the
                     # threads module at call time.

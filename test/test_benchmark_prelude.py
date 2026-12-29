@@ -47,6 +47,7 @@ from helion.autotuner.benchmark_prelude import load_prelude
 from helion.autotuner.benchmark_prelude import read_prelude_and_args
 from helion.autotuner.benchmark_prelude import timed_behind
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_worker import BenchmarkSubprocessError
 from helion.autotuner.local_cache import _hash_search_policy
 from helion.autotuner.local_cache import _search_policy_hash
 from helion.autotuner.logger import AutotuningLogger
@@ -1442,6 +1443,79 @@ def test_a_candidate_whose_prelude_failed_has_no_reading(
         "1 of the 3 tested configs had no reading because of the benchmark "
         "prelude they were timed behind"
     )
+
+
+_OUT_OF_MEMORY = torch.OutOfMemoryError("CUDA out of memory.")
+# An error of the driver in CuTe, which this process cannot restore.
+_OF_THE_DRIVER = BenchmarkSubprocessError(
+    "DSLCudaRuntimeError: CUDA out of memory error."
+)
+
+
+def _fails_in(
+    monkeypatch: pytest.MonkeyPatch, phase: str, error: Exception
+) -> tuple[LocalBenchmarkProvider, Mock]:
+    """A provider behind a prelude, and a candidate whose ``phase`` raises
+    ``error``. (The check runs in this process where the worker cannot run it.)"""
+    fails, runs = Mock(side_effect=error), Mock(side_effect=AssertionError)
+    provider = _provider(monkeypatch)
+    provider.kernel.env.process_group_name = None
+    provider.mutated_arg_indices = [0] if phase == "copies here" else []
+    for name in ("_report_worker_exception", "_record_compile_failure"):
+        setattr(provider, name, Mock())
+    provider.log = Mock()
+    provider._record_worker_failure = Mock()
+    provider._timeout_retry_repetitions = lambda config, source_hash: None
+    provider._run_candidate_benchmark_job = (
+        fails if phase == "benchmark" else lambda config, fn: 1.0
+    )
+    provider._run_subprocess_accuracy_check_job = (
+        fails if phase == "accuracy check" else lambda fn, config: None
+    )
+    monkeypatch.setattr(
+        benchmark_provider, "poison_cached_device_memory", lambda *a, **k: None
+    )
+    monkeypatch.setattr(benchmark_provider, "_clone_args", fails)
+    return provider, fails if phase == "check here" else runs
+
+
+@pytest.mark.parametrize(
+    "phase, error, behind, taken",
+    [
+        ("benchmark", _OUT_OF_MEMORY, True, 1),
+        ("benchmark", _OF_THE_DRIVER, True, 1),
+        ("accuracy check", _OUT_OF_MEMORY, True, 1),
+        ("accuracy check", _OF_THE_DRIVER, True, 1),
+        ("check here", _OUT_OF_MEMORY, True, 1),
+        ("copies here", _OUT_OF_MEMORY, True, 1),
+        ("benchmark", _OUT_OF_MEMORY, False, 0),
+        ("benchmark", RuntimeError("an invalid config"), True, 0),
+    ],
+)
+def test_a_candidate_out_of_memory_behind_a_prelude_has_no_reading(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    error: Exception,
+    behind: bool,
+    taken: int,
+) -> None:
+    """The prelude's arguments take memory in the benchmark worker too: alone the
+    candidate may fit."""
+    provider, candidate = _fails_in(monkeypatch, phase, error)
+    if not behind:
+        provider._benchmark_prelude = None
+    result = provider._benchmark_function_subprocess("config", candidate)
+    assert result == float("inf")
+    assert provider._prelude_failures == taken
+
+
+def test_copies_that_have_no_memory_end_a_search_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, candidate = _fails_in(monkeypatch, "copies here", _OUT_OF_MEMORY)
+    provider._benchmark_prelude = None
+    with pytest.raises(torch.OutOfMemoryError):
+        provider._benchmark_function_subprocess("config", candidate)
 
 
 @pytest.mark.parametrize("took_readings", [False, True])

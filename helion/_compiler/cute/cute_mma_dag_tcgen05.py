@@ -129,8 +129,12 @@ from .cute_mma_dag import Reason
 from .cute_mma_dag import Store
 from .cute_mma_dag import _decline
 from .cute_mma_dag import _is_call
+from .cute_mma_dag import _is_dot
+from .cute_mma_dag import _is_swap_permute
 from .cute_mma_dag import _static_int
 from .cute_mma_dag import _storage
+from .cute_mma_dag import added_dims
+from .cute_mma_dag import async_tile_reason
 from .cute_mma_dag import mma_dag_ctas_per_sm
 from .cute_mma_dag import padded_fragment_rows
 from .cute_mma_dag import staged_store_reason
@@ -490,6 +494,27 @@ def operand_k_major(operand: Operand) -> bool:
     return not operand.trans
 
 
+def _whole_packets(env: CompileEnvironment, operand: Operand) -> bool:
+    """Whether 16-byte packets copied as they are make the tile of ``operand``
+    (``Tcgen05MmaDagEmitter.emit_packet_pass``) and of every other reader of its
+    load: products alone read it, unconverted, in 16-bit elements (an fp32 tile
+    takes a tensor-map box)."""
+    load = operand.load
+    assert load is not None
+    readers, products = [load.node], True
+    while readers and products:
+        for user in readers.pop().users:
+            if _is_swap_permute(user):
+                readers.append(user)
+            else:
+                products = products and _is_dot(user)
+    return (
+        products
+        and operand.dtype in (torch.bfloat16, torch.float16)
+        and async_tile_reason(env, load, operand.cols_pos) is None
+    )
+
+
 def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     """The tcgen05 admission facts of ``program`` (None: not admitted on this
     target or program shape)."""
@@ -501,6 +526,19 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # A folded tile's row limit that a pass would drop: the planner
         # declines every config (``plan_mma_dag``), so the mode is no
         # choice of the search, its seeds or a config that names tiles alone.
+        return None
+    gathered = {access.node for access in program.accesses if access.gather is not None}
+    if gathered - {
+        operand.load.node
+        for dot in program.dots
+        for operand in (dot.a, dot.b)
+        if operand.load is not None
+        and operand.load.node in gathered
+        and _whole_packets(env, operand)
+    }:
+        # Rows at computed indices are an operand's whole packets here; a
+        # store or a side value at such rows and a pass over them stay with
+        # the warp mode.
         return None
     if not program.loops or program.scans or program.windowed_stores:
         # A loop-less program (one GEMM over tiles staged once per CTA
@@ -561,10 +599,11 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
     split = cluster_split_axis(program)
     if (
         not program.simple
+        or gathered
         or (vector_steps and all(step.loop < 0 for step in vector_steps))
         or (split is not None and split.extent > TCGEN05_MAX_N)
         or any(step.loop < 0 for step in program.derived)
-        or any(loop.tile_end is not None for loop in program.loops)
+        or any(loop.varying_end for loop in program.loops)
         or any(
             carry.init_frag is not None or carry.init_value is not None
             for carry in program.carries
@@ -2821,6 +2860,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         self.base_vars = {}
         self.iter_vars = {}
         self.scalar_vars = {}
+        self.gathered_once = {}
         self.deferred = []
         self._defined_tiles = set()
         # The warp emitter's loop state its ``bind`` / raw-ring helpers
@@ -3357,9 +3397,6 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         a mixed op the same way).  This spares the scalar ``cvt`` round
         trips the re-typed leaves cost (the XU pipe serialized the chain).
         """
-        from ...language import view_ops
-        from .cute_mma_dag import _is_swap_permute
-
         # The root is the node the evaluator lowers: a loop placeholder
         # aliasing a value of the enclosing region (``program.aliases``; a
         # 16-bit operand converted at the root and read by a loop's dots)
@@ -3371,9 +3408,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         while True:
             if root in aliases:
                 root = strip_new_vars(aliases[root])
-            elif _is_swap_permute(root) or (
-                root.op == "call_function" and root.target is view_ops.subscript
-            ):
+            elif _is_swap_permute(root) or added_dims(root) is not None:
                 root = strip_new_vars(cast("Node", root.args[0]))
             else:
                 break
@@ -3446,6 +3481,39 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             self.evaluator.pop()
             if nest is not None:
                 nest.__exit__(None, None, None)
+
+    def emit_packet_pass(
+        self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
+    ) -> None:
+        """The rows of a tile at computed indices (``RowGather``), which no
+        tensor-map box fetches: every thread copies its round-robin share of
+        their 16-byte packets into the operand tile, zeros where a row's mask
+        says so.  They are asynchronous copies, waited for behind the last
+        one, so the rows arrive together."""
+        load = tile.operand.load
+        assert load is not None and load.gather is not None
+        rows_pos = tile.operand.rows_pos
+        row_stride = load.tile_dim_strides[rows_pos] * load.dtype.itemsize
+        cpr = tile.cols * tile.elem_bytes // 16
+
+        def body(prow: str, pch: str) -> None:
+            row, mask = self.gathered(load, prow)
+            target = self.tile_address(tile, stage, prow, pch)
+            source = (
+                f"{self.iter_vars[load.node]} + {row} * {row_stride} "
+                f"+ cutlass.Int64({pch} * 16)"
+            )
+            if mask is None:
+                self.emit(f"{_RUNTIME}.cp_async_16({target}, {source})")
+                return
+            size = self.bind(
+                "md_zf", f"cutlass.Int32(16) if {mask} else cutlass.Int32(0)"
+            )
+            self.emit(f"{_RUNTIME}.cp_async_16_zfill({target}, {source}, {size})")
+
+        self.packets(tile.rows * cpr, threads, idx_base, cpr, body)
+        self.emit("cute.arch.cp_async_commit_group()")
+        self.emit("cute.arch.cp_async_wait_group(0)")
 
     def emit_inplace_pass(
         self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
@@ -3745,7 +3813,12 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
             with self.block(guard) if guard else contextlib.nullcontext():
                 for tile in tiles:
                     if tile.route == ROUTE_SYNC:
-                        self.emit_sync_pass(tile, stage, idx_base, threads)
+                        load = tile.operand.load
+                        assert load is not None
+                        if load.gather is not None:
+                            self.emit_packet_pass(tile, stage, idx_base, threads)
+                        else:
+                            self.emit_sync_pass(tile, stage, idx_base, threads)
                     elif tile.route == ROUTE_INPLACE:
                         self.emit_inplace_pass(tile, stage, idx_base, threads)
                     elif tile.route == ROUTE_CONVERT:
@@ -4767,7 +4840,9 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                 for bit in range(2):
                     self.evaluator.reg = (chunk, col + bit)  # type: ignore[assignment]
                     self.evaluator.element = bit
-                    coords = self.element_coords(step.node, slot, c + bit)
+                    coords = self.element_coords(
+                        step.node, slot, c + bit, step.transposed
+                    )
                     value = self.evaluator.define(step.node, coords)
                     self.emit(f"{name}[{col + bit}] = cutlass.Float32({value})")
                 self.evaluator.reg = None

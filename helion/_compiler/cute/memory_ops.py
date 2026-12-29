@@ -80,6 +80,7 @@ from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_stored_or_deleted
+from ._ast_pass_utils import rename_names
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_load_hint
 from .cache_policy_loads import hint_wide_packets
@@ -351,7 +352,12 @@ def _specialized_int(
     return int(expression) if not expression.free_symbols else None
 
 
-def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
+_VecAlignment = tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...], bool]
+
+
+def _persistent_vec_alignment_signature(
+    values: Sequence[object],
+) -> _VecAlignment | None:
     """Cache-key facts needed by persistent vector alignment/extent checks."""
     if (
         len(values) != 1
@@ -362,8 +368,15 @@ def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
     tensor = values[0]
     element_size = tensor.element_size()
     max_vector_elements = max(_CUTE_ALIGNMENT_MAX_BYTES // element_size, 1)
+    residue = int(tensor.data_ptr()) % _CUTE_ALIGNMENT_MAX_BYTES
+    # The shifted TensorMap starts at ptr - ptr % 16. A storage that
+    # starts at ptr itself cannot supply those bytes, even for the same
+    # pointer, sizes and strides as a slice with an aligned prefix.
+    has_prefix = (
+        residue % 16 == 0 or int(tensor.storage_offset()) * element_size >= residue % 16
+    )
     return (
-        int(tensor.data_ptr()) % _CUTE_ALIGNMENT_MAX_BYTES,
+        residue,
         tuple(int(size) % max_vector_elements for size in tensor.shape),
         tuple(
             (
@@ -372,15 +385,16 @@ def _persistent_vec_alignment_signature(values: Sequence[object]) -> Hashable:
             )
             for stride in tensor.stride()
         ),
+        has_prefix,
     )
 
 
-_PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_matrix_v3"
+_PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_matrix_v4"
 # The same inputs' base residues and stride facts without their size residues:
 # what a runtime-owner binding registers in place of the key above
 # (``key_vec_alignment_by_bases``).  One binding registers one of the two
 # (``_vec_alignment_key``).
-_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_bases_v1"
+_VEC_ALIGNMENT_BASES_SPECIALIZATION_KEY = "cute_persistent_vec_alignment_bases_v2"
 
 
 def _vec_alignment_key(env: CompileEnvironment) -> str:
@@ -403,13 +417,9 @@ def _base_alignment_matrix_signature(values: Sequence[object]) -> Hashable:
     place of its sizes (the key of a runtime-owner binding,
     ``key_vec_alignment_by_bases``)."""
     return tuple(
-        None if signature is None else (signature[0], None, signature[2])
+        None if signature is None else (signature[0], None, signature[2], signature[3])
         for signature in (
-            cast(
-                "tuple[int, object, object] | None",
-                _persistent_vec_alignment_signature((value,)),
-            )
-            for value in values
+            _persistent_vec_alignment_signature((value,)) for value in values
         )
     )
 
@@ -421,19 +431,28 @@ def _persistent_vec_alignment_prepared_guard(
     """Prepared-call predicate for ``_persistent_vec_alignment_matrix_signature``.
 
     The prepared argument guard pins each source's type, dtype, shape and
-    stride, which fixes every signature component except the base pointer
-    residue; a source whose signature is ``None`` stays a non-tensor.
+    stride. Check the address residue and, when needed, the storage
+    prefix the shifted TensorMap reads.
     """
     namespace: dict[str, object] = {}
     checks: list[str] = []
     for index, (extract, signature) in enumerate(
-        zip(source_extractors, cast("tuple[object, ...]", expected), strict=True)
+        zip(
+            source_extractors,
+            cast("tuple[_VecAlignment | None, ...]", expected),
+            strict=True,
+        )
     ):
         if signature is None:
             continue
-        residue = cast("tuple[int, object, object]", signature)[0]
+        residue, _, _, has_prefix = signature
         source = _prepared_guard_source(namespace, f"extract_{index}", extract)
         checks.append(f"{source}.data_ptr() % {_CUTE_ALIGNMENT_MAX_BYTES} == {residue}")
+        if residue % 16:
+            comparison = ">=" if has_prefix else "<"
+            checks.append(
+                f"{source}.storage_offset() * {source}.element_size() {comparison} {residue % 16}"
+            )
     return eval_guard_source(
         f"lambda args: {' and '.join(checks) or 'True'}", namespace
     )
@@ -512,11 +531,11 @@ def _vec_alignment_specialization(
     published, and its code reads its own form's results only."""
     if size_residues:
         name, classifier = (
-            "byte_alignment_matrix_v3",
+            "byte_alignment_matrix_v4",
             _persistent_vec_alignment_matrix_signature,
         )
     else:
-        name, classifier = "byte_alignment_bases_v1", _base_alignment_matrix_signature
+        name, classifier = "byte_alignment_bases_v2", _base_alignment_matrix_signature
     return RuntimeInputSpecialization(
         sources=sources,
         classifier_identity=(
@@ -525,7 +544,7 @@ def _vec_alignment_specialization(
             tuple(map(repr, sources)),
         ),
         classifier=classifier,
-        reusable_tensor_properties=frozenset(("data_ptr",)),
+        reusable_tensor_properties=frozenset(("data_ptr", "storage_span")),
         prepared_guard_factory=_persistent_vec_alignment_prepared_guard,
         optional_in_schema=True,
     )
@@ -654,7 +673,7 @@ def tensor_has_specialized_tma_alignment(
     signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
     if signature is None:
         return False
-    base_residue, _size_residues, stride_facts = signature
+    base_residue, _size_residues, stride_facts, _has_prefix = signature
     # The shared signature retains wider packet-alignment residues, while
     # TensorMap bases and non-contiguous strides require 16-byte alignment.
     return env.input_residues_hold_modulo(16) and tensor_map_describes(
@@ -664,12 +683,12 @@ def tensor_has_specialized_tma_alignment(
 
 def _bound_vec_alignment_signature(
     env: CompileEnvironment, source: Source | None
-) -> tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None:
+) -> _VecAlignment | None:
     """The bound alignment signature of an input source, if it was specialized.
 
     ``_persistent_vec_alignment_signature`` records ``(data_ptr % 32,
     size % max_vector_elements per dim, (stride == 1, stride_bytes % 32) per
-    dim)``, with ``None`` for the size residues in a binding that does not
+    dim, aligned prefix in storage)``, with ``None`` for sizes in a binding that does not
     key them (``key_vec_alignment_by_bases``); the readers below each
     derive one cache-key-backed fact from it without retaining the example
     inputs.
@@ -685,7 +704,7 @@ def _bound_vec_alignment_signature(
     ):
         return None
     signatures = cast(
-        "tuple[tuple[int, tuple[int, ...] | None, tuple[tuple[bool, int], ...]] | None, ...]",
+        "tuple[_VecAlignment | None, ...]",
         facts,
     )
     return signatures[specialization.sources.index(source)]
@@ -932,7 +951,7 @@ def cute_tensor_base_mod16(
     tensor: torch.Tensor,
 ) -> int | None:
     """Cache-key-backed ``data_ptr % 16`` residue of ``tensor``, or ``None``
-    when the base alignment is unproven (e.g. ``FakeTensor`` or dynamic stride).
+    when the aligned prefix might be outside storage or the base is unknown.
 
     Reads only ``_bound_vec_alignment_signature`` and compiler-allocation facts,
     so the result is invariant after the example inputs are garbage-collected.
@@ -950,7 +969,7 @@ def cute_tensor_base_mod16(
             return None
         source, offset_bytes = owner
         signature = _bound_vec_alignment_signature(env, source)
-        if signature is None:
+        if signature is None or not signature[3]:
             return None
         return (signature[0] + offset_bytes) % 16
     if env.tensor_storage_is_compiler_allocated(tensor):
@@ -1398,7 +1417,12 @@ def _cute_register_unroll_vec_hoist(
     assert isinstance(strategy, LoopedReductionStrategy)
     lane_pos = len(index_exprs) - 1 if lane_axis_pos is None else lane_axis_pos
     proof = _cute_looped_unroll_uniform_definitions(
-        state, strategy, index_exprs, mask_expr, lane_axis_pos=lane_pos
+        state,
+        strategy,
+        index_exprs,
+        mask_expr,
+        lane_axis_pos=lane_pos,
+        loaded=tensor_name,
     )
     if proof is None:
         return None
@@ -6040,18 +6064,32 @@ def _(state: CodegenState) -> ast.AST:
         store_uses_pointer
         and topk is None
         and not value_readdressed
-        and extra_mask is None
         and tensor.dtype in _CUTE_TILE_PACKET_STORE_DTYPES
     ):
-        vec_ctx = _cute_vector_load_ctx(
-            state,
-            tensor,
-            subscript,
-            site.index_exprs,
-            None,
-            for_store=True,
-            allow_flat_rows=True,
+        vec_ctx = (
+            _cute_vector_load_ctx(
+                state,
+                tensor,
+                subscript,
+                site.index_exprs,
+                None,
+                for_store=True,
+                allow_flat_rows=True,
+            )
+            if extra_mask is None
+            else None
         )
+        # What the packet's flush, behind the lanes' loop, reads of the store's
+        # address and mask.
+        flush_indices, flush_guard = site.index_exprs, site.mask_expr
+        if picked := vec_ctx is None:
+            vec_ctx = _cute_picked_row_store_ctx(
+                state, tensor, subscript, site, extra_mask
+            )
+            if vec_ctx is not None:
+                flush_indices, flush_guard = _cute_keep_store_operands(
+                    state, site, vec_ctx
+                )
         if vec_ctx is not None and vec_ctx.mode == "tile_unroll":
             from ..tile_strategy import BlockSizeTileStrategy
 
@@ -6155,15 +6193,16 @@ def _(state: CodegenState) -> ast.AST:
                     state,
                     context,
                     site.tensor_name,
-                    site.index_exprs,
+                    flush_indices,
                     store_value_expr,
-                    site.mask_expr,
+                    flush_guard,
                     tensor.dtype,
                     scalar_stmt=scalar_store,
                     lane_axis_pos=lane_axis_pos,
                     packed_values=packed_values,
                     flat_rows=flat_rows,
                     base_ptr_override=base_ptr_override,
+                    picked=picked,
                 )
 
             if _cute_defer_grid_vector_op(
@@ -6206,7 +6245,7 @@ def _(state: CodegenState) -> ast.AST:
                     ):
                         branch_vec_store_candidate = (vec_block_id, _vec_width)
                 tail_store: ast.stmt | None = None
-                flush_mask = site.mask_expr
+                flush_mask = flush_guard
                 if can_vectorize:
                     assert isinstance(red_strategy, LoopedReductionStrategy)
                     mask_var = red_strategy._mask_var
@@ -6225,8 +6264,8 @@ def _(state: CodegenState) -> ast.AST:
                         # elements individually.
                         chunk_full = red_strategy.lane_context.chunk_full_var
                         non_lane = (
-                            _cute_vector_load_non_lane_mask(site.mask_expr, mask_var)
-                            if site.mask_expr is not None
+                            _cute_vector_load_non_lane_mask(flush_guard, mask_var)
+                            if flush_guard is not None
                             else None
                         )
                         flush_mask = (
@@ -6262,13 +6301,14 @@ def _(state: CodegenState) -> ast.AST:
                         state,
                         red_strategy.lane_context,
                         site.tensor_name,
-                        site.index_exprs,
+                        flush_indices,
                         red_value_expr,
                         flush_mask,
                         tensor.dtype,
                         lane_axis_pos=vec_ctx.lane_axis_pos,
                         scalar_stmt=_cute_masked_scalar_store(site, value),
                         tail_stmt=tail_store,
+                        picked=picked,
                     )
                 if append_stmt is not None:
                     state.add_statement(append_stmt)
@@ -6585,14 +6625,14 @@ def _cute_flat_row_packet_meets_no_write(
     An access whose tensor cannot be named (a stack tensor, a tensor made
     on the device) counts as one of ``tensor``.  Two loads never pair.
     """
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
     from .register_loads import _host_memory_effects
 
     node = state.fx_node
     # ``_cute_vector_load_ctx`` has declined an access without a node.
     assert node is not None
     storage = tensor.untyped_storage()
-    graphs = _reachable_graphs(list(state.codegen.codegen_graphs))
+    graphs = reachable_graphs(list(state.codegen.codegen_graphs))
     for effect, target in _host_memory_effects(graphs, loads=True):
         if effect is node or (
             target is not None and target.untyped_storage() is not storage
@@ -7103,6 +7143,225 @@ def _cute_looped_vec_mask_is_uniform(
     return not (reads & written)
 
 
+def _cute_keep_store_operands(
+    state: CodegenState, site: AccessSite, context: CuteVectorAccess
+) -> tuple[list[str], str | None]:
+    """The index expressions and the mask of a picked store for its flush, over
+    copies of the kernel's values made at the store's own place.
+
+    The flush runs behind the lanes' loop, where the kernel may have given the row
+    or the mask another value::
+
+        row_kept = row
+        _tile_store_vals_1_0.append(value)
+        row = last - row  # (a step of a loop)
+    """
+    lane_pos = context.lane_axis_pos
+    if lane_pos is None:
+        lanes = lane_context(state, context.block_id)
+        assert lanes is not None
+        lane_pos = lanes.lane_axis(site.index_exprs)
+    # (The tiles' own coordinates and masks have one definition.)
+    fixed = {site.tensor_name}
+    for strategy in state.device_function.tile_strategy.strategies:
+        fixed.update(strategy.index_vars.values(), strategy.offset_vars.values())
+        fixed.update(strategy.tile_mask_names())
+    lane_index = _cute_active_index_var(state, context.block_id)
+    lane_mask = _cute_active_mask_var(state, context.block_id)
+    fixed.update(name for name in (lane_index, lane_mask) if name is not None)
+    texts = [
+        expression
+        for position, expression in enumerate(site.index_exprs)
+        if position != lane_pos
+    ]
+    if site.mask_expr is not None:
+        texts.append(site.mask_expr)
+    nodes = [node for text in texts for node in ast.walk(expr_from_string(text))]
+    # (``cutlass`` in ``cutlass.Int32(row)`` is no value, and neither is the helper
+    # that ``_cute_python_mod(row, 32)`` calls.)
+    for node in nodes:
+        part = (
+            node.value
+            if isinstance(node, ast.Attribute)
+            else node.func
+            if isinstance(node, ast.Call)
+            else None
+        )
+        if isinstance(part, ast.Name):
+            fixed.add(part.id)
+    names = sorted({node.id for node in nodes if isinstance(node, ast.Name)})
+    kept = {
+        name: state.device_function.new_var(f"{name}_kept")
+        for name in names
+        if name not in fixed
+    }
+    for name, copy in kept.items():
+        state.add_statement(statement_from_string(f"{copy} = {name}"))
+
+    def of_the_copies(text: str) -> str:
+        return ast.unparse(rename_names(expr_from_string(text), kept))
+
+    return (
+        [
+            expression if position == lane_pos else of_the_copies(expression)
+            for position, expression in enumerate(site.index_exprs)
+        ],
+        None if site.mask_expr is None else of_the_copies(site.mask_expr),
+    )
+
+
+def _lane_body_belongs_to_packet_passes(
+    state: CodegenState, scope: _CuteVloopScope
+) -> bool:
+    """Whether the passes over the finished lane loop may form the packets of a
+    V-loop's body: ``affine_vector_io``, with ``cute_masked_packets``,
+    ``cute_pointer_packets`` and ``cute_asm_packets``.  They take loads and stores
+    together and find no loop of single elements once a store has left it.
+
+    The body, up to the current site, is theirs when it calls assembly, or still
+    loads an element for each lane, every one at a fixed step from lane to lane.
+    A load at another place (``scale[page, d // 32]``) or of 64-bit integers (the
+    mask of a tokenizer) keeps those passes away, and a body whose loads all
+    became packets here leaves them only the store.
+    """
+    from ..device_function import TensorArg
+
+    # How a name changes from lane to lane: not at all (absent), by a fixed step
+    # (True), in another way (False).
+    steps: dict[str, bool] = dict.fromkeys(scope.unavailable, True)
+
+    def step(node: ast.AST) -> bool | None:
+        match node:
+            case ast.Name(id=name):
+                return steps.get(name)
+            case ast.BinOp(left=left, op=ast.Add() | ast.Sub(), right=right):
+                sides = {step(left), step(right)} - {None}
+                return None if not sides else sides == {True}
+            case ast.BinOp(left=left, op=ast.Mult(), right=right):
+                first, second = step(left), step(right)
+                if first is None or second is None:
+                    return first if second is None else second
+                return False
+            case ast.Call(
+                func=ast.Attribute(
+                    value=ast.Name(id="cutlass"), attr="Int32" | "Int64"
+                ),
+                args=[value],
+                keywords=[],
+            ):
+                return step(value)
+        return None if steps.keys().isdisjoint(names_read(node)) else False
+
+    wide = {
+        argument.name
+        for argument in state.device_function.arguments
+        if isinstance(argument, TensorArg)
+        and argument.fake_value.dtype in (torch.int64, torch.uint64)
+    }
+    loads: set[bool] = set()
+    for statement in scope.body:
+        for node in ast.walk(statement):
+            if not isinstance(node, ast.Call):
+                continue
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "_cute_inline_asm_elementwise"
+            ):
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "load":
+                pointer = node.args[0] if node.args else node.func.value
+                moves = step(pointer)
+                if moves is not None:
+                    # (Their packets hold no 64-bit integers.)
+                    loads.add(moves and wide.isdisjoint(names_read(pointer)))
+        written = ReadWrites.from_ast(statement).writes
+        moves = step(
+            statement.value if isinstance(statement, ast.Assign) else statement
+        )
+        if moves is not None:
+            steps.update(dict.fromkeys(written, moves))
+    return loads == {True}
+
+
+def _cute_picked_row_store_ctx(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: list[object] | tuple[object, ...],
+    site: AccessSite,
+    extra_mask: ast.AST | None,
+) -> CuteVectorAccess | None:
+    """The packets in which a lane loop or a rolled reduction stores a row that
+    an index picks or the kernel masks, None where it cannot.
+
+    The flush runs once, after the V-loop, under the store's whole predicate.
+    So the mask, the picked row and its bound must hold one value for the V
+    lanes: ``hl.store(out, [row, :], q, extra_mask=(row >= 0)[:, None])``
+    writes a packet or none of it, a mask along the row stays per element.
+    """
+    from ..reduction_strategy import LoopedReductionStrategy
+
+    env = CompileEnvironment.current()
+    if not _cute_address_is_traced(env, tensor):
+        # (These rows were stored one element at a time.)
+        return None
+    context = _cute_vector_load_ctx(
+        state,
+        tensor,
+        subscript,
+        site.index_exprs,
+        extra_mask,
+        allow_gathered_index=True,
+        for_store=True,
+    )
+    if context is None:
+        return None
+    strategy = _cute_lane_strategy(state, context.block_id)
+    if context.mode == "tile_unroll":
+        lanes = lane_context(state, context.block_id)
+        if lanes is None or site.index_exprs[
+            lanes.lane_axis(site.index_exprs)
+        ] != _cute_active_index_var(state, context.block_id):
+            # (A shifted or folded column: no such store was a packet before.)
+            return None
+        scope = _cute_tile_unroll_vloop_scope(state, strategy, context.block_id)
+        if (
+            scope is None
+            or context.flat_rows is not None
+            or _lane_body_belongs_to_packet_passes(state, scope)
+            or _cute_tile_unroll_uniform_definitions(
+                scope,
+                site.index_exprs,
+                lanes.lane_axis(site.index_exprs),
+                None
+                if site.mask_expr is None
+                else _cute_vector_load_non_lane_mask(
+                    site.mask_expr, _cute_active_mask_var(state, context.block_id)
+                ),
+                across_stores=True,
+                mask_along_lanes=False,
+            )
+            is None
+        ):
+            return None
+        return context
+    if (
+        # (A roll's picked rows without a mask go out in the packets that check
+        # their address as they run, ``affine_vector_io``.)
+        extra_mask is None
+        or not isinstance(strategy, LoopedReductionStrategy)
+        or _cute_looped_unroll_uniform_definitions(
+            state,
+            strategy,
+            site.index_exprs,
+            site.mask_expr,
+            lane_axis_pos=context.lane_axis_pos,
+        )
+        is None
+    ):
+        return None
+    return context
+
+
 def _cute_vector_load_non_lane_mask(
     mask_expr: str, lane_mask: str | None
 ) -> str | None:
@@ -7300,6 +7559,7 @@ def _cute_looped_unroll_uniform_definitions(
     mask_expr: str | None,
     *,
     lane_axis_pos: int | None = None,
+    loaded: str | None = None,
 ) -> tuple[_CuteVloopScope, _CuteTileUnrollHoist] | None:
     """Prove the row pointer and mask above a rolled reduction's V-loop.
 
@@ -7313,16 +7573,17 @@ def _cute_looped_unroll_uniform_definitions(
     per-lane append (a trace-time list: the store reaches memory after the
     V-loop, or in it once the roll restores its scalar form, behind the
     packet either way) and, when no write in the kernel can alias the
-    loaded tensor, a read-after-write barrier
+    tensor ``loaded``, a read-after-write barrier
     (``HELION_RAW_BARRIER_TENSORS_ATTR``) ordering another tensor's stores
     before that tensor's load.
     """
+    from ..device_function import TensorArg
     from ._ast_pass_utils import _is_proven_relocatable_assignment
 
     vloop = strategy.lane_context.vloop
     lane_body = strategy.lane_context.lane_body
     appends = {
-        id(statement)
+        id(statement): site
         for site in strategy.lane_context.vec_stores
         for statement in site.site_statements()
     }
@@ -7331,11 +7592,25 @@ def _cute_looped_unroll_uniform_definitions(
     def never_written() -> bool:
         return _cute_load_source_is_never_written(state)
 
+    @functools.cache
+    def written_alone(name: str) -> bool:
+        """Whether no other tensor argument may overlap ``name``."""
+        disjoint = state.device_function.proven_disjoint_tensor_pairs()
+        return all(
+            frozenset((name, argument.name)) in disjoint
+            for argument in state.device_function.arguments
+            if isinstance(argument, TensorArg) and argument.name != name
+        )
+
     def passable(statement: ast.stmt) -> bool:
         if _is_proven_relocatable_assignment(statement, allow_load=True):
             return True
-        if id(statement) in appends:
-            return True
+        if (site := appends.get(id(statement))) is not None:
+            # (A row that an index picks or a mask guards was stored in the lanes
+            # before it had packets, where every later load saw it.)
+            return not site.picked or (
+                site.tensor_name != loaded and written_alone(site.tensor_name)
+            )
         return (
             getattr(statement, HELION_RAW_BARRIER_TENSORS_ATTR, None) is not None
             and never_written()
@@ -8170,6 +8445,8 @@ def _cute_lane_uniform_mask(
     scope: _CuteVloopScope,
     uniform_mask: str,
     definitions: dict[str, ast.expr] | None = None,
+    *,
+    along_lanes: bool = True,
 ) -> str | None:
     """Re-express ``uniform_mask`` without reading the per-element index.
 
@@ -8182,8 +8459,9 @@ def _cute_lane_uniform_mask(
     (an ``extra_mask`` such as ``tile.index < n`` with ``n % V == 0``, or
     ``(flag > 0) & (tile.index < n)``); it is then evaluated at the lane
     base.  ``None`` when a term varies per lane, keeping the site on scalar
-    loads.  ``definitions`` are ``_cute_scope_definitions(scope)``, computed
-    here when not given.
+    loads, and without ``along_lanes`` when it reads the index at all.
+    ``definitions`` are ``_cute_scope_definitions(scope)``, computed here when not
+    given.
     """
     lane = scope.lane
     if definitions is None:
@@ -8194,7 +8472,11 @@ def _cute_lane_uniform_mask(
         if lane is None or lane.index_var not in names_read(expanded):
             terms.append(ast.unparse(term))
             continue
-        if not lane.aligned or not _cute_lane_uniform_predicate(expanded, lane):
+        if (
+            not along_lanes
+            or not lane.aligned
+            or not _cute_lane_uniform_predicate(expanded, lane)
+        ):
             return None
         terms.append(_cute_at_lane_base(expanded, lane))
     return " and ".join(f"({term})" for term in terms)
@@ -8735,8 +9017,11 @@ def demote_reordered_tile_vec_stores(
     than the lane's store, or anything through an address that is not
     built on a tensor argument (``_cute_accesses_ahead_of_site``; two views
     shifted against each other read and write each other's elements this
-    way), no site of the body is restored and the roll renders as it did:
-    which order such views need is not decided here.
+    way), no such site of the body is restored and the roll renders as it did:
+    which order such views need is not decided here.  Only the sites of a
+    row that an index picks or a mask guards are (``picked``), whose stores
+    the roll made one by one before they had packets; they do not count as
+    a reason to restore none either.
     """
     from ..device_function import TensorArg
 
@@ -8750,8 +9035,11 @@ def demote_reordered_tile_vec_stores(
         arg.name for arg in device_function.arguments if isinstance(arg, TensorArg)
     }
     disjoint = device_function.proven_disjoint_tensor_pairs()
+    decided = list(sites)
     if elementwise:
         for site in sites:
+            if site.picked:
+                continue
             index = next(
                 (i for i, statement in enumerate(scope) if statement is site.body_stmt),
                 None,
@@ -8768,9 +9056,12 @@ def demote_reordered_tile_vec_stores(
                     ", ".join(shared),
                     site.tensor_name,
                 )
-                return []
+                # But for the rows that an index picks or a mask guards: the roll
+                # stored those element by element before they had packets.
+                decided = [each for each in sites if each.picked]
+                break
     demoted: list[CuteTileVecStoreSite] = []
-    for site in reversed(list(sites)):
+    for site in reversed(decided):
         if site.group is not None:
             if not any(
                 statement is member
@@ -8829,7 +9120,7 @@ def demote_reordered_tile_vec_stores(
                 # that precede it, in the lane's next elements, so they
                 # have to leave the stored elements alone (a roll's were
                 # checked above, for all its sites).
-                if not elementwise and (
+                if not (elementwise or site.picked) and (
                     shared := _cute_accesses_ahead_of_site(
                         site, scope[:index], sites, tensor_names, disjoint
                     )
@@ -8875,6 +9166,9 @@ def _cute_tile_unroll_uniform_definitions(
     lane_axis_pos: int,
     uniform_mask: str | None,
     preceding: Sequence[ast.AST] | None = None,
+    *,
+    across_stores: bool = False,
+    mask_along_lanes: bool = True,
 ) -> _CuteTileUnrollHoist | None:
     """What must happen above the V-loop for a tile-vector hoist.
 
@@ -8883,10 +9177,13 @@ def _cute_tile_unroll_uniform_definitions(
     computable before the constexpr V-loop.  Names defined outside the body
     already are.  A name the body defines qualifies when its statement is
     proven pure (loads included), does not have to cross a statement with
-    effects (a store, a barrier), reads no tensor the body writes, and reads
-    only names that qualify in turn.  A loop or a branch may assign a variable
-    again.  All its assignments move that stand ahead of the place where it is
-    read (for the packet, behind the statements ``preceding``, by default all),
+    effects (a store, a barrier), unless it computes in registers alone and
+    the caller says ``across_stores`` (its packet's address is one that the
+    trace knows: ``_cute_address_is_traced``), reads no tensor the body
+    writes, and reads only names that qualify in turn.  A
+    loop or a branch may assign a variable again.  All its assignments move
+    that stand ahead of the place where it is read (for the packet, behind the
+    statements ``preceding``, by default all),
     and so does each statement between them that reads it.  Here ``a`` is a
     packet that stays between the two rows, so ``b`` is none::
 
@@ -8904,7 +9201,8 @@ def _cute_tile_unroll_uniform_definitions(
     the per-element index are instead re-expressed at the lane base when
     they are provably uniform across the aligned packet
     (``_cute_lane_uniform_mask``, ``_cute_lane_base_coordinate``,
-    ``_cute_lane_base_row``).  Without the lane facts (``scope.lane``) the
+    ``_cute_lane_base_row``).  Without ``mask_along_lanes`` a mask that reads
+    that index is none.  Without the lane facts (``scope.lane``) the
     packet goes at the block's own lane base, which only the block's own
     index takes as its lane coordinate.  Returns the statements to relocate
     in source order (possibly none) with the rewritten guard, lane
@@ -8913,6 +9211,7 @@ def _cute_tile_unroll_uniform_definitions(
     V lane or depends on something that cannot move -- the site then keeps
     its scalar load.
     """
+    from ._ast_pass_utils import _is_proven_relocatable_assignment
     from .lane_loops.owner_guards import _memory_write_calls
 
     # One scan of the body for the lane coordinate, every row and the mask.
@@ -8939,7 +9238,15 @@ def _cute_tile_unroll_uniform_definitions(
             packet_exprs[axis], moved_row = row
             rows_at_lane_base = rows_at_lane_base or moved_row
     if uniform_mask is not None:
-        uniform_mask = _cute_lane_uniform_mask(scope, uniform_mask, inline)
+        # (A packet that only ``across_stores`` admits trusts no comparison along
+        # the lanes: its elements were loaded each under its own mask before.)
+        across_stores = across_stores and (
+            _cute_lane_uniform_mask(scope, uniform_mask, inline, along_lanes=False)
+            is not None
+        )
+        uniform_mask = _cute_lane_uniform_mask(
+            scope, uniform_mask, inline, along_lanes=mask_along_lanes
+        )
         if uniform_mask is None:
             return None
     body = scope.body
@@ -8985,9 +9292,15 @@ def _cute_tile_unroll_uniform_definitions(
         readers = (i for i in reads.get(names[0], ()) if i < last)
         for index in {*assignments, *readers} - selected:
             statement = body[index]
-            if index >= first_effect or any(
-                id(node) in placeholders for node in ast.walk(statement)
-            ):
+            if (
+                index >= first_effect
+                # (A row number behind the store of another row: arithmetic on
+                # registers reads nothing that the store writes.)
+                and not (
+                    across_stores
+                    and _is_proven_relocatable_assignment(statement, allow_load=False)
+                )
+            ) or any(id(node) in placeholders for node in ast.walk(statement)):
                 return None
             selected.add(index)
             read_writes = ReadWrites.from_ast(statement)
@@ -9226,6 +9539,30 @@ def _cute_unrolled_row_index_block(
     return found
 
 
+def _cute_address_is_traced(env: CompileEnvironment, tensor: torch.Tensor) -> bool:
+    """Whether every launch has ``tensor`` at the residue that the trace has it at.
+    An unversioned AOT bundle launches a binding's code for inputs at any address."""
+    from .promote_output_axis import traced_base_test
+
+    return not env.config_spec.unversioned_aot_code and traced_base_test(env)(tensor)
+
+
+def _known_shift_multiple(
+    env: CompileEnvironment, shift: sympy.Expr, width: int
+) -> bool:
+    """Whether a shift of the lane coordinate is a multiple of ``width``: a sum of
+    integers with a multiple of the width before each of its symbols
+    (``512 - 8 * tile.begin``)."""
+    expression = sympy.expand(env.specialize_expr(shift))
+    return all(
+        factor.is_Integer and int(factor) % width == 0 and rest.is_integer is True  # pyrefly: ignore[missing-attribute]
+        for factor, rest in (
+            cast("sympy.Expr", term).as_coeff_Mul()
+            for term in sympy.Add.make_args(expression)
+        )
+    )
+
+
 def _cute_vector_load_ctx(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -9242,7 +9579,8 @@ def _cute_vector_load_ctx(
     Returns None when any predicate for a 128-bit gmem load fails, in which
     case the caller falls back to ``_cute_scalar_load_expr``.
 
-    ``allow_gathered_index`` (load sites only) admits a ``"tile_unroll"``
+    ``allow_gathered_index`` (loads, and the stores of
+    ``_cute_picked_row_store_ctx``) admits a ``"tile_unroll"``
     site whose coordinate on a non-lane dim is a gathered tensor value
     (``weight[idx[tile_b], tile_e]``) or is defined inside the V-loop body,
     provided ``_cute_tile_unroll_uniform_definitions`` can relocate those
@@ -9725,6 +10063,14 @@ def _cute_vector_load_ctx(
             or (context.flat_multi and not flat_row_multi)
             or not all(
                 env.known_multiple(_to_sympy(term), vec_width)
+                or (
+                    not for_store
+                    # (A mask that reads the column may change inside a packet
+                    # that the elements were not loaded in before.)
+                    and not user_masked
+                    and _known_shift_multiple(env, _to_sympy(term), vec_width)
+                    and _cute_address_is_traced(env, tensor)
+                )
                 for term in lane_shift_terms or ()
             )
             or (
@@ -9768,7 +10114,11 @@ def _cute_vector_load_ctx(
             if (
                 scope is None
                 or _cute_tile_unroll_uniform_definitions(
-                    scope, index_exprs, lane_axis_pos, None
+                    scope,
+                    index_exprs,
+                    lane_axis_pos,
+                    None,
+                    across_stores=_cute_address_is_traced(env, tensor),
                 )
                 is None
             ):
@@ -11318,6 +11668,9 @@ def _(state: CodegenState) -> object:
                     site.index_exprs,
                     context.lane_axis(site.index_exprs),
                     uniform_mask,
+                    across_stores=_cute_address_is_traced(
+                        CompileEnvironment.current(), tensor
+                    ),
                 )
                 is None
             ):
@@ -11336,6 +11689,7 @@ def _(state: CodegenState) -> object:
                     site.index_exprs,
                     site.mask_expr,
                     lane_axis_pos=vec_ctx.lane_axis_pos,
+                    loaded=site.tensor_name,
                 )
                 is not None
             )
@@ -11520,6 +11874,9 @@ def _(state: CodegenState) -> object:
                         lane_axis_pos,
                         uniform_mask,
                         preceding,
+                        across_stores=_cute_address_is_traced(
+                            CompileEnvironment.current(), tensor
+                        ),
                     )
                     if plan is None:
                         # The body changed since admission; keep the scalar load.

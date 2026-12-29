@@ -74,10 +74,12 @@ from .base_cache import AutotuneCacheBase
 from .base_cache import BoundKernelInMemoryCacheKey
 from .base_cache import LooseAutotuneCacheKey
 from .base_cache import _requires_uncached_tuning
+from .base_cache import is_search_off
 from .base_search import _code_digest
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .benchmark_provider import _searching_candidates
 from .benchmarking import l2_flush_sweep
+from .kernel_args import ArgsSnapshot
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -1031,16 +1033,23 @@ class AOTAutotuneCache(AutotuneCacheBase):
             kernel_source_file = self.kernel.kernel.__code__.co_filename
             shape_features = self._extract_shape_features()
 
-            # Hash inputs, run kernel, hash inputs again and outputs
-            input_hashes = self._compute_tensor_hashes()
-            fn = self.kernel.compile_config(config)
-            outputs = fn(*self.args)
-            input_after_hashes = self._compute_tensor_hashes()
-            if outputs is None:
-                outputs = ()
-            elif not isinstance(outputs, (tuple, list)):
-                outputs = (outputs,)
-            output_hashes = self._compute_tensor_hashes(outputs)
+            # Hash inputs, run kernel, hash inputs again and outputs. This run is not
+            # the caller's: what it writes is put back.
+            snapshot = ArgsSnapshot(
+                self.args, self.kernel.possibly_written_arg_indices(self.args)
+            )
+            try:
+                input_hashes = self._compute_tensor_hashes()
+                fn = self.kernel.compile_config(config)
+                outputs = fn(*snapshot.args)
+                input_after_hashes = self._compute_tensor_hashes(snapshot.args)
+                if outputs is None:
+                    outputs = ()
+                elif not isinstance(outputs, (tuple, list)):
+                    outputs = (outputs,)
+                output_hashes = self._compute_tensor_hashes(outputs)
+            finally:
+                snapshot.restore()
 
             tensor_hashes = [input_hashes, input_after_hashes, output_hashes]
 
@@ -1082,6 +1091,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
                 self.autotuner._restore_caller_random_state()
 
     def _measure_all_configs(self) -> list[tuple[Config, float]]:
+        args = self.autotuner.args
         self.autotuner._prepare()
         kernel_name = self.kernel.kernel.name
         all_configs = self._get_all_configs_for_kernel(kernel_name)
@@ -1158,6 +1168,10 @@ class AOTAutotuneCache(AutotuneCacheBase):
         finally:
             # Restore settings
             self.autotuner.settings.autotune_precompile = old_precompile
+            # (A search that follows, without a config that ran, starts from the caller's
+            # tensors and takes another provider: this one has no copy of them any more.)
+            self.autotuner.args = args
+            self.autotuner._prepared = False
             benchmark_provider.cleanup()
 
         print(
@@ -2293,6 +2307,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
 
     def autotune(self, *, skip_cache: bool = False) -> Config:
         """Perform autotuning based on current mode."""
+        if is_search_off.get():
+            # The workflows and the measure mode launch the kernel.
+            return super().autotune(skip_cache=skip_cache)
         self._maybe_run_input_fn_workflows()
 
         if self.mode == "collect":

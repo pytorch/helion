@@ -65,6 +65,16 @@ def tile_plus_slice(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True)
+def row_sum_and_sums_of_copies(x: torch.Tensor) -> torch.Tensor:
+    """Sums over two literal dims of a value that a rolled row sum is part of."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        value = x[tile_m, 0] + x[tile_m, :].sum(-1)
+        out[tile_m] = value[:, None, None].expand(-1, 2, 2).sum(-1).sum(-1)
+    return out
+
+
+@helion.kernel(static_shapes=True)
 def literal_store_into_tile(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """A literal-wide value stored through a 64-wide tile."""
     m, n = x.shape
@@ -213,6 +223,22 @@ class TestLiteralDims(RefEagerTestBase, TestCase):
         _code, result = code_and_output(reshaped_tile_planes, (x, True))
         torch.testing.assert_close(result, 2 * x)
         self._assert_refused_on_cute(reshaped_tile_planes, (x, False), 2 * x)
+
+    def test_a_loop_that_no_root_runs_names_no_dim(self) -> None:
+        # Only the row's sum rolls.  The analysis tried a loop for the copies
+        # too, and left it with the graphs.  Its input has the name of the row's
+        # sum in the rolled kernel, so CuTe took the copies for rows and refused
+        # the kernel.
+        x = torch.randint(-8, 9, (16, 64), device=DEVICE).to(torch.float32)
+        for chunk in (None, 32):
+            with self.subTest(chunk=chunk):
+                _code, out = code_and_output(
+                    row_sum_and_sums_of_copies,
+                    (x,),
+                    block_sizes=[16],
+                    reduction_loops=[chunk],
+                )
+                torch.testing.assert_close(out, 4 * (x[:, 0] + x.sum(-1)))
 
     def test_agreeing_literal_dims(self) -> None:
         x, y = _ints(96, 640), _ints(96, 64)

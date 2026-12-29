@@ -327,6 +327,24 @@ def _is_plain_2d_store(
     return tensor
 
 
+def _loads_own_output(load_node: torch.fx.Node, store_node: torch.fx.Node) -> bool:
+    """Whether ``load_node`` reads exactly the tile that ``store_node`` writes:
+
+        in_out0[tile_y, tile_x] = in_out0[tile_y, tile_x] + acc + acc1
+
+    The epilogue loads every subtile once, before it stores that subtile, and no
+    other tile touches those elements. ``in_out0[:1, tile_x]`` would read row 0
+    again after the first subtile stored it.
+    """
+    target, output = load_node.args[0], store_node.args[0]
+    return (
+        isinstance(target, torch.fx.Node)
+        and isinstance(output, torch.fx.Node)
+        and target.meta.get("val") is output.meta.get("val")
+        and bool(load_node.args[1] == store_node.args[1])
+    )
+
+
 def _validate_dual_b_aux_loads(
     chain: Tcgen05UnaryEpilogueChain,
     *,
@@ -335,8 +353,10 @@ def _validate_dual_b_aux_loads(
     m_block_id: int,
     n_block_id: int,
     expected_mn: tuple[int, int],
+    combined_store: torch.fx.Node | None = None,
 ) -> bool:
-    """Validate read-only auxiliary tensor loads for dual-B epilogues:
+    """Validate auxiliary tensor loads for dual-B epilogues. They are read-only,
+    or the tile that ``combined_store`` overwrites:
     - exact 2-D row-major ``[M, J]`` (``broadcast_axis is None``, e.g. RoPE ``cos``/``sin``);
     - row-vector broadcast ``[J]`` or ``[1, J]`` (``broadcast_axis in (0, 1)``, e.g. FP8 ``sb`` / bias);
     - column-vector broadcast ``[M]``, ``[M, 1]``, or stride-``(1, 0)`` ``[M, J]``
@@ -353,7 +373,16 @@ def _validate_dual_b_aux_loads(
         extra_mask = load_node.args[2] if len(load_node.args) > 2 else None
         if extra_mask is not None:
             return False
-        if not host_load_is_readonly(load_node, env, graphs, allow_unbound=True):
+        own = combined_store is not None and _loads_own_output(
+            load_node, combined_store
+        )
+        if not host_load_is_readonly(
+            load_node,
+            env,
+            graphs,
+            exempt=(combined_store,) if own and combined_store is not None else (),
+            allow_unbound=True,
+        ):
             return False
         target_node = load_node.args[0]
         subscript = load_node.args[1]
@@ -732,6 +761,7 @@ def match_dual_b_pair(
                         m_block_id=op0.m_block_id,
                         n_block_id=op0.n_block_id,
                         expected_mn=expected_mn,
+                        combined_store=st,
                     )
                 ):
                     return None
@@ -889,12 +919,12 @@ def match_dual_b_pair(
     # TMA stores without trailing completion waits is only sound when no other
     # load, store, atomic, or opaque assembly in the reachable graphs can
     # observe or mutate the destinations.
-    from ..local_atomic import _reachable_graphs
+    from ...device_ir import reachable_graphs
     from ..register_loads import _host_memory_effects
     from ..register_loads import has_opaque_inline_asm
 
-    reachable_graphs = _reachable_graphs(list(graphs))
-    if has_opaque_inline_asm(reachable_graphs):
+    reached = reachable_graphs(graphs)
+    if has_opaque_inline_asm(reached):
         return None
     matched_effects = {
         op0.lhs.load,
@@ -923,7 +953,7 @@ def match_dual_b_pair(
             )
     if any(
         effect not in matched_effects
-        for effect, _target in _host_memory_effects(reachable_graphs, loads=True)
+        for effect, _target in _host_memory_effects(reached, loads=True)
     ):
         return None
 

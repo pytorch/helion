@@ -532,6 +532,74 @@ def _selects_tma_access(config: Config) -> bool:
     )
 
 
+def constexpr_condition(
+    test: object, config: Config, *, tunables: bool = False
+) -> bool | None:
+    """Resolve a control-flow test to a concrete bool for ``config``.
+
+    Block sizes are symbolic during the (single) frontend pass but become
+    concrete integers per-config at codegen time.  A branch condition that
+    depends only on block sizes (and other constants) is therefore a
+    compile-time constant here, even though it could not be folded earlier.
+    Substituting the config's block sizes lets us decide the branch and emit
+    only the live side, which is what makes shape-divergent branches legal.
+
+    With ``tunables``, a test reading the config's tunables
+    (``hl.register_tunable``, a ``tl.constexpr`` of the generated code) is
+    decided too, as Triton folds it.
+
+    Returns the concrete bool, or ``None`` if the test is not a compile-time
+    constant for this config (e.g. it depends on a runtime value).
+    """
+    if isinstance(test, (bool, int)):
+        return bool(test)
+    if not isinstance(test, torch.SymBool):
+        return None
+    # NB: a boolean expression (And/Or/Relational) is a sympy.Basic but not a
+    # sympy.Expr, so we classify its free symbols directly rather than via
+    # find_block_size_symbols (which only handles sympy.Expr).
+    expr = test._sympy_()
+    if not isinstance(expr, sympy.Basic):
+        return None
+    env = CompileEnvironment.current()
+    hf = HostFunction.current()
+    subs: dict[sympy.Basic, sympy.Basic] = {}
+    for symbol in expr.free_symbols:
+        if tunables and symbol in env.config_value_expressions:
+            subs[symbol] = sympy.Integer(
+                env.config_value_expressions[symbol].evaluate(config)
+            )
+            continue
+        origin_info = hf.expr_to_origin.get(symbol)
+        if origin_info is None or not isinstance(origin_info.origin, BlockSizeOrigin):
+            return None
+        value = env.block_sizes[origin_info.origin.block_id].from_config(config)
+        if not isinstance(value, int):
+            return None
+        subs[symbol] = sympy.Integer(value)
+    resolved = expr.xreplace(subs)
+    if resolved.free_symbols:
+        return None
+    return bool(resolved)
+
+
+def constexpr_taken_graph_id(
+    if_node: torch.fx.Node, config: Config, *, tunables: bool = False
+) -> int | None:
+    """The graph id of the side an ``_if`` node takes when its test is a
+    constant for ``config`` (``constexpr_condition``), or ``None`` when the
+    test is decided at runtime."""
+    test, if_graph_id, else_graph_id, *_ = if_node.args
+    taken = constexpr_condition(
+        test.meta["val"] if isinstance(test, torch.fx.Node) else test,
+        config,
+        tunables=tunables,
+    )
+    if taken is None:
+        return None
+    return cast("int", if_graph_id if taken else else_graph_id)
+
+
 class DeviceFunction:
     def __init__(
         self,
@@ -601,6 +669,8 @@ class DeviceFunction:
         self.inline_triton_sources: set[str] = set()
         self._has_raw_inline = False
         self._raw_inline_names: set[str] = set()
+        # Whether a snippet of ``hl.inline_triton`` is more than arithmetic.
+        self.has_snippet_beyond_arithmetic = False
         self._module_helper_markers: dict[str, _ModuleHelperName] = {}
         # The libdevice function each reserved helper name calls
         # (``compiler_libdevice_function``).
@@ -1001,71 +1071,14 @@ class DeviceFunction:
     def evaluate_constexpr_condition(
         self, test: object, *, tunables: bool = False
     ) -> bool | None:
-        """Resolve a control-flow test to a concrete bool for the current config.
-
-        Block sizes are symbolic during the (single) frontend pass but become
-        concrete integers per-config at codegen time.  A branch condition that
-        depends only on block sizes (and other constants) is therefore a
-        compile-time constant here, even though it could not be folded earlier.
-        Substituting the config's block sizes lets us decide the branch and emit
-        only the live side, which is what makes shape-divergent branches legal.
-
-        With ``tunables``, a test reading the config's tunables
-        (``hl.register_tunable``, a ``tl.constexpr`` of the generated code) is
-        decided too, as Triton folds it.
-
-        Returns the concrete bool, or ``None`` if the test is not a compile-time
-        constant for this config (e.g. it depends on a runtime value).
-        """
-        if isinstance(test, (bool, int)):
-            return bool(test)
-        if not isinstance(test, torch.SymBool):
-            return None
-        # NB: a boolean expression (And/Or/Relational) is a sympy.Basic but not a
-        # sympy.Expr, so we classify its free symbols directly rather than via
-        # find_block_size_symbols (which only handles sympy.Expr).
-        expr = test._sympy_()
-        if not isinstance(expr, sympy.Basic):
-            return None
-        env = CompileEnvironment.current()
-        hf = HostFunction.current()
-        subs: dict[sympy.Basic, sympy.Basic] = {}
-        for symbol in expr.free_symbols:
-            if tunables and symbol in env.config_value_expressions:
-                subs[symbol] = sympy.Integer(
-                    env.config_value_expressions[symbol].evaluate(self.config)
-                )
-                continue
-            origin_info = hf.expr_to_origin.get(symbol)
-            if origin_info is None or not isinstance(
-                origin_info.origin, BlockSizeOrigin
-            ):
-                return None
-            value = env.block_sizes[origin_info.origin.block_id].from_config(
-                self.config
-            )
-            if not isinstance(value, int):
-                return None
-            subs[symbol] = sympy.Integer(value)
-        resolved = expr.xreplace(subs)
-        if resolved.free_symbols:
-            return None
-        return bool(resolved)
+        """``constexpr_condition`` for this function's config."""
+        return constexpr_condition(test, self.config, tunables=tunables)
 
     def constexpr_taken_graph_id(
         self, if_node: torch.fx.Node, *, tunables: bool = False
     ) -> int | None:
-        """The graph id of the side an ``_if`` node takes when its test is a
-        constant for this config (``evaluate_constexpr_condition``), or
-        ``None`` when the test is decided at runtime."""
-        test, if_graph_id, else_graph_id, *_ = if_node.args
-        taken = self.evaluate_constexpr_condition(
-            test.meta["val"] if isinstance(test, torch.fx.Node) else test,
-            tunables=tunables,
-        )
-        if taken is None:
-            return None
-        return cast("int", if_graph_id if taken else else_graph_id)
+        """The module's ``constexpr_taken_graph_id`` for this function's config."""
+        return constexpr_taken_graph_id(if_node, self.config, tunables=tunables)
 
     def try_map_block_symbols_to_vars(self, expr: sympy.Expr) -> sympy.Expr | None:
         """Try to map all block size symbols in expression to their variable names.
@@ -2098,6 +2111,23 @@ class DeviceFunction:
             return None
         host_str = arg.host_str()
         return int(host_str) if host_str.isdigit() else None
+
+    def constexpr_literals(self) -> dict[str, object]:
+        """The value of each name that Triton may read as a constant: a constexpr,
+        or a number passed to the kernel, which it takes for one where it is 1.
+        ``None`` where the config does not settle it."""
+        values: dict[str, object] = {**self.triton_outlined_helper_constexprs}
+        for arg in self.arguments:
+            if isinstance(arg, ConstExprArg) and _is_literal_constexpr(arg):
+                values[arg.name] = ast.literal_eval(arg.host_str())
+            elif not isinstance(arg, TensorArg):
+                values[arg.name] = None
+        tunables = CompileEnvironment.current().tunable_values
+        for (name, _site), value in tunables.items():
+            argument = self._expr_args.get(cast("sympy.Expr", value._sympy_()))
+            if isinstance(argument, ConstExprArg):
+                values[argument.name] = self.config[name]
+        return values
 
     def constexpr_arg_with_host_def(self, name: str, value: object) -> None:
         """Create a constexpr argument and add its host-side definition if needed."""

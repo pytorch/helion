@@ -223,8 +223,8 @@ def validate_capacity(group_offsets: torch.Tensor, cap: int, total_M: int) -> No
 
     Reads ``group_offsets`` onto the host (one device->host sync per call).
     An over-capacity group is fatal here because the kernel would silently
-    drop its overflow rows; ``docs/grouped_gemm_capacity.md`` explains why
-    this cannot be checked cheaply inside the kernel on all backends.
+    drop its overflow rows, and makes no check of its own
+    (``docs/grouped_gemm_capacity.md``).
     """
     offsets = group_offsets.tolist()
     if offsets[0] != 0 or any(b < a for a, b in itertools.pairwise(offsets)):

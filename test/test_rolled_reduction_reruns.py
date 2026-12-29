@@ -18,14 +18,18 @@ import pytest
 import torch
 
 import helion
+from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_thread_model import execute_thread_program
+from helion._testing.triton_codegen import interpret_triton_selection
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -34,6 +38,109 @@ pytestmark = [
     skipIfRefEagerMark("requires compiler IR"),
     skipUnlessBackends(["triton", "cute"]),
 ]
+
+
+def _sum_of_copies(x: torch.Tensor, copies: hl.constexpr) -> torch.Tensor:
+    out = torch.empty([x.size(0)], device=x.device)
+    for row in hl.grid(x.size(0)):
+        out[row] = x[row][None].expand(copies).sum(-1)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("copies", "chunk", "threads"),
+    [
+        (7, 4, 0),
+        (50, 16, 0),
+        # 96 threads take 192 elements at a time.  The second time the last 128
+        # are past the end.
+        pytest.param(256, 128, 96, marks=skipUnlessBackends(["cute"])),
+    ],
+)
+def test_the_last_chunk_of_a_value_from_outside_the_loop_is_masked(
+    copies: int,
+    chunk: int,
+    threads: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The copies are made ahead of the loop, but their mask in it, where the
+    # chunk's positions are: two chunks of 4 added 8 copies, not 7.
+    x = torch.randint(-8, 9, (6,), generator=torch.Generator().manual_seed(0))
+    args = (x.to(torch.float32), copies)
+    with cpu_render_target():
+        bound = cpu_bind(helion.kernel(_sum_of_copies, static_shapes=True), args)
+        config = helion.Config(reduction_loops=[chunk])
+        if threads:
+            config.config["num_threads"] = [threads]
+        code = bound.to_code(config)
+    if _get_backend() == "cute":
+        result = execute_thread_program(code, args).result
+    else:
+        result = interpret_triton_selection(
+            code, args, tmp_path / "kernel.py", monkeypatch
+        )
+    assert isinstance(result, torch.Tensor)
+    torch.testing.assert_close(result, copies * args[0], rtol=0, atol=0)
+
+
+def _sum_of_row_copies(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], device=x.device)
+    for rows in hl.tile(x.size(0)):
+        out[rows] = x[rows][:, None].expand(-1, 256).sum(-1)
+    return out
+
+
+def test_a_dim_that_its_chunks_fill_gets_no_mask_beside_a_partial_tile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The mask of the sum has two dims.  The rows' one is in the loop now, for the
+    # last tile holds one row.  The two chunks end where the copies do.
+    x = torch.randint(-8, 9, (17,), generator=torch.Generator().manual_seed(0))
+    x = x.to(torch.float32)
+    with cpu_render_target():
+        bound = cpu_bind(helion.kernel(_sum_of_row_copies, static_shapes=True), (x,))
+        code = bound.to_code(helion.Config(block_sizes=[16], reduction_loops=[128]))
+    loop = next(
+        node
+        for node in ast.walk(ast.parse(code))
+        if isinstance(node, ast.For)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "roffset_1"
+    )
+    assert "mask_0" in ast.unparse(loop) and "mask_1" not in code
+    if _get_backend() == "triton":
+        result = interpret_triton_selection(
+            code, (x,), tmp_path / "kernel.py", monkeypatch
+        )
+        assert isinstance(result, torch.Tensor)
+        torch.testing.assert_close(result, 256 * x, rtol=0, atol=0)
+
+
+def _variance_and_sum_of_copies(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for rows, columns in hl.tile(x.shape):
+        value = x[rows, columns][:, :, None]
+        variance = value.expand(-1, -1, 12).var(-1)
+        out[rows, columns] = value.expand(-1, -1, 32).sum(-1) + variance
+    return out
+
+
+@skipUnlessBackends(["cute"])
+def test_a_chunk_loop_beside_a_lane_loop_reads_the_value_of_both() -> None:
+    # The variance rolls in chunks of 8, and the sum runs over 32 lanes of one
+    # thread.  The chunk loop only reads ``value``: taken for a value that it
+    # accumulates, the lane loop is refused.  The variance is 0 where the mean
+    # of the 12 copies is right.
+    x = torch.randint(-8, 9, (16, 4), generator=torch.Generator().manual_seed(0))
+    x = x.to(torch.float32)
+    with cpu_render_target():
+        kernel = helion.kernel(_variance_and_sum_of_copies, static_shapes=True)
+        code = cpu_bind(kernel, (x,)).to_code(helion.Config(block_sizes=[16, 16]))
+    assert "roffset_" in code and "synthetic_lane_" in code
+    result = execute_thread_program(code, (x,)).result
+    assert isinstance(result, torch.Tensor)
+    torch.testing.assert_close(result, 32 * x)
 
 
 def _kernel_body(code: str) -> list[ast.stmt]:

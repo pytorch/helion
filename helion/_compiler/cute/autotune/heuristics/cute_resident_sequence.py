@@ -14,6 +14,7 @@ from ...loop_nesting import sibling_row_loop_blocks
 from .cute import _cute_reread_cache_policies
 from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
+from .cute import _row_refuses_tile_threads
 from .cute import _seq_config_list
 
 if TYPE_CHECKING:
@@ -194,4 +195,9 @@ class CuteResidentSequenceHeuristic(AutotunerHeuristic):
                             }
                         )
                     )
+        seeds = [
+            seed
+            for seed in seeds
+            if not _row_refuses_tile_threads(env, device_ir, seed)
+        ]
         return dedupe_configs(seeds) or None

@@ -1177,12 +1177,12 @@ def _fragment_mma_dot(s: _DeviceBodyState) -> None:
 def _plan_lane_unroll(s: _DeviceBodyState) -> None:
     # ``cute_lane_unroll`` without vector-loop sinking, or with a sunk
     # nest whose lane loops the sinking pass left rolled (their loads
-    # were persistent markers, now packets): unroll the lane loops (of a
-    # grid or device-loop tile axis, of a looped reduction's chunk, of a
-    # persistent reduction row) at trace time with every unrolled lane's
-    # loads (packets and scalars alike) issued before the first lane's
-    # compute.  The knob-off code is regenerated when no loop takes the
-    # unroll.
+    # were persistent markers, now packets, or none could go first): unroll
+    # the lane loops (of a grid or device-loop tile axis, of a looped
+    # reduction's chunk, of a persistent reduction row) at trace time with
+    # every unrolled lane's loads (packets and scalars alike) issued before
+    # the first lane's compute.  The knob-off code is regenerated when no
+    # loop takes the unroll.
     from ..fold_lane_reductions import lanes_with_sites
 
     fn = s.fn
@@ -1222,6 +1222,7 @@ def _unroll_lane_loads(s: _DeviceBodyState) -> None:
         s.ctx.new_var,
         forced_full=s.folded_lanes,
         constexpr_values=s.ctx.constexpr_values,
+        rename_groups=s.ctx.rename_groups,
     )
     # With sinking the knob belongs to the sunk nest's lane loops
     # (``_normalize_cute_lane_knobs``); a nest that offers none

@@ -6,8 +6,8 @@ V-loop that encloses the reduction over the last dim.  ``hoist_warp_reduce``
 folds the lanes of a V-loop into one accumulator ahead of the cross-thread
 reduce, which is the reduction only for lanes of the reduced block: the
 reduction lowering names the loops of other blocks
-(``CuteReductionEmitter.mark_cross_block_vec_lanes``), a tile's and a kept
-dim's alike, and the hoist leaves them alone."""
+(``mark_vec_lanes_of_other_blocks``), a tile's and a kept dim's alike, and
+the hoist leaves them alone."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.kept_row_kernels import ANOTHER_ROOTS_PACKETS
 from helion._testing.kept_row_kernels import KEPT_ROW_CHUNKS
 from helion._testing.kept_row_kernels import KEPT_ROW_PACKETS
+from helion._testing.kept_row_kernels import PRODUCT_PACKETS
 from helion._testing.kept_row_kernels import SUMMED_ROW_LOOPED
 from helion._testing.kept_row_kernels import kept_row_maxima
 from helion._testing.kept_row_kernels import kept_row_means
@@ -31,6 +32,7 @@ from helion._testing.kept_row_kernels import kept_row_sums
 from helion._testing.kept_row_kernels import kept_row_sums_less_maxima
 from helion._testing.kept_row_kernels import kept_row_sums_summed
 from helion._testing.kept_row_kernels import row_sums_then_kept_row_sums
+from helion._testing.kept_row_kernels import rows_times_a_matrix
 
 if TYPE_CHECKING:
     from typing import Any
@@ -138,6 +140,17 @@ def test_two_reductions_in_a_kept_rows_lane_loop_both_stay(layout: str) -> None:
     assert "_helion_vfold_acc_" not in ast.unparse(kernel)
     (lanes,) = _v_loops(kernel)
     assert len(_reduces(lanes)) == len(_reduces(kernel)) == 2
+    assert len(_packet_values(lanes)) == len(_packet_values(kernel)) == 1
+
+
+def test_each_column_of_a_product_is_summed_on_its_own() -> None:
+    """The lanes of the columns that a matrix product keeps: they were folded
+    into one sum, and the packets of all but the first lane had no value."""
+    args = (torch.empty(3, 16), torch.empty(16, 32), _OUT, torch.empty(3, 16))
+    kernel = _render(rows_times_a_matrix, args, PRODUCT_PACKETS)
+    assert "_helion_vfold_acc_" not in ast.unparse(kernel)
+    (lanes,) = _v_loops(kernel)
+    assert len(_reduces(lanes)) == len(_reduces(kernel)) == 1
     assert len(_packet_values(lanes)) == len(_packet_values(kernel)) == 1
 
 

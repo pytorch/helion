@@ -51,6 +51,7 @@ from .cute_mma_dag import _is_pointwise
 from .cute_mma_dag import _node_inputs
 from .cute_mma_dag import _storage
 from .cute_mma_dag import _tile_index_position
+from .cute_mma_dag import added_dims
 from .cute_mma_dag import loop_bound_terms
 from .cute_mma_dag import loop_trip_range
 from .cute_mma_dag import rounded_dot_dtype
@@ -296,7 +297,6 @@ class _Evaluator:
     def evaluate(self, node: Node, coords: Coords) -> str:
         from ...language import _tracing_ops
         from ...language import creation_ops
-        from ...language import view_ops
 
         em = self.emitter
         if node.op == "call_function" and node.target is _tracing_ops._new_var:
@@ -412,8 +412,7 @@ class _Evaluator:
         elif node.op == "call_function" and node.target is _tracing_ops._get_symnode:
             val = node.meta["val"]
             result = em.df.sympy_expr(val._sympy_())
-        elif node.op == "call_function" and node.target is view_ops.subscript:
-            index = cast("list[object]", node.args[1])
+        elif (index := added_dims(node)) is not None:
             base_coords = tuple(
                 coord
                 for coord, item in zip(coords, index, strict=True)
@@ -511,7 +510,6 @@ class _Evaluator:
         uniform over the pair is rendered once; everything else lane by lane
         through ``evaluate``, which memoizes per (node, coords) so the two
         paths share their inputs."""
-        from ...language import view_ops
 
         lo, hi = lanes
         if lo.coords == hi.coords and lo.element == hi.element and lo.reg == hi.reg:
@@ -549,8 +547,7 @@ class _Evaluator:
                     hi._replace(coords=_permute_in(resolved, hi.coords)),
                 ),
             )
-        elif resolved.op == "call_function" and resolved.target is view_ops.subscript:
-            index = cast("list[object]", resolved.args[1])
+        elif (index := added_dims(resolved)) is not None:
             names = self.pair(
                 cast("Node", resolved.args[0]),
                 (
@@ -596,7 +593,6 @@ class _Evaluator:
         expand -- ``k_i.transpose(-2, -1)`` of ``k_i.to(bf16)``), whose
         rounding a consumer that rounds itself may perform instead; None
         when a pointwise op or anything else sits between."""
-        from ...language import view_ops
 
         source = self.program.resolve(node)
         while source.op == "call_function":
@@ -612,7 +608,7 @@ class _Evaluator:
                     torch.ops.aten.transpose.int,
                     torch.ops.aten.expand.default,
                 )
-                or source.target is view_ops.subscript
+                or added_dims(source) is not None
             ):
                 source = self.program.resolve(cast("Node", source.args[0]))
                 continue
@@ -825,8 +821,9 @@ class _Evaluator:
         # An element past a ragged axis' extent loads as zero (the
         # frontend's masked-value model), under a predicate.
         bounds = em.bounds(access, coords)
-        if access.grouped:
-            # Grouped scales are read at the current logical coordinate.
+        if access.grouped or access.gather is not None:
+            # Grouped scales are read at the current logical coordinate, and
+            # so are the elements at computed indices.
             # They do not share the affine vector ring/prefetch protocol.
             pred = None if bounds is None else em.bind("md_ok", em.pred_int(bounds))
             value = em.bind(
@@ -971,6 +968,45 @@ class _Evaluator:
         return self._emit_lowered(result, statements)
 
 
+class _GatherEvaluator(_Evaluator):
+    """The index and mask recipes of a gathered access (``RowGather``) at the
+    loop indices ``values``, which may be a coming iteration's: a tile's
+    packets are issued a ring depth ahead.  It shares no memo with the
+    fragments' evaluator, whose values are the current iteration's."""
+
+    def __init__(self, emitter: MmaDagEmitterBase, values: dict[int, str]) -> None:
+        super().__init__(emitter)
+        self.values = values
+
+    def evaluate(self, node: Node, coords: Coords) -> str:
+        em = self.emitter
+        node = self.program.resolve(node)
+        axis = self.program.tile_index_loads.get(node)
+        if axis is not None and axis.kind == AXIS_LOOP:
+            coord = coords[cast("int", _tile_index_position(node))]
+            dtype = em.env.backend.dtype_str(node.meta["val"].dtype)
+            base = em.axis_product(axis, em.axis_offset(axis, self.values[axis.loop]))
+            return f"({dtype}({base}) + {dtype}({coord}))"
+        if node in self.program.aux_indices:
+            return em.uniform(self.program.aux_indices[node], self.values)
+        return super().evaluate(node, coords)
+
+    def _load(self, node: Node, coords: Coords) -> str:
+        em = self.emitter
+        access = em.accesses[node]
+        base = em.iteration_base_expr(access, self.values)
+        address = em.plain_address(access, base, coords, self.values)
+        bounds = em.bounds(access, coords, self.values)
+        pred = None if bounds is None else em.bind("md_ok", em.pred_int(bounds))
+        value = em.bind(
+            "md_v",
+            em.scalar_load(address, access.dtype, pred, readonly=em.readonly(access)),
+        )
+        if access.dtype in _WIDENED:
+            return em.retyped(value, access.dtype)
+        return value
+
+
 class _IndexEvaluator(_Evaluator):
     """Pure typed expressions with an explicit current/prefetch index mapping.
 
@@ -1013,11 +1049,12 @@ class _IndexEvaluator(_Evaluator):
 
 
 def _reduce_combine(kind: str, lhs: str, rhs: str) -> str:
-    """One fp32 reduction step, preserving ``amax``'s NaN propagation."""
+    """One fp32 reduction step, preserving the NaN propagation of ``amax``
+    and ``amin``."""
     if kind == "sum":
         return f"{lhs} + {rhs}"
-    assert kind == "max", kind
-    return f"cute.math.max({lhs}, {rhs}, propagate_nan=True)"
+    assert kind in ("max", "min"), kind
+    return f"cute.math.{kind}({lhs}, {rhs}, propagate_nan=True)"
 
 
 def _frag_dtype(node: Node) -> torch.dtype | None:
@@ -1099,6 +1136,8 @@ def _ring_alias(
     tile_position = 0
     for own, staged in zip(access.subscripts, load.subscripts, strict=True):
         if own.window is not None or staged.window is not None:
+            return None
+        if own.gather is not None or staged.gather is not None:
             return None
         if staged.kind == "axis":
             axis = staged.axis
@@ -1478,6 +1517,9 @@ class MmaDagEmitterBase:
     accesses: dict[Node, Access]
     base_vars: dict[Node, str]
     iter_vars: dict[Node, str]
+    # The index and mask registers of the rows no loop changes, bound at the
+    # root's own indentation (``gathered``).
+    gathered_once: dict[object, tuple[str, str | None]]
     scalar_vars: dict[Node, str]
     values: dict[int, str]
     name_depth: dict[str, int]
@@ -2163,6 +2205,77 @@ class MmaDagEmitterBase:
             terms.append(f"({index} < {self.uniform(limit.limit, values)})")
         return " and ".join(terms) if terms else None
 
+    def gathered(
+        self,
+        access: Access,
+        coord: str,
+        values: dict[int, str] | None = None,
+    ) -> tuple[str, str | None]:
+        """The tensor index of element ``coord`` along the gathered dim of
+        ``access`` at the loop indices ``values`` (the current ones when
+        omitted), and the DSL Boolean of its mask there (None: no mask).
+        Computed once per scope: the packets and pairs of one row share it.
+        A recipe no loop changes is computed once per CTA where the staging
+        ahead of a loop evaluates it, and the iterations read the registers
+        (``best[b, t, j]`` picks the same keys at every step of K)."""
+        assert access.gather is not None
+        _position, gather = access.gather
+        if values is None:
+            values = self.values
+        fixed = gather.fixed
+        key = (
+            "gathered",
+            access.node,
+            coord,
+            () if fixed else tuple(sorted(values.items())),
+        )
+        known = self.gathered_once.get(key) or self.evaluator._lookup(key)
+        if known is None:
+            recipe = _GatherEvaluator(self, values)
+            index = self.bind(
+                "md_gi",
+                f"cutlass.Int64({recipe.evaluate(gather.index, (coord,))})",
+            )
+            # (The generic lowering reads zero for an index past the dim, and
+            # stores nothing there.)
+            size = access.fake.size(access.subscript_index(_position))
+            if isinstance(size, torch.SymInt):
+                size = self.df.sympy_expr(cast("sympy.Expr", size._sympy_()))
+            mask = f"({index} < {size})"
+            if gather.mask is not None:
+                coords = (coord, "0")[: len(access.dims)]
+                shape = _shape(gather.mask)
+                own = self.bind(
+                    "md_gm",
+                    recipe.evaluate(
+                        gather.mask, tuple(coords[len(coords) - len(shape) :])
+                    ),
+                )
+                mask = f"{own} and {mask}"
+            # (A dim of one element is addressed at it whatever the index says, as
+            # the generic lowering does.)
+            known = ("cutlass.Int64(0)" if size == 1 else index, mask)
+            # (A line at the root's own indentation precedes, and is visible
+            # to, everything emitted after it.)
+            everywhere = (
+                fixed
+                and not self.indent
+                and self.redirect is None
+                and all(
+                    self.name_depth.get(name) == 0
+                    for name in re.findall(_IDENTIFIER, coord)
+                )
+            )
+            memo = (
+                self.gathered_once
+                if everywhere
+                else cast(
+                    "dict[object, tuple[str, str | None]]", self.evaluator.scopes[-1]
+                )
+            )
+            memo[key] = known
+        return cast("tuple[str, str | None]", known)
+
     def window_guard(self, access: Access, position: int, coord: str) -> str | None:
         """The DSL Boolean saying tile-local ``coord`` of value dim
         ``position`` of ``access`` is a row of its window: below the limit
@@ -2237,7 +2350,8 @@ class MmaDagEmitterBase:
         terms = []
         if block < self.plan.size(axis):
             terms.append(f"{coord} < {block}")
-        if not axis.divides(block):
+        partial = axis.index in self.plan.partial_axes
+        if partial or not axis.divides(block):
             base = self.axis_base(axis)
             issue_values = self.issue_values
             if (
@@ -2248,7 +2362,12 @@ class MmaDagEmitterBase:
                 # A ragged loop axis checked for an iteration being issued
                 # (a ring prologue or refill): that iteration's base.
                 base = f"({self.axis_product(axis, self.axis_offset(axis, issue_values[axis.loop]))})"
-            terms.append(f"{base} + {coord} < {self.axis_extent(axis)}")
+            end = (
+                self.end_var(self.program.loops[axis.loop])
+                if partial
+                else self.axis_extent(axis)
+            )
+            terms.append(f"{base} + {coord} < {end}")
         assert terms, "in_bounds of an axis that is not ragged"
         return f"({' and '.join(terms)})"
 
@@ -2261,7 +2380,9 @@ class MmaDagEmitterBase:
         assert isinstance(size, torch.SymInt)
         return f"({self.df.sympy_expr(cast('sympy.Expr', size._sympy_()))})"
 
-    def bounds(self, access: Access, coords: Coords) -> str | None:
+    def bounds(
+        self, access: Access, coords: Coords, values: dict[int, str] | None = None
+    ) -> str | None:
         """The Boolean saying the element of ``access`` at ``coords`` exists
         (None: every element does -- no dim of the access is ragged or
         windowed)."""
@@ -2278,6 +2399,10 @@ class MmaDagEmitterBase:
             guard = self.row_limits_guard(access, coords[access.tile_positions[0]])
             if guard is not None:
                 terms.append(guard)
+        if access.gather is not None:
+            _index, mask = self.gathered(access, coords[access.gather[0]], values)
+            if mask is not None:
+                terms.append(mask)
         return " and ".join(terms) if terms else None
 
     def axis_of_dim(self, node: Node, position: int) -> Axis | None:
@@ -2346,6 +2471,9 @@ class MmaDagEmitterBase:
                         for symbol in sorted(expr.free_symbols, key=str):
                             assert isinstance(symbol, sympy.Symbol)
                             visit_index(symbol)
+            if access.gather is not None:
+                for load in access.gather[1].loads:
+                    visit(load)
             ordered.append(access)
 
         seen_indices: set[sympy.Symbol] = set()
@@ -2408,6 +2536,9 @@ class MmaDagEmitterBase:
                 if subscript.kind == "axis":
                     axis = subscript.axis
                     assert axis is not None
+                    if subscript.gather is not None:
+                        # (The computed index is the whole coordinate.)
+                        continue
                     if subscript.divisor is not None:
                         # Divide the complete global coordinate at the load;
                         # adding an affine tile base here would divide twice.
@@ -2557,7 +2688,7 @@ class MmaDagEmitterBase:
             elif subscript.kind == "axis":
                 axis = subscript.axis
                 assert axis is not None
-                if subscript.divisor is not None:
+                if subscript.divisor is not None or subscript.gather is not None:
                     continue
                 if axis.kind == AXIS_LOOP:
                     step = self.plan.size(axis)
@@ -2565,9 +2696,17 @@ class MmaDagEmitterBase:
                     terms.append(f"cutlass.Int64({offset}) * {step * scale}")
         return " + ".join(terms)
 
-    def plain_address(self, access: Access, base: str, coords: Coords) -> str:
+    def plain_address(
+        self,
+        access: Access,
+        base: str,
+        coords: Coords,
+        values: dict[int, str] | None = None,
+    ) -> str:
         """Byte address of the element at ``coords`` over ``base`` with every
-        term spelled out (no lane base bound)."""
+        term spelled out (no lane base bound).  ``values`` are the loop
+        indices a computed row index is evaluated at (the current ones when
+        omitted)."""
         terms = [base]
         es = access.dtype.itemsize
         if access.row_map is not None:
@@ -2583,6 +2722,8 @@ class MmaDagEmitterBase:
             stride = access.dim_strides[position] * es
             coord = coords[position]
             subscript = access.subscripts[access.subscript_index(position)]
+            if subscript.gather is not None:
+                coord, _mask = self.gathered(access, coord, values)
             if subscript.divisor is not None:
                 global_base = (
                     "0"
@@ -2888,7 +3029,7 @@ class MmaDagEmitterBase:
         that does not fold addresses spells every term out.)"""
         base = self.iter_vars[access.node]
         es = access.dtype.itemsize
-        if access.grouped or access.row_map is not None:
+        if access.grouped or access.row_map is not None or access.gather is not None:
             return self.plain_address(access, base, coords)
         if not self.fold_addresses:
             terms = [base]

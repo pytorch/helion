@@ -727,6 +727,14 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "tf32_split",
         "unpack_f16x2",
     ),
+    "_simt_gemm_runtime": (
+        "cp_async_16",
+        "cp_async_16_zfill",
+        "cp_async_4",
+        "cp_async_4_zfill",
+        "lds_v4_f32",
+        "sts_v4_f32",
+    ),
     "_mma_dag_tcgen05_runtime": (
         "atom_add_release_gpu_u32",
         "fence_acq_rel_gpu",
@@ -780,6 +788,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
     # (``sm120_block_scaled_entry``).
     "device.ptx": (
         "bf16x4_to_f32x4",
+        "end_thread",
         "exact_div_fast_f32x2",
         "exp_f32x2_parts",
         "fp16x4_to_f32x4",
@@ -979,6 +988,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "cp_async_4_zfill": (
+        "cp.async.ca.shared.global [$0], [$1], 4, $2;",
+        "r,l,r,~{memory}",
+        True,
+        ("i32", "i64", "i32"),
+        None,
+        None,
+    ),
     "cp_bulk_global_to_shared": (
         "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
         "r,l,r,r,~{memory}",
@@ -987,6 +1004,7 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         None,
         None,
     ),
+    "end_thread": ("exit;", "", True, (), None, None),
     "exact_div_fast_f32x2": (
         (
             "{.reg .f32 nb; .reg .b64 a, yy, nbb, q, e, r;"

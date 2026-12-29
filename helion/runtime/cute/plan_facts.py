@@ -189,6 +189,7 @@ class Tcgen05StaticTensorMap:
     radix_store: tuple[tuple[int, int | None], ...] | None = None
     interleaved_pair: bool = False
     chunk_pair: bool = False
+    pair_min_sizes: tuple[int, ...] | None = None
     rhs_slot_axis: int | None = None
     # ``(outer_dim, inner_dim, contig_checks, min_sizes)`` for a flat 2-D TMA
     # view over a higher-rank tensor (``rhs_flat_view`` / ``d_flat_view``).
@@ -265,6 +266,18 @@ class Tcgen05StaticTensorMap:
                     "for the layout it is given",
                 )
             return
+        if self.pair_min_sizes is not None and (
+            len(sizes) != len(self.pair_min_sizes)
+            or any(
+                size < fewest
+                for size, fewest in zip(sizes, self.pair_min_sizes, strict=True)
+            )
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                f"tcgen05 paired stores require at least {self.pair_min_sizes} "
+                f"elements along the destination dimensions, not {sizes}",
+            )
         if self.interleaved_pair:
             # Contiguous interleaved-pair destination: [M, I, 2] (rank 3) viewed
             # as [M, 2*I], or batched [M, H, J, 2] (rank 4) viewed as [M, 2*J, H].
@@ -746,13 +759,18 @@ def tcgen05_static_tensor_maps(
         if d_idx is None:
             return ()
         nm = tcgen05_plan_orientation(plan) == "nm"
-        if plan.get("d_chunk_slot") is not None:
-            return (Tcgen05StaticTensorMap("D", d_idx, 2, 3, chunk_pair=True),)
-        if plan.get("d_interleaved_pair"):
+        chunk = plan.get("d_chunk_slot") is not None
+        if chunk or plan.get("d_interleaved_pair"):
             rank = 4 if plan.get("d_leading_passthrough") else 3
             return (
                 Tcgen05StaticTensorMap(
-                    "D", d_idx, rank - 1, rank, interleaved_pair=True
+                    "D",
+                    d_idx,
+                    rank - 1,
+                    rank,
+                    chunk_pair=chunk,
+                    interleaved_pair=not chunk,
+                    pair_min_sizes=_plan_order(plan, "d_pair_min_sizes"),
                 ),
             )
         if isinstance((d_flat_view := plan.get("d_flat_view")), dict):

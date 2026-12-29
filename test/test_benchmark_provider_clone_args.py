@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from dataclasses import replace
 import gc
 from typing import NamedTuple
 from typing import cast
+from unittest.mock import Mock
 import warnings
 import weakref
 
@@ -18,18 +20,27 @@ from torch.utils._pytree import register_pytree_node
 import helion
 from helion._dist_utils import _UNDETECTED_SYMM_MEM_WARNING
 from helion._dist_utils import is_symm_mem_tensor
+from helion._testing import _get_backend
 from helion._testing import cpu_render_target
+from helion._testing import pairwise
 from helion._testing import skipIfRefEager
 from helion._testing.binding_observation import assert_scalar_addition
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.tunable_fragments import load_host_function
 from helion.autotuner import benchmark_job
 from helion.autotuner import benchmark_provider
+from helion.autotuner import kernel_args
+from helion.autotuner.accuracy import AccuracyCheck
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import relative_l2_disagreement
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
 from helion.autotuner.benchmark_provider import _clone_args
+from helion.autotuner.benchmark_worker import BenchmarkWorkerUnkillable
+from helion.autotuner.external import _ExternalKernelAdapter
+from helion.autotuner.external import create_user_config_spec
 from helion.autotuner.input_banks import clone_input_banks
+from helion.autotuner.kernel_args import ArgsSnapshot
 from helion.autotuner.kernel_args import _clone_tensor_leaves
 from helion.autotuner.kernel_args import _input_tree_leaves
 import helion.language as hl
@@ -214,6 +225,724 @@ def test_container_identity_baseline_matches_compiled_branch(monkeypatch, alias)
     assert torch.equal(x, torch.arange(4, dtype=torch.float32))
 
 
+@helion.kernel(autotune_effort="none")
+def _write_one_of_two(x, left, right, pick: int):
+    if pick:
+        out = left
+    else:
+        out = right
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile]
+
+
+@helion.kernel(autotune_effort="none")
+def _write_in_a_snippet(x, table, out):
+    for tile in hl.tile(x.size(0)):
+        out[tile] = hl.inline_triton(
+            "{0} + tl.load({1})", (x[tile], table), output_like=x[tile]
+        )
+
+
+def _half(tensor):
+    return tensor.size(0) // 2
+
+
+@helion.kernel(autotune_effort="none")
+def _write_after_a_call(x, out, half):
+    n = half(x)
+    for tile in hl.tile(n):
+        out[tile] = x[tile]
+
+
+@helion.kernel(autotune_effort="none")
+def _write_one_of_two_after_a_call(x, left, right, pick: int, half):
+    n = half(x)
+    if pick:
+        out = left
+    else:
+        out = right
+    for tile in hl.tile(n):
+        out[tile] = x[tile]
+
+
+@helion.kernel(autotune_effort="none")
+def _write_through_a_pointer(x, pointers, like):
+    for row, tile in hl.tile([like.size(0), like.size(1)]):
+        tensors = hl.stacktensor_like(like, pointers[:])
+        tensors[row, tile] = x[row, tile][None]
+
+
+_FOUR = torch.zeros(4)
+
+
+@pytest.mark.parametrize(
+    "kernel, args, written",
+    [
+        (_write_one_of_two, (_FOUR, _FOUR.clone(), _FOUR.clone(), 1), {1, 2}),
+        (_write_in_a_snippet, (_FOUR, _FOUR.clone(), _FOUR.clone()), {1, 2}),
+        (_write_after_a_call, (_FOUR, _FOUR.clone(), _half), {1}),
+        (
+            _write_one_of_two_after_a_call,
+            (_FOUR, _FOUR.clone(), _FOUR.clone(), 1, _half),
+            {1, 2},
+        ),
+        pytest.param(
+            _write_through_a_pointer,
+            (
+                torch.zeros(1, 4),
+                torch.zeros(1, dtype=torch.uint64),
+                torch.zeros(1, 4),
+            ),
+            set(),
+            marks=pytest.mark.skipif(
+                _get_backend() == "pallas",
+                reason="Pallas binds no kernel with hl.stacktensor_like",
+            ),
+        ),
+    ],
+)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_an_argument_that_the_code_may_write_counts_as_written(kernel, args, written):
+    """A tensor that the host code picks at run time is one of several, and an
+    opaque op may write what it is given. A call that the host code makes hides where
+    the tensors come from, but not that this one is stored to. No argument counts for
+    what a device pointer leads to: its copy would hold the same pointer."""
+    with cpu_render_target():
+        assert cpu_bind(kernel, args).written_arg_indices(args) == written
+
+
+@helion.kernel(autotune_effort="none")
+def _write_an_entry(x, state):
+    for tile in hl.tile(x.size(0)):
+        state["out"][tile] = x[tile] * state["scale"][tile]
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_written_entry_of_a_dict_is_found_in_any_order():
+    """One binding serves the calls whose dicts have their entries in another
+    order."""
+    out, scale = torch.zeros(4), torch.ones(4)
+    with cpu_render_target():
+        bound = cpu_bind(_write_an_entry, (_FOUR, {"out": out, "scale": scale}))
+    # (of the flattened arguments x, scale, out)
+    args = (_FOUR, {"scale": scale, "out": out})
+    assert bound.written_arg_indices(args) == {2}
+
+
+@helion.kernel(autotune_effort="none", autotune_precompile=None)
+def _write_everywhere(x, out, pair, total):
+    head = pair[0][: x.size(0)]
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * 2
+        head[tile] = x[tile] + pair[1][tile]
+        hl.atomic_add(total, [tile], x[tile])
+
+
+def _write(x, out, pair, total):
+    out.copy_(x * 2)
+    pair[0][: x.size(0)].copy_(x + pair[1])
+    total.add_(x)
+
+
+def _write_and_append_a_list(x, out, pair, total):
+    _write(x, out, pair, total)
+    pair.append([])
+
+
+def _write_and_insert(x, out, pair, total):
+    _write(x, out, pair, total)
+    pair.insert(0, x)
+
+
+def _write_and_insert_a_list(x, out, pair, total):
+    _write(x, out, pair, total)
+    pair.insert(0, [])
+
+
+def _write_and_drop(x, out, pair, total):
+    _write(x, out, pair, total)
+    pair.pop()
+
+
+def _write_and_drop_the_first(x, out, pair, total):
+    _write(x, out, pair, total)
+    pair.pop(0)
+
+
+def _replace(x, out, pair, total):
+    out.copy_(x * 2)
+    pair[0] = torch.cat([x + pair[1], torch.zeros(4)])
+    total.add_(x)
+
+
+def _replace_and_append_a_list(x, out, pair, total):
+    _replace(x, out, pair, total)
+    pair.append([])
+
+
+def _replace_by_an_input_and_append_a_list(x, out, pair, total):
+    pair[0] = x
+    pair.append([])
+
+
+def _provider_of(monkeypatch, baseline_fn, holds_the_result):
+    x = torch.arange(1.0, 5.0)
+    out, head = torch.zeros(4), torch.zeros(8)
+    if holds_the_result:
+        out, head[:4] = x * 2, x + 1
+    args = (x, out, [head, torch.ones(4)], x.clone())
+    with cpu_render_target():
+        bound = cpu_bind(_write_everywhere, args)
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.kernel = bound
+    provider.settings = replace(bound.settings, autotune_baseline_fn=baseline_fn)
+    provider.config_spec = bound.config_spec
+    provider.args = args
+    monkeypatch.setattr(benchmark_provider, "synchronize_device", lambda: None)
+    monkeypatch.setattr(bound, "compile_config", lambda *a, **k: _write)
+    return provider
+
+
+# (Each function with buffers that hold the result, which only the version counter or
+# a new tensor shows to be written, and with others, which a stale copy would show.)
+@pytest.mark.parametrize("holds_the_result", [True, False])
+@pytest.mark.parametrize(
+    "baseline_fn",
+    [
+        None,
+        _write,
+        _write_and_append_a_list,
+        _write_and_insert_a_list,
+        _write_and_drop,
+        _replace,
+    ],
+)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_what_the_baseline_wrote_is_compared(
+    monkeypatch, baseline_fn, holds_the_result
+):
+    """An output buffer can hold the baseline's result before the search: an
+    earlier call filled it, or the allocator made it of a freed result. The
+    baseline's run then leaves it as it was, and it is compared all the same. The
+    default config wrote what the kernel stores to: a tensor, one that the host code
+    takes a view of, and the target of an atomic. A custom baseline wrote the
+    tensors whose version counter moved and those that it put into the arguments.
+    It may add an entry to a list, or drop one, whose tensor then counts."""
+    provider = _provider_of(monkeypatch, baseline_fn, holds_the_result)
+    # (An inference tensor has no version counter.)
+    with torch.inference_mode(baseline_fn is not None):
+        _output, mutated, post_args = provider._compute_baseline()
+    # (of the flattened arguments x, out, pair[0], pair[1], total)
+    x = provider.args[0]
+    assert mutated == [1, 2, 4]
+    pair = [torch.cat([x + 1, torch.zeros(4)]), torch.ones(4)]
+    assert_close((x, x * 2, pair, x * 2), post_args, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "baseline_fn",
+    [
+        _write_and_insert,
+        _write_and_drop_the_first,
+        _replace_and_append_a_list,
+        _replace_by_an_input_and_append_a_list,
+    ],
+)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_baseline_that_moves_entries_is_refused(monkeypatch, baseline_fn):
+    """It also adds an entry or drops one. What it computed for which argument is not
+    known."""
+    provider = _provider_of(monkeypatch, baseline_fn, False)
+    with pytest.raises(helion.exc.AutotuneError, match="moved or replaced others"):
+        provider._compute_baseline()
+
+
+def _write_the_second_and_drop_the_first(x, out, pair, total):
+    pair[1].add_(1)
+    pair.pop(0)
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        {"CHECK_INPUT_ACCURACY": "0"},
+        {"autotune_accuracy_check": False},
+        {"autotune_baseline_accuracy_check_fn": lambda actual, expected: None},
+    ],
+)
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_baseline_may_move_entries_that_are_not_compared(monkeypatch, checks):
+    """No candidate may write the caller's tensor then either, nor the one whose place
+    another took."""
+    provider = _provider_of(monkeypatch, _write_the_second_and_drop_the_first, False)
+    if "CHECK_INPUT_ACCURACY" in checks:
+        monkeypatch.setenv("CHECK_INPUT_ACCURACY", "0")
+    else:
+        provider.settings = replace(provider.settings, **checks)
+    _output, provider.mutated_arg_indices, _post_args = provider._compute_baseline()
+    assert provider.mutated_arg_indices == [2, 3]
+    x, _out, pair, _total = provider.fresh_benchmark_args()
+    assert x is provider.args[0]
+    assert all(own is not old for own, old in zip(pair, provider.args[2], strict=True))
+
+
+def _replace_and_append_to_the_pair(x, out, pair, total):
+    pair[0] = pair[0] + 1
+    pair.append([])
+
+
+def test_a_replaced_entry_is_copied_where_it_is_not_compared(monkeypatch):
+    provider = _provider_of(monkeypatch, _replace_and_append_to_the_pair, False)
+    check = {"autotune_baseline_accuracy_check_fn": lambda actual, expected: None}
+    provider.settings = replace(provider.settings, **check)
+    assert provider._compute_baseline()[1] == [2]
+
+
+def _provider_of_a_rank(monkeypatch, args, symmetric):
+    """A provider of one rank of two, and the other one's answers. (``symmetric``: the
+    ids of the tensors in such memory.)"""
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.kernel = Mock(env=Mock(process_group_name="group"))
+    provider.args = args
+    peer = Mock()
+    is_symmetric = lambda t, name=None: id(t) in symmetric  # noqa: E731
+    monkeypatch.setattr(benchmark_provider.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(benchmark_provider, "is_symm_mem_tensor", is_symmetric)
+    monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", is_symmetric)
+    monkeypatch.setattr(
+        benchmark_provider, "all_gather_object", lambda own, name=None: [own, peer(own)]
+    )
+    return provider, peer
+
+
+def test_every_rank_copies_symmetric_memory_that_one_wrote(monkeypatch):
+    """The copy is a collective, in which each takes part. Whether a rank compares its
+    arguments stays its own matter, as do the tensors in ordinary memory."""
+    x, out = torch.zeros(4), torch.zeros(4)
+    args = ({"x": x, "out": out},)
+    provider, peer = _provider_of_a_rank(monkeypatch, args, {id(out)})
+    # (By its path: the peer may have the dict in the other order.)
+    _x_path, out_path = map(kernel_args.path_order, kernel_args._leaf_paths(args))
+    peer.side_effect = lambda own: [out_path]
+    for own, compared in (([], []), ([0], [0]), ([1], [1])):
+        provider.mutated_arg_indices = provider._with_symmetric_memory_of_other_ranks(
+            own
+        )
+        assert provider.mutated_arg_indices == sorted({*own, 1})
+        assert provider._compared_arg_indices == compared
+
+
+def test_ranks_whose_copies_would_not_match_are_refused(monkeypatch):
+    """A rank would wait alone in the copy of a tensor that the other one does not copy,
+    holds once in two places, has elsewhere in a record or in another size, or cannot
+    copy."""
+
+    @dataclass
+    class Record:
+        parts: dict[str, object]
+
+    class Pair(NamedTuple):
+        parts: object
+
+    a, b, ordinary = (torch.zeros(4) for _ in range(3))
+    larger, whole, gaps = torch.zeros(5), torch.zeros(4).int(), torch.zeros(8)[::2]
+    held = lambda x: x + b  # noqa: E731
+    symmetric = {id(tensor) for tensor in (a, b, larger, whole, gaps)}
+    provider, peer = _provider_of_a_rank(monkeypatch, (), symmetric)
+
+    def agree(one, other):
+        """Whether a rank with the arguments ``one`` and one with ``other`` go on."""
+        peer.side_effect = lambda plan: plan
+        provider.args = other
+        provider._agree_on_copies()
+        peer.side_effect = [peer.call_args.args[0]]
+        provider.args = one
+        provider._agree_on_copies()
+
+    own = Record({"a": a, "b": b}), held, [a, b], ordinary
+    agree(own, (Record({"b": b, "a": a}), held, [a, b], torch.zeros(4)))
+    # (One record in two entries, whose order may differ.)
+    part = Record({"a": a})
+    agree((Record({"x": part, "y": part}),), (Record({"y": part, "x": part}),))
+    for one, other in (
+        (own, (Record({"a": a, "b": a}), held, [a, b], ordinary)),
+        (own, (Record({"a": a, "b": b}), held, [b, a], ordinary)),
+        (own, (Record({"a": a, "b": b}), held, [b], ordinary)),
+        (own, (Record({"a": a, "b": b}), lambda x: x + a, [a, b], ordinary)),
+        (own, (Record({"a": a, "b": b}), held, [a, b], a)),
+        *(([a], [other]) for other in (larger, whole, gaps)),
+        # (The first one's field is an argument of its own.)
+        (Pair(a), Record(a)),
+    ):
+        with pytest.raises(helion.exc.AutotuneError, match="cannot copy them together"):
+            agree(one, other)
+
+
+def test_a_rank_copies_what_its_baseline_left_alone(monkeypatch):
+    """Its baseline may put a tensor in the place of another one that no other rank has
+    made. A copy in symmetric memory would wait for them."""
+    out, fresh = torch.zeros(4), torch.ones(4)
+    provider, _peer = _provider_of_a_rank(monkeypatch, ([out],), {id(out), id(fresh)})
+    collective = Mock(side_effect=AssertionError("a collective"))
+    monkeypatch.setattr(kernel_args, "_clone_symm_mem_tensor", collective)
+    monkeypatch.setattr(kernel_args, "get_signal_pad_ptrs_dev", lambda t, name: -1)
+    monkeypatch.setattr(provider, "_agree_on_copies", lambda: None)
+    monkeypatch.setattr(provider, "_warn_unpoisoned_allocator", lambda: None)
+    monkeypatch.setattr(provider, "_warn_about_nan_baseline", lambda *args: None)
+    monkeypatch.setattr(
+        provider, "_with_symmetric_memory_of_other_ranks", lambda own: own
+    )
+    provider._baseline_args_may_cycle = False
+    provider.settings = helion.Settings(autotune_baseline_fn=lambda outs: None)
+    provider.kernel.possibly_written_arg_indices = lambda args: frozenset()
+    monkeypatch.setattr(
+        provider, "_custom_baseline", lambda: (None, ([fresh],), [fresh], {0})
+    )
+    _output, written, ((copy,),) = provider._compute_baseline()
+    assert written == [0]
+    assert copy is not fresh and copy.tolist() == fresh.tolist()
+    assert not collective.called
+
+
+def test_every_rank_copies_symmetric_memory_in_the_same_order(monkeypatch):
+    """Each copy is a collective, and the ranks may have the entries of a dict in another
+    order, in a record as well. Each has signal pads of its own, which are no result of
+    the kernel."""
+
+    @dataclass
+    class Record:
+        parts: dict[str, torch.Tensor]
+        pads: int
+        rank: int
+
+    copied = []
+
+    def clone(tensor, name):
+        copied.append(tensor.tolist())
+        return tensor.clone()
+
+    pads = lambda tensor, name: tensor.data_ptr() + 1  # noqa: E731
+    monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", lambda t, name: True)
+    monkeypatch.setattr(kernel_args, "_clone_symm_mem_tensor", clone)
+    monkeypatch.setattr(kernel_args, "get_signal_pad_ptrs_dev", pads)
+    a, b = torch.zeros(1), torch.ones(1)
+    of_a = pads(a, "group")
+    args = ({"b": b, "a": a}, of_a, 7, Record({"b": b, "a": a}, of_a, 7))
+    copy = _clone_args(args, "group")
+    _clone_args(({"a": a, "b": b},), "group")
+    _clone_args((Record({"b": b, "a": a}, of_a, 7),), "group")
+    assert copied == [[0.0], [1.0]] * 3
+    assert copy[1] == copy[3].pads == pads(copy[0]["a"], "group") != of_a
+    places = kernel_args.signal_pad_places(args, "group")
+    without = kernel_args.without_signal_pads(copy, places)
+    assert without[1:3] == (None, 7)
+    assert (without[3].pads, without[3].rank) == (None, 7)
+    assert kernel_args.signal_pad_places(args, None) == frozenset()
+    assert kernel_args.without_signal_pads(copy, frozenset()) is copy
+    # Checks compare them so, also behind a run of the baseline or of the kernel that put
+    # an ordinary tensor in the place of the one whose pads the number points to.
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.kernel = Mock(env=Mock(process_group_name="group"))
+    provider.mutated_arg_indices = [0]
+    provider._signal_pad_places = places
+    provider._effective_atol = provider._effective_rtol = 0.0
+    provider._scale_atol = False
+    exactly = {"autotune_baseline_atol": 0.0, "autotune_baseline_rtol": 0.0}
+    replaced, ran = (
+        (dict(of[0], a=torch.zeros(1)), *of[1:3], replace(of[3], parts={}))
+        for of in (copy, args)
+    )
+    kept = (*args[:3], replace(args[3], parts={}))
+    for check in (None, AccuracyCheck(atol=0, rtol=0)):
+        provider.settings = helion.Settings(
+            autotune_baseline_accuracy_check_fn=check, **exactly
+        )
+        for left, candidate in ((copy, args), (replaced, kept), (replaced, ran)):
+            provider._baseline_for_config = lambda config, left=left: (None, left)
+            assert provider._validate_against_baseline(helion.Config(), None, candidate)
+
+
+@helion.kernel(
+    autotune_effort="none", autotune_baseline_fn=lambda x, hits, sums, calls: x * 2
+)
+def _count(x, hits, sums, calls):
+    calls.add_(1)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * 2
+        hl.atomic_add(hits, [tile], 1.0)
+        hl.atomic_add(sums, [0, tile], x[tile])
+    return out
+
+
+def _run_count(x, hits, sums, calls):
+    # (A write of the device code moves no version counter. One of the host code does,
+    # and it can change more than values.)
+    hits.data.add_(1)
+    sums.data[0].add_(x)
+    calls.add_(1)
+    calls.t_()
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_a_search_restores_what_only_the_kernel_wrote(monkeypatch):
+    """A custom baseline may return the kernel's result and leave alone what the
+    kernel writes beside it. Candidates that run in this process write the caller's
+    memory there. After the search it holds what it did before, also that of a tensor
+    that repeats its elements and of one with gaps between them, and a backward pass
+    that needs what the device code wrote has the right values."""
+    weight = torch.ones(4, requires_grad=True)
+    hits, calls = torch.zeros(8)[::2], torch.zeros(2, 3)
+    loss = (weight * hits).sum()
+    args = (torch.ones(4), hits, torch.zeros(1, 4).expand(2, -1), calls)
+    before = _clone_args(args, None)
+    with cpu_render_target():
+        bound = cpu_bind(_count, args)
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.kernel = bound
+    provider.settings = bound.settings
+    provider.args = args
+    monkeypatch.setattr(benchmark_provider, "synchronize_device", lambda: None)
+    _output, provider.mutated_arg_indices, _post_args = provider._compute_baseline()
+    assert provider.mutated_arg_indices == []
+    for _candidate in range(3):
+        _run_count(*provider.fresh_benchmark_args())
+    provider._caller_snapshot.restore()
+    assert_close(args, before, atol=0, rtol=0)
+    loss.backward()
+    assert weight.grad.tolist() == [0.0] * 4
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda memory: memory.unfold(0, 64, 1),
+        lambda memory: memory[::2].unfold(0, 4, 1),
+        lambda memory: memory[:12].view(3, 4).t(),
+        lambda memory: memory[:1].expand(4),
+        lambda memory: memory[1:4:2][:1],
+        # (18 elements in 14 places)
+        lambda memory: memory.as_strided((7, 2), (2, 3)).unfold(0, 3, 2),
+        # (12 elements in 11 places, which span 13)
+        lambda memory: memory.as_strided((4, 3), (2, 3)),
+    ],
+)
+def test_a_snapshot_has_the_places_of_a_tensor(layout):
+    """And none between them, which other code may write meanwhile. It is no larger than
+    the memory that they span, though the windows of an unfold share places."""
+    memory = torch.arange(127.0)
+    before = memory.tolist()
+    tensor = layout(memory)
+    places = {int(place) for place in tensor.flatten()}
+    snapshot = ArgsSnapshot((tensor,), {0})
+    ((*_views, kept),) = snapshot._kept
+    assert kept.numel() <= 1 + max(places) - min(places)
+    memory += 0.5
+    snapshot.restore()
+    assert memory.tolist() == [
+        value if place in places else value + 0.5 for place, value in enumerate(before)
+    ]
+
+
+def test_a_tensor_that_cannot_be_restored_does_not_keep_the_others(monkeypatch):
+    """A backward pass that needs it raises then."""
+    first, second = torch.zeros(4), torch.zeros(4)
+    weight = torch.ones(4, requires_grad=True)
+    loss = (weight * first).sum()
+    snapshot = ArgsSnapshot((first, second), {0, 1})
+    for own in snapshot.args:
+        own.data.add_(1)  # (as the device code does, which moves no version counter)
+    equal = Mock(side_effect=[RuntimeError("the device is in a bad state"), False])
+    monkeypatch.setattr(torch, "equal", equal)
+    with pytest.raises(RuntimeError, match="bad state"):
+        snapshot.restore()
+    assert second.tolist() == [0.0] * 4
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+def test_a_run_on_a_snapshot_leaves_the_callers_tensor_objects_alone():
+    """The host code can give a tensor another layout or an autograd history. It can
+    also ask for what it does: the static dims that torch.compile was told of are a part
+    of a cache key."""
+    x = torch.ones(3, 2, requires_grad=True)
+    y, hits = x * 2, torch.zeros(2, 3)
+    torch._dynamo.mark_static(hits, 0)
+    snapshot = ArgsSnapshot((x, y, [hits]), {2})
+    own_x, own_y, (own_hits,) = snapshot.args
+    for own, tensor in ((own_x, x), (own_y, y), (own_hits, hits)):
+        assert own.data_ptr() == tensor.data_ptr()
+        assert (own.requires_grad, own.is_leaf) == (
+            tensor.requires_grad,
+            tensor.is_leaf,
+        )
+    assert own_hits._dynamo_static_indices == hits._dynamo_static_indices
+    own_hits.t_()
+    own_hits.add_(own_x)
+    assert own_hits.grad_fn is not None
+    snapshot.restore()
+    assert (hits.shape, hits.grad_fn) == ((2, 3), None)
+    assert hits.tolist() == [[0.0] * 3] * 2
+
+
+def test_a_write_beside_the_elements_fails_a_pending_backward_pass():
+    """It is not put back. The backward pass would silently use what is there now."""
+    buffer, weight = torch.ones(3), torch.ones((), requires_grad=True)
+    loss = weight * buffer[1]
+    snapshot = ArgsSnapshot((buffer[::2],), {0})
+    snapshot.args[0].as_strided((1,), (1,), 1).add_(1)
+    snapshot.restore()
+    assert buffer.tolist() == [1.0, 2.0, 1.0]
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+def test_a_snapshot_is_freed_with_its_last_reference():
+    """It holds the caller's tensors and copies of them."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        snapshot = ArgsSnapshot((torch.zeros(4),), {0})
+        snapshot.restore()
+        gone = weakref.ref(snapshot)
+        del snapshot
+        assert gone() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_an_inference_tensor_is_restored(inside):
+    """It has no version counter that could be read in inference mode."""
+    with torch.inference_mode():
+        x, hits = torch.ones(4), torch.zeros(4)
+    with torch.inference_mode(inside):
+        snapshot = ArgsSnapshot((x, hits), {1})
+        own_x, own_hits = snapshot.args
+        with torch.inference_mode():
+            own_hits.add_(own_x)
+        snapshot.restore()
+        assert hits.tolist() == [0.0] * 4
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_a_search_that_cannot_restore_an_argument_raises(stopped):
+    """And still releases what it holds. The call would go on with wrong values, also
+    where a worker cannot be stopped either: after that error alone the caller of a
+    search keeps the config."""
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider._release = Mock()
+    other = Mock()
+    if not stopped:
+        error = BenchmarkWorkerUnkillable("worker survived kill")
+        provider._release.side_effect = other.cleanup.side_effect = error
+    of_shapes = object.__new__(MultiShapeBenchmarkProvider)
+    of_shapes.children = [provider, other]
+    for cleanup in (provider.cleanup, of_shapes._cleanup_children):
+        provider._caller_snapshot = Mock()
+        provider._caller_snapshot.restore.side_effect = RuntimeError("bad state")
+        provider._release.reset_mock()
+        with pytest.raises(
+            helion.exc.AutotuneError, match="cannot restore them: bad state"
+        ):
+            cleanup()
+        provider._release.assert_called_once_with()
+        assert provider._caller_snapshot is None
+
+
+@helion.kernel(autotune_effort="none")
+def _call_on_the_host(x, out, hits):
+    hits.add_(1)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile]
+
+
+@helion.kernel(
+    autotune_effort="none", ignore_warnings=[helion.exc.TensorOperationInWrapper]
+)
+def _store_on_the_host(x, out, hits):
+    hits[1:] = hits[1:] + 1
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile]
+
+
+@helion.kernel(
+    autotune_effort="none", ignore_warnings=[helion.exc.TensorOperationInWrapper]
+)
+def _store_into_a_tensor_of_the_host(x, out, hits):
+    own = torch.zeros_like(x)
+    own[1:] = 1
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + own[tile]
+
+
+_FOUND = []
+
+
+def _call(function):
+    """(A function that holds no tensor, but calls one that may, or finds one.)"""
+    function()
+    for tensor in _FOUND:
+        tensor.add_(1)
+
+
+@helion.kernel(
+    autotune_effort="none", ignore_warnings=[helion.exc.TensorOperationInWrapper]
+)
+def _call_back(x, out, count):
+    _call(count)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile]
+
+
+@helion.kernel(
+    autotune_effort="none", ignore_warnings=[helion.exc.TensorOperationInWrapper]
+)
+def _call_back_alone(device, count):
+    _call(count)
+    out = torch.empty(4, device=device)
+    for tile in hl.tile(4):
+        out[tile] = 1
+    return out
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_an_argument_may_be_written_where_the_code_does_not_tell():
+    """What the host code writes is not known by argument, and an external kernel's
+    code says nothing."""
+    args = (_FOUR, _FOUR.clone(), _FOUR.clone())
+    with cpu_render_target():
+        for kernel in (_call_on_the_host, _store_on_the_host):
+            bound = cpu_bind(kernel, args)
+            assert bound.written_arg_indices(args) == {1}
+            assert bound.possibly_written_arg_indices(args) == {0, 1, 2}
+        bound = cpu_bind(_write_in_a_snippet, args)
+        assert bound.possibly_written_arg_indices(args) == {1, 2}
+        bound = cpu_bind(_store_into_a_tensor_of_the_host, args)
+        assert bound.possibly_written_arg_indices(args) == {1}
+        hits = torch.zeros(4)
+        with_a_callback = (_FOUR, _FOUR.clone(), lambda: hits.add_(1))
+        bound = cpu_bind(_call_back, with_a_callback)
+        assert bound.possibly_written_arg_indices(with_a_callback) == {0, 1, 2}
+        without_a_tensor = (torch.device("cpu"), with_a_callback[2])
+        bound = cpu_bind(_call_back_alone, without_a_tensor)
+        assert bound.possibly_written_arg_indices(without_a_tensor) == {0, 1}
+    external = _ExternalKernelAdapter(create_user_config_spec({}), Mock(), args)
+    assert external.possibly_written_arg_indices(args) == {0, 1, 2}
+
+
+def test_an_argument_that_cannot_be_compared_is_not_taken_as_unchanged(monkeypatch):
+    """The comparison takes memory. Without any, it does not show that the baseline
+    left the argument alone."""
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.args = (torch.zeros(4),)
+    error = torch.OutOfMemoryError("CUDA out of memory.")
+    monkeypatch.setattr(torch, "equal", Mock(side_effect=error))
+    with pytest.raises(torch.OutOfMemoryError):
+        provider._baseline_mutations([torch.ones(4)], frozenset())
+
+
 @dataclass
 class _MutableRecord:
     tensor: torch.Tensor
@@ -324,12 +1053,12 @@ def test_record_post_call_comparison_checks_fields_and_types():
     assert relative_l2_disagreement(original, original.tensor, 0.0) is not None
 
 
-def _record_tolerances(output, *, post_args=None, settings=None):
+def _record_tolerances(output, *, post_args=None, written=(0,), settings=None):
     provider = object.__new__(LocalBenchmarkProvider)
     provider.settings = settings or helion.Settings(autotune_fp8_accuracy="bitwise")
     provider._baseline_output = output
     provider._baseline_post_args = post_args
-    provider.mutated_arg_indices = [] if post_args is None else [0]
+    provider.mutated_arg_indices = [] if post_args is None else [*written]
     provider.log = lambda message: None
     return provider._compute_effective_tolerances()
 
@@ -357,6 +1086,29 @@ def test_dataclass_fp8_bitwise_accuracy_rejects_changed_bytes(mutated):
     with pytest.raises(AssertionError):
         assert_close(candidate, reference, *tolerances, fp8_accuracy="bitwise")
     assert tolerances == direct_tolerances
+
+
+def test_an_input_does_not_loosen_the_tolerances_of_an_fp8_output():
+    """Identical bytes are asked for where every output is fp8: one that the kernel
+    returns, and an argument that it writes. An fp32 input is none."""
+    x, fp8 = torch.ones(1), torch.ones(1).to(torch.float8_e4m3fn)
+    assert _record_tolerances(fp8, post_args=(x, fp8), written=[1]) == (0.0, 0.0)
+    assert _record_tolerances(fp8, post_args=(x, fp8), written=[0, 1]) == (0.01, 0.01)
+
+
+def test_an_input_that_holds_a_nan_does_not_loosen_them_either(monkeypatch):
+    """It is compared, since values alone do not tell that it was not written."""
+    x = torch.tensor([float("nan"), 1.0])
+    out = torch.zeros(2, dtype=torch.float8_e4m3fn)
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.args = (x, out)
+    provider.settings = helion.Settings(autotune_fp8_accuracy="bitwise")
+    provider.log = lambda message: None
+    provider._baseline_output, provider._baseline_post_args = None, (x, out)
+    for left, tolerances in ((x.clone(), (0.0, 0.0)), (x + 1, (0.01, 0.01))):
+        provider.mutated_arg_indices = provider._baseline_mutations([left, out], {1})
+        assert provider.mutated_arg_indices == [0, 1]
+        assert provider._compute_effective_tolerances() == tolerances
 
 
 def test_record_tolerances_follow_compared_fields_and_handle_cycles():
@@ -509,9 +1261,17 @@ def test_clone_args_creates_candidate_private_alias_groups() -> None:
     assert torch.equal(storage, torch.arange(64, dtype=torch.float32))
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-@pytest.mark.parametrize("selection", [None, (1,), ()])
-def test_clone_args_retains_registered_temporary_views(wrapped, selection):
+@pytest.mark.parametrize(
+    "wrapped,selection,symmetric",
+    pairwise(
+        wrapped=(False, True), selection=(None, (1,), ()), symmetric=(False, True)
+    ),
+)
+def test_clone_args_retains_registered_temporary_views(
+    wrapped, selection, symmetric, monkeypatch
+):
+    """(Symmetric memory has a copy of its own kind, also through such a view.)"""
+
     @dataclass
     class ViewBox:
         tensor: torch.Tensor
@@ -541,6 +1301,19 @@ def test_clone_args_retains_registered_temporary_views(wrapped, selection):
     unrelated = torch.ones(3)
     metadata = object()
     box = ViewBox(original[1::2], metadata)
+    copies = []
+    if symmetric:
+        box = ViewBox(torch.arange(4, dtype=torch.float32), metadata)
+        there = box.tensor.untyped_storage()._cdata
+        is_symmetric = lambda t, name: t.untyped_storage()._cdata == there  # noqa: E731
+        monkeypatch.setattr(kernel_args, "is_symm_mem_tensor", is_symmetric)
+        monkeypatch.setattr(kernel_args, "get_signal_pad_ptrs_dev", lambda t, name: -1)
+
+        def clone(tensor, name):
+            copies.append(tensor.clone())
+            return copies[-1]
+
+        monkeypatch.setattr(kernel_args, "_clone_symm_mem_tensor", clone)
     if wrapped:
         pair = Pair(box)
         values = {"record": Holder(box), "pairs": OrderedDict(a=pair, b=pair)}
@@ -556,6 +1329,10 @@ def test_clone_args_retains_registered_temporary_views(wrapped, selection):
     else:
         result = cloned[1]
     assert result.metadata is metadata
+    if symmetric:
+        assert len(references) == 1 and len(copies) == (selection != ())
+        assert not copies or result.tensor is copies[0]
+        return
     assert result.tensor.stride() == box.tensor.stride()
     assert result.tensor.storage_offset() == box.tensor.storage_offset()
     assert _storage_id(result.tensor) == _storage_id(cloned[2])

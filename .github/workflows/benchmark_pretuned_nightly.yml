@@ -4,21 +4,35 @@ name: Benchmark Pretuned Nightly
 # Benchmark Nightly: it dispatches Benchmark Pretuned Dispatch via
 # createWorkflowDispatch so the dispatched run's actor is github-actions[bot]
 # (which build_pretuned_dashboard_data.py treats as the nightly trend).
-# Offset from Benchmark Nightly (8 AM UTC) to avoid GPU runner contention.
+# The NVIDIA groups fire at 10 AM UTC; the MI350X group has its own later
+# cron because Benchmark Nightly's mi350x shards (dispatched at 8 AM UTC)
+# run past noon — see the schedule comments below.
 
 on:
   schedule:
     - cron: '0 10 * * *'  # 2 AM PST (10 AM UTC)
+    - cron: '0 16 * * *'  # 8 AM PST (4 PM UTC), MI350X only: Benchmark
+                          # Nightly's mi350x shards (08:00 UTC) have been
+                          # observed finishing as late as ~15:10 UTC, so an
+                          # mi350x sweep at 10:00 UTC would share GPUs with
+                          # them.
   workflow_dispatch:
 
 jobs:
   dispatch-pretuned-benchmark:
     name: Dispatch ${{ matrix.platforms }}
+    # 10:00 UTC cron: NVIDIA groups only (unchanged schedule); 16:00 UTC
+    # cron: mi350x only; manual dispatch (no github.event.schedule): all
+    # groups. The matrix is chosen in `strategy` because a job-level `if`
+    # cannot reference `matrix` (GitHub rejects it at workflow load).
     # Each group publishes as soon as its hardware finishes.
     strategy:
       fail-fast: false
       matrix:
-        platforms: [h100-b200, gb300]
+        # The trailing all-groups arm matters: github.event.schedule is
+        # unset for workflow_dispatch, and without a final arm the
+        # expression would yield "" and the matrix would expand to nothing.
+        platforms: ${{ fromJSON(github.event.schedule == '0 16 * * *' && '["mi350x"]' || github.event.schedule == '0 10 * * *' && '["h100-b200","gb300"]' || '["h100-b200","gb300","mi350x"]') }}
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -30,14 +44,16 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const gb300 = '${{ matrix.platforms }}' === 'gb300'
+            const mi350x = '${{ matrix.platforms }}' === 'mi350x'
             await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'benchmark_pretuned_dispatch.yml',
               ref: 'main',
               inputs: {
-                run_h100: String(!gb300),
-                run_b200: String(!gb300),
-                run_gb300: String(gb300)
+                run_h100: String(!gb300 && !mi350x),
+                run_b200: String(!gb300 && !mi350x),
+                run_gb300: String(gb300),
+                run_mi350x: String(mi350x)
               }
             })

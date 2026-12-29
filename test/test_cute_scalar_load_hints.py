@@ -594,6 +594,17 @@ def test_element_load_assembly() -> None:
         "setp.ne.b32 p, $2, 0; mov.b64 $0, 0; "
         "@p ld.global.L2::cache_hint.b64 $0, [$1], pol; }"
     )
+    # (An element of 8 bytes at a multiple of 4.)
+    assert _assembly("streaming", 64, predicated=False, halves=True) == (
+        "{ .reg .b32 lo, hi; ld.global.cs.b32 lo, [$1]; "
+        "ld.global.cs.b32 hi, [$1+4]; mov.b64 $0, {lo, hi}; }"
+    )
+    assert _assembly("last", 64, predicated=True, fill=1 << 32, halves=True) == (
+        "{ .reg .pred p; .reg .b32 lo, hi; setp.ne.b32 p, $2, 0; "
+        "mov.b32 lo, 0; mov.b32 hi, 0x1; "
+        "@p ld.global.L1::evict_last.b32 lo, [$1]; "
+        "@p ld.global.L1::evict_last.b32 hi, [$1+4]; mov.b64 $0, {lo, hi}; }"
+    )
 
 
 def test_helpers_build_valid_ir_for_every_width_and_form() -> None:

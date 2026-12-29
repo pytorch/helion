@@ -9,16 +9,19 @@ import dataclasses
 import importlib.util
 import inspect
 import math
+import re
 import struct
 import sys
 import textwrap
 import types
 import typing
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch._inductor.codecache import PyCodeCache
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
@@ -39,7 +42,11 @@ from helion._testing import import_example
 from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import require_cute_codegen
+from helion.autotuner.precompile_future import _load_compiled_fn
+from helion.autotuner.precompile_future import _serialize_compiled_fn
+from helion.autotuner.precompile_future import _unload_compiled_fn
 import helion.language as hl
 from helion.runtime.cute import standalone_launcher
 from helion.runtime.cute.arg_signature import ScalarArgFact
@@ -840,6 +847,111 @@ def _export_on_the_cpu(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
         )
 
 
+def test_builtin_kernel_and_parameter_keep_the_launch_grid_and_signature() -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def type(x, y, max=3, min=4):  # noqa: A001, A002 - public names can be builtins
+        m, k = x.size()
+        _, n = y.size()
+        out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], y[tk, tn])
+            out[tm, tn] = acc
+        return out, min, max
+
+    x, y = (torch.empty((512, 512), dtype=torch.bfloat16) for _ in range(2))
+    with (
+        cpu_render_target(mma_support=default_cute_mma_support(), matmul_num_sm=148),
+        patch("helion.runtime.get_num_sm", return_value=148),
+    ):
+        bound = type._bind_isolated((x, y, 3, 4))
+        fn = bound.compile_config(bound.config_spec.default_config())
+        portable = _load_compiled_fn(_serialize_compiled_fn(fn))
+        try:
+            for entry in (fn, portable):
+                assert entry.__name__ == "type"
+                assert inspect.signature(entry).parameters["min"].default == 4
+                device = entry.__globals__["_helion_type"]
+                # The DSL inserts loads of type when it rewrites the kernel.
+                assert "type" not in inspect.unwrap(device).__globals__
+                launch = Mock()
+                _, low, high = entry(x, y, min=4, _launcher=launch)
+                assert (low, high) == (4, 3)
+                launch.assert_called_once()
+                assert launch.call_args.args[0] is device
+                assert launch.call_args.args[1][0] > 0
+                assert "_host_builtins.max(" in inspect.getsource(entry)
+        finally:
+            _unload_compiled_fn(portable)
+
+
+_host_choice = "first"
+
+
+def test_host_locals_do_not_capture_the_launch_grid_builtins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def matmul(x, y):
+        max = 3  # noqa: A001
+        min = abs  # noqa: A001
+        low = min(-4) if _host_choice == "first" else min(-5)
+        m, k = x.size()
+        _, n = y.size()
+        out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+        for tm, tn in hl.tile([m, n]):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], y[tk, tn])
+            out[tm, tn] = acc
+        return out, low, max
+
+    x, y = (torch.empty((512, 512), dtype=torch.bfloat16) for _ in range(2))
+    with (
+        cpu_render_target(mma_support=default_cute_mma_support(), matmul_num_sm=148),
+        patch("helion.runtime.get_num_sm", return_value=148),
+    ):
+        bound = matmul._bind_isolated((x, y))
+        # The two-CTA persistent launch grid uses both min and max.
+        entry = bound.compile_config(
+            helion.Config(
+                block_sizes=[256, 128, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+            )
+        )
+        # The second source call can be untyped at bind time. Both call abs.
+        for choice, expected in (("first", 4), ("second", 5)):
+            monkeypatch.setitem(globals(), "_host_choice", choice)
+            launch = Mock()
+            _, low, high = entry(x, y, _launcher=launch)
+            assert (low, high) == (expected, 3)
+            launch.assert_called_once()
+            assert launch.call_args.args[1] == (2, 1, 8)
+
+
+def test_standalone_runtime_reads_builtin_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def zip(x, y):  # noqa: A001 - the validator calls zip with strict=True
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + y[tile]
+        return out
+
+    x = torch.ones(64)
+    path = tmp_path / "add_zip.py"
+    path.write_text(_export_on_the_cpu(zip, (x, x)))
+    monkeypatch.setitem(sys.modules, "helion", None)
+    module = load_generated_module(path)
+    module._standalone_validate_args((1,), (("constant", 1),))
+    with pytest.raises(ValueError, match="tensor layout"):
+        module.zip(x, x)
+    assert module.zip.__globals__["_STANDALONE_LAUNCHES"] is module._STANDALONE_LAUNCHES
+
+
 def _load_on_the_cpu(
     code: str, path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> types.ModuleType:
@@ -863,6 +975,19 @@ def _half_power_by_a_float(x: torch.Tensor, p: float) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] ** p
     return out
+
+
+def test_each_export_names_its_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The DSL names the PTX of a launch that it dumps after the host function. The
+    launch differs by the shapes, and by the alignment of the tensors. The same export
+    has the same name in every process, whose kernels are other objects."""
+    names = []
+    for x in (torch.ones(64), torch.ones(128), torch.ones(65)[1:], torch.ones(64)):
+        monkeypatch.setattr(PyCodeCache, "modules_no_attr", {})
+        code = _export_on_the_cpu(_half_power_by_a_float, (x, 0.5))
+        names.append(re.findall(r"def (_standalone_launch_0_\w+)\(", code))
+    assert names[0] == names[3] and len(names[0]) == 1
+    assert len({name for name, *_ in names}) == 3
 
 
 def test_a_power_with_a_host_check_exports_without_helion(

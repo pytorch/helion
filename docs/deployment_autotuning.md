@@ -276,7 +276,9 @@ single-pass final verification; under `HELION_AUTOTUNE_BUDGET_SECONDS` the
 search stops early enough for the phase (its estimate plus one generation
 of overrun, together at most a quarter of the budget but never less than
 the phase's smallest plan) and the phase is sized to the time left (see
-[Settings](api/settings.md)).
+[Settings](api/settings.md)). Without a precompile pool a budget whose
+quarter does not cover that plan, about a minute or less, goes to the
+search alone.
 
 The L2 flush before a timed call writes ordinary lines, so lines that a
 candidate loaded or stored with an evict-last hint survive it, and from its
@@ -720,7 +722,12 @@ nothing further is compiled or timed, except that while no config has
 been measured successfully the search still attempts up to three more
 candidates of a batch, so a budget that runs out early returns a config
 when one of those works; the overrun is bounded by those attempts (and,
-with a pool, by the precompile wait of the batch in flight). A search
+with a pool, by the precompile wait of the batch in flight). Where
+candidates are timed as their workers finish (CuTe), the config that the
+kernel runs with untuned can still wait when the budget of the first
+batch is spent, because others compiled sooner: it gets one attempt
+then, however long it compiles and past the share below as well, and so
+does the search's default. A search
 that hands over another batch while none of them worked has three more
 for it: `LFBOTreeSearch` goes on from a `from_best_available` population
 without random padding, the one it starts from at `"quick"` effort, to
@@ -730,11 +737,11 @@ runs with untuned and to one batch of random configs. A multi-shape
 search (`Kernel.autotune_multi`) has three for all its batches, a
 further batch included, and times each of them. Backends without
 a precompile pool (CuTe) compile and time one config at a time (CuTe
-generates each candidate's code in forked workers ahead of its turn, so
-only the module load, the JIT at first call and the timing are serial),
-and their initial population may take at most half of the search phase
-(the budget minus the time kept for the final selection), counted from
-the start of each of its batches: once a few configs have been timed
+generates and compiles each candidate in forked workers and times it once
+its worker is done, so only the module load and the timing are serial),
+and each batch of their initial population may take at most half of
+what its first config leaves of the search phase (the budget minus the
+time kept for the final selection): once a few configs have been timed
 and one has succeeded, the measured cost per config decides how many
 more are attempted and the rest are skipped, which keeps time for the
 search generations on kernels whose code generation is slow. Where

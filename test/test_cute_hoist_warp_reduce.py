@@ -32,12 +32,14 @@ from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing.kept_row_kernels import KEPT_ROW_CHUNKS
 from helion._testing.kept_row_kernels import KEPT_ROW_PACKETS
+from helion._testing.kept_row_kernels import PRODUCT_PACKETS
 from helion._testing.kept_row_kernels import SUMMED_ROW_LOOPED
 from helion._testing.kept_row_kernels import kept_row_maxima
 from helion._testing.kept_row_kernels import kept_row_means
 from helion._testing.kept_row_kernels import kept_row_sums
 from helion._testing.kept_row_kernels import kept_row_sums_less_maxima
 from helion._testing.kept_row_kernels import kept_row_sums_summed
+from helion._testing.kept_row_kernels import rows_times_a_matrix
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -162,6 +164,19 @@ class TestCuteHoistWarpReduce(TestCase):
                 "looped": KEPT_ROW_CHUNKS["looped"],
             },
         )
+
+    def test_columns_of_a_product_in_vector_lanes_stay_separate(self) -> None:
+        """A matrix product sums each column on its own: the config did not
+        compile, for the packets of all but one lane had no value."""
+        x = torch.arange(-24.0, 24.0, device=DEVICE).reshape(3, 16)
+        y = (torch.arange(512.0, device=DEVICE) % 13 - 6).reshape(16, 32)
+        out = torch.full((3, 32), float("nan"), device=DEVICE)
+        code, (product, copy) = code_and_output(
+            rows_times_a_matrix, (x, y, out, torch.empty_like(x)), **PRODUCT_PACKETS
+        )
+        self.assertNotIn("_helion_vfold_acc_", code)
+        self.assertTrue(torch.equal(product, x @ y))
+        self.assertTrue(torch.equal(copy, x + 1))
 
     def test_a_kept_row_that_is_reduced_next_keeps_its_sum(self) -> None:
         """``y[tile, :, :].sum(-1).sum(-1)`` with the row in the looped

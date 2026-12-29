@@ -123,6 +123,29 @@ def kept_row_sums_summed(y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# ``rows_times_a_matrix`` on ``x`` of [3, 16] and ``y`` of [16, 32]: a thread to
+# each element of the contracted dim, and the columns on four in packets of four
+# lanes.  ``num_threads`` lists the tile, the contracted dim and the columns.
+PRODUCT_PACKETS: dict[str, object] = {
+    "block_sizes": [1],
+    "num_threads": [0, 16, 4],
+    "cute_vector_widths": [4, 4, 4],
+}
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def rows_times_a_matrix(
+    x: torch.Tensor, y: torch.Tensor, out: torch.Tensor, copy: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``out[r, c] = (x[r, :] * y[:, c]).sum()`` as a matrix product, and the
+    row once more."""
+    for tile in hl.tile(x.size(0)):
+        row = x[tile, :]
+        copy[tile, :] = row + 1
+        out[tile, :] = row @ y[:, :]
+    return out, copy
+
+
 # ``row_sums_then_kept_row_sums`` on ``x`` of [8, 256] and ``y`` of [3, 32, 4]:
 # the first root's column tile on 32 threads in packets of four lanes, the
 # lanes of the reduction it feeds.  ``block_sizes`` and ``num_threads`` list

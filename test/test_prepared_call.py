@@ -1296,6 +1296,40 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
         self.assertTrue(managed_bound._cache_managed)
         self.assertIn(managed_bound, add_one._bound_kernels.values())
 
+    def test_a_retained_selection_is_read_without_the_bind_lock(self) -> None:
+        # A lowering of Inductor reads it with Dynamo's compile lock held, for which
+        # an eager bind may wait that holds this one.
+        add_one = _make_add_one()
+        add_one.settings.force_autotune = False
+        bound = add_one._bind_isolated((torch.randn(64, device=DEVICE),))
+        bound.set_config(bound.config_spec.default_config())
+        lock_held, release_lock = threading.Event(), threading.Event()
+
+        def hold_bind_lock() -> None:
+            with add_one._bind_lock:
+                lock_held.set()
+                self.assertTrue(release_lock.wait(5))
+
+        with (
+            patch.dict(os.environ, {"HELION_SKIP_CACHE": "0"}),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            holder = pool.submit(hold_bind_lock)
+            self.assertTrue(lock_held.wait(5))
+            try:
+                pool.submit(bound._remember_fresh_selection, "key").result(timeout=2)
+                # It warns once that it cannot keep the selection.
+                with patch.object(bound.env, "requires_fresh_binding", True):
+                    pool.submit(bound._remember_fresh_selection, None).result(timeout=2)
+                with patch.object(type(bound), "_fresh_selection_key", "key"):
+                    selection = pool.submit(bound._retained_fresh_selection)
+                    self.assertEqual(selection.result(timeout=2), bound._config)
+            finally:
+                release_lock.set()
+            holder.result(timeout=5)
+        add_one.reset()
+        self.assertFalse(add_one._fresh_selections)
+
     def test_cache_key_generation_preserves_late_specializations(self) -> None:
         scale = _make_scale()
         x = torch.randn(64, device=DEVICE)
@@ -2865,6 +2899,23 @@ class TestPreparedCall(RefEagerTestDisabled, TestCase):
             self.assertEqual(errors, [])
             self.assertGreater(checks, 0)
             self.assertEqual(_prepared_call_violations(dynamic_add), [])
+
+    @onlyBackends(["triton", "cute"])
+    def test_threads_make_first_calls_at_the_same_time(self) -> None:
+        """Each compiles a specialization of its own, and the last two share one."""
+        dynamic_scale = _make_dynamic_scale()
+        x = torch.randn(256, device=DEVICE)
+        factors = (2, 3, 4, 5, 5)
+        start = threading.Barrier(len(factors), timeout=60)
+
+        def call(factor: int) -> torch.Tensor:
+            start.wait()
+            return dynamic_scale(x, factor, 3)
+
+        with ThreadPoolExecutor(len(factors)) as threads:
+            outputs = list(threads.map(call, factors))
+        for factor, output in zip(factors, outputs, strict=True):
+            torch.testing.assert_close(output, x * factor * 3)
 
     def test_evicted_and_reset_prepared_calls_are_prepared_again(self) -> None:
         """A shape whose prepared call left at the bound is dispatched and

@@ -717,7 +717,7 @@ class MemoryOpFact(NamedTuple):
     # ``table[ids[tile], :]``, k for k ids per token. Such an op is addressed once per index
     # element, however long the gathered axis is, so its footprint is this, not
     # ``subscript_extents`` or ``accessed_numel``. A scalar subscript selects one element, a
-    # grid index included (``subscript_extents`` charges other ops a grid index's whole axis).
+    # grid index included.
     # ``None`` for any other op, and for a region without such a numel: one that is not linear
     # in a tunable block size (a size of ``tile // 2``, or two index tensors over one tile), or
     # one that depends on a registered tunable.
@@ -773,6 +773,9 @@ class MemoryOpFact(NamedTuple):
     #   store-value-of-a-tiles-block-over-a-whole-dim). An operand's dim of
     #   one element broadcasts, and is no such dim.
     relied_block_ids: tuple[int, ...] = ()
+    # For a region sized by registered tunables, the initial width for
+    # warp selection. Other widths must still fit the register budget.
+    default_gather_numel: int | None = None
 
 
 class AccumulatorFact(NamedTuple):
@@ -1715,6 +1718,10 @@ class ConfigSpec:
         # ``cute_exact_div_form`` is tunable.
         self.cute_exact_division_sites = False
         self.cute_pair_lane_math_sites = False
+        # Set by DeviceIR analysis: a loop whose stores a block can tell to be
+        # masked off, all of them (``idle_blocks.has_idle_blocks``), so
+        # ``cute_end_idle_blocks`` is tunable.
+        self.cute_idle_block_sites = False
         # Set by DeviceIR analysis: a load through a computed or gathered
         # coordinate or with an ``extra_mask``
         # (``guarded_lanes.has_guarded_lane_sites``), so
@@ -2513,6 +2520,14 @@ class ConfigSpec:
             for spec in self.reduction_loops
             if spec.persistent_reason is None
         }
+
+    def reduced_block_ids(self) -> frozenset[int]:
+        """The blocks that some reduction of the kernel reduces, as
+        ``TileStrategyDispatch.reduced_block_ids`` finds them for the code.  A
+        full slice that is only copied is in ``reduction_block_ids`` and not
+        here."""
+        fact = self.reduction_kernel_fact
+        return frozenset(r.block_id for r in fact.reductions) if fact else frozenset()
 
     @property
     def cute_tile_loop_paths(self) -> tuple[TileLoopPath, ...]:

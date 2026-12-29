@@ -20,6 +20,7 @@ import itertools
 from typing import TYPE_CHECKING
 from typing import cast
 
+from ...ast_extension import statement_from_string
 from ...ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ...ast_read_writes import ReadWrites
 from ...compile_environment import CompileEnvironment
@@ -172,8 +173,8 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
     loop_body = items
     if placement is not None:
         nest = loop_body = placement
-    axis_sizes, definitions, masks, constants, enclosing = _thread_barrier_context(
-        state
+    axis_sizes, definitions, masks, constants, enclosing, carries = (
+        _thread_barrier_context(state)
     )
     # The per-thread loops between this loop and its body that the lane
     # nest does not hold (a looped reduction's lane loop and V-loop) run
@@ -223,6 +224,7 @@ def check_lane_loop_nest(state: DeviceLoopState) -> None:
         packets_before=with_packets(inner_definitions),
         packets_after=with_packets(inner_tails),
         packet_calls=packet_calls,
+        carries=carries,
         # A looped reduction's iterations are chunks of one tile statement,
         # which the program runs over every chunk before the next statement;
         # its tile begins move by a block per chunk.
@@ -381,10 +383,38 @@ def _reversed_lanes(state: DeviceLoopState) -> frozenset[str]:
     return frozenset(lanes)
 
 
+def _carries(
+    state: DeviceLoopOrGridState,
+    axis_sizes: Mapping[int, int],
+    around: Sequence[frozenset[str]],
+) -> list[ast.AST]:
+    """An assignment ``initial = output`` for each value that a loop around ``state``'s body carries.
+
+    ``around`` holds the names that the values have ahead of each loop
+    (``GenerateAST.carrying``).  The phi after the loop makes the two names one
+    variable, so an iteration reads the output of the one before through the
+    initial name.  An output that is no name, or that a loop around ``state`` has
+    still to compute, can be another value on every thread.
+    """
+    outputs: dict[str, str] = {}
+    if isinstance(state, DeviceLoopState):
+        outputs = {initial: output for output, initial in state.carried_names.items()}
+    other = " + ".join(f"cute.arch.thread_idx()[{axis}]" for axis in sorted(axis_sizes))
+    return [
+        statement_from_string(f"{initial} = {outputs.get(initial, other or '0')}")
+        for initial in sorted(outputs.keys() | frozenset().union(*around))
+    ]
+
+
 def _thread_barrier_context(
     state: DeviceLoopOrGridState,
 ) -> tuple[
-    dict[int, int], list[ast.AST], frozenset[str], dict[str, int], list[ast.For]
+    dict[int, int],
+    list[ast.AST],
+    frozenset[str],
+    dict[str, int],
+    list[ast.For],
+    list[ast.AST],
 ]:
     """What ``add_thread_barriers`` needs to know about the threads running ``state``'s body.
 
@@ -398,7 +428,8 @@ def _thread_barrier_context(
     lane loops (a lane nest is materialized after its body, so a loop
     nested in the body sees the lane variables as names), whose variables
     are one value each throughout the body, within the bounds of their
-    headers (``AddressMaps`` models the loops around a body).
+    headers (``AddressMaps`` models the loops around a body).  Last, what the
+    loops carry (``_carries``).
     """
     axis_sizes = dict(state.thread_axis_sizes)
     own, masks = state.lane_index_definitions()
@@ -408,7 +439,8 @@ def _thread_barrier_context(
         fn = DeviceFunction.current()
     except NoCurrentFunction:
         # Unit tests build the loop states outside a device function.
-        return axis_sizes, own, masks, constants, enclosing_loops
+        carries = _carries(state, axis_sizes, ())
+        return axis_sizes, own, masks, constants, enclosing_loops, carries
     env = CompileEnvironment.current()
     for key, name in fn.block_size_var_cache.items():
         if len(key) == 1:
@@ -466,7 +498,8 @@ def _thread_barrier_context(
                     definitions.extend(inner_definitions)
                 enclosing_loops.extend(enclosing.lane_loop_headers())
     definitions.extend(own)
-    return axis_sizes, definitions, masks, constants, enclosing_loops
+    carries = _carries(state, axis_sizes, codegen.carried_initials)
+    return axis_sizes, definitions, masks, constants, enclosing_loops, carries
 
 
 def _in_divergent_control_flow() -> bool:
@@ -491,8 +524,8 @@ def add_lane_nest_barriers(
     along a shared thread axis could reorder (``add_thread_barriers``, in
     place on ``placement``).
     """
-    axis_sizes, definitions, masks, constants, enclosing = _thread_barrier_context(
-        state
+    axis_sizes, definitions, masks, constants, enclosing, carries = (
+        _thread_barrier_context(state)
     )
     add_thread_barriers(
         placement,
@@ -503,4 +536,5 @@ def add_lane_nest_barriers(
         masks=masks,
         constants=constants,
         loop_headers=enclosing,
+        carries=carries,
     )

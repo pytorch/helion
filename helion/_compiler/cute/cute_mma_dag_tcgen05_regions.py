@@ -2965,6 +2965,9 @@ def plan_tcgen05_regions(
                 # ``region_program_reason``.)
                 assert load.row_map is None
                 route = ROUTE_SYNC
+            if load.gather is not None:
+                # (``emit_packet_pass``)
+                route = ROUTE_SYNC
             if load.windows and route not in (ROUTE_INPLACE, ROUTE_CONVERT):
                 # A windowed tile's box lands the window's whole rows; only
                 # a pass over the landed tile masks the rows at and past the
@@ -5561,7 +5564,9 @@ class Tcgen05RegionMmaDagEmitter(Tcgen05MmaDagEmitter):
         assert family is not None
         width = 16 if self.half_rows(family) else 32
         guard = self.vec_extent_predicate(source)
-        identity = float_literal(0.0 if step.kind == "sum" else float("-inf"))
+        identity = float_literal(
+            {"sum": 0.0, "max": float("-inf"), "min": float("inf")}[step.kind]
+        )
         value = self.bind("md_s", f"cutlass.Float32({identity})") if guard else None
         with self.block(f"if {guard}:" if guard else None):
             self.evaluator.vec_reg = (0, 0)

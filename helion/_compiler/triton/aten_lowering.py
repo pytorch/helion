@@ -10,6 +10,7 @@ imports it at the bottom so registration keeps the same eager timing as before.
 from __future__ import annotations
 
 import ast
+import hashlib
 from itertools import starmap
 from operator import getitem
 from typing import TYPE_CHECKING
@@ -27,6 +28,7 @@ from ..._utils import next_power_of_2
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..aten_lowering import AtenLowering
+from ..aten_lowering import Lowering
 from ..aten_lowering import _env_arg
 from ..aten_lowering import _node_dtype_kwarg
 from ..aten_lowering import _triton_argreduce
@@ -50,6 +52,7 @@ from ..aten_lowering import view_dtype_lowering
 from ..aten_lowering import view_lowering
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _symint_sympy_expr
+from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
 from ..matmul_utils import emit_tl_dot_with_padding
 from ..node_masking import cached_masked_value
@@ -59,7 +62,90 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ..aten_lowering import LoweringContext
-    from ..device_function import DeviceFunction
+
+
+class DeviceAssertionLowering(Lowering):
+    """``torch._assert_async(predicate, message)``: the kernel stops where the predicate
+    is false.  Triton's ``tl.device_assert`` does so in debug mode only."""
+
+    def __init__(self, node: Node) -> None:
+        super().__init__()
+        predicate, _ = node.args
+        assert isinstance(predicate, Node)
+        env = CompileEnvironment.current()
+        if not all(env.known_equal(size, 1) for size in predicate.meta["val"].shape):
+            # A tile has lanes behind the end of its tensor.
+            raise exc.BackendUnsupported(
+                "triton",
+                "torch._assert_async of a tensor that is not known to have one "
+                "element; check torch.all(...) of it",
+            )
+
+    def codegen(self, ctx: LoweringContext, node: Node) -> None:
+        predicate, message = node.args
+        assert isinstance(predicate, Node)
+        assert isinstance(message, str)
+        value = predicate.meta["val"]
+        env = CompileEnvironment.current()
+        value_ast = _env_arg(ctx, predicate)
+        assert isinstance(value_ast, ast.AST)
+        if value.dtype != torch.bool:
+            # A 16-bit quotient may be held in fp32, where it is not zero yet.
+            value_ast = env.backend.cast_ast(value_ast, value.dtype)
+            value_ast = expr_from_string("{value} != 0", value=value_ast)
+        function = _device_check_function(message)
+        statement = statement_from_string(f"{function}({{value}})", value=value_ast)
+        ctx.cg.device_function.mark_generated_module_statement(statement)
+        ctx.cg.add_statement(statement)
+
+
+def _device_check_function(message: str) -> str:
+    """The function of the kernel's module that a check with ``message`` calls:
+
+        @triton.jit
+        def _helion_device_check_<digest>(condition):
+            if tl.constexpr(hasattr(condition, 'handle') and ...):
+                assert condition, 'negative'        # in Triton's interpreter
+            else:
+                _helion_stop_unless(condition, 'negative')
+
+    One for each message: as an argument, a constexpr, it would be a part of the name
+    that Triton gives the compiled function, where ``row[0]`` and ``row_0_`` are the same.
+    Its name has a digest of the message: Inductor puts the kernels of a compiled function
+    in one module, where the last of two functions with one name is both.
+    In the module, as an ``hl.inline_triton`` snippet can take any name of the kernel's
+    (``fast_expf`` has the same: ``overrides._fast_expf_function``)."""
+    from .inline_triton_ops import inline_module_names
+    from .reduce_ops import interpreter_hasattr
+
+    fn = DeviceFunction.current()
+    names = inline_module_names(fn)
+
+    def reserve(name: str, key: object) -> str:
+        return fn.reserve_module_helper_name(name, f"{name}_", key, source_names=names)
+
+    stop = reserve("_helion_stop_unless", _device_check_function)
+    # ``tl.device_assert`` stops a kernel in debug mode only.
+    fn.codegen.ensure_module_statements(
+        f"@triton.language.core.builtin\n"
+        f"def {stop}(condition, message, _semantic=None):\n"
+        "    _semantic.builder.create_assert(\n"
+        "        _semantic.to_tensor(condition).handle, tl.constexpr(message).value)",
+        generated_helpers=True,
+    )
+    digest = hashlib.sha256(message.encode()).hexdigest()[:16]
+    check = reserve(f"_helion_device_check_{digest}", (_device_check_function, message))
+    has = interpreter_hasattr(fn)
+    fn.codegen.ensure_module_statements(
+        f"@triton.jit\ndef {check}(condition):\n"
+        f"    if tl.constexpr({has}(condition, 'handle')"
+        f" and {has}(condition.handle, 'data')):\n"
+        f"        assert condition, {message!r}\n"
+        "    else:\n"
+        f"        {stop}(condition, {message!r})",
+        generated_helpers=True,
+    )
+    return check
 
 
 @argmax_lowering.register_codegen("triton")
@@ -224,12 +310,17 @@ def codegen_stack(ctx: LoweringContext, node: Node) -> object:
     if n == 0:
         raise ValueError("Cannot stack empty tensor list")
 
-    # Round up to power of 2 for efficient masking
-    padded_size = 1 << (n - 1).bit_length()
-
-    # Create index array [0, 1, 2, 3, ...] for tensor selection
-    idx = ctx.cg.device_function.new_var("stack_idx")
-    ctx.cg.add_statement(statement_from_string(f"{idx} = tl.arange(0, {padded_size})"))
+    # A rolled stack selects the rows at roffset + local in this chunk.
+    if (block := node.meta.get("rolled_stack")) is not None:
+        idx = ctx.cg.rolled_reduction_index_var(
+            CompileEnvironment.current().block_sizes[block].var
+        )
+        assert idx is not None
+    else:
+        idx = ctx.cg.device_function.new_var("stack_idx")
+        ctx.cg.add_statement(
+            statement_from_string(f"{idx} = tl.arange(0, {next_power_of_2(n)})")
+        )
 
     # Map the logical stack axis to its position after tile compaction.
     input_node = tensors[0]

@@ -25,6 +25,7 @@ from typing import cast
 import torch
 
 from ..triton.launcher import get_num_sm
+from .driver_access import check_driver_access
 
 _MAX_ACTIVE_CLUSTERS_CACHE: dict[tuple[int, int], int] = {}
 
@@ -50,11 +51,14 @@ def get_max_active_clusters(
     key = (index, cluster_size)
     clusters = _MAX_ACTIVE_CLUSTERS_CACHE.get(key)
     if clusters is None:
+        check_driver_access("the number of resident clusters")
         import cutlass.utils as cutlass_utils
 
         from .launcher import _ensure_cute_dsl_arch_env
+        from .standalone_launcher import _STANDALONE_COMPILE_LOCK
 
-        with torch.cuda.device(index):
+        # (``HardwareInfo`` compiles its probe kernel with the DSL)
+        with _STANDALONE_COMPILE_LOCK, torch.cuda.device(index):
             # ``HardwareInfo`` loads its probe kernel through the driver API,
             # which needs the device's primary context; entering the device
             # alone does not create one (nor does ``torch.cuda.init()``), but
@@ -62,10 +66,12 @@ def get_max_active_clusters(
             # from the same device.
             torch.cuda.current_stream(index)
             _ensure_cute_dsl_arch_env(())
-            clusters = int(
-                cutlass_utils.HardwareInfo(index).get_max_active_clusters(cluster_size)
-            )
-        _MAX_ACTIVE_CLUSTERS_CACHE[key] = clusters
+            # (Another thread may have asked while this one waited.)
+            clusters = _MAX_ACTIVE_CLUSTERS_CACHE.get(key)
+            if clusters is None:
+                hardware = cutlass_utils.HardwareInfo(index)
+                clusters = int(hardware.get_max_active_clusters(cluster_size))
+                _MAX_ACTIVE_CLUSTERS_CACHE[key] = clusters
     if reserved_sms > 0:
         clusters = min(
             clusters, get_num_sm(device, reserved_sms=reserved_sms) // cluster_size

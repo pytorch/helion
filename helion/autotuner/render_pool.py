@@ -2,10 +2,14 @@
 
 CuTe code generation is pure Python that takes seconds per config (15-22 s
 for a 128K-row flash kernel), has no Triton-style precompile entry point and
-needs only the bound kernel and the config; the CuTe DSL JIT happens later,
-at the first call in the parent. A batch of candidates therefore renders in
-children forked one per config, up to ``jobs`` ahead of the autotuner, which
-loads, JIT-compiles and times the earlier configs meanwhile. Each child is
+needs only the bound kernel and the config. The CuTe DSL's compile of that
+code takes seconds more, and needs no driver either. A batch of candidates
+therefore renders in children forked one per config, up to ``jobs`` ahead of
+the autotuner, which loads and times other configs meanwhile. A child given
+the search's arguments also compiles what it rendered, into the disk cache
+(``Backend.compile_in_render_worker``); a launch it cannot compile, and every
+launch of a backend that does not compile there, is compiled in the parent
+at its first call. Each child is
 forked by a supervisor process of its own, which owns its process group
 (``process_utils.SupervisedWorker``).
 
@@ -13,7 +17,8 @@ The autotuner waits for a worker still running when it comes to that
 worker's config until ``timeout`` (``autotune_compile_timeout``) after the
 worker's start, or until twice the longest render it has seen
 (``RenderAhead.note_render``) where that is later; past that the worker is
-given up and the config rendered in the parent. Without the second bound a
+given up and the config rendered in the parent, unless the worker has left its
+source and was compiling it. Without the second bound a
 kernel whose renders all take longer than the timeout would lose the one
 worker the autotuner waits for once every ``jobs`` configs (it catches up
 with the pool whenever its configs repeat code it measured) and render that
@@ -85,6 +90,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 import os
 import pickle
 import time
@@ -106,11 +112,15 @@ from .process_utils import WorkerOutcome
 from .process_utils import isolate_forked_worker
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
     from .logger import AutotuningLogger
+
+log = logging.getLogger(__name__)
 
 # Without HELION_AUTOTUNE_PRECOMPILE_JOBS the pool uses this many workers at
 # most: each forked child copies the parent pages it touches while rendering
@@ -247,9 +257,12 @@ def _render_in_child(
     facts: CudaDeviceFacts | None,
     result_path: str,
     shape_state: Callable[[BoundKernel], object] | None = None,
+    launch_args: Sequence[object] | None = None,
 ) -> None:
     """Fork target: render ``config`` and leave the source at ``result_path``,
-    with the kernel's ``shape_state`` after the render."""
+    with the kernel's ``shape_state`` after the render; then, with
+    ``launch_args``, compile it for a launch with them as far as the backend can
+    without the driver (``Backend.compile_in_render_worker``)."""
     global _in_render_worker
     _in_render_worker = True
     isolate_forked_worker()
@@ -280,6 +293,19 @@ def _render_in_child(
                 "shape_state": None if shape_state is None else shape_state(kernel),
             },
         )
+        if launch_args is not None:
+            try:
+                with capture_output():
+                    kernel.env.backend.compile_in_render_worker(
+                        kernel, config, code, launch_args
+                    )
+            except Exception as error:
+                # The parent compiles what is missing. A kernel for which this
+                # happens every time gains nothing here, which the log tells.
+                log.debug(
+                    f"A render worker did not compile {config!r}: "
+                    f"{type(error).__name__}: {error}"
+                )
     except Exception as error:
         status = 1
         with contextlib.suppress(Exception):
@@ -367,7 +393,8 @@ class RenderFuture:
             self.fork_error = outcome.start_error
             self._remove_result()
             return
-        if outcome.timed_out:
+        if outcome.timed_out and not os.path.exists(self.result_path):
+            # (A worker that left a result was past its render, compiling.)
             self.status = "timeout"
             self._remove_result()
             return
@@ -455,8 +482,9 @@ class RenderAhead:
     ``take(i)`` returns the i-th config's future, complete: it starts workers
     for the configs up to ``jobs`` positions ahead (never more than ``jobs``
     alive at once, but for workers given up after their kill:
-    ``RenderFuture._warn_of``) and waits for the i-th. The consumer takes configs in
-    order, as the provider's batch loop does, so a budget cut wastes at
+    ``RenderFuture._warn_of``) and waits for the i-th. The consumer takes the
+    configs in order, or in the order in which their workers finish
+    (``completion_order``), so a budget cut wastes at
     most ``jobs`` renders; ``close`` kills whatever is still running and
     starts no more. Configs the consumer wants no worker for
     (``needs_worker``: the kernel has them compiled, say) get none
@@ -476,6 +504,10 @@ class RenderAhead:
     consumer has seen, a worker's (taken here) or its own
     (``note_render``), from earlier batches as well (the consumer passes
     it on).
+    With ``launch_args`` a worker also compiles what it rendered, for a launch
+    with them (``Backend.compile_in_render_worker``), and ``take`` waits for
+    that too: the consumer would do the same compile itself. A worker stopped
+    during the compile has left its source, which is taken.
     """
 
     def __init__(
@@ -491,8 +523,10 @@ class RenderAhead:
         needs_worker: Sequence[bool] | None = None,
         shape_state: Callable[[BoundKernel], object] | None = None,
         longest_render: float = 0.0,
+        launch_args: Sequence[object] | None = None,
     ) -> None:
         self.kernel = kernel
+        self.launch_args = launch_args
         self.longest_render = longest_render
         self.shape_state = shape_state
         self.jobs = max(1, jobs)
@@ -528,13 +562,54 @@ class RenderAhead:
         works on something else while they render."""
         self._start_ahead(0)
 
+    def completion_order(
+        self, stop: Callable[[], bool], last: Collection[int] = ()
+    ) -> Iterator[int]:
+        """The configs' indices as their workers finish, the earlier first where
+        several have, for a consumer that takes each as it comes.  One config can
+        compile for half a minute where the others take a second: it then keeps a
+        worker busy and not the consumer.  Where ``stop()`` says that the consumer
+        wants no more, the next index comes without a wait, one of ``last`` where
+        there is any: the consumer still wants those."""
+        waiting = list(range(len(self.futures)))
+        while waiting:
+            self._start_ahead(len(self.futures) - len(waiting))
+            wanted = [i for i in waiting if i in last]
+            index = wanted[0] if wanted and stop() else None
+            if index is None:
+                index = next(
+                    (i for i in waiting if self._settled(self.futures[i])), None
+                )
+            if index is None:
+                if not stop():
+                    self.group.wait_any(0.1)
+                    continue
+                index = waiting[0]
+            waiting.remove(index)
+            yield index
+
+    def _settled(self, future: RenderFuture) -> bool:
+        """Whether ``take`` has nothing to wait for."""
+        if future.status != "pending":
+            return True
+        worker = future.worker
+        if worker is None:
+            # Not started yet, or never to be.
+            return self.unavailable or self.closed
+        return worker.wait() or self._seconds_left(future) <= 0
+
+    def _seconds_left(self, future: RenderFuture) -> float:
+        """Until ``future``'s worker is given up.  A worker that runs as long as the
+        kernel's renders do is no hung one: rendering its config again in the
+        consumer costs a whole render more, serially, while the workers ahead of it
+        have finished."""
+        future.timeout = max(future.timeout, 2 * self.longest_render)
+        return future.seconds_left()
+
     def take(self, index: int) -> RenderFuture:
         self._start_ahead(index)
         future = self.futures[index]
-        # A worker that runs as long as the kernel's renders do is no hung
-        # one: rendering its config again here costs a whole render more,
-        # serially, while the workers ahead of it have finished.
-        future.timeout = max(future.timeout, 2 * self.longest_render)
+        self._seconds_left(future)  # (its deadline, moved where renders take long)
         future.wait(self.log, self.group)
         if future.fork_error is not None and not self.unavailable:
             self._give_up(f"Could not fork a render worker ({future.fork_error})")
@@ -594,6 +669,7 @@ class RenderAhead:
                 self.facts,
                 future.result_path,
                 self.shape_state,
+                self.launch_args,
             ),
         )
         if worker.state == "not_started":

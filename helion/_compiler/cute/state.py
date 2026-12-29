@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
+    from .idle_blocks import IdleTest
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
     from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
@@ -146,10 +147,19 @@ class CuteEnvState:
     nvfp4_attention_match: Nvfp4AttentionMatch | None = None
     # The proved BF16-KV pool attention (``bf16_kv_attention``), set by the expose pass.
     bf16_kv_attention_match: Bf16KvAttentionMatch | None = None
+    # The unaligned matmul operands that PyTorch copies to aligned rows, and not
+    # the staging copy kernel (``stage_aligned_operands``).
+    torch_copied_operands: frozenset[str] = frozenset()
+    # Whether the number of SMs decided which operands the host copies
+    # (``stage_aligned_operands``). The key of the bound kernel holds it then.
+    stages_by_num_sm: bool = False
     # The whole kernel is an MMA dataflow program over a runtime extent that
     # only its owner lowers (``ir_passes.key_runtime_owner_pass``), decided
     # before the binding's key is read.
     runtime_owner_only: bool = False
+    # The first seed of ``CuteCollectiveMatmulHeuristic``, which becomes the
+    # default if its tiles reach every SM (``should_promote``).
+    collective_seed: Config | None = None
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
         default_factory=list
@@ -229,8 +239,9 @@ class CuteEnvState:
     # set is recomputed after graph CSE (``cute/ir_passes.py``).
     dot_scaled_scales_exposed: bool = False
     # Internal stage compilers may inherit a proved TensorMap-aligned view
-    # of an owning kernel input. Only the stage builder populates this set;
-    # ordinary input tensors still require their runtime cache-key proof.
+    # of an owning kernel input. A GEMM over an optional padded copy
+    # borrows this proof only until its wrapper emits the copy.
+    # Ordinary input tensors still require their runtime cache-key proof.
     proven_tma_inputs: set[torch.Tensor] = dataclasses.field(default_factory=set)
     # Set by ``generate_ast`` while it regenerates a kernel whose
     # register-tile lane nesting the split-time lowering rejected
@@ -1090,6 +1101,9 @@ class CuteLaneState:
     # miscompiled (the mma_dag emitter's hinted ``cp.async`` packets);
     # emitted as the kernel's ``_helion_cute_sass_checks`` attribute.
     sass_checks: tuple[str, ...] = ()
+    # The tests that end the blocks without work of each root loop, for the
+    # finished program (``idle_blocks.insert_idle_tests``).
+    idle_tests: list[IdleTest] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass

@@ -1377,24 +1377,32 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
     @onlyBackends(["triton"])
     def test_declared_block_size_in_tuple_scan_keeps_its_full_width(self):
         @helion.kernel(static_shapes=True, autotune_effort="none")
-        def scan(products, totals):
+        def scan(products, totals, block: hl.constexpr):
             for row in hl.grid(products.size(0)):
                 for tile in hl.tile(5, block_size=8):
-                    a = hl.full([8], 2, torch.int32)
-                    b = hl.full([tile.block_size], 3, torch.int32)
+                    if block != "second":
+                        a = hl.full([tile.block_size], 2, torch.int32)
+                        if block == "both":
+                            b = hl.full([tile.block_size], 3, torch.int32)
+                        else:
+                            b = hl.full([8], 3, torch.int32)
+                    else:
+                        a = hl.full([8], 2, torch.int32)
+                        b = hl.full([tile.block_size], 3, torch.int32)
                     p, s = hl.associative_scan(product_and_sum, (a, b), 0, reverse=True)
                     hl.store(products, [row, hl.arange(8)], p)
                     hl.store(totals, [row, hl.arange(8)], s)
 
-        products = torch.full((2, 10), -79, dtype=torch.int32, device=DEVICE)
-        totals = products.clone()
-        scan(products[:, 1:9], totals[:, 1:9])
-        powers = torch.arange(8, 0, -1, dtype=products.dtype, device=DEVICE)
-        expected = torch.full_like(products, -79)
-        expected[:, 1:9] = 2**powers
-        torch.testing.assert_close(products, expected)
-        expected[:, 1:9] = 3 * powers
-        torch.testing.assert_close(totals, expected)
+        for block in ("first", "second", "both"):
+            products = torch.full((2, 10), -79, dtype=torch.int32, device=DEVICE)
+            totals = products.clone()
+            scan(products[:, 1:9], totals[:, 1:9], block)
+            powers = torch.arange(8, 0, -1, dtype=products.dtype, device=DEVICE)
+            expected = torch.full_like(products, -79)
+            expected[:, 1:9] = 2**powers
+            torch.testing.assert_close(products, expected)
+            expected[:, 1:9] = 3 * powers
+            torch.testing.assert_close(totals, expected)
 
     @skipIfRefEager(
         "the tiles kernel scans each 32-wide tile, so the result depends on"

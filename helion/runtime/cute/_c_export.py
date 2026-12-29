@@ -51,6 +51,7 @@ import shutil
 import subprocess
 import symtable
 import tempfile
+import threading
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Literal
@@ -398,6 +399,7 @@ class CuteKernelLaunch:
         default=(), repr=False
     )
     _symbol: sympy.Symbol | None = field(default=None, repr=False)
+    _launch_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def grid_at(self, m: int | None = None) -> tuple[int, int, int]:
         """The grid at M = ``m`` (None for an export of fixed shapes)."""
@@ -526,7 +528,9 @@ class CuteKernelLaunch:
                 values.append(grid[cast("int", parameter.dim)])
         with torch.cuda.device(self.device):
             _ensure_cuda_context()
-            cast("Any", self._compiled)(*values, _cute_current_stream())
+            # (One at a time, as in ``CompiledCuteLauncher.__call__``.)
+            with self._launch_lock:
+                cast("Any", self._compiled)(*values, _cute_current_stream())
 
 
 @dataclass(frozen=True, eq=False)

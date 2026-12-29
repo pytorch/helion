@@ -21,8 +21,9 @@ def test_scalar_staging_covers_native_partition_remainders(
 ) -> None:
     if not torch.cuda.is_available() or not get_cute_mma_support().tcgen05_f16bf16:
         pytest.skip("requires native tcgen05 MMA")
-    # Unaligned row strides force scalar staging. Each native atom covers only
-    # part of K, and the final M/N/K tiles all require masks.
+    # Disable the aligned copies so the unaligned inputs exercise scalar
+    # staging. Each native atom covers only part of K, and the final M/N/K
+    # tiles all require masks.
     m, n, k = 97, 17, 530
     a = torch.randn(m, k + 1, dtype=dtype, device=CUDA_DEVICE)[:, :k]
     b = (
@@ -35,6 +36,7 @@ def test_scalar_staging_covers_native_partition_remainders(
         pid_type="flat",
         tcgen05_ab_stages=2,
         tcgen05_acc_stages=1,
+        tcgen05_prologue_precopy=False,
     )
     bound = _native_matmul._bind_isolated((a, b))
     bound.set_config(config)

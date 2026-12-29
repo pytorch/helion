@@ -66,6 +66,7 @@ from ....loop_dependency_checker import intra_loop_raw_reread_block_ids
 from ....loop_dependency_checker import memory_write_target
 from ....loop_dependency_checker import opaque_access_target
 from ....loop_dependency_checker import reaches_through_pointers
+from ....per_thread_planning import fit_reduction_threads
 from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ....utils import compute_slice_size
 from ....utils import normalize_slice
@@ -108,6 +109,8 @@ from ...grouped_worklist_policy import get_grouped_worklist_target_policy
 from ...grouped_worklist_policy import grouped_worklist_target_identities
 from ...indexing import cute_lane_remainder_terms
 from ...indexing import match_cute_lane_remainder
+from ...loop_nesting import constexpr_live_graph_ids
+from ...loop_nesting import innermost_loop_reduction_blocks
 from ...loop_nesting import sibling_row_loop_blocks
 from ...loop_nesting import tile_loop_paths
 from ...matmul_utils import cute_matmul_root_placements
@@ -122,14 +125,18 @@ from ...pdl_release import resident_ctas_per_sm
 from ...ragged_k_gemm_config import ragged_k_facts_of
 from ...ragged_k_gemm_config import ragged_k_sm100_facts_of
 from ...reduction_lanes import MAX_VECTOR_ROW_LANES
+from ...reduction_lanes import THREADED_SEQUENCES
 from ...reduction_lanes import WARP_THREADS
-from ...reduction_lanes import fit_reduction_threads
 from ...reduction_lanes import slice_packet_rounds
 from ...reduction_lanes import takes_slice_packets
 from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
+from ...selection.ordered_selection import FULL_PRECISION_DTYPES
+from ...selection.ordered_selection import INTEGER_SELECTION_DTYPES
+from ...selection.ordered_selection import integer_selection_fits
 from ...staged_stores import INDEX_LIMIT
 from ...staged_stores import PACKET_BYTES
+from ...state import cute_env_state
 from ...strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -150,6 +157,7 @@ from ...tcgen05_config import facts
 from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
+from ...tcgen05_constants import COLLECTIVE_SEED_TILES
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
@@ -236,6 +244,9 @@ from ..config_keys import _cute_chunk_recurrence_config_is_safe
 from ..flash_surface import cute_flash_gated_seed_configs
 from ..flash_surface import cute_flash_seed_configs
 from ..flash_surface import pdl_searched
+from ..search_surface import _cute_tile_vector_lanes
+from ..search_surface import _thread_count
+from ..search_surface import _tile_axis_threads
 from ..search_surface import cute_lane_carry_row
 from ..search_surface import cute_lone_row_reduction
 from ..search_surface import enable_cute_affine_scan_search
@@ -275,6 +286,7 @@ if TYPE_CHECKING:
     from ...cute_mma import Tcgen05GroupedWorklistAnalysis
     from ...gdn_recurrence import GdnRecurrenceGeometry
     from ...grouped_worklist_policy import GroupedWorklistTargetPolicy
+    from ...selection.topk import CuteTopKPlan
 
 
 def _seq_config_list(
@@ -3247,6 +3259,77 @@ def _row_lanes_hold_tile(spec: ConfigSpec, tile_threads: int) -> bool:
     return fit_reduction_threads(min(padded, budget), tile_threads) < padded
 
 
+def _row_refuses_tile_threads(
+    env: CompileEnvironment, device_ir: DeviceIR, seed: Config
+) -> bool:
+    """Whether the backend refuses ``seed`` for the threads that it puts on a
+    device loop's tile, because the loop also reduces a persistent row
+    (``cute_lane_carry_row``).
+
+    It does where the loop reduces its own tile as well, however short the
+    row, as in a mix-order reduction::
+
+        for tile_x in hl.tile(128):
+            tmp0 = in0[tile_y, tile_x, :]
+            out0[tile_y, tile_x] = torch.sum(tmp0, -1)
+            part0 = part0 + torch.sum(tmp0, 1)
+
+    Four rows on each of 32 threads, and a thread per element of a row of
+    eight, would run::
+
+        for vec_lane in cutlass.range_constexpr(4):
+            v = ...  # the row at the thread's base + vec_lane
+            row_sum = cute.arch.warp_reduction_sum(v, threads_in_group=8)
+            part0 = part0 + _cute_grouped_reduce_shared_two_stage(v, ...)
+
+    The sum of each row keeps the one over the rows inside the lane loop,
+    where it adds one row of each thread: a partial of the program's sum,
+    which the lowering refuses ("reduction over a vector lane loop's own
+    block left in the loop").  A threaded ``cute_reduction_sequence`` needs
+    the tile's threads side by side, and the row's stand between them
+    ("sequence reduction needs consecutive CTA-local groups").
+
+    A loop that only stores the sum of a row takes the tile's threads where
+    the row keeps a thread per element beside them
+    (``_row_lanes_hold_tile``), and so does any loop whose threads take the
+    rows one at a time and no threaded sequence.
+
+    The normalized config decides, as that is the one that runs: a tile can
+    have more rows than ``seed`` asks for, and a test of its size such as
+    ``if tile_x.block_size == 1:`` leaves one side out of the code, with the
+    reductions there.  ``autotune_config_overrides``, which a search lays over
+    a seed, do not count."""
+    spec = env.config_spec
+    blocks = cute_lane_carry_row(spec)
+    if blocks is None:
+        return False
+    tiles, row = blocks
+    try:
+        normalized = spec.normalized_config(seed)
+    except InvalidConfig:
+        # No answer: a search repairs such a seed or skips it.
+        return False
+    host_function = device_ir.host_function
+    assert host_function is not None
+    with host_function:
+        live = constexpr_live_graph_ids(device_ir, device_ir.graphs, normalized)
+    reduced = innermost_loop_reduction_blocks(device_ir, device_ir.graphs, live)
+    if row not in reduced:
+        return False
+    config = normalized.config
+    threads = _tile_axis_threads(spec, config, spec.reduction_block_ids)
+    if (
+        tiles[-1] in reduced
+        and tiles[-1] in threads
+        and (
+            _cute_tile_vector_lanes(spec, config, tiles[-1]) > 1
+            or config.get("cute_reduction_sequence") in THREADED_SEQUENCES
+        )
+    ):
+        return True
+    return _row_lanes_hold_tile(spec, _thread_count(threads))
+
+
 class CuteTileVecHeuristic(AutotunerHeuristic):
     """Seed config for canonical tile kernels (softmax_two_pass etc.)
     that drive their own explicit tile loop over the reduction axis.
@@ -3353,7 +3436,7 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
             # lowering proves.  A vector of the rows on one thread is
             # proven for some row bodies only ("vector lane reduction has
             # no complete scalar ownership proof" for the others), and
-            # beside lanes of the row for none (``_row_lanes_hold_tile``).
+            # on several threads for none (``_row_refuses_tile_threads``).
             return []
         outer_block_id, inner_block_id, vec, _extent = axis
         spec = env.config_spec
@@ -3375,9 +3458,6 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
         ) and cls._is_light_nested_indirect_reduction(env, device_ir, inner_block_id)
         seeds: list[Config] = []
         for block, threads in shapes:
-            if _row_lanes_hold_tile(spec, threads):
-                # A row reduced under the tile's loop, with nothing carried.
-                continue
             seed: dict[str, Any] = {
                 "block_sizes": _seq_config_list(
                     spec.block_sizes, {outer_block_id: 1, inner_block_id: block}
@@ -3397,7 +3477,9 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
                 )
             if seed_proven_bounds:
                 seed["cute_proven_bounds"] = True
-            seeds.append(Config(**seed))
+            config = Config(**seed)
+            if not _row_refuses_tile_threads(env, device_ir, config):
+                seeds.append(config)
         return seeds
 
 
@@ -3690,9 +3772,10 @@ class CuteTileVecWarpReduceHeuristic(AutotunerHeuristic):
             ),
         }
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
@@ -3701,6 +3784,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     name = "cute_collective_matmul"
     backend = "cute"
     priority = 15
+    promote_seed_to_default = True
+    # The seeds serve other GPUs too, but only these were measured as a default.
+    PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
 
     @classmethod
@@ -3709,10 +3795,17 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         # Copy legality needs guarded strides even when heuristic seeds are
         # disabled and the caller explicitly selects a collective config.
-        if cls._axes(env, device_ir):
-            enable_cute_proven_bounds(env.config_spec)
-            return cls.CACHE_SPECIALIZATION_FACTS
-        return frozenset()
+        if not cls._axes(env, device_ir):
+            return frozenset()
+        enable_cute_proven_bounds(env.config_spec)
+        facts = cls.CACHE_SPECIALIZATION_FACTS
+        if any(f.lhs_dtype == torch.float32 for f in env.config_spec.matmul_facts):
+            # The number of SMs decides the default (should_promote).
+            sm_count: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+                {"device_num_sm"}
+            )
+            facts = facts | sm_count
+        return facts
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -3737,6 +3830,43 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
     ) -> Config | None:
         seeds = cls.get_seed_configs(env, device_ir)
         return seeds[0] if seeds else None
+
+    @classmethod
+    def should_promote(cls, env: CompileEnvironment) -> bool:
+        # TF32 has no TMA pipeline for a.T @ b. The ordinary default would
+        # multiply in tiles of 16 rows without tensor cores:
+        #     dot_acc = dot_acc + dot_product_0
+        # The first seed copies tiles of 64 x 32 to shared memory instead:
+        #     cute.gemm(collective_mma, acc, a_smem, b_smem, acc)
+        # On a small grid such as [96, 968] it reaches 62 of the 152 SMs of
+        # a GB300. The scalar tiles fill them all and take less time.
+        # A K block of 128 starts from tiles of 128 x 64, which reach fewer.
+        # Under dot_precision="ieee" these tiles would have no MMA either.
+        spec = env.config_spec
+        seed = cute_env_state(env).collective_seed
+        if (
+            seed is None
+            or not super().should_promote(env)
+            or not cute_fp32_dot_uses_tf32()
+            or spec.tcgen05.search_enabled
+            or spec.seeds.compiler_default_config is not None
+        ):
+            return False
+        tiles = 0
+        for fact in spec.matmul_facts:
+            m, n = fact.static_m, fact.static_n
+            if fact.lhs_dtype != torch.float32 or fact.lhs_ndim != 2 or not (m and n):
+                return False
+            blocks = fact.m_block_id, fact.n_block_id
+            bm, bn = (
+                None if b is None else env.block_sizes[b].from_config(seed)
+                for b in blocks
+            )
+            if not (isinstance(bm, int) and isinstance(bn, int)):
+                return False
+            tiles += -(-m // bm) * -(-n // bn)
+        num_sm = _device_num_sm(env)
+        return num_sm is not None and tiles >= num_sm
 
     @staticmethod
     def _axes(
@@ -4162,18 +4292,7 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         non_matmul_defaults = {
             block_id: fragments[block_id].default() for block_id in non_matmul_axes
         }
-        for bm, bn, bk in (
-            (64, 32, 64),
-            (64, 64, 64),
-            (32, 32, 64),
-            (32, 32, 32),
-            (128, 32, 64),
-            (64, 32, 32),
-            (128, 64, 128),
-            (64, 64, 128),
-            (32, 64, 32),
-            (32, 64, 64),
-        ):
+        for bm, bn, bk in COLLECTIVE_SEED_TILES:
             if any(bk % factor for _, _, _, factor in axes):
                 continue
             values = {
@@ -4399,9 +4518,83 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
                     for epilogue in ("vector_unrolled", "vector")
                 ]
             )
-        return cls._interleave_bounded_k_seeds(
+        seeds = cls._interleave_bounded_k_seeds(
             spec, dedupe_configs(result), bounded_parameters
         )
+        # Seeds may be refused in a search, a default may not.
+        cute_env_state(env).collective_seed = (
+            seeds[0] if seeds and _takes_collective_mma(device_ir) else None
+        )
+        return seeds
+
+
+def _takes_collective_mma(device_ir: DeviceIR) -> bool:
+    """Whether the collective MMA can compute the products of a kernel.
+
+    It stages their operands across the computation of the outputs, so it
+    refuses threads that wait for each other there, as for
+        even, odd = hl.split(acc.view(tile_m.block_size, tile_n.block_size // 2, 2))
+        acc - acc.sum(-1, keepdim=True)
+    or for a tile that reads what it stored:
+        h[tile_m, tile_n] = acc
+        out[tile_m, tile_n] = h[tile_m, tile_n] * 2
+    with "unclassified effects in the row-loop region". Loops on both sides of
+    an hl.barrier() run under conditions that it cannot prove uniform."""
+    # (the heuristics register while helion is still importing)
+    from .....language import _tracing_ops
+    from .....language import creation_ops
+    from .....language import memory_ops
+    from .....language import tile_ops
+    from ....device_ir import RootGraphInfo
+    from ...cute_mma_dag import _is_pointwise
+    from ...cute_mma_dag import added_dims
+
+    others = (
+        operator.getitem,
+        _tracing_ops._for_loop,
+        _tracing_ops._get_symnode,
+        _tracing_ops._host_tensor,
+        _tracing_ops._mask_to,
+        _tracing_ops._new_var,
+        _tracing_ops._phi,
+        creation_ops.full,
+        memory_ops.load,
+        memory_ops.store,
+        tile_ops.tile_index,
+        torch.ops.aten.expand.default,
+        torch.ops.aten.permute.default,
+    )
+    return (
+        len(device_ir.phases) == 1
+        and all(
+            node.op != "call_function"
+            or node.target in others
+            or _is_pointwise(node)
+            or added_dims(node) is not None
+            for info in device_ir.graphs
+            if isinstance(info, RootGraphInfo)
+            for node in info.graph.nodes
+        )
+        and not _loads_what_it_stored(device_ir)
+    )
+
+
+def _loads_what_it_stored(device_ir: DeviceIR) -> bool:
+    """Whether a tile loads a tensor again after a store to it."""
+    from .....language import memory_ops
+    from ....device_ir import RootGraphInfo
+
+    graphs = device_ir.graphs
+    stored: set[int] = set()
+    # The graphs of its loops come before that of the tile.
+    for info in reversed(graphs):
+        for node in info.graph.nodes:
+            if node.target is memory_ops.load:
+                if stored & _storage_ids(graphs, info.graph_id, node.args[0]):
+                    return True
+            elif node.target is memory_ops.store and isinstance(info, RootGraphInfo):
+                stored |= _storage_ids(graphs, info.graph_id, node.args[0])
+    return False
 
 
 def _half_atomic_output(device_ir: DeviceIR) -> bool:
@@ -5440,9 +5633,10 @@ class CuteResidentRowHeuristic(AutotunerHeuristic):
             # at cluster 4-16 on B200).
             seed["cute_min_blocks_per_mp"] = 3
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteResidentRowWideClusterHeuristic(AutotunerHeuristic):
@@ -5529,9 +5723,10 @@ class CuteResidentRowWideClusterHeuristic(AutotunerHeuristic):
             # threads); a handful of spills costs less than the lost CTA.
             seed["cute_min_blocks_per_mp"] = cls._TARGET_THREADS_PER_SM // threads
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteResidentMultiRowHeuristic(AutotunerHeuristic):
@@ -5609,9 +5804,10 @@ class CuteResidentMultiRowHeuristic(AutotunerHeuristic):
             ),
         }
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteTileVecWarpPerRowHeuristic(AutotunerHeuristic):
@@ -5684,9 +5880,10 @@ class CuteTileVecWarpPerRowHeuristic(AutotunerHeuristic):
             ),
         }
         try:
-            return Config(**seed)
+            config = Config(**seed)
         except Exception:
             return None
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 # The reductions the column and de-linearized row heuristics seed.
@@ -7252,17 +7449,12 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
         chunk = max(fragment.low, min(cls.THREADS * vec * cls.UNROLL, fragment.high))
         vec = max(1, min(vec, chunk // cls.UNROLL))
         threads = max(1, min(cls.THREADS, chunk // (vec * cls.UNROLL)))
-        if _row_lanes_hold_tile(spec, threads):
-            # The loop also reduces a row under it whose lanes would sit
-            # around the tile's: the seed never compiles there, and the
-            # row's structure keeps ``cute_lane_unroll`` searchable.
-            return None
         others = {
             item.block_id: 1
             for item in spec.block_sizes
             if item.block_id != reduced_block_id
         }
-        return Config.from_dict(
+        config = Config.from_dict(
             {
                 "block_sizes": _seq_config_list(
                     spec.block_sizes, {**others, reduced_block_id: chunk}
@@ -7277,6 +7469,9 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
                 "cute_uniform_lane_compares": True,
             }
         )
+        # The backend can refuse the seed beside a row that the loop reduces.
+        # The row's structure keeps ``cute_lane_unroll`` searchable.
+        return None if _row_refuses_tile_threads(env, device_ir, config) else config
 
 
 class CuteTransposedColumnReductionHeuristic(AutotunerHeuristic):
@@ -14949,6 +15144,12 @@ class CuteTopKHeuristic(AutotunerHeuristic):
         # finite Float32 values, leaving zero below every real key for padding.
         return 0x40000000 + min_key >= 0x00800000 and 0x40000000 + max_key <= 0x7F7FFFFF
 
+    @staticmethod
+    def _is_of_integers(plan: CuteTopKPlan) -> bool:
+        """Whether ``integer_selection_fits`` bounded the match."""
+        dtypes = {plan.selection_dtype, plan.x.dtype}
+        return not dtypes.isdisjoint(INTEGER_SELECTION_DTYPES)
+
     @classmethod
     def register_facts(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -14974,6 +15175,20 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 register_tensor_alias_specializations(env)
                 if topk_tensors_are_proven_disjoint(plan, env, allow_unbound=True):
                     enable_cute_topk_search(env.config_spec, plan.selection_dtype)
+                    if cls._is_of_integers(plan):
+                        # The bound of the match, which is for the default count.
+                        choices = env.config_spec.cute_topk_choices
+                        lanes = tuple(
+                            count
+                            for count in choices["cute_topk_lanes_per_row"]
+                            if integer_selection_fits(
+                                plan.n, plan.k, cast("int", count)
+                            )
+                        )
+                        env.config_spec.cute_topk_choices = {
+                            **choices,
+                            "cute_topk_lanes_per_row": lanes,
+                        }
                     env.config_spec.cute_topk_coarse_keys_available = (
                         plan.selection_dtype == torch.float32
                         and 1 < plan.n <= (1 << 23)
@@ -15002,11 +15217,33 @@ class CuteTopKHeuristic(AutotunerHeuristic):
             )
             # A structural candidate can still fail the final runtime alias
             # proof. Do not seed its specialized schedule without that proof.
-            if plan is None or not topk_tensors_are_proven_disjoint(plan, env):
+            # (The seeds are made before the facts of the arguments are bound.  For
+            # the rows whose counts of lanes are limited, the live storage says the
+            # same, as in ``register_facts``.)
+            if plan is None or not topk_tensors_are_proven_disjoint(
+                plan, env, allow_unbound=cls._is_of_integers(plan)
+            ):
                 return None
-        full_precision = plan.selection_dtype == torch.float32
+        full_precision = plan.selection_dtype in FULL_PRECISION_DTYPES
         integer_key = "int64" if full_precision else "int32"
         padded_k = 1 << (plan.k - 1).bit_length()
+        lane_choices = [
+            cast("int", count)
+            for count in env.config_spec.cute_topk_choices["cute_topk_lanes_per_row"]
+        ]
+
+        def offered(configs: list[Config]) -> list[Config]:
+            """``configs`` with the next count of lanes that the search has."""
+            for config in configs:
+                lanes = cast("int", config.config["cute_topk_lanes_per_row"])
+                fitted = min(count for count in lane_choices if count >= lanes)
+                rows = cast("int", config.config["cute_topk_rows_per_block"])
+                config.config.update(
+                    cute_topk_lanes_per_row=fitted,
+                    cute_topk_rows_per_block=max(1, rows * lanes // fitted),
+                )
+            return configs
+
         seeds = []
         small_row_seed = None
         per_warp_lane = (plan.n + 31) // 32
@@ -15123,7 +15360,15 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                     seeds.append(config)
             if small_row_seed is not None:
                 seeds.append(small_row_seed)
-            return dedupe_configs(seeds)
+            if plan.selection_dtype in INTEGER_SELECTION_DTYPES:
+                for config in seeds:
+                    # One form of the choices that a rank decides.
+                    config.config.update(
+                        (key, values[0])
+                        for key, values in env.config_spec.cute_topk_choices.items()
+                        if len(values) == 1
+                    )
+            return dedupe_configs(offered(seeds))
         # Replicated ordinal decoding can avoid irregular value gathers. Add
         # all encoder implementations at two bounded register-fragment sizes;
         # these remain unpromoted search hints with the ordinary merge default.
@@ -15281,7 +15526,7 @@ class CuteTopKHeuristic(AutotunerHeuristic):
                 seeds.append(config)
         if small_row_seed is not None:
             seeds.append(small_row_seed)
-        return dedupe_configs(seeds)
+        return dedupe_configs(offered(seeds))
 
     @classmethod
     def get_seed_config(
@@ -18361,6 +18606,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
         from ...cute_mma import host_function_matmul_output_staging
+        from ...cute_mma import host_function_matmul_stores_tiles
         from ...cute_mma import host_function_prologue_tma_store_provable
 
         # Codegen proves a pointer-preserving host view operand through its
@@ -18405,6 +18651,15 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         tcgen05_state.matmul_inputs_tma_provable = inputs_provable
         if tcgen05_state.prologue_active:
             tcgen05_state.prologue_tma_store_available = prologue_tma_store
+            tcgen05_state.matmul_stores_tiles = host_function_matmul_stores_tiles(
+                env, host_function
+            )
+            if inputs_provable and "flat" in tcgen05_state.allowed_pid_types:
+                from ...runtime_hooks import _narrow_prologue_pid_types
+
+                _narrow_prologue_pid_types(
+                    host_function, env.config_spec, inputs_aligned=True
+                )
         if tcgen05_state.unbatched_pair128_m_edge and not provable:
             # The bound base-pointer proof declined TMA (e.g. a zero-offset
             # tensor whose data_ptr() is not 16-byte aligned). Restore the

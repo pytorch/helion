@@ -595,6 +595,11 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def lowers_device_assertions(self) -> bool:
+        """Whether device code can check a value (``torch._assert_async``)."""
+        return False
+
+    @property
     def lowers_histogram(self) -> bool:
         """Whether ``hl.histogram`` lowers on the device."""
         return False
@@ -3036,6 +3041,14 @@ class Backend(abc.ABC):
         overrides this."""
         return None
 
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        """Called behind a root loop: the statements on top of
+        ``codegen.statements_stack`` are its tile offsets and its body, which ``owner``
+        emitted, or the ordinary lowering (None)."""
+        return
+
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
@@ -3678,6 +3691,14 @@ class Backend(abc.ABC):
         shape-bake exemption) renders those statements here."""
         return statements, []
 
+    def host_attribute_statements(
+        self, host: HostFunction, host_def: ast.stmt
+    ) -> list[ast.stmt]:
+        """Statements for the module after the finished host function
+        ``host_def``, such as attributes that it needs (CuTe's count of kernel
+        launches per call). ``[]`` by default."""
+        return []
+
     def synthetic_thread_axis_sizes(self, codegen: GenerateAST) -> Mapping[int, int]:
         """The thread extent along each launch axis the body being generated
         addresses outside its loop strategies (CuTe: the free ``hl.arange``
@@ -3989,6 +4010,22 @@ class Backend(abc.ABC):
         ``adopt_render_record`` takes it in the searching process."""
         return None
 
+    def compile_in_render_worker(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        code: str,
+        args: Sequence[object],
+    ) -> None:
+        """Runs in a render worker (``autotuner.render_pool``) once the source
+        ``code`` of ``config`` is on its way to the searching process: whatever of
+        the config's compile the worker can leave in a cache that the process
+        which times the config reads.  ``args`` are the search's arguments: the
+        worker reads their types and layouts, not their values, and does not call
+        the driver.  Where this raises, the timing process compiles as without
+        it."""
+        return
+
     def adopt_render_record(
         self, bound: BoundKernel[Any], config: Config, record: object
     ) -> None:
@@ -4137,6 +4174,9 @@ class Backend(abc.ABC):
         - Searching over finite predetermined configs
         - Running a full search algorithm
 
+        Inside ``base_cache.without_a_search`` it launches nothing: it returns what a
+        search would find in the autotune cache, else it raises ``NoConfigFound``.
+
         Subclasses can override to customize behavior (e.g., disabling
         precompile for backends that don't support it).
         """
@@ -4148,6 +4188,8 @@ class Backend(abc.ABC):
             self, bound_kernel.settings.autotune_precompile
         )
 
+        from ..autotuner.base_cache import AutotuneCacheBase
+        from ..autotuner.base_cache import is_search_off
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 
         # ``Kernel.autotune_multi`` asks the hook for unsearched configs of
@@ -4174,7 +4216,11 @@ class Backend(abc.ABC):
         else:
             bound_kernel.settings.check_autotuning_disabled()
             autotuner = bound_kernel.settings.autotuner_fn(bound_kernel, args, **kwargs)
-        if bound_kernel.settings.autotune_handoff:
+        if is_search_off.get():
+            if not isinstance(autotuner, AutotuneCacheBase):
+                raise exc.NoConfigFound(": the autotuner has no cache")
+            config = autotuner.autotune(skip_cache=force)
+        elif bound_kernel.settings.autotune_handoff:
             from ..autotuner.handoff_pipeline import autotune_with_handoff
 
             config = autotune_with_handoff(autotuner, skip_cache=force)

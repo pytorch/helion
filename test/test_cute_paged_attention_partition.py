@@ -2045,9 +2045,9 @@ class _FakeWorkspaces:
             paged_partition.torch.cuda, "current_stream", launching_stream
         )
 
-        def track(owner, attribute, key, value, tensors):
+        def track(owner, attribute, key, value, tensors, capture_id):
             _unlocked()
-            assert fakes.managed is not None
+            assert fakes.managed is not None and capture_id == fakes.capture
             fakes.tracked.append((attribute, key))
 
         def lease(device):
@@ -2067,11 +2067,7 @@ class _FakeWorkspaces:
         monkeypatch.setattr(paged_partition, "track_cuda_graph_cache_entry", track)
         monkeypatch.setattr(paged_partition, "lease_capturing_graph", lease)
         monkeypatch.setattr(paged_partition, "graph_lease_ended", ended)
-        monkeypatch.setattr(
-            paged_partition,
-            "ACTIVE_CUDA_GRAPH",
-            SimpleNamespace(get=lambda: fakes.managed),
-        )
+        monkeypatch.setattr(paged_partition, "captured_graph", lambda: fakes.managed)
 
     def current(self):
         """The current stream: the launch's, or the fill stream selected."""

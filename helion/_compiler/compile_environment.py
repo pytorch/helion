@@ -1203,6 +1203,11 @@ class CompileEnvironment:
         # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
         self.host_changed_tensor_storage = False
         self.host_augmented_tensors: set[torch.Tensor] = set()
+        # Whether the host code calls what the trace cannot see into
+        # (``possibly_written_arg_indices``).
+        self.host_calls_opaque_code = False
+        # What the host code stores to with x[...] = y (likewise).
+        self.host_subscript_stores: set[torch.Tensor] = set()
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -3000,6 +3005,7 @@ class CompileEnvironment:
         # Repeated inference of the same loop site still needs stable symbols.
         mutation_site = tuple(ExtendedAST.current())
         if opaque:
+            self.host_calls_opaque_code = True
             # Python can replace .data and restore it without changing the
             # Tensor version. Its captures/record fields can reach owners not
             # present in the arguments, even before any join exists. Factories
@@ -5131,7 +5137,9 @@ class CompileEnvironment:
             assert isinstance(symbol, sympy.Symbol)
             self.tunable_symbols.add(symbol)
 
-    def tunable_default_hint(self, expr: sympy.Basic) -> int | None:
+    def tunable_default_hint(
+        self, expr: sympy.Basic, *, minimum: int = 2
+    ) -> int | None:
         """``expr`` evaluated with every ``hl.register_tunable`` symbol at its default.
 
         A tunable-sized extent (a split-K factor sizing a workspace's
@@ -5139,7 +5147,8 @@ class CompileEnvironment:
         its range and default, and seeds size their loops over it from that
         default rather than from the generic unbacked hint of 8192. Only
         expressions whose free symbols are all integer tunables qualify; the
-        result stays above one, clear of singleton special cases.
+        default floor avoids singleton special cases in size hints.
+        Region accounting can request a floor of one to count a single lane.
         """
         if not self.is_tunable_expr(expr):
             return None
@@ -5166,11 +5175,11 @@ class CompileEnvironment:
             default = fragment.default()
             if type(default) is not int:
                 return None
-            substitutions[symbol] = sympy.Integer(max(default, 2))
+            substitutions[symbol] = sympy.Integer(max(default, minimum))
         hinted = sympy.sympify(expr.xreplace(substitutions))
         if not isinstance(hinted, sympy.Integer):
             return None
-        return max(int(hinted), 2)
+        return max(int(hinted), minimum)
 
     def record_host_helper_call(
         self, result: torch.SymInt, operation: str, args: Sequence[object]
@@ -5209,8 +5218,7 @@ class CompileEnvironment:
         that a config gives each block its size without the host function. A
         symbolic one (a block size derived from another, ``block_size=rows //
         2``; an int argument; an input size that is not specialized) is
-        resolved inside the host function alone (KNOWN_GAPS.md,
-        compiler-seeds-ranked-outside-the-host-function)."""
+        resolved inside the host function during ranking and codegen."""
         return all(
             not isinstance(info.block_size_source, FixedBlockSizeSource)
             or isinstance(info.block_size_source.value, int)

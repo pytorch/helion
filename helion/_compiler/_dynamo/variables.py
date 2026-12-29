@@ -77,12 +77,15 @@ _REQUIRES_ISOLATED_LOWERING = "_requires_isolated_lowering"
 # In the spec of a kernel that stores through a stack tensor and of which the
 # capture declares no effect, and in no other kernel's spec.
 _STACK_TENSOR_STORES_ALONE = "_stack_tensor_stores_alone"
+# In the spec of a kernel whose device code checks a value (``torch._assert_async``).
+CHECKS_ON_THE_DEVICE = "_checks_on_the_device"
 _DEVICE_HOST_ALIAS_MUTATION = "_device_host_alias_mutation"
 _DEVICE_HOST_ALIAS_FULL_STORAGE = "_device_host_alias_full_storage"
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from collections.abc import Set as AbstractSet
 
     from torch._dynamo.symbolic_convert import InstructionTranslator
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
@@ -432,9 +435,20 @@ def _bound_memory_destinations(
     )
 
 
-def _host_mutates_caller(bound: BoundKernel, params: dict[str, torch.Tensor]) -> bool:
+def _host_mutates_caller(
+    bound: BoundKernel,
+    params: dict[str, torch.Tensor],
+    *,
+    stores: AbstractSet[torch.Tensor] = frozenset(),
+    callbacks: bool = False,
+) -> bool:
+    """Whether the host code may write a tensor of ``params``. ``stores`` are further
+    tensors that it writes. ``callbacks``: a function that it calls may also write a
+    tensor that it is not given, but holds or finds (``def count(): hits.add_(1)``)."""
     host = bound.host_function
     assert host is not None
+    if callbacks and bound.env.host_calls_opaque_code:
+        return True
     if bound.env.host_changed_tensor_storage and any(
         bound.env.tensor_storage_provenance(t) is None for t in params.values()
     ):
@@ -480,7 +494,7 @@ def _host_mutates_caller(bound: BoundKernel, params: dict[str, torch.Tensor]) ->
     )
     # Type propagation sees the actual receiver selected by host loops,
     # unpacking and branches. Untaken constexpr statements produce no effect.
-    for receiver in bound.env.host_augmented_tensors:
+    for receiver in bound.env.host_augmented_tensors | stores:
         origins = bound.env.tensor_storage_provenance(receiver)
         if origins is None or any(
             storage in caller_storages or not fresh for storage, fresh in origins
@@ -1890,6 +1904,8 @@ def infer_output_spec(
             bound.host_function.body
         ):
             resultless[_STACK_TENSOR_STORES_ALONE] = True
+        if bound.host_function.device_ir.has_assertions:
+            resultless[CHECKS_ON_THE_DEVICE] = True
         return resultless
 
     assert return_value is not None
@@ -2028,6 +2044,8 @@ def infer_output_spec(
         returning["repeated_outputs"] = repeated_results
     if stores_alone:
         returning[_STACK_TENSOR_STORES_ALONE] = True
+    if bound.host_function.device_ir.has_assertions:
+        returning[CHECKS_ON_THE_DEVICE] = True
     if missed_leaf and not mutated and all(s["type"] != "tensor" for s in leaf_specs):
         returning[_UNRECORDED_CONTAINER_WRITE] = True
     if bound.host_function.unresolved_storage_name is not None:

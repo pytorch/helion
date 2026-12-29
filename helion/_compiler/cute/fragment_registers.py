@@ -52,6 +52,7 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import RootGraphInfo
+from ..device_ir import reachable_graphs
 from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import ReductionLowering
 from . import target_facts
@@ -69,7 +70,6 @@ from .fragment_context import _resolve
 from .fragment_domain import render_ownership
 from .fragment_storage import aligned_shared_bytes
 from .fragment_vector_io import contiguous_packet_lanes
-from .local_atomic import _reachable_graphs
 from .register_layout import ANYWHERE
 from .register_layout import LANES
 from .register_layout import AxisPlan
@@ -185,7 +185,7 @@ def register_layout_supported(
     """
     reductions = 0
     stored: set[str] = set()
-    for info in _reachable_graphs(graphs):
+    for info in reachable_graphs(graphs):
         for node in info.graph.nodes:
             if node.op == "placeholder":
                 continue

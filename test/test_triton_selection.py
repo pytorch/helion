@@ -389,13 +389,12 @@ def _assert_divided_sort(x, divisor, values, widened, indices) -> None:
 
 # tl.gather reads the values, or TileIR's per-slot payloads.
 @pytest.mark.parametrize("backend", ["triton", "tileir"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @skipIfRefEager("executes generated sorts through Triton's CPU interpreter")
 def test_sort_indices_follow_rounded_values(
-    cpu_codegen, backend, tmp_path, monkeypatch
+    cpu_codegen, backend, dtype, tmp_path, monkeypatch
 ):
-    # Triton's CPU interpreter rounds FP32 to bfloat16 by truncation, so
-    # bfloat16 runs on the GPU only.
-    inputs = _divided_rows(torch.float16)
+    inputs = _divided_rows(dtype)
     results = _interpret_on(
         backend, _divided_sort, inputs, tmp_path / "divided_sort.py", monkeypatch
     )

@@ -6,10 +6,11 @@ generation (``CuteBackend.adjust_reduction_thread_count``,
 ``CuteBackend.create_synthetic_reduction_lanes``,
 ``CutePersistentReductionEmitter.plan_synthetic_lanes``); config normalization
 predicts the same lane loops from a config to decide whether
-``cute_lane_unroll`` can take one (``_cute_config_forms_lane_loop``), and the
-config generator's launch model fits the threads the same way
-(``_reduction_axes``).  They all call these functions, so the predictions
-follow the code they predict.
+``cute_lane_unroll`` can take one (``_cute_config_forms_lane_loop``).  They all
+call these functions, and those of ``per_thread_planning`` that fit the threads
+(``fit_reduction_threads``, ``fit_rolled_threads``), as the config generator's
+launch model does (``_reduction_axes``), so the predictions follow the code they
+predict.
 """
 
 from __future__ import annotations
@@ -19,27 +20,13 @@ from typing import cast
 
 from ..._utils import next_power_of_2
 from ..per_thread_planning import MAX_THREADS_PER_BLOCK
+from ..per_thread_planning import WARP_THREADS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from collections.abc import Mapping
 
     from ...autotuner.config_spec import ConfigSpec
-
-# Threads of one warp: argmin/argmax reduce within one
-# (``CutePersistentReductionEmitter.plan_max_threads``), a persistent row with
-# synthetic lanes runs on one unless one vector per thread covers it
-# (``plan_synthetic_lanes``), and an unpadded row takes whole warps
-# (``unpadded_row_layout``).
-WARP_THREADS = 32
-
-
-def fit_reduction_threads(threads: int, other_threads: int) -> int:
-    """``threads`` of a reduction, halved until they fit in one CTA beside
-    the ``other_threads`` of the tiles and reductions it runs with."""
-    while other_threads * threads > MAX_THREADS_PER_BLOCK and threads > 1:
-        threads //= 2
-    return threads
 
 
 def looped_reduction_lanes(

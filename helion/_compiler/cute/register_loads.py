@@ -100,6 +100,7 @@ def host_load_is_readonly(
     env: CompileEnvironment,
     graphs: Sequence[GraphInfo],
     *,
+    exempt: Collection[Node] = (),
     allow_unbound: bool = False,
 ) -> bool:
     """Removing the load barrier must not reorder a possibly aliased write.
@@ -109,8 +110,9 @@ def host_load_is_readonly(
     DAG. This deliberately declines even same-index writes: shape equality is
     not an address or cross-lane ordering proof. Local shared atomics cannot
     alias a host storage; their normal initialization/update barriers remain.
+    The caller answers for the order of the writes in ``exempt``.
     """
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
 
     source_node = node.args[0]
     if not isinstance(source_node, Node):
@@ -120,15 +122,18 @@ def host_load_is_readonly(
         return False
     # Analysis IR can retain inactive rolled alternatives. Use the same
     # root/control-flow projection as the complete-fragment ownership proof.
-    graphs = _reachable_graphs(list(graphs))
+    graphs = reachable_graphs(list(graphs))
     if not any(node.graph is graph.graph for graph in graphs):
         return False
     return all(
-        target is not None
-        and not host_storages_may_alias(
-            env, source, target, allow_unbound=allow_unbound
+        effect in exempt
+        or (
+            target is not None
+            and not host_storages_may_alias(
+                env, source, target, allow_unbound=allow_unbound
+            )
         )
-        for _effect, target in _host_memory_effects(graphs, loads=False)
+        for effect, target in _host_memory_effects(graphs, loads=False)
     )
 
 
@@ -209,7 +214,7 @@ def host_storage_is_exclusive(
     ``tensor``'s storage: the destination-side companion of
     :func:`host_load_is_readonly`, over the same reachable graphs and atomic
     targets."""
-    from .local_atomic import _reachable_graphs
+    from ..device_ir import reachable_graphs
 
     return all(
         effect in exempt
@@ -220,7 +225,7 @@ def host_storage_is_exclusive(
             )
         )
         for effect, target in _host_memory_effects(
-            _reachable_graphs(list(graphs)), loads=True
+            reachable_graphs(list(graphs)), loads=True
         )
     )
 

@@ -12,6 +12,7 @@ import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -388,6 +389,68 @@ class TestTunerProcess(TestCase):
         restored = tuner._Failed.capture(Unpicklable("lost")).restore()
         self.assertIs(type(restored), RuntimeError)
         self.assertRegex(str(restored), r"Unpicklable: lost$")
+
+    def test_lost_context(self):
+        # A launch of the search ended the process's CUDA context, which the next use
+        # of the context reports: the parent gets the error, an earlier one if there is
+        # one, and starts another process for the next search.
+        lost = RuntimeError("CUDA error: device-side assert triggered")
+        search = tuner._Search(
+            *("key", "path", "kernel", "job"),
+            0,
+            0,
+            "pci",
+            {},
+            {},
+            "",
+            None,
+            False,
+            False,
+            {},
+        )
+        for reply, message in (
+            (tuner._Found(helion.Config()), "device-side assert"),
+            (tuner._Failed.capture(ValueError("no config")), "no config"),
+        ):
+            replies: list[object] = []
+            connection = SimpleNamespace(
+                # It takes one search.
+                poll=Mock(side_effect=[True]),
+                recv=lambda: search,
+                send=replies.append,
+            )
+            with (
+                patch.object(tuner, "Connection", return_value=connection),
+                patch.object(tuner, "_set_pdeathsig"),
+                patch.object(tuner, "_in_tuner", False),
+                patch.object(tuner, "_reply", return_value=reply),
+                patch.object(torch.cuda, "synchronize", side_effect=lost),
+            ):
+                tuner.serve(0)
+            (failed,) = replies
+            self.assertIsInstance(failed, tuner._Failed)
+            self.assertIn(message, str(failed.restore()))
+
+    def test_out_of_memory(self):
+        # Behind another call, copies of that call's arguments may be what does
+        # not fit, as they load or as the baseline runs beside them: a refused
+        # prelude, on which kernel_sequence tunes the kernel alone. Alone, the
+        # error is the search's own.
+        loading = torch.OutOfMemoryError("CUDA out of memory.")
+        baseline = helion.exc.InvalidConfig("the reference config failed")
+        baseline.__cause__ = loading
+        for error in (loading, baseline):
+            for behind in (1, 0):
+                search = SimpleNamespace(behind=behind, environ=dict(os.environ))
+                with patch.object(tuner, "_search", side_effect=error):
+                    restored = tuner._reply(search).restore()
+                self.assertIs(type(restored), PreludeRefused if behind else type(error))
+                self.assertIn("CUDA out of memory.", str(restored.__cause__))
+        # Any other failure behind a call is the kernel's own.
+        search = SimpleNamespace(behind=1, environ=dict(os.environ))
+        with patch.object(tuner, "_search", side_effect=helion.exc.InvalidConfig("x")):
+            restored = tuner._reply(search).restore()
+        self.assertIs(type(restored), helion.exc.InvalidConfig)
 
 
 class TestPostGradPass(TestCase):
@@ -831,6 +894,7 @@ class TestComplexOutputs(TestCase):
         (source,) = helion_sources(fnet, *args)
         self.assertIn("out1[tile_x, :, 0] = tmp20", source)
         self.assertIn("out1[tile_x, :, 1] = torch.zeros_like(tmp20)", source)
+        self.assertNotIn("cute_ptxas_opt_level", source)
         self.assertIn("torch.view_as_real(buf", code)
         self.assertNotIn(".copy_(", code)
 
@@ -2877,6 +2941,28 @@ class TestMatmulFusion(TestCase):
         self.assertIn("torch.relu(", operand)
         self.assertIn("torch.addmm(", dot)
         self.assertNotIn("torch.relu(", dot)
+
+    @unittest.skipUnless(
+        hasattr(config, "avoid_modular_indexing"),
+        "Inductor has no option avoid_modular_indexing",
+    )
+    def test_an_operand_whose_reindex_is_refused_is_stored(self):
+        # The loops of the matmul read s at y % 16 and r % 32. Under the option Inductor
+        # refuses them.
+        def fn(x, s, w):
+            return (x * s).reshape(128, 256) @ w
+
+        args = [
+            cuda_tensor(*shape, dtype=torch.bfloat16)
+            for shape in ((8, 16, 8, 32), (1, 16, 1, 32), (256, 128))
+        ]
+        (dot,) = helion_sources(fn, *args, avoid_modular_indexing=False)
+        self.assertIn("% 16", dot)
+        self.assertIn("torch.addmm(", dot)
+        operand, dot = helion_sources(fn, *args, avoid_modular_indexing=True)
+        self.assertIn(" * ", operand)
+        self.assertIn("torch.addmm(", dot)
+        self.assertNotIn(" * ", dot)
 
 
 class TestMatmulPlan(TestCase):

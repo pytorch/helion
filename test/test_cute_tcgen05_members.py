@@ -427,6 +427,24 @@ def test_member_major_knob_picks_the_form_where_both_are_admissible() -> None:
         )
 
 
+@pytest.mark.parametrize(("width", "use_tma"), [(128, False), (136, True)])
+def test_member_store_grid_uses_the_destination_tile(width: int, use_tma: bool) -> None:
+    # The MMA stacks 2 x 128 columns, but each destination is tiled by 128.
+    # One shortened output can lose the second tile of its own grid.
+    with gb300_target(), forbid_cuda_work():
+        args = _args(2, m=1024, n=256, k=256)
+        y0 = torch.empty((1024, 256), dtype=torch.bfloat16)
+        y1 = torch.empty_like(y0)[:, :width]
+        bound = members2_into._bind_isolated((*args, y0, y1))
+        code = bound.to_code(_pair_config(128))
+    assert "tma_atom_b_m1" in code
+    assert ("cute.copy(tcgen05_tma_store_atom" in code) == use_tma
+    assert (
+        len(re.findall(r"tcgen05_gC\w* = cute.local_tile\(\w+, \(256, 128\)", code))
+        == 2
+    )
+
+
 def test_members_loop_output_edges_run_on_the_pair() -> None:
     # The one-CTA persistent launch runs whole tiles only; the pair's TMA
     # loads and stores clip an output edge, so the repair moves a members

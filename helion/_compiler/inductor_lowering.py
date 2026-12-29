@@ -73,6 +73,9 @@ from .compile_environment import _symint_sympy_expr
 from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .helper_function import HelperCodegen
+from .helper_function import traced_on_vectors
+from .host_function import HostFunction
 from .host_function import float_rounding
 from .inductor_lowering_extra import check_scalar_operand
 from .inductor_lowering_extra import compound_sixteen_bit_dtype
@@ -1130,6 +1133,49 @@ class InductorLowering(Lowering):
                 )
         return values
 
+    def host_scalar_operand(
+        self,
+        ctx: LoweringContext,
+        node: torch.fx.Node,
+        source: torch.fx.Node,
+        value: ast.AST,
+    ) -> ast.AST:
+        """``value``, the code of the host scalar ``source``, in the type in which
+        ``node`` computes with it."""
+        backend = CompileEnvironment.current().backend
+        fake_val = source.meta["val"]
+        opmath_dtype = opmath_scalar_dtype(node)
+        if (dtype := float_rounding_dtype(node, source)) is not None:
+            # ``math.floor(s)`` of a float scalar among float tensors:
+            # the float rounding, in the dtype the operator converts an
+            # integer to (float32 for the opmath of 16-bit tensors, as
+            # below).  The rounding of float32 scalars is a float32.
+            text = ctx.cg.device_function.float_rounding_expr(fake_val)
+            assert text is not None
+            if opmath_dtype is not None:
+                dtype = torch.float32
+            return backend.cast_ast(expr_from_string(text), dtype)
+        if isinstance(fake_val, (torch.SymFloat, float)):
+            # Or a float a scalar node holds: a value computed from a
+            # reduction dim's extent (``resolve_reduction_sizes``).
+            # A SymFloat input is a float32 0-d tensor (see ``convert_arg``),
+            # which promotes to float64 alongside a float64 tensor.
+            computes_in_float64 = any(
+                isinstance(val, torch.Tensor) and val.dtype == torch.float64
+                for val in (node.meta["val"], *self.input_fake_tensors(node))
+            )
+            return backend.scalar_float_operand_ast(
+                value, fake_val, computes_in_float64=computes_in_float64
+            )
+        if (
+            isinstance(fake_val, (torch.SymInt, int))
+            and not isinstance(fake_val, bool)
+            and opmath_dtype is not None
+        ):
+            # An integer would take the 16-bit operand's type.
+            return backend.scalar_integer_operand_ast(value)
+        return value
+
     def input_asts(self, ctx: LoweringContext, node: torch.fx.Node) -> list[ast.AST]:
         def visit(n: torch.fx.Node) -> None:
             ast_val = cast("ast.AST", ctx.env[n])
@@ -1170,29 +1216,8 @@ class InductorLowering(Lowering):
                             "{tensor}[" + ", ".join(expand) + "]",
                             tensor=ast_val,
                         )
-            elif (dtype := float_rounding_dtype(node, n)) is not None:
-                # ``math.floor(s)`` of a float scalar among float tensors:
-                # the float rounding, in the dtype the operator converts an
-                # integer to (float32 for the opmath of 16-bit tensors, as
-                # below).  The rounding of float32 scalars is a float32.
-                text = device_function.float_rounding_expr(fake_val)
-                assert text is not None
-                if opmath_dtype is not None:
-                    dtype = torch.float32
-                ast_val = backend.cast_ast(expr_from_string(text), dtype)
-            elif isinstance(fake_val, (torch.SymFloat, float)):
-                # Or a float a scalar node holds: a value computed from a
-                # reduction dim's extent (``resolve_reduction_sizes``).
-                ast_val = backend.scalar_float_operand_ast(
-                    ast_val, fake_val, computes_in_float64=computes_in_float64
-                )
-            elif (
-                isinstance(fake_val, (torch.SymInt, int))
-                and not isinstance(fake_val, bool)
-                and opmath_dtype is not None
-            ):
-                # An integer would take the 16-bit operand's type.
-                ast_val = backend.scalar_integer_operand_ast(ast_val)
+            else:
+                ast_val = self.host_scalar_operand(ctx, node, n, ast_val)
             if (
                 isinstance(ast_val, ast.Name)
                 and ast_val.id in device_function._constexpr_args
@@ -1215,13 +1240,6 @@ class InductorLowering(Lowering):
             map(to_symint, self.buffer.get_size())
         )
         ndim: int = len(output_shape)
-        # A SymFloat input is a float32 0-d tensor (see ``convert_arg``),
-        # which promotes to float64 alongside a float64 tensor.
-        computes_in_float64 = any(
-            isinstance(val, torch.Tensor) and val.dtype == torch.float64
-            for val in (node.meta["val"], *self.input_fake_tensors(node))
-        )
-        opmath_dtype = opmath_scalar_dtype(node)
         input_asts: list[ast.AST] = []
         for source in self.input_nodes(node):
             visit(source)
@@ -3045,6 +3063,9 @@ class GraphInterpreter(LoweringContext, Interpreter):
             settings.debug_dtype_asserts
             and isinstance(val, torch.Tensor)
             and not delayed_result
+            and not (
+                isinstance(self.cg, HelperCodegen) and traced_on_vectors(node.graph)
+            )
         ):
             # Skip pure view ops; their dtype matches their input, which we've likely asserted already
             if node.op == "call_function" and node.target in (
@@ -3110,6 +3131,69 @@ class GraphInterpreter(LoweringContext, Interpreter):
             final_outputs.append(result)
 
         return tuple(final_outputs)
+
+    def _shares_a_rebound_variable(self, node: Node, result: ast.Name) -> bool:
+        """Whether ``node`` needs a variable of its own, where its ``result`` is
+        the variable of other values: a loop or a branch behind ``node`` rebinds
+        one of them, and another is read there or later.
+
+        ``b = a.clone()`` generates no statement, its result is ``a``.  With
+        ``b = b + 1`` in a loop, the merge behind it makes one variable of ``b``
+        and of the sum, and ``a * 100 + b`` reads the sum twice:
+
+            for t in range(3):
+                b_copy = a
+                a = b_copy + 1
+            v = a * 100 + a
+
+        Two cases stay as they are.  A tile's index: the loads of the tile read
+        its variable (KNOWN_GAPS.md, tile-index-written-by-a-loop-or-branch).
+        And a kernel that updates a value in place, except for ``clone``, which
+        sees no update: it may have to reach the other names, which takes their
+        variable (second-holder-reads-the-rebound-value)."""
+        from ..language import _tracing_ops
+        from ..language import tile_index
+        from .device_ir import statements_that_rebind
+        from .generate_ast import GenerateAST
+
+        codegen = self.cg
+        if not isinstance(codegen, GenerateAST):
+            # A helper function, which has no loop and no branch.
+            return False
+
+        def is_result(value: object) -> bool:
+            return isinstance(value, ast.Name) and value.id == result.id
+
+        if not any(is_result(self.env[arg]) for arg in node.all_input_nodes):
+            return False
+        others = [other for other, value in self.env.items() if is_result(value)]
+        rebinds = {
+            value: {*statements_that_rebind(value, codegen.get_graph)}
+            for value in (node, *others)
+        }
+
+        def needs(value: Node, statement: Node) -> bool:
+            # A branch reads what it takes ahead of its merge, a loop in every
+            # pass.  Two values that one statement rebinds need two variables.
+            is_loop = statement.target is not _tracing_ops._if
+            return statement in rebinds[value] or any(
+                user > statement or (is_loop and user is statement)
+                for user in value.users
+            )
+
+        return (
+            any(
+                statement > node and needs(kept, statement)
+                for other in others
+                for start, kept in ((node, other), (other, node))
+                for statement in rebinds[start]
+            )
+            and (
+                not HostFunction.current().compiler_state.updates_in_place
+                or HostFunction.current().compiler_state.is_kernels_clone(node)
+            )
+            and all(value.target is not tile_index for value in rebinds)
+        )
 
     def _record_final_codegen_result(self, node: Node, result: object) -> None:
         """Expose normalized results to late CuTe rewrites without changing FX metadata."""
@@ -3183,6 +3267,16 @@ class GraphInterpreter(LoweringContext, Interpreter):
                         if not isinstance(result, (ast.Name, ast.Constant)):
                             name = self._create_named_result(n, result)
                             result = create(ast.Name, id=name, ctx=ast.Load())
+                        elif isinstance(
+                            result, ast.Name
+                        ) and self._shares_a_rebound_variable(n, result):
+                            name = self.cg.device_function.new_var(n.name)
+                            self.cg.add_statement(
+                                statement_from_string(
+                                    f"{name} = {{value}}", value=result
+                                )
+                            )
+                            result = create(ast.Name, id=name, ctx=ast.Load())
                         val = n.meta["val"]
                         expr = getattr(getattr(val, "node", None), "_expr", None)
                         if not isinstance(expr, sympy.Expr) and isinstance(
@@ -3241,7 +3335,10 @@ def codegen_call_with_graph(
     args: list[ast.AST],
     *,
     copy_named_args: bool = True,
+    copies: dict[str, str] | None = None,
 ) -> list[object]:
+    """Emit the statements of ``graph`` with ``args`` for its inputs, and return its
+    outputs.  ``copies`` receives the variable that each copy is of."""
     with compile_lock:
         CompileEnvironment.current().backend.prepare_graph_codegen(cg, graph)
         new_args = []
@@ -3262,6 +3359,8 @@ def codegen_call_with_graph(
                         statement_from_string(f"{copy_name} = {{arg}}", arg=arg)
                     )
                 new_args.append(expr_from_string(copy_name))
+                if copies is not None:
+                    copies[copy_name] = arg.id
             else:
                 with cg.statement_owner_node(placeholder):
                     new_args.append(cg.lift(arg))

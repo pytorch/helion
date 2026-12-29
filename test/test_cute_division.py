@@ -363,7 +363,9 @@ class _RecordingCompile:
         return "compiled"
 
     def __getitem__(self, options: object) -> Any:
-        def compile_(*args: object) -> str:
+        def compile_(*args: object, trace_finalize_hooks: Any) -> str:
+            # Every compile gives the aligned int64 accesses their alignment.
+            assert trace_finalize_hooks.__name__ == "_standalone_align_int64"
             self.calls.append(("options", options, args))
             return "compiled"
 

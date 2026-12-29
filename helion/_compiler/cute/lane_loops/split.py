@@ -56,6 +56,7 @@ from .._ast_pass_utils import cutlass_scalar_type
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import exposed_reads
 from .._ast_pass_utils import is_name_assign
+from .._ast_pass_utils import is_reduction_chunk_loop
 from .._ast_pass_utils import names_written
 from .._ast_pass_utils import resolve_alias
 from .._ast_pass_utils import tensor_roots_may_alias
@@ -76,6 +77,7 @@ from .markers import HELION_FINALIZED
 from .markers import HELION_LANE_CARRY_ATTR
 from .markers import HELION_LANE_KEPT_ATTR
 from .markers import HELION_LANE_SPLIT_ATTR
+from .markers import HELION_REDUCTION_VLOOP_ATTR
 from .markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .markers import NESTED_OWNER_REFUSAL
 from .markers import LaneSplitRecord
@@ -286,6 +288,16 @@ def _split_stmt_lane_reductions(
     """
     if scalar_names is None:
         scalar_names = uniform_names
+    lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+    wraps_reduction = (
+        isinstance(stmt, ast.For)
+        and (
+            lane_var is not None
+            or getattr(stmt, HELION_VEC_LANE_OF_ATTR, None) is not None
+            or getattr(stmt, HELION_REDUCTION_VLOOP_ATTR, False)
+        )
+        and _find_lane_reduce_call(stmt) is not None
+    )
     # Recurse into any statement-list-bearing fields first so nested lane
     # loops are rewritten before the enclosing one.
     body_definitions = _loop_body_scalar_definitions(
@@ -325,7 +337,12 @@ def _split_stmt_lane_reductions(
                     ),
                 ),
             )
-    lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+    if wraps_reduction and _find_lane_reduce_call(stmt) is None:
+        # The children lowered every marker. This loop still repeats the
+        # whole body, but owns none of the reductions. Check it after the
+        # split, including both loops of a vectorized tile.
+        setattr(stmt, HELION_LANE_KEPT_ATTR, frozenset())
+        return [stmt]
     if (
         lane_var is None
         or not isinstance(stmt, ast.For)
@@ -2014,7 +2031,13 @@ def _split_one_lane_loop(
     result.extend(finalize)
     result.extend(lane_invariant_tail)
     if lane_varying_tail:
-        result.append(_clone_lane_loop_with_body(loop, lane_varying_tail))
+        consume = _clone_lane_loop_with_body(loop, lane_varying_tail)
+        # Two reductions over the same axis can reuse their local index
+        # names. The whole-loop closure above then puts both in the
+        # consume pass even if only one depends on this lane.
+        if sum(isinstance(s, ast.For) for s in lane_varying_tail) > 1:
+            setattr(consume, HELION_LANE_KEPT_ATTR, frozenset())
+        result.append(consume)
     result.extend(lane_invariant_after_consume)
     _validate_owned_lane_carry_schedule(
         body,
@@ -4139,7 +4162,13 @@ def _carries_a_name(loop: ast.AST, names: set[str]) -> bool:
     of the loop's body and rewrites the value under the loop-output name,
     which only the final rename pass folds back into ``X``: a copy of a name
     inside the loop is the loop accumulating that name.
+
+    A loop over the chunks of a reduction (``roffset_2``) carries its
+    accumulators under their own names.  There the copy is of a value that the
+    loop only reads, as ``t`` in ``t[:, None].expand(-1, 12).argmax(-1)``.
     """
+    if is_reduction_chunk_loop(loop):
+        return False
     return any(
         isinstance(node, ast.Assign)
         and len(node.targets) == 1

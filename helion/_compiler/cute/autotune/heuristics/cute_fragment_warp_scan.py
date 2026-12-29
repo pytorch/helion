@@ -62,10 +62,10 @@ def warp_scan_supported(dtype: torch.dtype, capacity: int | None) -> bool:
     )
 
 
-def validate_warp_scan_request(
+def warp_scan_has_effect(
     env: CompileEnvironment, device_ir: DeviceIR, config: Config
-) -> None:
-    """Reject a vacuous request once, before splitting explicit grid phases.
+) -> bool:
+    """Whether the warp lowering supports a scan of the roots ``config`` activates.
 
     Each phase may contain long or unsupported-dtype scans which keep its
     selected serial/cooperative schedule. At least one operation in a proved
@@ -100,11 +100,19 @@ def validate_warp_scan_request(
                 )
                 capacity = int(resolved) if resolved.is_number else None
                 if warp_scan_supported(value.dtype, capacity):
-                    return
-    raise InvalidConfig(
-        "warp-prefix scan requires at least one supported operation with positive "
-        "axis capacity; floating-point capacity must be <= 1024"
-    )
+                    return True
+    return False
+
+
+def validate_warp_scan_request(
+    env: CompileEnvironment, device_ir: DeviceIR, config: Config
+) -> None:
+    """Reject a vacuous request once, before splitting explicit grid phases."""
+    if not warp_scan_has_effect(env, device_ir, config):
+        raise InvalidConfig(
+            "warp-prefix scan requires at least one supported operation with positive "
+            "axis capacity; floating-point capacity must be <= 1024"
+        )
 
 
 def register_gather_warp_scan_coverage(

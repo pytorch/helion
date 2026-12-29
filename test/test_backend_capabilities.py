@@ -118,6 +118,9 @@ class TestCapabilityHooks(unittest.TestCase):
                 )
                 self.assertEqual(backend.takes_stack_tensor_store_calls, name == "cute")
                 self.assertEqual(
+                    backend.lowers_device_assertions, registered in ("triton", "cute")
+                )
+                self.assertEqual(
                     backend.supports_masked_atomics, name in ("triton", "tileir")
                 )
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):

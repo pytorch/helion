@@ -28,6 +28,7 @@ from .device_function import find_block_size_symbols
 from .device_function import substitute_configured_block_sizes
 from .host_function import HostFunction
 from .inductor_lowering import install_inductor_kernel_handlers
+from .per_thread_planning import fit_rolled_threads
 from .roll_reduction import FREE_IOTA_REDUCTION_META
 from .tile_strategy import CuteLaneAxis
 from .tile_strategy import DeviceGridState
@@ -1218,8 +1219,16 @@ class LoopedReductionStrategy(ReductionStrategy):
             thread_count = 0
         tile_dispatch = getattr(fn, "tile_strategy", None)
         if tile_dispatch is not None:
-            thread_count = _fit_reduction_thread_count(
-                tile_dispatch, block_index, thread_count, tile_dispatch.strategies
+            fit = functools.partial(
+                _fit_reduction_thread_count,
+                tile_dispatch,
+                block_index,
+                strategies=tile_dispatch.strategies,
+            )
+            thread_count = (
+                fit_rolled_threads(thread_count, fit)
+                if block_index in tile_dispatch.reduced_block_ids
+                else fit(thread_count)
             )
         self._thread_count = thread_count
         if thread_count > 0:

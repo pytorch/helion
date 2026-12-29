@@ -25,6 +25,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import require_blackwell_tcgen05_runtime
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -207,6 +208,42 @@ def _glu_with_aux_load(
         res = residual[tile_m, tile_i].to(torch.float32)
         out[tile_m, tile_i] = (acc_g * acc_u + res).to(x.dtype)
     return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _sum_in_place(
+    x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    i = wg.size(0)
+    for tile_m, tile_i in hl.tile([m, i]):
+        acc_g = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        acc_u = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc_g = torch.addmm(acc_g, xa, wg[tile_i, tile_k].T)
+            acc_u = torch.addmm(acc_u, xa, wu[tile_i, tile_k].T)
+        old = y[tile_m, tile_i].to(torch.float32)
+        y[tile_m, tile_i] = (old + acc_g + acc_u).to(x.dtype)
+    return y
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _sum_over_first_row(
+    x: torch.Tensor, wg: torch.Tensor, wu: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.size()
+    i = wg.size(0)
+    for tile_m, tile_i in hl.tile([m, i]):
+        acc_g = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        acc_u = hl.zeros([tile_m, tile_i], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            xa = x[tile_m, tile_k]
+            acc_g = torch.addmm(acc_g, xa, wg[tile_i, tile_k].T)
+            acc_u = torch.addmm(acc_u, xa, wu[tile_i, tile_k].T)
+        first = y[:1, tile_i].to(torch.float32)
+        y[tile_m, tile_i] = (first + acc_g + acc_u).to(x.dtype)
+    return y
 
 
 @helion.kernel(static_shapes=True, autotune_effort="none")
@@ -647,6 +684,25 @@ def _glu_silu_pre_chunk_read_between(
     return out
 
 
+def test_dual_b_adds_to_its_own_output() -> None:
+    """y[tile] = y[tile] + acc_g + acc_u reads each element once, before the
+    epilogue stores it. Without tcgen05 this kernel took 603 us instead of 22.6
+    for 4784 x 352 outputs and K = 1568. A read of row 0 in every tile could
+    see what the first tile stored."""
+    with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.empty(4784, 1568, dtype=dtype)
+            wg, wu = (torch.empty(352, 1568, dtype=dtype) for _ in range(2))
+            y = torch.empty(4784, 352, dtype=dtype)
+            bound = _sum_in_place._bind_isolated((x, wg, wu, y))
+            assert bound.config_spec._cute_tcgen05_config.dual_b_count == 2
+            seed = bound.config_spec.compiler_seed_configs[0]
+            source = bound.to_triton_code(seed)
+            assert "tcgen05_dual_t2r" in source and "tcgen05_dual_rAux" in source
+            bound = _sum_over_first_row._bind_isolated((x, wg, wu, y))
+            assert bound.config_spec._cute_tcgen05_config.dual_b_count == 1
+
+
 def test_dual_b_pair128_and_swizzle_codegen() -> None:
     with gb300_target(), patch_target_facts(num_sm=152), forbid_cuda_work():
         w = torch.empty(2 * 14336, 4096, dtype=torch.bfloat16)
@@ -1082,6 +1138,36 @@ def test_dual_b_2cta_activations_sm100() -> None:
         out = k(x, w[:256], w[256:])
         ref, _, _ = _ref_glu(x, w[:256], w[256:], act)
         torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+def test_dual_b_adds_to_its_own_output_sm100() -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability(DEVICE)[0] != 10
+    ):
+        pytest.skip("requires SM10x Blackwell GPU")
+    torch.manual_seed(0)
+    # The last tiles are partial for 333 rows and 138 columns.
+    for dtype, m, n in (
+        (torch.bfloat16, 512, 256),
+        (torch.bfloat16, 333, 138),
+        (torch.float16, 333, 256),
+        (torch.bfloat16, 48, 256),
+    ):
+        x = torch.randn(m, 320, dtype=dtype, device=DEVICE) * 0.2
+        wg, wu = (torch.randn(n, 320, dtype=dtype, device=DEVICE) for _ in range(2))
+        rows = torch.randn(m, 256, dtype=dtype, device=DEVICE)
+        old = rows[:, :n].float()
+        expected = (old + x.float() @ wg.float().T + x.float() @ wu.float().T).to(dtype)
+        spec = _sum_in_place._bind_isolated((x, wg, wu, rows[:, :n])).config_spec
+        assert spec._cute_tcgen05_config.dual_b_count == 2
+        for config in (spec.default_config(), spec.compiler_seed_configs[0]):
+            kernel = helion.kernel(_sum_in_place.fn, config=config, static_shapes=True)
+            y = rows.clone()
+            kernel(x, wg, wu, y[:, :n])
+            torch.testing.assert_close(y[:, :n], expected, atol=3e-2, rtol=2e-2)
+            assert torch.equal(y[:, n:], rows[:, n:])
 
 
 @pytest.mark.cuda
@@ -1557,6 +1643,136 @@ def _shared_right_subtract(
             x = torch.addmm(x, a[i, r], right)
             y = torch.addmm(y, c[i, r], right)
         out[i, j] = (x - y).to(out.dtype)
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _shared_left_subtract(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor
+) -> None:
+    for i, j in hl.tile([a.size(0), b.size(1)]):
+        x = hl.zeros([i, j], dtype=torch.float32)
+        y = hl.zeros([i, j], dtype=torch.float32)
+        for r in hl.tile(a.size(1)):
+            left = a[i, r]
+            x = torch.addmm(x, left, b[r, j])
+            y = torch.addmm(y, left, c[r, j])
+        out[i, j] = (x - y).to(out.dtype)
+
+
+def _padded_dual_b(
+    shared_rhs: bool,
+    x: torch.Tensor,
+    w: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+) -> tuple[helion.Kernel, tuple[torch.Tensor, ...]]:
+    if shared_rhs:
+        return _shared_right_subtract, (w, x.T, v, out.T)
+    return _shared_left_subtract, (x, w.T, v.T, out)
+
+
+@pytest.mark.parametrize("shared_rhs, n", [(False, 133), (True, 138)])
+def test_dual_b_padded_store_codegen(shared_rhs: bool, n: int) -> None:
+    # The row stride is aligned but the last row ends inside a store packet.
+    x = torch.empty(128, 144, dtype=torch.bfloat16)
+    w = torch.empty(n, 144, dtype=x.dtype)
+    out = torch.empty_strided((128, n), (192, 1), dtype=x.dtype)
+    kernel, args = _padded_dual_b(shared_rhs, x, w, torch.empty_like(w), out)
+    with gb300_target(), forbid_cuda_work():
+        bound = kernel._bind_isolated(args)
+        assert bound.config_spec.tcgen05.dual_b_count == 2
+        src = bound.to_code()
+    assert "cute.gemm(" in src
+    assert "cute.copy(tcgen05_tma_store_atom," in src
+    whole = n - n % 8
+    (plan,) = [p for p in wrapper_plans(src) if p["kind"] == "tcgen05_d_tma"]
+    assert plan["d_flat_view"]["shape"] == [128, whole]
+    assert f"_dual_start < cutlass.Int32({whole})" in src
+    assert f"_dual_col = cutlass.Int32({whole}) + _dual_c" in src
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("shared_rhs, n", [(False, 133), (True, 138)])
+def test_dual_b_padded_store_sm100(shared_rhs: bool, n: int) -> None:
+    require_blackwell_tcgen05_runtime()
+    x = torch.randint(-1, 2, (128, 144), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (n, 144), device=DEVICE).bfloat16()
+    v = torch.randint(-1, 2, w.shape, device=DEVICE).bfloat16()
+    # Check every row's padding, including the bytes past the last element
+    # that an empty_strided allocation would leave outside storage.
+    storage = torch.full((128, 192), -1024, dtype=x.dtype, device=DEVICE)
+    expected = storage.clone()
+    expected[:, :n] = (x.float() @ (w.float() - v.float()).T).to(x.dtype)
+    kernel, args = _padded_dual_b(shared_rhs, x, w, v, storage[:, :n])
+    assert "_dual_col" in kernel.bind(args).to_code()
+    kernel(*args)
+    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("chunk", [False, True])
+def test_dual_b_padded_pair_codegen(chunk: bool) -> None:
+    from helion.runtime.cute.arg_signature import launch_layout_facts
+    from helion.runtime.cute.plan_facts import tcgen05_static_tensor_maps
+
+    x = torch.empty(128, 144, dtype=torch.bfloat16)
+    w = torch.empty(133, 144, dtype=x.dtype)
+    out = x.new_empty((128, 192))[:, :133]
+    if chunk:
+        pre = torch.empty(128, 2, 192, dtype=torch.float32)[:, :, :133]
+        kernel = _glu_silu_pre_chunk_fp32
+    else:
+        pre = x.new_empty((128, 192, 2))[:, :133]
+        kernel = _glu_silu_pre
+    with gb300_target(), forbid_cuda_work():
+        src = kernel._bind_isolated((x, w, torch.empty_like(w), pre, out)).to_code()
+    plans = [p for p in wrapper_plans(src) if "d_extents" in p]
+    assert [p["d_extents"] for p in plans] == (
+        [[128, 132], [128, 132]] if chunk else [[128, 264]]
+    )
+
+    # The prefix fits 132 columns, but the direct stores reach column 132.
+    narrow = pre.new_empty((128, 2, 132) if chunk else (128, 132, 2))
+    for plan in plans:
+        (tensor_map,) = tcgen05_static_tensor_maps(plan)
+        layout = launch_layout_facts(pre.shape, pre.stride(), pre.element_size())
+        tensor_map.refuse_unless_described(16, layout, baked=False)
+        for small in (narrow, pre[:-1]):
+            layout = launch_layout_facts(
+                small.shape, small.stride(), small.element_size()
+            )
+            with pytest.raises(helion.exc.BackendUnsupported):
+                tensor_map.refuse_unless_described(16, layout, baked=False)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("chunk", [False, True])
+def test_dual_b_padded_pair_store_sm100(chunk: bool) -> None:
+    require_blackwell_tcgen05_runtime()
+    m, k, n = 128, 144, 133
+    x = torch.randint(-1, 2, (m, k), device=DEVICE).bfloat16()
+    w = torch.randint(-1, 2, (n, k), device=DEVICE).bfloat16()
+    v = torch.randint(-1, 2, w.shape, device=DEVICE).bfloat16()
+    out = x.new_full((m, 192), -1024)
+    dtype = torch.float32 if chunk else x.dtype
+    storage = torch.full((m, 384), -1024, dtype=dtype, device=DEVICE)
+    expected = storage.clone()
+    if chunk:
+        pre = storage.view(m, 2, -1)[:, :, :n]
+        ref = expected.view(m, 2, -1)[:, :, :n].transpose(1, 2)
+        kernel = _glu_silu_pre_chunk_fp32
+    else:
+        pre = storage.view(m, -1, 2)[:, :n]
+        ref = expected.view(m, -1, 2)[:, :n]
+        kernel = _glu_silu_pre
+    args = (x, w, v, pre, out[:, :n])
+    assert kernel.bind(args).to_code().count("_dual_start <") == 2
+    kernel(*args)
+    ref[:, :, 0] = x.float() @ w.float().T
+    ref[:, :, 1] = x.float() @ v.float().T
+    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+    gate = F.silu(ref[:, :, 0].float()).to(x.dtype)
+    torch.testing.assert_close(out[:, :n], gate * ref[:, :, 1].to(x.dtype))
+    assert (out[:, n:] == -1024).all()
 
 
 @pytest.mark.cuda

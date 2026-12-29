@@ -9452,6 +9452,8 @@ class TestCuteLowerings(unittest.TestCase):
             cfg = _make_tcgen05_persistent_config(
                 block_sizes=[128, 128, 16],
                 pid_type="persistent_blocked",
+                # An aligned copy of x would bypass the legacy guard.
+                tcgen05_prologue_precopy=False,
             )
             bound.set_config(cfg)
             code = bound.to_code(cfg)
@@ -9820,6 +9822,8 @@ class TestCuteLowerings(unittest.TestCase):
             cfg = _make_tcgen05_persistent_config(
                 block_sizes=[256, 256, 16],
                 pid_type="persistent_blocked",
+                # An aligned copy of x would bypass the legacy guard.
+                tcgen05_prologue_precopy=False,
                 tcgen05_cluster_m=2,
             )
             bound.set_config(cfg)
@@ -13862,6 +13866,37 @@ class TestCuteLowerings(unittest.TestCase):
             ast.unparse(ast.Module(body=body, type_ignores=[])),
         )
 
+    @pytest.mark.cpu_only
+    def test_dead_lane_loop_elimination_keeps_a_loop_that_fills_a_list(self) -> None:
+        # A packet store takes one value of each lane.  A constant reads no lane
+        # coordinate, and one append in place of the loop stored one element of
+        # the four.
+        fill = _create_lane_loop(
+            "vec_lane_0",
+            4,
+            [statement_from_string("vals.append(cutlass.Float32(5.0))")],
+        )
+        body: list[ast.AST] = [statement_from_string("vals = []"), fill]
+        self.assertFalse(dead_lane_loop_elimination(body))
+        self.assertIs(body[1], fill)
+
+        # A list of the iteration itself starts empty in each one: they all store
+        # the same packet, and one of them is enough.
+        packet = [
+            statement_from_string("vals = []"),
+            statement_from_string("vals.append(cutlass.Float32(5.0))"),
+            statement_from_string("_cute_store_u32_vec(ptr, vals)"),
+        ]
+        body = [_create_lane_loop("synthetic_lane_0", 4, packet)]
+        self.assertTrue(dead_lane_loop_elimination(body))
+        self.assertEqual(body, packet)
+
+        # CuTe's own ``append`` returns a longer shape and changes nothing.
+        shape = [statement_from_string("shape = cute.append(rows, 4)")]
+        body = [_create_lane_loop("synthetic_lane_0", 4, shape)]
+        self.assertTrue(dead_lane_loop_elimination(body))
+        self.assertEqual(body, shape)
+
     def test_wrap_body_skips_unreferenced_lane_loop(self) -> None:
         grid = DeviceGridState(
             strategy=_FakeLoopStrategy([0]),
@@ -15826,6 +15861,7 @@ class TestCuteLowerings(unittest.TestCase):
         env = SimpleNamespace(
             backend=CuteBackend(),
             index_dtype=torch.int32,
+            canonical_block_id=lambda block_id: block_id,
         )
         loop_state = SimpleNamespace(block_thread_axes={1: 1})
 

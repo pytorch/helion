@@ -289,7 +289,7 @@ def test_history_uses_preparation_policy(bound, monkeypatch, initial, prepared):
         assert search._terminal_refinement_members is None
         # Keep the real preparation/metadata lifecycle while replacing only
         # the measurement provider, whose constructor would run a GPU baseline.
-        provider = Mock(spec=LocalBenchmarkProvider)
+        provider = Mock(spec=LocalBenchmarkProvider, args=search.args)
         search._benchmark_provider_cls = Mock(return_value=provider)
         monkeypatch.setenv("HELION_AUTOTUNE_FINAL_REBENCHMARK_TOP_K", str(prepared))
         search._prepare()

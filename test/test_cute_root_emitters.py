@@ -51,6 +51,7 @@ ROOT_ORDER = (
 )
 GENERATOR_ORDER = (
     "dependent_phases",
+    "precopied_gemm",
     "grouped_prefix_adaptive_n",
     "packed_operand",
     "row_resident",

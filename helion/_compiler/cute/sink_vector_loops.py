@@ -1211,7 +1211,7 @@ class _Sinker:
             setattr(new_loop, HELION_LANE_LOOP_VAR_ATTR, lane_var)
             extent = _lane_loop_extent(loop)
             if vector_loads and extent is not None:
-                new_loop = self._unroll_lane_loop(new_loop, extent)
+                new_loop = self._unroll_lane_loop(new_loop, extent, pre)
         return [*pre, new_loop]
 
     def _emit_segment(self, segment: list[ast.stmt]) -> list[ast.stmt]:
@@ -1949,9 +1949,103 @@ class _Sinker:
                 replace_node(load_stmt, pointer, replacement)
         return pre
 
-    def _unroll_lane_loop(self, loop: ast.For, extent: int) -> ast.For:
+    def _tensors_written(self, stmt: ast.stmt) -> frozenset[str] | None:
+        """The tensors that ``stmt``, a loop or a branch whole, may write.
+
+        None if it has another effect on memory: a barrier (which each atomic
+        that orders the accesses around it brings along), a write through an
+        address that names no tensor, or a call that may have any effect, which
+        ``_written_tensors`` leaves out.
+        """
+        from .fuse_two_pass_loads import _store_tensor_roots
+
+        written: set[str] = set()
+        for part in self._walk_statements([stmt]):
+            if isinstance(
+                part, (ast.For, ast.If, ast.Pass)
+            ) or not self._has_memory_effect(part):
+                continue
+            roots: set[str] = set()
+            for call in ast.walk(part):
+                if isinstance(call, ast.Call):
+                    named = _store_tensor_roots(call, set(self.tensor_dtypes))
+                    if named is None:
+                        return None
+                    roots |= named
+            if not roots:
+                return None
+            written |= roots
+        return frozenset(written)
+
+    def _issued_first(
+        self, body: list[ast.stmt], bases: list[ast.stmt]
+    ) -> set[ast.stmt]:
+        """The statements of a lane loop's ``body`` that an unroll runs for
+        every lane before the rest of any lane: packet loads, each with the
+        assignments that compute its address (``bases`` stand ahead of the
+        loop, the strength-reduced base pointers among them).
+
+        A load that could read something else there keeps its place: behind a
+        store or an atomic that may write its tensor, and behind a barrier or a
+        call whose effects are not known (``_tensors_written``).
+        ``y[tile] = x[tile] + 1; ...; v = y[tile]`` becomes::
+
+            vec_u0 = cute.arch.load(ptr + ...)      # x, first row
+            vec_u1 = cute.arch.load(ptr + ...)      # x, second row
+            _cute_store_u32_vec(y..., vals_u0)
+            vec_1_u0 = cute.arch.load(ptr_1 + ...)  # y, first row
+            _cute_store_u32_vec(y..., vals_u1)
+            vec_1_u1 = cute.arch.load(ptr_1 + ...)  # y, second row
+
+        So does one whose address a loop or a branch computes: it may write
+        more than the address, here a fragment, which the copies share::
+
+            for vec_lane in cutlass.range_constexpr(4):
+                row = rows.load()
+                if flip:
+                    row = 63 - row
+                acc_frag[vec_lane] = ...
+            vec_2 = cute.arch.load(z + row...)
+        """
+        tensors = set(self.tensor_dtypes)
+        named = {
+            name: _names_read(stmt) for stmt in bases for name in _names_written(stmt)
+        }
+        movable: list[ast.stmt] = []
+        # The tensors and the names that the statements in their place write.
+        stored: frozenset[str] = frozenset()
+        kept: set[str] = set()
+        for stmt in body:
+            reads = _names_read(stmt)
+            loaded = tensors & reads.union(*(named.get(name, ()) for name in reads))
+            if (
+                not self._has_memory_effect(stmt)
+                and not reads & kept
+                and all(self._load_crosses_stores(tensor, stored) for tensor in loaded)
+            ):
+                movable.append(stmt)
+                continue
+            written = self._tensors_written(stmt)
+            if written is None:
+                break
+            stored |= written
+            kept |= _names_written(stmt)
+        first: set[ast.stmt] = set()
+        needed: set[str] = set()
+        for stmt in reversed(movable):
+            if (
+                getattr(stmt, _VSINK_VECTOR_LOAD_ATTR, False)
+                or _names_written(stmt) & needed
+            ):
+                first.add(stmt)
+                needed |= _names_read(stmt)
+        return first
+
+    def _unroll_lane_loop(
+        self, loop: ast.For, extent: int, bases: list[ast.stmt]
+    ) -> ast.For:
         """Unroll by the ``cute_lane_unroll`` factor, issuing every copy's
-        vector loads before any copy's compute."""
+        vector loads before any copy's compute (``_issued_first``)."""
         unroll = 1
         for choice in _CUTE_LANE_UNROLL_CHOICES:
             if choice <= self.lane_unroll and extent % choice == 0:
@@ -1965,6 +2059,9 @@ class _Sinker:
         if carried - self.fragment_names:
             # A scalar carried across lane iterations cannot be renamed per
             # copy; keep the rolled loop.
+            return loop
+        first = self._issued_first(body, bases)
+        if not first:
             return loop
         self.lane_loops_unrolled += 1
         renamable = sorted(writes - self.fragment_names)
@@ -1981,23 +2078,9 @@ class _Sinker:
                 ast_rename(cloned, renames)
                 expand_lane(cloned, lane_var, unroll, copy_index)
                 copy.append(cloned)
-            head_indices = {
-                index
-                for index, stmt in enumerate(copy)
-                if getattr(stmt, _VSINK_VECTOR_LOAD_ATTR, False)
-            }
-            needed: set[str] = set()
-            for index in head_indices:
-                needed |= _names_read(copy[index])
-            for index in range(len(copy) - 1, -1, -1):
-                if index in head_indices:
-                    continue
-                stmt_writes = _names_written(copy[index])
-                if stmt_writes & needed and not stmt_writes & self.fragment_names:
-                    head_indices.add(index)
-                    needed |= _names_read(copy[index])
-            heads.append([copy[i] for i in range(len(copy)) if i in head_indices])
-            tails.append([copy[i] for i in range(len(copy)) if i not in head_indices])
+            pairs = list(zip(body, copy, strict=True))
+            heads.append([cloned for stmt, cloned in pairs if stmt in first])
+            tails.append([cloned for stmt, cloned in pairs if stmt not in first])
         new_body: list[ast.stmt] = []
         for head in heads:
             new_body.extend(head)
@@ -2533,7 +2616,8 @@ def sink_grid_vector_loops(
     Returns the body, whether any V-loop was sunk and whether this pass
     unrolled a lane loop itself (``lane_unroll``; a sunk nest whose loads are
     persistent markers leaves its lane loops rolled for
-    ``cute/unroll_lane_loads.py`` to take once the markers are packets)."""
+    ``cute/unroll_lane_loads.py`` to take once the markers are packets, and
+    so does one without a packet that may go first, ``_issued_first``)."""
     if not wrappers:
         return body, False, False
     fired = False

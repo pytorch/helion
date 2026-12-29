@@ -19,12 +19,14 @@ from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import dsl_user_op
 
 from ._flash_row_mma_runtime import lane_group_max  # noqa: F401
+from ._flash_row_mma_runtime import lane_group_min  # noqa: F401
 from ._flash_row_mma_runtime import lane_group_sum  # noqa: F401
 from ._flash_row_mma_runtime import mma_bf16  # noqa: F401
 from ._flash_row_mma_runtime import mma_f16  # noqa: F401
 
 # The generic sum/max interface propagates NaNs; flash's octet_max uses fmax.
 from ._flash_row_mma_runtime import octet_max_nan as octet_max  # noqa: F401
+from ._flash_row_mma_runtime import octet_min  # noqa: F401
 from ._flash_row_mma_runtime import octet_sum  # noqa: F401
 from ._flash_row_mma_runtime import pack_bf16x2  # noqa: F401
 from ._flash_row_mma_runtime import pack_f16x2  # noqa: F401

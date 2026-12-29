@@ -1541,6 +1541,103 @@ def test_device_call_uses_each_unrolled_iterations_keyword_mapping():
 
 
 @skipUnlessBackends(["triton", "cute"])
+def test_replayed_explicit_block_size_must_match_the_declaration():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x, change: hl.constexpr, positional: hl.constexpr):
+        for _ in hl.grid(1):
+            sizes = (2, 4 if change else 2)
+            for i in hl.static_range(2):
+                if positional:
+                    for t in hl.tile(4, None, sizes[i]):
+                        x[i, t] = t.begin
+                else:
+                    for t in hl.tile(4, block_size=sizes[i]):
+                        x[i, t] = t.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def literal(x):
+        for _ in hl.grid(1):
+            sizes = (2, 4)
+            for i in (0, 1):
+                for t in hl.tile(4, block_size=sizes[i]):
+                    x[i, t] = t.begin
+
+    with cpu_render_target():
+        x = torch.empty((2, 4), dtype=torch.int32)
+        with pytest.raises(helion.exc.TypeInferenceError, match="block_size changed"):
+            cpu_bind(literal, (x,))
+        for positional in (True, False):
+            bound = cpu_bind(write, (x, False, positional))
+            bound.to_code(bound.config_spec.default_config())
+            with pytest.raises(
+                helion.exc.TypeInferenceError, match="block_size changed"
+            ):
+                cpu_bind(write, (x, True, positional))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_replayed_tile_can_share_a_siblings_block_size():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x):
+        for _ in hl.grid(1):
+            for i in hl.static_range(2):
+                for a in hl.tile(4, block_size=2):
+                    x[i, a] = a.begin
+                for b in hl.tile(4, block_size=a.block_size):  # pyrefly: ignore [unbound-name]
+                    x[i, b] = b.begin
+            for j in (0, 1):
+                for c in hl.tile(4, block_size=2):
+                    x[j, c] = c.begin
+                for d in hl.tile(4, block_size=hl.tile_block_size(c)):  # pyrefly: ignore [unbound-name]
+                    x[j, d] = d.begin
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def pair(x):
+        for _ in hl.grid(1):
+            for ij in hl.tile([2, 4], block_size=[1, 2]):
+                x[ij[0], ij[1]] = 1
+            for i in hl.static_range(2):
+                for b in hl.tile(4, block_size=ij[1].block_size):  # pyrefly: ignore [unbound-name]
+                    x[i, b] = b.begin
+            for j in (0, 1):
+                for c in hl.tile(4, block_size=hl.tile_block_size(ij[0])):  # pyrefly: ignore [unbound-name]
+                    x[j, c] = c.begin
+
+    with cpu_render_target():
+        for kernel in (write, pair):
+            bound = cpu_bind(kernel, (torch.zeros(2, 4),))
+            bound.to_code(bound.config_spec.default_config())
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_grid_index_is_local_to_its_own_root():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def write(x):
+        a, b = torch.empty_like(x), torch.empty_like(x)
+        for i in hl.grid(x.size(0)):
+            a[i] = x[i] + 1
+        for j in hl.grid(x.size(0)):
+            b[j] = x[j] + i  # pyrefly: ignore [unbound-name]
+        return a, b
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def pair(x):
+        a, b = torch.empty_like(x), torch.empty_like(x)
+        for ij in hl.grid([2, 2]):
+            a[ij[0] * 2 + ij[1]] = 1
+        for k in hl.grid(x.size(0)):
+            b[k] = x[k] + ij[0]  # pyrefly: ignore [unbound-name]
+        return a, b
+
+    for kernel in (write, pair):
+        with (
+            cpu_render_target(),
+            pytest.raises(helion.exc.CrossRootDeviceValue, match="i"),
+        ):
+            cpu_bind(kernel, (torch.ones(4),))
+
+
+@skipUnlessBackends(["triton", "cute"])
 def test_device_grid_takes_its_step_from_an_unpacked_mapping():
     @helion.kernel(backend=_get_backend(), static_shapes=True)
     def write(x):

@@ -13,7 +13,8 @@ loop. A width that does not divide the lane loop is dropped
 A tile block runs on the thread count its config gives it (the config
 repair settles a count the launch cannot take). A reduction row does not:
 code generation halves its count until the row fits in a block beside the
-tiles and the reductions before it (``fit_reduction_threads``), and the
+tiles and the reductions before it (``fit_reduction_threads``, and
+``fit_rolled_threads`` for a rolled row that a reduction reduces), and the
 config keeps the count it asked for. So a row's axis names the block's
 threads as its ``thread_limit``: where the counts of a config multiply to
 more, the search reads no lane loop off the row, and neither fits its width

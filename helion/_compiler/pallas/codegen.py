@@ -9,8 +9,11 @@ from typing import TYPE_CHECKING
 
 import sympy
 import torch
+from torch._prims_common import is_integer_dtype
 
+from helion import exc
 from helion._compiler.ast_extension import expr_from_string
+from helion._compiler.ast_extension import statement_from_string
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.host_function import HostFunction
 from helion._compiler.pallas.dma import DmaTransfer
@@ -90,7 +93,9 @@ def load_expr(
                 "indirect DMA load was not admitted by the active scheduler"
             )
         emit_immediate_indirect_transfer(state, plan, arg_name)
-        return expr_from_string(f"{dma_ref}[...]")
+        return select_gathered_by_load_mask(
+            state, subscript, tensor, expr_from_string(f"{dma_ref}[...]")
+        )
     if isinstance(plan, OneHotGatherPlan):
         return emit_gather(state, plan.plan, active_name)
 
@@ -116,21 +121,134 @@ def load_expr(
         indexing_patterns=patterns,
         tensor_name=arg_name,
     )
-    scalar_load = classify_vmem_scalar_load(
+    result = indexed_load(
         state,
         tensor,
+        active_name,
         parts,
         patterns,
-        [entry for entry in subscript if entry is not None],
+        subscript,
+        masked=state.fx_node.args[2] is not None,
     )
-    if scalar_load is None:
-        result = expr_from_string(f"{active_name}[{', '.join(parts)}]")
-        result = _padded_value_for_load(
-            state, tensor, subscript, parts, result, ref_name=active_name
-        )
-    else:
-        result = emit_vmem_scalar_load(tensor, active_name, parts, scalar_load)
+    # Extracting a scalar removes its axis. The other axes can still be
+    # clamped by the BlockSpec and need padding before a block-shaped mask.
+    result = _padded_value_for_load(
+        state, tensor, subscript, parts, result, ref_name=active_name
+    )
     return _expanded_and_masked(state, subscript, tensor, result, none_dims)
+
+
+def _check_scalar_tensor_index(entry: torch.Tensor) -> None:
+    if not is_integer_dtype(entry.dtype):
+        raise exc.BackendUnsupported(
+            "pallas", "scalar tensor indices must have integer dtype"
+        )
+
+
+def scalar_tensor_offset(index: str, entry: torch.Tensor, extent: str) -> str:
+    """An integer tensor used as a scalar coordinate of an unmasked access."""
+    _check_scalar_tensor_index(entry)
+    if entry.dtype.is_signed:
+        # Only the roll uses the padded extent. A select keeps positive
+        # addresses intact even outside the logical dimension.
+        index = f"jnp.where(({index}) < 0, ({index}) + jnp.int32({extent}), ({index}))"
+    # The divisor of a roll may be wider than the original index.
+    return f"lax.convert_element_type({index}, jnp.int32)"
+
+
+def scalar_extent(tensor: torch.Tensor, ref_name: str, dim: int) -> str:
+    # A tiled access can pad a ref's untiled axis. Use the original
+    # extent whenever it is known.
+    from ..device_function import DeviceFunction
+
+    extent = tensor.shape[dim]
+    if isinstance(extent, int):
+        return str(extent)
+    if tensor in HostFunction.current().tensor_to_origin:
+        return DeviceFunction.current().tensor_size(tensor, dim).name
+    return f"{ref_name}.shape[{dim}]"
+
+
+def prepare_scalar_access(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    ref_name: str,
+    parts: list[str],
+    entries: list[object],
+    masked: bool,
+) -> list[str]:
+    """Normalize scalar addresses in place and return the logical bounds checks."""
+    checks = []
+    dim = -1
+    for pos, entry in enumerate(entries):
+        if entry is None:
+            continue
+        dim += 1
+        if isinstance(entry, torch.fx.Node):
+            entry = entry.meta.get("val")
+        if not isinstance(entry, torch.Tensor) or entry.ndim != 0:
+            continue
+        # A grid map or DMA uses a safe panel address. The local window
+        # has index zero, but a masked consumer needs the original offset.
+        staged = parts[dim] == "0" and not isinstance(entries[pos], torch.fx.Node)
+        if staged and not masked:
+            continue
+        extent = scalar_extent(tensor, ref_name, dim)
+        raw = _scalar_index_code(state, entry, pos, None) if staged else parts[dim]
+        index = f"({raw})"
+        if masked:
+            if isinstance(tensor.shape[dim], int) and tensor.shape[dim] == 0:
+                # The reference still needs one physical lane, even
+                # though the logical bound masks every value.
+                state.device_function.pallas_pad_info.setdefault(
+                    id(tensor), {}
+                ).setdefault(dim, {})
+            _check_scalar_tensor_index(entry)
+            # Check before narrowing a wide offset. Strong constants also
+            # promote narrow indices when the extent exceeds their range.
+            inside = f"(({index} >= jnp.int32(0)) & ({index} < jnp.int32({extent})))"
+            checks.append(inside)
+            if staged:
+                continue
+            parts[dim] = (
+                f"lax.convert_element_type(jnp.where({inside}, {index}, 0), jnp.int32)"
+            )
+        else:
+            parts[dim] = scalar_tensor_offset(index, entry, extent)
+
+    return checks
+
+
+def indexed_load(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    ref_name: str,
+    index_parts: list[str],
+    patterns: list[object],
+    entries: list[object],
+    *,
+    masked: bool,
+) -> ast.AST:
+    """Prepare scalar tensor indices before either a direct load or a roll.
+
+    A signed index in an unmasked subscript counts from the logical end,
+    before any lane padding. With an explicit mask every tensor offset
+    must lie inside its dimension (see ``zero_dim_indices_under_a_mask``).
+    """
+    load = classify_vmem_scalar_load(
+        state,
+        tensor,
+        index_parts,
+        patterns,
+        [entry for entry in entries if entry is not None],
+    )
+    parts = [*index_parts]
+    checks = prepare_scalar_access(state, tensor, ref_name, parts, entries, masked)
+    if load is None:
+        value = expr_from_string(f"{ref_name}[{', '.join(parts)}]")
+    else:
+        value = emit_vmem_scalar_load(tensor, ref_name, parts, load)
+    return select_by_mask(value, " & ".join(checks), tensor.dtype) if checks else value
 
 
 def with_unit_axes(block: ast.AST, none_dims: list[int]) -> ast.AST:
@@ -230,6 +348,12 @@ def mask_in_block_dims(
         )
     if not ahead:
         return mask
+    if ahead == mask_arg.ndim and mask_arg.dtype.itemsize != 4:
+        # Mosaic cannot squeeze a sub-32-bit lane to a scalar. Widen the
+        # truth value so fractional, nonzero masks keep their meaning.
+        mask = expr_from_string(
+            "lax.convert_element_type({mask} != 0, jnp.int32)", mask=mask
+        )
     return expr_from_string(f"{{mask}}[{', '.join(['0'] * ahead)}]", mask=mask)
 
 
@@ -290,6 +414,9 @@ def _hbm_load_expr(
         pipeline_scalar_indices_local=False,
         raw_hbm_ref=True,
     )
+    checks = prepare_scalar_access(
+        state, tensor, name, parts, subscript, state.fx_node.args[2] is not None
+    )
     scratch_shape = list(value.shape)
     for dim in reversed(none_dims):
         scratch_shape.pop(dim)
@@ -321,6 +448,8 @@ def _hbm_load_expr(
         state.codegen.add_statement(statement)
 
     result = expr_from_string(f"{resources.scratch}[...]")
+    if checks:
+        result = select_by_mask(result, " & ".join(checks), tensor.dtype)
     return _expanded_and_masked(state, subscript, tensor, result, none_dims)
 
 
@@ -349,6 +478,17 @@ def resident_ref_load_expr(
                 "resident Ref indirect gather was not admitted by a DMA scheduler"
             )
         emit_immediate_indirect_transfer(state, plan, arg_name)
+        # A view can read the scratch directly, bypassing load_expr.
+        # Clear padding before passing the ref to any such consumer.
+        if mask := _load_mask_expr(
+            state, subscript, tensor, unit_axes=False, skip_flattened_tiles=True
+        ):
+            value = select_by_mask(
+                expr_from_string(f"{dma_ref}[...]"), mask, tensor.dtype
+            )
+            state.codegen.add_statement(
+                statement_from_string(f"{dma_ref}[...] = {{value}}", value=value)
+            )
         return expr_from_string(dma_ref)
     if isinstance(plan, OneHotGatherPlan):
         raise exc.InvalidConfig(
@@ -632,18 +772,8 @@ def _find_dma_scratch_loop(
     Returns ``(loop, scratch_ref_name)`` for the first matching active loop, or
     ``(None, name)`` when the tensor is not scratch-routed.
 
-    Known gap (``KNOWN_GAPS.md``, ``pallas-nested-dma-scratch-binds-outer``):
-    when nested loops scratch-route the *same* tensor at multiple levels, e.g.::
-
-        for tile_m in hl.tile(m):
-            out[tile_m, :] = x[tile_m, :] + 1.0
-            for tile_n in hl.tile(n):
-                out[tile_m, tile_n] = out[tile_m, tile_n] + 2.0
-
-    the inner body binds to the first (outer) scratch while its DMA transfers
-    the inner scratch, producing wrong results with no error.  Resolving it
-    requires coordinating scratch ownership, loop-scoped ``pl.ds`` indexing,
-    and nested-loop writeback classification across Pallas DMA scheduling.
+    The pipeline planner keeps conflicting nested windows on the
+    ordinary reference so their accesses share a single backing store.
     """
     return next(_iter_dma_scratch_loops(state, name), (None, name))
 
@@ -659,14 +789,8 @@ def _decline_new_axis_write_staged_twice() -> NoReturn:
 
 
 def note_new_axis_write(state: CodegenState, tensor: torch.Tensor) -> None:
-    """A store or an atomic with a ``None`` in its subscript writes
-    ``tensor``.  Where two nested loops each stage a tensor through a
-    scratch of their own, the inner loop's accesses name the outer loop's
-    scratch and the result is wrong (KNOWN_GAPS.md,
-    pallas-nested-dma-scratch-binds-outer).  A kernel that holds such a
-    pair for the written tensor, anywhere in its body, is declined rather
-    than added to the kernels that reach the gap.  The pair may open before
-    the write or after it (``note_staging_loop``)."""
+    """Refuse new-axis writes if two nested schedulers still stage the
+    same reference. Remember earlier stores for note_staging_loop."""
     device_function = state.device_function
     name = device_function.pallas_tensor_ref_name(tensor)
     if name in device_function.pallas_staged_twice:
@@ -1120,13 +1244,29 @@ def _can_tile_dimension(state: CodegenState, tensor_dim: int) -> bool:
     return dim_tilings[tensor_dim].can_tile
 
 
+def write_index_str(
+    parts: list[str],
+    subscript: list[object] | tuple[object, ...],
+    tensor: torch.Tensor,
+    name: str,
+) -> str:
+    """Use the same coordinates for stores and both halves of an atomic."""
+    for dim, entry in enumerate(index for index in subscript if index is not None):
+        if isinstance(entry, torch.Tensor) and entry.ndim == 0 and parts[dim] != "0":
+            parts[dim] = scalar_tensor_offset(
+                parts[dim], entry, scalar_extent(tensor, name, dim)
+            )
+    return ", ".join(parts)
+
+
 def index_str(
     state: CodegenState,
     subscript: list[object] | tuple[object, ...],
     tensor: torch.Tensor,
 ) -> tuple[str, list[int]]:
     parts, none_dims = index_parts(state, subscript, tensor)
-    return ", ".join(parts), none_dims
+    name = vmem_name(state, state.device_function.pallas_tensor_ref_name(tensor))
+    return write_index_str(parts, subscript, tensor, name), none_dims
 
 
 def index_parts(
@@ -1251,6 +1391,25 @@ def _arbitrary_index_pattern_code(
     return _index_expr_from_ast(state, subscript_index, ast_subscripts)
 
 
+def _scalar_index_code(
+    state: CodegenState,
+    idx: torch.Tensor,
+    subscript_index: int,
+    ast_subscripts: list[ast.AST] | None,
+) -> str:
+    if idx not in HostFunction.current().tensor_to_origin:
+        return _index_expr_from_ast(state, subscript_index, ast_subscripts)
+    scalar_arg = state.device_function.tensor_arg(idx)
+    if is_integer_dtype(idx.dtype) and idx.dtype.itemsize < 4:
+        # Mosaic can extract only a 32-bit scalar from the one-element
+        # input vector. Widen the vector before indexing it.
+        widened = expr_from_string(
+            f"lax.convert_element_type({scalar_arg.name}[...], jnp.int32)[0]"
+        )
+        return state.codegen.lift(widened, dce=True, prefix="offset").id
+    return f"{scalar_arg.name}[0]"
+
+
 def _generated_index_code(
     pattern: object,
     idx: object,
@@ -1339,12 +1498,7 @@ def _generated_index_code(
             return _index_expr_from_ast(state, subscript_index, ast_subscripts)
         if pattern.index_ndim == 0:
             assert isinstance(idx, torch.Tensor)
-            from helion._compiler.host_function import HostFunction
-
-            if idx not in HostFunction.current().tensor_to_origin:
-                return _index_expr_from_ast(state, subscript_index, ast_subscripts)
-            scalar_arg = state.device_function.tensor_arg(idx)
-            return f"{scalar_arg.name}[0]"
+            return _scalar_index_code(state, idx, subscript_index, ast_subscripts)
         from helion._compiler.pallas.tensorcore_plan import TENSORCORE_PLAN_META
         from helion._compiler.pallas.tensorcore_plan import TensorCorePlan
 

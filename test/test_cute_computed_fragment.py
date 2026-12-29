@@ -3144,6 +3144,31 @@ def test_fragment_producer_cache_native(columns):
     )
 
 
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _fragment_weighted_rows(x: torch.Tensor, score: torch.Tensor):
+    out = torch.empty((x.size(0), x.size(3)), dtype=x.dtype, device=x.device)
+    for row in hl.grid(x.size(0)):
+        acc = hl.zeros([x.size(2), x.size(3)], dtype=x.dtype)
+        for split in range(x.size(1)):
+            weight = torch.tanh(score[row, split, :])
+            acc = acc + x[row, split, :, :] * weight[:, None]
+        out[row, :] = torch.cumsum(acc, 0).amax(0)
+    return out
+
+
+def test_fragment_producer_cache_in_a_loop_native():
+    generator = torch.Generator(DEVICE).manual_seed(0)
+    x = torch.randn((64, 6, 8, 48), device=DEVICE, generator=generator)
+    score = torch.randn((64, 6, 8), device=DEVICE, generator=generator)
+    bound = _fragment_weighted_rows.bind((x, score))
+    assert bound.config_spec.cute_fragment_producer_cache_root_ids
+    config = bound.config_spec.default_config()
+    config.config["cute_fragment_producer_cache"] = True
+    actual = bound.compile_config(config)(x, score)
+    expected = (x * score.tanh()[..., None]).sum(1).cumsum(1).amax(1)
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize("strategy_name", ["FROM_RANDOM", "FROM_BEST_AVAILABLE"])
 def test_fragment_producer_cache_preserves_prefix_and_rng(strategy_name):
     import random

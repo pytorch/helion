@@ -6236,7 +6236,9 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
     _EPILOGUE_PATTERN = "maximum"  # relu → triton_helpers.maximum
     _PROLOGUE_PATTERN = "tl.full([1], 2.0"  # mul-by-2 scalar constant
 
-    def _make_autotune_kernel(self, autotune_with_torch_compile_fusion=True):
+    def _make_autotune_kernel(
+        self, autotune_with_torch_compile_fusion=True, torch_compile_fusion=True
+    ):
         """Create a simple add kernel with two configs for autotuning."""
 
         @helion.kernel(
@@ -6244,7 +6246,7 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
                 helion.Config(block_sizes=[32]),
                 helion.Config(block_sizes=[64]),
             ],
-            torch_compile_fusion=True,
+            torch_compile_fusion=torch_compile_fusion,
             autotune_with_torch_compile_fusion=autotune_with_torch_compile_fusion,
             # The fused and unfused config stores are under test, not the
             # benchmark worker: a standalone call's two-config search in the
@@ -6337,6 +6339,27 @@ class TestTorchCompile(RefEagerTestDisabled, TestCase):
         # Direct call still works (extra_params not leaked)
         result_direct = kernel(x.clone(), y.clone())
         torch.testing.assert_close(result_direct, x + y)
+
+    @skipIfTileIR("torch.compile missing kernel metadata on tileir")
+    def test_autotune_with_fusion_needs_fusion(self):
+        """Without torch_compile_fusion the config of an eager call stays."""
+        if not _captured_as_hop():
+            self.skipTest("Dynamo traces into the kernel's call")
+        kernel = self._make_autotune_kernel(torch_compile_fusion=False)
+        captured_codes, patch_ctx = self._make_code_capture()
+        kernel.reset()
+        torch._dynamo.reset()
+        x = torch.randn(128, device=DEVICE, dtype=torch.float32)
+        y = torch.randn(128, device=DEVICE, dtype=torch.float32)
+        kernel.bind((x, y)).set_config(helion.Config(block_sizes=[64]))
+
+        def f(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.relu(kernel(x, y))
+
+        with patch_ctx:
+            result = torch.compile(f, fullgraph=True, backend="inductor")(x, y)
+        torch.testing.assert_close(result, torch.relu(x + y), rtol=1e-4, atol=1e-4)
+        self.assertEqual(captured_codes, [], "No config is searched again")
 
     @skipUnlessBackendFuses
     @requires_fusion_support

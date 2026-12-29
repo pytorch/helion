@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import importlib.util
 import math
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import textwrap
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+import weakref
 
 import pytest
 import torch
@@ -92,8 +94,10 @@ def test_pointwise(tmp_path: Path, layout: str) -> None:
     path = tmp_path / "native_pointwise.py"
     path.write_text(code)
     exported = _load(path)
-    torch.testing.assert_close(exported._pointwise(x, 2.0), x * 2.0 + 1.0)
-    torch.testing.assert_close(exported._pointwise(x, 3.0), x * 3.0 + 1.0)
+    # The first call compiles the launch, whose symbols must not hold the scalar:
+    # 1e+16 is not valid in one.
+    for scale in (1e16, 2.0, 3.0):
+        torch.testing.assert_close(exported._pointwise(x, scale), x * scale + 1.0)
     with pytest.raises(ValueError, match="tensor layout"):
         exported._pointwise(x[:1], 2.0)
     with pytest.raises(ValueError, match="scalar type"):
@@ -104,6 +108,12 @@ def test_pointwise(tmp_path: Path, layout: str) -> None:
         with pytest.raises(ValueError, match="tensor layout"):
             exported._pointwise(torch.randn(129, device=DEVICE)[1:], 2.0)
         _check_new_thread_relaunch(exported, x)
+        # Neither the DSL nor the name mangler on its class keeps the module, and
+        # with it the compiled code.
+        launcher = weakref.ref(exported._default_cute_launcher)
+        del sys.modules[path.stem], exported
+        gc.collect()
+        assert launcher() is None
 
 
 @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)

@@ -291,6 +291,31 @@ def test_runner_registers_flash_mla_cute() -> None:
 
 
 @pytest.mark.cpu_only
+def test_qwen3_30b_a3b_moe_missing_vllm_skips_on_rocm() -> None:
+    module = _import_pretuned_kernel_module("qwen3_30b_a3b_moe")
+    with (
+        patch.object(module, "_require_pretuned_hardware", lambda: None),
+        patch.object(module, "has_vllm", lambda: False),
+        patch.object(torch.version, "hip", "7.18"),
+    ):
+        result = module.main(verbose=False)
+    assert "skipped" in result
+    assert "vLLM" in result["skipped"]
+
+
+@pytest.mark.cpu_only
+def test_qwen3_30b_a3b_moe_missing_vllm_errors_off_rocm() -> None:
+    module = _import_pretuned_kernel_module("qwen3_30b_a3b_moe")
+    with (
+        patch.object(module, "_require_pretuned_hardware", lambda: None),
+        patch.object(module, "has_vllm", lambda: False),
+        patch.object(torch.version, "hip", None),
+        pytest.raises(RuntimeError, match="vLLM is required"),
+    ):
+        module.main(verbose=False)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.slow
 @onlyBackends(["cute"])
 def test_flash_mla_fresh_b200_import_defers_conflicting_gb300_policy() -> None:
@@ -3896,14 +3921,30 @@ class TestPretunedCuteCodegen(TestCase):
                     .expand(rows, -1),
                 )
                 leaves = [x.clone().requires_grad_() for x in (gate, outputs)]
-                expected = torch.autograd.grad(entry.reference(*leaves), leaves, grad)
+                eager = torch.autograd.grad(entry.reference(*leaves), leaves, grad)
+                # The kernel computes the gate's gradient from PyTorch's sum of the row
+                # in fp32 and rounds it once, as autograd does since
+                # pytorch/pytorch#207780. An older PyTorch rounds each operation.
+                total = (grad * outputs).sum(1, keepdim=True)
+                scale = torch.sigmoid(gate)
+                gate_grad = total.float() * (1 - scale.float()) * scale.float()
+                expected = (gate_grad.to(gate.dtype), eager[1])
                 self.assertGreater(torch.unique(expected[0][:rows]).numel(), 1)
+
+                def same_bits(x: torch.Tensor, y: torch.Tensor) -> bool:
+                    return torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+                self.assertTrue(
+                    same_bits(eager[0], expected[0])
+                    or same_bits(eager[0], total * (1 - scale) * scale)
+                )
                 args = (gate, outputs, grad, lanes)
-                for result in (kernel(*args), entry.reference_grad(*args[:3])):
-                    for x, y in zip(result, expected, strict=True):
-                        self.assertTrue(
-                            torch.equal(x.view(torch.int16), y.view(torch.int16))
-                        )
+                for result, reference in (
+                    (kernel(*args), expected),
+                    (entry.reference_grad(*args[:3]), eager),
+                ):
+                    for x, y in zip(result, reference, strict=True):
+                        self.assertTrue(same_bits(x, y))
                 saved = table.autotune_shared_expert_gate_grad_cute(*args)
                 self.assertIsNotNone(saved)
                 bound = kernel.bind(args)

@@ -54,6 +54,7 @@ from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
 from ..backend import ldexp_product
 from ..backend import log
+from ..per_thread_planning import fit_reduction_threads
 from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
 from .analysis.attention_match import _attention_flash_supported
@@ -93,7 +94,6 @@ from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
 from .reduction_lanes import MAX_VECTOR_ROW_LANES
-from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
@@ -1003,6 +1003,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
     from .simt_gemm import simt_gemm_root_layout_supported
+    from .simt_gemm import simt_mma_layout
     from .simt_gemm import simt_mma_requested
 
     if _detect_grouped_rank3_specialized_mma_loop(
@@ -1258,6 +1259,7 @@ def _detect_specialized_mma_loop(
                 root_n_threads=root_n_threads,
                 root_m_threads_explicit=root_m_threads_explicit,
                 root_n_threads_explicit=root_n_threads_explicit,
+                layout=simt_mma_layout(config),
             )
         ):
             # The exact fp32 SIMT GEMM owns the K loop (no K lanes); the
@@ -2805,6 +2807,10 @@ class CuteBackend(Backend):
             capture_pointwise(interp, node)
         return NotImplemented
 
+    @property
+    def lowers_device_assertions(self) -> bool:
+        return True
+
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
         from ..inductor_lowering_extra import float_power_by_a_scalar_of_both_arms
@@ -3002,7 +3008,7 @@ class CuteBackend(Backend):
         from .loop_nesting import constexpr_live_graph_ids
 
         return constexpr_live_graph_ids(
-            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn
+            HostFunction.current().device_ir, fn.codegen.codegen_graphs, fn.config
         )
 
     def constexpr_live_block_ids(
@@ -3556,6 +3562,7 @@ class CuteBackend(Backend):
         # while ``compile_environment`` is still initializing.
         from ..compile_environment import CompileEnvironment
         from .cooperative_grid_init import initialize_grid_counter
+        from .idle_blocks import insert_idle_tests
         from .passes import pdl
         from .passes.pipeline import run_device_body_passes
 
@@ -3564,6 +3571,7 @@ class CuteBackend(Backend):
         body, extra_args = run_device_body_passes(body, ctx)
         if late is not None:
             body = pdl.place_late_wait(body, late)
+        insert_idle_tests(fn, body)
         initialize_grid_counter(body, fn, CompileEnvironment.current().config_spec)
         return body, extra_args
 
@@ -3731,8 +3739,13 @@ class CuteBackend(Backend):
         self, env: CompileEnvironment, device_ir: DeviceIR
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         from .autotune.heuristics import register_seed_facts
+        from .state import cute_env_state
 
-        return register_seed_facts(env, device_ir)
+        facts = register_seed_facts(env, device_ir)
+        num_sm: frozenset[CompilerHeuristicSpecializationFact] = frozenset(
+            {"config_num_sm"}
+        )
+        return facts | num_sm if cute_env_state(env).stages_by_num_sm else facts
 
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
@@ -4011,10 +4024,26 @@ class CuteBackend(Backend):
     def supports_parallel_render(self) -> bool:
         # Code generation only reads the device facts the render pool
         # captures (the MMA-support probe's current device, device properties
-        # for shared-memory and SM budgets); the DSL JIT runs at first call in
-        # the parent. A forked worker renders the source the parent would at
+        # for shared-memory and SM budgets). The DSL's compile runs in the worker
+        # too (``compile_in_render_worker``), else at the first call in the
+        # parent. A forked worker renders the source the parent would at
         # the moment of the fork.
         return True
+
+    def compile_in_render_worker(
+        self,
+        bound: BoundKernel[Any],
+        config: Config,
+        code: str,
+        args: Sequence[object],
+    ) -> None:
+        # The DSL compile (tracing, NVVM, ptxas) is most of a candidate's time in a
+        # search, and it is serial in the process that times the candidates. Here
+        # it goes to the disk cache that process looks in first.
+        from ...runtime.cute.compile_ahead import compile_launches
+
+        bound.prime_rendered_code(config, code)
+        compile_launches(bound.compile_config(config, allow_print=False), args)
 
     def setup_compile_cache_dir(self, device_index: int) -> None:
         if "CUTE_DSL_CACHE_DIR" not in os.environ:
@@ -4464,6 +4493,7 @@ class CuteBackend(Backend):
             "_cute_constant_bits": "from helion._compiler.cute.dtypes import constant_bits as _cute_constant_bits",
             "_next_power_of_2": "from helion._utils import next_power_of_2 as _next_power_of_2",
             "_cute_argreduce_index": "from helion._compiler.cute.reduce_helpers import _cute_argreduce_index",
+            "_cute_end_block": "from helion._compiler.cute.device.ptx import end_thread as _cute_end_block",
             "_cute_nan_max": "from helion._compiler.cute.reduce_helpers import _cute_nan_max",
             "_cute_nan_min": "from helion._compiler.cute.reduce_helpers import _cute_nan_min",
             "_cute_warp_reduce_max_redux": (
@@ -4656,6 +4686,7 @@ class CuteBackend(Backend):
             "_cute_inline_asm_elementwise": "from helion._compiler.cute.inline_asm_helpers import inline_asm_elementwise as _cute_inline_asm_elementwise",
             "_cute_fp8e4m3fn_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_to_float32 as _cute_fp8e4m3fn_to_float32",
             "_cute_fp8e4m3fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import fp8e4m3fn_x2_to_float32 as _cute_fp8e4m3fn_x2_to_float32",
+            "_cute_simt_gemm_runtime": "import helion._compiler.cute._simt_gemm_runtime as _cute_simt_gemm_runtime",
             "_cute_fold_dot": "from helion._compiler.cute.fold_helpers import fold_dot as _cute_fold_dot",
             "_cute_float4_e2m1fn_x2_to_float32": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x2_to_float32 as _cute_float4_e2m1fn_x2_to_float32",
             "_cute_float4_e2m1fn_x16_to_float16": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x16_to_float16 as _cute_float4_e2m1fn_x16_to_float16",
@@ -7408,6 +7439,15 @@ class CuteBackend(Backend):
             return f"({result} * {item_group})"
         return result
 
+    def end_root_loop(
+        self, codegen: GenerateAST, root: GraphInfo, owner: RootEmitter | None
+    ) -> None:
+        from .emitters import MMA_DAG_ROOT
+        from .idle_blocks import plan_idle_test
+
+        if owner is None or owner is MMA_DAG_ROOT:
+            plan_idle_test(codegen, root)
+
     def rewrite_lowered_root(
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
@@ -7622,6 +7662,18 @@ class CuteBackend(Backend):
         if (guard := specialized_grouped_call_guard(env, fn.config)) is not None:
             statements = [guard, *statements]
         return statements, [*metadata, *fill_kernels, *copy_kernels]
+
+    def host_attribute_statements(
+        self, host: HostFunction, host_def: ast.stmt
+    ) -> list[ast.stmt]:
+        from .stage_aligned_operands import staged_copy_launches
+
+        launches = staged_copy_launches(host_def)
+        if not launches:
+            return []
+        return [
+            statement_from_string(f"{host.name}._helion_cute_launches = {launches}")
+        ]
 
     def canonicalizes_reduction_loop_blocks(self) -> bool:
         return True

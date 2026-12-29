@@ -17,10 +17,7 @@ NaN) and eager's indices, and it has to compile for an NVIDIA
 GPU where this Triton can (the interpreter does not check the types of
 loop-carried values); CuTe's has to render (the values are checked on the
 GPU in ``test_reductions.py``).  Both have to keep a persistent reduction
-persistent and roll a rolled one.  The interpreter widens bfloat16
-subnormals to wrong values (KNOWN_GAPS.md,
-triton-interpreter-widens-bfloat16-subnormals-wrongly), and none is among
-these rows.
+persistent and roll a rolled one.
 """
 
 from __future__ import annotations
@@ -45,10 +42,8 @@ from helion._testing.max_min_dim_kernels import row_maximum
 from helion._testing.triton_codegen import compile_ttgir
 from helion._testing.triton_codegen import compiles_for_nvidia
 from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
-from helion._testing.triton_codegen import (
-    skip_unless_interpreter_has_bfloat16_constants,
-)
 from helion._utils import triton_is_available
+import helion.language as hl
 from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
@@ -78,6 +73,13 @@ def _eager(fn: Callable[..., object], x: torch.Tensor) -> tuple[torch.Tensor, ..
 
 def _input(fn: Callable[..., object], dtype: torch.dtype) -> torch.Tensor:
     x = extremum_rows(dtype)
+    if dtype == torch.bfloat16:
+        # The values go through fp32 even when the index is already right.
+        # Include both signs and put one extremum in the rolled tail.
+        rows = torch.full((2, x.size(1)), -1.0, dtype=dtype)
+        rows.view(torch.int16)[0, 1] = 1
+        rows.view(torch.int16)[1, 19] = 3
+        x = torch.cat((x, rows, -rows))
     return x.t().contiguous() if fn is max_down_columns else x
 
 
@@ -141,15 +143,41 @@ def test_triton_values_and_indices_match_eager(
         compile_ttgir(
             code, (x,), tmp_path / "compiled.py", capability=(9, 0), num_sm=132
         )
-    if dtype == torch.bfloat16:
-        # The value's reduction names its identity, a bfloat16 constant.
-        skip_unless_interpreter_has_bfloat16_constants()
+    if dtype == torch.bfloat16 and reduction_loop is not None:
+        from triton.runtime.interpreter import InterpreterBuilder
+
+        # Triton 3.8 and triton-xpu 3.7.2 lack the identity's builder.
+        monkeypatch.delattr(InterpreterBuilder, "get_bf16", raising=False)
     actual = run_on_cpu("triton", code, (x,), tmp_path, monkeypatch)
     actual = actual if isinstance(actual, tuple) else (actual,)
     for got, expected in zip(actual, _eager(fn, x), strict=True):
         assert got.dtype == expected.dtype
         assert got.shape == expected.shape
         assert bool(same_floats(got, expected).all()), (got, expected)
+
+
+@pytest.mark.skipif(not triton_is_available(), reason="Triton is required")
+@skipUnlessBackends(["triton"])
+def test_interpreted_bfloat16_subnormal_reductions(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reductions(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        high = torch.empty(x.size(0), dtype=x.dtype, device=x.device)
+        total = torch.empty(x.size(0), dtype=torch.float32, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            high[rows] = torch.amax(x[rows, :], -1)
+            total[rows] = torch.sum(x[rows, :], -1, dtype=torch.float32)
+        return high, total
+
+    tiny = 2.0**-133
+    x = torch.tensor(
+        [[-1, tiny], [-tiny, -2 * tiny], [tiny, 3 * tiny]], dtype=torch.bfloat16
+    )
+    bound = bind_on_cpu("triton", reductions, (x,))
+    code = bound.to_code(bound.config_spec.default_config())
+    high, total = run_on_cpu("triton", code, (x,), tmp_path, monkeypatch)
+    assert torch.equal(high.view(torch.int16), x.amax(-1).view(torch.int16))
+    assert torch.equal(total.view(torch.int32), x.float().sum(-1).view(torch.int32))
 
 
 @skipUnlessBackends(["cute"])

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import inspect
+import symtable
 import textwrap
 import typing
 from typing import TYPE_CHECKING
@@ -124,6 +125,19 @@ class KernelCompiler:
             params = inspect.signature(fn).bind(*fake_args)
             params.apply_defaults()
 
+            # Unrolling can discard assignments. Preserve Python's lexical
+            # bindings first, including nested functions. co_varnames also
+            # lists private comprehension targets on Python 3.12+.
+            tables = [symtable.symtable(source, code.co_filename, "exec")]
+            function_locals = {}
+            while tables:
+                table = tables.pop()
+                if isinstance(table, symtable.Function):
+                    line = code.co_firstlineno + table.get_lineno() - 1
+                    function_locals[table.get_name(), line] = frozenset(
+                        table.get_locals()
+                    )
+                tables.extend(table.get_children())
             definition = KernelDefinition(
                 fn=fn,
                 constexpr_args=constexpr_args,
@@ -131,6 +145,7 @@ class KernelCompiler:
                 args=root.args,
                 body=root.body,
                 params=params,
+                function_locals=function_locals,
             )
             return HostFunction(definition, root._location)
 

@@ -3241,11 +3241,17 @@ class TestCrossLoopCodegenHelpers(TestCase):
         device_function._variable_renames = {}
         device_function.sync_roles = {}
         device_function.dce_vars = ["unused"]
-        cast("Any", device_function).codegen = SimpleNamespace(module_statements=[])
+        cast("Any", device_function).tile_strategy = SimpleNamespace(strategies=[])
+        device_function.has_snippet_beyond_arithmetic = False
+        cast("Any", device_function).codegen = SimpleNamespace(
+            module_statements=[], device_function=device_function
+        )
         cast("Any", device_function).helper_manager = SimpleNamespace(
             codegen_helper_functions=list
         )
-        environment = SimpleNamespace(backend_name="triton", backend=TritonBackend())
+        environment = SimpleNamespace(
+            backend_name="triton", backend=TritonBackend(), tunable_values={}
+        )
         with mock.patch.object(CompileEnvironment, "current", return_value=environment):
             for source, kept in (
                 # A loop whose only statement goes keeps a pass under it.

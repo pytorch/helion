@@ -53,6 +53,16 @@ pytestmark = [
     ),
 ]
 
+# The exact fp32 GEMM's ladder of tiles, and its lead, are those of a device
+# that does one multiply-add an instruction: from sm_100 on the packed layout
+# has seeds of its own (``test_cute_simt_gemm_packed.py``).
+one_multiply_add = pytest.mark.cpu_render(
+    mma_support=default_cute_mma_support(),
+    smem_budget_bytes=232448,
+    fake_device_sm_count=148,
+    capability=(9, 0),
+)
+
 PDL = "tcgen05_materialized_pdl"
 # What the producer's vector layout writes into a native seed.
 PRODUCER_KEYS = frozenset(
@@ -528,6 +538,7 @@ def test_no_split_k_workspace_lead_without_the_reducer_free_twin() -> None:
     assert spec.autotuner_lead_seeds == []
 
 
+@one_multiply_add
 @pytest.mark.parametrize(
     ("shape", "tiles", "threads"),
     [
@@ -568,6 +579,7 @@ def test_simt_gemm_lead_is_the_half_tile_on_one_wave_with_the_reducer_sized(
     assert re.findall(r"region_1, \((\d+),\)", code) == ["128"]
 
 
+@one_multiply_add
 def test_simt_gemm_lead_takes_the_fewest_threads_of_four_warps_or_more() -> None:
     # 256x4096x256: the ladder has the half tile, its widest, on 16x16 and on
     # 16x32 threads.  Neither layout is four warps, and the lead takes the
@@ -589,6 +601,7 @@ def test_simt_gemm_lead_takes_the_fewest_threads_of_four_warps_or_more() -> None
     assert _search_positions(bound) == [seeds.index(lead)]
 
 
+@one_multiply_add
 def test_no_simt_gemm_lead_outside_a_split_k_workspace_with_two_tiles() -> None:
     # No ladder tile is half the output along M and along N: 16x4096x16 is
     # narrower than two of the smallest tile, 512x4096x512 takes four of the
@@ -617,6 +630,7 @@ def test_no_simt_gemm_lead_outside_a_split_k_workspace_with_two_tiles() -> None:
     assert spec.autotuner_lead_seeds == []
 
 
+@one_multiply_add
 @pytest.mark.parametrize(
     ("variant", "static_shapes", "led"),
     [
@@ -689,6 +703,7 @@ def test_simt_gemm_lead_needs_a_reduced_workspace_and_a_static_output(
         )
 
 
+@one_multiply_add
 def test_no_simt_gemm_lead_where_the_phases_do_not_launch_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -713,6 +728,7 @@ def test_no_simt_gemm_lead_where_the_phases_do_not_launch_in_order(
         assert CuteSimtMmaHeuristic.lead_seed_config(bound.env, host.device_ir) is None
 
 
+@one_multiply_add
 def test_simt_gemm_binding_follows_the_sm_count() -> None:
     # The splits that fill a wave, and with them the lead, are of the SM
     # count a kernel was bound on, so that count keys the binding: one kernel
@@ -743,6 +759,7 @@ def test_simt_gemm_binding_follows_the_sm_count() -> None:
     smem_budget_bytes=232448,
     fake_device_sm_count=40,
     num_sm=40,
+    capability=(9, 0),
 )
 def test_no_simt_gemm_lead_where_the_smallest_split_is_past_a_wave() -> None:
     # 40 SMs: the half tile's four CTAs times the tunable's smallest split,

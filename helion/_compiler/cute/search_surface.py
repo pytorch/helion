@@ -462,12 +462,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .scalar_fragment_assertion import validate_assertion_graphs
 
     config_spec.backend_facts = CuteSearchFacts(
-        has_scalar_fragment_assertion=any(
-            info.graph.find_nodes(
-                op="call_function", target=torch.ops.aten._assert_async.msg, sort=False
-            )
-            for info in device_ir.graphs
-        )
+        has_scalar_fragment_assertion=device_ir.has_assertions
     )
     if config_spec.backend_facts.has_scalar_fragment_assertion:
         validate_assertion_graphs(device_ir)
@@ -482,6 +477,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
+    from .idle_blocks import has_idle_blocks
     from .materialized_fission_codegen import is_single_consumer_row_stats_fission
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_calls
@@ -573,6 +569,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             or has_half_extremum_reduction(device_ir)
         )
     )
+
+    # A loop over lists of unequal length whose blocks can tell that they lie
+    # past the end of theirs: ending them at once is tunable.
+    config_spec.cute_idle_block_sites = has_idle_blocks(device_ir)
 
     # A reduction over a strided full slice beside a contiguous grid tile:
     # sinking its V-loop and unrolling its lanes are tunable at every extent,
@@ -809,8 +809,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         from .cute_mma import tcgen05_member_major_offered
         from .cute_mma import tcgen05_swap_ab_multi_phase_admissible
         from .cute_mma import tcgen05_swap_ab_preferred
+        from .mma_support import cute_fp32_dot_uses_tf32
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
+        from .tcgen05.search_plan import tcgen05_tf32_layout_supported
 
         # The same structural analyzer gates tcgen05 search and codegen
         # for every matrix rank. This prevents transformed loads from
@@ -1278,7 +1280,21 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             # their layout knobs.  A chain the per-phase planner
             # declines takes the standalone surface below.
             pass
-        elif single_analysis:
+        # x @ w + y.T @ v in TF32 is one launch. TMA cannot load y.T, so only the
+        # first product has a plan. Its default of eight parts of K was refused
+        # for the second: "tcgen05_split_k=8 requires the flat one-CTA tcgen05 TMA
+        # pipeline over a plain rank-2 GEMM".
+        elif single_analysis and not (
+            cute_fp32_dot_uses_tf32()
+            and any(
+                candidate.operands.lhs.mma_dtype == torch.float32
+                and not tcgen05_tf32_layout_supported(
+                    candidate.operands.lhs.matrix_major,
+                    candidate.operands.rhs.matrix_major,
+                )
+                for candidate, _lhs, _rhs, _node in mma_candidates
+            )
+        ):
             candidate, lhs, search_plan = search_candidates[0]
             mma_node = next(
                 node for item, _lhs, _rhs, node in mma_candidates if item is candidate
@@ -1788,10 +1804,15 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             col_sinks_for_mma = tcgen05_row_reduction_sinks(device_ir.graphs, mma_node)
             config_spec.tcgen05.matmul_rhs_k_major_tma_b = (
                 candidate.operands.rhs.matrix_major == "col"
-                and _tensor_tma_aligned(candidate.operands.rhs.source_fake)
                 and (
-                    _tensor_tma_aligned(candidate.operands.lhs.source_fake)
-                    or candidate.operands.lhs.matrix_major == "col"
+                    bool(config_spec.tcgen05.precopies)
+                    or (
+                        _tensor_tma_aligned(candidate.operands.rhs.source_fake)
+                        and (
+                            _tensor_tma_aligned(candidate.operands.lhs.source_fake)
+                            or candidate.operands.lhs.matrix_major == "col"
+                        )
+                    )
                 )
             )
             config_spec.tcgen05.has_reduction_sink = bool(col_sinks_for_mma)

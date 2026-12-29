@@ -1263,7 +1263,7 @@ class TensorType(TypeInfo):
 
     def propagate_attribute(self, attr: str, origin: AttributeOrigin) -> TypeInfo:
         assert origin.key == attr
-        if attr in {"dtype", "device", "ndim", "shape", "T"}:
+        if attr in {"dtype", "device", "ndim", "shape", "T", "mT"}:
             return TypeInfo.from_example(getattr(self.fake_value, attr), origin)
         return TensorAttributeType(origin, self)
 
@@ -1398,6 +1398,7 @@ class TensorType(TypeInfo):
     ) -> TypeInfo:
         if origin.is_host():
             warning(exc.TensorOperationInWrapper)
+            CompileEnvironment.current().host_subscript_stores.add(self.fake_value)
         else:
             lhs_shape = self._device_indexing_size(key)
             lhs_rank = len(lhs_shape)

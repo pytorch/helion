@@ -10,6 +10,7 @@ import torch
 from .....runtime.config import Config
 from ....autotuner_heuristics.common import dedupe_configs
 from .cute import _cute_tile_seed_vec_width_for_dtype
+from .cute import _row_refuses_tile_threads
 from .cute import _seq_config_list
 from .cute_resident_sequence import CuteResidentSequenceHeuristic
 
@@ -133,4 +134,9 @@ class CuteBoundedLoopCacheHeuristic(CuteResidentSequenceHeuristic):
                         pid_type="flat",
                     )
                 )
+        seeds = [
+            seed
+            for seed in seeds
+            if not _row_refuses_tile_threads(env, device_ir, seed)
+        ]
         return dedupe_configs(seeds) or None

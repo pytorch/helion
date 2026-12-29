@@ -102,6 +102,7 @@ class CuteFastRelaunch:
         "capi_func",
         "compile_options",
         "constexpr_flags",
+        "context",
         "cuda_error",
         "cuda_result",
         "cxx_check",
@@ -152,11 +153,16 @@ class CuteFastRelaunch:
         last_raw: int,
         keepalive: tuple[object, ...],
         packed_launch: PackedLaunch | None = None,
+        launch_lock: threading.Lock | None = None,
         alias_guard: MmaDagAliasGuard | None = None,
         cxx_guards: object | None = None,
         wrapper_ready: Callable[[tuple[int, ...]], bool] | None = None,
+        context: int | None = None,
     ) -> None:
         self.executor = executor
+        # The CUDA context of the tensors' GPU, in which alone the launcher tries this
+        # state: a launch from another one faults.
+        self.context = context
         # Whether the marshalled path would launch this metadata with other
         # pointer alignments (an alignment class per pointer, in
         # ``pointer_indices`` order) through a compiled wrapper that the
@@ -252,6 +258,10 @@ class CuteFastRelaunch:
         self.keepalive = keepalive
         self.lock = threading.Lock()
         if packed_launch is None:
+            # ``run_compiled_program`` uses the executor's status cell, which all threads
+            # share in CuTe DSL 4.8.1, as the launcher's other launches do
+            # (``CompiledCuteLauncher.__call__``).
+            self.lock = launch_lock or self.lock
             self.packed_args = None
             self.capi_func = None
             self.cuda_result = None
@@ -608,15 +618,19 @@ class FastRelaunchTable:
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
         compile_options: str | None,
+        context: int | None = None,
     ) -> tuple[bool, object, CuteFastRelaunch | None]:
         """``CuteFastRelaunch.try_launch`` of the state kept under ``key``,
-        unless it is ``current`` (which the launcher tried): the hit, its
-        result, and the state that launched.  With no state under ``key``,
-        ``current`` may launch it leniently (``_try_lenient``)."""
+        unless it is ``current`` (which the launcher tried) or of another CUDA
+        context than ``context``: the hit, its result, and the state that
+        launched.  With no state under ``key``, ``current`` may launch it
+        leniently (``_try_lenient``)."""
         slot = self.slots.get(key)
         if slot is None:
+            if getattr(current, "context", None) != context:
+                return TABLE_MISS
             return self._try_lenient(current, key, args, grid, block, compile_options)
-        if slot.state is current:
+        if slot.state is current or slot.state.context != context:
             return TABLE_MISS
         hit, result = slot.state.try_launch(args, grid, block, compile_options)
         if not hit:

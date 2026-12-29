@@ -13,6 +13,7 @@ from ...language import _tracing_ops
 from ...language import memory_ops
 from ...runtime.config import Config
 from ..compile_environment import CompileEnvironment
+from ..device_ir import reachable_graphs
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import parse_expr
 from ._ast_pass_utils import phase_barrier_call
@@ -23,7 +24,6 @@ from .autotune.config_keys import SPARE_ROW_PREFETCH_KEY
 from .cooperative_row_normalization import _dispatch
 from .early_indexed_input import has_known_effects
 from .fragment_vector_io import static_int
-from .local_atomic import _reachable_graphs
 from .loop_nesting import boundary_only_grid_blocks
 from .register_loads import host_load_is_readonly
 from .thread_block_projection import literal_launch_block
@@ -100,7 +100,7 @@ def matrix_for_row(
         if len(found) != 1:
             return None
         load, tensor = found[0]
-        graphs = _reachable_graphs(ir.graphs)
+        graphs = reachable_graphs(ir.graphs)
         if any(not has_known_effects(n) for g in graphs for n in g.graph.nodes):
             return None
         if not host_load_is_readonly(load, env, graphs, allow_unbound=allow_unbound):

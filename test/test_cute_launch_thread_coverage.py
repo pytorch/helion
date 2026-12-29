@@ -17,6 +17,7 @@ from helion._testing.cute_collective import collective_config
 from helion._testing.cute_collective import collective_kernel
 from helion._testing.cute_collective import jagged_inputs
 from helion._testing.cute_sibling_roots import two_transposed_gemm_roots
+from helion._testing.cute_thread_model import execute_thread_program
 import helion.language as hl
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
@@ -559,6 +560,157 @@ def test_tile_beside_a_reduction_keeping_threads_keeps_64_threads() -> None:
     bound = kernel._bind_isolated((torch.empty((8, 256, 32), device=CPU_DEVICE),))
     source = bound.to_code(helion.Config(block_sizes=[2, 128]))
     assert _launch_shape(source) == (8, 2, 64)
+
+
+def _row_sums(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([x.size(0)], device=x.device)
+    for rows in hl.tile(x.size(0)):
+        out[rows] = x[rows, :].sum(-1)
+    return out
+
+
+@pytest.mark.parametrize(("rows", "launch"), [(32, (32, 32, 1)), (64, (16, 64, 1))])
+def test_whole_warps_halved_into_a_warp_take_a_power_of_two(
+    rows: int, launch: tuple[int, int, int]
+) -> None:
+    # 96 threads a row, beside 32 rows, halve to 24, and to 12 beside 64.  A
+    # warp's fold pairs its lanes at half the group, a quarter and so on: of 24
+    # lanes it adds up 16.  The CTA has room for 32 and 16.
+    x = torch.arange(64 * 288.0).view(64, 288) % 7
+    source = (
+        helion.kernel(_row_sums, backend="cute", static_shapes=True)
+        .bind((x,))
+        .to_code(
+            helion.Config(
+                block_sizes=[rows], num_threads=[rows, 96], reduction_loops=[128]
+            )
+        )
+    )
+    assert _launch_shape(source) == launch
+    result = execute_thread_program(source, (x,)).result
+    assert isinstance(result, torch.Tensor)
+    torch.testing.assert_close(result, x.sum(-1), rtol=0, atol=0)
+
+
+def _sums_of_two_roots(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([2, x.size(0)], device=x.device)
+    for rows in hl.tile(x.size(0)):
+        out[0, rows] = x[rows, :].sum(-1)
+    for rows in hl.tile(y.size(0)):
+        out[1, rows] = y[rows, :].sum(-1)
+    return out
+
+
+def test_whole_warps_of_two_roots_take_a_power_of_two() -> None:
+    # The planner of the launch that the roots share fits the 96 threads of a
+    # row.  It gave the first row 24 and left one for the second.
+    x = torch.arange(32 * 288.0).view(32, 288) % 7
+    y = torch.arange(32 * 480.0).view(32, 480) % 5
+    bound = helion.kernel(_sums_of_two_roots, backend="cute", static_shapes=True).bind(
+        (x, y)
+    )
+    spec = bound.config_spec
+    reduced = {*spec.reduction_block_ids}
+    config = helion.Config(
+        block_sizes=[32] * len(spec.block_sizes),
+        num_threads=[
+            96 if block_id in reduced else 32
+            for block_id in spec.num_threads.valid_block_ids()
+        ],
+        reduction_loops=[128] * len(spec.reduction_loops),
+    )
+    source = bound.to_code(config)
+    assert _launch_shape(source) == (32, 1, 32)
+    result = execute_thread_program(source, (x, y)).result
+    assert isinstance(result, torch.Tensor)
+    torch.testing.assert_close(
+        result, torch.stack([x.sum(-1), y.sum(-1)]), rtol=0, atol=0
+    )
+
+
+def _sums_and_doubled_rows(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    sums = torch.empty([x.size(0)], device=x.device)
+    doubled = torch.empty_like(y)
+    for rows in hl.tile(x.size(0)):
+        sums[rows] = x[rows, :].sum(-1)
+    for row in hl.grid(y.size(0)):
+        doubled[row, :] = y[row, :] * 2
+    return sums, doubled
+
+
+@pytest.mark.parametrize(
+    ("rows", "columns", "copy_threads", "copy_chunk", "launch"),
+    [
+        # The sum's 96 threads beside 32 rows give way to 32, which leave the row
+        # of 16 one thread.  Beside 16 it would get two, whose columns the other
+        # threads of the launch would follow, past the row's end.
+        pytest.param(32, 16, 0, None, (32, 32, 1), id="whole"),
+        # Beside the sum's 96 the copy keeps the six threads it is left, and with
+        # them a trip of 132 of its 256 elements and a mask.  On eight its trip
+        # would be 128, without a mask, and threads 8 to 95 would run past the row.
+        pytest.param(1, 256, 96, 128, (96, 1, 1), id="rolled"),
+    ],
+)
+def test_whole_warps_beside_a_copied_row_of_another_root(
+    rows: int,
+    columns: int,
+    copy_threads: int,
+    copy_chunk: int | None,
+    launch: tuple[int, int, int],
+) -> None:
+    x = torch.arange(32 * 288.0).view(32, 288) % 7
+    y = torch.arange(8.0 * columns).view(8, columns)
+    source = (
+        helion.kernel(_sums_and_doubled_rows, backend="cute", static_shapes=True)
+        .bind((x, y))
+        .to_code(
+            helion.Config(
+                block_sizes=[rows],
+                num_threads=[rows, 96, copy_threads],
+                reduction_loops=[128, copy_chunk],
+            )
+        )
+    )
+    assert _launch_shape(source) == launch
+    sums, doubled = execute_thread_program(source, (x, y)).result
+    torch.testing.assert_close(sums, x.sum(-1), rtol=0, atol=0)
+    torch.testing.assert_close(doubled, y * 2, rtol=0, atol=0)
+
+
+def _whole_rows_of_two_roots(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    first = torch.empty_like(x)
+    total = torch.empty([y.size(0)], device=y.device)
+    second = torch.empty_like(z)
+    for rows in hl.tile(x.size(0), block_size=32):
+        first[rows, :] = x[rows, :] * 2
+    for row in hl.grid(y.size(0)):
+        total[row] = y[row, :].sum(-1)
+        second[row, :] = z[row, :] * 2
+    return first, total, second
+
+
+def test_whole_warps_of_a_row_that_does_not_roll_are_halved() -> None:
+    # 96 threads beside 32 rows halve to 24, and the row takes 16 of them, as
+    # many as the sum in the other root has elements.  On 32 the sum would walk
+    # them in a lane loop, with the other row's lanes inside it, which the
+    # backend refuses ("reduction marker is nested in a different lane owner").
+    x = torch.arange(32 * 288.0).view(32, 288)
+    y = torch.arange(2 * 16.0).view(2, 16) % 5
+    z = torch.arange(2 * 48.0).view(2, 48)
+    source = (
+        helion.kernel(_whole_rows_of_two_roots, backend="cute", static_shapes=True)
+        .bind((x, y, z))
+        .to_code(helion.Config(num_threads=[96, 0, 0]))
+    )
+    assert _launch_shape(source) == (16, 1, 32)
+    first, total, second = execute_thread_program(source, (x, y, z)).result
+    torch.testing.assert_close(first, x * 2, rtol=0, atol=0)
+    torch.testing.assert_close(total, y.sum(-1), rtol=0, atol=0)
+    torch.testing.assert_close(second, z * 2, rtol=0, atol=0)
 
 
 def _copy_rows_beside_another_root(

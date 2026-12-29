@@ -1181,7 +1181,16 @@ def project_dot_prologue(
     ]
     if store_perm != sorted(store_perm):
         producer.apply_new_loop_order(store_perm)
-    producer.apply_loop_reindexing([*dims, sympy.S.One] if axis is not None else dims)
+    sizes = [*dims, sympy.S.One] if axis is not None else dims
+    # For (x * s).reshape(128, 256) @ w with an s of [1, 16, 1, 32] the kernel loads
+    #     tmp1 = in1[32*(tile_y.index % 16) + tile_r.index % 32]
+    # Under config.avoid_modular_indexing Inductor refuses such loops and keeps the
+    # four of x * s, which `perm` does not fit: "Expected old_sizes[0] length 4 to
+    # equal new_order length 3". So x * s is stored. (`is False`, as PyTorch 2.16
+    # always takes the new loops and returns None.)
+    if producer.apply_loop_reindexing(sizes) is False:
+        producer.restore_loop_state(state)
+        return 0
     producer.apply_new_loop_order(perm)
     if axis is not None:
         producer.expand_dimension_for_pointwise_node(axis, extent)

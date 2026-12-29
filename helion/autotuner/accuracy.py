@@ -285,8 +285,30 @@ def effective_fp8_accuracy(settings: Settings) -> str:
 
 # Every closeness comparison counts a NaN that matches a NaN at the same
 # position as accurate (see ``assert_close``).
-_assert_close_equal_nan = functools.partial(torch.testing.assert_close, equal_nan=True)
 _allclose_equal_nan = functools.partial(torch.allclose, equal_nan=True)
+
+
+def _assert_close_equal_nan(
+    actual: object, expected: object, *, atol: float, rtol: float
+) -> None:
+    """``torch.testing.assert_close``, a NaN matching a NaN.  It reports an error
+    of the comparison itself (out of memory, say) as a ``RuntimeError`` with
+    another text, and the search acts on the error that it was."""
+    try:
+        torch.testing.assert_close(
+            actual, expected, atol=atol, rtol=rtol, equal_nan=True
+        )
+        return
+    except RuntimeError as error:
+        cause = error.__cause__
+        if cause is None:
+            raise
+    # Not in the handler: the two errors would refer to each other, and their frames
+    # hold the tensors until the next cyclic collection.
+    try:
+        raise cause
+    finally:
+        del cause
 
 
 def relative_l2_disagreement(
@@ -299,9 +321,9 @@ def relative_l2_disagreement(
     differs.  Relative L2 is indifferent to the accumulation order and the
     bf16 roundings two correct lowerings differ in (an MMA against SIMT
     code: 1e-3 or so) and names a lowering that lost or misread a term
-    (near 1).  Integer and boolean leaves must be equal: an index output
-    whose ties two correct lowerings break differently (an argmax over equal
-    values) counts as a disagreement.  This is stricter than the accuracy
+    (near 1).  Integer and boolean leaves must be equal: the index output of
+    an argmax over nearly equal values, which two correct lowerings round
+    differently, counts as a disagreement.  This is stricter than the accuracy
     check of every candidate, which applies its tolerances to integer leaves
     too (``|a - b| <= atol + rtol * |b|``: the default ``rtol=1e-2`` admits
     an index of 101 against 100).  Leaves that are not tensors are not

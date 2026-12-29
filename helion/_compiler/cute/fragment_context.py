@@ -206,7 +206,8 @@ class Fragment:
     cheap: bool = False
     # How this recipe reads each staged tile that it is made of; None when it reads
     # host memory, or a tile at other coordinates. ``FragmentContext.copy_skew``
-    # spreads the lanes with them.
+    # spreads the lanes with them, and ``assign_carries`` relies on them to be all
+    # reads but those of 0-d operands (``broadcast_reads``).
     tile_reads: frozenset[TileRead] | None = None
     # ``(row bytes, element bytes)`` of the staged tile this recipe reads,
     # when it is one tile read in its own element order.
@@ -717,6 +718,8 @@ class FragmentContext:
         # nodes: a dot inside either keeps its staged result.
         self.active_region: AtomicConsumerRegion | None = None
         self.cache_nodes: frozenset[Node] = frozenset()
+        # Whether that takes the values many elements read (``shares_row_values``).
+        self.row_values = False
         self.sym_indices: dict[sympy.Symbol, str] = {}
         self.expression: FragmentExpression | None = None
         self.lazy_opaque_producers: frozenset[Node] = frozenset()
